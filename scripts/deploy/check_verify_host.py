@@ -127,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f'check_verify_host: {exc}', file=sys.stderr)
         return 2
     ssh_bin = os.environ.get(contract.SSH_BIN_ENV, contract.DEFAULT_SSH_BIN)
-    rows = evaluate(spec, observe(spec, ssh_bin), verify_host_observe.observe_environment())
+    rows = evaluate(spec, observe(spec, ssh_bin), verify_host_observe.observe_environment(os.environ))
     print(_json(spec.name, rows) if args.json else _table(rows))
     return 1 if any(verdict.verdict == 'fail' for _, verdict in rows) else 0
 

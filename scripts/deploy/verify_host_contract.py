@@ -610,7 +610,7 @@ def main(argv: list[str] | None = None) -> int:
             load_roster(args.roster or roster_file_path(os.environ)), args.host,
             os.environ.get(WRAPPER_PATH_ENV, DEFAULT_WRAPPER_PATH),
         )
-        files = renders(spec, verify_host_observe.observe_environment(), os.environ.get(SSH_BIN_ENV, DEFAULT_SSH_BIN))
+        files = renders(spec, verify_host_observe.observe_environment(os.environ), os.environ.get(SSH_BIN_ENV, DEFAULT_SSH_BIN))
     except (ContractError, RosterFileError) as exc:
         print(f'verify_host_contract: {exc}', file=sys.stderr)
         return 1
