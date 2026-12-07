@@ -19016,8 +19016,10 @@ class TaskWorkflow:
                     # or timeout) with real work already committed must
                     # resume the plan, not be triaged as "steward
                     # failed".  Dismiss the still-pending L0 — its only
-                    # consumer (the steward) has been stopped by the wait —
-                    # and re-pend.
+                    # consumer has given up: either the wait stopped the
+                    # steward (synthesized interruption), or the steward
+                    # published its own give-up and is still alive, capped
+                    # on this record — and re-pend.
                     #
                     # Task 3236 — WHICH records this dismisses is deliberately
                     # unchanged; only its OBSERVABILITY is.  Notes for anyone
@@ -20769,7 +20771,9 @@ class TaskWorkflow:
         with nothing in scope and once at the deadline, never on cancel.
 
         Out-of-scope publications do not move the deadline.  An in-scope
-        publication still wins a tie with the cancel event.
+        publication still wins a tie with the cancel event.  A deadline expiry
+        is not logged here: the caller may extend, so it alone warns on the
+        final give-up.
         """
         if self._cancel_event.is_set():
             return None
@@ -20808,13 +20812,7 @@ class TaskWorkflow:
                 break
             if (settled := self._awaited_record_outcome(escalation_id)) is not None:
                 return settled
-        if (settled := self._awaited_record_outcome(escalation_id)) is not None:
-            return settled
-        logger.warning(
-            f'Task {self.task_id}: steward completion timed out after '
-            f'{timeout:.0f}s with no outcome published for {escalation_id or "any escalation"}'
-        )
-        return None
+        return self._awaited_record_outcome(escalation_id)
 
     async def _await_steward_completion(
         self, *, escalation_id: str | None,
@@ -20898,7 +20896,9 @@ class TaskWorkflow:
         ``StewardInterrupted('timeout', wip=...)`` is returned, and under
         ``ADJUDICATION`` the steward has been stopped and cleared before the
         status read, so the interruption is real and the wip probe sees its
-        final writes.  Wip/no-wip routing is resolved later, by
+        final writes; the awaited record is read once more after the stop, so a
+        resolve that landed between the deadline read and the kill still
+        settles the wait.  Wip/no-wip routing is resolved later, by
         ``_mark_blocked``'s single branch (the task-2060 fix), not here.  **Cancel-safety amendment**: when
         ``self._cancel_event`` is (or becomes) set — whether already set on
         entry, skipping the wait outright, or fired mid-wait — the
@@ -20947,6 +20947,7 @@ class TaskWorkflow:
         outcome = await self._receive_steward_outcome(
             channel, escalation_id=escalation_id, timeout=timeout,
         )
+        waited = timeout
         if (
             wait is StewardWait.ADJUDICATION
             and outcome is None
@@ -20961,8 +20962,16 @@ class TaskWorkflow:
             outcome = await self._receive_steward_outcome(
                 channel, escalation_id=escalation_id, timeout=extension,
             )
+            waited += extension
         if wait is StewardWait.ADJUDICATION and outcome is None:
             await self._stop_and_clear_steward()
+            if not self._cancel_event.is_set():
+                outcome = self._awaited_record_outcome(escalation_id)
+        if outcome is None and not self._cancel_event.is_set():
+            logger.warning(
+                f'Task {self.task_id}: steward completion timed out after '
+                f'{waited:.0f}s with no outcome published for {escalation_id or "any escalation"}'
+            )
 
         # Single fresh read of the store — a terminal/deferred status always
         # wins, regardless of what (if anything) the channel produced.

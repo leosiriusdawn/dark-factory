@@ -26,6 +26,8 @@ from _workflow_helpers import (
     _build_workflow_with_escalation,
     _config,
     _make_git_ops,
+    lib_task_assignment,
+    submit_blocking_l0,
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -40,7 +42,13 @@ from orchestrator.workflow_types import (
     StewardWait,
 )
 
-pytestmark = pytest.mark.medium
+pytestmark = [
+    pytest.mark.medium,
+    pytest.mark.timing(
+        reason='steward grace and one-time extension expiry are the behaviour '
+        'under test; real git subprocesses rule out the virtual clock',
+    ),
+]
 
 TASK_ID = '42'
 GRACE = 0.05
@@ -55,21 +63,12 @@ def git_repo(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def task_assignment() -> TaskAssignment:
-    return TaskAssignment(
-        task_id=TASK_ID,
-        task={
-            'id': TASK_ID,
-            'title': 'X',
-            'description': 'Y',
-            'status': 'pending',
-            'metadata': {'files': ['lib']},
-            'dependencies': [],
-        },
-        modules=['lib'],
-    )
+    return lib_task_assignment(TASK_ID)
 
 
-def _gated_steward_class(queue: EscalationQueue, *, reports_in_hand: bool = True) -> type:
+def _gated_steward_class(
+    queue: EscalationQueue, *, reports_in_hand: bool = True, resolves_on_stop: bool = False,
+) -> type:
     """A steward class that holds the pending L0 until the test releases it.
 
     ``start()`` takes the oldest pending L0 in hand.  Once the class-level
@@ -78,6 +77,9 @@ def _gated_steward_class(queue: EscalationQueue, *, reports_in_hand: bool = True
     ``escalation_in_hand`` sets the class-level ``asked``, which is how a test observes the
     workflow consulting the steward.  With *reports_in_hand* False the
     property reads None even while the L0 is held, as an idle-looking steward.
+    With *resolves_on_stop*, ``stop()`` first resolves the held L0 without
+    publishing, as an agent session whose resolve landed just before the kill.
+    ``channel_backlog`` counts publications the workflow never consumed.
 
     The class is itself the ``steward_factory``; every built instance lands in
     ``instances``, so teardown can stop them without reaching into the workflow.
@@ -130,7 +132,15 @@ def _gated_steward_class(queue: EscalationQueue, *, reports_in_hand: bool = True
         def work_finished(self) -> bool:
             return self._work is None or self._work.done()
 
+        @property
+        def channel_backlog(self) -> int:
+            return 0 if self._outcome_channel is None else self._outcome_channel.qsize()
+
         async def stop(self) -> None:
+            if resolves_on_stop and not self.stopped and self.in_hand_id is not None:
+                queue.resolve(
+                    self.in_hand_id, 'fixed just before the kill', resolved_by='fake-steward',
+                )
             self.stopped = True
             if self._work is not None:
                 self._work.cancel()
@@ -149,8 +159,10 @@ async def _build_workflow(
     *,
     grace: float,
     extension: float,
+    with_work: bool = True,
 ) -> tuple[TaskWorkflow, FakeScheduler, str]:
-    """The workflow, its scheduler and the branch tip: one commit beyond main."""
+    """The workflow, its scheduler and the branch tip: one commit beyond main,
+    or main itself when *with_work* is False."""
     config = _config(
         git_repo,
         steward_completion_timeout=grace,
@@ -164,22 +176,20 @@ async def _build_workflow(
         steward_factory=steward_factory,
         queue=queue,
     )
-    workflow.worktree = (await git_ops.create_worktree(TASK_ID)).path
-    tip = commit_file(workflow.worktree, 'work.txt', 'work\n', 'task work')
+    worktree = await git_ops.create_worktree(TASK_ID)
+    workflow.worktree = worktree.path
+    tip = (
+        commit_file(workflow.worktree, 'work.txt', 'work\n', 'task work')
+        if with_work else worktree.base_commit
+    )
     return workflow, scheduler, tip
 
 
 def _submit_l0(queue: EscalationQueue) -> Escalation:
-    esc = Escalation(
-        id=queue.make_id(TASK_ID),
-        task_id=TASK_ID,
-        agent_role='orchestrator',
-        severity='blocking',
-        category='task_failure',
+    return submit_blocking_l0(
+        queue, TASK_ID, agent_role='orchestrator', category='task_failure',
         summary='post-merge verify red',
     )
-    queue.submit(esc)
-    return esc
 
 
 def _merge_retry_branch_head(scheduler: FakeScheduler) -> str:
@@ -224,6 +234,7 @@ class TestAdjudicationWaitJoinsAStewardMidInvocation:
             outcome = await asyncio.wait_for(_scene(), BOUND)
             [fake] = steward_cls.instances
             in_hand_at_return = fake.in_hand_id
+            backlog_at_return = fake.channel_backlog
         finally:
             await _stop_all(steward_cls)
 
@@ -240,6 +251,11 @@ class TestAdjudicationWaitJoinsAStewardMidInvocation:
             'it had before the steward committed'
         )
         assert in_hand_at_return is None
+        assert backlog_at_return == 0, (
+            'the wait was still open when the steward published its '
+            'resolution, so the workflow consumed it; a wait that had already '
+            'given up would leave it on the channel'
+        )
 
 
 @pytest.mark.asyncio
@@ -347,3 +363,33 @@ class TestAdjudicationWaitGiveUpStopsTheSteward:
         )
         assert fake.fix_sha is None
         assert _merge_retry_branch_head(scheduler) == tip
+
+    async def test_a_resolve_landing_as_the_steward_is_stopped_settles_the_wait(
+        self, git_repo, task_assignment, tmp_path,
+    ):
+        queue = EscalationQueue(tmp_path / 'queue')
+        steward_cls = _gated_steward_class(
+            queue, reports_in_hand=False, resolves_on_stop=True,
+        )
+        workflow, _scheduler, _tip = await _build_workflow(
+            git_repo, task_assignment, queue, steward_cls, tmp_path,
+            grace=GRACE, extension=SHORT_EXTENSION, with_work=False,
+        )
+
+        try:
+            outcome = await asyncio.wait_for(
+                workflow._mark_blocked('verify red', merge_phase=False),
+                BOUND,
+            )
+        finally:
+            await _stop_all(steward_cls)
+
+        [l0] = queue.get_by_task(TASK_ID, level=0)
+        assert (l0.status, l0.resolved_by) == ('resolved', 'fake-steward')
+        assert outcome == WorkflowOutcome.REQUEUED, (
+            'the L0 was resolved before the steward died; the give-up must '
+            'settle on that record rather than block the task'
+        )
+        assert queue.get_by_task(TASK_ID, level=1) == [], (
+            'no L1 may be filed for a record that is already resolved'
+        )
