@@ -149,6 +149,9 @@ class ReviewReport:
         return self.outcome is ReviewOutcome.RAN
 
 
+MAX_FILINGS_PER_REVIEW = 3
+"""The deep reviewer's filing cap per review: a prompt instruction, measured after the fact by tasks_filed."""
+
 _NOTHING_LANDED = ReviewBacklog(unreviewed=(), landings_since_full=0, last_full_at=None, reviewed_through=0)
 
 
@@ -245,6 +248,11 @@ class ReviewCheckpoint:
             finished_at=datetime.now(UTC),
         )
         self._runs.append(run)
+        if run.tasks_filed > MAX_FILINGS_PER_REVIEW:
+            logger.warning(
+                'Review checkpoint [%s]: filed %d tasks, over the cap of %d per review',
+                run.review_id, run.tasks_filed, MAX_FILINGS_PER_REVIEW,
+            )
         if self.event_store is None:
             return
         if self.event_store.emit(EventType.review_checkpoint_run, data=run.event_data()) is None:
@@ -643,6 +651,15 @@ do NOT re-run these checks yourself.
 2. **Read code** — trace critical paths, audit stubs, check cross-module consistency.
 
 3. **Triage each finding** and act:
+   - File at most {MAX_FILINGS_PER_REVIEW} tasks in this review. Coalesce related findings into
+     one task; escalate the overflow with `escalate_info`, or drop it if it is minor.
+   - Every filing's `suggestion_hash` is a stable hash of the finding's category and file
+     path (for example the first 16 hex digits of sha256 of `<category>:<path>`), so the
+     same finding re-found by a later review maps to the same task.
+   - Before every `submit_task`, look the hash up:
+     `find_tasks_by_metadata(project_root="{project_root}", key="suggestion_hash", value="<hash>", statuses=["pending", "in-progress", "blocked", "deferred"])`.
+     If a task carries it, amend that task instead of filing a new one:
+     `update_task(id="<its id>", project_root="{project_root}", metadata={{"review_id": "{review_id}"}}, metadata_mode="additive", details="<what this review found>", append=True)`.
    - Clear-cut issues — submit a candidate (single step, no resolve_ticket):
 {submit_resolve_block}
    - Ambiguous/architectural → `escalate_info(task_id="{escalation_task_id}", category=..., summary=...)`

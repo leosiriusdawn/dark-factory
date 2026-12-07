@@ -2250,6 +2250,9 @@ _DEEP_REVIEW_TOOLS = [
     # any curator failures as a follow-up ticket_failure escalation.
     'mcp__fused-memory__get_tasks',
     'mcp__fused-memory__update_task',
+    # Amend-before-file: the reviewer looks a finding's suggestion_hash up
+    # before every submit_task (review_checkpoint.py::ReviewCheckpoint._build_prompt).
+    'mcp__fused-memory__find_tasks_by_metadata',
 ]
 
 DEEP_REVIEWER = AgentRole(
