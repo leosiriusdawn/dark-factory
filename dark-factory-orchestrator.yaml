@@ -1482,7 +1482,8 @@ watcher_daily_cost_ceiling_usd: 150.0
 # Usage cap / multi-account failover
 usage_cap:
   enabled: true
-  accounts_file: "${USAGE_ACCOUNTS_FILE:/home/leo/src/dark-factory/config/usage-accounts.yaml}"
+  # A relative path resolves against the dark-factory checkout the code runs from; USAGE_ACCOUNTS_FILE overrides it.
+  accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"
   # Restart-tier (not hot-reloadable): keeps claude-fable-5-1 and claude-fable-5-2 cap hits
   # scoped to that model per account instead of marking the whole account capped (ruling D6,
   # 2026-09-12; 5-2 added 2026-11-17). shared/src/shared/usage_gate.py::scope_for matches

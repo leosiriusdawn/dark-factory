@@ -898,7 +898,8 @@ usage_cap:
   wait_for_reset: true
   probe_interval_secs: 300
   max_probe_interval_secs: 1800
-  accounts_file: "${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml"
+  # A relative path resolves against the dark-factory checkout the code runs from; USAGE_ACCOUNTS_FILE overrides it.
+  accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"
 
 # Scheduler park-and-stop trip (AFK hardening, task 1322; escalate-only since task 4688)
 #
