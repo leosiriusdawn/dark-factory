@@ -1376,6 +1376,61 @@ class TestFetchEventsByTypeAllRuns:
             EventType.workflow_verify, task_id='does-not-exist'
         ) == []
 
+    def test_after_id_returns_only_newer_rows_across_runs_oldest_first(
+        self, tmp_path: Path
+    ) -> None:
+        db_path = tmp_path / 'runs.db'
+        store_a = EventStore(db_path, run_id='run-A')
+        for n in range(2):
+            store_a.emit(EventType.merge_verify, task_id=f'a{n}', data={'n': n})
+        store_b = EventStore(db_path, run_id='run-B')
+        for n in range(2, 4):
+            store_b.emit(EventType.merge_verify, task_id=f'b{n}', data={'n': n})
+        every = store_b.fetch_events_by_type_all_runs(EventType.merge_verify)
+        floor = every[0]['id']
+
+        rows = store_b.fetch_events_by_type_all_runs(EventType.merge_verify, after_id=floor)
+
+        assert [row['data']['n'] for row in rows] == [1, 2, 3]
+        assert [row['run_id'] for row in rows] == ['run-A', 'run-B', 'run-B']
+        assert all(row['id'] > floor for row in rows)
+        assert [row['data']['n'] for row in every] == [0, 1, 2, 3]
+        assert store_b.fetch_events_by_type_all_runs(EventType.merge_verify, after_id=0) == every
+
+    def test_an_unreadable_store_raises_when_not_fire_safe(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = _unreadable(EventStore(tmp_path / 'runs.db', 'run-A'))
+        caplog.set_level(logging.WARNING, logger='orchestrator.event_store')
+
+        with pytest.raises(sqlite3.DatabaseError):
+            store.fetch_events_by_type_all_runs(EventType.merge_finalized, fire_safe=False)
+
+        assert 'event_store.fetch_events_by_type_all_runs failed' not in caplog.messages
+
+    def test_an_unreadable_store_reads_as_empty_by_default(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        store = _unreadable(EventStore(tmp_path / 'runs.db', 'run-A'))
+        caplog.set_level(logging.WARNING, logger='orchestrator.event_store')
+
+        assert store.fetch_events_by_type_all_runs(EventType.merge_finalized) == []
+        assert 'event_store.fetch_events_by_type_all_runs failed' in caplog.messages
+
+    def test_a_review_checkpoint_run_row_round_trips(self, tmp_path: Path) -> None:
+        assert EventType.review_checkpoint_run.value == 'review_checkpoint_run'
+        db_path = tmp_path / 'runs.db'
+        EventStore(db_path, run_id='run-A').emit(
+            EventType.review_checkpoint_run, data={'review_id': 'r1', 'mode': 'full'},
+        )
+
+        rows = EventStore(db_path, run_id='run-B').fetch_events_by_type_all_runs(
+            EventType.review_checkpoint_run, fire_safe=False,
+        )
+
+        assert [row['data'] for row in rows] == [{'review_id': 'r1', 'mode': 'full'}]
+        assert rows[0]['event_type'] == 'review_checkpoint_run'
+
 
 class TestFetchRecentEventsByType:
     """``fetch_recent_events_by_type`` reads the newest rows of one type across runs (task 8528)."""
