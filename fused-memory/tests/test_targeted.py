@@ -6651,7 +6651,7 @@ class TestStaleStatusSnapshotTransitionTrigger:
 
     @staticmethod
     def _wire(mock_memory_service, mock_taskmaster, fact, status):
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning = AsyncMock(
+        mock_memory_service.enumerate_valid_edges_mentioning = AsyncMock(
             return_value=(
                 {'ent': [{'uuid': 'edge-1', 'fact': fact, 'name': ''}]},
                 complete_paged_read(rows_seen=1),
@@ -6688,8 +6688,8 @@ class TestStaleStatusSnapshotTransitionTrigger:
 
         result = await self._reconcile(reconciler, transition)
 
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_awaited_once_with(
-            '1', group_id='test-project',
+        mock_memory_service.enumerate_valid_edges_mentioning.assert_awaited_once_with(
+            '1', project_id='test-project',
         )
         assert self._invalidated_uuids(mock_memory_service) == ['edge-1']
         swept = self._actions_of(result, self._SWEPT)
@@ -6720,7 +6720,7 @@ class TestStaleStatusSnapshotTransitionTrigger:
 
         result = await self._reconcile(reconciler, 'blocked')
 
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
+        mock_memory_service.enumerate_valid_edges_mentioning.assert_not_awaited()
         assert self._actions_of(result, self._SWEPT) == []
 
     @pytest.mark.asyncio
@@ -6735,7 +6735,7 @@ class TestStaleStatusSnapshotTransitionTrigger:
 
         result = await self._reconcile(reconciler, 'done', task_id='15.2')
 
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
+        mock_memory_service.enumerate_valid_edges_mentioning.assert_not_awaited()
         assert self._actions_of(result, self._SWEPT) == []
         assert self._actions_of(result, 'stale_status_snapshot_sweep_skipped') == [
             {'type': 'stale_status_snapshot_sweep_skipped', 'reason': 'non_integer_task_id'},
@@ -6754,7 +6754,7 @@ class TestStaleStatusSnapshotTransitionTrigger:
 
         result = await self._reconcile(reconciler, 'done')
 
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
+        mock_memory_service.enumerate_valid_edges_mentioning.assert_not_awaited()
         assert self._actions_of(result, 'stale_status_snapshot_sweep_deferred_to_cycle') == [
             {'type': 'stale_status_snapshot_sweep_deferred_to_cycle'},
         ]
@@ -6767,7 +6767,7 @@ class TestStaleStatusSnapshotTransitionTrigger:
             mock_memory_service, mock_taskmaster,
             'Task 1 is an active pending task', 'done',
         )
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning = AsyncMock(
+        mock_memory_service.enumerate_valid_edges_mentioning = AsyncMock(
             side_effect=RuntimeError('falkordb down'),
         )
 
