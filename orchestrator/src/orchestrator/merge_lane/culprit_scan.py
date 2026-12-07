@@ -9,14 +9,34 @@ purely. ``run_tree`` runs one tree on its own.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import asyncio
+import contextlib
+import logging
+import time
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
+from pathlib import Path
 from types import MappingProxyType
+from typing import Protocol
 
-from shared.merge_evidence import Check, FailingChecks
+from shared.merge_evidence import Check, CheckKind, FailingChecks
 
+from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.merge_lane.tested_tree import TestedTree
+from orchestrator.verify import (
+    NodeIdCollection,
+    NodeIdGroup,
+    NodeIdGroupRun,
+    NodeIdResult,
+    node_id_collection,
+    node_id_module_candidates,
+    provision_merge_tree,
+    run_node_id_groups,
+)
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     'CheckStatus',
@@ -30,6 +50,7 @@ __all__ = [
     'TreeProblem',
     'TreeRun',
     'attribute',
+    'run_tree',
     'scan_input',
 ]
 
@@ -343,4 +364,253 @@ def _verdict(
         main_failed=classified.of(_Class.MAIN),
         ahead_failed=classified.of(_Class.AHEAD),
         dropped=classified.of(_Class.DROPPED),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Running one tree
+# ---------------------------------------------------------------------------
+
+#: Where a check runs: its module's prefix and its root-qualified id; None when it runs nowhere.
+_Target = tuple[str, str] | None
+
+
+def _map_check(
+    tree: Path, module_configs: Mapping[str, ModuleConfig], check: Check, red_test_modules: frozenset[str],
+) -> _Target:
+    """*check*'s module on *tree*, with the flake gate's mapping; None for a leg, no module or several.
+
+    A root-qualified id whose file is not in *tree* still names its module by
+    its leading prefix, so it can read ABSENT there.
+    """
+    if check.kind is not CheckKind.TEST or not check.test_id:
+        return None
+    test_id = check.test_id
+    candidates = node_id_module_candidates(tree, module_configs, test_id) or tuple(
+        (prefix, test_id) for prefix in module_configs
+        if prefix and test_id.split('::', 1)[0].startswith(f'{prefix}/')
+    )
+    if len(candidates) > 1:
+        candidates = tuple(c for c in candidates if c[0] in red_test_modules)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _map_checks(
+    tree: Path,
+    module_configs: Mapping[str, ModuleConfig],
+    checks: Sequence[Check],
+    red_test_modules: frozenset[str],
+) -> dict[Check, _Target]:
+    return {check: _map_check(tree, module_configs, check, red_test_modules) for check in checks}
+
+
+@dataclass(frozen=True)
+class _Env:
+    git_ops: GitOps
+    config: OrchestratorConfig
+    module_configs: Mapping[str, ModuleConfig]
+
+
+@dataclass(frozen=True)
+class _TreeSpec:
+    """A tree to run: its name, the commit its worktree starts at, and a member tip to merge onto it."""
+
+    name: str
+    start: str
+    merge_tip: str | None = None
+
+
+class _Gate(Protocol):
+    def shared(self) -> contextlib.AbstractAsyncContextManager[None]: ...
+
+    def alone(self) -> contextlib.AbstractAsyncContextManager[None]: ...
+
+
+class _OpenGate:
+    """A gate that admits every tree at once: a tree run on its own needs no other."""
+
+    @contextlib.asynccontextmanager
+    async def shared(self) -> AsyncIterator[None]:
+        yield
+
+    @contextlib.asynccontextmanager
+    async def alone(self) -> AsyncIterator[None]:
+        yield
+
+
+class _OverBudget(Exception):
+    pass
+
+
+class _Budget:
+    """A tree's own work time, bounded by its budget; time outside ``work()`` is not counted."""
+
+    def __init__(self, secs: float) -> None:
+        self._left = secs
+        self.spent = 0.0
+
+    @contextlib.asynccontextmanager
+    async def work(self) -> AsyncIterator[None]:
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(max(self._left, 0.0)) as deadline:
+                yield
+        except TimeoutError:
+            if deadline.expired():
+                raise _OverBudget from None
+            raise
+        finally:
+            elapsed = time.monotonic() - started
+            self._left -= elapsed
+            self.spent += elapsed
+
+
+@dataclass
+class _Progress:
+    """What a tree's runs found so far; a local of one tree run, never shared."""
+
+    statuses: dict[Check, CheckStatus] = field(default_factory=dict)
+    confirm: dict[Check, CheckStatus] = field(default_factory=dict)
+    failure: FailureEvidence | None = None
+
+
+_Mapper = Callable[[Path], Mapping[Check, _Target]]
+
+
+async def _run_tree_spec(
+    env: _Env, spec: _TreeSpec, checks: Sequence[Check], mapper: _Mapper, *, budget_secs: float, gate: _Gate,
+) -> TreeRun:
+    """Run *spec*'s tree; never raises but for a cancellation, which follows the worktree's removal."""
+    budget, progress = _Budget(budget_secs), _Progress()
+    try:
+        problem = await _tree_work(env, spec, checks, mapper, budget, gate, progress)
+    except _OverBudget:
+        problem = TreeProblem.OVER_BUDGET
+    except Exception:
+        logger.warning('culprit scan: tree %s at %s raised', spec.name, spec.start[:12], exc_info=True)
+        problem = TreeProblem.PROVISION_FAILED
+    return TreeRun(
+        tree=spec.name, statuses=progress.statuses, confirm=progress.confirm,
+        failure=progress.failure, secs=budget.spent, problem=problem,
+    )
+
+
+async def _tree_work(
+    env: _Env,
+    spec: _TreeSpec,
+    checks: Sequence[Check],
+    mapper: _Mapper,
+    budget: _Budget,
+    gate: _Gate,
+    progress: _Progress,
+) -> TreeProblem | None:
+    async with contextlib.AsyncExitStack() as stack:
+        async with gate.shared(), budget.work():
+            worktree = await _enter_worktree(env, spec, stack)
+            problem = await _prepare(env, spec, worktree)
+            if worktree is None or problem is not None:
+                return problem or TreeProblem.PROVISION_FAILED
+            mapping = mapper(worktree)
+            progress.statuses, progress.failure = await _run_checks(env, worktree, checks, mapping)
+        failed = [c for c, status in progress.statuses.items() if status is CheckStatus.FAIL]
+        if failed:
+            async with gate.alone(), budget.work():
+                progress.confirm, _ = await _run_checks(env, worktree, failed, mapping)
+    return None
+
+
+async def _enter_worktree(env: _Env, spec: _TreeSpec, stack: contextlib.AsyncExitStack) -> Path | None:
+    try:
+        return await stack.enter_async_context(
+            env.git_ops.ephemeral_worktree(WorktreeKind.CULPRIT_SCAN, spec.start),
+        )
+    except Exception:
+        logger.info('culprit scan: no worktree for %s at %s', spec.name, spec.start, exc_info=True)
+        return None
+
+
+async def _prepare(env: _Env, spec: _TreeSpec, worktree: Path | None) -> TreeProblem | None:
+    """Merge the member's tip onto the start, then provision as the merge gate does."""
+    if worktree is None:
+        return TreeProblem.PROVISION_FAILED
+    if spec.merge_tip is not None and not await env.git_ops.merge_commit_into_worktree(worktree, spec.merge_tip):
+        return TreeProblem.MERGE_FAILED
+    if not await provision_merge_tree(worktree, env.config):
+        return TreeProblem.PROVISION_FAILED
+    return None
+
+
+async def _run_checks(
+    env: _Env, worktree: Path, checks: Sequence[Check], mapping: Mapping[Check, _Target],
+) -> tuple[dict[Check, CheckStatus], FailureEvidence | None]:
+    """One run of *checks* on *worktree*, by module, serially, in the merge role."""
+    statuses: dict[Check, CheckStatus] = {}
+    groups: dict[str, dict[Check, str]] = {}
+    for check in checks:
+        target = mapping.get(check)
+        if target is None:
+            statuses[check] = CheckStatus.ERROR
+        elif not (worktree / target[1].split('::', 1)[0]).exists():
+            statuses[check] = CheckStatus.ABSENT
+        else:
+            groups.setdefault(target[0], {})[check] = target[1]
+    group_runs = await run_node_id_groups(worktree, env.config, [
+        NodeIdGroup(module=env.module_configs[prefix], qualified_by_id={c.test_id or '': q for c, q in by_check.items()})
+        for prefix, by_check in groups.items()
+    ])
+    failure: FailureEvidence | None = None
+    for group_run in group_runs:
+        for check, qualified in groups[group_run.module].items():
+            result = group_run.results[check.test_id or '']
+            statuses[check] = await _status_of(env, worktree, group_run.module, qualified, result)
+        failure = failure or _failure_of(group_run, statuses, groups[group_run.module])
+    return statuses, failure
+
+
+async def _status_of(env: _Env, worktree: Path, prefix: str, qualified: str, result: NodeIdResult) -> CheckStatus:
+    if result.status == 'pass':
+        return CheckStatus.PASS
+    if result.status == 'fail':
+        return CheckStatus.FAIL
+    if result.status == 'error' and not result.detail:
+        held = await node_id_collection(worktree, env.config, env.module_configs[prefix], qualified)
+        return CheckStatus.ABSENT if held is NodeIdCollection.NOT_IN_FILE else CheckStatus.ERROR
+    return CheckStatus.ERROR
+
+
+def _failure_of(
+    group_run: NodeIdGroupRun, statuses: Mapping[Check, CheckStatus], group: Mapping[Check, str],
+) -> FailureEvidence | None:
+    verify = group_run.verify
+    if verify is None or not any(statuses[c] is CheckStatus.FAIL for c in group):
+        return None
+    return FailureEvidence(
+        category=verify.category, cause_hint=verify.cause_hint or None, report=verify.failure_report(),
+    )
+
+
+async def run_tree(
+    git_ops: GitOps,
+    config: OrchestratorConfig,
+    module_configs: Mapping[str, ModuleConfig],
+    commit: str,
+    checks: Sequence[Check],
+    *,
+    budget_secs: float,
+    tree: str = 'control',
+    red_test_modules: frozenset[str] = frozenset(),
+) -> TreeRun:
+    """Run *checks* on *commit* alone, mapped on that tree, the failing ones twice; never raises.
+
+    The tree runs exactly as one of :func:`run_scan`'s trees does: a fresh
+    ``CULPRIT_SCAN`` worktree, provisioned as the merge gate provisions its
+    own, removed on every exit. A cancellation propagates once it is removed.
+    """
+    env = _Env(git_ops, config, module_configs)
+
+    def mapper(worktree: Path) -> Mapping[Check, _Target]:
+        return _map_checks(worktree, module_configs, checks, red_test_modules)
+
+    return await _run_tree_spec(
+        env, _TreeSpec(name=tree, start=commit), checks, mapper, budget_secs=budget_secs, gate=_OpenGate(),
     )
