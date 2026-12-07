@@ -1745,7 +1745,7 @@ verify_cache:
 # ROLLBACK: verify_host_policy: prefer_local (green tier, mcp__escalation__reload_config).
 # To drop the host for this project only, remove this project's entry under the host's
 # `projects:` in the roster. `enabled: false` on the host's roster entry, or dropping the
-# host, benches it for EVERY project on this workstation. Both need a restart
+# host, takes it out of EVERY project's pool on this workstation. Both need a restart
 # (verify_runners and verify_drift_check_every_n_lands are restart-only).
 verify_host_policy: prefer_remote
 verify_drift_check_every_n_lands: 20

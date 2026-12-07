@@ -973,8 +973,8 @@ hosts participate. That list is the project's entries in the roster file
 JSON). Keep hosts out of the project's tracked `dark-factory-orchestrator.yaml`:
 a host name there is public, and the roster or `ORCH_VERIFY_RUNNERS` keeps it
 private. On precedence, `ORCH_VERIFY_RUNNERS` ranks above the yaml
-(`config.py::OrchestratorConfig.settings_customise_sources`), while a roster
-entry together with any inline list fails the load rather than shadowing it.
+(`config.py::OrchestratorConfig.settings_customise_sources`). How a roster
+entry and an inline list combine is in "The roster file" above.
 Each inline entry carries what the roster splits between one host's entry and
 that host's project entry.
 
@@ -1030,8 +1030,8 @@ Four operator-facing facts:
   Every consumer reads runners through the `enabled_verify_runners`
   property (never `verify_runners` directly), which already filters to
   `enabled=True`. In the roster `enabled` sits on the host's entry, so it
-  benches that host for every project on this workstation; to drop it for
-  one project only, remove that project's entry under the host.
+  takes that host out of every project's pool on this workstation; to drop
+  it for one project only, remove that project's entry under the host.
 - **`verify_runners` is restart-only, not hot-reloadable.** A config
   reload accepts the edit into the file but reports it under
   `restart_required` — see `OPERATIONS.md`'s config-reload tiers. Don't
