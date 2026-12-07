@@ -342,8 +342,9 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   produced by an audit run simply runs; recordings follow landings by one lane cycle.
 - **Unkeyable inputs must be declared**: a test that reads outside the repo tree
   (home, `~/.config/systemd`, `data/`, the network) or runs a subprocess in the
-  repo carries `@pytest.mark.repo_state`; the observer fails the test under
-  `role='task'` when it observes such a read without the marker.
+  repo carries `@pytest.mark.repo_state`; the observer is meant to fail the test
+  under `role='task'` when it observes such a read without the marker, once task
+  11957 enables that enforcement (see below).
   *Corrected 2026-12-07 (task 13049).* This bullet said keyable inputs "are observed,
   so keys self-heal on every miss" and unkeyable ones "are enforced, so they cannot
   leak". As built, neither holds:
@@ -434,6 +435,14 @@ result at verdict time, not at landing, so nothing in 5036's Appendix A is touch
   as coverage, and 117 of 183 replayable units in merge verifies from 2026-12-03 to
   2026-12-06 were lint or type units (measured while planning task 9094), so an
   unaudited leg leak would go unseen.
+- *Amendment — 2026-12-07 (task 13049).* A per-test leak is charged to the test's
+  `test:<repo nodeid>` unit and, like any leak, evicts by key. A per-test key hashes
+  no input that names the test (`verify_cache/keys.py::test_unit_key`), so tests of
+  one file whose recordings read the same paths share a key, and the eviction removes
+  their greens too. That is sound: a shared key means a shared recorded read set, so
+  a read missing from one test's key is missing from the others' too. Only the
+  charged entry counts as a leak. Each charged per-test unit counts as its own leak
+  toward decision 7's streak; whether it should is open question 8.
 
 ### Modes and rollout
 
@@ -599,7 +608,8 @@ key-input gap recorded in § Pre-conditions for activating.
       per-test unit under either rooting of its id
       (`verify_cache/audit_nodes.py::PytestNode.unit_ids`). Each per-test unit counts as its
       own leak toward the kill switch, so two per-test units failing in one pass trip it, as
-      two module units already do.
+      two module units already do. Whether decision 7 should count leaks that way is open
+      question 8.
     - Task-role replays write no consumed row
       (`verify_runner.py::RemoteRunner.run_task_verify` settles with `landing_sha=None`; a
       local task verify consumes nothing). This is by design, not a hole: a task verify lands
@@ -887,3 +897,13 @@ Phase 1 = α, β. Phase 2 (vertical slice, user-observable) = γ, γ2, δ, ε, �
    ship the view as a file. Decide in γ2.
 7. **Per-test tier on remote runners** (A5.3). Revisit once ζ2 has landed and its recordings'
    size is known.
+8. **What one leak is, for the kill switch's streak** (decision 7; raised 2026-12-07 in task
+   13049's review). Decision 7 was ruled when every leak was a whole module. Since task 13049,
+   each charged per-test unit counts as its own leak (`verify_cache/audit.py::_next_state`
+   counts leak identities). So one cause that fails two replayed tests of a module at one
+   landing, such as a read neither recording captured, trips the 14-day disable in a single
+   pass, where the same cause on a module-tier replay only starts the streak. That errs
+   toward disabling, which costs throughput and an L2 blocker but never a false green. The
+   alternative is one leak per (landing, module), or per root cause. Needs Leo's ruling
+   before the per-test tier replays in merge mode: ticket `tkt_0RXVH85F5FCJCH4FHGFMJG33VG`
+   (filed by task 13049).
