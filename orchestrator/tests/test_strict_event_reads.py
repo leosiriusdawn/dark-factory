@@ -91,8 +91,7 @@ class TestLatestTaskEvent:
         event = latest_task_event(db, 'this-run', '10')
 
         assert isinstance(event, TaskEvent)
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            event.phase = 'execute'  # type: ignore[misc]
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, event, 'phase', 'execute')
 
     def test_only_reads_the_newest_row_of_that_type(self, db):
         current = EventStore(db, run_id='this-run')

@@ -211,9 +211,9 @@ class _Rig:
         assert self.store is not None
         return self.store.db_path
 
-    def emit(self, event_type: EventType, **kwargs: object) -> None:
+    def emit(self, event_type: EventType, *, phase: str | None = None, role: str | None = None) -> None:
         assert self.store is not None
-        self.store.emit(event_type, task_id=TID, data={}, **kwargs)  # type: ignore[arg-type]
+        self.store.emit(event_type, task_id=TID, phase=phase, role=role, data={})
 
     def enter_escalated(self) -> None:
         self.emit(EventType.phase_enter, phase='escalated')
