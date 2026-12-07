@@ -900,6 +900,20 @@ live outside `.git`.
 
 Staying within the plan's assigned files is therefore your responsibility,
 not the sandbox's.
+
+When the sandbox is active, git cannot take the shared
+`.git/packed-refs.lock`, so it cannot delete a ref. A `git cherry-pick`, a
+`git revert --continue` or a replaying `git rebase` then prints an error
+that it is unable to create `.../packed-refs.lock` (Permission denied), yet
+exits 0 with its commits landed; check `git log`, not the error line. It can leave
+`CHERRY_PICK_HEAD` or `REVERT_HEAD` behind. `git status` then reports a
+cherry-pick or revert in progress, your next `git commit` takes its author
+and date from the picked commit, and `git merge` refuses. Once the
+operation has exited 0 and `git diff --cached --quiet` also exits 0, the
+marker is stale. Remove it with
+`rm -f "$(git rev-parse --git-dir)/CHERRY_PICK_HEAD" "$(git rev-parse --git-dir)/REVERT_HEAD"`.
+Never run `--abort`, `--quit` or `--skip` for it. The harness also clears a
+stale marker between sessions.
 """
 
 
