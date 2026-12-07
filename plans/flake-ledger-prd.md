@@ -358,10 +358,19 @@ with that owner and the owner still reads cancelled or gone
 the class-2 age backstop skips the row (`orchestrator/src/orchestrator/flake_health.py::non_convergence_candidates`),
 and `orchestrator flake-ledger` shows the row ACCEPTED with its ruling and counts it as `accepted=`, not
 as `over_age=` or `owner_closed=`. A recurrence still replaces the owner through `open_debt`, so the
-acceptance stops covering the row and the backstop is re-armed. The row keeps its cycle's `opened_at`,
-so a recurrence past T is reported at the next pass, naming the fresh owner. A cancelled owner with no
-acceptance, an acceptance of another cycle or owner, an owner set back to live, and a failed owner read
-all still alarm. The coupling rule is unchanged: the verb writes the ledger only, never task state.
+acceptance stops covering the row and the row is a backstop candidate again. That alone files nothing.
+The row keeps its cycle and its `opened_at`, and the backstop files one record per cycle
+(`orchestrator/src/orchestrator/flake_health.py::non_convergence_sentinel`, keyed on `test_id` and
+`open_count`). A record already filed for that cycle, pending, resolved or dismissed, still covers it.
+So a recurrence past T is reported at the next pass, naming the fresh owner, only when no record has
+covered that cycle yet. A cycle that alarmed before it was accepted stays silent in the sweep however
+long the replacement owner stalls. That includes the ten rows accepted after their 2026-12-07
+dismissals (task 13133). The report still shows such a row `OVER-AGE`. Making a stalled replacement
+owner re-alarm would mean keying the record on the owner as well; that is a separate decision. A
+cancelled owner with no acceptance, an acceptance of another cycle or owner, and an owner set back to
+live still alarm, under the same one-record-per-cycle rule. A failed owner read honours no
+acceptance: the report renders the row as it would without one, and the sweep files no class-2 record
+in that pass. The coupling rule is unchanged: the verb writes the ledger only, never task state.
 
 ### 5.10 Chronic 3-in-20 is retired as a gate, repurposed as severity
 

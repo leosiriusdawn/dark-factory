@@ -701,22 +701,46 @@ class TestWontFixAcceptance:
         assert _pending(fx.queue, NON_CONVERGENCE) == []
         assert fx.tasks.task_calls == []
 
-    async def test_a_recurrence_re_arms_the_backstop_naming_the_fresh_owner(self, fx):
-        await self._accepted_cancelled_row(fx)
-        assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
-
+    async def _recur(self, fx) -> None:
+        """The test is suppressed again: open_debt replaces the cancelled owner 9001 with
+        a pending deflake-1 in the same cycle, and the next pass is due."""
         await open_debt(
             fx.db_path, PROJECT, A,
             task_client=FakeLedgerTaskClient(statuses={'9001': 'cancelled'}), now=NOW,
         )
         fx.tasks.tasks['deflake-1'] = {'status': 'pending'}
         fx.clock.advance(seconds=901)
+
+    async def test_a_recurrence_in_a_cycle_that_never_alarmed_files_naming_the_fresh_owner(
+        self, fx,
+    ):
+        await self._accepted_cancelled_row(fx)
+        assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
+
+        await self._recur(fx)
         report = await fx.tick(_cfg())
 
         (record,) = _pending(fx.queue, NON_CONVERGENCE)
         assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
         assert A in record.summary
         assert 'deflake-1' in record.detail
+
+    async def test_a_recurrence_in_a_cycle_whose_alarm_was_dismissed_files_nothing(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'cancelled'}
+        await fx.tick(_cfg())
+        (alarm,) = _pending(fx.queue, NON_CONVERGENCE)
+        fx.queue.resolve(
+            alarm.id, "won't fix", dismiss=True, resolved_by='interactive',
+            resolution_class='benign',
+        )
+        await _accept_as_wont_fix(fx.db_path, A, '9001')
+
+        await self._recur(fx)
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=1)
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
 
     async def test_an_acceptance_of_an_earlier_cycle_does_not_cover_the_next(self, fx):
         await self._accepted_cancelled_row(fx)
