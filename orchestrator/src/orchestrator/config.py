@@ -68,6 +68,7 @@ from orchestrator.shadow_types import ShadowShape
 from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
+from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
 
 logger = logging.getLogger(__name__)
@@ -3812,11 +3813,34 @@ class VerifyRunnerConfig(BaseModel):
             'Allows temporary disabling without removing the entry.'
         ),
     )
+    watchdog_heartbeat_timeout_secs: float | None = Field(
+        default=None,
+        description=(
+            'Remote stdin-watchdog heartbeat timeout (seconds) this dispatcher '
+            'sends with every verify on this runner as '
+            'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS '
+            '(verify_runner.py::RemoteRunner).  It wins over the host '
+            "wrapper's wrapper_env default.  None sends nothing, so the host's "
+            'own default applies (its wrapper_env entry, else '
+            'verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS).  At least two '
+            'heartbeat periods (verify_cancel.py::check_watchdog_heartbeat_timeout).  '
+            'Read at orchestrator start like the rest of the runner.'
+        ),
+    )
 
     @model_validator(mode='after')
     def _require_gate_paths_when_enabled(self) -> 'VerifyRunnerConfig':
         if self.enabled:
             self.gate_paths()
+        return self
+
+    @model_validator(mode='after')
+    def _require_a_live_watchdog_window(self) -> 'VerifyRunnerConfig':
+        if self.watchdog_heartbeat_timeout_secs is not None:
+            check_watchdog_heartbeat_timeout(
+                f'verify_runners[{self.name!r}].watchdog_heartbeat_timeout_secs',
+                self.watchdog_heartbeat_timeout_secs,
+            )
         return self
 
     def gate_paths(self) -> RemoteGatePaths:

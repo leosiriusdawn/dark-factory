@@ -133,6 +133,8 @@ from orchestrator.verify_cancel import (
     HEARTBEAT_INTERVAL_SECS,
     SSH_SERVER_ALIVE_COUNT_MAX,
     SSH_SERVER_ALIVE_INTERVAL,
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
+    check_watchdog_heartbeat_timeout,
     start_stdin_heartbeat,
 )
 from orchestrator.verify_categories import (
@@ -1609,13 +1611,17 @@ class RemoteRunner:
         ssh_run: Callable[..., Awaitable[tuple[int, str, str]]] | None = None,
         heartbeat_interval: float | None = None,
         id_factory: Callable[[], str] | None = None,
+        watchdog_heartbeat_timeout_secs: float | None = None,
     ) -> None:
         if not posixpath.isabs(gate_checkouts_path):
             raise ValueError(
                 f'RemoteRunner {name!r}: gate_checkouts_path must be absolute, '
                 f'got {gate_checkouts_path!r}'
             )
+        if watchdog_heartbeat_timeout_secs is not None:
+            check_watchdog_heartbeat_timeout(f'RemoteRunner {name!r}', watchdog_heartbeat_timeout_secs)
         self.name = _undotted(name, 'runner name')
+        self._watchdog_heartbeat_timeout_secs = watchdog_heartbeat_timeout_secs
         self._ssh_host = ssh_host
         self._git_remote = git_remote
         self._cwd = cwd
@@ -1676,6 +1682,11 @@ class RemoteRunner:
         self._cancelled_request_id: str | None = None
         # The request whose verify ssh has started: the only one with a remote process to kill.
         self._verify_started_request_id: str | None = None
+
+    @property
+    def watchdog_heartbeat_timeout_secs(self) -> float | None:
+        """The remote watchdog window every verify on this runner sends; None sends none."""
+        return self._watchdog_heartbeat_timeout_secs
 
     async def health(self) -> bool:
         """Best-effort health probe: ``ssh <host> true``.
@@ -1892,14 +1903,16 @@ class RemoteRunner:
             'from_head': from_head, 'to_head': to_head, 'forced': forced,
         })
 
-    def _gate_command(self, args: Sequence[str]) -> str:
-        """The remote command running ``orchestrator <args>`` through this runner's gate binary.
+    def _gate_command(self, args: Sequence[str], assignments: Mapping[str, str] | None = None) -> str:
+        """The remote command running ``orchestrator <args>`` through this runner's gate binary,
+        with ``ORCH_GATE_BIN`` and then each of *assignments* set in its environment.
 
-        The explicit ``env`` word keeps ``ORCH_GATE_BIN=...`` an assignment even
-        when shlex has to quote it; the host shim keeps its PATH, its watchdog
-        timeout and its invocation log (design D3).
+        The explicit ``env`` word keeps every ``NAME=value`` an assignment even
+        when shlex has to quote it.  The host shim keeps its PATH and its
+        invocation log (design D3).
         """
-        argv = ['env', f'ORCH_GATE_BIN={self._gate_bin}', 'orchestrator', *args]
+        environment = {'ORCH_GATE_BIN': self._gate_bin, **(assignments or {})}
+        argv = ['env', *(f'{name}={value}' for name, value in environment.items()), 'orchestrator', *args]
         return ' '.join(shlex.quote(a) for a in argv)
 
     def _config_args(self) -> list[str]:
@@ -1908,10 +1921,16 @@ class RemoteRunner:
     def _verify_command(
         self, subcommand: RemoteVerifySubcommand, sha: str, request_id: str, spec_json: str,
     ) -> str:
-        """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*."""
-        return self._gate_command([
-            subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args(),
-        ])
+        """The remote command running verify *subcommand* of *sha* under *request_id* with *spec_json*.
+
+        It also carries this runner's watchdog window when the runner sets one,
+        which wins over the host shim's ``:-`` default.
+        """
+        window = self._watchdog_heartbeat_timeout_secs
+        return self._gate_command(
+            [subcommand, '--sha', sha, '--request-id', request_id, '--spec', spec_json, *self._config_args()],
+            None if window is None else {WATCHDOG_HEARTBEAT_TIMEOUT_ENV: repr(float(window))},
+        )
 
     async def _shipped_view(
         self,
