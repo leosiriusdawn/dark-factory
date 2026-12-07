@@ -176,7 +176,7 @@ class TestCoroutines:
         assert isinstance(sleep, interception.Sleep)
         assert sleep.loop is asyncio.get_running_loop()
 
-    def test_a_blocking_sleep_carries_no_loop(self) -> None:
+    async def test_a_blocking_sleep_carries_no_loop(self) -> None:
         recorded: Recorded = []
         with interception.listening({interception.Sleep}, _recorder(recorded)):
             time.sleep(0)
