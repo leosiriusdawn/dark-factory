@@ -2525,6 +2525,10 @@ def _install_run_band(
         else types.SimpleNamespace(project_root=project_root)
     )
     monkeypatch.setattr(ms, 'MemoryService', lambda config, **_collaborators: double)
+    # maintenance_stores builds the backends it injects; the fake config
+    # carries no queue budgets, and the fake service ignores them anyway.
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: types.SimpleNamespace())
     monkeypatch.setattr(
         schema, 'FusedMemoryConfig',
         lambda *a, **kw: types.SimpleNamespace(
