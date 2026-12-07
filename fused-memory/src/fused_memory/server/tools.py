@@ -633,7 +633,9 @@ this text carries only the conventions that span tools.
 Conventions:
 - Always include project_id on every call (scopes data isolation).
 - Include agent_id for attribution (e.g. "claude-interactive", "claude-task-7").
-- Prefer add_memory over add_episode for discrete, pre-distilled facts (lower cost: 0-3 vs 5-15 LLM calls).
+- Prefer add_memory over add_episode for discrete, pre-distilled facts. Only a Mem0-primary
+  category is cheap (0-3 LLM calls): a Graphiti-primary category, or dual_write=True, runs
+  Graphiti's full entity and edge extraction on the content, as add_episode does (5-15).
 - Before writing a procedural_knowledge or preferences_and_norms memory, search first and update
   or skip an existing entry instead of restating it. add_memory soft-blocks such writes; its
   description names both guards, their error_types, the write_triage redirect and the
@@ -3666,7 +3668,11 @@ def create_mcp_server(
         entities: Any = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Add a classified memory directly. Skips the extraction pipeline.
+        """Add a classified memory. Only the Mem0-primary categories skip extraction:
+        an entities_and_relations, temporal_facts or decisions_and_rationale write
+        (or dual_write=True) runs Graphiti's full entity and edge extraction on its
+        content, as add_episode does, and the corroboration-commentary edges it
+        mints are removed after extraction (services/corroboration_commentary.py).
         Use when the agent has already identified a specific, discrete memory.
 
         Before writing a procedural_knowledge or preferences_and_norms memory,

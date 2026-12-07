@@ -3014,7 +3014,7 @@ class MemoryService:
         declared_referents: list[dict] | None = None,
         defer_transient_mem0_failure: bool = True,
     ) -> AddMemoryResponse:
-        """Lightweight classified write — skip extraction pipeline.
+        """Classified write: the Graphiti-primary leg enqueues a full Graphiti extraction, the Mem0-primary leg writes Mem0 directly.
 
         ``unverified_claim`` (task 4715) is a LABEL set by the tool-layer
         completion-claim gate, never a rejection: the write lands either way.
