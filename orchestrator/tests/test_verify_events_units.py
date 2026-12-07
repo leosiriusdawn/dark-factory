@@ -144,11 +144,37 @@ class TestUnitsOnResult:
     async def test_each_leg_that_ran_is_a_unit_with_its_outcome(self, tmp_path):
         result = await self._green_test_red_lint(tmp_path)
 
+        # `false` prints nothing, so its leg's own hint is the empty-output hint ''.
         assert result.units == (
             _module_unit('alpha', 'test', UnitOutcome.RAN_GREEN),
-            _module_unit('alpha', 'lint', UnitOutcome.RAN_RED),
+            dataclasses.replace(
+                _module_unit('alpha', 'lint', UnitOutcome.RAN_RED),
+                failure=UnitFailure(category=FailureCategory.LINT_ERROR, cause_hint=''),
+            ),
         )
         assert result.cache_mode is CacheMode.OFF
+
+    @pytest.mark.asyncio
+    async def test_each_red_unit_carries_its_own_leg_failure(self, tmp_path):
+        module = ModuleConfig(
+            prefix='alpha',
+            test_command='true',
+            lint_command="sh -c 'printf \"a.py:1:1: F401 unused\\nFound 1 error.\\n\"; exit 1'",
+            type_check_command=(
+                "sh -c 'printf \"/x/a.py:3:5 - error: bad\\n1 error, 0 warnings, 0 informations \\n\"; exit 1'"
+            ),
+        )
+
+        result = await run_verification(tmp_path, OrchestratorConfig(), module, role='merge')
+
+        assert result.units is not None
+        failures = {unit.unit: unit.failure for unit in result.units}
+        assert failures == {
+            'module:alpha:test': None,
+            'module:alpha:lint': UnitFailure(FailureCategory.LINT_ERROR, 'Found 1 error.'),
+            'module:alpha:type': UnitFailure(FailureCategory.TYPE_ERROR, '1 error, 0 warnings, 0 informations'),
+        }
+        assert result.cause_hint == 'Found 1 error. | 1 error, 0 warnings, 0 informations'
 
     @pytest.mark.asyncio
     async def test_units_round_trip_the_wire_codec(self, tmp_path):
