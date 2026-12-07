@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
 
-from shared.agentic_turns import SYNTHETIC_MODEL_SENTINEL
+from shared.agentic_turns import SYNTHETIC_MODEL_SENTINEL, count_agentic_turns
 from shared.claude_endpoint import ClaudeEndpoint
 from shared.claude_executable import ClaudeLaunchSurface, claude_executable, override_var
 from shared.cost_store import CapReason
@@ -521,6 +521,10 @@ class AgentResult:
     distinct from the caller-supplied lineage alias (``opus``/``sonnet``) that
     callers record as ``model`` — that alias names the routing choice, this
     names the version that answered."""
+    agentic_turns: int | None = None
+    """The model round-trips this process made, the quantity ``--max-turns``
+    bounds; None when unknown. Definition:
+    ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
     cost_basis: ProcessCostBasis = ProcessCostBasis.REPORTED
     """How ``cost_usd`` was obtained: the CLI's own figure, the delta over the
     resumed session's prior total, or the priced usage block."""
@@ -2401,6 +2405,10 @@ class SubprocessResult:
     normal-exit and timeout paths, or None when unavailable; carried verbatim
     into ``AgentResult.model_id``.  Distinct from the caller's lineage alias
     passed in as ``run_cli_subprocess``'s ``model``."""
+    agentic_turns: int | None = None
+    """The model round-trips this process made, the quantity ``--max-turns``
+    bounds; None when unknown. Definition:
+    ``shared/src/shared/agentic_turns.py::count_agentic_turns``."""
 
 
 ArgvWrapper = Callable[[list[str]], list[str]]
@@ -4074,8 +4082,8 @@ def parse_claude_output(
 ) -> AgentResult:
     """Parse Claude Code JSON output into AgentResult.
 
-    timed_out, transcript_turns and model_id are propagated directly from
-    result on every return path.
+    timed_out, transcript_turns, model_id and agentic_turns are propagated
+    directly from result on every return path.
 
     *resumed* and *prior_total_cost_usd* must come from the argv the caller
     actually spawned: a resumed process reports its session's running total,
@@ -4118,6 +4126,7 @@ def parse_claude_output(
             transcript_turns=result.transcript_turns,
             ended_awaiting_background=result.ended_awaiting_background,
             model_id=result.model_id,
+            agentic_turns=result.agentic_turns,
         )
 
     try:
@@ -4135,6 +4144,7 @@ def parse_claude_output(
             transcript_turns=result.transcript_turns,
             ended_awaiting_background=result.ended_awaiting_background,
             model_id=result.model_id,
+            agentic_turns=result.agentic_turns,
         )
 
     process_cost = derive_process_cost(
@@ -4230,6 +4240,7 @@ def parse_claude_output(
         proc_tree=result.proc_tree,
         transcript_turns=result.transcript_turns,
         model_id=result.model_id,
+        agentic_turns=result.agentic_turns,
         cost_basis=process_cost.basis,
         reported_total_cost_usd=process_cost.reported_total_usd,
         cost_delta_clamped=process_cost.delta_clamped,
@@ -4544,6 +4555,7 @@ async def run_cli_subprocess(
     # _materialize_stdin's docstring for the confirmed failure mode.
     # stdin_data is None must still yield stdin=None (inherited).
     stdin_file = _materialize_stdin(stdin_data) if stdin_data is not None else None
+    spawned_at = datetime.now(UTC)
     try:
         proc = await spawn_group_leader(
             *spawn_cmd,
@@ -4978,6 +4990,11 @@ async def run_cli_subprocess(
                 model_id=(
                     None if killed_records is None else detect_transcript_model_id(killed_records)
                 ),
+                agentic_turns=(
+                    None
+                    if killed_records is None
+                    else count_agentic_turns(killed_records, since=spawned_at)
+                ),
             )
     except asyncio.CancelledError:
         # Orchestrator shutdown path: the awaiting task was cancelled. Kill the
@@ -5049,10 +5066,12 @@ async def run_cli_subprocess(
         transcript_turns = None
         ended_awaiting_background = False
         model_id = None
+        agentic_turns = None
     else:
         transcript_turns = _assistant_turn_count(transcript_records)
         ended_awaiting_background = detect_ended_awaiting_background(transcript_records)
         model_id = detect_transcript_model_id(transcript_records)
+        agentic_turns = count_agentic_turns(transcript_records, since=spawned_at)
 
     return SubprocessResult(
         stdout=stdout.decode(),
@@ -5062,6 +5081,7 @@ async def run_cli_subprocess(
         transcript_turns=transcript_turns,
         ended_awaiting_background=ended_awaiting_background,
         model_id=model_id,
+        agentic_turns=agentic_turns,
     )
 
 
