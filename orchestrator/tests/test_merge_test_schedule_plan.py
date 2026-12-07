@@ -58,7 +58,16 @@ def _fit(*, seconds=None, hazard=None, fit_id=4) -> ModelFit:
     )
 
 
-def _state(path=_PATH, *, members=1, moves=0, last_red_at=None, guard=False, gate_only=False, changed=False):
+def _state(
+    path: str = _PATH,
+    *,
+    members: int | None = 1,
+    moves: int | None = 0,
+    last_red_at: datetime | None = None,
+    guard: bool = False,
+    gate_only: bool = False,
+    changed: bool = False,
+) -> FileState:
     return FileState(
         path=path,
         uncovered_members=members,
@@ -94,6 +103,7 @@ def _decide(state: FileState, *, fit=None, **snapshot_kwargs) -> FileDecision:
 
 
 def _computed_value(state: FileState, fit: ModelFit, cls=FileClass.REST) -> float:
+    assert state.uncovered_members is not None
     return value(cls, fit.seconds.get(state.path, 0.0), None, 1, state.uncovered_members, fit, _PRICES)
 
 
