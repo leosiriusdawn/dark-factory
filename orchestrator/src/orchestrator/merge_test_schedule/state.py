@@ -721,7 +721,7 @@ def _read_model_fit_sync(store: ScheduleStore) -> ModelFit | ScheduleUnavailable
     except sqlite3.Error as exc:
         return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: {exc}')
     if row is None:
-        return _unavailable(ScheduleUnavailableReason.NO_MODEL_FIT, f'{store.path} holds no model fit yet')
+        return _unavailable(ScheduleUnavailableReason.NO_MODEL_FIT, f'no model fit is stored in {store.path} yet')
     try:
         return _fit_from_row(*row)
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
