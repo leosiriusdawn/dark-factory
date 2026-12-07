@@ -123,6 +123,19 @@ class TestPlanCommand:
         assert 'cursor 3' in first.output and 'cursor 3' in second.output, second.output
         assert _sha256(store.path) == before
 
+    def test_an_unreadable_store_shows_an_unknown_effective_mode_and_every_file_runs(self, tmp_path):
+        repo = SchedRepo.init(tmp_path, _FILES)
+        store = schedule_db_path(tmp_path)
+        store.parent.mkdir(parents=True)
+        store.write_bytes(b'this is not a database ' * 64)
+
+        result = _plan(_config(tmp_path), repo.head())
+
+        assert result.exit_code == 0, result.output
+        assert 'configured mode off, effective mode unknown (state_unreadable: ' in result.output, result.output
+        assert 'plan unavailable: state_unreadable' in result.output, result.output
+        assert 'every file runs' in result.output, result.output
+
     def test_an_unknown_tip_is_tip_unresolved(self, tmp_path):
         SchedRepo.init(tmp_path, _FILES)
 

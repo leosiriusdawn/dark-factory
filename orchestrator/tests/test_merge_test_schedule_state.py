@@ -261,6 +261,16 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_moves == 2
         assert states[F].uncovered_members == 1 + 2
 
+    async def test_moved_from_with_no_move_recorded_yet_is_one_move_with_no_run_key(self, repo, git, store):
+        await _credit(store, repo.head(), F)
+        direct = repo.commit({'README.md': '1\n'})
+        await _move(store, git, repo.commit({'README.md': '2\n'}), 'k1', moved_from=direct)
+
+        states = await _states(store, git, tree_for(_tip_above(repo), repo.head()))
+
+        assert states[F].uncovered_moves == 2
+        assert states[F].uncovered_members == 1 + 2
+
     async def test_direct_commits_above_the_newest_row_are_one_advance_and_one_request(self, repo, git, store):
         await _credit(store, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
@@ -343,10 +353,10 @@ class TestChanged:
 
 @pytest.mark.asyncio
 class TestHelpersAndRootInputs:
-    async def _after_direct(self, repo, git, store, files):
+    async def _after_direct(self, repo, git, store, files, **snapshot_kwargs):
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
         repo.commit(files)
-        return await _ready(store, git, tree_for(_tip_above(repo), repo.head()))
+        return await _ready(store, git, tree_for(_tip_above(repo), repo.head()), **snapshot_kwargs)
 
     async def test_a_conftest_edit_in_an_unrecorded_advance_names_its_module(self, repo, git, store):
         snapshot = await self._after_direct(repo, git, store, {'A/tests/conftest.py': '# edited\n'})
@@ -355,6 +365,16 @@ class TestHelpersAndRootInputs:
     async def test_a_helper_module_under_tests_names_its_module(self, repo, git, store):
         snapshot = await self._after_direct(repo, git, store, {'A/tests/helpers.py': 'H = 1\n'})
         assert snapshot.helper_changed_modules == frozenset({'A'})
+
+    async def test_a_helper_in_nested_modules_names_the_deepest(self, repo, git, store):
+        snapshot = await self._after_direct(
+            repo, git, store, {'A/sub/tests/conftest.py': '# nested\n'}, modules=('A', 'A/sub', 'tests/repo_guards'),
+        )
+        assert snapshot.helper_changed_modules == frozenset({'A/sub'})
+
+    async def test_a_helper_under_no_declared_prefix_names_the_root_module(self, repo, git, store):
+        snapshot = await self._after_direct(repo, git, store, {'tests/conftest.py': '# root\n'}, modules=('.', 'A'))
+        assert snapshot.helper_changed_modules == frozenset({'.'})
 
     async def test_a_non_python_file_under_tests_forces_nothing(self, repo, git, store):
         snapshot = await self._after_direct(repo, git, store, {'A/tests/data.json': '{}\n'})
@@ -404,6 +424,16 @@ class TestGateOnlyAndGuard:
         tip = repo.head()
         assert await cache_guard_flags(store, git, tip) == 3
         assert await cache_guard_flags(store, git, tip) == 0
+
+    async def test_a_pass_git_cannot_serve_caches_nothing(self, repo, git, store, caplog):
+        tip = repo.head()
+
+        assert await cache_guard_flags(store, _SeamGit(git, failing=frozenset({'tree_entries'})), tip) == 0
+        assert await cache_guard_flags(store, _SeamGit(git, failing=frozenset({'blobs'})), tip) == 0
+
+        assert 'could not list the tree' in caplog.text
+        assert 'could not read the blobs' in caplog.text
+        assert await cache_guard_flags(store, git, tip) == 3
 
 
 @pytest.mark.asyncio
@@ -606,6 +636,19 @@ class TestBoundCheck:
 
         assert check.breaches == ()
 
+    async def test_a_listing_git_cannot_give_makes_every_left_out_file_a_breach(self, repo, git, store, caplog):
+        await _credit(store, repo.head(), F)
+        tip = repo.commit({'README.md': '1\n'})
+        blind = _SeamGit(git, failing=frozenset({'first_parent'}))
+
+        check = await record_move(
+            store, blind, tip, members=1, run_key='k1', mode=Mode.LOG,
+            selection=_selection(tip, {F: None, G: RunReason.VALUE}), now=NOW, config=BOUND3,
+        )
+
+        assert check.breaches == (BoundBreach(F, None, 3),)
+        assert 'bound unchecked' in caplog.text
+
     async def test_no_selection_is_no_breach(self, repo, git, store):
         await _credit(store, repo.head(), F)
         for key in ('k1', 'k2', 'k3', 'k4'):
@@ -627,6 +670,14 @@ class TestLastGreenMainCommit:
         repo.commit({'README.md': '1\n'})
 
         assert last_green_main_commit(store, git, F) == covered
+
+    async def test_the_last_verdict_for_a_path_wins_even_at_an_older_commit(self, repo, git, store):
+        older = repo.head()
+        newer = repo.commit({'README.md': '1\n'})
+        await _credit(store, newer, F)
+        await _credit(store, older, F, run_key='r1')
+
+        assert last_green_main_commit(store, git, F) == older
 
     async def test_coverage_at_an_unlanded_tree_is_its_merge_base_with_main(self, repo, git, store):
         landed = repo.commit({'README.md': '1\n'})
