@@ -2868,11 +2868,10 @@ def test_the_per_unit_verify_wait_cap_holds_when_every_interpreter_start_is_star
     )
 
 
-def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
-    """Cross-tier pin: the writer here and orchestrator.fleet_drain's reader
-    cannot import each other, so this is where a drift between them goes red.
-    The request the sweep wrote must read as well-formed, at the path the
-    reader derives, and be honoured by the incarnation it names."""
+def _assert_the_orchestrator_honours_the_written_request(
+    tmp_path, *, spawn_latency_secs=None,
+) -> int:
+    """Returns how many interpreter starts the sweep made."""
     from orchestrator.fleet_drain import (
         DrainIdentity,
         DrainRequest,
@@ -2882,19 +2881,28 @@ def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
     )
 
     fleet_dir = tmp_path / "fleet"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=[UNIT_R],
         units={UNIT_R: {"scenario": "fresh", "InvocationID": _INVOCATION_R}},
     )
     _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     _write_heartbeat(fleet_dir, UNIT_R, **_HB_IDLE)
 
     result = _run_script(
-        bin_dir, state_path, fleet_dir, "--drain", env={"RESTART_VERIFY_TIMEOUT": "5"},
+        bin_dir, state_path, fleet_dir, "--drain",
+        env={
+            "RESTART_VERIFY_TIMEOUT": "5",
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+            "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_WALL_CLOCK_HORIZON_SECS),
+        },
     )
 
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    [(_, held)] = _drain_observations(_load_state(state_path))
+    state = _load_state(state_path)
+    [(_, held)] = _drain_observations(state)
     [(name, body)] = held.items()
     assert name == drain_request_path(fleet_dir, UNIT_R).name
     copy = tmp_path / name
@@ -2908,6 +2916,48 @@ def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
         pid_alive=lambda pid: True,
     )
     assert verdict is not None and verdict.honoured, verdict
+    polls = read_drain_poll_trace(trace_path)
+    assert polls == [("idle", UNIT_R)], (
+        f"the gate must poll once and take the idle fast path; ledger={polls!r} "
+        f"stdout={result.stdout!r}"
+    )
+    return len(state["calls"]) + len(polls)
+
+
+def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
+    """Cross-tier pin: the writer here and orchestrator.fleet_drain's reader
+    cannot import each other, so this is where a drift between them goes red.
+    The request the sweep wrote must read as well-formed, at the path the
+    reader derives, and be honoured by the incarnation it names."""
+    _assert_the_orchestrator_honours_the_written_request(tmp_path)
+
+
+# Delays every interpreter start so their sleeps alone outlast _run_script's whole-run bound. The stall clock counts
+# each sleep as own time, so a real start here has only _SWEEP_STALL_TIMEOUT_SECS minus this before it reads as a stall.
+_STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS = 4
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "still write a request the orchestrator honours, and must not trip the stall bound"
+    ),
+)
+def test_the_written_request_is_honoured_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12980 (pass 20261206T091859-77417b) made
+    deterministic. The sweep is correct and keeps making progress, so the
+    request it writes must be honoured however slow its interpreter starts are."""
+    started = time.monotonic()
+    starts = _assert_the_orchestrator_honours_the_written_request(
+        tmp_path, spawn_latency_secs=_STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS,
+    )
+    _assert_genuinely_starved(
+        sweep_secs=time.monotonic() - started,
+        starts=starts,
+        latency_secs=_STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS,
+        latency_name="_STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS",
+        whole_run_bound_secs=inspect.signature(_run_script).parameters["timeout"].default,
+    )
 
 
 def test_an_empty_invocation_id_still_writes_a_request(tmp_path):
