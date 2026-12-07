@@ -7484,7 +7484,7 @@ class TaskWorkflow:
                     data={
                         'escalation_id': l1.id, 'category': l1.category,
                         'severity': l1.severity, 'level': 1,
-                        'summary': l1.summary[:200],
+                        'summary': clip_summary(l1.summary),
                     },
                 )
         promoted_ids = ', '.join(l1.id for l1 in promoted)
@@ -9290,10 +9290,10 @@ class TaskWorkflow:
                 agent_role=role,
                 severity='critical',
                 category='stranded_merge_failed',
-                summary=(
+                summary=clip_summary(
                     f'Architect-desync merge FAILED for task {self.task_id} '
                     f'(status={status}) — manual intervention.'
-                )[:200],
+                ),
                 detail=(
                     f'The architect reported a merge-landing desync for task '
                     f'{self.task_id} and the handler enqueued its branch tip '
@@ -12830,7 +12830,7 @@ class TaskWorkflow:
             return error_review(
                 role.name,
                 classify_reviewer_result(result),
-                summary=f'Reviewer emitted no/invalid verdict: {result.output[:200]}',
+                summary=clip_summary(f'Reviewer emitted no/invalid verdict: {result.output}'),
             )
         if not result.success:
             logger.warning(
@@ -13961,7 +13961,7 @@ class TaskWorkflow:
             agent_role='orchestrator',
             severity='blocking',
             category='preexisting_main_break',
-            summary=summary[:200],
+            summary=clip_summary(summary),
             detail=detail,
             suggested_action=suggested_action,
             worktree=str(self.worktree) if self.worktree else None,
@@ -14110,9 +14110,9 @@ class TaskWorkflow:
             return await self._block_on_owned_main_break(
                 brk, fp, merge_phase=merge_phase,
                 otherwise=MainHealthNextAction.AUTO_HEAL_EXHAUSTED,
-                summary=(
+                summary=clip_summary(
                     f'Main-health auto-heal attempt cap reached (signature recurred '
-                    f'after auto-heal): {reason[:160]}'
+                    f'after auto-heal): {reason}'
                 ),
                 root_cause=f'main-health-auto-heal-rebreak:{sig}',
             )
@@ -14256,7 +14256,7 @@ class TaskWorkflow:
     @staticmethod
     def _blocked_verdict_reason(verdict: dict, merger_result: AgentResult) -> str:
         """A blocked verdict's reason, else the merger's output in its place."""
-        return verdict.get('reason') or f'Merger blocked: {merger_result.output[:200]}'
+        return verdict.get('reason') or f'Merger blocked: {clip_cause(merger_result.output)}'
 
     async def _merger_disposition(self, brief: str) -> MergerDisposition:
         """The dispatch_base MergerCall: MERGER on *brief*, read fail-safe."""
@@ -14372,7 +14372,7 @@ class TaskWorkflow:
                         'escalation_id': esc.id,
                         'category': esc.category,
                         'severity': esc.severity,
-                        'summary': esc.summary[:200],
+                        'summary': clip_summary(esc.summary),
                     },
                 )
             if self._escalation_event is None:
@@ -14774,9 +14774,9 @@ class TaskWorkflow:
                     agent_role='orchestrator',
                     severity='blocking',
                     category='task_failure',
-                    summary=(
+                    summary=clip_summary(
                         f'Train {train_id!r} attribution: member {r.member_id!r} '
-                        f'failed solo verify — reason: {r.reason[:120]}'
+                        f'failed solo verify — reason: {r.reason}'
                     ),
                     detail=(
                         f'Train {train_id!r} union verify failed; member '
@@ -15032,10 +15032,10 @@ class TaskWorkflow:
                 agent_role='orchestrator',
                 severity='blocking',
                 category='task_failure',
-                summary=(
+                summary=clip_summary(
                     f'Task {self.task_id} blocked behind an already-owned '
                     f'merge halt ({category})'
-                )[:200],
+                ),
                 detail=(
                     f'{detail}\n\n[halt ownership] The merge-queue halt for '
                     f'this failure is already owned by escalation {owner}, so '
@@ -15322,7 +15322,7 @@ class TaskWorkflow:
                     'description': detail,
                 },
             ],
-            'summary': detail[:200],
+            'summary': clip_summary(detail),
         }
         try:
             self.artifacts.write_review('merge', review)
@@ -17830,7 +17830,7 @@ class TaskWorkflow:
                 EventType.escalation_created,
                 task_id=self.task_id, phase=self.state.value,
                 data={'escalation_id': esc.id, 'category': esc.category,
-                      'severity': esc.severity, 'summary': summary[:200]},
+                      'severity': esc.severity, 'summary': clip_summary(summary)},
             )
 
     def _escalate_sandbox_unavailable(
@@ -17920,7 +17920,7 @@ class TaskWorkflow:
                 EventType.escalation_created,
                 task_id=self.task_id, phase=self.state.value,
                 data={'escalation_id': esc.id, 'category': esc.category,
-                      'severity': esc.severity, 'summary': summary[:200]},
+                      'severity': esc.severity, 'summary': clip_summary(summary)},
             )
 
     def _emit_sandbox_unavailable(self, role_name: str, backend_state: str) -> None:
@@ -18241,7 +18241,7 @@ class TaskWorkflow:
                 EventType.escalation_created,
                 task_id=self.task_id, phase=self.state.value,
                 data={'escalation_id': esc.id, 'category': esc.category,
-                      'severity': esc.severity, 'summary': summary[:200]},
+                      'severity': esc.severity, 'summary': clip_summary(summary)},
             )
 
     def _escalate_corruption(self, corrupted: list[str]) -> None:
@@ -18441,7 +18441,7 @@ class TaskWorkflow:
             self.task_id, commit[:12] if commit else '<none>',
         )
 
-        bypass_summary = f'bypass detected: {reason[:160]}'
+        bypass_summary = clip_summary(f'bypass detected: {reason}')
         try:
             await self.scheduler.set_task_status(
                 self.task_id, 'blocked', reopen_reason=bypass_summary,
@@ -18487,7 +18487,7 @@ class TaskWorkflow:
                     data={
                         'escalation_id': l1.id, 'category': 'bypass_done',
                         'severity': 'blocking', 'level': 1,
-                        'summary': l1.summary[:200],
+                        'summary': clip_summary(l1.summary),
                     },
                 )
 
@@ -18861,7 +18861,7 @@ class TaskWorkflow:
                             EventType.escalation_created,
                             task_id=self.task_id, phase=self.state.value,
                             data={'escalation_id': esc.id, 'category': category,
-                                  'severity': 'blocking', 'summary': reason[:200]},
+                                  'severity': 'blocking', 'summary': clip_summary(reason)},
                         )
                     # Per-task stewards for child folds: dedup collapses ESCALATION
                     # ENTRIES to one parent (N-1 siblings don't each add a queue file),
@@ -18879,7 +18879,7 @@ class TaskWorkflow:
                             EventType.escalation_created,
                             task_id=self.task_id, phase=self.state.value,
                             data={'escalation_id': esc.id, 'category': category,
-                                  'severity': 'blocking', 'summary': reason[:200]},
+                                  'severity': 'blocking', 'summary': clip_summary(reason)},
                         )
 
             # Give the steward a chance to resolve the escalation
@@ -19358,7 +19358,7 @@ class TaskWorkflow:
                 data={
                     'escalation_id': esc.id, 'category': category,
                     'severity': 'blocking', 'level': 1,
-                    'summary': reason[:200],
+                    'summary': clip_summary(reason),
                 },
             )
         logger.warning(
