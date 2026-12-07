@@ -37,6 +37,7 @@ set -euo pipefail
 # The render's REF_* values (the node, uv, locale and time zone a host is held
 # to) are observed under that daemon environment, not this shell's; see
 # scripts/deploy/verify_host_reference.py::read_daemon_environment.
+# --sync-config uses no REF_* value, so it reads no daemon environment.
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECKOUT="$(cd "$HERE/../.." && pwd)"
@@ -331,7 +332,11 @@ main() {
 
     WORK="$(mktemp -d)"
     trap 'rm -rf "$WORK"' EXIT
-    "$PY" "$CONTRACT" render "$host" "${roster_args[@]}" --out "$WORK" || exit 1
+    local render_args=()
+    if [ "$mode" = sync-config ]; then
+        render_args=(--without-reference)  # it installs only the per-host YAML
+    fi
+    "$PY" "$CONTRACT" render "$host" "${roster_args[@]}" --out "$WORK" "${render_args[@]}" || exit 1
     source "$WORK/host.env"
 
     case "$mode" in

@@ -199,6 +199,16 @@ class TestRender:
         assert 'v22.23.4' in proc.stderr
         assert 'v26.14.0' in proc.stderr
 
+    def test_without_the_reference_no_daemon_is_read_and_host_env_holds_no_ref_values(self, tmp_path: Path) -> None:
+        env = {**os.environ, DAEMON_PID_ENV: str(reaped_pid())}
+        proc = _run('render', 'box', '--roster', str(_roster(tmp_path)), '--out', str(tmp_path / 'out'),
+                    '--without-reference', env=env)
+        assert proc.returncode == 0, proc.stderr
+        host_env = tmp_path / 'out' / 'host.env'
+        assert 'REF_' not in host_env.read_text()
+        assert _sourced(host_env, 'PROJECT_IDS') == ['p', 'q']
+        assert (tmp_path / 'out' / 'p.yaml').is_file()
+
 
 class TestTheRenderedWrapper:
     @pytest.fixture
