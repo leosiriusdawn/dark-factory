@@ -328,6 +328,72 @@ class TestResolution:
         assert 'slot no longer held' in resolved.resolution
 
 
+def _wrap(queue: EscalationQueue, esc_id: str, *members: Escalation) -> Escalation:
+    """Submit a real level-2 record wrapping *members*, the shape a watcher promotion leaves."""
+    wrapper = Escalation(
+        id=esc_id, task_id=STALL_SENTINEL, agent_role='escalation-watcher-auto', severity='blocking',
+        category='workflow_progress_stalled', summary=f'{esc_id} wraps {len(members)} progress stalls',
+        level=2, members=[m.id for m in members],
+    )
+    queue.submit(wrapper)
+    return wrapper
+
+
+def _record_progress(rig: _Rig) -> None:
+    rig.emit(EventType.phase_enter, phase='execute')
+    rig.clock.at(1)
+
+
+def _release_slot(rig: _Rig) -> None:
+    del rig.slots[TID]
+
+
+@pytest.mark.asyncio
+class TestL2Wrappers:
+    @pytest.mark.parametrize('clear', [_record_progress, _release_slot], ids=['new-event', 'slot-released'])
+    async def test_a_cleared_alarm_discharges_its_wrapper_after_resolving_itself(self, rig, clear):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [l1] = rig.pending()
+        wrapper = _wrap(rig.queue, 'esc-wrap-1', l1)
+
+        clear(rig)
+        await rig.detector.run_pass()
+
+        discharged = rig.queue.get(wrapper.id)
+        assert discharged.status == 'resolved'
+        assert discharged.resolved_by == PROGRESS_AGE_ROLE
+        resolved = rig.queue.get(l1.id)
+        assert resolved.status == 'resolved'
+        assert resolved.resolved_by == PROGRESS_AGE_ROLE
+
+    async def test_a_shared_wrapper_waits_for_its_last_member_to_clear(self, rig):
+        other = '43'
+        rig.slots[other] = HeldSlot(rig.started_at, rig.slot_task)
+        rig.enter_escalated()
+        assert rig.store is not None
+        rig.store.emit(EventType.phase_enter, task_id=other, phase='escalated', data={})
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [l1] = rig.pending()
+        [other_l1] = rig.pending(f'{PROGRESS_STALL_SENTINEL_PREFIX}{other}')
+        wrapper = _wrap(rig.queue, 'esc-wrap-1', l1, other_l1)
+
+        rig.emit(EventType.phase_enter, phase='execute')
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+
+        assert rig.queue.get(l1.id).status == 'resolved'
+        assert rig.queue.get(other_l1.id).status == 'pending'
+        assert rig.queue.get(wrapper.id).status == 'pending'
+
+        del rig.slots[other]
+        await rig.detector.run_pass()
+
+        assert rig.queue.get(wrapper.id).status == 'resolved'
+
+
 @pytest.mark.asyncio
 class TestFleetPause:
     async def test_nothing_is_filed_during_a_pause_or_until_the_threshold_elapses_after_it(self, rig):
