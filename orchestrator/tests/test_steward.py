@@ -1587,6 +1587,39 @@ class TestStewardTimeoutKillRecovery:
         data = _sole_invocation_end_data(steward.event_store.emit)
         assert data['timed_out'] is False
 
+    async def _invocation_end_data_for(self, steward, mock_config, result) -> dict:
+        mock_config.steward_max_attempts = 2
+        mock_config.timeouts.steward = 900.0
+        esc = _make_escalation(id='esc-42-1')
+        steward.escalation_queue.get.return_value = _make_escalation(
+            id='esc-42-1', status='resolved',
+        )
+        steward.event_store = MagicMock()
+        with patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke:
+            mock_invoke.return_value = result
+            await steward._handle_escalation(esc)
+        return _sole_invocation_end_data(steward.event_store.emit)
+
+    async def test_invocation_end_records_agentic_turns_beside_turns(
+        self, steward, mock_config,
+    ):
+        """The CLI's num_turns and the round-trips --max-turns bounds are
+        distinct quantities, and the row carries both."""
+        data = await self._invocation_end_data_for(
+            steward, mock_config, _make_result(success=True, turns=134, agentic_turns=120),
+        )
+        assert data['turns'] == 134
+        assert data['agentic_turns'] == 120
+
+    async def test_invocation_end_agentic_turns_is_present_when_unknown(
+        self, steward, mock_config,
+    ):
+        data = await self._invocation_end_data_for(
+            steward, mock_config, _make_result(success=True, turns=5, agentic_turns=None),
+        )
+        assert 'agentic_turns' in data, f'expected agentic_turns key PRESENT; got {data!r}'
+        assert data['agentic_turns'] is None
+
 
 # ---------------------------------------------------------------------------
 # Timeout Cap
