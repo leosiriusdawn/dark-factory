@@ -10,6 +10,7 @@ without it (pytest-asyncio STRICT; see test_flake_report.py's module docstring).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import sqlite3
@@ -823,3 +824,77 @@ class TestWontFixAcceptance:
         assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
         assert B in record.summary
         assert fx.tasks.task_calls == ['9002']
+
+
+def _pre_owner_record(
+    queue: EscalationQueue, test_id: str, open_count: int, owner: str, *, dismissed: bool,
+) -> Escalation:
+    """A class-2 record in the production shape the sweep wrote before task 13174 keyed
+    the identity on the owner: the (test, cycle) task id, as files such as
+    esc-flake-ledger-non-convergence-a34a7658183d8ecc-cycle-1-1.json carry it, naming its
+    owner only in the evidence ref.  The task id is spelled here, not derived from
+    flake_health, so the test pins compatibility with records already on disk."""
+    token = hashlib.sha256(test_id.encode()).hexdigest()[:16]
+    task_id = f'flake-ledger-non-convergence-{token}-cycle-{open_count}'
+    record = Escalation(
+        id=queue.make_id(task_id),
+        task_id=task_id,
+        agent_role=HEALTH_ESCALATION_ROLE,
+        severity='critical',
+        level=2,
+        category=NON_CONVERGENCE,
+        summary=f'Flake debt not converging: {test_id} open 4d (cycle {open_count}, backstop 3d)',
+        detail=f'{test_id} has held open flake debt past the backstop. Owner: task {owner}.',
+        evidence=[{
+            'observation': f'{test_id} open 4d > 3d, open_count {open_count}',
+            'measured_at': f'read at {NOW.isoformat()}',
+            'ref': f'owner_task_id={owner}',
+        }],
+    )
+    queue.submit(record)
+    if dismissed:
+        _dismiss(queue, record)
+    return record
+
+
+@pytest.mark.asyncio
+class TestRecordsFiledBeforeOwnerKeying:
+    """A class-2 record filed under the pre-13174 (test, cycle) task id keeps covering
+    the owner its evidence names, and only that owner."""
+
+    async def test_a_dismissed_pre_owner_record_covers_the_owner_it_names(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        _pre_owner_record(fx.queue, A, 1, '9001', dismissed=True)
+
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=1)
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
+        assert fx.tasks.task_calls == []
+
+    async def test_a_pending_pre_owner_record_covers_the_owner_it_names(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        old = _pre_owner_record(fx.queue, A, 1, '9001', dismissed=False)
+
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=1)
+        assert [e.task_id for e in _pending(fx.queue, NON_CONVERGENCE)] == [old.task_id]
+
+    async def test_a_pre_owner_record_for_a_replaced_owner_does_not_cover_the_replacement(
+        self, fx,
+    ):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'cancelled'}
+        _pre_owner_record(fx.queue, A, 1, '9001', dismissed=True)
+        await _accept_as_wont_fix(fx.db_path, A, '9001')
+        assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
+
+        await _recur(fx)
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert report == HealthPassReport(filed=(record.task_id,), deduped=0)
+        assert 'deflake-1' in record.detail
