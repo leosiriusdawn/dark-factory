@@ -332,6 +332,19 @@ commit. Revisit on §11 Q2's trigger: when a rename is observed to hide a recurr
 ledger observes that, so re-run the vanished-id census in task 12682's step-1 commit message when κ
 (3794) decides §11 Q2.)
 
+(Amended 2026-12-07, task 10470.) **A debt task fixed by its dependency.** When the architect of a
+ledger-owned debt task reports a commit a dependency landed, the orchestrator attributes that commit
+through the dependency: it must be reachable from the dependency's live `done_provenance.commit`, and
+touch the dependency's own declarations (its `metadata.files`, or a delivered check it made true)
+(`orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_reported_landing`). The
+patch-id landing check then judges it as it judges any reported commit. Only tasks the ledger owns
+(`flake_ledger.py::debt_test_of`) are offered their dependencies' landings
+(`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._ledger_dependency_landings`), because a
+wrong closure here does not stay silent: the test's next failure re-opens the SAME debt row
+(`open_count`+1), and the drain files the born-at-L2 `regressed_after_resolution`
+(`orchestrator/src/orchestrator/flake_debt_drain.py::_escalate_regressed_after_resolution`). The
+ledger still never writes task status: the done stamp is the orchestrator's.
+
 ### 5.10 Chronic 3-in-20 is retired as a gate, repurposed as severity
 
 The `threshold: 3` / `window: 20` numbers came **verbatim from reify's `run_all.sh`** and were never
