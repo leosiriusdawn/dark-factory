@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
+from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
 from escalation import archive
 from escalation.models import Escalation
@@ -4135,7 +4136,7 @@ class TestEscalationInHand:
             return _make_result()
 
         async def _blocking_watch():
-            await asyncio.sleep(30)
+            await asyncio.Event().wait()
 
         with (
             patch(
@@ -4156,16 +4157,16 @@ class TestEscalationInHand:
     async def test_names_the_record_while_its_invocation_runs(self, steward):
         esc = _make_escalation(id='esc-42-1')
         async with self._gated_loop(steward, [esc]) as (started, release, *_):
-            await asyncio.wait_for(started.wait(), 5)
+            await wait_responsive(started.wait(), label='the gated steward invocation to start')
             assert steward.escalation_in_hand == esc.id
             release.set()
 
     async def test_is_none_once_the_outcome_is_published(self, steward):
         esc = _make_escalation(id='esc-42-1')
         async with self._gated_loop(steward, [esc]) as (started, release, relooked, channel):
-            await asyncio.wait_for(started.wait(), 5)
+            await wait_responsive(started.wait(), label='the gated steward invocation to start')
             release.set()
-            await asyncio.wait_for(relooked.wait(), 5)
+            await wait_responsive(relooked.wait(), label='the steward loop to look for its next record')
             assert channel.get_nowait() == PublishedStewardOutcome(
                 esc.id, StewardResolved(resolution_text='the fix'),
             )
@@ -4180,7 +4181,7 @@ class TestEscalationInHand:
     async def test_stop_mid_invocation_clears_it(self, steward):
         esc = _make_escalation(id='esc-42-1')
         async with self._gated_loop(steward, [esc]) as (started, *_):
-            await asyncio.wait_for(started.wait(), 5)
+            await wait_responsive(started.wait(), label='the gated steward invocation to start')
             assert steward.escalation_in_hand == esc.id
             await steward.stop()
             assert steward.escalation_in_hand is None
