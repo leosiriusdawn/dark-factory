@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import UnionType
 from typing import Protocol
 
+from shared.project_id import normalize_project_id
 from shared.task_statuses import TERMINAL, TaskStatus
 
 from fused_memory.backends.task_backend_types import DependencyFact, TaskFactsRow
@@ -18,6 +20,8 @@ logger = logging.getLogger(__name__)
 __all__ = ['NO_TASK_STORE', 'Lookup', 'TaskFacts', 'TaskFactsReader', 'TaskRef', 'read_task_facts']
 
 NO_TASK_STORE = 'no task store configured'
+
+_REF_TEXT = re.compile(r'(?:(?P<project>[^:\s]+):)?(?P<task_id>[1-9][0-9]*)')
 
 
 @dataclass(frozen=True)
@@ -30,6 +34,19 @@ class TaskRef:
             raise ValueError(f'TaskRef.project_id must be non-empty, got {self.project_id!r}')
         if not self.task_id:
             raise ValueError(f'TaskRef.task_id must be non-empty, got {self.task_id!r}')
+
+    @classmethod
+    def parse(cls, text: str, *, default_project_id: str) -> TaskRef:
+        """A bare positive id names *default_project_id*'s task; '<project>:<id>' names its project's."""
+        match = _REF_TEXT.fullmatch(text)
+        if match is None:
+            raise ValueError(
+                f'task ref {text!r} is neither a bare positive id (42) nor <project>:<id> (reify:42)'
+            )
+        project = match['project']
+        return cls(
+            default_project_id if project is None else normalize_project_id(project), match['task_id'],
+        )
 
 
 class Lookup(StrEnum):
