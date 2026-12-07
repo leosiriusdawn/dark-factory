@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any, Protocol
 
 from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_spec_shared import canonical_json
 
 _PROSE_RUN_KEYS = frozenset({'reason'})
@@ -149,6 +150,21 @@ class PerTestTally:
 
 
 @dataclass(frozen=True)
+class UnitFailure:
+    """How a ran_red unit failed: its leg's failure category and cause hint."""
+
+    category: FailureCategory
+    cause_hint: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'category': str(self.category), 'cause_hint': self.cause_hint}
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> UnitFailure:
+        return cls(category=FailureCategory(d['category']), cause_hint=d['cause_hint'])
+
+
+@dataclass(frozen=True)
 class VerifyUnit:
     """One verified unit and how its verdict was reached; ``key`` is its cache key, when it has one.
 
@@ -156,7 +172,8 @@ class VerifyUnit:
     ``evidence_event_id`` is the replayed green (cache_hit), the green a replay
     would have served (would_hit), or, on ran_red, the green a log-mode replay
     would have wrongly served. ``tests`` is a module test leg's per-test tally,
-    when some of its tests were decided one by one.
+    when some of its tests were decided one by one. ``failure`` is a ran_red
+    unit's own failure signature, when it was recorded.
     """
 
     unit: str
@@ -166,6 +183,13 @@ class VerifyUnit:
     evidence_event_id: int | None = None
     reason: str | None = None
     tests: PerTestTally | None = None
+    failure: UnitFailure | None = None
+
+    def __post_init__(self) -> None:
+        if self.failure is not None and self.outcome is not UnitOutcome.RAN_RED:
+            raise ValueError(
+                f'only a ran_red unit carries a failure: {self.unit} is {self.outcome}',
+            )
 
     @property
     def would_have_leaked(self) -> bool:
@@ -186,16 +210,20 @@ class VerifyUnit:
         }
         if self.tests is not None:
             fields['tests'] = self.tests.to_dict()
+        if self.failure is not None:
+            fields['failure'] = self.failure.to_dict()
         return fields
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> VerifyUnit:
         tests = d.get('tests')
+        failure = d.get('failure')
         return cls(**{
             **d,
             'tier': UnitTier(d['tier']),
             'outcome': UnitOutcome(d['outcome']),
             'tests': None if tests is None else PerTestTally.from_dict(tests),
+            'failure': None if failure is None else UnitFailure.from_dict(failure),
         })
 
 
@@ -250,13 +278,16 @@ def module_unit_ids(module_prefix: str | None, commands: LegCommands) -> tuple[s
     )
 
 
-def module_leg_unit(module_prefix: str | None, leg: str, rc: int) -> VerifyUnit:
-    """The unit for one module leg that ran and exited *rc*."""
+def module_leg_unit(
+    module_prefix: str | None, leg: str, rc: int, failure: UnitFailure | None = None,
+) -> VerifyUnit:
+    """The unit for one module leg that ran and exited *rc*, failing as *failure* said."""
     return VerifyUnit(
         unit=module_leg_name(module_prefix, leg),
         tier=UnitTier.MODULE,
         key=None,
         outcome=UnitOutcome.RAN_GREEN if rc == 0 else UnitOutcome.RAN_RED,
+        failure=failure,
     )
 
 
