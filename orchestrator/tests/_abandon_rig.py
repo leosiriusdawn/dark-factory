@@ -24,12 +24,13 @@ from fastmcp import Client, FastMCP
 from shared.cancel_dispositions import CancelChildrenView
 from shared.testing_cancel_children import PROJECT
 
+from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
 
 __all__ = ['AbandonRig', 'ViewAnswer', 'build_abandon_harness', 'wire_abandon_rig']
 
 
-def build_abandon_harness(config: Any) -> Harness:
+def build_abandon_harness(config: OrchestratorConfig) -> Harness:
     """A Harness built from *config* with its MCP, override, scheduler and briefing parts mocked."""
     with (
         patch('orchestrator.harness.McpLifecycle'),

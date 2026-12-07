@@ -25,7 +25,7 @@ from escalation.models import Escalation
 from shared.cancel_dispositions import CancelChildrenRefusalCode
 from shared.task_statuses import TaskStatus
 from shared.testing_cancel_children import PROJECT, child_row, family_view
-from shared.testing_skill_fences import FencedBlock, fenced_blocks
+from shared.testing_skill_fences import FencedBlock, fenced_blocks, literal_call_kwargs
 
 from orchestrator.harness import Harness
 
@@ -63,20 +63,7 @@ def _example() -> dict[str, Any]:
         f'at lines {[block.first_body_line for block in blocks]}'
     )
     [block] = blocks
-    where = f'{block.heading} (SKILL.md line {block.first_body_line})'
-    call = ast.parse(block.source(), mode='eval').body
-    assert isinstance(call, ast.Call)
-    assert not call.args, f'{where}: positional arguments; every argument must be a keyword'
-    kwargs: dict[str, Any] = {}
-    for keyword in call.keywords:
-        assert keyword.arg is not None, f'{where}: a **mapping splat; every argument must be a literal keyword'
-        ellipses = [n for n in ast.walk(keyword.value) if isinstance(n, ast.Constant) and n.value is Ellipsis]
-        assert not ellipses, f'{where}: {keyword.arg}= contains a bare ... (an Ellipsis, not a placeholder string)'
-        try:
-            kwargs[keyword.arg] = ast.literal_eval(keyword.value)
-        except ValueError as exc:
-            raise AssertionError(f'{where}: {keyword.arg}= is not a literal: {exc}') from exc
-    return kwargs
+    return literal_call_kwargs(block, _CALL_NAME)
 
 
 def _named_ids(example: dict[str, Any]) -> set[int]:
