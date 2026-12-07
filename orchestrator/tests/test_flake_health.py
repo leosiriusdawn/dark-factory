@@ -474,6 +474,18 @@ def _stamp_resolved(db_path: Path, test_id: str) -> None:
         conn.close()
 
 
+def _reassign_at(db_path: Path, test_id: str, owner_assigned_at: str) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            'UPDATE flake_debt SET owner_assigned_at = ? WHERE test_id = ?',
+            (owner_assigned_at, test_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _reopen_as_cycle(db_path: Path, test_id: str, open_count: int) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
@@ -486,14 +498,26 @@ def _reopen_as_cycle(db_path: Path, test_id: str, open_count: int) -> None:
 
 
 async def _recur(fx, cancelled_owner: str = '9001') -> None:
-    """*A* is suppressed again: open_debt replaces the cancelled *cancelled_owner* with a
-    pending deflake-1 in the same cycle, and the next pass is due."""
+    """*A* is suppressed again at the sweep clock's instant: open_debt replaces the
+    cancelled *cancelled_owner* with a pending deflake-1 in the same cycle, claimed at
+    that instant, and the next pass is due."""
     await open_debt(
         fx.db_path, PROJECT, A,
-        task_client=FakeLedgerTaskClient(statuses={cancelled_owner: 'cancelled'}), now=NOW,
+        task_client=FakeLedgerTaskClient(statuses={cancelled_owner: 'cancelled'}),
+        now=fx.clock.now,
     )
     fx.tasks.tasks['deflake-1'] = {'status': 'pending'}
     fx.clock.advance(seconds=901)
+
+
+async def _quiet_until_the_replacement_stalls(fx) -> None:
+    """The pass after a recurrence files nothing for deflake-1 and never reads it: the
+    owner has held the row for one sweep interval, not the backstop age.  Then the clock
+    passes the backstop measured from the recurrence."""
+    assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
+    assert not any('deflake-1' in e.detail for e in _pending(fx.queue, NON_CONVERGENCE))
+    assert 'deflake-1' not in fx.tasks.task_calls
+    fx.clock.advance(days=3, minutes=1)
 
 
 def _dismiss(queue: EscalationQueue, record: Escalation) -> None:
@@ -523,6 +547,9 @@ class TestNonConvergence:
         assert '4d' in record.summary
         for fact in ('3 days', '9001', 'open_count 1', 'offline_lane', 'cleared', 'verify-x'):
             assert fact in record.detail, fact
+        assert f'since its cycle opened at {_days_ago(4)}' in record.detail
+        assert 'age from opened_at' in record.evidence[0]['measured_at']
+        assert 'owner_assigned_at=not recorded' in record.evidence[0]['measured_at']
         assert fx.tasks.task_calls == ['9001']
         assert pending_at_reread == [0]
 
@@ -589,6 +616,22 @@ class TestNonConvergence:
         fx.tasks.tasks['9001'] = {'status': 'pending'}
         fx.tasks.on_call = lambda method: (
             _stamp_resolved(fx.db_path, A) if method == 'get_statuses' else None
+        )
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+
+    async def test_a_row_whose_owner_was_reassigned_after_the_report_read_is_not_escalated(
+        self, fx,
+    ):
+        seed_debt(
+            fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001',
+            owner_assigned_at=_days_ago(4),
+        )
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        fx.tasks.on_call = lambda method: (
+            _reassign_at(fx.db_path, A, NOW.isoformat()) if method == 'get_statuses' else None
         )
 
         await fx.tick(_cfg())
@@ -688,7 +731,7 @@ class TestNonConvergence:
         assert second.task_id != first.task_id
         assert 'open_count 2' in second.detail
 
-    async def test_a_replacement_owner_in_an_alarmed_cycle_files_one_record_then_dedupes(
+    async def test_a_replacement_owner_in_an_alarmed_cycle_files_once_it_stalls_then_dedupes(
         self, fx,
     ):
         seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
@@ -698,16 +741,41 @@ class TestNonConvergence:
         _dismiss(fx.queue, first)
 
         await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
         report = await fx.tick(_cfg())
 
         (second,) = _pending(fx.queue, NON_CONVERGENCE)
         assert report == HealthPassReport(filed=(second.task_id,), deduped=0)
         assert second.task_id != first.task_id
         assert 'deflake-1' in second.detail
+        row = read_debt(fx.db_path, A)
+        assert row is not None and row.owner_assigned_at is not None
+        assert (
+            f'since the ledger assigned owner task deflake-1 at {row.owner_assigned_at}'
+            in second.detail
+        )
+        assert f'cycle opened at {_days_ago(4)}' in second.detail
+        assert 'stalled 3d 0h' in second.summary
+        assert 'age from owner_assigned_at' in second.evidence[0]['measured_at']
+        assert f'owner_assigned_at={row.owner_assigned_at}' in second.evidence[0]['measured_at']
+        assert f'opened_at={_days_ago(4)}' in second.evidence[0]['measured_at']
 
         fx.clock.advance(seconds=901)
         assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=1)
         assert len(_pending(fx.queue, NON_CONVERGENCE)) == 1
+
+    async def test_a_young_owner_in_an_old_cycle_files_nothing(self, fx):
+        seed_debt(
+            fx.db_path, test_id=A, opened_at=_days_ago(10), owner_task_id='9001',
+            owner_assigned_at=_days_ago(1),
+        )
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+
+        report = await fx.tick(_cfg())
+
+        assert report == HealthPassReport(filed=(), deduped=0)
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
+        assert fx.tasks.task_calls == []
 
     async def test_a_dismissed_record_still_covers_its_unchanged_owner(self, fx):
         seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
@@ -755,13 +823,14 @@ class TestWontFixAcceptance:
         assert _pending(fx.queue, NON_CONVERGENCE) == []
         assert fx.tasks.task_calls == []
 
-    async def test_a_recurrence_in_a_cycle_that_never_alarmed_files_naming_the_fresh_owner(
+    async def test_a_recurrence_in_a_cycle_that_never_alarmed_files_for_the_fresh_owner_once_it_stalls(
         self, fx,
     ):
         await self._accepted_cancelled_row(fx)
         assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
 
         await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
         report = await fx.tick(_cfg())
 
         (record,) = _pending(fx.queue, NON_CONVERGENCE)
@@ -769,7 +838,7 @@ class TestWontFixAcceptance:
         assert A in record.summary
         assert 'deflake-1' in record.detail
 
-    async def test_a_recurrence_in_a_cycle_whose_alarm_was_dismissed_files_for_the_fresh_owner(
+    async def test_a_recurrence_in_a_cycle_whose_alarm_was_dismissed_files_for_the_fresh_owner_once_it_stalls(
         self, fx,
     ):
         seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
@@ -780,6 +849,7 @@ class TestWontFixAcceptance:
         await _accept_as_wont_fix(fx.db_path, A, '9001')
 
         await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
         report = await fx.tick(_cfg())
 
         (record,) = _pending(fx.queue, NON_CONVERGENCE)
@@ -893,6 +963,7 @@ class TestRecordsFiledBeforeOwnerKeying:
         assert await fx.tick(_cfg()) == HealthPassReport(filed=(), deduped=0)
 
         await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
         report = await fx.tick(_cfg())
 
         (record,) = _pending(fx.queue, NON_CONVERGENCE)
@@ -908,6 +979,7 @@ class TestRecordsFiledBeforeOwnerKeying:
         await _accept_as_wont_fix(fx.db_path, A, '9001')
 
         await _recur(fx)
+        await _quiet_until_the_replacement_stalls(fx)
         report = await fx.tick(_cfg())
 
         pending = {e.task_id: e for e in _pending(fx.queue, NON_CONVERGENCE)}

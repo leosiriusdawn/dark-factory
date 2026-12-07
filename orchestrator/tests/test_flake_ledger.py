@@ -71,6 +71,7 @@ _DEBT_COLUMNS = [
     'prior_resolved_at',
     'prior_resolving_commit',
     'last_occurrence_at',
+    'owner_assigned_at',
 ]
 
 
@@ -4231,6 +4232,150 @@ class TestReEntryDischargesTheOwner:
 
 
 @pytest.mark.asyncio
+class TestOwnerAssignedAt:
+    """The ledger records WHEN it claimed the current owner (task 13188).  ASYNC-ONLY CLASS.
+
+    The age backstop measures a replacement owner's own tenure from this stamp, so it is
+    written by the same conditional claim that writes the owner, and discharged with it.
+    """
+
+    T0 = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
+    T1 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    T2 = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    TEST_ID = 'tests/test_a.py::test_one'
+
+    async def test_a_first_claim_stamps_the_call_instant(self, tmp_path: Path) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_ledger import open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=FakeLedgerTaskClient(), now=self.T0,
+        )
+
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at) == ('deflake-1', self.T0.isoformat())
+        assert returned is not None
+        assert (returned.owner_task_id, returned.owner_assigned_at) == (
+            'deflake-1', self.T0.isoformat(),
+        )
+
+    async def test_a_replacement_stamps_its_own_instant_and_keeps_the_cycle_age(
+        self, tmp_path: Path,
+    ) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+        from _flake_ledger_seed import seed_debt
+
+        from orchestrator.flake_ledger import ensure_schema, open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(
+            db_path, test_id=self.TEST_ID, opened_at=self.T0.isoformat(),
+            owner_task_id='9001', owner_assigned_at=self.T0.isoformat(),
+        )
+        fake = FakeLedgerTaskClient(statuses={'9001': 'cancelled'})
+
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T1,
+        )
+
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at, stored.opened_at) == (
+            'deflake-1', self.T1.isoformat(), self.T0.isoformat(),
+        )
+        assert returned is not None and returned.owner_assigned_at == self.T1.isoformat()
+
+    async def test_a_repeat_with_a_live_owner_keeps_the_stamp(self, tmp_path: Path) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_ledger import open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        fake = FakeLedgerTaskClient(status_after_submit='pending')
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T0)
+
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T1,
+        )
+
+        assert fake.filed == ['deflake-1']
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at) == ('deflake-1', self.T0.isoformat())
+        assert returned is not None and returned.owner_assigned_at == self.T0.isoformat()
+
+    async def test_a_re_entry_discharges_the_stamp_with_the_owner(self, tmp_path: Path) -> None:
+        from _flake_ledger_seed import seed_debt
+
+        from orchestrator.flake_ledger import ensure_schema, open_debt
+
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(
+            db_path, test_id=self.TEST_ID, opened_at=self.T0.isoformat(),
+            resolved_at=self.T1.isoformat(), owner_task_id='9001',
+            owner_assigned_at=self.T0.isoformat(),
+        )
+
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, now=self.T2)
+
+        (raw,) = _rows(db_path, 'SELECT * FROM flake_debt')
+        assert (raw['owner_task_id'], raw['owner_assigned_at'], raw['open_count']) == (
+            None, None, 2,
+        )
+
+
+class TestOwnerAssignedAtMigration:
+    """A ledger written before task 13188 gains ``owner_assigned_at`` on its next open."""
+
+    TEST_ID = 'tests/test_a.py::test_one'
+    OPENED_AT = '2026-11-28T09:00:00+00:00'
+
+    def _seed_pre_column_ledger(self, db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                'CREATE TABLE flake_debt ('
+                '    test_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, '
+                '    opened_at TEXT NOT NULL, resolved_at TEXT, owner_task_id TEXT, '
+                '    open_count INTEGER NOT NULL DEFAULT 1, prior_resolved_at TEXT, '
+                '    prior_resolving_commit TEXT, last_occurrence_at TEXT NOT NULL)'
+            )
+            conn.execute(
+                'INSERT INTO flake_debt (test_id, project_id, opened_at, owner_task_id, '
+                ' last_occurrence_at) '
+                "VALUES (?, 'dark_factory', ?, '9001', ?)",
+                (self.TEST_ID, self.OPENED_AT, self.OPENED_AT),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_an_older_ledger_gains_the_column_and_reads_it_unrecorded(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator.flake_ledger import ensure_schema, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        self._seed_pre_column_ledger(db_path)
+
+        row = read_debt(db_path, self.TEST_ID)
+
+        assert row is not None
+        assert (row.owner_task_id, row.owner_assigned_at) == ('9001', None)
+        assert _column_names(db_path, 'flake_debt') == _DEBT_COLUMNS
+
+        ensure_schema(db_path)
+        again = read_debt(db_path, self.TEST_ID)
+        assert again == row
+        assert _column_names(db_path, 'flake_debt') == _DEBT_COLUMNS
+
+
+@pytest.mark.asyncio
 class TestRecurrenceOfAnAcceptedRow:
     """A recurrence of a test whose cancelled owner was accepted as won't-fix (task 13113).
     ASYNC-ONLY CLASS.
@@ -5267,9 +5412,11 @@ class TestOpenDebtOwnerClaimIsConditional:
         seen: list[tuple[str, str | None]] = []
         real = fl._write_owner_task_id
 
-        def _recording(db, test_id, owner_task_id, *, expected_owner):
+        def _recording(db, test_id, owner_task_id, *, expected_owner, assigned_at):
             seen.append((owner_task_id, expected_owner))
-            return real(db, test_id, owner_task_id, expected_owner=expected_owner)
+            return real(
+                db, test_id, owner_task_id, expected_owner=expected_owner, assigned_at=assigned_at,
+            )
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(fl, '_write_owner_task_id', _recording)

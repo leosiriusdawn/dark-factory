@@ -53,6 +53,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 
@@ -236,6 +237,49 @@ def is_over_age(age: timedelta | None, age_days: int) -> bool:
     return age is not None and age > timedelta(days=age_days)
 
 
+class BackstopAnchor(StrEnum):
+    """The ``flake_debt`` column a row's backstop age is measured from."""
+
+    OWNER_ASSIGNED_AT = 'owner_assigned_at'
+    OPENED_AT = 'opened_at'
+
+
+@dataclass(frozen=True)
+class BackstopSince:
+    """Where a row's backstop age starts: the column, and the stamp it holds."""
+
+    anchor: BackstopAnchor
+    stamp: str
+
+
+def backstop_since(debt: DebtRow) -> BackstopSince:
+    """The stamp the §5.6 class-2 age of *debt* is measured from.
+
+    ``owner_assigned_at`` when the ledger recorded the claim, else the cycle's
+    ``opened_at`` (an unowned row, or an owner claimed before the column existed).  A
+    replacement owner in an old cycle is therefore judged on its own tenure, not the
+    cycle's: plans/flake-ledger-prd.md §5.9.
+    """
+    if debt.owner_assigned_at is None:
+        return BackstopSince(BackstopAnchor.OPENED_AT, debt.opened_at)
+    return BackstopSince(BackstopAnchor.OWNER_ASSIGNED_AT, debt.owner_assigned_at)
+
+
+_AGE_STAMP = (
+    f'{BackstopAnchor.OWNER_ASSIGNED_AT}, or {BackstopAnchor.OPENED_AT} when no owner '
+    'assignment is recorded'
+)
+
+
+def backstop_age(debt: DebtRow, now: datetime) -> timedelta | None:
+    """How long *debt*'s CURRENT owner has held the row, from :func:`backstop_since`.
+
+    ``None`` when that stamp will not parse (:func:`_parse_stamp`).
+    """
+    since = _parse_stamp(backstop_since(debt).stamp)
+    return None if since is None else now - since
+
+
 # --- §5.6 class 1: the gate has gone blind ----------------------------------
 
 
@@ -395,9 +439,11 @@ def compute_non_convergence(
     counted separately (``owner_done_tests`` / ``owner_closed_tests``) because the
     remedies differ.
 
-    An unparseable ``opened_at`` is counted in its own bucket and contributes to neither
-    ``over_age_tests`` nor ``oldest_age``, so a row whose clock cannot be read is
-    visibly unknown rather than silently brand-new.
+    Every age here is :func:`backstop_age`.  A row whose backstop stamp will not parse is
+    counted in its own bucket (``unparseable_opened_at``, named for the stamp it read
+    before task 13188) and contributes to neither ``over_age_tests`` nor ``oldest_age``,
+    so a row whose clock cannot be read is visibly unknown rather than silently
+    brand-new.
 
     *accepted* names the rows whose won't-fix acceptance holds (:func:`is_accepted`).
     They count as ``accepted_tests`` and stay in the open, recurrent and unowned counts,
@@ -418,11 +464,10 @@ def compute_non_convergence(
         if row.owner_task_id is None:
             unowned += 1
     for row in counted:
-        opened = _parse_stamp(row.opened_at)
-        if opened is None:
+        age = backstop_age(row, now)
+        if age is None:
             unparseable += 1
             continue
-        age = now - opened
         if age < timedelta(0):
             future_dated += 1
         # Shared with the renderer's per-row marker, so the count and the marked rows
@@ -668,10 +713,11 @@ def build_chains(
 
 @dataclass(frozen=True)
 class DebtReportRow:
-    """One open debt row plus its computed age (``None`` when ``opened_at`` won't parse),
-    and, when its test has items on the due list, the oldest item's ``enqueued_at``: the
-    owner filing is pending, not missing.  *acceptance* is the won't-fix acceptance
-    recorded for this cycle and owner, if any; :func:`is_accepted` says whether it holds."""
+    """One open debt row plus its :func:`backstop_age` (``None`` when its stamp won't
+    parse), and, when its test has items on the due list, the oldest item's
+    ``enqueued_at``: the owner filing is pending, not missing.  *acceptance* is the
+    won't-fix acceptance recorded for this cycle and owner, if any; :func:`is_accepted`
+    says whether it holds."""
 
     debt: DebtRow
     age: timedelta | None
@@ -961,7 +1007,7 @@ def build_report(
     open_debt = [
         DebtReportRow(
             debt=row,
-            age=(now - opened) if (opened := _parse_stamp(row.opened_at)) is not None else None,
+            age=backstop_age(row, now),
             pending_since=pending_since.get(row.test_id),
             acceptance=acceptance_of.get(row.test_id),
         )
@@ -1315,15 +1361,16 @@ def render_report(report: FlakeLedgerReport) -> str:
     )
     if nc.unparseable_opened_at:
         lines.append(
-            f'      WARNING: {nc.unparseable_opened_at} row(s) have an unreadable '
-            'opened_at and are excluded from the age figures above'
+            f'      WARNING: {nc.unparseable_opened_at} row(s) have an unreadable age '
+            f'stamp ({_AGE_STAMP}) and are excluded from the age figures above'
         )
     if nc.future_dated:
         # Not cosmetic: a future-dated row can never trip the age backstop, so its debt
         # is invisible to the one trigger that would otherwise catch it eventually.
         lines.append(
-            f'      WARNING: {nc.future_dated} row(s) are FUTURE-DATED (opened_at is '
-            'ahead of now — clock skew) and can never reach the age backstop'
+            f'      WARNING: {nc.future_dated} row(s) are FUTURE-DATED (their age stamp, '
+            f'{_AGE_STAMP}, is ahead of now — clock skew) and can never reach the age '
+            'backstop'
         )
     lines += _owner_liveness_lines(report)
 

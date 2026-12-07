@@ -202,9 +202,14 @@ CREATE TABLE IF NOT EXISTS flake_debt (         -- ONE row per test; the set the
     open_count              INTEGER NOT NULL DEFAULT 1,
     prior_resolved_at       TEXT,               -- previous cycle — feeds the recurrence trigger
     prior_resolving_commit  TEXT,               -- cited verbatim in the regressed_after_resolution L2
-    last_occurrence_at      TEXT NOT NULL
+    last_occurrence_at      TEXT NOT NULL,
+    owner_assigned_at       TEXT                -- LEDGER-OWNED: when the current owner was claimed; NULL if unowned or claimed before this column existed
 );
 ```
+
+(Amended 2026-12-07, task 13188.) `owner_assigned_at` is the one column added past the original
+schema. It is appended last, and `orchestrator/src/orchestrator/flake_ledger.py::_open` adds it to an
+older ledger on its next open. A row whose owner was claimed before the column existed reads NULL.
 
 **Debt opens on first suppression.** Re-entry after a resolution **updates** the single row
 (`open_count += 1`, prior-cycle fields carried forward) rather than inserting a second — which is what
@@ -216,6 +221,8 @@ Non-negotiable and load-bearing: `.taskmaster/tasks/tasks.db` has **no `created_
 `planning_mode=True` bypasses the curator ticket store entirely (`task_interceptor.py:2611`) — so the
 task store cannot answer "how long has this debt been open?" for exactly the tasks this subsystem
 files. `opened_at` / `resolved_at` are ledger-owned or the age backstop has no clock.
+`owner_assigned_at` is ledger-owned for the same reason: the task store cannot say when an owner took
+the row, and the age backstop measures an owner's tenure from it (§5.9; amended 2026-12-07, task 13188).
 
 ### 5.5 Record the observation, not the remedy
 
@@ -244,7 +251,7 @@ classes, nothing else:
 | Class | Predicate | Why it exists |
 |---|---|---|
 | **1 — gate blind** | `unconfirmable` rate over a window exceeds threshold (with a minimum-observations floor) | The safety net itself is broken. This is exactly what went undetected: 6 unconfirmable lines sat at INFO for a month while the gate suppressed nothing, ever. |
-| **2 — non-convergence** | **(a) RECURRENCE, primary:** a test re-enters debt after a resolution. **(b) AGE, backstop:** debt open > T. | Fixing flakes is expected; *failing to fix them* is the pathology. |
+| **2 — non-convergence** | **(a) RECURRENCE, primary:** a test re-enters debt after a resolution. **(b) AGE, backstop:** debt open > T, measured as the current owner's tenure (§5.9, amended by task 13188). | Fixing flakes is expected; *failing to fix them* is the pathology. |
 | **3 — systemic** | suppression-rate spike across many **distinct** tests within a short window, correlated with `shared.psi` saturation | The host is sick, not the suite. Distinct-test count is the discriminator: one test suppressing repeatedly is class 2; six tests suppressing at once is class 3. **PSI, not load average.** |
 
 **Why recurrence is primary.** It makes resolution cheap and trusting — no expensive proof-of-fix gate
@@ -362,9 +369,14 @@ acceptance stops covering the row and the row is a backstop candidate again. (Am
 task 13174, Leo's ruling on esc-13142-2, option B.) The backstop files one record per cycle and owner
 (`orchestrator/src/orchestrator/flake_health.py::non_convergence_sentinel`, keyed on `test_id`,
 `open_count` and `owner_task_id`). A record filed for that cycle and owner, whether pending, resolved
-or dismissed, still covers it. The row keeps its cycle's age (`opened_at`), so a replacement owner in an
-over-age cycle is reported at the next pass, naming it, even when the cycle alarmed before. That
-includes the ten rows accepted after their 2026-12-07 dismissals (task 13133). A record filed before
+or dismissed, still covers it. (Amended 2026-12-07, task 13188, under the same option-B ruling: a
+stalled replacement owner should re-alarm inside a cycle that already alarmed.) The backstop measures
+the current owner's tenure, from `flake_debt.owner_assigned_at`
+(`orchestrator/src/orchestrator/flake_report.py::backstop_since`), or from `opened_at` for a row with
+no recorded assignment (unowned, or claimed before the column existed). So a replacement owner is
+reported only once it has itself held the row past the backstop age, naming it, even when the cycle
+alarmed before. That includes the ten rows accepted after their 2026-12-07 dismissals (task 13133).
+T's basis in §5.6, measured de-flake cycle time, is a per-owner duration. A record filed before
 the owner keying covers only the owner its evidence names
 (`orchestrator/src/orchestrator/flake_health.py::_pre_owner_cover`). That cover can be deleted once
 no open `flake_debt` row still has the test, cycle and owner of a record filed before task 13174. A cancelled owner with no
