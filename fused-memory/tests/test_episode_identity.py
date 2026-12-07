@@ -210,6 +210,42 @@ class TestEpisodeWriteResult:
     def test_an_episode_property_that_raises_gives_none(self):
         assert EpisodeWriteResult.from_graphiti(_RaisingEpisode()).episode_uuid is None
 
+    def test_minted_edges_are_exactly_those_this_episode_extracted(self):
+        minted_first = MockEdge(fact='a', uuid='e-1', episodes=['ep-1'])
+        dedupe_hit = MockEdge(fact='b', uuid='e-2', episodes=['ep-old', 'ep-1'])
+        invalidated = MockEdge(
+            fact='c', uuid='e-3', episodes=['ep-old'], invalid_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        no_episodes = MockEdge(fact='d', uuid='e-4', episodes=[])
+        minted_last = MockEdge(fact='e', uuid='e-5', episodes=['ep-1'])
+
+        write = EpisodeWriteResult.from_graphiti(MockAddEpisodeResult(
+            edges=[minted_first, dedupe_hit, invalidated, no_episodes, minted_last],
+            episode=SimpleNamespace(uuid='ep-1'),
+        ))
+
+        assert write.minted_edges == (minted_first, minted_last)
+
+    def test_no_edge_is_minted_when_the_result_names_no_episode(self):
+        write = EpisodeWriteResult.from_graphiti(MockAddEpisodeResult(
+            edges=[MockEdge(fact='a', uuid='e-1', episodes=['ep-1'])],
+            episode=SimpleNamespace(uuid=None),
+        ))
+
+        assert write.minted_edges == ()
+
+    def test_without_edges_is_a_new_value_omitting_those_uuids(self):
+        kept, dropped = MockEdge(fact='a', uuid='e-keep'), MockEdge(fact='b', uuid='e-drop')
+        node = MockNode(name='Task 1')
+        original = EpisodeWriteResult.from_graphiti(MockAddEpisodeResult(
+            edges=[kept, dropped], nodes=[node], episode=SimpleNamespace(uuid='ep-1'),
+        ))
+
+        trimmed = original.without_edges({'e-drop'})
+
+        assert trimmed == EpisodeWriteResult(episode_uuid='ep-1', edges=(kept,), nodes=(node,))
+        assert original.edges == (kept, dropped)
+
 
 class TestIdentityCounts:
     """The reconciler's process-lifetime counters, read as a frozen snapshot."""
