@@ -42,6 +42,7 @@ from _gate_fixtures import (
 )
 from _xdist_crash_fixtures import XDIST_IN_FLIGHT_NODEID, XDIST_SESSION_ABORTED_OUTPUT
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
@@ -903,11 +904,12 @@ def _window_seen_by_the_hosts_orchestrator(remote_cmd: str, tmp_path: Path) -> s
     stub = bin_dir / 'orchestrator'
     stub.write_text(f'#!/bin/sh\nprintf %s "${{{_WATCHDOG_VARIABLE}-unset}}"\n')
     stub.chmod(0o755)
-    completed = subprocess.run(
+    completed = run_on_own_time(
         ['bash', '-c', remote_cmd],
+        budget=30,
         env={'PATH': f'{bin_dir}:' + os.environ['PATH']},
-        capture_output=True, text=True, timeout=30, check=True,
     )
+    assert completed.returncode == 0, completed.stderr
     return completed.stdout
 
 
