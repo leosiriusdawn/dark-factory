@@ -260,13 +260,15 @@ deletes `CHERRY_PICK_HEAD` and `REVERT_HEAD` only when nothing is left to
 conclude: no `rebase-merge`, `rebase-apply` or `sequencer` dir in the
 per-worktree git dir, and `git diff-index --cached --quiet HEAD --` exits 0.
 A genuinely stopped pick always has unmerged entries, a staged resolution or
-one of those dirs. A conflicted single cherry-pick creates no `sequencer`
+one of those dirs, except a pick that stopped as empty, where clearing equals
+`git cherry-pick --skip`. A conflicted single cherry-pick creates no `sequencer`
 dir, so the index condition is what keeps its marker. Deletion is
 `git update-ref --no-deref -d <marker> <oid>`, a compare-and-swap in git's
-own ref API. The unsandboxed orchestrator runs it before and after every
-sandboxed invocation, from
-`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke`, and logs
-each clear as event `stale_pick_markers_cleared`. Inside a session, nothing
+own ref API. The unsandboxed orchestrator runs it before every sandboxed
+invocation, and after each one that returns, from
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke`. It logs
+each clear as event `stale_pick_markers_cleared`, and a clear that git
+refused as a warning with event `stale_pick_markers_clear_refused`. Inside a session, nothing
 outside the agent can reach the marker, so the agent guidance in
 `orchestrator/src/orchestrator/agents/sandbox_git_guidance.py::SANDBOX_PICK_MARKER_GUIDANCE`
 tells it how to recognise a stale marker and remove it. `roles.py` splices
