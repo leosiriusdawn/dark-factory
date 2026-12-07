@@ -1,4 +1,5 @@
-"""Owner-liveness corroboration of ι's flake-ledger report (task 5875).
+"""Owner-liveness corroboration of ι's flake-ledger report (task 5875), and how it shows a
+won't-fix acceptance of a cancelled owner's row (task 13113).
 
 A stored ``owner_task_id`` is a snapshot.  These tests pin how the report reads each open
 row's owner live, counts a DONE or a cancelled/gone owner as a §5.9 breach, and says so
@@ -19,9 +20,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _flake_ledger_fakes import FakeLedgerTaskClient
+from _flake_ledger_seed import seed_debt
 from shared.task_statuses import OwnerLiveness
 
-from orchestrator.flake_ledger import DebtRow, DueSummary
+from orchestrator.flake_debt_acceptance import DebtAcceptance, accept_debt
+from orchestrator.flake_ledger import DebtRow, DueSummary, ensure_schema
 from orchestrator.flake_report import (
     DebtReportRow,
     FlakeLedgerReport,
@@ -32,6 +36,7 @@ from orchestrator.flake_report import (
     compute_non_convergence,
     compute_systemic,
     corroborate_owners,
+    is_accepted,
     render_report,
 )
 
@@ -356,3 +361,142 @@ class TestOwnerLivenessRendering:
         rendered = render_report(report)
         assert 'NO LEDGER' in rendered, rendered
         assert 'owner liveness' not in rendered, rendered
+
+
+_RULING = 'Leo 2026-11-11 amendment to Ruling (iii)'
+_ACCEPTED = _row('t/accepted', '9291', opened_at='2026-11-01T12:00:00+00:00', open_count=2)
+_PLAIN = _row('t/plain', '105')
+_LIVE = {'9291': 'cancelled', '105': 'pending'}
+
+
+def _acceptance(row: DebtRow) -> DebtAcceptance:
+    assert row.owner_task_id is not None
+    return DebtAcceptance(
+        test_id=row.test_id,
+        open_count=row.open_count,
+        owner_task_id=row.owner_task_id,
+        ruling=_RULING,
+        accepted_at='2026-11-15T09:00:00+00:00',
+    )
+
+
+def _accepting(report: FlakeLedgerReport, *accepted: DebtRow) -> FlakeLedgerReport:
+    """*report* with an acceptance for its cycle and owner attached to each *accepted* row."""
+    by_test = {row.test_id: _acceptance(row) for row in accepted}
+    return replace(report, open_debt=[
+        replace(r, acceptance=by_test.get(r.debt.test_id)) for r in report.open_debt
+    ])
+
+
+def _non_convergence_line(rendered: str) -> str:
+    (line,) = [ln for ln in rendered.splitlines() if ln.strip().startswith('open=')]
+    return line
+
+
+class TestAcceptedRows:
+    """A won't-fix acceptance retires a cancelled owner's row from the breach marker, the
+    OVER-AGE marker and the age and owner counts, but only while the owner reads
+    cancelled or gone in a live read."""
+
+    @staticmethod
+    def _rendered(
+        answer: Mapping[str, str] | Exception | None, *, accept: bool = True,
+    ) -> tuple[FlakeLedgerReport, str]:
+        report = _report([_ACCEPTED, _PLAIN])
+        if accept:
+            report = _accepting(report, _ACCEPTED)
+        if answer is not None:
+            reader = (_Reader(raises=answer) if isinstance(answer, Exception)
+                      else _Reader((answer, None)))
+            report = asyncio.run(corroborate_owners(report, reader))
+        return report, render_report(report)
+
+    def test_an_accepted_row_is_shown_accepted_and_left_out_of_the_counts(self):
+        report, rendered = self._rendered(_LIVE)
+
+        assert is_accepted(report.open_debt[0], report.owner_read)
+        line = _row_line(rendered, 't/accepted')
+        assert 'ACCEPTED' in line and _RULING in line, line
+        assert 'OWNER CANCELLED OR GONE' not in line and ' OVER-AGE' not in line, line
+        counts = _non_convergence_line(rendered)
+        for count in ('over_age=0', 'owner_closed=0', 'accepted=1'):
+            assert count in counts, counts
+        assert not [ln for ln in rendered.splitlines() if 'cancelled or deleted task' in ln]
+
+    def test_without_an_acceptance_the_row_is_a_breach_as_before(self):
+        report, rendered = self._rendered(_LIVE, accept=False)
+
+        assert not is_accepted(report.open_debt[0], report.owner_read)
+        line = _row_line(rendered, 't/accepted')
+        assert _CLOSED_MARKER in line and line.endswith(' OVER-AGE'), line
+        counts = _non_convergence_line(rendered)
+        for count in ('over_age=1', 'owner_closed=1', 'accepted=0'):
+            assert count in counts, counts
+
+    @pytest.mark.parametrize(
+        ('answer', 'accepted_count'),
+        [({'9291': 'pending', '105': 'pending'}, 'accepted=0'),
+         (None, 'accepted=n/a'),
+         (RuntimeError('fm down'), 'accepted=n/a')],
+        ids=['owner_un_cancelled', 'owners_not_read', 'owner_read_failed'],
+    )
+    def test_an_acceptance_is_not_honoured_without_a_closed_owner_read_live(
+        self, answer, accepted_count,
+    ):
+        report, rendered = self._rendered(answer)
+
+        row = report.open_debt[0]
+        assert row.acceptance is not None
+        assert not is_accepted(row, report.owner_read)
+        assert rendered == self._rendered(answer, accept=False)[1]
+        line = _row_line(rendered, 't/accepted')
+        assert 'ACCEPTED' not in line and line.endswith(' OVER-AGE'), line
+        counts = _non_convergence_line(rendered)
+        assert 'over_age=1' in counts and accepted_count in counts, counts
+
+    def test_the_counter_leaves_an_accepted_row_out_of_the_age_and_owner_counts(self):
+        nc = compute_non_convergence(
+            [_ACCEPTED, _PLAIN], NOW, age_days=5, owner_statuses=OwnerStatuses(_LIVE),
+            accepted={'t/accepted'},
+        )
+
+        assert nc.accepted_tests == 1
+        assert (nc.over_age_tests, nc.owner_closed_tests) == (0, 0)
+        assert nc.oldest_age == NOW - datetime.fromisoformat(_PLAIN.opened_at)
+        assert (nc.open_tests, nc.recurrent_tests, nc.unowned_tests) == (2, 1, 0)
+
+    def test_accepted_ids_change_nothing_when_the_owners_were_not_read(self):
+        nc = compute_non_convergence([_ACCEPTED, _PLAIN], NOW, age_days=5, accepted={'t/accepted'})
+
+        assert nc.accepted_tests is None
+        assert nc == compute_non_convergence([_ACCEPTED, _PLAIN], NOW, age_days=5)
+
+
+@pytest.mark.asyncio
+class TestAcceptedRowsAsync:
+    async def test_build_report_attaches_the_covering_acceptance(self, tmp_path: Path):
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        for row in (_ACCEPTED, _PLAIN):
+            seed_debt(db_path, test_id=row.test_id, opened_at=row.opened_at,
+                      owner_task_id=row.owner_task_id, open_count=row.open_count)
+        accepted = await accept_debt(
+            db_path, _ACCEPTED.test_id, ruling=_RULING,
+            task_client=FakeLedgerTaskClient(statuses={'9291': 'cancelled'}), now=NOW,
+        )
+        assert isinstance(accepted, DebtAcceptance)
+
+        report = build_report(db_path, now=NOW)
+
+        assert {r.debt.test_id: r.acceptance for r in report.open_debt} == {
+            't/accepted': accepted, 't/plain': None,
+        }
+
+    async def test_corroborating_counts_the_accepted_row(self):
+        report = _accepting(_report([_ACCEPTED, _PLAIN]), _ACCEPTED)
+
+        out = await corroborate_owners(report, _Reader((_LIVE, None)))
+
+        assert out.non_convergence.accepted_tests == 1
+        assert out.non_convergence.owner_closed_tests == 0
+        assert out.non_convergence.over_age_tests == 0
