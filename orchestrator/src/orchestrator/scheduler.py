@@ -12,6 +12,7 @@ import re
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -4445,47 +4446,44 @@ class Scheduler:
         self._eligibility.forget(gone)
         self._watchdog_state.forget(gone)
 
-    async def _drop_finished_first_eligible(self, ctx: TickContext) -> None:
-        """One status read for the stamped tasks this tick's active fetch left out.
+    async def _terminal_among_absent(
+        self, tracked: AbstractSet[str], ctx: TickContext,
+    ) -> dict[str, str] | None:
+        """One status read for the *tracked* ids this tick's active fetch left out.
 
-        A stamp is dropped only on a ``done`` or ``cancelled`` answer; a failed
-        read, a missing answer or any other status keeps it.
+        Returns the ``done`` / ``cancelled`` answers by id.  A missing answer or
+        any other status is not in the result, so tracked state ends only on a
+        live terminal read, never on absence.  ``None`` means the read failed
+        (warned); callers keep their state until the next tick.
         """
-        absent = sorted(self._eligibility.first_eligible_ids() - ctx.tasks_by_id.keys())
+        absent = sorted(tracked - ctx.tasks_by_id.keys())
         if not absent:
-            return
+            return {}
         statuses, err = await self.get_statuses(absent)
         if err is not None:
             logger.warning(
-                'first_eligible cleanup: status read for %d stamped task(s) failed '
-                '(%s); keeping their stamps until the next tick', len(absent), err,
+                'stale sweep: status read for %d tracked task(s) absent from the '
+                'active fetch failed (%s); keeping their state until the next tick',
+                len(absent), err,
             )
-            return
-        self._eligibility.drop_first_eligible(
-            [tid for tid in absent if statuses.get(tid) in TERMINAL_STATUSES],
-        )
+            return None
+        return {tid: statuses[tid] for tid in absent if statuses.get(tid) in TERMINAL_STATUSES}
 
-    async def _end_finished_storm_escapes(self, ctx: TickContext) -> None:
-        """One status read for the escaped tasks this tick's active fetch left out.
+    async def _end_finished_tracked_state(self, ctx: TickContext) -> None:
+        """Drop the first-eligible stamp and end the storm escape of each task read done or cancelled.
 
-        An escape, with its escalation, ends only on a ``done`` or
-        ``cancelled`` answer; a failed read, a missing answer or any other
-        status keeps it, because the escalation is an escalating streak's.
+        Ending a storm escape also resolves its escalation.
         """
-        absent = sorted(self._storm_escapes.escaped_tasks - ctx.tasks_by_id.keys())
-        if not absent:
+        stamped = self._eligibility.first_eligible_ids()
+        escaped = self._storm_escapes.escaped_tasks
+        finished = await self._terminal_among_absent(stamped | escaped, ctx)
+        if not finished:
             return
-        statuses, err = await self.get_statuses(absent)
-        if err is not None:
-            logger.warning(
-                'storm escape cleanup: status read for %d escaped task(s) failed '
-                '(%s); keeping their escapes until the next tick', len(absent), err,
+        self._eligibility.drop_first_eligible(sorted(stamped & finished.keys()))
+        for tid in sorted(escaped & finished.keys()):
+            self._storm_escapes.forget(
+                tid, f'Task {tid} is {finished[tid]}, which ends its storm escape.',
             )
-            return
-        for tid in absent:
-            status = statuses.get(tid)
-            if status in TERMINAL_STATUSES:
-                self._storm_escapes.forget(tid, f'Task {tid} is {status}, which ends its storm escape.')
 
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
@@ -6639,8 +6637,7 @@ class Scheduler:
                 stale_ids.add(tid_str)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
-        await self._drop_finished_first_eligible(ctx)
-        await self._end_finished_storm_escapes(ctx)
+        await self._end_finished_tracked_state(ctx)
         starvation_non_eligible = {
             tid for tid in self._starvation_escalated
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE
