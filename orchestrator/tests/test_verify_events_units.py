@@ -27,7 +27,9 @@ from orchestrator.git_ops import GitOps
 from orchestrator.verify import VerifyResult, run_scoped_verification, run_verification
 from orchestrator.verify_admission_record import AdmissionLeg
 from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_evidence import (
+    UnitFailure,
     UnitOutcome,
     UnitTier,
     VerifyUnit,
@@ -250,6 +252,67 @@ class TestUnitVocabulary:
         fields = verify_evidence.verify_event_fields(_result(units=units))
 
         assert [unit['reason'] for unit in fields['units']] == ['hit', None]
+
+
+_TYPE_FAILURE = UnitFailure(
+    category=FailureCategory.TYPE_ERROR, cause_hint='1 error, 0 warnings, 0 informations',
+)
+
+
+class TestUnitFailure:
+    def test_a_red_unit_failure_round_trips_the_verify_result_codec(self):
+        unit = dataclasses.replace(_module_unit('alpha', 'type', UnitOutcome.RAN_RED), failure=_TYPE_FAILURE)
+
+        rebuilt = result_from_dict(json.loads(json.dumps(result_to_dict(_result(units=(unit,))))))
+
+        assert rebuilt.units == (unit,)
+        (rebuilt_unit,) = rebuilt.units
+        assert rebuilt_unit.failure is not None
+        assert isinstance(rebuilt_unit.failure.category, FailureCategory)
+
+    def test_a_wire_unit_from_an_older_remote_rebuilds_without_a_failure(self):
+        wire = result_to_dict(_result())
+        wire['units'] = [{
+            'unit': 'module:alpha:type', 'tier': 'module', 'key': None,
+            'outcome': 'ran_red', 'evidence_event_id': None,
+        }]
+
+        units = result_from_dict(wire).units
+
+        assert units is not None
+        (unit,) = units
+        assert unit.failure is None
+
+    def test_only_a_ran_red_unit_carries_a_failure(self):
+        with pytest.raises(ValueError, match=r'module:alpha:type.*ran_green'):
+            VerifyUnit(
+                unit='module:alpha:type', tier=UnitTier.MODULE, key=None,
+                outcome=UnitOutcome.RAN_GREEN, failure=_TYPE_FAILURE,
+            )
+
+    def test_an_unknown_failure_category_is_refused_by_name(self):
+        wire = result_to_dict(_result())
+        wire['units'] = [{
+            'unit': 'module:alpha:type', 'tier': 'module', 'key': None,
+            'outcome': 'ran_red', 'evidence_event_id': None,
+            'failure': {'category': 'bogus_category', 'cause_hint': ''},
+        }]
+
+        with pytest.raises(ValueError, match='bogus_category'):
+            result_from_dict(wire)
+
+    def test_a_unit_without_a_failure_has_no_failure_field(self):
+        assert 'failure' not in _module_unit('alpha', 'type', UnitOutcome.RAN_RED).to_dict()
+
+    def test_a_unit_with_a_failure_wires_its_category_and_hint(self):
+        unit = dataclasses.replace(_module_unit('alpha', 'type', UnitOutcome.RAN_RED), failure=_TYPE_FAILURE)
+
+        assert unit.to_dict()['failure'] == {
+            'category': 'type_error', 'cause_hint': '1 error, 0 warnings, 0 informations',
+        }
+
+    def test_a_module_leg_unit_carries_the_failure_it_is_given(self):
+        assert module_leg_unit('scripts', 'type', 1, failure=_TYPE_FAILURE).failure == _TYPE_FAILURE
 
 
 def _tally(**overrides: Any) -> verify_evidence.PerTestTally:
