@@ -45,6 +45,7 @@ async def _report(
         delivered_checks=delivered_checks or [],
         delivered_checks_enabled=True,
         review_parent_branch=review_parent_branch,
+        dependency_landings=(),
     )
 
 

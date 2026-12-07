@@ -8540,6 +8540,7 @@ class TaskWorkflow:
             review_parent_branch=(
                 None if parent is None else f'{self.config.git.branch_prefix}{parent}'
             ),
+            dependency_landings=(),
         )
         if not verdict.accepted or verdict.evidence_sha is None:
             return await self._hold_unattributed_already_done(

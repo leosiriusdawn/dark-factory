@@ -2737,6 +2737,7 @@ class TestValidateReportedLanding:
             delivered_checks=delivered_checks,
             delivered_checks_enabled=delivered_checks_enabled,
             review_parent_branch=None,
+            dependency_landings=(),
         )
 
     def _made_true_by_the_commit(self):
@@ -3053,6 +3054,7 @@ class TestReportedClaimEscalation:
             '42', 'task/42',
             reported_sha=self.SHA, declared_files=[], delivered_checks=[],
             delivered_checks_enabled=True, review_parent_branch=None,
+            dependency_landings=(),
         )
 
     def _queue(self, tmp_path):
@@ -3831,6 +3833,7 @@ async def _report_the_capability(git_ops: GitOps, reported_sha: str) -> LandingV
         delivered_checks=[],
         delivered_checks_enabled=True,
         review_parent_branch=None,
+        dependency_landings=(),
     )
 
 
