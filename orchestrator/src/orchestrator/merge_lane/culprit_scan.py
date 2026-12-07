@@ -334,28 +334,44 @@ def _judge(run: TreeRun | None, check: Check) -> _Judgement:
     return _Judgement.UNSURE
 
 
+@dataclass(frozen=True)
+class _MemberRules:
+    """The §6.3 member rules, first match, once the scan's undecided and clearable facts are known."""
+
+    undecided: bool
+    clearable: bool
+
+    def verdict(self, fails: tuple[Check, ...], judged: Mapping[Check, _Judgement]) -> MemberVerdict:
+        if fails:
+            return MemberVerdict.CULPRIT
+        if self.undecided:
+            return MemberVerdict.FALLBACK
+        passes_all = all(j is _Judgement.PASSES for j in judged.values())
+        return MemberVerdict.CLEARED if passes_all and self.clearable else MemberVerdict.RELEASED
+
+
+def _member_rules(
+    scan: ScanInput, classified: _Classified, fails: Mapping[str, tuple[Check, ...]],
+) -> _MemberRules:
+    """Undecided: a check is unresolved or a live check is unexplained; clearable: complete, no control failed."""
+    explained = {c for checks in fails.values() for c in checks}
+    control_failed = bool(classified.of(_Class.MAIN) or classified.of(_Class.AHEAD))
+    return _MemberRules(
+        undecided=bool(classified.of(_Class.UNRESOLVED)) or len(explained) < len(classified.of(_Class.LIVE)),
+        clearable=scan.complete and not control_failed,
+    )
+
+
 def _attributed(
     scan: ScanInput, classified: _Classified, member_runs: Mapping[str, TreeRun | None],
 ) -> ScanVerdict:
     live = classified.of(_Class.LIVE)
     judged = {m: {c: _judge(run, c) for c in live} for m, run in member_runs.items()}
     fails = {m: tuple(c for c in live if j[c] is _Judgement.FAILS) for m, j in judged.items()}
-    explained = {c for checks in fails.values() for c in checks}
-    undecided = bool(classified.of(_Class.UNRESOLVED)) or len(explained) < len(live)
-    control_failed = bool(classified.of(_Class.MAIN) or classified.of(_Class.AHEAD))
-    clearable = scan.complete and not control_failed
-
-    def verdict(member: str) -> MemberVerdict:
-        if fails[member]:
-            return MemberVerdict.CULPRIT
-        if undecided:
-            return MemberVerdict.FALLBACK
-        passes_all = all(j is _Judgement.PASSES for j in judged[member].values())
-        return MemberVerdict.CLEARED if passes_all and clearable else MemberVerdict.RELEASED
-
+    rules = _member_rules(scan, classified, fails)
     return _verdict(
         ScanOutcome.ATTRIBUTED,
-        {m.request_id: verdict(m.request_id) for m in scan.members},
+        {m.request_id: rules.verdict(fails[m.request_id], judged[m.request_id]) for m in scan.members},
         {m: checks for m, checks in fails.items() if checks},
         classified,
     )
