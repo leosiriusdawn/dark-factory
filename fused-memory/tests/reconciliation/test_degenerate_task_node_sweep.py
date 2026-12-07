@@ -11,30 +11,48 @@ Covers:
 - extract_terminal_task_ids: pure helper that reads FilteredTaskTree.done_tasks
   + cancelled_tasks (never active_tasks) and returns deduped str task ids.
 - sweep_degenerate_task_nodes: async helper that finds exact-name "tasks {id}"
-  nodes via GraphitiBackend.find_duplicate_entity_nodes and deletes only the
-  ones with edge_count == 0, best-effort.
+  nodes via MemoryService.find_duplicate_entity_nodes and deletes only the
+  ones with edge_count == 0 through MemoryService.delete_entity, best-effort
+  (task 9203: the journaled, identity-locked service path).
 """
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
+from _falkor_index_live import scratch_graphs
+from _fm_falkor_live import falkor_skipif
+from _fm_helpers import identity_lock_held_by_another_task
+from _graph_access_fake import FakeGraphAccess
 
+from fused_memory.backends.graphiti_client import ActiveEdgesError, NodeNotFoundError
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
     extract_terminal_task_ids,
     sweep_degenerate_task_nodes,
 )
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.services.write_journal import WriteJournal
+
+_PROJECT = 'reify'
 
 
 def _make_memory_service() -> MagicMock:
-    """MagicMock memory_service with an AsyncMock .graphiti (mirrors test_merge_entities.py)."""
+    """A memory_service double whose find/delete surface is AsyncMocks."""
     memory_service = MagicMock()
-    memory_service.graphiti = MagicMock()
-    memory_service.graphiti.find_duplicate_entity_nodes = AsyncMock(return_value=[])
-    memory_service.graphiti.delete_entity_node = AsyncMock()
+    memory_service.find_duplicate_entity_nodes = AsyncMock(return_value=[])
+    memory_service.delete_entity = AsyncMock()
     return memory_service
+
+
+def _stats(**counts: int) -> dict[str, int]:
+    return {
+        'scanned': 0, 'degenerate': 0, 'deleted': 0, 'errors': 0,
+        'lock_busy_skipped': 0, 'refused': 0, **counts,
+    }
 
 
 class TestExtractTerminalTaskIds:
@@ -130,28 +148,28 @@ class TestSweepDegenerateTaskNodesCore:
     async def test_deletes_only_the_degenerate_node_never_the_healthy_one(self):
         """One degenerate (edge_count=0) + one healthy (edge_count=3) node.
 
-        delete_entity_node must be awaited exactly once, for the degenerate
-        node's uuid with group_id=project_id, and never for the healthy node.
+        delete_entity must be awaited exactly once, for the degenerate
+        node's uuid with project_id, and never for the healthy node.
         """
         memory_service = _make_memory_service()
 
-        async def fake_find(name, *, group_id):
+        async def fake_find(name, *, project_id):
             if name == 'tasks 142':
                 return [{'uuid': 'node-142', 'created_at': 100, 'edge_count': 0}]
             if name == 'tasks 148':
                 return [{'uuid': 'node-148', 'created_at': 100, 'edge_count': 3}]
             return []
 
-        memory_service.graphiti.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
+        memory_service.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
 
         stats = await sweep_degenerate_task_nodes(memory_service, 'test_project', ['142', '148'])
 
-        memory_service.graphiti.delete_entity_node.assert_awaited_once_with(
-            'node-142', group_id='test_project',
+        memory_service.delete_entity.assert_awaited_once_with(
+            'node-142', project_id='test_project', _source='reconciliation',
         )
-        deleted_uuids = [c.args[0] for c in memory_service.graphiti.delete_entity_node.await_args_list]
+        deleted_uuids = [c.args[0] for c in memory_service.delete_entity.await_args_list]
         assert 'node-148' not in deleted_uuids, 'A node with edge_count > 0 must never be deleted'
-        assert stats == {'scanned': 2, 'degenerate': 1, 'deleted': 1, 'errors': 0}, (
+        assert stats == _stats(scanned=2, degenerate=1, deleted=1), (
             f'Expected exactly the degenerate node counted+deleted, got stats={stats!r}'
         )
 
@@ -168,29 +186,29 @@ class TestSweepDegenerateTaskNodesBestEffort:
 
     @pytest.mark.asyncio
     async def test_delete_failure_is_swallowed_and_second_delete_still_attempted(self):
-        """delete_entity_node raises for the first degenerate node; the second
+        """delete_entity raises for the first degenerate node; the second
         degenerate node's delete is still attempted; both count as scanned+degenerate,
         but only the successful one counts as deleted, and the failure counts as an error."""
         memory_service = _make_memory_service()
 
-        async def fake_find(name, *, group_id):
+        async def fake_find(name, *, project_id):
             if name == 'tasks 142':
                 return [{'uuid': 'node-142', 'created_at': 100, 'edge_count': 0}]
             if name == 'tasks 144':
                 return [{'uuid': 'node-144', 'created_at': 100, 'edge_count': 0}]
             return []
 
-        memory_service.graphiti.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
-        memory_service.graphiti.delete_entity_node = AsyncMock(
+        memory_service.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
+        memory_service.delete_entity = AsyncMock(
             side_effect=[RuntimeError('lock contention'), None],
         )
 
         stats = await sweep_degenerate_task_nodes(memory_service, 'test_project', ['142', '144'])
 
-        assert memory_service.graphiti.delete_entity_node.await_count == 2, (
+        assert memory_service.delete_entity.await_count == 2, (
             'The second degenerate node must still be attempted after the first delete fails'
         )
-        assert stats == {'scanned': 2, 'degenerate': 2, 'deleted': 1, 'errors': 1}, (
+        assert stats == _stats(scanned=2, degenerate=2, deleted=1, errors=1), (
             f'Expected the failed delete tallied as an error without blocking the second, got {stats!r}'
         )
 
@@ -200,37 +218,37 @@ class TestSweepDegenerateTaskNodesBestEffort:
         task id is still looked up and its degenerate node still deleted."""
         memory_service = _make_memory_service()
 
-        async def fake_find(name, *, group_id):
+        async def fake_find(name, *, project_id):
             if name == 'tasks 142':
                 raise RuntimeError('transient read timeout')
             if name == 'tasks 148':
                 return [{'uuid': 'node-148', 'created_at': 100, 'edge_count': 0}]
             return []
 
-        memory_service.graphiti.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
+        memory_service.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
 
         stats = await sweep_degenerate_task_nodes(memory_service, 'test_project', ['142', '148'])
 
-        assert memory_service.graphiti.find_duplicate_entity_nodes.await_count == 2, (
+        assert memory_service.find_duplicate_entity_nodes.await_count == 2, (
             'Both task ids must be looked up even though the first raised'
         )
-        memory_service.graphiti.delete_entity_node.assert_awaited_once_with(
-            'node-148', group_id='test_project',
+        memory_service.delete_entity.assert_awaited_once_with(
+            'node-148', project_id='test_project', _source='reconciliation',
         )
-        assert stats == {'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 1}, (
+        assert stats == _stats(scanned=1, degenerate=1, deleted=1, errors=1), (
             f'Expected the find failure tallied as an error and the second id still processed, got {stats!r}'
         )
 
     @pytest.mark.asyncio
-    async def test_empty_task_ids_yields_all_zero_stats_with_no_graphiti_calls(self):
-        """Empty task_ids -> all-zero stats; neither graphiti method is awaited."""
+    async def test_empty_task_ids_yields_all_zero_stats_with_no_store_calls(self):
+        """Empty task_ids -> all-zero stats; neither service method is awaited."""
         memory_service = _make_memory_service()
 
         stats = await sweep_degenerate_task_nodes(memory_service, 'test_project', [])
 
-        assert stats == {'scanned': 0, 'degenerate': 0, 'deleted': 0, 'errors': 0}
-        memory_service.graphiti.find_duplicate_entity_nodes.assert_not_awaited()
-        memory_service.graphiti.delete_entity_node.assert_not_awaited()
+        assert stats == _stats()
+        memory_service.find_duplicate_entity_nodes.assert_not_awaited()
+        memory_service.delete_entity.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_matches_and_all_healthy_matches_both_yield_zero_deletions(self):
@@ -238,19 +256,19 @@ class TestSweepDegenerateTaskNodesBestEffort:
         matches both contribute zero degenerate/deleted counts."""
         memory_service = _make_memory_service()
 
-        async def fake_find(name, *, group_id):
+        async def fake_find(name, *, project_id):
             if name == 'tasks 150':
                 return []
             if name == 'tasks 160':
                 return [{'uuid': 'node-160', 'created_at': 100, 'edge_count': 5}]
             return []
 
-        memory_service.graphiti.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
+        memory_service.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
 
         stats = await sweep_degenerate_task_nodes(memory_service, 'test_project', ['150', '160'])
 
-        memory_service.graphiti.delete_entity_node.assert_not_awaited()
-        assert stats == {'scanned': 1, 'degenerate': 0, 'deleted': 0, 'errors': 0}, (
+        memory_service.delete_entity.assert_not_awaited()
+        assert stats == _stats(scanned=1), (
             f'Expected only the healthy node scanned and nothing deleted, got {stats!r}'
         )
 
@@ -261,7 +279,7 @@ class TestSweepDegenerateTaskNodesBestEffort:
         deleted, while the sweep still proceeds to a later, well-formed match."""
         memory_service = _make_memory_service()
 
-        async def fake_find(name, *, group_id):
+        async def fake_find(name, *, project_id):
             if name == 'tasks 142':
                 return [{'uuid': 'node-142-missing-key', 'created_at': 100}]  # no edge_count key
             if name == 'tasks 144':
@@ -270,16 +288,16 @@ class TestSweepDegenerateTaskNodesBestEffort:
                 return [{'uuid': 'node-148', 'created_at': 100, 'edge_count': 0}]
             return []
 
-        memory_service.graphiti.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
+        memory_service.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
 
         stats = await sweep_degenerate_task_nodes(
             memory_service, 'test_project', ['142', '144', '148'],
         )
 
-        memory_service.graphiti.delete_entity_node.assert_awaited_once_with(
-            'node-148', group_id='test_project',
+        memory_service.delete_entity.assert_awaited_once_with(
+            'node-148', project_id='test_project', _source='reconciliation',
         )
-        assert stats == {'scanned': 3, 'degenerate': 1, 'deleted': 1, 'errors': 2}, (
+        assert stats == _stats(scanned=3, degenerate=1, deleted=1, errors=2), (
             'Expected both the missing-key and None edge_count matches tallied as '
             f'errors (never deleted) and the well-formed match still processed, got {stats!r}'
         )
@@ -301,14 +319,14 @@ class TestSweepDegenerateTaskNodesNameTemplates:
         scanned/degenerate/deleted counts aggregate across both."""
         memory_service = _make_memory_service()
 
-        async def fake_find(name, *, group_id):
+        async def fake_find(name, *, project_id):
             if name == 'tasks 142':
                 return [{'uuid': 'node-lower-142', 'created_at': 100, 'edge_count': 0}]
             if name == 'Task 142':
                 return [{'uuid': 'node-title-142', 'created_at': 100, 'edge_count': 0}]
             return []
 
-        memory_service.graphiti.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
+        memory_service.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
 
         stats = await sweep_degenerate_task_nodes(
             memory_service,
@@ -318,16 +336,16 @@ class TestSweepDegenerateTaskNodesNameTemplates:
         )
 
         called_names = [
-            c.args[0] for c in memory_service.graphiti.find_duplicate_entity_nodes.await_args_list
+            c.args[0] for c in memory_service.find_duplicate_entity_nodes.await_args_list
         ]
         assert called_names == ['tasks 142', 'Task 142'], (
             f'Expected both templates queried (in order) for the task id, got {called_names!r}'
         )
-        deleted_uuids = {c.args[0] for c in memory_service.graphiti.delete_entity_node.await_args_list}
+        deleted_uuids = {c.args[0] for c in memory_service.delete_entity.await_args_list}
         assert deleted_uuids == {'node-lower-142', 'node-title-142'}, (
             f'Expected the degenerate node from each template deleted, got {deleted_uuids!r}'
         )
-        assert stats == {'scanned': 2, 'degenerate': 2, 'deleted': 2, 'errors': 0}, (
+        assert stats == _stats(scanned=2, degenerate=2, deleted=2), (
             f'Expected counts aggregated across both templates, got {stats!r}'
         )
 
@@ -338,14 +356,14 @@ class TestSweepDegenerateTaskNodesNameTemplates:
         queried and its degenerate node still deleted."""
         memory_service = _make_memory_service()
 
-        async def fake_find(name, *, group_id):
+        async def fake_find(name, *, project_id):
             if name == 'tasks 148':
                 return []
             if name == 'Task 148':
                 return [{'uuid': 'node-title-148', 'created_at': 100, 'edge_count': 0}]
             return []
 
-        memory_service.graphiti.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
+        memory_service.find_duplicate_entity_nodes = AsyncMock(side_effect=fake_find)
 
         stats = await sweep_degenerate_task_nodes(
             memory_service,
@@ -354,12 +372,152 @@ class TestSweepDegenerateTaskNodesNameTemplates:
             name_templates=('tasks {id}', 'Task {id}'),
         )
 
-        assert memory_service.graphiti.find_duplicate_entity_nodes.await_count == 2, (
+        assert memory_service.find_duplicate_entity_nodes.await_count == 2, (
             'Expected both templates queried even though the first returned no matches'
         )
-        memory_service.graphiti.delete_entity_node.assert_awaited_once_with(
-            'node-title-148', group_id='test_project',
+        memory_service.delete_entity.assert_awaited_once_with(
+            'node-title-148', project_id='test_project', _source='reconciliation',
         )
-        assert stats == {'scanned': 1, 'degenerate': 1, 'deleted': 1, 'errors': 0}, (
+        assert stats == _stats(scanned=1, degenerate=1, deleted=1), (
             f'Expected only the second template contributing counts, got {stats!r}'
         )
+
+
+# --------------------------------------------------------------------------- #
+# sweep_degenerate_task_nodes — refused deletes
+# --------------------------------------------------------------------------- #
+
+
+class TestSweepDegenerateTaskNodesRefused:
+    """delete_entity's own corroboration refusing a node is not an error."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('refusal', [
+        ActiveEdgesError('Entity node-142 has 1 valid active edge(s)'),
+        NodeNotFoundError('Entity node not found: node-142'),
+    ], ids=['active_edges', 'node_not_found'])
+    async def test_a_refused_delete_counts_as_refused_not_error(self, refusal):
+        memory_service = _make_memory_service()
+        memory_service.find_duplicate_entity_nodes = AsyncMock(
+            return_value=[{'uuid': 'node-142', 'created_at': 100, 'edge_count': 0}],
+        )
+        memory_service.delete_entity = AsyncMock(side_effect=refusal)
+
+        stats = await sweep_degenerate_task_nodes(memory_service, 'test_project', ['142'])
+
+        assert stats == _stats(scanned=1, degenerate=1, refused=1)
+
+
+# --------------------------------------------------------------------------- #
+# Through a real MemoryService: journaled and identity-locked (rows 15 / 15b)
+# --------------------------------------------------------------------------- #
+
+
+def _edgeless_graph() -> MagicMock:
+    """A raw graph whose node pre-check finds the node and whose write accepts the delete."""
+    raw = MagicMock()
+    raw.ro_query = AsyncMock(return_value=MagicMock(result_set=[['tasks 42', '']]))
+    raw.query = AsyncMock(return_value=MagicMock(result_set=[]))
+    return raw
+
+
+def _edgeless_backend(make_backend, config, raw):
+    backend = make_backend(config, graph_access=FakeGraphAccess({_PROJECT: raw}))
+    backend.find_duplicate_entity_nodes = AsyncMock(
+        return_value=[{'uuid': 'node-42', 'created_at': 100, 'edge_count': 0}],
+    )
+    backend.get_node_text = AsyncMock(return_value=('tasks 42', ''))
+    backend.get_valid_edges_for_node = AsyncMock(return_value=[])
+    backend.get_connected_entity_uuids = AsyncMock(return_value=[])
+    return backend
+
+
+def _detach_deletes(raw: MagicMock) -> list[str]:
+    return [c.args[0] for c in raw.query.await_args_list if 'DETACH DELETE' in c.args[0]]
+
+
+@pytest_asyncio.fixture
+async def journal(tmp_path):
+    j = WriteJournal(tmp_path / 'wj_degenerate_sweep')
+    await j.initialize()
+    yield j
+    await j.close()
+
+
+async def _delete_entity_rows(journal: WriteJournal) -> list[dict]:
+    rows = await journal.get_stored_ops_since('2000-01-01T00:00:00')
+    return [r for r in rows if r['operation'] == 'delete_entity']
+
+
+class TestSweepThroughTheService:
+    @pytest.mark.asyncio
+    async def test_row_15_an_edgeless_node_is_deleted_through_the_journaled_service_path(
+        self, mock_config, make_backend, build_memory_service, journal,
+    ):
+        raw = _edgeless_graph()
+        backend = _edgeless_backend(make_backend, mock_config, raw)
+        service = build_memory_service(mock_config, graphiti=backend, write_journal=journal)
+
+        stats = await sweep_degenerate_task_nodes(service, _PROJECT, ['42'])
+
+        assert stats['deleted'] == 1
+        assert len(_detach_deletes(raw)) == 1
+        rows = await _delete_entity_rows(journal)
+        assert [(r['success'], r['source'], r['project_id']) for r in rows] == [
+            (1, 'reconciliation', _PROJECT),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_row_15b_a_held_identity_lock_skips_the_node_until_released(
+        self, mock_config, make_backend, build_memory_service, journal,
+    ):
+        config = mock_config.model_copy(update={
+            'identity_lock': mock_config.identity_lock.model_copy(
+                update={'acquire_timeout_seconds': 0.01},
+            ),
+        })
+        raw = _edgeless_graph()
+        backend = _edgeless_backend(make_backend, config, raw)
+        service = build_memory_service(config, graphiti=backend, write_journal=journal)
+
+        async with identity_lock_held_by_another_task(backend, _PROJECT):
+            busy = await sweep_degenerate_task_nodes(service, _PROJECT, ['42'])
+        assert busy == _stats(scanned=1, degenerate=1, lock_busy_skipped=1)
+        assert _detach_deletes(raw) == []
+
+        after = await sweep_degenerate_task_nodes(service, _PROJECT, ['42'])
+        assert after == _stats(scanned=1, degenerate=1, deleted=1)
+        assert len(_detach_deletes(raw)) == 1
+
+
+@contextlib.asynccontextmanager
+async def _live_task_nodes_graph(make_backend, config) -> AsyncIterator[tuple[object, object]]:
+    async with scratch_graphs('9203') as make_graph:
+        name, graph = make_graph('degenerate_sweep')
+        await graph.query(
+            "CREATE (:Entity {uuid: 'n42', name: 'tasks 42', summary: ''}), "
+            "(:Entity {uuid: 'n43', name: 'tasks 43', summary: ''})"
+            "-[:RELATES_TO {uuid: 'e43', name: 'DESCRIBES', fact: 'tasks 43 is done', "
+            "group_id: $group, created_at: '2026-01-01T00:00:00Z', episodes: []}]->"
+            "(:Entity {uuid: 'other', name: 'other', summary: ''})",
+            {'group': name},
+        )
+        yield name, graph, make_backend(config, graph_access=FakeGraphAccess({name: graph}))
+
+
+@falkor_skipif()
+@pytest.mark.integration
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_live_only_the_edgeless_task_node_is_deleted_and_journaled(
+    mock_config, make_backend, build_memory_service, journal,
+):
+    async with _live_task_nodes_graph(make_backend, mock_config) as (name, graph, backend):
+        service = build_memory_service(mock_config, graphiti=backend, write_journal=journal)
+
+        stats = await sweep_degenerate_task_nodes(service, name, ['42', '43'])
+
+        remaining = await graph.ro_query('MATCH (n:Entity) RETURN n.uuid ORDER BY n.uuid')
+        assert [row[0] for row in remaining.result_set] == ['n43', 'other']
+        assert stats['deleted'] == 1
+        assert [r['success'] for r in await _delete_entity_rows(journal)] == [1]
