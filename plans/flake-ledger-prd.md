@@ -366,7 +366,8 @@ or dismissed, still covers it. The row keeps its cycle's age (`opened_at`), so a
 over-age cycle is reported at the next pass, naming it, even when the cycle alarmed before. That
 includes the ten rows accepted after their 2026-12-07 dismissals (task 13133). A record filed before
 the owner keying covers only the owner its evidence names
-(`orchestrator/src/orchestrator/flake_health.py::_pre_owner_cover`). A cancelled owner with no
+(`orchestrator/src/orchestrator/flake_health.py::_pre_owner_cover`). That cover can be deleted once
+no open `flake_debt` row still has the test, cycle and owner of a record filed before task 13174. A cancelled owner with no
 acceptance, an acceptance of another cycle or owner, and an owner set back to live still alarm, under
 the same one-record-per-cycle-and-owner rule. A failed owner read honours no
 acceptance: the report renders the row as it would without one, and the sweep files no class-2 record
