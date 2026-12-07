@@ -1914,10 +1914,16 @@ git:
       confirm_appends_ids: true
     # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
     # command, writing each green module's recordings to the main checkout's registry.
+    # SWITCHED OFF 2026-12-07 by Leo's ruling (task 13119): the recorder records one
+    # small module (sampler) and refuses every other module whole, yet each run took
+    # 1.5 to 4.7 hours and delayed every lane pass. Off until the per-test recorder is
+    # rebuilt (plans/verify-result-cache-prd.md, amendment A7 when it lands); the
+    # rebuild's own leaf switches it back on at one run a day.
     - name: verify-cache-record
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache record-run --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+      enabled: false
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot
