@@ -27,6 +27,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from shared.cancel_dispositions import rows_to_json
+from shared.testing_cancel_children import child_row
 
 from escalation.authority import (
     CLAIM_TTL,
@@ -41,9 +43,11 @@ from escalation.authority import (
     POLICY_TABLE,
     PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
+    RESIDUE_CLOSE_FORBIDDEN,
     REVERSIBILITY_WAIVED_ACTIONS,
     REVERSIBLE_POLICY_ACTIONS,
     ROLE_LEVEL_ALLOWLIST,
+    RULED_BY_HUMAN_FORBIDDEN,
     ClassSwitch,
     IllegalClassTransition,
     PolicyAction,
@@ -59,6 +63,7 @@ from escalation.authority import (
     executor_refusal,
     l2_auto_close_class,
     policy_row,
+    residue_close_blockers,
     storm_escape_target,
 )
 from escalation.categories import EscalationCategory
@@ -1264,3 +1269,59 @@ class TestAuditEscape:
             audit_escape_target(ClassSwitch.LIVE, audited, wrong)
         message = str(excinfo.value)
         assert str(audited) in message and str(wrong) in message
+
+
+_RESIDUE_ROWS = rows_to_json([child_row(910011)])
+
+
+def _residue(
+    escalation_id: str = 'esc-91001-1',
+    *,
+    status: str = 'pending',
+    cancel_children: list[dict[str, Any]] | None = _RESIDUE_ROWS,
+) -> Escalation:
+    return Escalation(
+        id=escalation_id, task_id='91001', agent_role='reconciliation', severity='blocking',
+        category='scope_violation', summary='s', level=1, status=status,
+        cancel_children=cancel_children,
+    )
+
+
+class TestResidueCloseBlockers:
+    """Task 12940: neither the auto-watcher nor the executor may archive a pending cancel-children residue record."""
+
+    WATCHER = 'orchestrator-escalation-watcher-auto'
+
+    def test_the_forbidden_seats_are_the_watcher_and_the_executor_never_the_coordinator(self) -> None:
+        assert self.WATCHER in ROLE_LEVEL_ALLOWLIST
+        assert {self.WATCHER, EXECUTOR_IDENTITY} <= RESIDUE_CLOSE_FORBIDDEN
+        assert COORDINATOR_IDENTITY not in RESIDUE_CLOSE_FORBIDDEN
+
+    @pytest.mark.parametrize('identity', sorted(ROLE_LEVEL_ALLOWLIST))
+    def test_every_rotation_identity_is_refused_by_both_automated_seat_policies(self, identity: str) -> None:
+        """Both policies are denylists, so a rotation identity missing from one would pass its gate."""
+        assert identity in RESIDUE_CLOSE_FORBIDDEN
+        assert identity in RULED_BY_HUMAN_FORBIDDEN
+
+    @pytest.mark.parametrize('identity', (WATCHER, EXECUTOR_IDENTITY))
+    def test_a_forbidden_seat_is_blocked_by_a_pending_residue(self, identity: str) -> None:
+        residue = _residue()
+        assert residue_close_blockers(identity, [residue]) == (residue,)
+
+    @pytest.mark.parametrize('identity', (None, COORDINATOR_IDENTITY, 'some-other-identity'))
+    def test_any_other_caller_is_never_blocked(self, identity: str | None) -> None:
+        assert residue_close_blockers(identity, [_residue()]) == ()
+
+    @pytest.mark.parametrize('status', ('dismissed', 'resolved'))
+    def test_an_archived_residue_no_longer_blocks(self, status: str) -> None:
+        assert residue_close_blockers(self.WATCHER, [_residue(status=status)]) == ()
+
+    def test_a_record_without_cancel_children_does_not_block(self) -> None:
+        unset = _residue(cancel_children=None)
+        empty = _residue(cancel_children=[])
+        assert residue_close_blockers(self.WATCHER, [unset, empty]) == ()
+
+    def test_the_blockers_keep_input_order(self) -> None:
+        ordinary = _residue('esc-91003-1', cancel_children=None)
+        first, second = _residue('esc-91001-1'), _residue('esc-91002-1')
+        assert residue_close_blockers(EXECUTOR_IDENTITY, [ordinary, first, second]) == (first, second)

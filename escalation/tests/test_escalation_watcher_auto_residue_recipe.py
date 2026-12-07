@@ -21,12 +21,9 @@ from typing import Any, TypeGuard
 
 import pytest
 from _escalation_http import escalation_http_call, escalation_http_rows
-from _escalation_seed import seed_escalation
+from _escalation_seed import seed_cancel_children_residue, seed_escalation
 from _skill_fences import fenced_blocks
-from shared.cancel_dispositions import ChildRelation, ChildRow, rows_to_json
-from shared.task_statuses import TaskStatus
 
-from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -113,41 +110,6 @@ def served(tmp_path: Path, serve_escalation_mcp) -> tuple[str, EscalationQueue]:
     return base_url, queue
 
 
-def _live_child(task_id: int, relation: ChildRelation) -> ChildRow:
-    return ChildRow(
-        id=task_id,
-        project_id='dark_factory',
-        title=f'live child {task_id}',
-        status=TaskStatus.PENDING,
-        relation=relation,
-        declared_files_total=0,
-        declared_files_missing_from_main=(),
-        declared_files_missing_from_main_total=0,
-        depends_on_superseder=False,
-        named_superseder=False,
-        has_live_children=False,
-    )
-
-
-def _seed_residue(queue: EscalationQueue, parent: str, *, severity: str = 'blocking') -> Escalation:
-    first_child = int(parent) * 10
-    return seed_escalation(
-        queue,
-        level=1,
-        task_id=parent,
-        agent_role='reconciliation',
-        category='scope_violation',
-        severity=severity,
-        summary=f'cancelled task {parent} left live children undispositioned',
-        detail=f'Task {parent} is cancelled and its children were never dispositioned.',
-        suggested_action=f'/cancel-with-children {parent} --late',
-        cancel_children=rows_to_json([
-            _live_child(first_child + 1, ChildRelation.SPAWNED_FROM),
-            _live_child(first_child + 2, ChildRelation.DEPENDENT),
-        ]),
-    )
-
-
 async def _drain(base_url: str) -> dict[str, dict[str, Any]]:
     rows = await escalation_http_rows(base_url, 'get_pending_escalations', **_WATCHER_HEADERS, level=1)
     return {row['id']: row for row in rows}
@@ -161,7 +123,7 @@ async def _promote(base_url: str, recipe: _Recipe, row: dict[str, Any]) -> dict[
 
 async def test_the_predicate_matches_a_residue_row_and_no_ordinary_scope_violation(served, recipe):
     base_url, queue = served
-    residue = _seed_residue(queue, _PARENT)
+    residue = seed_cancel_children_residue(queue, _PARENT)
     ordinary = seed_escalation(queue, level=1, task_id='91003', category='scope_violation')
 
     rows = await _drain(base_url)
@@ -173,7 +135,7 @@ async def test_the_predicate_matches_a_residue_row_and_no_ordinary_scope_violati
 @pytest.mark.parametrize('severity', ['info', 'blocking'])
 async def test_the_promote_mints_a_one_member_l2_and_leaves_the_residue_pending(served, recipe, severity):
     base_url, queue = served
-    residue = _seed_residue(queue, _PARENT, severity=severity)
+    residue = seed_cancel_children_residue(queue, _PARENT, severity=severity)
     row = (await _drain(base_url))[residue.id]
 
     result = await _promote(base_url, recipe, row)
@@ -190,7 +152,7 @@ async def test_the_promote_mints_a_one_member_l2_and_leaves_the_residue_pending(
 
 async def test_two_parents_get_two_l2s(served, recipe):
     base_url, queue = served
-    first, second = _seed_residue(queue, _PARENT), _seed_residue(queue, _OTHER_PARENT)
+    first, second = seed_cancel_children_residue(queue, _PARENT), seed_cancel_children_residue(queue, _OTHER_PARENT)
     rows = await _drain(base_url)
 
     first_l2 = await _promote(base_url, recipe, rows[first.id])

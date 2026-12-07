@@ -70,6 +70,12 @@ given queue is a per-queue :class:`ClassSwitch` held outside this module.
 Two more identified callers read it: ``EXECUTOR_IDENTITY`` (levels {0,1,2},
 every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
 (full levels, denied only by :func:`coordinator_denied`).
+
+Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
+auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
+directly or through an L2's cascade, enforced by
+``escalation/src/escalation/policy_gate.py::residue_close_refusal`` from ``resolve_issue`` and,
+for the executor's claim, ``claim_policy_class``.
 """
 
 from __future__ import annotations
@@ -109,9 +115,27 @@ ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
 
-# Identities refused when they assert ruled_by_human=True: neither seat is a
-# human (plans/instruments-honesty-prd.md decision 9).
-RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+# The identified automated seats. The policies below that refuse them are
+# denylists and fail open, so a new rotation identity must join this set.
+AUTOMATED_SEATS: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+
+# Identities refused when they assert ruled_by_human=True: no automated seat is
+# a human (plans/instruments-honesty-prd.md decision 9).
+RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+# No automated seat can run `/cancel-with-children <parent> --late`, the only disposition
+# of a residue record's children (plans/cancel-with-children-prd.md §4.11, D8).
+RESIDUE_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+
+def residue_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:
+    """The pending cancel-children residue records among *records* that *identity* may not archive.
+
+    The caller passes the resolve or claim target plus its readable cascade members; order is kept.
+    """
+    if identity not in RESIDUE_CLOSE_FORBIDDEN:
+        return ()
+    return tuple(record for record in records if record.status == 'pending' and record.cancel_children)
 
 # Identities permitted to mint a new L2 via promote_to_l2. Header-less
 # (absent identity) callers are unaffected — this only gates identified
