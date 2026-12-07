@@ -57,9 +57,12 @@ class TestB1UntouchedModuleFlakeIsConfirmable:
         outcome = await scene.drive_merge('b1', red_node_id=BETA_ID)
 
         assert outcome is None, f'the suppressed red must land; got {outcome!r}'
-        assert [rerun.module_config for rerun in scene.reruns] == [scene.module('beta')], (
-            'the isolated re-run must be handed beta, which only the FULL registry holds: '
-            'the task touched alpha alone'
+        reruns = [rerun.module_config for rerun in scene.reruns]
+        assert [(m.prefix, BETA_ID in (m.test_command or '')) for m in reruns if m is not None] == [
+            ('beta', True),
+        ], (
+            f'the isolated re-run must be scoped to beta, which only the FULL registry '
+            f'holds: the task touched alpha alone; got {reruns!r}'
         )
         rows = scene.occurrences()
         assert [
@@ -103,6 +106,7 @@ class TestB2LocalAndRemoteResolveTheIdenticalModuleSet:
             run_scoped=scoped,
             run_unscoped=AsyncMock(return_value=PostMergePyrightResult()),
         )
+        assert scoped.await_args is not None, 'the reconstructed scoped leg never ran'
         remote = _commands(scoped.await_args.args[2])
 
         assert dispatched_sha == MERGE_SHA
