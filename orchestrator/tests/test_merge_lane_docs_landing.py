@@ -455,7 +455,10 @@ _CODE_CHANGE = {'pkg/src/pkg/added.py': 'added = 1\n'}
 
 @dataclasses.dataclass
 class _Lane:
-    """A running lane on the scene's repo: local plus one remote host held until *remote_release*, every request submitted through the intake."""
+    """A running lane on the scene's repo: local plus one remote host held until *remote_release*, every request submitted through the intake.
+
+    *entered* holds each held task's event, set once its local verify is under way.
+    """
 
     lane: MergeLane
     queue: asyncio.Queue[MergeRequest]
@@ -465,6 +468,7 @@ class _Lane:
     store: _RecordingEventStore
     recorder: NarrowGateRecorder
     remote_release: asyncio.Event
+    entered: dict[str, asyncio.Event]
 
     async def submit(self, task_id: str, files: dict[str, str]) -> MergeRequest:
         worktree = (await self.git_ops.create_worktree(task_id)).path
@@ -524,8 +528,11 @@ async def _running_lane(
     """
     recorder = NarrowGateRecorder()
     held = held or {}
+    entered = {task_id: asyncio.Event() for task_id in held}
     verifier = FakeVerifier(delegates_to(recorder), scripts={
-        task_id: VerifyScript(result=passes().result, release=release, delegate=recorder)
+        task_id: VerifyScript(
+            result=passes().result, release=release, entered=entered[task_id], delegate=recorder,
+        )
         for task_id, release in held.items()
     })
     remote_release = asyncio.Event()
@@ -540,7 +547,7 @@ async def _running_lane(
     ).model_copy(update={'verify_host_policy': verify_host_policy})
     running = asyncio.ensure_future(lane.run())
     try:
-        yield _Lane(lane, queue, scene.repo, scene.git_ops, config, store, recorder, remote_release)
+        yield _Lane(lane, queue, scene.repo, scene.git_ops, config, store, recorder, remote_release, entered)
     finally:
         remote_release.set()
         for release in held.values():
@@ -576,6 +583,31 @@ class TestADocsLaneRequestLandsPastAVerifyingCodeRequest:
         [a_gate] = run.rows(EventType.merge_reverify_gate, req_a)
         assert (a_gate['reason'], a_gate['full_gate']) == ('docs_delta', False), a_gate
         assert [row['lane'] for row in run.rows(EventType.merge_dequeued, req_d)] == ['docs']
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestADocsLandingVerifyingIsInTheSnapshot:
+    """The landing verifies inline in the merger, on the local host it leased (task 5245)."""
+
+    async def test_its_verify_is_verify_in_progress_and_occupies_local(self, scene: _Scene) -> None:
+        release = asyncio.Event()
+        async with _running_lane(scene, held={'dl-d': release}) as run:
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            await wait_responsive(run.entered['dl-d'].wait(), timeout=_SETTLE_SECS, label='D to verify on local')
+            snap = run.lane.snapshot()
+            release.set()
+            outcome = await run.outcome(req_d)
+
+        verifying = snap['verify_in_progress']
+        assert verifying is not None, snap['occupancy']
+        assert (verifying['task_id'], verifying['phase']) == ('dl-d', 'verifying')
+        assert snap['occupancy']['inflight_by_host'] == {'local': ['dl-d']}
+        assert snap['occupancy']['inflight_total'] == 1
+        assert {host['name']: host['slot_state'] for host in snap['hosts']}['local'] == 'busy'
+        drain = snap['restart_drain']['verifies_in_flight']
+        assert [(r['host'], r['kind']) for r in drain if r['task_id'] == 'dl-d'] == [('local', 'merging')]
+        assert outcome.status == 'done', outcome
 
 
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
