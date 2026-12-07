@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from _merge_lane_fakes import (
     fails,
     hangs_until,
     lane_scene_config,
+    lane_state,
     make_lane,
     merge_through_lane,
     running_lane,
@@ -31,6 +33,7 @@ from _orch_helpers import wait_responsive
 from _recording_event_store import _RecordingEventStore
 
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import (
     TRAIN_VERIFY_FAILED_REASON_PREFIX,
@@ -452,3 +455,216 @@ async def test_an_unreachable_remote_moves_the_train_verify_to_local(
     assert (laptop['quarantined'], laptop['quarantine_class'], laptop['slot_state']) == (
         True, 'ru', 'free',
     )
+
+
+# ─── The snapshot reports a train's verify while it runs (task 5245) ────────
+
+_VERIFY_IN_PROGRESS_KEYS = {'task_id', 'phase', 'age_secs', 'verify_age_secs'}
+
+
+def _heartbeats(store: _RecordingEventStore) -> list[dict[str, Any]]:
+    return [record['data'] for name, record in store.events if name == str(EventType.merge_heartbeat)]
+
+
+def _heartbeat_lines(records: list[logging.LogRecord]) -> list[str]:
+    messages = (record.getMessage() for record in records)
+    return [message for message in messages if message.startswith('merge queue heartbeat: ') and ' in pipeline' in message]
+
+
+async def test_a_train_verifying_on_local_is_verify_in_progress_and_occupies_local(
+    scene: _Scene,
+) -> None:
+    train = await _stacked_train(scene, 2)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    verifier = FakeVerifier(scripts={train.tip: hangs_until(release, entered=entered)})
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(scene.git_ops, queue, verifier=verifier)
+
+    async with running_lane(lane) as run:
+        await queue.put(train.request)
+        await wait_responsive(entered.wait(), label='train verify under way')
+        snap = lane.snapshot()
+        while_verifying = slot_states(lane).get('local')
+        release.set()
+        outcome = await run.outcome(train.request)
+
+    verifying = snap['verify_in_progress']
+    assert verifying is not None, snap['occupancy']
+    assert set(verifying) == _VERIFY_IN_PROGRESS_KEYS
+    assert (verifying['task_id'], verifying['phase']) == (train.tip, 'verifying')
+    occupancy = snap['occupancy']
+    assert occupancy['inflight_by_host'] == {'local': [train.tip]}
+    assert occupancy['by_host'] == {'local': train.tip}
+    assert (occupancy['hosts_busy'], occupancy['inflight_total']) == (1, 1)
+    assert occupancy['verifying_by_host'] == {'local': [train.tip]}
+    assert occupancy['leases'] == [{
+        'host': 'local', 'task_id': train.tip, 'request_id': train.request.request_id,
+        'activity': 'verifying', 'host_quarantined': False,
+    }]
+    assert while_verifying == 'busy'
+    assert outcome.status == 'done', outcome
+    after_landing = lane.snapshot()
+    assert after_landing['verify_in_progress'] is None
+    assert after_landing['occupancy']['inflight_total'] == 0
+
+
+async def test_a_train_verifying_on_a_remote_occupies_that_remote(remote_scene: _Scene) -> None:
+    train = await _stacked_train(remote_scene, 2)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    remote = FakeRemoteRunner(release=release, entered=entered)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(
+        remote_scene.git_ops, queue,
+        verifier=FakeVerifier(), remote_runners=[remote],
+    )
+
+    async with running_lane(lane) as run:
+        await queue.put(train.request)
+        await wait_responsive(entered.wait(), label='train verify under way on the remote')
+        snap = lane.snapshot()
+        while_verifying = slot_states(lane).get('laptop')
+        release.set()
+        outcome = await run.outcome(train.request)
+
+    verifying = snap['verify_in_progress']
+    assert verifying is not None, snap['occupancy']
+    assert verifying['task_id'] == train.tip
+    assert snap['occupancy']['inflight_by_host'] == {'laptop': [train.tip]}
+    assert while_verifying == 'busy'
+    assert outcome.status == 'done', outcome
+
+
+async def test_a_train_parked_behind_its_predecessor_occupies_no_host(scene: _Scene) -> None:
+    """Until its own verify starts, a train merging or parked behind an
+    unadvanced predecessor names no host: only the predecessor occupies one."""
+    pred = await _single(scene, 'pred')
+    train = await _stacked_train(scene, 2)
+    release_pred = asyncio.Event()
+    verifier = FakeVerifier(scripts={'pred': hangs_until(release_pred)})
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    # The production clock: the park polls against a ~2 h deadline, which a
+    # fake clock's free sleeps would exhaust at once.
+    lane = MergeLane(scene.git_ops, queue, verifier=verifier)
+
+    async with running_lane(lane) as run:
+        await queue.put(pred)
+        await wait_responsive(verifier.await_entry(1), label='predecessor verify under way')
+        await queue.put(train.request)
+        await wait_responsive(
+            _until(lambda: lane_state(lane, train.request.request_id) == 'merging'),
+            label='train dequeued and parked behind its predecessor',
+        )
+        snap = lane.snapshot()
+        records = _in_flight(lane, train.tip)
+        release_pred.set()
+        pred_outcome = await run.outcome(pred)
+        train_outcome = await run.outcome(train.request)
+
+    assert snap['occupancy']['inflight_by_host'] == {'local': ['pred']}
+    assert snap['occupancy']['inflight_total'] == 1
+    assert snap['verify_in_progress'] is not None
+    assert snap['verify_in_progress']['task_id'] == 'pred'
+    assert [(r['host'], r['kind']) for r in records] == [(None, 'train')]
+    assert pred_outcome.status == 'done', pred_outcome
+    assert train_outcome.status == 'done', train_outcome
+
+
+async def test_a_train_verifying_unleased_behind_a_held_predecessor_is_listed_after_it(
+    scene: _Scene,
+) -> None:
+    """On the fake clock the train's park runs out at once and it verifies
+    unleased on local, beside the predecessor that holds local's slot."""
+    pred = await _single(scene, 'pred')
+    train = await _stacked_train(scene, 2)
+    release_pred = asyncio.Event()
+    release_train = asyncio.Event()
+    train_entered = asyncio.Event()
+    verifier = FakeVerifier(scripts={
+        'pred': hangs_until(release_pred),
+        train.tip: hangs_until(release_train, entered=train_entered),
+    })
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(scene.git_ops, queue, verifier=verifier)
+
+    async with running_lane(lane) as run:
+        await queue.put(pred)
+        await wait_responsive(verifier.await_entry(1), label='predecessor verify under way')
+        await queue.put(train.request)
+        await wait_responsive(train_entered.wait(), label='train verifying unleased on local')
+        snap = lane.snapshot()
+        release_train.set()
+        release_pred.set()
+        pred_outcome = await run.outcome(pred)
+        train_outcome = await run.outcome(train.request)
+
+    assert snap['verify_in_progress'] is not None
+    assert snap['verify_in_progress']['task_id'] == 'pred'
+    occupancy = snap['occupancy']
+    assert occupancy['inflight_by_host'] == {'local': ['pred', train.tip]}
+    assert (occupancy['inflight_total'], occupancy['hosts_busy']) == (2, 1)
+    assert pred_outcome.status == 'done', pred_outcome
+    assert train_outcome.status == 'done', train_outcome
+
+
+async def test_a_dispatched_single_still_reports_as_before(scene: _Scene) -> None:
+    """The ordinary in-flight path, which always reported its verify (task 4374's shape)."""
+    solo = await _single(scene, 'solo')
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    verifier = FakeVerifier(scripts={'solo': hangs_until(release, entered=entered)})
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(scene.git_ops, queue, verifier=verifier)
+
+    async with running_lane(lane) as run:
+        await queue.put(solo)
+        await wait_responsive(entered.wait(), label='single verify under way')
+        snap = lane.snapshot()
+        release.set()
+        outcome = await run.outcome(solo)
+
+    verifying = snap['verify_in_progress']
+    assert verifying is not None
+    assert set(verifying) == _VERIFY_IN_PROGRESS_KEYS
+    assert (verifying['task_id'], verifying['phase']) == ('solo', 'verifying')
+    occupancy = snap['occupancy']
+    assert occupancy['inflight_by_host'] == {'local': ['solo']}
+    assert occupancy['inflight_total'] == 1
+    assert [(row['activity'], row['request_id']) for row in occupancy['leases']] == [
+        ('verifying', solo.request_id),
+    ]
+    assert outcome.status == 'done', outcome
+
+
+async def test_the_heartbeat_names_a_train_verifying_on_local(
+    scene: _Scene, caplog: pytest.LogCaptureFixture,
+) -> None:
+    train = await _stacked_train(scene, 2)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    verifier = FakeVerifier(scripts={train.tip: hangs_until(release, entered=entered)})
+    store = _RecordingEventStore()
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(scene.git_ops, queue, verifier=verifier, event_store=store)
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+        async with running_lane(lane) as run:
+            await queue.put(train.request)
+            await wait_responsive(entered.wait(), label='train verify under way')
+            before = len(_heartbeats(store))
+            await wait_responsive(
+                _until(lambda: len(_heartbeats(store)) > before),
+                label='a heartbeat built mid train verify',
+            )
+            beat = _heartbeats(store)[-1]
+            line = _heartbeat_lines(caplog.records)[-1]
+            release.set()
+            outcome = await run.outcome(train.request)
+
+    verifying = beat['verify_in_progress']
+    assert verifying is not None, beat['occupancy']
+    assert verifying['task_id'] == train.tip
+    assert beat['occupancy']['inflight_total'] == 1
+    assert f' | verifying 1/1 hosts: local={train.tip}' in line
+    assert outcome.status == 'done', outcome
