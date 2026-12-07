@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 
@@ -290,6 +291,25 @@ class TestSelection:
     def test_snapshot_files_must_be_in_enumeration_order(self):
         with pytest.raises(ValueError, match='sorted'):
             _snapshot(_state('b.py'), _state('a.py'))
+
+
+class TestTimesAreAware:
+    """A naive time beside an aware one would make plan_selection raise on the subtraction, so neither is built."""
+
+    def test_a_naive_snapshot_time_is_refused_by_name(self):
+        with pytest.raises(ValueError, match='taken_at'):
+            dataclasses.replace(_snapshot(_state()), taken_at=_NOW.replace(tzinfo=None))
+
+    def test_a_naive_last_red_time_is_refused_by_name(self):
+        with pytest.raises(ValueError, match='last_red_at'):
+            _state(last_red_at=_NOW.replace(tzinfo=None))
+
+    def test_aware_times_in_other_zones_plan(self):
+        east = timezone(timedelta(hours=9))
+        state = _state(last_red_at=(_NOW - timedelta(days=1)).astimezone(east))
+        snapshot = dataclasses.replace(_snapshot(state), taken_at=_NOW.astimezone(east))
+        (decision,) = plan_selection(snapshot, _fit(), _PARAMS).decisions
+        assert decision.cls is FileClass.RECENT_RED
 
 
 class TestExcludedBits:

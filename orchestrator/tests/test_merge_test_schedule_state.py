@@ -174,6 +174,14 @@ class TestColdStart:
         assert snapshot.taken_at == NOW
         assert not store.path.exists()
 
+    async def test_a_naive_now_is_refused_by_name_whatever_the_store_holds(self, repo, git, store):
+        naive = NOW.replace(tzinfo=None)
+        with pytest.raises(ValueError, match='now'):
+            await read_snapshot(
+                store, git, [], tree_for(repo.head(), None), 0, module_configs(_MODULES), frozenset(), False, naive,
+                config=CONFIG,
+            )
+
 
 @pytest.mark.asyncio
 class TestCoverageAndMoves:

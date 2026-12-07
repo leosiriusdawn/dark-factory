@@ -21,6 +21,7 @@ from orchestrator.merge_test_schedule.model import (
     RunReason,
     ScheduleParams,
     file_class,
+    require_aware,
     value,
 )
 from orchestrator.verify_plan import is_collectable_test_file
@@ -36,6 +37,9 @@ class FileState:
     gate_only: bool
     changed: bool
 
+    def __post_init__(self) -> None:
+        require_aware('FileState.last_red_at', self.last_red_at)
+
 
 @dataclass(frozen=True)
 class ScheduleSnapshot:
@@ -50,6 +54,7 @@ class ScheduleSnapshot:
     taken_at: datetime
 
     def __post_init__(self) -> None:
+        require_aware('ScheduleSnapshot.taken_at', self.taken_at)
         paths = [state.path for state in self.files]
         if paths != sorted(set(paths)):
             raise ValueError('ScheduleSnapshot.files must be sorted by path with no repeats (the enumeration)')

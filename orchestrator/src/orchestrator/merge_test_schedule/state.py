@@ -4,7 +4,7 @@ Contract: plans/rotating-merge-test-schedule-prd.md §6.3. Deleting the file is 
 creates it. Moves of main are ``main_move`` rows: rows sharing a run key are one move, a row with no run key is
 an advance the lane did not make, and the commits above the newest row are one more advance of one request.
 Every coroutine here runs its sqlite and git work off the loop thread; a degraded read returns a
-``ScheduleUnavailable`` with a WARNING and never raises.
+``ScheduleUnavailable`` with a WARNING and never raises. A naive time is refused where it enters.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict
 from orchestrator.merge_test_schedule.git_reads import ScheduleGit
-from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit
+from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, require_aware
 from orchestrator.merge_test_schedule.plan import (
     FileState,
     MergeTestSelection,
@@ -476,7 +476,11 @@ async def read_snapshot(
     *,
     config: MergeTestScheduleConfig,
 ) -> ScheduleSnapshot | ScheduleUnavailable:
-    """Everything plan_selection needs about *tree*, from the store, git and the flake ledger's rows."""
+    """Everything plan_selection needs about *tree*, from the store, git and the flake ledger's rows.
+
+    A naive *now* is a caller's bug, not a degraded read, so it raises ValueError before any read.
+    """
+    require_aware('read_snapshot now', now)
     return await asyncio.to_thread(
         _read_snapshot_sync,
         store, git, tuple(flake_rows), tree, in_flight_below, tuple(module_configs), must_run, full_breadth, now, config,

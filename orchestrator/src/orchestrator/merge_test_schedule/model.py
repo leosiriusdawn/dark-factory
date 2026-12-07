@@ -132,6 +132,12 @@ class Catch:
     path: str
 
 
+def require_aware(name: str, moment: datetime | None) -> None:
+    """Refuse a naive time: the model subtracts times, and naive minus aware raises."""
+    if moment is not None and moment.utcoffset() is None:
+        raise ValueError(f'{name} must be timezone-aware, got naive {moment.isoformat()}')
+
+
 def file_class(
     changed: bool,
     gate_only: bool,
