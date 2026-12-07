@@ -199,7 +199,7 @@ class TestFitModel:
             file_runs=(FileRun('a.py', 'r1', 1.0), FileRun('a.py', 'r2', 1.0), FileRun('b.py', 'r1', 1.0)),
             flaky_reds=(FlakyRed('a.py'), FlakyRed('never_run.py')),
         )
-        assert dict(fit.flake_rate) == {'a.py': pytest.approx(0.5), 'b.py': 0.0}
+        assert fit.flake_rate == {'a.py': pytest.approx(0.5), 'b.py': 0.0}
 
     def test_fit_id_is_zero_until_stored(self):
         assert self._fit_of().fit_id == 0
