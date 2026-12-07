@@ -103,6 +103,7 @@ class ShortfallReason(StrEnum):
     RESET_FAILED = 'reset_failed'
     CLEAN_FAILED = 'clean_failed'
     SEED_FAILED = 'seed_failed'
+    SEED_LANE_LOCK_TIMEOUT = 'seed_lane_lock_timeout'
     SEED_RAISED = 'seed_raised'
     WARM_BASE_ABSENT = 'warm_base_absent'
     WARM_BASE_INDETERMINATE = 'warm_base_indeterminate'

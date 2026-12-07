@@ -76,6 +76,7 @@ from shared.merge_subject import (
     parse_merge_subject,
 )
 from shared.proc_group import (
+    process_cmdline,
     reap_process_groups,
     scan_process_groups_under_path,
     snapshot_process_group,
@@ -2918,10 +2919,29 @@ def _lane_lock_holder_facts(
             pgid = os.getpgid(pid)
         except OSError:
             # Exited between the /proc/locks read and here, or not ours to see.
-            rendered.append(f'pid {pid} (pgid unknown)')
+            rendered.append(f'pid {pid} (pgid unknown, cmdline {process_cmdline(pid)!r})')
             continue
-        rendered.append(f'pid {pid} (pgid {pgid}{", ours" if pgid == ours else ""})')
+        rendered.append(
+            f'pid {pid} (pgid {pgid}{", ours" if pgid == ours else ""}, '
+            f'cmdline {process_cmdline(pid)!r})'
+        )
     return 'kernel FLOCK holders: ' + ', '.join(rendered)
+
+
+async def _spec_lane_lock_timeout(lane: Path) -> WarmShortfall:
+    """The shortfall for a seed that timed out waiting for *lane*'s lock, naming its holders.
+
+    ONE settled snapshot of the kernel lock table feeds the detail, so every
+    log line and record built from it names the same holders (task 3081).
+    """
+    lock_path = lane_lock_path(lane)
+    holders = await _settled_lane_lock_holder_pids(lock_path)
+    return WarmShortfall(
+        ShortfallReason.SEED_LANE_LOCK_TIMEOUT,
+        f'{lane.name}: seed waited {_SEED_WARM_LANE_LOCK_WAIT_SECS}s for {lock_path} '
+        f'(rc={_SEED_WARM_LANE_LOCK_TIMEOUT_RC}); '
+        f'{_lane_lock_holder_facts(lock_path, holders)}',
+    )
 
 
 def _utc_stamp() -> str:
@@ -7313,6 +7333,8 @@ class GitOps:
 
         # ── inv.8: ALWAYS re-seed target/ from the current warm base ─────────
         rc = await self._seed_warm_lane(lane, '--fresh-checkout')
+        if rc == _SEED_WARM_LANE_LOCK_TIMEOUT_RC:
+            return await _spec_lane_lock_timeout(lane)
         if rc != 0:
             return WarmShortfall(ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})')
         return None

@@ -101,7 +101,7 @@
     "complete": true
   },
   "files": {
-    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1594, "function_local_imports": 4, "lines": 17827, "prose_lines": 9910, "reexport_names": 1},
+    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1595, "function_local_imports": 4, "lines": 17849, "prose_lines": 9915, "reexport_names": 1},
     "orchestrator/src/orchestrator/lane_lifecycle.py": {"cognitive": 58, "function_local_imports": 1, "lines": 868, "prose_lines": 359, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/__init__.py": {"cognitive": 1, "function_local_imports": 0, "lines": 228, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/branch_landing.py": {"cognitive": 3, "function_local_imports": 0, "lines": 39, "prose_lines": 8, "reexport_names": 0},
@@ -237,7 +237,7 @@
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_provision_reify_debug_port": 6,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_prune_registrations": 3,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_quarantine_cold_incarnation": 2,
-    "orchestrator/src/orchestrator/git_ops.py::GitOps::_ready_spec_lane": 9,
+    "orchestrator/src/orchestrator/git_ops.py::GitOps::_ready_spec_lane": 10,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_reattach_cold_worktree": 7,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_rebase_off_base": 5,
     "orchestrator/src/orchestrator/git_ops.py::GitOps::_rebase_requeued_onto_main": 2,
@@ -461,6 +461,7 @@
     "orchestrator/src/orchestrator/git_ops.py::_seed_script_supports_distinct_lock_refusal_rc": 0,
     "orchestrator/src/orchestrator/git_ops.py::_seed_script_text": 1,
     "orchestrator/src/orchestrator/git_ops.py::_settled_lane_lock_holder_pids": 7,
+    "orchestrator/src/orchestrator/git_ops.py::_spec_lane_lock_timeout": 0,
     "orchestrator/src/orchestrator/git_ops.py::_stranded_branch": 1,
     "orchestrator/src/orchestrator/git_ops.py::_utc_stamp": 0,
     "orchestrator/src/orchestrator/git_ops.py::_worktree_add_failure_is_retryable": 0,
@@ -2369,6 +2370,7 @@
     "orchestrator/tests/test_session_resume_integration_gate.py": {"patch_targets": [], "private_reads": 114},
     "orchestrator/tests/test_spec_lane_audit.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_spec_lane_cancellation.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_spec_lane_lock_timeout.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_spec_lane_reacquire.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_spec_lane_teardown_release.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_startup_crash_loop_breaker.py": {"patch_targets": [], "private_reads": 5},
