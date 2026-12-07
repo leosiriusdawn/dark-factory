@@ -972,6 +972,7 @@ class WorktreeKind(Enum):
     MAIN_SWEEP = '_mainsweep-'
     DRIFT_CHECK = '_driftcheck-'
     MERGE_SCREEN = '_mergescreen-'
+    CULPRIT_SCAN = '_culpritscan-'
 
 
 #: The kinds :meth:`GitOps.ephemeral_worktree` may warm-seed, and the site each
@@ -1049,6 +1050,7 @@ PROTECTED_PREFIXES: dict[str, str] = {
     ScreenLane.MERGER.value: 'merge-screen-lane',
     ScreenLane.CHAIN.value: 'merge-screen-lane',
     WorktreeKind.MERGE_SCREEN.value: 'merge-screen-fallback',
+    WorktreeKind.CULPRIT_SCAN.value: 'merge-culprit-scan',
 }
 
 
@@ -3859,6 +3861,90 @@ class GitOps:
                 )
         finally:
             await remove_tree(path, ignore_errors=True)
+
+    async def reclaim_leaked(self, kind: WorktreeKind) -> tuple[Path, ...]:
+        """Remove every *kind* worktree under worktree_base that no live process owns.
+
+        Liveness is the ``<name>.lock`` flock :meth:`ephemeral_worktree` holds
+        for its whole lifetime and takes before its ``git worktree add`` (the
+        same lock warm-lane-gc.sh tests), so an entry whose lock this call wins
+        has no owner. Such an entry gets :meth:`_remove_ephemeral_worktree`'s
+        scoped remove (never a prune, DD5), and its lock file is unlinked while
+        still held once the tree is confirmed absent. An orphan ``.lock`` with
+        no tree counts as an entry. Returns the entries reclaimed; one entry's
+        failure is a WARNING and never raised.
+        """
+        reclaimed: list[Path] = []
+        for path in self._entries_of_kind(kind):
+            try:
+                if await self._reclaim_if_unowned(path, kind):
+                    reclaimed.append(path)
+            except Exception:
+                logger.warning(
+                    'reclaim_leaked(%s): could not reclaim %s', kind.name, path, exc_info=True,
+                )
+        return tuple(reclaimed)
+
+    def _entries_of_kind(self, kind: WorktreeKind) -> list[Path]:
+        """The worktree paths of *kind* under worktree_base, named by a tree or by its lone lock."""
+        base = self.worktree_base
+        if not base.is_dir():
+            return []
+        names = {
+            entry.name.removesuffix('.lock')
+            for entry in base.iterdir()
+            if entry.name.startswith(kind.value)
+        }
+        return [base / name for name in sorted(names)]
+
+    async def _reclaim_if_unowned(self, path: Path, kind: WorktreeKind) -> bool:
+        lock_path = lane_lock_path(path)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return False
+            if path.exists() or path.is_symlink():
+                await self._remove_ephemeral_worktree(path, kind)
+            if not path_confirmed_absent(path):
+                logger.warning(
+                    'reclaim_leaked(%s): %s survived its removal; keeping %s',
+                    kind.name, path, lock_path,
+                )
+                return False
+            os.unlink(lock_path)
+            logger.info('reclaim_leaked(%s): removed %s, which no live process owned', kind.name, path)
+            return True
+        finally:
+            os.close(lock_fd)
+
+    async def merge_commit_into_worktree(self, worktree: Path, commit: str) -> bool:
+        """``git merge --no-ff`` *commit* by sha into *worktree*'s HEAD; True when it completed.
+
+        Unlike :meth:`merge_branch_into_worktree`, nothing is resolved by
+        branch name. A commit HEAD already contains completes with HEAD
+        unchanged. Any failure aborts the merge, logs rc and stderr at INFO,
+        and returns False; a git failure never raises.
+        """
+        try:
+            _rc, head, _err = await _run(['git', 'rev-parse', 'HEAD'], cwd=worktree)
+            message = f'culprit scan: {commit[:12]} alone on {head.strip()[:12]}'
+            rc, _out, err = await _run(
+                ['git', 'merge', '--no-ff', '-m', message, commit], cwd=worktree,
+            )
+        except Exception:
+            logger.info('merge_commit_into_worktree: merging %s in %s raised', commit, worktree, exc_info=True)
+            rc, err = -1, ''
+        if rc == 0:
+            return True
+        logger.info(
+            'merge_commit_into_worktree: %s did not merge in %s (rc=%d): %s',
+            commit, worktree, rc, err.strip(),
+        )
+        with contextlib.suppress(Exception):
+            await self.abort_merge(worktree)
+        return False
 
     def pool_in_use(self) -> bool:
         """True iff a warm or spec lane pool is configured on this host (task 2099).

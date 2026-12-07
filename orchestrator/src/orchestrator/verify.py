@@ -164,6 +164,7 @@ from orchestrator.verify_cmd import (
     serial_pytest,
     split_and_chain_segments,
     split_chain_tail,
+    with_collect_only,
     with_defect_plugin,
     with_junitxml,
     with_pytest_timeout,
@@ -8054,6 +8055,15 @@ async def _provision_main_tip_worktree(
     )
 
 
+async def provision_merge_tree(worktree: Path, config: OrchestratorConfig) -> bool:
+    """Provision a tree the caller has already merged into, as the merge gate provisions its own.
+
+    ``_provision_main_tip_worktree`` in the merge role: False only when the
+    provisioning command ran and failed.
+    """
+    return await _provision_main_tip_worktree(worktree, config, role='merge')
+
+
 @contextlib.asynccontextmanager
 async def _provisioned_ephemeral_worktree(
     config: OrchestratorConfig,
@@ -8066,10 +8076,12 @@ async def _provisioned_ephemeral_worktree(
 ) -> AsyncIterator[Path]:
     """``GitOps.ephemeral_worktree``, provisioned before the body runs.
 
-    Every ``WorktreeKind`` is a main-tip kind, so each takes
-    ``_provision_main_tip_worktree``'s policy; a kind that is not would need
-    its own. Provisioning follows any warm seed: the seed fills ``target/``,
-    provisioning fills the venv and ``node_modules``.
+    Every ``WorktreeKind`` passed here is a main-tip kind, so each takes
+    ``_provision_main_tip_worktree``'s policy. ``CULPRIT_SCAN`` is not one:
+    the culprit scan merges into its tree first and then provisions it itself,
+    through ``provision_merge_tree`` (merge_lane/culprit_scan.py). Provisioning
+    follows any warm seed: the seed fills ``target/``, provisioning fills the
+    venv and ``node_modules``.
     """
     async with git_ops.ephemeral_worktree(
         kind, sha, warm_seed=warm_seed,
@@ -12137,6 +12149,30 @@ async def _run_isolated_confirm_group(
     )).outcome is _RerunOutcome.passed
 
 
+def node_id_module_candidates(
+    tree: Path, module_configs: Mapping[str, ModuleConfig], node_id: str, *, require_file: bool = True,
+) -> tuple[tuple[str, str], ...]:
+    """Every ``(prefix, qualified id)`` whose module in *tree* holds *node_id*'s file, in *module_configs* order.
+
+    ``<tree>/<prefix>/<file>`` existing makes *node_id* module-relative, qualified
+    as ``<prefix>/<node_id>``; a ``<prefix>/``-led file existing at
+    ``<tree>/<file>`` is already root-qualified and kept verbatim. With
+    *require_file* False a ``<prefix>/``-led id names its module whether or
+    not its file is in *tree*. An empty prefix is never a candidate: it would
+    match every id.
+    """
+    file_part = node_id.split('::', 1)[0]
+    candidates: list[tuple[str, str]] = []
+    for prefix in module_configs:
+        if not prefix:
+            continue
+        if (tree / prefix / file_part).exists():
+            candidates.append((prefix, f'{prefix}/{node_id}'))
+        elif file_part.startswith(f'{prefix}/') and (not require_file or (tree / file_part).exists()):
+            candidates.append((prefix, node_id))
+    return tuple(candidates)
+
+
 def _group_node_ids_by_subproject(
     worktree: Path,
     module_configs: dict[str, ModuleConfig],
@@ -12207,16 +12243,9 @@ def _group_node_ids_by_subproject(
             "'/<node_id>'",
             log_label, module_configs[''].test_command,
         )
-    probe_prefixes = [prefix for prefix in module_configs if prefix]
     groups: dict[str, list[str]] = {}
     for node_id in node_ids:
-        file_part = node_id.split('::', 1)[0]
-        candidates: list[tuple[str, str]] = []
-        for prefix in probe_prefixes:
-            if (worktree / prefix / file_part).exists():
-                candidates.append((prefix, f'{prefix}/{node_id}'))
-            elif file_part.startswith(f'{prefix}/') and (worktree / file_part).exists():
-                candidates.append((prefix, node_id))
+        candidates = node_id_module_candidates(worktree, module_configs, node_id)
         if not candidates:
             logger.info(
                 '%s: node-id %r did not map to any discovered subproject in '
@@ -12224,15 +12253,15 @@ def _group_node_ids_by_subproject(
                 log_label, node_id, worktree,
             )
             return None
+        matched_prefix, matched_node_id = candidates[0]
         if len(candidates) > 1:
             logger.warning(
                 '%s: node-id %r matched %d discovered subprojects (%s) in %s '
                 '— using %r; a relative path shared across subprojects can '
                 'mis-attribute the isolated re-run to the wrong ModuleConfig',
                 log_label, node_id, len(candidates), [c[0] for c in candidates],
-                worktree, candidates[0][0],
+                worktree, matched_prefix,
             )
-        matched_prefix, matched_node_id = candidates[0]
         groups.setdefault(matched_prefix, []).append(matched_node_id)
     return groups
 
@@ -12339,6 +12368,28 @@ _NODE_ID_RUN_TIMEOUT_SECS: int = 300
 _NODE_ID_UNREPORTED = NodeIdResult('error')
 
 
+@dataclass(frozen=True)
+class NodeIdGroup:
+    """One module's node ids, already mapped: each caller id to its qualified id."""
+
+    module: ModuleConfig
+    qualified_by_id: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class NodeIdGroupRun:
+    """One group's outcome from :func:`run_node_id_groups`.
+
+    ``results`` holds each caller id's result. ``verify`` is the verify result
+    of the first run in which an id read ``'fail'``, else of the group's first
+    run, and None when no run returned one.
+    """
+
+    module: str
+    results: Mapping[str, NodeIdResult]
+    verify: VerifyResult | None
+
+
 def _node_id_results(
     report: Path, prefix: str, qualified_by_id: Mapping[str, str],
 ) -> dict[str, NodeIdResult] | None:
@@ -12373,10 +12424,11 @@ async def _node_id_run(
     module_config: ModuleConfig,
     qualified_by_id: Mapping[str, str],
     report: Path,
-) -> dict[str, NodeIdResult] | None:
-    """One run of *qualified_by_id* into *report*, read back per reported id; ``None`` when no report was read."""
+) -> tuple[dict[str, NodeIdResult] | None, VerifyResult | None]:
+    """One run of *qualified_by_id* into *report*: each reported id's result (``None`` when no
+    report was read) and the run's verify result (``None`` when it raised)."""
     try:
-        await run_verification(
+        verify = await run_verification(
             tree, config,
             _node_id_test_config(
                 module_config, list(qualified_by_id.values()),
@@ -12389,8 +12441,8 @@ async def _node_id_run(
             'run_node_ids: running %s in module %r raised — each reads error',
             list(qualified_by_id), module_config.prefix, exc_info=True,
         )
-        return None
-    return _node_id_results(report, module_config.prefix, qualified_by_id)
+        return None, None
+    return _node_id_results(report, module_config.prefix, qualified_by_id), verify
 
 
 _NodeIdSubsetRun = Callable[[Sequence[str]], Awaitable[dict[str, NodeIdResult] | None]]
@@ -12417,26 +12469,31 @@ async def _bisect_refused_run(
 
 
 async def _run_node_id_group(
-    tree: Path,
-    config: OrchestratorConfig,
-    module_config: ModuleConfig,
-    qualified_by_id: Mapping[str, str],
-    report: Path | None,
-) -> dict[str, NodeIdResult]:
+    tree: Path, config: OrchestratorConfig, group: NodeIdGroup, report: Path | None,
+) -> NodeIdGroupRun:
     """Every id of one module's group, run together into *report*, which is removed afterwards.
 
     A run whose written report records none of its ids is bisected.
     """
+    module_config, qualified_by_id = group.module, group.qualified_by_id
     if report is None:
         logger.warning(
             'run_node_ids: no junit report path in %s for module %r — %s each read error',
             tree, module_config.prefix, list(qualified_by_id),
         )
-        return {node_id: _NODE_ID_UNREPORTED for node_id in qualified_by_id}
+        return NodeIdGroupRun(
+            module=module_config.prefix,
+            results=MappingProxyType({node_id: _NODE_ID_UNREPORTED for node_id in qualified_by_id}),
+            verify=None,
+        )
+    runs: list[tuple[dict[str, NodeIdResult] | None, VerifyResult]] = []
 
     async def run(node_ids: Sequence[str]) -> dict[str, NodeIdResult] | None:
         subset = {node_id: qualified_by_id[node_id] for node_id in node_ids}
-        return await _node_id_run(tree, config, module_config, subset, report)
+        results, verify = await _node_id_run(tree, config, module_config, subset, report)
+        if verify is not None:
+            runs.append((results, verify))
+        return results
 
     try:
         results = await run(list(qualified_by_id))
@@ -12445,7 +12502,107 @@ async def _run_node_id_group(
     finally:
         _clear_junit_report(report)
     reported = results or {}
-    return {node_id: reported.get(node_id, _NODE_ID_UNREPORTED) for node_id in qualified_by_id}
+    return NodeIdGroupRun(
+        module=module_config.prefix,
+        results=MappingProxyType(
+            {node_id: reported.get(node_id, _NODE_ID_UNREPORTED) for node_id in qualified_by_id},
+        ),
+        verify=_group_verify(runs),
+    )
+
+
+def _group_verify(
+    runs: Sequence[tuple[Mapping[str, NodeIdResult] | None, VerifyResult]],
+) -> VerifyResult | None:
+    """The verify of the first run in which an id read ``'fail'``, else of the first run."""
+    for results, verify in runs:
+        if results and any(result.status == 'fail' for result in results.values()):
+            return verify
+    return runs[0][1] if runs else None
+
+
+class NodeIdCollection(StrEnum):
+    """What a tree's pytest collection says of one node id (:func:`node_id_collections`)."""
+
+    CONTAINS = 'contains'
+    NOT_IN_FILE = 'not_in_file'
+    NOT_COLLECTED = 'not_collected'
+
+
+#: pytest's exit codes for a session that collected, and one that collected no tests.
+_PYTEST_RC_OK = 0
+_PYTEST_RC_NO_TESTS = 5
+
+
+async def node_id_collections(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, qualified_ids: Iterable[str],
+) -> dict[str, NodeIdCollection]:
+    """Whether *tree* holds each of *qualified_ids*, from pytest ``--collect-only`` exit codes alone.
+
+    Each id is probed first, serially: exit 0 is ``CONTAINS``. pytest exits 4
+    both for an id missing from a collecting file and for a file or conftest
+    that does not collect, so the file of each id not contained is probed
+    next, once however many of its ids need it: 0 or 5 (no tests) is
+    ``NOT_IN_FILE``, anything else ``NOT_COLLECTED``. No output is parsed:
+    an ``addopts = -q`` listing is not parseable. A probe that cannot be
+    formed or run reads ``NOT_COLLECTED``, the fail-safe side; never raises.
+    Each probe is the module's test command in ``_node_id_test_config``'s
+    form, minus the per-test timeout, plus ``--collect-only``.
+    """
+    held: dict[str, NodeIdCollection] = {}
+    by_file: dict[str, NodeIdCollection] = {}
+    for qualified_id in qualified_ids:
+        if await _collect_only_rc(tree, config, module_config, qualified_id) == _PYTEST_RC_OK:
+            held[qualified_id] = NodeIdCollection.CONTAINS
+            continue
+        file_part = qualified_id.split('::', 1)[0]
+        if file_part not in by_file:
+            file_rc = await _collect_only_rc(tree, config, module_config, file_part)
+            by_file[file_part] = (
+                NodeIdCollection.NOT_IN_FILE if file_rc in (_PYTEST_RC_OK, _PYTEST_RC_NO_TESTS)
+                else NodeIdCollection.NOT_COLLECTED
+            )
+        held[qualified_id] = by_file[file_part]
+    return held
+
+
+def _collect_only_command(module_config: ModuleConfig, target: str, *, tree: Path) -> str | None:
+    """The module's test command scoped to *target*, serial, collect-only; None when it cannot be."""
+    if module_config.test_command is None:
+        return None
+    peeled = peel_uv_run_sync_flags(module_config.test_command)
+    serial = _serial_confirm_pytest_str(
+        _scope_to_keyword(peeled.core, 'pytest', [target]), invocation_dir=tree,
+    )
+    if serial is None:
+        return None
+    parsed = parse_config_command(serial)
+    probe = with_collect_only(parsed)
+    return None if probe is parsed else peeled.restore(render(probe))
+
+
+async def _collect_only_rc(
+    tree: Path, config: OrchestratorConfig, module_config: ModuleConfig, target: str,
+) -> int | None:
+    """The exit code of collecting *target* alone; None when it was not run to an exit."""
+    cmd = _collect_only_command(module_config, target, tree=tree)
+    if cmd is None:
+        logger.info(
+            'node_id_collections: module %r test command %r cannot be made collect-only for %s',
+            module_config.prefix, module_config.test_command, target,
+        )
+        return None
+    try:
+        outcome = await _run_cmd(
+            cmd, tree, _NODE_ID_RUN_TIMEOUT_SECS,
+            env=_resolve_verify_env(config, module_config, role='merge'),
+        )
+    except Exception:
+        logger.warning('node_id_collections: collecting %s in %s raised', target, tree, exc_info=True)
+        return None
+    if isinstance(outcome, ScopeLaunchRefused) or outcome[2]:
+        return None
+    return outcome[0]
 
 
 def _node_ids_by_module(
@@ -12523,23 +12680,42 @@ async def run_node_id_results(
     ``detail == ''``.
     """
     mc_by_prefix = {mc.prefix: mc for mc in module_configs}
-    qualified_by_prefix = _node_ids_by_module(tree, mc_by_prefix, ids)
+    groups = [
+        NodeIdGroup(module=mc_by_prefix[prefix], qualified_by_id=qualified_by_id)
+        for prefix, qualified_by_id in _node_ids_by_module(tree, mc_by_prefix, ids).items()
+    ]
+    group_runs = await run_node_id_groups(tree, config, groups, concurrent_groups=concurrent_groups)
+    results: dict[str, NodeIdResult] = {}
+    for group_run in group_runs:
+        results.update(group_run.results)
+    return MappingProxyType({node_id: results.get(node_id, _NODE_ID_UNREPORTED) for node_id in ids})
+
+
+async def run_node_id_groups(
+    tree: Path,
+    config: OrchestratorConfig,
+    groups: Sequence[NodeIdGroup],
+    *,
+    concurrent_groups: bool = False,
+) -> tuple[NodeIdGroupRun, ...]:
+    """Run each already-mapped group in *tree*; one :class:`NodeIdGroupRun` per group, in order.
+
+    The runner behind :func:`run_node_id_results` (INV-5: one node-id
+    runner), for a caller that mapped its ids itself: each group runs as
+    that function describes, writing its own junit report, serially unless
+    *concurrent_groups*.
+    """
     token = uuid.uuid4().hex
 
-    def run_group(prefix: str) -> Awaitable[dict[str, NodeIdResult]]:
+    def run_group(index: int, group: NodeIdGroup) -> Awaitable[NodeIdGroupRun]:
         return _run_node_id_group(
-            tree, config, mc_by_prefix[prefix], qualified_by_prefix[prefix],
-            _prepare_junit_report_path(tree, prefix, group=f'node-ids-{token}'),
+            tree, config, group,
+            _prepare_junit_report_path(tree, group.module.prefix, group=f'node-ids-{token}-{index}'),
         )
 
     if concurrent_groups:
-        group_results = await gather_unwound(*map(run_group, qualified_by_prefix))
-    else:
-        group_results = [await run_group(prefix) for prefix in qualified_by_prefix]
-    results: dict[str, NodeIdResult] = {}
-    for one_group in group_results:
-        results.update(one_group)
-    return MappingProxyType({node_id: results.get(node_id, _NODE_ID_UNREPORTED) for node_id in ids})
+        return tuple(await gather_unwound(*(run_group(i, g) for i, g in enumerate(groups))))
+    return tuple([await run_group(i, g) for i, g in enumerate(groups)])
 
 
 #: Generous per-test timeout (seconds) injected into the main-tip-sweep
