@@ -2932,8 +2932,7 @@ def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
     _assert_the_orchestrator_honours_the_written_request(tmp_path)
 
 
-# Delays every interpreter start so their sleeps alone outlast _run_script's whole-run bound. The stall clock counts
-# each sleep as own time, so a real start here has only _SWEEP_STALL_TIMEOUT_SECS minus this before it reads as a stall.
+# Same 6-start sweep shape, so same value and rationale as _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS.
 _STARVED_HONOURED_REQUEST_SPAWN_LATENCY_SECS = 4
 
 
