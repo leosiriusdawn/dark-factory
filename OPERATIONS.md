@@ -1516,7 +1516,10 @@ re-dispatch does not inherit the last slot's silence. Nor does it count from
 earlier than the end of a fleet-wide usage pause. While
 `UsageGate.is_paused` holds, the service files nothing, and the first pass
 after the pause floors every age at that pass. The phase is the newest
-`phase_enter` inside the slot.
+`phase_enter` inside the slot. A pause only postpones a filing: it
+never resolves an open alarm. The service resolves one when the task writes
+an event, so that its silence falls back under the threshold, or when the
+task leaves its slot.
 
 **Why not the claimant.** The detector never reads `claimant_run_id` or
 `heartbeat_at`. `TaskWorkflow._claimant_heartbeat_loop` runs as its own task

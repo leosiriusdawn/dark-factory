@@ -73,8 +73,8 @@ def _stall_in_escalated(h: Harness) -> None:
     h.event_store.emit(EventType.invocation_end, task_id=TID, phase='escalated', role='steward', data={})
 
 
-def _seven_hours_on() -> Callable[[], datetime]:
-    later = datetime.now(UTC) + timedelta(hours=7)
+def _an_hour_past_the_escalated_threshold(h: Harness) -> Callable[[], datetime]:
+    later = datetime.now(UTC) + timedelta(seconds=h.config.progress_age.escalated_threshold_secs + 3600)
     return lambda: later
 
 
@@ -110,7 +110,7 @@ class TestProgressAgePass:
     async def test_a_stalled_slot_with_a_fresh_claimant_is_filed_on_the_harness_queue(self, harness, live_tasks):
         _hold_slot(harness, TID, live_tasks('slot-42'), datetime.now(UTC))
         _stall_in_escalated(harness)
-        clock = _seven_hours_on()
+        clock = _an_hour_past_the_escalated_threshold(harness)
         row = {'status': 'in-progress', 'claimant_run_id': f'{RUN}/{TID}/pid=1', 'heartbeat_at': clock().isoformat()}
         ttl = timedelta(seconds=harness.config.claimant_liveness_ttl_secs)
         assert is_stranded(row, clock(), ttl) is False
@@ -121,12 +121,12 @@ class TestProgressAgePass:
         assert l1.level == 1
         assert TID in l1.summary
         assert 'escalated' in l1.summary
-        assert '7.0h' in l1.summary
+        assert f'{(harness.config.progress_age.escalated_threshold_secs + 3600) / 3600:.1f}h' in l1.summary
 
     async def test_the_kill_switch_is_read_when_the_pass_runs(self, harness, live_tasks):
         _hold_slot(harness, TID, live_tasks('slot-42'), datetime.now(UTC))
         _stall_in_escalated(harness)
-        service = harness._progress_age_service(BackoffPolicy(), clock=_seven_hours_on())
+        service = harness._progress_age_service(BackoffPolicy(), clock=_an_hour_past_the_escalated_threshold(harness))
 
         harness.config.progress_age.enabled = False
         await service.pass_fn()
@@ -138,7 +138,7 @@ class TestProgressAgePass:
         _stall_in_escalated(harness)
         harness.usage_gate = make_mock_gate(is_paused=True)
 
-        await harness._progress_age_service(BackoffPolicy(), clock=_seven_hours_on()).pass_fn()
+        await harness._progress_age_service(BackoffPolicy(), clock=_an_hour_past_the_escalated_threshold(harness)).pass_fn()
 
         assert _pending_stalls(harness) == []
 

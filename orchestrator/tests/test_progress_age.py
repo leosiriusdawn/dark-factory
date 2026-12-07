@@ -126,6 +126,8 @@ class TestMeasure:
 
         assert age.measured_from == resumed
         assert age.age_secs == 60.0
+        assert age.silent_secs == 550.0
+        assert age.progressed is True
 
     async def test_a_phase_entered_before_the_slot_is_no_phase(self, slot_task):
         age = measure(
@@ -415,6 +417,32 @@ class TestFleetPause:
         rig.clock.now = resumed + timedelta(seconds=DEFAULTS.escalated_threshold_secs)
         await rig.detector.run_pass()
         assert len(rig.pending()) == 1
+
+    async def test_a_pause_does_not_clear_an_open_alarm_but_a_later_event_does(self, rig):
+        rig.enter_escalated()
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs))
+        await rig.detector.run_pass()
+        [l1] = rig.pending()
+        wrapper = _wrap(rig.queue, 'esc-wrap-1', l1)
+
+        rig.paused = True
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs) + 900)
+        await rig.detector.run_pass()
+        rig.paused = False
+        rig.clock.at(_past(DEFAULTS.escalated_threshold_secs) + 1800)
+        await rig.detector.run_pass()
+
+        assert rig.queue.get(l1.id).status == 'pending'
+        assert rig.queue.get(wrapper.id).status == 'pending'
+        assert len(rig.stalled_events()) == 1
+
+        _record_progress(rig)
+        await rig.detector.run_pass()
+
+        resolved = rig.queue.get(l1.id)
+        assert resolved.status == 'resolved'
+        assert 'phase_enter' in resolved.resolution
+        assert rig.queue.get(wrapper.id).status == 'resolved'
 
 
 @pytest.mark.asyncio

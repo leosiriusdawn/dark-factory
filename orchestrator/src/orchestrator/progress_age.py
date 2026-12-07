@@ -76,18 +76,28 @@ class SlotEvents:
 
 @dataclass(frozen=True)
 class ProgressAge:
-    """How long a held slot's task has gone without recording an event, against its phase's limit."""
+    """How long a held slot's task has gone without recording an event, against its phase's limit.
+
+    ``silent_secs`` is the time since the task's newest event (or its slot's
+    start).  ``age_secs`` is the same time floored at the fleet's last resume:
+    a pause postpones a filing, but it is no evidence that a task progressed.
+    """
 
     task_id: str
     phase: WorkflowState | None
     last: TaskEvent | None
     measured_from: datetime
     age_secs: float
+    silent_secs: float
     threshold_secs: float
 
     @property
     def breached(self) -> bool:
         return self.age_secs >= self.threshold_secs
+
+    @property
+    def progressed(self) -> bool:
+        return self.silent_secs < self.threshold_secs
 
 
 def threshold_secs_for(phase: WorkflowState | None, cfg: ProgressAgeConfig) -> float:
@@ -118,12 +128,10 @@ def measure(
     cfg: ProgressAgeConfig,
 ) -> ProgressAge:
     """The progress age of *slot*: time since its newest event, no earlier than the slot's start or the fleet's resume."""
-    floors = [slot.started_at]
+    active_at = slot.started_at
     if events.last is not None:
-        floors.append(events.last.timestamp)
-    if resumed_at is not None:
-        floors.append(resumed_at)
-    measured_from = max(floors)
+        active_at = max(active_at, events.last.timestamp)
+    measured_from = active_at if resumed_at is None else max(active_at, resumed_at)
     phase = _slot_phase(task_id, slot, events.last_phase_enter)
     return ProgressAge(
         task_id=task_id,
@@ -131,6 +139,7 @@ def measure(
         last=events.last,
         measured_from=measured_from,
         age_secs=(now - measured_from).total_seconds(),
+        silent_secs=(now - active_at).total_seconds(),
         threshold_secs=threshold_secs_for(phase, cfg),
     )
 
@@ -228,7 +237,7 @@ def _cleared_resolution(age: ProgressAge) -> str:
         else 'recorded no event'
     )
     return (
-        f'progress resumed: task {age.task_id} {newest}; {_hours(age.age_secs)} is under '
+        f'progress resumed: task {age.task_id} {newest}; {_hours(age.silent_secs)} is under '
         f'its {_hours(age.threshold_secs)} threshold {_where(age.phase)}'
     )
 
@@ -358,7 +367,7 @@ class ProgressAgeDetector:
 def _cleared_sentinels(
     open_sentinels: Collection[str], ages: Mapping[str, ProgressAge],
 ) -> list[tuple[str, str]]:
-    """Each open stall sentinel whose task left its slot or is back under its threshold, with its resolution."""
+    """Each open stall sentinel whose task left its slot or recorded an event within its threshold, with its resolution."""
     cleared: list[tuple[str, str]] = []
     for sentinel in open_sentinels:
         if not sentinel.startswith(PROGRESS_STALL_SENTINEL_PREFIX):
@@ -366,6 +375,6 @@ def _cleared_sentinels(
         age = ages.get(sentinel.removeprefix(PROGRESS_STALL_SENTINEL_PREFIX))
         if age is None:
             cleared.append((sentinel, 'slot no longer held: the task left its workflow slot'))
-        elif not age.breached:
+        elif age.progressed:
             cleared.append((sentinel, _cleared_resolution(age)))
     return cleared
