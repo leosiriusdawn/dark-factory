@@ -474,6 +474,18 @@ def _stamp_resolved(db_path: Path, test_id: str) -> None:
         conn.close()
 
 
+def _reassign_at(db_path: Path, test_id: str, owner_assigned_at: str) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            'UPDATE flake_debt SET owner_assigned_at = ? WHERE test_id = ?',
+            (owner_assigned_at, test_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _reopen_as_cycle(db_path: Path, test_id: str, open_count: int) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
@@ -536,6 +548,7 @@ class TestNonConvergence:
         for fact in ('3 days', '9001', 'open_count 1', 'offline_lane', 'cleared', 'verify-x'):
             assert fact in record.detail, fact
         assert f'since its cycle opened at {_days_ago(4)}' in record.detail
+        assert 'age from opened_at' in record.evidence[0]['measured_at']
         assert 'owner_assigned_at=not recorded' in record.evidence[0]['measured_at']
         assert fx.tasks.task_calls == ['9001']
         assert pending_at_reread == [0]
@@ -603,6 +616,22 @@ class TestNonConvergence:
         fx.tasks.tasks['9001'] = {'status': 'pending'}
         fx.tasks.on_call = lambda method: (
             _stamp_resolved(fx.db_path, A) if method == 'get_statuses' else None
+        )
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+
+    async def test_a_row_whose_owner_was_reassigned_after_the_report_read_is_not_escalated(
+        self, fx,
+    ):
+        seed_debt(
+            fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001',
+            owner_assigned_at=_days_ago(4),
+        )
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        fx.tasks.on_call = lambda method: (
+            _reassign_at(fx.db_path, A, NOW.isoformat()) if method == 'get_statuses' else None
         )
 
         await fx.tick(_cfg())
@@ -727,7 +756,7 @@ class TestNonConvergence:
         )
         assert f'cycle opened at {_days_ago(4)}' in second.detail
         assert 'stalled 3d 0h' in second.summary
-        assert 'open 3d' not in second.summary
+        assert 'age from owner_assigned_at' in second.evidence[0]['measured_at']
         assert f'owner_assigned_at={row.owner_assigned_at}' in second.evidence[0]['measured_at']
         assert f'opened_at={_days_ago(4)}' in second.evidence[0]['measured_at']
 

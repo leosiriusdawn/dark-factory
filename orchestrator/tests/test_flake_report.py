@@ -42,12 +42,16 @@ from orchestrator.flake_report import (
     LEDGER_NO_TABLES,
     LEDGER_OK,
     LEDGER_UNREADABLE,
+    BackstopAnchor,
+    BackstopSince,
     DebtReportRow,
     FlakeLedgerReport,
     GateBlindCounter,
     NonConvergenceCounter,
     SystemicCounter,
     _parse_stamp,
+    backstop_age,
+    backstop_since,
     build_chains,
     build_configured_report,
     build_report,
@@ -358,9 +362,15 @@ class TestBackstopAgeIsTheOwnersTenure:
         assert counter.over_age_tests == 1
         assert counter.oldest_age == timedelta(days=4)
 
-    def test_the_helper_picks_the_assignment_then_the_opening(self):
-        from orchestrator.flake_report import backstop_age
+    def test_the_anchor_is_the_assignment_then_the_opening(self):
+        assert backstop_since(
+            _debt(opened_at=_ago(10), owner_assigned_at=_ago(1)),
+        ) == BackstopSince(BackstopAnchor.OWNER_ASSIGNED_AT, _ago(1))
+        assert backstop_since(_debt(opened_at=_ago(10))) == BackstopSince(
+            BackstopAnchor.OPENED_AT, _ago(10),
+        )
 
+    def test_the_helper_picks_the_assignment_then_the_opening(self):
         assert backstop_age(
             _debt(opened_at=_ago(10), owner_assigned_at=_ago(1)), _NOW,
         ) == timedelta(days=1)

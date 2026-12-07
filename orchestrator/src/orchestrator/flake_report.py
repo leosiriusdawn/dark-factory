@@ -53,6 +53,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 
@@ -236,17 +237,40 @@ def is_over_age(age: timedelta | None, age_days: int) -> bool:
     return age is not None and age > timedelta(days=age_days)
 
 
-def backstop_age(debt: DebtRow, now: datetime) -> timedelta | None:
-    """The §5.6 class-2 age of *debt*: how long its CURRENT owner has held the row.
+class BackstopAnchor(StrEnum):
+    """The ``flake_debt`` column a row's backstop age is measured from."""
 
-    Measured from ``owner_assigned_at`` when the ledger recorded the claim, else from the
-    cycle's ``opened_at`` (an unowned row, or an owner claimed before the column existed).
-    A replacement owner in an old cycle is therefore judged on its own tenure, not the
-    cycle's: plans/flake-ledger-prd.md §5.9.  ``None`` when that stamp will not parse
-    (:func:`_parse_stamp`).
+    OWNER_ASSIGNED_AT = 'owner_assigned_at'
+    OPENED_AT = 'opened_at'
+
+
+@dataclass(frozen=True)
+class BackstopSince:
+    """Where a row's backstop age starts: the column, and the stamp it holds."""
+
+    anchor: BackstopAnchor
+    stamp: str
+
+
+def backstop_since(debt: DebtRow) -> BackstopSince:
+    """The stamp the §5.6 class-2 age of *debt* is measured from.
+
+    ``owner_assigned_at`` when the ledger recorded the claim, else the cycle's
+    ``opened_at`` (an unowned row, or an owner claimed before the column existed).  A
+    replacement owner in an old cycle is therefore judged on its own tenure, not the
+    cycle's: plans/flake-ledger-prd.md §5.9.
     """
-    assigned = debt.owner_assigned_at
-    since = _parse_stamp(debt.opened_at if assigned is None else assigned)
+    if debt.owner_assigned_at is None:
+        return BackstopSince(BackstopAnchor.OPENED_AT, debt.opened_at)
+    return BackstopSince(BackstopAnchor.OWNER_ASSIGNED_AT, debt.owner_assigned_at)
+
+
+def backstop_age(debt: DebtRow, now: datetime) -> timedelta | None:
+    """How long *debt*'s CURRENT owner has held the row, from :func:`backstop_since`.
+
+    ``None`` when that stamp will not parse (:func:`_parse_stamp`).
+    """
+    since = _parse_stamp(backstop_since(debt).stamp)
     return None if since is None else now - since
 
 

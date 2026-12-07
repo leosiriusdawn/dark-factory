@@ -19,7 +19,7 @@ import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
@@ -41,11 +41,14 @@ from orchestrator.flake_ledger import (
     read_debt,
 )
 from orchestrator.flake_report import (
+    BackstopAnchor,
     DebtReportRow,
     FlakeLedgerReport,
     GateBlindCounter,
     OwnerStatuses,
     SystemicCounter,
+    backstop_age,
+    backstop_since,
     build_configured_report,
     corroborate_owners,
     format_age,
@@ -272,7 +275,8 @@ class _OwnerUnreadable(Exception):
 
 
 def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]:
-    """Every open row past the age backstop, oldest first.
+    """Every open row past the age backstop, in cycle-opening order (``opened_at``), which
+    is not the order of their backstop ages.
 
     Only from a measured report whose batch owner read succeeded.  An unowned row whose
     owner filing is still on the due list is the drain's to report, so it is left out.
@@ -324,13 +328,17 @@ def _non_convergence_covers(debt: DebtRow) -> tuple[RecordCover, ...]:
     return _alarm_covers(non_convergence_sentinel(debt), _non_convergence_also_covered_by(debt))
 
 
+def _cycle_identity(debt: DebtRow) -> tuple[str, int, str | None, str | None]:
+    """The cycle, its owner and its backstop clock: what a live re-read must still match."""
+    return (debt.opened_at, debt.open_count, debt.owner_task_id, debt.owner_assigned_at)
+
+
 async def _same_open_cycle(db_path: Path, debt: DebtRow) -> DebtRow | None:
-    """*debt*'s row re-read live, or ``None`` unless it is still the same open cycle."""
+    """*debt*'s row re-read live, or ``None`` unless :func:`_cycle_identity` still holds."""
     live = await asyncio.to_thread(read_debt, db_path, debt.test_id)
     if live is None or live.resolved_at is not None:
         return None
-    same = (live.opened_at, live.open_count, live.owner_task_id)
-    return live if same == (debt.opened_at, debt.open_count, debt.owner_task_id) else None
+    return live if _cycle_identity(live) == _cycle_identity(debt) else None
 
 
 def _origin(owner: dict | None) -> dict[str, str]:
@@ -345,26 +353,21 @@ def _origin(owner: dict | None) -> dict[str, str]:
 
 
 def _non_convergence_alarm(
-    debt: DebtRow, age_delta: timedelta | None, owner: dict | None, age_days: int, now: datetime,
+    debt: DebtRow, owner: dict | None, age_days: int, now: datetime,
 ) -> HealthAlarm:
-    age = format_age(age_delta)
+    age = format_age(backstop_age(debt, now))
     if debt.owner_task_id is None:
         owner_text = 'no owner: no live task owns this row and no owner filing is pending'
     else:
         liveness = owner_liveness(None if owner is None else owner.get('status'))
         owner_text = f'task {debt.owner_task_id}, {_OWNER_LABEL[liveness]}'
-    # The same field flake_report.backstop_age measures from.
-    if debt.owner_assigned_at is None:
-        clock = f'since its cycle opened at {debt.opened_at}'
-        cycle = f'open_count {debt.open_count}; no owner assignment recorded'
-        assigned = 'not recorded'
-    else:
-        clock = (
-            f'since the ledger assigned owner task {debt.owner_task_id} '
-            f'at {debt.owner_assigned_at}'
-        )
+    since = backstop_since(debt)
+    if since.anchor is BackstopAnchor.OWNER_ASSIGNED_AT:
+        clock = f'since the ledger assigned owner task {debt.owner_task_id} at {since.stamp}'
         cycle = f'open_count {debt.open_count}, cycle opened at {debt.opened_at}'
-        assigned = debt.owner_assigned_at
+    else:
+        clock = f'since its cycle opened at {since.stamp}'
+        cycle = f'open_count {debt.open_count}; no owner assignment recorded'
     origin = _origin(owner)
     return HealthAlarm(
         category=EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
@@ -393,7 +396,8 @@ def _non_convergence_alarm(
                     f'owner {owner_text}'
                 ),
                 'measured_at': (
-                    f'opened_at={debt.opened_at}; owner_assigned_at={assigned}; '
+                    f'age from {since.anchor}; opened_at={debt.opened_at}; '
+                    f'owner_assigned_at={debt.owner_assigned_at or "not recorded"}; '
                     f'read at {now.isoformat()}'
                 ),
                 'ref': _owner_ref(debt.owner_task_id),
@@ -434,7 +438,7 @@ async def _corroborated_alarm(
         if attempt.owner_read is None:
             raise _OwnerUnreadable(debt.owner_task_id)
         owner = attempt.owner_read.task
-    return _non_convergence_alarm(debt, row.age, owner, age_days, now)
+    return _non_convergence_alarm(debt, owner, age_days, now)
 
 
 # --- filing --------------------------------------------------------------------
