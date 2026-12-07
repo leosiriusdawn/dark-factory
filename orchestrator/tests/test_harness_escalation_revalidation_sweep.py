@@ -257,6 +257,7 @@ class TestReconSweepClosesMootEscalations:
     async def test_an_l2_on_a_landed_branch_with_no_workflow_closes(self, tmp_path):
         h = _real_queue_harness(
             tmp_path, statuses={'300': 'in-progress'}, marker='abc123',
+            rows={'300': {'id': '300', 'status': 'in-progress', 'metadata': {}}},
         )
         _file(h, 'esc-300-1', '300', level=2)
 
