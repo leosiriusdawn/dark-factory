@@ -398,6 +398,7 @@ if TYPE_CHECKING:
         SpeculativeMergeWorker,
         TrainCallbackFactory,
     )
+    from orchestrator.verify import VerifyScopeReapReport
     from orchestrator.warm_lane_pool import WarmLanePool, WarmLanePoolCensus
 
 try:
@@ -9845,35 +9846,24 @@ class Harness:
     # task 2829 (companion to reify enabling verify_use_cgroup_scope)
     # ------------------------------------------------------------------
 
-    async def _run_leftover_verify_scope_reaper_pass(self) -> None:
+    async def _run_leftover_verify_scope_reaper_pass(self) -> VerifyScopeReapReport | None:
         """Sweep THIS project's leftover ``df-verify-{tag}-*.scope`` verify
-        scopes once at startup (crash recovery).
+        scopes once at startup (crash recovery), before the first dispatch.
 
-        Companion to reify flipping ``verify_use_cgroup_scope: true``: a
-        crash/SIGKILL of a prior incarnation can strand a transient verify
-        scope whose cgroup subtree (bash → cargo → rustc) keeps running.
-        Delegates unconditionally to the fail-soft
-        ``verify.reap_leftover_verify_scopes(project_root)``, which enumerates
-        ONLY this project's TAG-SCOPED scopes (cross-project safety in the
-        shared per-user ``systemctl --user`` session) and reaps each via
-        ``_kill_cgroup_scope``.
-
-        Logs one INFO line naming each reaped unit plus a summary INFO line
-        with the count when at least one was reaped; logs at DEBUG when none,
-        to avoid boot-log noise. Wrapped in a belt-and-suspenders try/except
-        logging a bounded ``logger.error`` (NOT ``logger.exception``, matching
-        the interactive reaper's bounded-log rationale) so a systemd/reaper
-        fault can never break the startup sequence that calls this directly.
-
-        Called once unconditionally at ``run()`` startup, adjacent to the
-        interactive-worktree reaper, before the first dispatch.
+        Returns ``verify.reap_leftover_verify_scopes``'s report, or None if the
+        reaper raised. That function logs its own failures (a failed
+        enumeration, a survivor, an unconfirmed reap) at WARNING; this pass
+        logs each confirmed reap at INFO, and nothing above DEBUG when none.
+        A raise is caught and logged as a bounded ``logger.error`` so a
+        reaper fault never breaks startup.
         """
         from orchestrator import verify as verify_mod
 
         try:
-            reaped = await verify_mod.reap_leftover_verify_scopes(
+            report = await verify_mod.reap_leftover_verify_scopes(
                 self.config.project_root,
             )
+            reaped = report.reaped
             for unit in reaped:
                 logger.info('Reaped leftover verify scope: %s', unit)
             if reaped:
@@ -9885,12 +9875,14 @@ class Harness:
                 )
             else:
                 logger.debug('Verify-scope reaper: no leftover scopes reaped')
+            return report
         except Exception as exc:
             logger.error(
                 'Verify-scope reaper pass failed: %s: %s',
                 type(exc).__name__,
                 exc,
             )
+            return None
 
     async def _sweep_t3_sessions(self, budget_secs: float = _T3_STARTUP_SWEEP_BUDGET_SECS) -> None:
         """The orchestrator-start trigger of the T3 thread sweep, beside the
