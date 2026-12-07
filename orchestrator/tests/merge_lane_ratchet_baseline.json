@@ -1978,6 +1978,7 @@
     "orchestrator/tests/_verify_host_drive.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_verify_task_cli.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_workflow_helpers.py": {"patch_targets": [], "private_reads": 1},
+    "orchestrator/tests/_workflow_waiter.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/conftest.py": {"patch_targets": ["worker.run_scoped_verification"], "private_reads": 1},
     "orchestrator/tests/test_agent_capability_wiring.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_agent_session_reaper.py": {"patch_targets": [], "private_reads": 14},
