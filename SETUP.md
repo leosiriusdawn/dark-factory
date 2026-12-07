@@ -721,8 +721,27 @@ ssh options, and prints one row per contract requirement: `requirement`,
 `verdict` (`ok`, `fail`, `warn` or `waived`), `observed` and `needed`. A
 `waived` row failed a requirement the host's roster entry waives, and does not
 fail the check. It exits 0 iff no row fails, 1 when one does, and 2 on a usage
-or roster error. Its
-`network` row is `RemoteRunner.health()`'s `ssh <host> true` under the same
+or roster error.
+
+The reference is observed under the orchestrator daemon's environment, not
+your shell's: the environ of the live main process of
+`orchestrator-dark-factory.service`, with Python env selection scrubbed as
+verify scrubs every local verify spawn
+(`scripts/deploy/verify_host_reference.py::read_daemon_environment`). So a
+`node` or `uv` that only your shell's PATH reaches does not become the
+version a host is held to. To have another process stand for the daemon (an
+orchestrator run outside systemd, or another project's unit), set
+`VERIFY_HOST_DAEMON_PID` to its pid, e.g.
+`systemctl --user show -p MainPID --value <unit>`. Where your shell sees a
+fact differently, the table names both values in lines after the rows, and
+`--json` always carries both as its top-level `reference` object. A daemon
+environment that cannot be read (unit not loaded, not running, environ
+unreadable, a `VERIFY_HOST_DAEMON_PID` naming no process) exits 2; the check
+never falls back to your shell's facts. `verify_host_contract.py render`, and
+so `provision_verify_host.sh`, takes `host.env`'s `REF_*` values the same way
+and, rather than fall back, exits 1 with nothing written.
+
+The checker's `network` row is `RemoteRunner.health()`'s `ssh <host> true` under the same
 options, so it fails fast on an unreachable host where a hand-run ssh
 without `ConnectTimeout`/`ServerAlive*` would hang. Its `wrapper` row runs
 the shim probe: with `ORCH_GATE_BIN=/bin/echo` the wrapper must print its

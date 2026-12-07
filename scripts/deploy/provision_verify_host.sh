@@ -31,6 +31,12 @@ set -euo pipefail
 #   VERIFY_HOST_SSH           ssh binary (default: ssh)
 #   VERIFY_HOST_WRAPPER_PATH  the wrapper on the host (default: /usr/local/bin/orchestrator)
 #   ORCH_VERIFY_HOSTS_FILE    the roster (default: $XDG_CONFIG_HOME/orchestrator/verify-hosts.yaml)
+#   VERIFY_HOST_DAEMON_PID    a process whose environment stands for the orchestrator daemon's
+#                             (default: orchestrator-dark-factory.service's main process)
+#
+# The render's REF_* values (the node, uv, locale and time zone a host is held
+# to) are observed under that daemon environment, not this shell's; see
+# scripts/deploy/verify_host_reference.py::read_daemon_environment.
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECKOUT="$(cd "$HERE/../.." && pwd)"
