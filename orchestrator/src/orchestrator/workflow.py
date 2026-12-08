@@ -105,6 +105,7 @@ from orchestrator.agents.write_set import (
     WriteSet,
     compute_write_set,
     ensure_sandbox_dirs,
+    sandbox_tool_env,
 )
 from orchestrator.architect_phase_verdict import (
     clear_exit_reports,
@@ -15450,7 +15451,9 @@ class TaskWorkflow:
                 self.task_id, category, exc,
             )
 
-    def _build_agent_env(self, role: AgentRole) -> dict[str, str] | None:
+    def _build_agent_env(
+        self, role: AgentRole, tool_env: Mapping[str, str] | None = None,
+    ) -> dict[str, str] | None:
         """Build the env_overrides dict for this agent invocation.
 
         Implementer and debugger inherit env_overrides and REIFY_DEBUG_PORT.
@@ -15482,6 +15485,11 @@ class TaskWorkflow:
         and key, since silently clobbering one of those can break the cargo
         jobserver, cpu cgroup placement, or a PATH-based tool shim for that
         role.
+
+        *tool_env* (write_set.py::sandbox_tool_env, passed only for sandboxed
+        invocations) is the BASE layer: the global env_overrides and every
+        role_env_overrides entry override it, and it is not counted as infra
+        for the clobber warning.
         """
         merged: dict[str, str] = {}
         if role.name in ('architect', 'implementer', 'debugger'):
@@ -15506,8 +15514,7 @@ class TaskWorkflow:
                 role.name,
                 clobbered,
             )
-        merged.update(role_overrides)
-        return merged or None
+        return {**(tool_env or {}), **merged, **role_overrides} or None
 
     def _build_spawn_env(self, role: AgentRole) -> dict[str, str]:
         """Build the CLAUDE_SPAWN_* spawn-identity env for this agent invocation.
@@ -15819,11 +15826,13 @@ class TaskWorkflow:
         # those paths: write_set.py::compute_write_set owns that gate.
         sandbox_modules = scope.sandbox_modules
         sandbox_extras = None
+        tool_env: dict[str, str] = {}
         if sandbox_modules is not None:
             write_set = compute_write_set(
                 cwd, task_id=self.task_id, task_root=self._artifact_roots(cwd)[1],
                 declared_files=self._task_files or task_metadata.get('files'),
             )
+            tool_env = sandbox_tool_env(write_set)
             if write_set.docs_main_paths:
                 logger.info(
                     'Task %s: %s granted the main checkout for its docs-only scope: %s',
@@ -16135,7 +16144,7 @@ class TaskWorkflow:
         if role.name == 'architect':
             self._architect_spawn_session_id = session_id_val
 
-        agent_env = self._build_agent_env(role)
+        agent_env = self._build_agent_env(role, tool_env)
         billing = invocation_billing_mode(
             self.config.billing_mode, backend=backend_val, child_env=agent_env, role=role.name,
         )
