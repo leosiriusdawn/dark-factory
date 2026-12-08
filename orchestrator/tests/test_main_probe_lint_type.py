@@ -333,3 +333,19 @@ class TestMergeRole:
 
         assert _merge_probe(merge_config, merge_harness, _merge_failing(reds), main_side) == (True, MAIN_SHA)
         assert main_side.ran_a_test_leg()
+
+    @pytest.mark.parametrize('lint_red', [{'module:B:lint': LINT}, {}], ids=['with a lint red', 'control'])
+    def test_an_attributable_new_id_blames_the_branch_beside_a_red_test_leg_holding_no_id(
+        self, merge_config, merge_harness, lint_red,
+    ):
+        inherited, new = 'A/tests/test_a.py::test_y', 'A/tests/test_z.py::test_x'
+        reds = {
+            'module:A:test': UnitFailure(FailureCategory.UNKNOWN_TEST_FAILURE, f'FAILED {inherited} - AssertionError'),
+            'module:B:test': UnitFailure(FailureCategory.UNKNOWN_TEST_FAILURE, 'ERROR collecting b/tests/test_b.py'),
+            **lint_red,
+        }
+        main_side = _LegSide(dict(reds), ids={'A': [inherited], 'B': []})
+
+        verdict = _merge_probe(merge_config, merge_harness, _merge_failing(reds, {'A': [inherited, new]}), main_side)
+
+        assert verdict == (False, '')
