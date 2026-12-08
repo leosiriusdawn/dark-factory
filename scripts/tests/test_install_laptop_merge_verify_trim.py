@@ -1,9 +1,15 @@
 """Tests for install_laptop_merge_verify_trim.sh — drives the script via
 subprocess against a fake reify source checkout and a fake "remote" home.
 
+The host, the reify checkout and the worktree base come from a tmp verify-host
+roster (the shape of scripts/tests/test_install_laptop_task_verify_lanes.py's
+Scene), read by the real scripts/deploy/task_verify_lanes_roster.py. Its
+worktree_dir is `trees`, not reify's default `.worktrees`, so a run that ignored
+the roster would miss the merge-verify target.
+
 Mirrors scripts/tests/test_enable_laptop_persistent_worktree.py's fake-ssh
-pattern: the ssh shim drops the host argument and runs the rest through
-`bash -c` from $HOME, the way a real ssh login shell would, so the script's
+pattern: the ssh shim records the host argument, drops it and runs the rest
+through `bash -c` from $HOME, the way a real ssh login shell would, so the script's
 real single-quoted-heredoc payloads run on this machine. systemctl, crontab,
 findmnt and journalctl are shims on PATH that record calls and keep state in
 temp files; this suite never touches a real host, crontab or user unit.
@@ -12,6 +18,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from itertools import zip_longest
 from pathlib import Path
 
@@ -21,6 +28,8 @@ pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / "deploy" / "install_laptop_merge_verify_trim.sh"
 UNIT = "reify-merge-verify-trim"
+ROSTER_SSH_HOST = "box-alias"
+WORKTREE_DIR = "trees"
 LIB_REL = ".local/lib/reify-verify-host"
 
 GOOD_TRIM = "#!/usr/bin/env bash\nset -euo pipefail\necho trimmed\n"
@@ -35,7 +44,7 @@ GOOD_TIMER = "[Timer]\nOnCalendar=hourly\n[Install]\nWantedBy=timers.target\n"
 CRON_FILLER_BYTES = 262144
 
 SHIMS = {
-    "ssh": 'shift\ncd "$HOME"\nexec bash -c "$*"\n',
+    "ssh": 'echo "$1" >>"$FAKE_STATE/ssh-hosts"\nshift\ncd "$HOME"\nexec bash -c "$*"\n',
     "systemctl": (
         'echo "$*" >>"$FAKE_STATE/systemctl.log"\n'
         'case "$*" in\n'
@@ -60,9 +69,25 @@ SHIMS = {
 }
 
 
+def write_roster(tmp_path, remote_reify, worktree_dir=WORKTREE_DIR):
+    roster = tmp_path / "verify-hosts.yaml"
+    roster.write_text(f"""\
+hosts:
+  box:
+    ssh_host: {ROSTER_SSH_HOST}
+    df_checkout_path: {tmp_path}/remote-df
+    projects:
+      reify:
+        git_remote: box
+        config_path: {tmp_path}/remote-config/reify.yaml
+        host_config: {{project_root: {remote_reify}, git: {{worktree_dir: '{worktree_dir}'}}}}
+""")
+    return roster
+
+
 @pytest.fixture
 def world(tmp_path):
-    """Fake reify source checkout, fake remote home + reify tree, shims."""
+    """Fake reify source checkout, roster, fake remote home + reify tree, shims."""
     source = tmp_path / "reify-src"
     for rel, text in {
         "scripts/prune-unconsulted-target.sh": GOOD_TRIM,
@@ -76,7 +101,8 @@ def world(tmp_path):
     (source / "scripts/prune-unconsulted-target.sh").chmod(0o755)
 
     remote_reify = tmp_path / "remote-reify"
-    (remote_reify / ".worktrees/_merge-verify/target").mkdir(parents=True)
+    (remote_reify / WORKTREE_DIR / "_merge-verify/target").mkdir(parents=True)
+    roster = write_roster(tmp_path, remote_reify)
     home = tmp_path / "home"
     home.mkdir()
     state = tmp_path / "state"
@@ -93,7 +119,7 @@ def world(tmp_path):
         shim.write_text("#!/usr/bin/env bash\n" + body)
         shim.chmod(0o755)
     return {
-        "source": source, "remote_reify": remote_reify, "home": home,
+        "source": source, "remote_reify": remote_reify, "home": home, "roster": roster,
         "state": state, "bin": bin_dir, "cron_old": cron_old,
     }
 
@@ -105,9 +131,11 @@ def run(world, *args, **env_overrides):
         "HOME": str(world["home"]),
         "XDG_CONFIG_HOME": str(world["home"] / ".config"),
         "SSH": str(world["bin"] / "ssh"),
-        "LAPTOP_HOST": "dummy-host",
+        "ORCH_VERIFY_HOSTS_FILE": str(world["roster"]),
+        "ROSTER_HOST": "box",
+        "ROSTER_PROJECT": "reify",
+        "VERIFY_HOST_PYTHON": sys.executable,
         "REIFY_SOURCE_ROOT": str(world["source"]),
-        "REMOTE_REIFY_ROOT": str(world["remote_reify"]),
         "BACKUP_LABEL": "testlabel",
         "FAKE_STATE": str(world["state"]),
         **env_overrides,
@@ -135,6 +163,11 @@ def differing_lines(actual, expected):
     filler-sized texts runs past the per-test timeout instead of failing."""
     pairs = zip_longest(actual.splitlines(keepends=True), expected.splitlines(keepends=True))
     return [(n, a, e) for n, (a, e) in enumerate(pairs, 1) if a != e]
+
+
+def ssh_hosts(world):
+    log = world["state"] / "ssh-hosts"
+    return log.read_text().splitlines() if log.exists() else []
 
 
 def systemctl_calls(world):
@@ -170,6 +203,22 @@ def test_apply_installs_repoints_cron_enables_and_runs_once(world):
     assert "--user daemon-reload" in calls
     assert f"--user enable --now {UNIT}.timer" in calls
     assert calls.index(f"--user enable --now {UNIT}.timer") < calls.index(f"--user start {UNIT}.service")
+
+
+def test_every_ssh_call_goes_to_the_roster_ssh_host(world):
+    result = run(world)
+    assert result.returncode == 0, result.stderr
+    hosts = ssh_hosts(world)
+    assert hosts
+    assert set(hosts) == {ROSTER_SSH_HOST}
+
+
+@pytest.mark.parametrize("env", [{"ROSTER_HOST": "nobox"}, {"ROSTER_PROJECT": "other"}])
+def test_a_host_or_project_missing_from_the_roster_refuses_before_ssh(world, env):
+    result = run(world, **env)
+    assert result.returncode == 1
+    assert ssh_hosts(world) == []
+    assert_nothing_installed(world)
 
 
 def test_apply_repoints_a_crontab_longer_than_a_pipe_buffer(world):
@@ -261,7 +310,7 @@ def test_preflight_failure_refuses(world, env, message):
 
 
 def test_missing_target_dir_refuses(world):
-    (world["remote_reify"] / ".worktrees/_merge-verify/target").rmdir()
+    (world["remote_reify"] / WORKTREE_DIR / "_merge-verify/target").rmdir()
     result = run(world)
     assert result.returncode == 1
     assert "missing" in result.stderr
