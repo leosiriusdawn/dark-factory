@@ -329,21 +329,22 @@ The module imports the verify-pool cluster (`build_merge_verify_spec` / `VerifyR
 
 The Lever-C drift-check runner and its land-hook cadence gate live in
 `orchestrator/src/orchestrator/merge_lane/drift.py` (task γ; moved from `merge_drift.py` by task
-5036), together with the module-level `_build_remote_runners` legacy-pool builder (formerly in the
-worker).
+5036; reshaped around `DriftCheck` by task 11001), and the owed check's persisted record in
+`orchestrator/src/orchestrator/merge_lane/drift_state.py`.
 
 **Correction to the step-3 plan prose:** despite both being off-serial-lane detective controls
 spawned from the same `'done'`-land hook, the drift check does **not** call
 `_run_cold_shadow_verify` / `_run_shadow_compare` — drift-check and shadow-compare are
 independent sibling detectives, not caller/callee. Both modules import the verify-pool cluster
 (`build_merge_verify_spec` / `VerifyRunnerPool` / `LocalRunner`, from `orchestrator/verify_runner.py`)
-directly; the worker is imported only under `TYPE_CHECKING`.
+directly. `shadow.py` imports the worker only under `TYPE_CHECKING`; `drift.py` imports no worker
+at all and reaches the lane only through `DriftCheckPorts`.
 
 | Symbol | Location | Description |
 |--------|----------|--------------|
 | `DriftCheck.note_landing()` | merge_lane/drift.py | Cadence gate (owes one check every Nth counted landing) and sampler (the next landing resting on a remote host's merge verify whose commit is on main); called after `_maybe_schedule_shadow_compare` and for each landed chain link (task 11001) |
 | `DriftCheck.resume()` | merge_lane/drift.py | Runs the legs a persisted sample still owes, at startup; each leg claims its host's next free slot and runs `DriftDetector.check` (task 11001) |
-| `_build_remote_runners()` | merge_lane/drift.py | Builds the remote-only `RemoteRunner` list from operator config (Lever C); moved out of the worker, task 5036 |
+| `DriftStateStore` | merge_lane/drift_state.py | Persists `DriftCheckState` (landing count, whether a check is owed, its `DriftSample` and each leg's recorded result), so a restart resumes the same commit (task 11001) |
 
 ### 7.5 merge_lane/liveness.py — startup liveness margin, verify-host alarms, persistent-worktree guards (MQ-refactor task γ)
 
