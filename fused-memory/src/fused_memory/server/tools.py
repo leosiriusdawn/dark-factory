@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import time
 import uuid as uuid_mod
 from collections.abc import Callable, Mapping, Sequence
@@ -326,6 +327,8 @@ if TYPE_CHECKING:
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
+
+_TASK_ID_TEXT = re.compile(r'[1-9][0-9]*')
 
 # Wall-clock bound on the thread-off ``FusedMemoryConfig()`` re-read inside the
 # reload_config tool (mirrors orchestrator.harness._RELOAD_LOAD_TIMEOUT_SECS): a
@@ -10623,19 +10626,71 @@ def create_mcp_server(
         result['tickets'] = [_summarise_ticket_row(r) for r in rows]
         return result
 
+    async def _search_tasks_reply(
+        project_root: str,
+        query: str | None,
+        limit: int,
+        score_threshold: float,
+        similar_to: str | int | None,
+    ) -> dict[str, Any]:
+        """search_tasks' validation, then its dispatch to the interceptor."""
+        _normalized = _normalize_project_root(project_root)
+        if isinstance(_normalized, dict):
+            return _normalized
+        if (query is None) == (similar_to is None):
+            return {
+                'error': 'give exactly one of query and similar_to',
+                'error_type': 'ValidationError',
+            }
+        if query is not None and not query.strip():
+            return {'error': 'query must be non-empty', 'error_type': 'ValidationError'}
+        if similar_to is not None and not _TASK_ID_TEXT.fullmatch(str(similar_to)):
+            return {
+                'error': f'similar_to must be a positive task id, got {similar_to!r}',
+                'error_type': 'ValidationError',
+            }
+        if limit <= 0:
+            return {'error': 'limit must be positive', 'error_type': 'ValidationError'}
+        limit = min(limit, 100)
+        if similar_to is not None:
+            return await task_interceptor.similar_tasks(
+                _normalized, str(similar_to), limit=limit, score_threshold=score_threshold,
+            )
+        assert query is not None
+        return await task_interceptor.search_tasks(
+            project_root=_normalized,
+            query=query,
+            limit=limit,
+            score_threshold=score_threshold,
+        )
+
     @mcp.tool()
     @mcp_tool_errors()
     async def search_tasks(
         project_root: str,
-        query: str,
+        query: str | None = None,
         limit: int = 10,
         score_threshold: float = 0.3,
+        similar_to: str | int | None = None,
+        caller_agent_id: str | None = None,
+        caller_task_id: str | None = None,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Semantic search over already-filed tasks (NOT memories — use `search` for those).
 
-        Answers "was a task like X already filed?" by matching ``query`` against
+        Give exactly one of ``query`` and ``similar_to``.
+
+        ``query`` answers "was a task like X already filed?" by matching it against
         the curator's corpus of every filed task's title+description+files.
-        Returns matches ranked by cosine similarity, each enriched with its
+
+        ``similar_to`` (a task id) answers "which filed tasks are like task N?" from
+        N's own stored vector, with no embedding call. It leaves out N and every
+        task whose metadata.spawned_from names N. When N has no stored vector the
+        reply is ``{'error', 'error_type': 'NoStoredVector', 'task_id'}`` with no
+        ``results`` key: "this task has no stored vector", which is not an empty
+        result list.
+
+        Matches are ranked by cosine similarity, each enriched with its
         current ``status`` (done/pending/cancelled/…) so you can tell whether a
         near-match is already complete. A ``status`` of ``null`` means the task
         no longer exists.
@@ -10659,23 +10714,11 @@ def create_mcp_server(
             score_threshold: Minimum cosine similarity in 0–1 (default 0.3).
                 Weak matches are dropped server-side; raise it (e.g. 0.7) for
                 near-duplicates only, lower it for broader recall.
+            similar_to: A task id whose stored neighbours to return, instead of a query.
+            caller_agent_id: Who is ASKING — recorded in the journal, never used to filter
+            caller_task_id: Which task is asking — recorded in the journal, never used to filter
         """
-        _normalized = _normalize_project_root(project_root)
-        if isinstance(_normalized, dict):
-            return _normalized
-        project_root = _normalized
-        if not query or not query.strip():
-            return {'error': 'query must be non-empty', 'error_type': 'ValidationError'}
-        if limit <= 0:
-            return {'error': 'limit must be positive', 'error_type': 'ValidationError'}
-        if limit > 100:
-            limit = 100
-        return await task_interceptor.search_tasks(
-            project_root=project_root,
-            query=query,
-            limit=limit,
-            score_threshold=score_threshold,
-        )
+        return await _search_tasks_reply(project_root, query, limit, score_threshold, similar_to)
 
     @mcp.tool()
     @mcp_tool_errors()
