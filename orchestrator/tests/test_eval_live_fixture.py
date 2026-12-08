@@ -24,8 +24,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from orchestrator.simple_task_gate import is_declared_simple_task
 
-from orchestrator.agents.triage import is_declared_simple_task
 from orchestrator.config import load_config
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import (

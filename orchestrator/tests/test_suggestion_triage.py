@@ -14,13 +14,13 @@ from _orch_helpers import pydantic_spec
 from _review_fixtures import review_aggregation, review_issue
 from shared.testing_mcp_stub import StubMcpServer, tool_reply_body
 
-from orchestrator.agents.triage import suggestion_hash
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.curator_submit import SubmitBatchResult, SubmitOutcome
 from orchestrator.review_suggestions.curator_intake import (
     review_suggestion_submit_arguments,
 )
+from orchestrator.review_suggestions.dedup import suggestion_hash
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import StewardInterrupted, WorkflowOutcome
 
