@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
@@ -72,13 +72,13 @@ class _Store:
         return self._by_id.get((project_id, memory_id))
 
 
-def _stores_over(service: _Store, mem0: _Mem0) -> Any:
-    """A MaintenanceStores pairing *service* with *mem0*; it reads no graph."""
+def _stores_over(service, mem0) -> Any:
+    """A MaintenanceStores pairing *service* with *mem0*; it reads no config or graph."""
     from fused_memory.maintenance._utils import MaintenanceStores
     from fused_memory.services.write_journal import WriteJournal
 
     return MaintenanceStores(
-        config=types.SimpleNamespace(), service=service, graphiti=types.SimpleNamespace(),
+        config=MagicMock(spec=[]), service=service, graphiti=MagicMock(spec=[]),
         mem0=mem0, write_journal=AsyncMock(spec=WriteJournal),
     )
 

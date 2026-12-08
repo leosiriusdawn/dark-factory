@@ -2502,15 +2502,15 @@ for _name in _MEM0_WRITES:
     setattr(_Mem0Facet, _name, _tripwire(_name))
 
 
-def _stores_for(double: _StoreDouble, config: Any = None) -> Any:
-    """The MaintenanceStores a run over *double* holds. It reads no graph."""
-    from unittest.mock import AsyncMock
+def _stores_for(double, config: Any = None) -> Any:
+    """The MaintenanceStores a run over the _StoreDouble *double* holds. It reads no graph."""
+    from unittest.mock import AsyncMock, MagicMock
 
     from fused_memory.maintenance._utils import MaintenanceStores
     from fused_memory.services.write_journal import WriteJournal
 
     return MaintenanceStores(
-        config=config, service=double.service, graphiti=types.SimpleNamespace(),
+        config=config, service=double.service, graphiti=MagicMock(spec=[]),
         mem0=double.mem0, write_journal=AsyncMock(spec=WriteJournal),
     )
 

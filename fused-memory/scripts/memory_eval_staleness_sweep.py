@@ -91,7 +91,10 @@ import re
 import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fused_memory.maintenance._utils import MaintenanceStores
 
 logger = logging.getLogger('memory_eval_staleness_sweep')
 
