@@ -1,26 +1,31 @@
-"""The stale-premise judge for dependency_capability escalations (task 3048).
+"""The stale-premise judge and sweep for dependency_capability escalations (task 3048).
 
 A ``dependency_capability`` L2 blocks a dependent because a cited dependency
-was terminal while a check it declares failed on main.  These tests drive the
-pure judge over Escalation values and plain task-row dicts; no queue, no
-scheduler, no harness.
+was terminal while a check it declares failed on main.  The judge tests drive
+pure functions over Escalation values and plain task-row dicts.  The sweep
+tests run over a real EscalationQueue and EventStore, with an in-file fake
+task store that records the reads the sweep asks for.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
 from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 
 from orchestrator.dep_capability_premise import (
     PremiseState,
     PremiseVerdict,
+    StalePremiseSweep,
     is_premise_record,
     judge_premise,
 )
+from orchestrator.event_store import EventStore, EventType
 
 CHECK_NAME = 'bare-literal-rejected-by-nominal-overload'
 
@@ -159,3 +164,194 @@ class TestIsPremiseRecord:
     )
     def test_other_records_are_not_premise_records(self, overrides):
         assert is_premise_record(replace(_record(), **overrides)) is False
+
+
+class FakeTaskStore:
+    def __init__(
+        self,
+        rows: dict[str, dict[str, Any]],
+        *,
+        statuses_error: Exception | None = None,
+    ) -> None:
+        self._rows = rows
+        self._statuses_error = statuses_error
+        self.get_task_calls: list[str] = []
+        self.get_statuses_calls: list[list[str]] = []
+
+    async def get_task(self, task_id: str, /) -> dict | None:
+        self.get_task_calls.append(task_id)
+        return self._rows.get(task_id)
+
+    async def get_statuses(self, ids: list[str]) -> tuple[dict[str, str], Exception | None]:
+        self.get_statuses_calls.append(sorted(ids))
+        if self._statuses_error is not None:
+            return {}, self._statuses_error
+        return {tid: row['status'] for tid, row in self._rows.items() if tid in ids}, None
+
+
+def _rewired_store(**kwargs: Any) -> FakeTaskStore:
+    return FakeTaskStore(
+        {
+            '5413': {'id': '5413', 'status': 'blocked', 'dependencies': [5409, 5476]},
+            '5408': {**_declaring_row(), 'status': 'done'},
+            '5409': {'id': '5409', 'status': 'pending'},
+            '5476': {'id': '5476', 'status': 'pending'},
+        },
+        **kwargs,
+    )
+
+
+def _intact_store() -> FakeTaskStore:
+    return FakeTaskStore({
+        '5413': {'id': '5413', 'status': 'blocked', 'dependencies': [5408, 5409]},
+        '5408': {**_declaring_row(), 'status': 'done'},
+        '5409': {'id': '5409', 'status': 'pending'},
+    })
+
+
+@pytest.fixture
+def queue(tmp_path: Path) -> EscalationQueue:
+    return EscalationQueue(tmp_path / 'esc')
+
+
+@pytest.fixture
+def event_store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / 'runs.db', 'run-test')
+
+
+def _file(queue: EscalationQueue, **overrides: Any) -> Escalation:
+    record = _record(**overrides)
+    queue.submit(record)
+    return record
+
+
+async def _sweep(
+    queue: EscalationQueue, store: FakeTaskStore, event_store: EventStore,
+    records: list[Escalation] | None = None,
+) -> frozenset[str]:
+    sweep = StalePremiseSweep(queue=queue, store=store, event_store=event_store)
+    return await sweep.run(queue.get_pending() if records is None else records)
+
+
+def _resolved_events(event_store: EventStore) -> list[dict]:
+    return event_store.fetch_events_by_type(EventType.escalation_resolved)
+
+
+def _still_pending(queue: EscalationQueue, esc_id: str) -> bool:
+    record = queue.get(esc_id)
+    return record is not None and record.status == 'pending'
+
+
+class TestStalePremiseSweep:
+    async def test_rewired_away_dep_dismisses_the_record_as_stale_premise(
+        self, queue, event_store,
+    ):
+        _file(queue)
+        store = _rewired_store()
+
+        closed = await _sweep(queue, store, event_store)
+
+        assert closed == frozenset({'esc-5413-1'})
+        record = queue.get('esc-5413-1')
+        assert record is not None
+        assert record.status == 'dismissed'
+        assert record.resolution_class == 'stale-premise'
+        assert record.resolution_action == 'resume'
+        assert record.resolved_by == 'harness-escalation-revalidation-sweep'
+        assert record.resolution is not None
+        for needle in ('stale-premise', '5408', '5409', '5476'):
+            assert needle in record.resolution
+        (event,) = _resolved_events(event_store)
+        assert event['task_id'] == '5413'
+        assert event['data'] == {
+            'escalation_id': 'esc-5413-1',
+            'premise': 'edge-removed',
+            'cited_dep': '5408',
+            'current_deps': ['5409', '5476'],
+            'dep_status': 'done',
+            'check_name': CHECK_NAME,
+            'category': 'dependency_capability',
+            'resolution_class': 'stale-premise',
+            'level': 2,
+        }
+        assert store.get_task_calls == ['5413']
+
+    async def test_intact_premise_leaves_the_record_untouched(self, queue, event_store):
+        before = _file(queue)
+
+        closed = await _sweep(queue, _intact_store(), event_store)
+
+        assert closed == frozenset()
+        after = queue.get('esc-5413-1')
+        assert after is not None
+        assert (after.status, after.amendments, after.updated_at) == (
+            'pending', [], before.updated_at,
+        )
+        assert _resolved_events(event_store) == []
+
+    async def test_a_pending_l2_parent_holds_its_member(self, queue, event_store):
+        _file(queue)
+        _file(
+            queue, id='esc-9000-1', task_id='9000', agent_role='orchestrator',
+            category='design_concern', severity='blocking', delivered_check_owner=None,
+            members=['esc-5413-1'], root_cause='one cause',
+        )
+
+        closed = await _sweep(queue, _rewired_store(), event_store)
+
+        assert closed == frozenset()
+        assert _still_pending(queue, 'esc-5413-1')
+        assert _resolved_events(event_store) == []
+
+    async def test_a_declared_pin_holds_the_record(self, queue, event_store):
+        _file(queue)
+        assert queue.declare_pin(
+            'esc-5413-1', declared_by=['operator-gate'], reason='kept open on purpose',
+        ) is not None
+
+        closed = await _sweep(queue, _rewired_store(), event_store)
+
+        assert closed == frozenset()
+        assert _still_pending(queue, 'esc-5413-1')
+        assert _resolved_events(event_store) == []
+
+    async def test_a_failed_status_read_holds_the_record(self, queue, event_store):
+        _file(queue)
+        store = _rewired_store(statuses_error=RuntimeError('task store unreachable'))
+
+        closed = await _sweep(queue, store, event_store)
+
+        assert closed == frozenset()
+        assert _still_pending(queue, 'esc-5413-1')
+        assert _resolved_events(event_store) == []
+
+    async def test_a_non_premise_record_is_ignored(self, queue, event_store):
+        _file(
+            queue, id='esc-777-1', task_id='777', agent_role='orchestrator',
+            category='task_failure', severity='blocking', level=1,
+            delivered_check_owner=None,
+        )
+        store = _rewired_store()
+
+        closed = await _sweep(queue, store, event_store)
+
+        assert closed == frozenset()
+        assert '777' not in store.get_task_calls
+        assert _still_pending(queue, 'esc-777-1')
+
+    async def test_a_record_another_closer_resolved_first_is_not_claimed(
+        self, queue, event_store,
+    ):
+        stale = _file(queue)
+        queue.resolve(
+            'esc-5413-1', 'a human got there first', resolved_by='interactive',
+            resolution_class='actionable',
+        )
+
+        closed = await _sweep(queue, _rewired_store(), event_store, records=[stale])
+
+        assert closed == frozenset()
+        record = queue.get('esc-5413-1')
+        assert record is not None
+        assert (record.resolved_by, record.resolution_class) == ('interactive', 'actionable')
+        assert _resolved_events(event_store) == []
