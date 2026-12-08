@@ -921,19 +921,13 @@ def make_fake_maintenance_stores():
     ``.stores`` so a test can assert on the handles it yielded. Unnamed
     handles default to MagicMock backends and an ``AsyncMock(spec=WriteJournal)``.
     """
-    from fused_memory.maintenance._utils import MaintenanceStores
-    from fused_memory.services.write_journal import WriteJournal
+    from _maintenance_stores_over import stores_over_doubles
 
     def _factory(mock_cfg, mock_service, *, graphiti=None, mem0=None, write_journal=None):
-        stores = MaintenanceStores(
-            config=mock_cfg,
-            service=mock_service,
-            graphiti=MagicMock() if graphiti is None else graphiti,
-            mem0=MagicMock() if mem0 is None else mem0,
-            write_journal=(
-                AsyncMock(spec=WriteJournal) if write_journal is None else write_journal
-            ),
-        )
+        stores = stores_over_doubles(
+            config=mock_cfg, service=mock_service, graphiti=graphiti, mem0=mem0,
+            write_journal=write_journal,
+        ).stores
 
         @asynccontextmanager
         async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):

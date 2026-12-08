@@ -10,11 +10,11 @@ import asyncio
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
+from _maintenance_stores_over import StoresDoubles, stores_over_doubles
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -22,9 +22,7 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 
-from fused_memory.maintenance._utils import MaintenanceStores
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'prune_recon_cycle_summaries.py'
@@ -595,15 +593,28 @@ def _unrelated_record(id: str, metadata: dict | None = None) -> dict:
     }
 
 
-def _stores_over(mem0) -> Any:
-    """One run's MaintenanceStores: *mem0* beside a service double with no
-    backend attribute. Typed Any so the doubles' assert_* API type-checks."""
+def _cycle_summary_doubles(records: list[dict] | None = None) -> StoresDoubles:
+    """One run's stores over a Mem0 double exposing the scroll+count contract,
+    beside a service double with no backend attribute.
+
+    ``scroll_by_metadata`` returns only the kind=='cycle_summary' records (the
+    server-side metadata filter would never surface a wrong-kind record like
+    'u1-wrong-kind'); ``count_by_metadata`` returns the exact length of that
+    same list, so the happy-path fixture never trips the truncation guard.
+    ``get_all`` is still mocked (as an AsyncMock) purely so tests can assert
+    it was never awaited.
+    """
+    mem0 = MagicMock()
+    all_records = records if records is not None else []
+    scroll_records = [
+        r for r in all_records if (r.get('metadata') or {}).get('kind') == 'cycle_summary'
+    ]
+    mem0.get_all = AsyncMock(return_value={'results': all_records})
+    mem0.scroll_by_metadata = AsyncMock(return_value=scroll_records)
+    mem0.count_by_metadata = AsyncMock(return_value=len(scroll_records))
     service = MagicMock(spec=MemoryService)
     service.delete_memory = AsyncMock(return_value={'status': 'deleted'})
-    return MaintenanceStores(
-        config=MagicMock(), service=service, graphiti=MagicMock(), mem0=mem0,
-        write_journal=AsyncMock(spec=WriteJournal),
-    )
+    return stores_over_doubles(service=service, mem0=mem0)
 
 
 class TestRun:
@@ -653,25 +664,6 @@ class TestRun:
             ),
         ]
 
-    def _make_stores(self, records: list[dict] | None = None) -> Any:
-        """Build the run's stores: a Mem0 double exposing the scroll+count
-        contract, beside a service double with no backend attribute. ``scroll_by_metadata`` returns only the kind=='cycle_summary'
-        records (the server-side metadata filter would never surface a
-        wrong-kind record like 'u1-wrong-kind'); ``count_by_metadata`` returns
-        the exact length of that same list, so the happy-path fixture never
-        trips the truncation guard. ``get_all`` is still mocked (as an
-        AsyncMock) purely so tests can assert it was never awaited.
-        """
-        mem0 = MagicMock()
-        all_records = records if records is not None else []
-        scroll_records = [
-            r for r in all_records if (r.get('metadata') or {}).get('kind') == 'cycle_summary'
-        ]
-        mem0.get_all = AsyncMock(return_value={'results': all_records})
-        mem0.scroll_by_metadata = AsyncMock(return_value=scroll_records)
-        mem0.count_by_metadata = AsyncMock(return_value=len(scroll_records))
-        return _stores_over(mem0)
-
     def _args(
         self, apply=False, project_id=None, keep_recent=2,
         limit_per_project=1000, yes_i_am_sure=False, scan_limit=10000,
@@ -692,12 +684,12 @@ class TestRun:
     async def test_dry_run_no_deletes_and_report_shape(self):
         """Dry-run performs NO delete_memory calls; report classifies both
         pools correctly."""
-        stores = self._make_stores(self._fixture_records())
+        doubles = _cycle_summary_doubles(self._fixture_records())
         args = self._args(apply=False, project_id='dark_factory')
 
-        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
         assert report['dry_run'] is True
 
         mc = report['projects']['dark_factory']['memory_consolidator']
@@ -715,14 +707,14 @@ class TestRun:
     async def test_apply_deletes_exactly_the_classified_delete_set(self):
         """--apply deletes exactly the ids classify_pool marked for deletion —
         no more, no less — across both pools."""
-        stores = self._make_stores(self._fixture_records())
+        doubles = _cycle_summary_doubles(self._fixture_records())
         args = self._args(apply=True, project_id='dark_factory')
 
-        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
-        called_ids = {c.kwargs.get('memory_id') for c in stores.service.delete_memory.call_args_list}
+        called_ids = {c.kwargs.get('memory_id') for c in doubles.service.delete_memory.call_args_list}
         assert called_ids == {'s1-old-quiescent', 's2-old-quiescent'}
-        assert stores.service.delete_memory.await_count == 2
+        assert doubles.service.delete_memory.await_count == 2
         assert report['dry_run'] is False
         assert report['totals']['deleted'] == 2
 
@@ -734,12 +726,12 @@ class TestRun:
         pool's recon_pool tag and a pool stage without kind='cycle_summary':
         the script keys on kind + stage, never on recon_pool (task 3239)."""
         records = self._fixture_records()
-        stores = self._make_stores(records)
-        stores.mem0.scroll_by_metadata.return_value = records
-        stores.mem0.count_by_metadata.return_value = len(records)
+        doubles = _cycle_summary_doubles(records)
+        doubles.mem0.scroll_by_metadata.return_value = records
+        doubles.mem0.count_by_metadata.return_value = len(records)
         args = self._args(apply=True, project_id='dark_factory')
 
-        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
         total_scanned = sum(
             pool_stats['scanned']
@@ -749,7 +741,7 @@ class TestRun:
         assert total_scanned == 7  # 4 stage1 + 3 stage2; the 3 unrelated records excluded
         unrelated_ids = {'u1-wrong-kind', 'u2-wrong-stage', 'u3-pool-tagged-wrong-kind'}
         assert unrelated_ids.isdisjoint(d['id'] for d in report['deletions'])
-        called_ids = {c.kwargs.get('memory_id') for c in stores.service.delete_memory.call_args_list}
+        called_ids = {c.kwargs.get('memory_id') for c in doubles.service.delete_memory.call_args_list}
         assert unrelated_ids.isdisjoint(called_ids)
 
     @pytest.mark.asyncio
@@ -759,17 +751,17 @@ class TestRun:
         {'kind': 'cycle_summary'}, with limit=args.scan_limit. Content-based
         classification still works end-to-end via metadata['data'] -- the
         older remediation-bearing s1 summary is still preserved."""
-        stores = self._make_stores(self._fixture_records())
+        doubles = _cycle_summary_doubles(self._fixture_records())
         args = self._args(apply=False, project_id='dark_factory', scan_limit=10000)
 
-        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
-        stores.mem0.scroll_by_metadata.assert_awaited_once()
-        call = stores.mem0.scroll_by_metadata.call_args
+        doubles.mem0.scroll_by_metadata.assert_awaited_once()
+        call = doubles.mem0.scroll_by_metadata.call_args
         assert call.args[0].project_id == 'dark_factory'
         assert call.args[1] == {'kind': 'cycle_summary'}
         assert call.kwargs.get('limit') == 10000
-        stores.mem0.get_all.assert_not_awaited()
+        doubles.mem0.get_all.assert_not_awaited()
 
         mc = report['projects']['dark_factory']['memory_consolidator']
         assert mc['preserved_remediation'] == 1
@@ -777,14 +769,14 @@ class TestRun:
     @pytest.mark.asyncio
     async def test_unknown_project_id_aborts_before_get_all(self):
         """An unrecognised --project-id aborts before any enumeration happens."""
-        stores = self._make_stores([])
+        doubles = _cycle_summary_doubles([])
         args = self._args(apply=False, project_id='unknown-id')
 
-        result = await _mod.run(args, stores=stores, known_projects_map={'dark_factory': '/p'})
+        result = await _mod.run(args, stores=doubles.stores, known_projects_map={'dark_factory': '/p'})
 
         assert result.get('aborted') is True
-        stores.mem0.scroll_by_metadata.assert_not_awaited()
-        stores.mem0.count_by_metadata.assert_not_awaited()
+        doubles.mem0.scroll_by_metadata.assert_not_awaited()
+        doubles.mem0.count_by_metadata.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_scan_truncation_aborts(self, capsys):
@@ -798,19 +790,19 @@ class TestRun:
         test_scan_skips_ground_truth_when_scroll_below_limit) -- the scroll
         mock does not itself honour `limit`, so this pins the ambiguous
         at/over-limit branch that must still call count_by_metadata."""
-        stores = self._make_stores(self._fixture_records())
+        doubles = _cycle_summary_doubles(self._fixture_records())
         # Ground truth says there are far more cycle-summaries than the
         # scroll returned -- simulates a scan_limit too small for the pool.
-        stores.mem0.count_by_metadata = AsyncMock(return_value=999)
+        doubles.mem0.count_by_metadata = AsyncMock(return_value=999)
         args = self._args(apply=True, project_id='dark_factory', scan_limit=8)
 
-        result = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        result = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
         assert result.get('aborted') is True
         assert result.get('scan_truncated') is True
         assert result.get('truncated_projects') == ['dark_factory']
         assert result.get('possible_undercount_projects') == []
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
 
         captured = capsys.readouterr()
         assert '--scan-limit' in captured.err
@@ -827,16 +819,16 @@ class TestRun:
         still fire (the zero-scan case is never short-circuited), and the
         abort must flag this as a probable under-count/race rather than
         pointing solely at --scan-limit, which would not fix a race."""
-        stores = self._make_stores([])  # scroll_by_metadata returns []
-        stores.mem0.count_by_metadata = AsyncMock(return_value=42)
+        doubles = _cycle_summary_doubles([])  # scroll_by_metadata returns []
+        doubles.mem0.count_by_metadata = AsyncMock(return_value=42)
         args = self._args(apply=True, project_id='dark_factory')
 
-        result = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        result = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
         assert result.get('aborted') is True
         assert result.get('scan_truncated') is True
         assert result.get('possible_undercount_projects') == ['dark_factory']
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
 
         captured = capsys.readouterr()
         assert 'under-count' in captured.err.lower() or 'race' in captured.err.lower()
@@ -852,16 +844,16 @@ class TestRun:
         pool as empty ("nothing to prune") or reaching the
         scan_truncated/abort branch at all -- a raised TimeoutError never
         produces a scan result to evaluate in the first place."""
-        stores = self._make_stores([])
-        stores.mem0.scroll_by_metadata = AsyncMock(
+        doubles = _cycle_summary_doubles([])
+        doubles.mem0.scroll_by_metadata = AsyncMock(
             side_effect=TimeoutError('qdrant scroll timed out'),
         )
         args = self._args(apply=True, project_id='dark_factory')
 
         with pytest.raises(TimeoutError):
-            await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+            await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_scan_skips_ground_truth_when_scroll_below_limit(self):
@@ -870,12 +862,12 @@ class TestRun:
         (Qdrant's scroll fills up to `limit` in one pass), so
         count_by_metadata must NOT be consulted -- halves Qdrant reads in the
         common untruncated path."""
-        stores = self._make_stores(self._fixture_records())
+        doubles = _cycle_summary_doubles(self._fixture_records())
         args = self._args(apply=False, project_id='dark_factory', scan_limit=10000)
 
-        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
-        stores.mem0.count_by_metadata.assert_not_awaited()
+        doubles.mem0.count_by_metadata.assert_not_awaited()
         assert not report.get('aborted')
 
     @pytest.mark.asyncio
@@ -883,10 +875,10 @@ class TestRun:
         """count_by_metadata == len(scroll) (the default fixture wiring) is
         NOT a truncation -- run() proceeds to a normal report, not an abort.
         Guards against a false-positive abort in the happy path."""
-        stores = self._make_stores(self._fixture_records())
+        doubles = _cycle_summary_doubles(self._fixture_records())
         args = self._args(apply=False, project_id='dark_factory')
 
-        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
         assert not report.get('aborted')
         assert report['dry_run'] is True
@@ -898,16 +890,16 @@ class TestRun:
         governs ONLY the deletion safety cap. A large scan_limit alongside a
         small limit_per_project still aborts on the deletion cap (not the
         scan), proving the two knobs are independent."""
-        stores = self._make_stores(self._fixture_records())
+        doubles = _cycle_summary_doubles(self._fixture_records())
         args = self._args(
             apply=False, project_id='dark_factory',
             limit_per_project=1, scan_limit=5000,
         )
 
-        result = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
+        result = await _mod.run(args, stores=doubles.stores, known_projects_map=self._known_map())
 
-        stores.mem0.scroll_by_metadata.assert_awaited_once()
-        call = stores.mem0.scroll_by_metadata.call_args
+        doubles.mem0.scroll_by_metadata.assert_awaited_once()
+        call = doubles.mem0.scroll_by_metadata.call_args
         assert call.kwargs.get('limit') == 5000
 
         assert result.get('aborted') is True
@@ -956,18 +948,6 @@ class TestRunApplyStoreMutationPreflight:
     that.
     """
 
-    def _make_stores(self, records: list[dict] | None = None) -> Any:
-        """Mirror of ``TestRun._make_stores``."""
-        mem0 = MagicMock()
-        all_records = records if records is not None else []
-        scroll_records = [
-            r for r in all_records if (r.get('metadata') or {}).get('kind') == 'cycle_summary'
-        ]
-        mem0.get_all = AsyncMock(return_value={'results': all_records})
-        mem0.scroll_by_metadata = AsyncMock(return_value=scroll_records)
-        mem0.count_by_metadata = AsyncMock(return_value=len(scroll_records))
-        return _stores_over(mem0)
-
     #: Pure-quiescent boilerplate. ``carries_remediation_history`` is fail-safe
     #: (anything ambiguous is PRESERVED), so a deletable fixture must be
     #: unambiguously quiescent or nothing is ever classified for deletion and
@@ -1011,17 +991,17 @@ class TestRunApplyStoreMutationPreflight:
     ):
         """The whole point: refuse to start rather than half-complete."""
         deny(_mod, monkeypatch)
-        stores = self._make_stores(self._records())
+        doubles = _cycle_summary_doubles(self._records())
 
         with pytest.raises(
             StoreMutationUnavailable, match=SENTINEL
         ):
             await _mod.run(
-                self._args(apply=True), stores=stores,
+                self._args(apply=True), stores=doubles.stores,
                 known_projects_map=self._known_map(),
             )
 
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_guard_sits_before_the_per_project_scan(self, monkeypatch):
@@ -1030,46 +1010,46 @@ class TestRunApplyStoreMutationPreflight:
         PROJECT, and ``--project-id`` is optional, so the wasted work would
         otherwise scale with the size of the project registry."""
         deny(_mod, monkeypatch)
-        stores = self._make_stores(self._records())
+        doubles = _cycle_summary_doubles(self._records())
 
         with pytest.raises(StoreMutationUnavailable):
             await _mod.run(
-                self._args(apply=True, project_id=None), stores=stores,
+                self._args(apply=True, project_id=None), stores=doubles.stores,
                 known_projects_map={'dark_factory': '/a', 'reify': '/b', 'knowlive': '/c'},
             )
 
-        stores.mem0.scroll_by_metadata.assert_not_awaited()
-        stores.mem0.count_by_metadata.assert_not_awaited()
+        doubles.mem0.scroll_by_metadata.assert_not_awaited()
+        doubles.mem0.count_by_metadata.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_never_gated_on_write_capability(self, monkeypatch):
         """A read-only run mutates nothing, so it must not require the ability
         to mutate -- the prune report stays obtainable from anywhere."""
         deny(_mod, monkeypatch)
-        stores = self._make_stores(self._records())
+        doubles = _cycle_summary_doubles(self._records())
 
         report = await _mod.run(
-            self._args(apply=False), stores=stores,
+            self._args(apply=False), stores=doubles.stores,
             known_projects_map=self._known_map(),
         )
 
         assert report['dry_run'] is True
         assert report['projects']['dark_factory']['memory_consolidator']['deletable'] == 1
         assert report['projects']['dark_factory']['memory_consolidator']['deleted'] == 0
-        stores.mem0.scroll_by_metadata.assert_awaited()
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.mem0.scroll_by_metadata.assert_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_apply_is_unchanged_when_the_preflight_passes(self):
         """Happy path: a writable environment prunes exactly as before."""
-        stores = self._make_stores(self._records())
+        doubles = _cycle_summary_doubles(self._records())
 
         report = await _mod.run(
-            self._args(apply=True), stores=stores,
+            self._args(apply=True), stores=doubles.stores,
             known_projects_map=self._known_map(),
         )
 
-        stores.service.delete_memory.assert_awaited_once()
+        doubles.service.delete_memory.assert_awaited_once()
         assert report['dry_run'] is False
         assert report['projects']['dark_factory']['memory_consolidator']['deleted'] == 1
 
@@ -1081,10 +1061,10 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        stores = self._make_stores(self._records())
+        doubles = _cycle_summary_doubles(self._records())
 
         await _mod.run(
-            self._args(apply=True, project_id=None), stores=stores,
+            self._args(apply=True, project_id=None), stores=doubles.stores,
             known_projects_map={'dark_factory': '/a', 'reify': '/b'},
         )
 
@@ -1105,16 +1085,16 @@ class TestRunApplyStoreMutationPreflight:
         ground-truth count is the under-count case.
         """
         deny(_mod, monkeypatch)
-        stores = self._make_stores([])
-        stores.mem0.count_by_metadata = AsyncMock(return_value=7)
+        doubles = _cycle_summary_doubles([])
+        doubles.mem0.count_by_metadata = AsyncMock(return_value=7)
 
         with pytest.raises(StoreMutationUnavailable):
             await _mod.run(
-                self._args(apply=True), stores=stores,
+                self._args(apply=True), stores=doubles.stores,
                 known_projects_map=self._known_map(),
             )
 
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_refusal_is_not_masked_by_the_limit_cap_abort(
@@ -1129,15 +1109,15 @@ class TestRunApplyStoreMutationPreflight:
         this cap -- so it must not affect the preflight either way.
         """
         deny(_mod, monkeypatch)
-        stores = self._make_stores(self._records())
+        doubles = _cycle_summary_doubles(self._records())
 
         with pytest.raises(StoreMutationUnavailable):
             await _mod.run(
-                self._args(apply=True, limit_per_project=0), stores=stores,
+                self._args(apply=True, limit_per_project=0), stores=doubles.stores,
                 known_projects_map=self._known_map(),
             )
 
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
 
     def test_the_refusal_escapes_main_and_is_never_a_report_shaped_success(
         self, monkeypatch, caplog
@@ -1154,7 +1134,7 @@ class TestRunApplyStoreMutationPreflight:
         that would read as a successful prune -- untested.
         """
         deny(_mod, monkeypatch)
-        stores = self._make_stores(self._records())
+        doubles = _cycle_summary_doubles(self._records())
         monkeypatch.setattr(
             sys, 'argv', ['prune_recon_cycle_summaries.py', '--apply'],
         )
@@ -1164,7 +1144,7 @@ class TestRunApplyStoreMutationPreflight:
             coro.close()  # never construct the live MemoryService
             return real_asyncio_run(
                 _mod.run(
-                    self._args(apply=True), stores=stores,
+                    self._args(apply=True), stores=doubles.stores,
                     known_projects_map=self._known_map(),
                 )
             )
@@ -1182,4 +1162,4 @@ class TestRunApplyStoreMutationPreflight:
             'the fail-closed diagnosis before raising; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
-        stores.service.delete_memory.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()

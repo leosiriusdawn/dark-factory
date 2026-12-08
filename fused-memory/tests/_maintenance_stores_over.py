@@ -1,15 +1,54 @@
-"""A MaintenanceStores over a service ``build_memory_service`` built, carrying the backends it injected."""
+"""MaintenanceStores values for tests, built over doubles the test holds."""
 
 from __future__ import annotations
+
+from typing import Any, NamedTuple
+from unittest.mock import AsyncMock, MagicMock
 
 from _injected_backends import injected_backends
 
 from fused_memory.maintenance._utils import MaintenanceStores
+from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.write_journal import WriteJournal
+
+
+class StoresDoubles(NamedTuple):
+    """A test asserts on the double it injected, never on one read back through the typed ``stores``."""
+
+    stores: MaintenanceStores
+    config: Any
+    service: Any
+    graphiti: Any
+    mem0: Any
+    write_journal: Any
+
+
+def stores_over_doubles(
+    *,
+    config: Any = None,
+    service: Any = None,
+    graphiti: Any = None,
+    mem0: Any = None,
+    write_journal: Any = None,
+) -> StoresDoubles:
+    config = MagicMock() if config is None else config
+    service = MagicMock(spec=MemoryService) if service is None else service
+    graphiti = MagicMock() if graphiti is None else graphiti
+    mem0 = MagicMock() if mem0 is None else mem0
+    write_journal = AsyncMock(spec=WriteJournal) if write_journal is None else write_journal
+    stores = MaintenanceStores(
+        config=config, service=service, graphiti=graphiti, mem0=mem0,
+        write_journal=write_journal,
+    )
+    return StoresDoubles(
+        stores=stores, config=config, service=service, graphiti=graphiti, mem0=mem0,
+        write_journal=write_journal,
+    )
 
 
 def maintenance_stores_over(config, service, write_journal) -> MaintenanceStores:
     backends = injected_backends(service)
-    return MaintenanceStores(
+    return stores_over_doubles(
         config=config, service=service, graphiti=backends.graphiti, mem0=backends.mem0,
         write_journal=write_journal,
-    )
+    ).stores
