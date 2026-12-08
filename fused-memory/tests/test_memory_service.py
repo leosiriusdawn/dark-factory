@@ -4710,7 +4710,7 @@ class TestGetEntity:
     # (task 2448) — response SHAPE mirrors search()'s degraded/failed_stores
     # convention, but the TRIGGER is narrower: search() degrades on any
     # per-store Exception, get_entity only on a classified rate-limit/quota
-    # error (see _is_rate_limit_or_quota_error). Everything else still
+    # error (see is_rate_limit_or_quota_error). Everything else still
     # propagates — see test_non_quota_error_still_propagates below.
     # ------------------------------------------------------------------
 
@@ -4736,7 +4736,7 @@ class TestGetEntity:
         status_code, no code attribute) also degrades through get_entity
         end-to-end. The other degraded-fallback tests here all use either a
         real openai.RateLimitError or a duck-typed status_code==429, leaving
-        this third classification branch of _is_rate_limit_or_quota_error
+        this third classification branch of is_rate_limit_or_quota_error
         untested through get_entity itself (task 2448 review)."""
         injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
         injected_backends(service).graphiti.search = AsyncMock(
@@ -8250,7 +8250,7 @@ class TestSearchJournalSuccessFlagOnDegrade:
 # ---------------------------------------------------------------------------
 # task 2653: search() query-execution degradation self-describing diagnostics
 #
-# step-1 (RED) / step-2 (GREEN): _store_failure_diagnostics pure helper +
+# step-1 (RED) / step-2 (GREEN): store_failure_diagnostics pure helper +
 #   SearchResults.failure_diagnostics attribute
 # step-3 (RED) / step-4 (GREEN): wired into search()'s raised-exception path
 # step-5 (RED) / step-6 (GREEN): rate_limit_or_quota classification
@@ -8331,7 +8331,7 @@ class TestSearchFailureDiagnostics:
         """A rate-limit/quota error from graphiti.search is classified the same way
         get_entity already classifies it (task 2448 parity): rate_limit_or_quota=True.
 
-        RED: _store_failure_diagnostics does not yet emit rate_limit_or_quota.
+        RED: store_failure_diagnostics does not yet emit rate_limit_or_quota.
         """
         injected_backends(service).graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
 
@@ -8348,7 +8348,7 @@ class TestSearchFailureDiagnostics:
         assert graphiti_diag['error_type'] == 'RateLimitError'
         assert graphiti_diag.get('rate_limit_or_quota') is True, (
             f"Expected rate_limit_or_quota=True, got {graphiti_diag!r}. "
-            "RED: _store_failure_diagnostics does not yet emit rate_limit_or_quota."
+            "RED: store_failure_diagnostics does not yet emit rate_limit_or_quota."
         )
 
     @pytest.mark.asyncio

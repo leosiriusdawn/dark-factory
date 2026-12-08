@@ -69,7 +69,7 @@ LEAF CONTRACT.  This module imports only from
 ``standing_decision_constants`` (for the one genuinely shared fact, the
 ``investigation_outcome`` mem0 kind), ``flag_identity`` (the shared flag
 task-id parser), ``flag_shape`` (the leaf ``contains_any_casefolded``
-matcher), ``services.memory_service`` (for the canonical raw-payload content
+matcher), ``services.store_records`` (for the canonical raw-payload content
 extractor), ``shared.task_statuses`` (the closed status vocabulary),
 type-only ``models.reconciliation`` (the journal run shape) and,
 optionally, ``escalation.dedupe.file_or_fold_l1``.  It reaches
@@ -112,7 +112,7 @@ from fused_memory.reconciliation.standing_decision_constants import (
 # canonical raw-payload key fallback through
 # ``utils/mem0_content_keys.py::mem0_payload_text``, and a second copy would be
 # one more place for the two to drift (INV-5).
-from fused_memory.services.memory_service import metadata_row_text
+from fused_memory.services.store_records import metadata_row_text
 
 if TYPE_CHECKING:
     from fused_memory.models.reconciliation import ReconciliationRun, StageReport
@@ -615,7 +615,7 @@ def _first_citation(
 def _is_degraded_entity_result(entity: Any) -> bool:
     """Return True iff *entity* is ``get_entity``'s degraded-fallback result.
 
-    ``services/memory_service.py::_degrade_or_reraise`` does NOT re-raise a
+    ``services/store_records.py::degrade_or_reraise`` does NOT re-raise a
     rate-limit/quota error: it returns
     ``{'nodes': [], 'edges': [], 'degraded': True, 'failed_stores': [...]}``.
     So that outcome arrives through the SUCCESS path, carrying collections
@@ -631,7 +631,8 @@ def _is_degraded_entity_result(entity: Any) -> bool:
 
     Sniffs dict KEYS, not attributes: ``get_entity``'s degraded dict and
     ``search()``'s attribute-carrying ``SearchResults`` are deliberately
-    different shapes (``_graphiti_degraded_entity_result``'s own docstring).
+    different shapes (``services/store_records.py::graphiti_degraded_entity_result``'s
+    own docstring).
 
     Total over malformed input — every value here comes off a raw backend read.
     Pure, sync, no I/O.
@@ -771,7 +772,7 @@ async def corroborate_preservation(
     ``try``/``except`` is NOT full coverage of channel 2.  ``get_entity`` has
     THREE outcomes: it can answer, it can raise, and on a rate-limit/quota
     error it can ABSORB the failure and return the degraded superset dict
-    (``memory_service.py::_degrade_or_reraise``).  That third outcome arrives
+    (``services/store_records.py::degrade_or_reraise``).  That third outcome arrives
     through the success path with empty ``nodes``/``edges``, so left unscreened
     it would read as a clean "this task has no preservation fact" and the
     specimen would go unprotected on a cycle reported as fully resolved.  The
