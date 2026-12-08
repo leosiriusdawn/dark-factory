@@ -31,7 +31,7 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
-from orchestrator.workflow import WorkflowOutcome
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 
 @pytest.mark.asyncio
@@ -98,6 +98,20 @@ class TestReviewerConfigFingerprint:
         assert rec is not None
         assert rec['reviewer_fingerprint'] == wf._reviewer_config_fingerprint()
 
+    async def test_effort_change_forces_review(self, tmp_path: Path):
+        wf = review_loop_workflow(tmp_path)
+        _record_a_verdict_under_the_current_config(wf)
+        wf.config.effort.reviewer = 'low' if wf.config.effort.reviewer != 'low' else 'high'
+
+        await _assert_the_reviewer_reruns_and_rerecords(wf)
+
+    async def test_max_turns_change_forces_review(self, tmp_path: Path):
+        wf = review_loop_workflow(tmp_path)
+        _record_a_verdict_under_the_current_config(wf)
+        wf.config.max_turns.reviewer = wf.config.max_turns.reviewer + 1
+
+        await _assert_the_reviewer_reruns_and_rerecords(wf)
+
     async def test_missing_fingerprint_forces_review(self, tmp_path: Path):
         # A pre-amendment record (no reviewer_fingerprint field) can never
         # satisfy the positive-match requirement → full review, not a skip.
@@ -148,6 +162,29 @@ class TestReviewerConfigFingerprint:
         fp_after = wf._reviewer_config_fingerprint()
         assert fp_before is not None and fp_after is not None
         assert fp_before != fp_after
+
+
+def _record_a_verdict_under_the_current_config(wf: TaskWorkflow) -> None:
+    assert wf.artifacts is not None
+    wf.artifacts.record_review_verdict(
+        'TREE1', 'suggestions_only', True,
+        reviewer_fingerprint=wf._reviewer_config_fingerprint(),
+    )
+
+
+async def _assert_the_reviewer_reruns_and_rerecords(wf: TaskWorkflow) -> None:
+    wf._review = AsyncMock(return_value=ReviewAggregation(
+        has_blocking_issues=False, blocking_issues=[], suggestions=[], reviews={'analyst': {}},
+    ))
+
+    outcome = await wf._execute_verify_review_loop()
+
+    assert outcome == WorkflowOutcome.DONE
+    cast(AsyncMock, wf._review).assert_awaited_once()
+    assert wf.artifacts is not None
+    rec = wf.artifacts.get_cached_verdict('TREE1')
+    assert rec is not None
+    assert rec['reviewer_fingerprint'] == wf._reviewer_config_fingerprint()
 
 
 _OUT_OF_SCOPE_SUGGESTION = {
