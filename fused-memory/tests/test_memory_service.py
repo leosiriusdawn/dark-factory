@@ -17,7 +17,6 @@ from _fm_helpers import (
     _make_rate_limit_error,
     make_insufficient_quota_error,
     make_transient_rate_limit_error,
-    wrap_like_graphiti,
 )
 from _graph_access_fake import FakeGraphAccess
 from _injected_backends import injected_backends
@@ -45,9 +44,6 @@ from fused_memory.services import memory_metadata_policy, memory_service
 from fused_memory.services.memory_service import (
     MemoryService,
     StoreInventory,
-    _is_rate_limit_or_quota_error,
-    _serialize_temporal,
-    metadata_row_text,
 )
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
 from fused_memory.services.queued_writes import (
@@ -4041,88 +4037,6 @@ class TestGetEpisodeContent:
         assert result is None
 
 
-class TestIsRateLimitOrQuotaError:
-    """Classification contract for _is_rate_limit_or_quota_error (task 2448).
-
-    Pins which exceptions count as an embedding-provider rate-limit/quota
-    error (and therefore trigger get_entity's degraded fallback) versus
-    which must keep propagating as hard errors. Note the predicate matches
-    ANY openai.RateLimitError or duck-typed status_code==429 — it does not
-    distinguish hard quota exhaustion (insufficient_quota) from a transient,
-    retryable too-many-requests rate limit; both degrade get_entity the same
-    way since it has no retry loop of its own.
-    """
-
-    def test_real_openai_rate_limit_error_matches(self):
-        """A real openai.RateLimitError (429, code=insufficient_quota) matches."""
-        exc = _make_rate_limit_error()
-        assert _is_rate_limit_or_quota_error(exc) is True
-
-    def test_duck_typed_status_code_429_matches(self):
-        """A non-openai exception with a duck-typed status_code == 429 matches,
-        even with no insufficient_quota code/message — this predicate matches
-        transient/retryable 429s too, not just hard quota exhaustion."""
-
-        class FakeQuotaError(Exception):
-            status_code = 429
-
-        assert _is_rate_limit_or_quota_error(FakeQuotaError('rate limited')) is True
-
-    def test_message_containing_insufficient_quota_matches(self):
-        """An exception whose str() contains 'insufficient_quota' matches."""
-        exc = Exception('insufficient_quota: no credits left')
-        assert _is_rate_limit_or_quota_error(exc) is True
-
-    def test_runtime_error_does_not_match(self):
-        """A plain RuntimeError unrelated to rate-limits/quota does not match."""
-        assert _is_rate_limit_or_quota_error(RuntimeError('search failed')) is False
-
-    def test_value_error_does_not_match(self):
-        """A plain ValueError unrelated to rate-limits/quota does not match."""
-        assert _is_rate_limit_or_quota_error(ValueError('nope')) is False
-
-    def test_cancelled_error_does_not_match(self):
-        """asyncio.CancelledError (a BaseException, not an Exception) never matches.
-
-        Cancellation signals must never be classified as a rate-limit/quota
-        error — they are structured-concurrency shutdown signals, not
-        application failures.
-        """
-        assert _is_rate_limit_or_quota_error(asyncio.CancelledError()) is False
-
-    def test_message_substring_does_not_match_when_status_code_contradicts(self):
-        """A message merely quoting 'insufficient_quota' must NOT match when the
-        exception also carries a concrete, non-429 status_code — a definitive
-        status code contradicts the fuzzy message-substring fallback (e.g. a
-        wrapped/log-echo error that quotes an upstream message verbatim but is
-        itself a distinct, non-rate-limit failure) (task 2448 review)."""
-
-        class WrappedError(Exception):
-            status_code = 500
-
-        exc = WrappedError('upstream said: insufficient_quota, but this is a 500')
-        assert _is_rate_limit_or_quota_error(exc) is False
-
-    def test_message_substring_does_not_match_when_code_attribute_present(self):
-        """A message merely quoting 'insufficient_quota' must NOT match when the
-        exception already carries an unrelated, non-empty `code` attribute — a
-        concrete (even if non-matching) code classification takes precedence
-        over the fuzzy message-substring fallback (task 2448 review)."""
-
-        class WrappedError(Exception):
-            code = 'some_other_code'
-
-        exc = WrappedError('upstream said: insufficient_quota, but this is unrelated')
-        assert _is_rate_limit_or_quota_error(exc) is False
-
-    def test_graphiti_wrapped_insufficient_quota_matches(self):
-        """graphiti_core re-raises the provider 429 as its own unstructured
-        RateLimitError, so the quota code is reachable only on __cause__
-        (task 10922)."""
-        exc = wrap_like_graphiti(make_insufficient_quota_error())
-        assert _is_rate_limit_or_quota_error(exc) is True
-
-
 class TestGetEntity:
     # ------------------------------------------------------------------
     # baseline success regression test
@@ -4919,97 +4833,6 @@ class TestGetEntity:
 
         with pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
-
-
-class TestEdgeToDict:
-    """Unit tests for the module-level _edge_to_dict helper."""
-
-    def test_edge_to_dict_normalizes_dict_shape(self):
-        """A plain EdgeDict (from get_valid_edges_for_node) normalizes uuid/fact,
-        drops 'name', and yields temporal=None (EdgeDict carries no valid_at/invalid_at).
-        """
-        result = memory_service._edge_to_dict({'uuid': 'e-1', 'fact': 'F', 'name': 'N'})
-        assert result == {'uuid': 'e-1', 'fact': 'F', 'temporal': None}
-
-    def test_edge_to_dict_dict_shape_with_temporal_serializes(self):
-        """A dict input that DOES carry valid_at/invalid_at still serializes them via
-        _serialize_temporal, locking in the docstring's forward-compatibility claim
-        that the dict branch stays correct if EdgeDict is later enriched with
-        temporal fields.
-        """
-        dt_valid = datetime(2024, 3, 1, 10, 0, 0, tzinfo=UTC)
-        result = memory_service._edge_to_dict(
-            {'uuid': 'e-1', 'fact': 'F', 'valid_at': dt_valid, 'invalid_at': None}
-        )
-        assert result == {
-            'uuid': 'e-1',
-            'fact': 'F',
-            'temporal': {'valid_at': '2024-03-01T10:00:00+00:00', 'invalid_at': None},
-        }
-
-
-class TestSerializeTemporal:
-    """Unit tests for the _serialize_temporal module-level helper."""
-
-    def test_both_none_returns_none(self):
-        """When both valid_at and invalid_at are None, returns None."""
-        result = _serialize_temporal(None, None)
-        assert result is None
-
-    def test_both_set_returns_isoformat_dict(self):
-        """When both are set, returns dict with ISO 8601 strings."""
-        dt_valid = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
-        dt_invalid = datetime(2024, 6, 15, 12, 0, 0, tzinfo=UTC)
-        result = _serialize_temporal(dt_valid, dt_invalid)
-        assert result is not None
-        assert result['valid_at'] == '2024-01-15T12:00:00+00:00'
-        assert result['invalid_at'] == '2024-06-15T12:00:00+00:00'
-
-    def test_only_valid_at(self):
-        """When only valid_at is set, returns dict with valid_at string and invalid_at=None."""
-        dt = datetime(2024, 3, 1, 0, 0, 0, tzinfo=UTC)
-        result = _serialize_temporal(dt, None)
-        assert result is not None
-        assert result['valid_at'] == '2024-03-01T00:00:00+00:00'
-        assert result['invalid_at'] is None
-
-    def test_only_invalid_at(self):
-        """When only invalid_at is set, returns dict with valid_at=None and invalid_at string.
-
-        This covers the old truthiness bug: the original code used `if not valid_at and
-        not invalid_at` as the outer guard — which would return None for falsy-but-not-None
-        values. The fix uses identity checks (`is None`) for correctness.
-        """
-        dt = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
-        result = _serialize_temporal(None, dt)
-        assert result is not None
-        assert result['valid_at'] is None
-        assert result['invalid_at'] == '2024-09-01T00:00:00+00:00'
-
-    def test_string_input_uses_str_fallback(self):
-        """Raw ISO 8601 strings pass through str() instead of raising AttributeError.
-
-        Graphiti may return temporal values as pre-serialized strings rather than
-        datetime objects. _serialize_temporal must not call .isoformat() on a string.
-        """
-        iso_valid = '2024-01-15T12:00:00+00:00'
-        iso_invalid = '2024-06-15T12:00:00+00:00'
-        result = _serialize_temporal(iso_valid, iso_invalid)
-        assert result is not None
-        assert result['valid_at'] == iso_valid
-        assert result['invalid_at'] == iso_invalid
-
-    def test_integer_timestamp_uses_str_fallback(self):
-        """Integer timestamps pass through str() instead of raising AttributeError.
-
-        If a caller passes an integer Unix timestamp, _serialize_temporal must not
-        call .isoformat() on it. str(int) is returned as the fallback.
-        """
-        ts = 1705320000
-        result = _serialize_temporal(ts, None)
-        assert result is not None
-        assert result['valid_at'] == str(ts)
-        assert result['invalid_at'] is None
 
 
 # ---------------------------------------------------------------------------
@@ -8436,37 +8259,18 @@ class TestSearchJournalSuccessFlagOnDegrade:
 # ---------------------------------------------------------------------------
 
 
-class TestStoreFailureDiagnosticsHelper:
-    """Module-level _store_failure_diagnostics pure helper (task 2653).
+class TestSearchFailureDiagnostics:
+    """search() attaches store_failure_diagnostics to a degraded SearchResults (task 2653).
 
     search()'s degraded path previously logged only {'store': ..., 'error':
     str(e)} — no exception type, no query shape, no rate-limit/quota
     classification — leaving a recurring degradation unattributable even
     though get_status/`/health` reported the store connected (a
-    query-execution failure, not a connectivity loss). This helper builds
-    the structured diagnostic dict search() attaches to a degraded
+    query-execution failure, not a connectivity loss).
+    services/store_records.py::store_failure_diagnostics builds the
+    structured diagnostic dict search() attaches to a degraded
     SearchResults so the loud degrade is self-describing.
-
-    RED: the helper does not exist yet (ImportError).
     """
-
-    def test_exception_variant_fields(self):
-        from fused_memory.services.memory_service import _store_failure_diagnostics
-
-        diag = _store_failure_diagnostics(
-            SourceStore.graphiti,
-            RuntimeError('cypher boom'),
-            query='dup nodes q',
-            project_id='reify',
-            reason='exception',
-        )
-
-        assert diag['store'] == 'graphiti'
-        assert diag['reason'] == 'exception'
-        assert diag['error_type'] == 'RuntimeError'
-        assert 'cypher boom' in diag['error']
-        assert diag['query_len'] == len('dup nodes q')
-        assert diag['project_id'] == 'reify'
 
     @pytest.mark.asyncio
     async def test_search_raised_exception_populates_failure_diagnostics(self, service):
@@ -8955,37 +8759,6 @@ class TestGetMemoryById:
 
         with pytest.raises(TimeoutError):
             await service.get_memory_by_id(project_id='dark_factory', memory_id='u')
-
-
-class TestMetadataRowText:
-    """metadata_row_text: the text of one get_memories_by_metadata row.
-
-    Rows take the real scroll shape ``{'id', 'created_at', 'metadata'}`` of
-    backends/mem0_client.py::Mem0Backend._normalise_point, where ``metadata``
-    is the full payload.
-    """
-
-    def test_reads_the_text_from_the_payload_under_metadata(self):
-        row = {
-            'id': 'u',
-            'created_at': '2026-01-01T00:00:00+00:00',
-            'metadata': {'data': 'the text', 'topic': 't', 'created_at': '2026-01-01T00:00:00+00:00'},
-        }
-
-        assert metadata_row_text(row) == 'the text'
-
-    def test_a_top_level_content_key_is_not_the_rows_text(self):
-        row = {'id': 'u', 'content': 'stray', 'created_at': None, 'metadata': {'topic': 't'}}
-
-        assert metadata_row_text(row) == ''
-
-    @pytest.mark.parametrize(
-        'row',
-        [{'id': 'u'}, {'id': 'u', 'metadata': None}, {'id': 'u', 'metadata': 'not-a-dict'}],
-        ids=['no-metadata-key', 'metadata-none', 'metadata-not-a-dict'],
-    )
-    def test_a_row_without_a_payload_dict_reads_as_empty(self, row):
-        assert metadata_row_text(row) == ''
 
 
 class _FakePointStore:
