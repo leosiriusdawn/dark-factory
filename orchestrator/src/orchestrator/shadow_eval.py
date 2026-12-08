@@ -51,7 +51,7 @@ from orchestrator.shadow_types import (
     ShadowShape,
     ShadowStormCause,
 )
-from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowOutcome, WorkflowState
+from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowState
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,6 @@ __all__ = [
     'COST_UNREADABLE_PAUSE',
     'CREDIT_WINDOW',
     'EXPIRE_BATCH_LIMIT',
-    'NOT_LANDED_TERMINALS',
     'PRODUCTION_COST_BASIS',
     'SHAPE_TRIGGERS',
     'TRAILING_WINDOW',
@@ -98,6 +97,7 @@ __all__ = [
     'shape_enabled',
     'shapes_triggered_by',
     'storm_window_start',
+    'task_is_cancelled',
 ]
 
 
@@ -616,8 +616,20 @@ def run_end_change(outcome: CellRunOutcome, at: datetime) -> CellChange:
 # request and 'conflict'/'blocked' may be retried, so none of them is final.
 _LANDING_STATES = frozenset({'done', 'done_wip_recovery'})
 
-# The production terminals that mean the task will not land.
-NOT_LANDED_TERMINALS = frozenset({WorkflowOutcome.BLOCKED, WorkflowOutcome.CANCELLED})
+
+
+def task_is_cancelled(task: Mapping[str, Any] | None) -> bool:
+    """Whether a live task record says the task was cancelled, so it will not land.
+
+    A run that ends blocked or cancelled says nothing of the kind: such a task
+    is routinely re-dispatched and lands. A missing or unknown status is False.
+    """
+    if task is None:
+        return False
+    try:
+        return TaskStatus(task.get('status')) is TaskStatus.CANCELLED
+    except ValueError:
+        return False
 
 
 def _required_text(payload: Mapping[str, Any], name: str) -> str:
@@ -778,12 +790,6 @@ class ShadowCoordinator:
         """The merge lane's hook for every settled request. Returns at once; never raises."""
         self._spawn_trigger('shadow-merge-finalized', lambda: self.on_merge_finalized(payload))
 
-    def notify_production_terminal(self, task_id: str, outcome: WorkflowOutcome) -> None:
-        """The harness's hook for a task's terminal outcome. Returns at once; never raises."""
-        self._spawn_trigger(
-            f'shadow-terminal-{task_id}', lambda: self.on_production_terminal(task_id, outcome),
-        )
-
     def _spawn_trigger(self, name: str, work: Callable[[], Awaitable[object]]) -> None:
         """Start *work* as a trigger task the coordinator owns; none once closing."""
         if self._closing:
@@ -821,17 +827,20 @@ class ShadowCoordinator:
         )
 
     async def _read_live_task(self, task_id: str) -> dict | None:
-        """The task's record now: its branch_base_sha is written after dispatch began."""
+        """The task's record now, or None (logged) when it cannot be read.
+
+        Read live, not from a dispatch snapshot: branch_base_sha is written
+        after dispatch began, and a cancellation at any time.
+        """
         try:
             task = await self._deps.read_task(task_id)
         except Exception:
             logger.warning(
-                'shadow coordinator: reading task %s failed; it opens no cell', task_id,
-                exc_info=True,
+                'shadow coordinator: reading task %s failed', task_id, exc_info=True,
             )
             return None
         if task is None:
-            logger.warning('shadow coordinator: task %s has no record; it opens no cell', task_id)
+            logger.warning('shadow coordinator: task %s has no record', task_id)
         return task
 
     # -- open ---------------------------------------------------------------
@@ -1150,12 +1159,6 @@ class ShadowCoordinator:
             return []
         return await self._settle_task(finalized.task_id, reference)
 
-    async def on_production_terminal(self, task_id: str, outcome: WorkflowOutcome) -> list[str]:
-        """Settle the task's awaiting cells unreferenced when production will not land."""
-        if outcome not in NOT_LANDED_TERMINALS:
-            return []
-        return await self._settle_task(task_id, ShadowReference.none())
-
     async def _settle_task(self, task_id: str, reference: ShadowReference) -> list[str]:
         """The one settle path of both entry points; like on_phase, it never raises."""
         try:
@@ -1200,9 +1203,12 @@ class ShadowCoordinator:
         return True
 
     async def _catch_up(self, cell: ShadowCell) -> None:
-        """Settle a just-completed cell whose production outcome is already recorded."""
+        """Settle a just-completed cell whose reference is already observable.
+
+        Unsettled, the cell stays awaiting: settle or expire still owns it.
+        """
         try:
-            reference = await asyncio.to_thread(self._recorded_reference, cell)
+            reference = await self._observed_reference(cell)
             if reference is not None:
                 await self._settle(cell, reference)
         except Exception:
@@ -1211,22 +1217,23 @@ class ShadowCoordinator:
                 cell.cell_id, exc_info=True,
             )
 
-    def _recorded_reference(self, cell: ShadowCell) -> ShadowReference | None:
-        """Production's outcome for the cell's task, if recorded since the cell opened."""
-        finalized = self._deps.events.latest_merge_finalized(task_id=cell.task_id, cross_run=True)
-        if finalized is not None:
-            reference = MergeFinalized.from_payload(finalized).reference()
-            finished_at = datetime.fromisoformat(finalized['finished_at'])
-            if reference is not None and finished_at >= cell.opened_at:
-                return reference
-        recorded = self._deps.store.get_task_outcome(self.project_id, cell.task_id)
-        if (
-            recorded is not None
-            and recorded.outcome in NOT_LANDED_TERMINALS
-            and recorded.completed_at is not None
-            and recorded.completed_at >= cell.opened_at
-        ):
+    async def _observed_reference(self, cell: ShadowCell) -> ShadowReference | None:
+        """A landing since the cell opened; else none when the task's live record is cancelled."""
+        landed = await asyncio.to_thread(self._landed_since_open, cell)
+        if landed is not None:
+            return landed
+        if task_is_cancelled(await self._read_live_task(cell.task_id)):
             return ShadowReference.none()
+        return None
+
+    def _landed_since_open(self, cell: ShadowCell) -> ShadowReference | None:
+        finalized = self._deps.events.latest_merge_finalized(task_id=cell.task_id, cross_run=True)
+        if finalized is None:
+            return None
+        reference = MergeFinalized.from_payload(finalized).reference()
+        finished_at = datetime.fromisoformat(finalized['finished_at'])
+        if reference is not None and finished_at >= cell.opened_at:
+            return reference
         return None
 
     # -- expiry and restart -------------------------------------------------

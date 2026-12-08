@@ -11428,7 +11428,6 @@ class Harness:
                 block_reason=block_reason,
                 completed_at=datetime.now(UTC).isoformat(),
             )
-            self._notify_shadow_terminal(assignment.task_id, outcome)
 
             if self.event_store:
                 self.event_store.emit(
@@ -11526,7 +11525,6 @@ class Harness:
                 block_reason=self._consume_cancel_reason(assignment.task_id, lease),
                 block_phase=_block_phase,
             )
-            self._notify_shadow_terminal(assignment.task_id, WorkflowOutcome.CANCELLED)
             # Task 3172: emit on the cancel path too.  Before this, the emit
             # above sat on the SUCCESS path only, so a hard-cancelled slot left
             # NO events.db row at all and its sole durable trace was the runs.db
@@ -13027,11 +13025,6 @@ class Harness:
         """``pass_fn`` for 'shadow-expire': expire awaiting cells past their settle deadline."""
         if self._shadow_coordinator is not None:
             await self._shadow_coordinator.expire(datetime.now(UTC))
-
-    def _notify_shadow_terminal(self, task_id: str, outcome: WorkflowOutcome) -> None:
-        """Tell the shadow coordinator, when this run hosts one, how the task's run ended."""
-        if self._shadow_coordinator is not None:
-            self._shadow_coordinator.notify_production_terminal(task_id, outcome)
 
     async def _start_merge_worker(self) -> None:
         """Construct the merge worker: the 'merge-worker' ManagedService start phase.

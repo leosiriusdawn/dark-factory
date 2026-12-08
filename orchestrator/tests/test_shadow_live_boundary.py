@@ -178,7 +178,7 @@ class TestOpenTiming:
 
         assert report_of(workflow, terminal) == baseline
         assert 'architect' in live.agents.calls
-        [read] = wired.reads.reads
+        read, *_catch_up_reads = wired.reads.reads
         assert read.task_id == TASK_ID
         assert read.plan is not None
         cells = wired.cells()
