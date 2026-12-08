@@ -3,7 +3,8 @@
 Every case writes a synthetic guard module and tree under ``tmp_path``; none
 touches the real repository, so this module is not a consumer of the shared
 pass.  Each worker is a fresh interpreter, so the cases that start workers
-keep to a handful of files.
+keep to a handful of files, except the one that needs more files than the
+default worker cap to show it.
 """
 from __future__ import annotations
 
@@ -147,6 +148,23 @@ def test_every_file_is_extracted_once_by_one_of_at_most_as_many_workers_as_files
     assert list(facts) == list(python_files(root))
     assert os.getpid() not in facts.values()
     assert len(set(facts.values())) == min(3, len(os.sched_getaffinity(0)))
+
+
+def test_the_default_pass_shares_its_files_across_up_to_sixteen_workers(
+    tmp_path: Path, guard_module: GuardFactory,
+) -> None:
+    root = _tree(tmp_path / 'tree', {f'm{index}.py': 'x = 1\n' * index for index in range(20)})
+    module = guard_module(
+        'import os\nfrom _tree_scan import TreeAnalysis, python_files\n'
+        f'TREE_ANALYSES = (TreeAnalysis("pid", lambda: python_files({str(root)!r}), '
+        'lambda m: os.getpid()),)\n'
+    )
+
+    facts = run_across_workers([module]).facts(module.TREE_ANALYSES[0])
+
+    assert list(facts) == list(python_files(root))
+    assert os.getpid() not in facts.values()
+    assert len(set(facts.values())) == min(16, len(os.sched_getaffinity(0)))
 
 
 class TestPartitionBySize:
