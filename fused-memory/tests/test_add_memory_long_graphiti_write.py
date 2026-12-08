@@ -57,10 +57,6 @@ async def make_service(mock_config, build_memory_service):
         services.append(svc)
         await svc.initialize()
         await svc.start()
-        # Queue commits skip fsync, as test_e2e_durable_queue.py's
-        # integrated_service does, so drains are not bounded by disk latency.
-        async with svc.durable_queue._require_access().write() as db:
-            await db.execute('PRAGMA synchronous=OFF')
         return svc, backends['graphiti']
 
     yield make
@@ -102,7 +98,7 @@ async def test_the_55091_shaped_memory_lands_when_its_pipeline_outlasts_the_firs
 
 @pytest.mark.asyncio
 async def test_without_escalation_the_same_memory_dead_letters_loudly_naming_the_budget(
-    make_service,
+    make_service, mock_config,
 ):
     svc, _ = await make_service(max_s=_BUDGET_S)
 
@@ -111,6 +107,7 @@ async def test_without_escalation_the_same_memory_dead_letters_loudly_naming_the
 
     assert stats['counts'] == {'dead': 1}
     [dead] = await svc.durable_queue.get_dead_items()
+    assert dead['attempts'] == mock_config.queue.transient_max_attempts == 4
     assert dead['error'].startswith('AttemptBudgetOverrun: ')
     assert f'{_BUDGET_S}s' in dead['error']
     assert 'add_memory_graphiti' in dead['error']

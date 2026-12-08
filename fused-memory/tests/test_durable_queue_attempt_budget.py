@@ -179,6 +179,24 @@ class TestEscalatingAttemptBudget:
         row = _row(tmp_path, item_id)
         assert (row['status'], row['attempts'], row['budget_overruns']) == ('pending', 0, 2)
 
+    @pytest.mark.asyncio
+    async def test_a_replayed_write_lands_first_try_under_its_learned_budget(self, tmp_path):
+        item_id, _ = await _kill_without_escalation(tmp_path)
+
+        execute = _SlowerThanTheBase()
+        q = _queue(tmp_path, execute, write_timeout_max_seconds=8 * _BUDGET_S)
+        await q.initialize()
+        try:
+            assert await q.replay_dead() == 1
+            await q.start()
+            stats = await poll_until(lambda: _completed(q), timeout=20.0)
+        finally:
+            await q.close()
+
+        assert stats['counts'] == {'completed': 1}
+        assert execute.calls == 1
+        assert _row(tmp_path, item_id)['budget_overruns'] == 2
+
 
 class TestBudgetOverrunsCounter:
     @pytest.mark.asyncio

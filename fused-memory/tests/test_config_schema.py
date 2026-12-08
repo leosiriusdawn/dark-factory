@@ -2337,9 +2337,9 @@ class TestQueueConfigAttemptBudgetCap:
         assert cfg.write_timeout_max_seconds >= cfg.write_timeout_seconds
 
     def test_a_cap_below_the_base_is_rejected_naming_both(self):
-        with pytest.raises(ValidationError, match='60') as excinfo:
+        with pytest.raises(ValidationError, match='max 60.0s') as excinfo:
             QueueConfig(write_timeout_seconds=120, write_timeout_max_seconds=60)
-        assert '120' in str(excinfo.value)
+        assert 'base 120.0s' in str(excinfo.value)
 
     def test_a_cap_equal_to_the_base_is_accepted(self):
         cfg = QueueConfig(write_timeout_seconds=120, write_timeout_max_seconds=120)
@@ -2347,7 +2347,8 @@ class TestQueueConfigAttemptBudgetCap:
 
     def test_deployed_config_sets_the_cap_to_the_shipped_default(self, monkeypatch):
         yaml_path = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
-        assert 'write_timeout_max_seconds' in yaml_path.read_text(encoding='utf-8')
+        deployed = yaml.safe_load(yaml_path.read_text(encoding='utf-8'))
+        assert 'write_timeout_max_seconds' in deployed['queue']
         for var in (
             'QUEUE_WRITE_TIMEOUT',
             'QUEUE_WRITE_TIMEOUT_MAX',
