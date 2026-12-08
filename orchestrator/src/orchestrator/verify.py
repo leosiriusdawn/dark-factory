@@ -2365,6 +2365,37 @@ async def _probe_modules_on_main(
     whole answer is ``None`` when the worktree or any run raised, or any run
     hit an ``INFRA_TRANSIENT_CATEGORIES`` leg.
     """
+    results = await _run_modules_on_main(
+        config, git_ops, main_sha, module_configs, log_label='main_baseline_failing_ids',
+    )
+    if results is None:
+        return None
+
+    collected: dict[str, frozenset[str]] = {}
+    for mc, result in zip(module_configs, results, strict=True):
+        host_categories = _host_failure_categories(result)
+        if host_categories:
+            logger.warning(
+                'main_baseline_failing_ids: probe of module %s hit a host failure %s '
+                '(main_sha=%.8s) — the whole probe is unconfirmable, not cached',
+                mc.prefix, host_categories, main_sha,
+            )
+            return None
+        if result.failing_test_ids is not None:
+            collected[mc.prefix] = frozenset(result.failing_test_ids)
+    return collected
+
+
+async def _run_modules_on_main(
+    config: 'OrchestratorConfig',
+    git_ops: object,
+    main_sha: str,
+    module_configs: 'list[ModuleConfig]',
+    *,
+    log_label: str,
+) -> 'list[VerifyResult] | None':
+    """Each of *module_configs* run once on bare *main_sha* as the merge gate runs it, in order;
+    None when the worktree or any run raised."""
     sem = _module_fanout_semaphore(config, 'merge')
 
     async def _probe(worktree: Path, mc: 'ModuleConfig') -> VerifyResult:
@@ -2377,31 +2408,16 @@ async def _probe_modules_on_main(
             *(_probe(worktree, mc) for mc in module_configs), return_exceptions=True,
         )
 
-    results = await _on_main_probe_worktree(
-        git_ops, main_sha, _probe_each, log_label='main_baseline_failing_ids',
-    )
+    results = await _on_main_probe_worktree(git_ops, main_sha, _probe_each, log_label=log_label)
     if results is None:
         return None
-
-    collected: dict[str, frozenset[str]] = {}
+    ran: list[VerifyResult] = []
     for mc, result in zip(module_configs, results, strict=True):
         if isinstance(result, BaseException):
-            logger.warning(
-                'main_baseline_failing_ids: probe of module %s raised', mc.prefix,
-                exc_info=result,
-            )
+            logger.warning('%s: probe of module %s raised', log_label, mc.prefix, exc_info=result)
             return None
-        host_categories = _host_failure_categories(result)
-        if host_categories:
-            logger.warning(
-                'main_baseline_failing_ids: probe of module %s hit a host failure %s '
-                '(main_sha=%.8s) — the whole probe is unconfirmable, not cached',
-                mc.prefix, host_categories, main_sha,
-            )
-            return None
-        if result.failing_test_ids is not None:
-            collected[mc.prefix] = frozenset(result.failing_test_ids)
-    return collected
+        ran.append(result)
+    return ran
 
 
 def cached_main_baseline_failing_ids(
@@ -11850,26 +11866,16 @@ async def _probe_merge_units_on_main(
         for prefix, legs in sorted(named.items())
     ]
     to_run = [mc for mc in stripped if mc is not None]
-    sem = _module_fanout_semaphore(config, 'merge')
-
-    async def _probe(worktree: Path, mc: 'ModuleConfig') -> VerifyResult:
-        async with sem:
-            return await run_verification(worktree, config, mc, max_retries=0, role='merge')
-
-    async def _probe_each(worktree: Path) -> list[VerifyResult | BaseException]:
-        return await asyncio.gather(*(_probe(worktree, mc) for mc in to_run), return_exceptions=True)
-
-    results = await _on_main_probe_worktree(
-        git_ops, main_sha, _probe_each, log_label='verify_failure_is_preexisting_on_main',
+    results = await _run_modules_on_main(
+        config, git_ops, main_sha, to_run, log_label='verify_failure_is_preexisting_on_main',
     )
     if results is None:
         return None
     collected: list[verify_evidence.VerifyUnit] = []
     for mc, result in zip(to_run, results, strict=True):
-        if isinstance(result, BaseException) or result.units is None:
+        if result.units is None:
             logger.warning(
                 'verify_failure_is_preexisting_on_main: unit probe of module %s gave no units', mc.prefix,
-                exc_info=result if isinstance(result, BaseException) else None,
             )
             return None
         collected.extend(result.units)
