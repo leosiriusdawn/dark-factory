@@ -57,8 +57,11 @@ SHIMS = {
         'echo "$*" >>"$FAKE_STATE/systemctl.log"\n'
         'case "$*" in\n'
         '  "--user show-environment") [ -z "${FAKE_NO_BUS:-}" ] ;;\n'
-        '  "--user is-enabled "*) echo enabled ;;\n'
-        '  "--user is-active "*) echo active ;;\n'
+        '  "--user enable --now "*) touch "$FAKE_STATE/timer-enabled" ;;\n'
+        '  "--user is-enabled "*) [ -f "$FAKE_STATE/timer-enabled" ] && echo enabled'
+        ' || { echo disabled; exit 1; } ;;\n'
+        '  "--user is-active "*) [ -f "$FAKE_STATE/timer-enabled" ] && echo active'
+        ' || { echo inactive; exit 1; } ;;\n'
         '  "--user start "*) exit "${FAKE_START_RC:-0}" ;;\n'
         '  "--user show -p Result --value "*) echo "${FAKE_RESULT:-success}" ;;\n'
         '  *) exit 0 ;;\n'
@@ -192,6 +195,19 @@ def differing_lines(actual, expected):
 def ssh_hosts(world):
     log = world["state"] / "ssh-hosts"
     return log.read_text().splitlines() if log.exists() else []
+
+
+SNAPSHOT_SKIPS = {"systemctl.log", "ssh-hosts"}
+
+
+def snapshot(world):
+    """Every path under the fake home and state, mapped to its bytes (None for a directory)."""
+    return {
+        path: None if path.is_dir() else path.read_bytes()
+        for root in (world["home"], world["state"])
+        for path in sorted(root.rglob("*"))
+        if path.name not in SNAPSHOT_SKIPS
+    }
 
 
 def systemctl_calls(world):
@@ -343,11 +359,61 @@ def test_a_comment_naming_the_gc_script_is_left_alone(world):
     assert crontab_file.read_text() == comment + default_gc_line(world) + "\n"
 
 
-def test_check_mode_changes_nothing(world):
+def test_check_before_apply_fails_and_changes_nothing(world):
+    before = snapshot(world)
+
     result = run(world, "--check")
+
+    assert result.returncode == 1
+    out = result.stdout + result.stderr
+    assert str(lib(world) / "prune-unconsulted-target.sh") in out
+    assert str(drop_in(world)) in out
+    assert f"{UNIT}.timer is-enabled" in out
+    assert any("crontab" in line and gc_command(world) in line for line in out.splitlines())
+    assert snapshot(world) == before
+
+
+def test_check_after_apply_passes_and_changes_nothing(world):
+    assert run(world).returncode == 0
+    before = snapshot(world)
+
+    result = run(world, "--check", BACKUP_LABEL="other")
+
     assert result.returncode == 0, result.stderr
-    assert "Nothing changed" in result.stdout
-    assert_nothing_installed(world)
+    assert "check OK" in result.stdout
+    assert snapshot(world) == before
+
+
+def _change_source_trim(world):
+    (world["source"] / "scripts/prune-unconsulted-target.sh").write_text(GOOD_TRIM + "echo v2\n")
+
+
+def _rewrite_drop_in(world):
+    drop_in(world).write_text("[Service]\nEnvironment=REIFY_WORKTREE_BASE=/elsewhere/.worktrees\n")
+
+
+def _delete_gc_line(world):
+    (world["state"] / "crontab").write_text("15 3 * * * /usr/bin/true\n")
+
+
+def _disable_timer(world):
+    (world["state"] / "timer-enabled").unlink()
+
+
+@pytest.mark.parametrize("mutate, names", [
+    (_change_source_trim, lambda w: str(lib(w) / "prune-unconsulted-target.sh")),
+    (_rewrite_drop_in, lambda w: str(drop_in(w))),
+    (_delete_gc_line, lambda w: "crontab"),
+    (_disable_timer, lambda w: f"{UNIT}.timer"),
+])
+def test_check_reports_drift_after_apply(world, mutate, names):
+    assert run(world).returncode == 0
+    mutate(world)
+
+    result = run(world, "--check", BACKUP_LABEL="other")
+
+    assert result.returncode == 1
+    assert names(world) in result.stderr
 
 
 @pytest.mark.parametrize("rel", [
