@@ -41,7 +41,9 @@ set -euo pipefail
 #   2. The host answers ssh (BatchMode) and passes a read-only preflight: a
 #      systemd --user bus, crontab, the _merge-verify target dir, and a mount
 #      that tracks atime (the trim reads atime; noatime would make it unsafe).
-#      --check / --dry-run stops here and prints the plan.
+#   --check / --dry-run is read-only: after steps 1 and 2 it compares the
+#   installed state with what apply would leave (the DRIFT below), changes
+#   nothing, and exits 1 on any drift, so it fails before an install.
 #   3. Copy the four files and the drop-in to the host (staging dir, then
 #      install; a differing installed unit or drop-in is backed up first).
 #   4. Canonicalise the crontab: every non-comment line naming the checkout's
@@ -49,9 +51,14 @@ set -euo pipefail
 #      `REIFY_WORKTREE_BASE=<base> <lib>/gc-worktree-targets.sh`, keeping its
 #      schedule and redirection; with no such line, a default line is
 #      appended. Written only when it changed, after a backup.
-#   5. daemon-reload, enable --now the timer, confirm enabled + active.
+#   5. daemon-reload, enable --now the timer, then require zero drift.
 #   6. Run the service once in the foreground and require Result=success;
 #      print free space before and after and the service's journal tail.
+#
+# DRIFT, one definition shared by --check and the end of apply: an installed
+# script, unit or drop-in missing or with a sha256 other than the bytes the
+# workstation would install, an installed script not executable, the timer not
+# enabled or not active, or the crontab not equal to its canonical form.
 #
 # Usage:
 #   install_laptop_merge_verify_trim.sh [--check|--dry-run]
@@ -161,43 +168,38 @@ esac
 echo "preflight OK: $target (mount $opts), free: $(df -h --output=avail "$target" | tail -1 | tr -d ' ')"
 PREFLIGHT_EOF
 
-if [ "$MODE" = "check" ]; then
-    log "check mode: would install ${DELIVERABLES[*]} into ~/$LIB_REL and the user unit dir on $SSH_HOST,"
-    log "  repoint the crontab line $CRON_OLD -> ~/$LIB_REL/gc-worktree-targets.sh,"
-    log "  enable --now $UNIT.timer, and run $UNIT.service once. Nothing changed."
-    exit 0
+# ── 3. copy the deliverables to a staging dir on the host ─────────────────
+if [ "$MODE" = apply ]; then
+    STAGE_REL="$LIB_REL/.staging"
+    tar -C "$REIFY_SOURCE_ROOT" -cf - "${DELIVERABLES[@]}" -C "$DROP_IN_ROOT" "deploy/systemd/$DROP_IN" \
+        | $SSH "$SSH_HOST" "rm -rf $STAGE_REL && mkdir -p $STAGE_REL && tar -xf - -C $STAGE_REL" \
+        || die "copying the deliverables to $SSH_HOST failed"
 fi
 
-# ── 3. copy the deliverables to a staging dir on the host ─────────────────
-STAGE_REL="$LIB_REL/.staging"
-tar -C "$REIFY_SOURCE_ROOT" -cf - "${DELIVERABLES[@]}" -C "$DROP_IN_ROOT" "deploy/systemd/$DROP_IN" \
-    | $SSH "$SSH_HOST" "rm -rf $STAGE_REL && mkdir -p $STAGE_REL && tar -xf - -C $STAGE_REL" \
-    || die "copying the deliverables to $SSH_HOST failed"
+sha256_of() { local line; line="$(sha256sum -- "$1")"; printf '%s' "${line%% *}"; }
 
-# ── 4-6. install, repoint cron, enable, run once ──────────────────────────
+# ── 4-6 (apply) or the drift comparison (check), on the host ──────────────
 # Single-quoted heredoc: expanded on the HOST. Positional args:
-#   $1 UNIT  $2 LIB_REL  $3 CRON_OLD  $4 BACKUP_LABEL  $5 TARGET_DIR  $6 DROP_IN
-#   $7 WORKTREE_BASE
-printf -v remote_args '%q ' "$UNIT" "$LIB_REL" "$CRON_OLD" "$BACKUP_LABEL" "$TARGET_DIR" "$DROP_IN" \
-    "$WORKTREE_BASE"
-$SSH "$SSH_HOST" "bash -s -- $remote_args" <<'APPLY_EOF' \
-    || die "install on $SSH_HOST failed (see output above)"
+#   $1 MODE (check|apply)  $2 UNIT  $3 LIB_REL  $4 CRON_OLD  $5 WORKTREE_BASE
+#   $6 BACKUP_LABEL  $7 TARGET_DIR  $8 DROP_IN
+#   $9.. expected sha256: trim script, gc script, service, timer, drop-in
+printf -v remote_args '%q ' "$MODE" "$UNIT" "$LIB_REL" "$CRON_OLD" "$WORKTREE_BASE" \
+    "$BACKUP_LABEL" "$TARGET_DIR" "$DROP_IN" \
+    "$(sha256_of "$REIFY_SOURCE_ROOT/$TRIM_SCRIPT")" \
+    "$(sha256_of "$REIFY_SOURCE_ROOT/$GC_SCRIPT")" \
+    "$(sha256_of "$REIFY_SOURCE_ROOT/$SERVICE_SRC")" \
+    "$(sha256_of "$REIFY_SOURCE_ROOT/$TIMER_SRC")" \
+    "$(sha256_of "$DROP_IN_ROOT/deploy/systemd/$DROP_IN")"
+$SSH "$SSH_HOST" "bash -s -- $remote_args" <<'REMOTE_EOF' \
+    || die "$MODE on $SSH_HOST failed (see output above)"
 set -euo pipefail
-unit="$1"; lib="$HOME/$2"; cron_old="$3"; label="$4"; target="$5"; drop_in="$6"; base="$7"
+mode="$1"; unit="$2"; lib="$HOME/$3"; cron_old="$4"; base="$5"; label="$6"; target="$7"
+drop_in="$8"; shift 8
 stage="$lib/.staging"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-mkdir -p "$unit_dir/$(dirname "$drop_in")"
-
-for f in "$unit.service" "$unit.timer" "$drop_in"; do
-    if [ -f "$unit_dir/$f" ] && ! cmp -s "$stage/deploy/systemd/$f" "$unit_dir/$f"; then
-        cp "$unit_dir/$f" "$lib/$(basename "$f").bak-$label"
-    fi
-    install -m 0644 "$stage/deploy/systemd/$f" "$unit_dir/$f"
-done
-install -m 0755 "$stage/scripts/prune-unconsulted-target.sh" "$lib/prune-unconsulted-target.sh"
-install -m 0755 "$stage/scripts/gc-worktree-targets.sh" "$lib/gc-worktree-targets.sh"
-rm -rf "$stage"
-echo "installed $unit.{service,timer} and $drop_in into $unit_dir and scripts into $lib"
+scripts=("$lib/prune-unconsulted-target.sh" "$lib/gc-worktree-targets.sh")
+installed=("${scripts[@]}" "$unit_dir/$unit.service" "$unit_dir/$unit.timer" "$unit_dir/$drop_in")
+expected_sums=("$@")
 
 cron_new="$lib/gc-worktree-targets.sh"
 cron_cmd="REIFY_WORKTREE_BASE=$base $cron_new"
@@ -224,12 +226,59 @@ canonical_crontab() {
     [ -n "$seen" ] || printf '%s\n' "$default_line"
 }
 
-current="$(crontab -l 2>/dev/null || true)"
-if [ -n "$current" ]; then
-    canonical="$(canonical_crontab <<<"$current")"
-else
-    canonical="$(canonical_crontab </dev/null)"
+canonical_of() {
+    if [ -n "$1" ]; then canonical_crontab <<<"$1"; else canonical_crontab </dev/null; fi
+}
+
+# One line per mismatch between the host and what apply leaves; none when equal.
+drift() {
+    local i path line state current
+    for i in "${!installed[@]}"; do
+        path="${installed[$i]}"
+        if [ ! -f "$path" ]; then
+            echo "missing: $path"
+            continue
+        fi
+        line="$(sha256sum -- "$path")"
+        [ "${line%% *}" = "${expected_sums[$i]}" ] || echo "differs from what apply installs: $path"
+    done
+    for path in "${scripts[@]}"; do
+        [ ! -f "$path" ] || [ -x "$path" ] || echo "not executable: $path"
+    done
+    state="$(systemctl --user is-enabled "$unit.timer" 2>/dev/null || true)"
+    [ "$state" = enabled ] || echo "$unit.timer is-enabled=${state:-unknown} (want enabled)"
+    state="$(systemctl --user is-active "$unit.timer" 2>/dev/null || true)"
+    [ "$state" = active ] || echo "$unit.timer is-active=${state:-unknown} (want active)"
+    current="$(crontab -l 2>/dev/null || true)"
+    [ "$(canonical_of "$current")" = "$current" ] \
+        || echo "crontab: not in canonical form; its gc line must run $cron_cmd"
+}
+
+if [ "$mode" = check ]; then
+    found="$(drift)"
+    if [ -n "$found" ]; then
+        printf '%s\n' "$found" >&2
+        echo "ERROR: not installed as apply would leave it on $(hostname); run without --check" >&2
+        exit 1
+    fi
+    echo "check OK: $unit scripts, units, drop-in, timer and crontab match what apply leaves. Nothing changed."
+    exit 0
 fi
+
+mkdir -p "$unit_dir/$(dirname "$drop_in")"
+for f in "$unit.service" "$unit.timer" "$drop_in"; do
+    if [ -f "$unit_dir/$f" ] && ! cmp -s "$stage/deploy/systemd/$f" "$unit_dir/$f"; then
+        cp "$unit_dir/$f" "$lib/$(basename "$f").bak-$label"
+    fi
+    install -m 0644 "$stage/deploy/systemd/$f" "$unit_dir/$f"
+done
+install -m 0755 "$stage/scripts/prune-unconsulted-target.sh" "$lib/prune-unconsulted-target.sh"
+install -m 0755 "$stage/scripts/gc-worktree-targets.sh" "$lib/gc-worktree-targets.sh"
+rm -rf "$stage"
+echo "installed $unit.{service,timer} and $drop_in into $unit_dir and scripts into $lib"
+
+current="$(crontab -l 2>/dev/null || true)"
+canonical="$(canonical_of "$current")"
 if [ "$canonical" = "$current" ]; then
     echo "crontab: already runs $cron_cmd (no-op)"
 else
@@ -239,7 +288,6 @@ else
         backup_note=" (backup $lib/crontab.bak-$label)"
     fi
     printf '%s\n' "$canonical" | crontab -
-    [ "$(crontab -l)" = "$canonical" ] || { echo "ERROR: crontab update did not take" >&2; exit 1; }
     if [ "$canonical" = "$default_line" ] || [ "$canonical" = "$current"$'\n'"$default_line" ]; then
         echo "crontab: added $default_line$backup_note"
     else
@@ -249,11 +297,13 @@ fi
 
 systemctl --user daemon-reload
 systemctl --user enable --now "$unit.timer"
-[ "$(systemctl --user is-enabled "$unit.timer")" = "enabled" ] \
-    || { echo "ERROR: $unit.timer is not enabled" >&2; exit 1; }
-[ "$(systemctl --user is-active "$unit.timer")" = "active" ] \
-    || { echo "ERROR: $unit.timer is not active" >&2; exit 1; }
-echo "$unit.timer enabled and active"
+found="$(drift)"
+if [ -n "$found" ]; then
+    printf '%s\n' "$found" >&2
+    echo "ERROR: the host still differs from the install after apply" >&2
+    exit 1
+fi
+echo "installed state verified: files, $unit.timer enabled and active, crontab canonical"
 
 echo "free before first run: $(df -h --output=avail "$target" | tail -1 | tr -d ' ')"
 if ! systemctl --user start "$unit.service"; then
@@ -274,6 +324,10 @@ if command -v loginctl >/dev/null \
         && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" != "yes" ]; then
     echo "WARN: lingering is off for $(id -un); $unit.timer fires only while the user manager runs" >&2
 fi
-APPLY_EOF
+REMOTE_EOF
 
-log "done: $UNIT.timer installed and verified on $SSH_HOST"
+if [ "$MODE" = check ]; then
+    log "check OK on $SSH_HOST"
+else
+    log "done: $UNIT.timer installed and verified on $SSH_HOST"
+fi
