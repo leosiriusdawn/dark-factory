@@ -132,28 +132,10 @@ class TestReviewerConfigFingerprint:
         assert outcome == WorkflowOutcome.DONE
         cast(AsyncMock, wf._review).assert_awaited_once()
 
-    async def test_fingerprint_stable_across_calls(self, tmp_path: Path):
-        # The digest must be deterministic within a fixed config, or the
-        # cross-dispatch cache would never hit.
-        wf = review_loop_workflow(tmp_path)
-        fp1 = wf._reviewer_config_fingerprint()
-        fp2 = wf._reviewer_config_fingerprint()
-        assert fp1 is not None
-        assert fp1 == fp2
-
-    async def test_model_repin_changes_fingerprint(self, tmp_path: Path):
-        # A per-role model re-pin (config.models change) must change the
-        # digest so a byte-identical tree re-reviews.
-        wf = review_loop_workflow(tmp_path)
-        fp_before = wf._reviewer_config_fingerprint()
-        wf.config.models.reviewer = 'opus'
-        fp_after = wf._reviewer_config_fingerprint()
-        assert fp_before is not None and fp_after is not None
-        assert fp_before != fp_after
-
     async def test_metadata_override_changes_fingerprint(self, tmp_path: Path):
-        # A metadata.model_overrides pin on a reviewer role must change the
-        # digest (the reviewer's named scenario).
+        # The method forwards the task's own metadata to
+        # reviewer_config_fingerprint (whose properties test_reviewer_fingerprint
+        # pins), so a reviewer-role model_overrides pin moves this task's digest.
         wf = review_loop_workflow(tmp_path)
         fp_before = wf._reviewer_config_fingerprint()
         wf.task['metadata'] = {
