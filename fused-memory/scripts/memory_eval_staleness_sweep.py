@@ -91,7 +91,11 @@ import re
 import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from fused_memory.backends.mem0_client import Mem0Backend
+    from fused_memory.maintenance._utils import MaintenanceStores
 
 logger = logging.getLogger('memory_eval_staleness_sweep')
 
@@ -1415,7 +1419,7 @@ async def _gather_all(coroutines: Iterable[Any]) -> list[Any]:
 
 
 async def fetch_pointer_records(
-    memory: Any,
+    mem0: Mem0Backend,
     project_id: str,
     *,
     categories: Iterable[str] = SWEEP_CATEGORIES,
@@ -1433,8 +1437,8 @@ async def fetch_pointer_records(
     code path the merge-lane tests cover.
 
     Args:
-        memory: Live (or mock) MemoryService. Only ``mem0.scroll_by_metadata``
-            is touched.
+        mem0: Live (or mock) Mem0Backend. Only ``scroll_by_metadata`` is
+            touched.
         project_id: Project scope to scan.
         categories: Categories to enumerate (default: :data:`SWEEP_CATEGORIES`).
         scan_limit: Max points PER CATEGORY.
@@ -1468,7 +1472,7 @@ async def fetch_pointer_records(
         # numbers, so skipping loses nothing from the disclosure.
         if category in scan_stats:
             continue
-        raw_records = await memory.mem0.scroll_by_metadata(
+        raw_records = await mem0.scroll_by_metadata(
             scope, {'category': category}, limit=scan_limit,
         ) or []
         scan_stats[category] = {
@@ -2092,13 +2096,14 @@ def write_report_text(path: str | Path, text: str) -> None:
 #
 # D8's runner pattern minus every mutation: CONFIG_PATH from --config,
 # FusedMemoryConfig(), then
-# fused_memory/maintenance/_utils.py::maintenance_service(open_as=READS), which
-# opens and always closes the service. The full opening starts the durable
-# write queue and runs Graphiti startup maintenance, which repairs edges.
+# fused_memory/maintenance/_utils.py::maintenance_stores(open_as=READS), which
+# opens and always closes the service and yields it beside its Mem0 backend.
+# The full opening starts the durable write queue and runs Graphiti startup
+# maintenance, which repairs edges.
 #
 # There is no --apply band and no write call anywhere below. The guarantee is
-# asserted as BEHAVIOUR: the tests drive this band against a service double
-# whose every write method raises, so a run that completes never wrote.
+# asserted as BEHAVIOUR: the tests drive this band against service and Mem0
+# doubles whose every write method raises, so a run that completes never wrote.
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -2124,7 +2129,7 @@ class SweepOutcome:
 
 
 async def run_sweep(
-    memory: Any,
+    stores: MaintenanceStores,
     *,
     project_ids: tuple[str, ...],
     scan_limit: int,
@@ -2135,11 +2140,13 @@ async def run_sweep(
     write_metrics: bool = True,
     surfacing_depth: int = SURFACING_SEARCH_DEPTH,
 ) -> SweepOutcome:
-    """Sweep *project_ids* against *memory* and assemble the run's artifacts.
+    """Sweep *project_ids* against *stores* and assemble the run's artifacts.
 
-    *memory* is injected rather than constructed here, which is what lets the
-    read-only guarantee be tested: the whole band runs against a double whose
-    write methods raise.
+    The records are scrolled from ``stores.mem0``; their targets are read and
+    their surfacing searched through ``stores.service``, which was built over
+    that same backend. *stores* is injected rather than constructed here,
+    which is what lets the read-only guarantee be tested: the whole band runs
+    against doubles whose write methods raise.
 
     The series is built even when *write_metrics* is False, because the report
     names which families went unmeasured and that answer comes from the
@@ -2184,12 +2191,12 @@ async def run_sweep(
     effective_stamp = stamp or run_stamp()
 
     records, scan_stats = await fetch_pointer_records(
-        memory, project_id, scan_limit=scan_limit,
+        stores.mem0, project_id, scan_limit=scan_limit,
     )
     refs = [ref for record in records for ref in pointer_targets(record)]
-    resolution = await resolve_pointer_targets(memory, project_id, refs)
+    resolution = await resolve_pointer_targets(stores.service, project_id, refs)
     surfacing = await fetch_surfacing_ranks(
-        memory, project_id, refs, limit=surfacing_depth,
+        stores.service, project_id, refs, limit=surfacing_depth,
     )
 
     terminal_join = (
@@ -2306,7 +2313,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    """Build a live MemoryService, sweep, print the report."""
+    """Open the live stores read-only, sweep, print the report."""
     logging.basicConfig(
         level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
     )
@@ -2315,16 +2322,16 @@ async def _run(args: argparse.Namespace) -> int:
         os.environ['CONFIG_PATH'] = str(args.config)
 
     # Imported function-locally (D8): the config is read as a MODULE ATTRIBUTE
-    # and the service comes from maintenance_service, the seams the read-only
-    # double patches, so the guarantee is testable end to end without a
+    # and the stores come from maintenance_stores, the seams the read-only
+    # doubles patch, so the guarantee is testable end to end without a
     # test-only hook in this script.
     import fused_memory.config.schema as _schema
-    from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 
     config = _schema.FusedMemoryConfig()
-    async with maintenance_service(config=config, open_as=ServiceOpen.READS) as (_, memory):
+    async with maintenance_stores(config=config, open_as=ServiceOpen.READS) as stores:
         outcome = await run_sweep(
-            memory,
+            stores,
             project_ids=(args.project_id,),
             scan_limit=args.scan_limit,
             out_root=args.metrics_root,

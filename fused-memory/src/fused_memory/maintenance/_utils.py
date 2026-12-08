@@ -4,7 +4,9 @@
 opens and closes the one MemoryService an operator run uses, and yields it
 beside the backends and write journal it was built over
 (:class:`MaintenanceStores`). :func:`maintenance_service` is the same factory
-for callers that need only the config and the service. Their callers are
+for callers that need only the config and the service, and
+:func:`open_qdrant_client` opens the raw Qdrant transport a script writes
+through where Mem0Backend has no write for it. Their callers are
 the scripts under ``fused-memory/scripts/`` and the repo-root ``scripts/``,
 which ``tests/test_operator_service_construction_guard.py`` holds to them, and
 the maintenance CLIs beside this module. :func:`override_config_path` scopes the
@@ -25,6 +27,8 @@ from collections.abc import AsyncIterator, Generator
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, assert_never
+
+from qdrant_client import AsyncQdrantClient
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.mem0_client import Mem0Backend
@@ -226,6 +230,30 @@ async def maintenance_stores(
                     await service.close()
                 except Exception:
                     logger.warning('Error closing service in maintenance_stores', exc_info=True)
+
+
+@contextlib.asynccontextmanager
+async def open_qdrant_client(config: FusedMemoryConfig) -> AsyncIterator[AsyncQdrantClient]:
+    """Open, yield and always close the raw Qdrant client an operator write goes through.
+
+    It is the transport for the writes Mem0Backend does not expose: a point
+    delete, or an upsert or delete_collection on a legacy collection name.
+    The caller journals each write with ``journaled_op`` on the run's write
+    journal, and reads through the Mem0Backend that :func:`maintenance_stores`
+    yields. The url and timeout are the ones Mem0Backend builds its own async
+    client with. A close error is logged, never raised.
+    """
+    client = AsyncQdrantClient(
+        url=config.mem0.qdrant_url,
+        timeout=int(config.queue.backend_read_timeout_seconds),
+    )
+    try:
+        yield client
+    finally:
+        try:
+            await client.close()
+        except Exception:
+            logger.warning('Error closing the Qdrant client in open_qdrant_client', exc_info=True)
 
 
 @contextlib.asynccontextmanager

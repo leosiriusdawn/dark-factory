@@ -2281,7 +2281,7 @@ async def fetch_production_rankings(
     import tempfile
 
     from fused_memory.config.schema import FusedMemoryConfig
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import maintenance_stores
 
     bake = bake_off()
     search_limit: int = int(bake.DEFAULT_SEARCH_LIMIT if limit is None else limit)
@@ -2329,10 +2329,10 @@ async def fetch_production_rankings(
     with reaper.hold_lease(owner=f'read_transform_selection {bake.worker_suffix()}'):
         try:
             bake.drop_collections([collection], qdrant_url=qdrant_url)
-            async with maintenance_service(config=config) as (_, memory):
-                await bake.seed_arm(memory.mem0, seeded, concurrency=seed_concurrency)  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
+            async with maintenance_stores(config=config) as stores:
+                await bake.seed_arm(stores.mem0, seeded, concurrency=seed_concurrency)
                 fetched = await bake.fetch_arm(
-                    memory.mem0, seeded, list(production_queries), [], limit=search_limit,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
+                    stores.mem0, seeded, list(production_queries), [], limit=search_limit,
                 )
         finally:
             bake.drop_collections([collection], qdrant_url=qdrant_url)

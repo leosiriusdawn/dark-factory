@@ -1277,12 +1277,14 @@ class _FakeMem0:
 
 
 class _FakeMemoryService:
+    """Like the real service it exposes no backend: the driver reaches the
+    Mem0 double through the stores ``maintenance_stores`` yields."""
+
     instances: list = []
 
     def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
         self.write_journal = write_journal
-        self.mem0 = _FakeMem0()
         self.initialized = False
         self.closed = False
         type(self).instances.append(self)
@@ -1322,10 +1324,10 @@ def _install_driver_doubles(monkeypatch, tmp_path):
     _FakeMemoryService.instances = []
     monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _driver_config(tmp_path / 'recon'))
     monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
-    # maintenance_stores builds the backends it injects; the fake config
-    # carries no queue budgets, and the fake service ignores them anyway.
+    # maintenance_stores builds the backends it injects and yields them as the
+    # stores, so the Mem0 double is built there.
     monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
-    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: types.SimpleNamespace())
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: _FakeMem0())
     drops = _DropRecorder()
     monkeypatch.setattr(_mod(), 'drop_collections', drops)
     return drops

@@ -5555,7 +5555,7 @@ async def run_bake_off(
     report it returned looked perfect.
     """
     from fused_memory.config.schema import FusedMemoryConfig
-    from fused_memory.maintenance._utils import maintenance_service
+    from fused_memory.maintenance._utils import maintenance_stores
 
     clusters = load_calibration_clusters(alpha_fixture)
     topics = load_registry_topics(registry)
@@ -5653,7 +5653,7 @@ async def run_bake_off(
     # cwd that is the very queue DB the live fused-memory server is using.
     # Initialising it would run `_recover_in_flight()`, flipping the other
     # process's in-flight rows back to pending, and start workers that drain
-    # real user writes through `memory.mem0` — the backend whose
+    # real user writes through the stores' Mem0 backend — the one whose
     # `collection_prefix` was just repointed at `_test_e2_bakeoff_*`.  Those
     # writes would land in this experiment's ephemeral collections, be marked
     # completed in the shared queue, and then be destroyed by the
@@ -5684,7 +5684,7 @@ async def run_bake_off(
     # Qdrant, a missing key, a durable-queue recovery failure — is precisely
     # the case where the argument above about this queue never outliving the
     # run has to hold, and a teardown that only ran on success leaked the
-    # directory.  `maintenance_service` closes the service, half-opened or
+    # directory.  `maintenance_stores` closes the service, half-opened or
     # not, before that `finally` drops the collections.
     arms: dict[str, Any] = {}
     fetched_by_shape: dict[str, dict[str, dict[str, list[ScoredHit]]]] = {}
@@ -5711,8 +5711,8 @@ async def run_bake_off(
     with reaper.hold_lease(owner=f'bake_off_storage_shape {worker_suffix()}'):
         try:
             drop_collections(collections.values(), qdrant_url=qdrant_url)
-            async with maintenance_service(config=config) as (_, memory):
-                guard_threshold = resolve_guard_threshold(memory)
+            async with maintenance_stores(config=config) as stores:
+                guard_threshold = resolve_guard_threshold(stores.service)
                 base_records: list[ArmRecord] = []
                 for shape in ARM_SHAPES:
                     records = materialize_arm(shape, clusters, claims, topics, distractors)
@@ -5723,7 +5723,7 @@ async def run_bake_off(
                         records,
                         claims,
                     )
-                    await seed_arm(memory.mem0, seeded, concurrency=seed_concurrency)  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
+                    await seed_arm(stores.mem0, seeded, concurrency=seed_concurrency)
                     # Fetched HERE rather than inside `run_arm` only when the cache is
                     # being written, so the unflagged path is byte-for-byte the run it
                     # always was.  The rankings handed to `run_arm` are the same
@@ -5745,12 +5745,12 @@ async def run_bake_off(
                     fetched: dict[str, dict[str, list[ScoredHit]]] | None = None
                     if capture:
                         fetched = await fetch_arm(
-                            memory.mem0, seeded, queries, probes, limit=limit,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
+                            stores.mem0, seeded, queries, probes, limit=limit,
                         )
                         fetched_by_shape[shape] = fetched
                         records_by_shape[shape] = records
                     arms.update(await run_arm(
-                        memory.mem0, seeded, queries=queries, probes=probes,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
+                        stores.mem0, seeded, queries=queries, probes=probes,
                         limit=limit, estimator=estimator,
                         guard_threshold=guard_threshold, fetched=fetched,
                     ))
@@ -5786,9 +5786,9 @@ async def run_bake_off(
                         injected,
                         claims,
                     )
-                    await seed_arm(memory.mem0, seeded_pass, concurrency=seed_concurrency)  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
+                    await seed_arm(stores.mem0, seeded_pass, concurrency=seed_concurrency)
                     injected_fetched = await fetch_arm(
-                        memory.mem0, seeded_pass, queries, probes, limit=limit,  # pyright: ignore[reportAttributeAccessIssue]  # debt: task 9208
+                        stores.mem0, seeded_pass, queries, probes, limit=limit,
                     )
                     fetched_by_shape[key] = injected_fetched
                     records_by_shape[key] = injected

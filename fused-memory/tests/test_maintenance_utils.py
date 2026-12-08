@@ -1,5 +1,7 @@
-"""Tests for fused_memory.maintenance._utils: override_config_path and maintenance_service."""
+"""Tests for fused_memory.maintenance._utils: override_config_path, maintenance_service,
+maintenance_stores and open_qdrant_client."""
 
+import logging
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -641,3 +643,75 @@ class TestEachOpeningOnARealService:
             assert not _journal_db(mock_config)
             with pytest.raises(RuntimeError):
                 await service.start()
+
+
+class TestOpenQdrantClient:
+    """open_qdrant_client: the raw Qdrant transport an operator script writes through."""
+
+    @pytest.fixture
+    def client_cls(self, monkeypatch):
+        """The AsyncQdrantClient class double; its instance's close is awaitable."""
+        client = MagicMock(name='AsyncQdrantClient()')
+        client.close = AsyncMock()
+        cls = MagicMock(name='AsyncQdrantClient', return_value=client)
+        monkeypatch.setattr(f'{_UTILS}.AsyncQdrantClient', cls)
+        return cls
+
+    @staticmethod
+    def _close_warnings(caplog) -> list[logging.LogRecord]:
+        return [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.exc_info and isinstance(r.exc_info[1], ConnectionError)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_builds_one_client_on_the_backends_url_and_read_budget(self, client_cls, mock_config):
+        """The same url and timeout Mem0Backend._get_async_qdrant builds its client with."""
+        from fused_memory.maintenance._utils import open_qdrant_client
+
+        built = client_cls.return_value
+        async with open_qdrant_client(mock_config) as client:
+            assert client is built
+            client_cls.assert_called_once_with(
+                url=mock_config.mem0.qdrant_url,
+                timeout=int(mock_config.queue.backend_read_timeout_seconds),
+            )
+            built.close.assert_not_awaited()
+
+        built.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_body_error_still_closes_and_propagates_unchanged(self, client_cls, mock_config):
+        from fused_memory.maintenance._utils import open_qdrant_client
+
+        boom = RuntimeError('the write failed')
+        with pytest.raises(RuntimeError) as raised:
+            async with open_qdrant_client(mock_config):
+                raise boom
+
+        assert raised.value is boom
+        client_cls.return_value.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_close_error_is_logged_not_raised(self, client_cls, mock_config, caplog):
+        from fused_memory.maintenance._utils import open_qdrant_client
+
+        client_cls.return_value.close = AsyncMock(side_effect=ConnectionError('already gone'))
+        with caplog.at_level(logging.WARNING, logger=_UTILS):
+            async with open_qdrant_client(mock_config):
+                pass
+
+        assert len(self._close_warnings(caplog)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_close_error_never_masks_the_body_error(self, client_cls, mock_config, caplog):
+        from fused_memory.maintenance._utils import open_qdrant_client
+
+        client_cls.return_value.close = AsyncMock(side_effect=ConnectionError('already gone'))
+        boom = RuntimeError('the write failed')
+        with caplog.at_level(logging.WARNING, logger=_UTILS), pytest.raises(RuntimeError) as raised:
+            async with open_qdrant_client(mock_config):
+                raise boom
+
+        assert raised.value is boom
+        assert len(self._close_warnings(caplog)) == 1
