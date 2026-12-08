@@ -41,6 +41,7 @@ from _merge_lane_fakes import (
     slot_states,
 )
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
+from _poll_responsive import poll_responsive
 from _verify_result_doubles import real_verify_result
 
 from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig, VerifyHostPolicy
@@ -57,11 +58,10 @@ _KILLED = (137, '', 'Killed')
 _LOST = (255, '', 'Connection to leo-laptop closed by remote host.')
 _UNREACHABLE = (255, '', 'ssh: connect to host leo-laptop port 22: Connection refused')
 
-# How long the laptop holds a cancel's reply when the scene's release
-# condition never holds: long enough for the lane to act on the killed verify
-# first, short enough that a lane deadlocked on the reply still ends its scene.
-_CANCEL_REPLY_FAILSAFE_SECS = 10.0
-_RELEASE_RECHECK_SECS = 0.01
+# The loop-responsive budget for a cancel's release condition: long enough for
+# the lane to act on the killed verify first, short enough that a lane
+# deadlocked on the reply fails its scene by name rather than at the test cap.
+_CANCEL_RELEASE_SECS = 10.0
 
 FirstVerify = Literal['held', 'passes', 'lost']
 
@@ -113,10 +113,10 @@ class _Laptop:
     async def _cancel(self) -> tuple[int, str, str]:
         self.cancels += 1
         self._killed.set()
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _CANCEL_REPLY_FAILSAFE_SECS
-        while not self.answer_cancel_when() and loop.time() < deadline:
-            await asyncio.sleep(_RELEASE_RECHECK_SECS)
+        await poll_responsive(
+            self.answer_cancel_when, timeout=_CANCEL_RELEASE_SECS,
+            label="the laptop's cancel-verify reply awaiting its release condition",
+        )
         self.cancel_answered.set()
         return (0, '', '')
 
@@ -166,9 +166,9 @@ class _Scene:
             if (row.get('killer') or {}).get('site') == 'runner_unavailable'
         ]
 
-    def first_parent_chain(self, count: int) -> list[str]:
+    def main_and_its_first_parent(self) -> list[str]:
         out = subprocess.run(
-            ['git', 'rev-list', '--first-parent', f'-n{count}', 'main'],
+            ['git', 'rev-parse', 'main', 'main^'],
             cwd=self.repo, capture_output=True, text=True, check=True,
         ).stdout
         return out.split()
@@ -274,7 +274,7 @@ class TestAnAdoptedRemoteVerify:
         assert s.cancel_causes('rc-head') == ['tip_adopted']
         assert s.rows(EventType.verdict_voided) == []
         assert s.rows(EventType.speculative_discard) == []
-        assert s.first_parent_chain(2) == [follower_out.merge_sha, head_out.merge_sha]
+        assert s.main_and_its_first_parent() == [follower_out.merge_sha, head_out.merge_sha]
         assert [row['merge_sha'] for row in s.rows(EventType.merge_verify, 'rc-follower')] == [
             follower_out.merge_sha,
         ], 'the follower landed the commit it verified, stacked on the head it adopted'
