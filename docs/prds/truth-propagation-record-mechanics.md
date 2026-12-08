@@ -146,8 +146,23 @@ No intra-batch dependencies — four independent leaves.
    Report-only (nothing closes or changes); pending-only, so `[]` means
    "no pending twins"; the key is ABSENT, never `[]`, when the census
    could not be computed (absent means unknown).
-2. **δ's premise field shape** — `{stated: str, as_of: date}` vs reusing
+2. ~~**δ's premise field shape** — `{stated: str, as_of: date}` vs reusing
    the `evidence` observation shape. Suggested: the former, minimal.
-   Decide during δ.
-3. **δ's warn threshold + dedup key** — suggested 14 days,
-   `(task_id, check_name, premise.as_of)`. Decide during δ.
+   Decide during δ.~~
+   **RESOLVED (leaf δ, task 4700, 2026-12-08).** The premise is the minimal
+   `{stated, as_of}`, nested in each `delivered_checks` entry and optional on
+   every kind. `stated` is non-blank text, and `as_of` is a strict
+   `YYYY-MM-DD` string, not a date object, so a stored entry stays
+   JSON-native and round-trips byte-identically. The model carries no
+   future-date rule. Authoritative shape:
+   `shared/src/shared/delivered_check_premise.py::CheckPremise`.
+3. ~~**δ's warn threshold + dedup key** — suggested 14 days,
+   `(task_id, check_name, premise.as_of)`. Decide during δ.~~
+   **RESOLVED (leaf δ, task 4700, 2026-12-08).** The threshold is
+   `delivered_checks.premise_recheck_after_days`, default 14, green-tier
+   hot-reloadable; a premise is overdue iff its age exceeds it. The dedupe
+   key is `(task_id, check name, premise.as_of)`, stored as the
+   escalation's opaque `dedupe_fingerprint` and matched against the queue's
+   archive too, so a restart or a resolution never re-files and re-dating
+   `as_of` mints a new key. Authority:
+   `orchestrator/src/orchestrator/delivered_check_premise_warn.py::PremiseRecheckWarner`.

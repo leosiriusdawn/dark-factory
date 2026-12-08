@@ -627,6 +627,10 @@ per-kind fields are mutually exclusive and cross-validated):
   script: str,                     # required iff kind="script"
   args: [str],                     # optional, kind="script" only
   timeout_secs: int,                # required (>0) iff kind="script"
+
+  # any kind — the dated claim a world-claim check rests on; never part of
+  # the verdict (see "Dated premises on world-claim checks" below)
+  premise: {stated: str, as_of: "YYYY-MM-DD"},  # optional, any kind
 }
 ```
 
@@ -880,6 +884,57 @@ NOT see the field directly — they hold a plan plus a task id, or a diff, not t
 task record. They inherit the constraint through the plan the architect authors
 from it.
 
+**Dated premises on world-claim checks**
+
+Most checks assert a CHANGE their producer lands. A world-claim check asserts
+a standing fact about the tree instead, one the producer does not itself make
+true. The canonical case is `expect: absent`, and the measured rot was a
+manifest check asserting "neither file exists" that stayed in force after both
+files existed. Nothing in such a check says when its claim was last true, so it
+rots silently. A world-claim check SHOULD carry a dated `premise` naming the
+claim and the day it was verified (INV-9):
+
+```
+premise: {stated: "neither scripts/a.sh nor scripts/b.sh exists", as_of: "2026-08-24"}
+```
+
+`stated` is non-blank text, and `as_of` is a strict `YYYY-MM-DD` string
+(`shared/src/shared/delivered_check_premise.py::CheckPremise`). Any kind may
+carry a premise, whatever its `expect`. An undated check never warns.
+
+- **Warn, never block.** On each delivered-check sweep, a premise whose `as_of`
+  is more than `delivered_checks.premise_recheck_after_days` days old files ONE
+  info L0 escalation (`agent_role='orchestrator-delivered-check-premise'`,
+  category `risk_identified`) against the task that DECLARES the check, naming
+  the check, the claim and its age. That role is not a mechanical one, so the
+  info-L0 router hands the record to the curator rather than closing it. There
+  is at most one escalation per (task, check name, `as_of`): across ticks,
+  across orchestrator restarts, and after the record is resolved
+  (`orchestrator/src/orchestrator/delivered_check_premise_warn.py::PremiseRecheckWarner`).
+  The check's verdict and its dependents' dispatch never change. Even a
+  malformed stored premise is ignored for the verdict
+  (`shared/src/shared/capability_manifest.py::DeliveredCheckMeta.predicate_of`).
+  A future `as_of` is never overdue.
+- **The remedy is the recheck.** Re-verify the stated claim, then re-date
+  `as_of` on BOTH the sidecar and the task record. If the claim has rotted, fix
+  or drop the check instead. Re-dating mints a new dedupe key, so the next lapse
+  warns again, while resolving the escalation without re-dating stays silent. On
+  the task record, `update_task` takes the whole list: `delivered_checks` is one
+  top-level key, and `metadata_mode='merge'` replaces it wholesale, so send
+  every entry.
+- **A malformed premise is rejected at the write boundary.** `submit_task` and
+  `update_task` validate every `delivered_checks` entry synchronously
+  (`fused-memory/src/fused_memory/middleware/delivered_checks_guard.py::delivered_checks_error`).
+  They return `error_type: "ValidationError"` naming
+  `metadata.delivered_checks[i]`, the entry's name and the failing field (for
+  example `premise.as_of`), plus a structured `invalid_entries` list. Nothing is
+  filed or written.
+- **Copied and shown.** `commit_planning`'s manifest stamper copies a sidecar
+  premise into `metadata.delivered_checks` with the rest of the descriptor
+  (`shared/src/shared/capability_manifest.py::metadata_check_entry`). The
+  implementing agent's briefing shows it on the check's bullet as
+  ``premise: `<stated>` (as of <as_of>)``.
+
 **Config knobs** (`delivered_checks.*`, all green-tier hot-reloadable):
 
 | Knob | Default | Meaning |
@@ -889,6 +944,7 @@ from it.
 | `check_timeout_secs` | `120` | Per-check wall-clock timeout; a hung check maps to the same fail-safe outcome as a runner error |
 | `max_checks_per_tick` | `50` | Per-tick fan-out budget across all checked deps |
 | `max_record_fetches_per_tick` | `50` | Per-tick fetch budget for terminal dep records, which the delivered-check gate and the scheduled self-deploy hold read (`docs/deterministic-runner.md` §2). Lowering it slows the cold-cache warm-up after a restart; one slot per tick is kept for never-cached deps |
+| `premise_recheck_after_days` | `14` | Age in days past which a check's `premise.as_of` is overdue and files one info escalation against the declaring task (see "Dated premises on world-claim checks"). Must be ≥ 1. Never changes a verdict |
 
 **Manual re-pend recipe:** exactly like the external-dep gate, a dependent
 blocked by this escalation is **not auto-re-pended**. Once the underlying
