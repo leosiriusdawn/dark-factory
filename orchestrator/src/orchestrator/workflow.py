@@ -124,6 +124,7 @@ from orchestrator.artifacts import (
     iteration_entry_written_by_orchestrator,
     plan_base_commit,
     plan_task_text_fp,
+    verdict_minted_under,
 )
 from orchestrator.branch_base import own_work_base
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
@@ -8945,26 +8946,15 @@ class TaskWorkflow:
         cached = (
             self.artifacts.get_cached_verdict(tree_hash) if tree_hash else None
         )
-        # POSITIVE fingerprint match required — the same contract the canonical
-        # verdict-cache reader enforces (`_execute_verify_review_loop`) and that
-        # `record_review_verdict` documents: a verdict minted under a different
-        # reviewer roster / per-role model config (or with no computable
-        # fingerprint at all) is NOT proof that the CURRENT reviewers would
-        # pass this tree.  Accepting a bare cache hit here would be strictly
-        # weaker than the interactive path — on an UNATTENDED auto-merge lane
-        # whose only downstream gate (the merge worker's scoped re-verify)
-        # covers tests, not review.  Fail-safe: reject → blocked, never a
-        # silent stale-verdict merge.
+        # Only verdict_minted_under is proof the CURRENT reviewers passed this
+        # tree: this unattended lane's only downstream gate (the merge worker's
+        # scoped re-verify) covers tests, not review.
         expected_fingerprint = self._reviewer_config_fingerprint()
         recorded_fingerprint = (
             cached.get('reviewer_fingerprint')
             if isinstance(cached, dict) else None
         )
-        if (
-            not cached
-            or expected_fingerprint is None
-            or recorded_fingerprint != expected_fingerprint
-        ):
+        if not verdict_minted_under(cached, expected_fingerprint):
             return await _reject(
                 'review_pass',
                 'review has not passed on the branch tree under the current '
@@ -9769,14 +9759,9 @@ class TaskWorkflow:
             # re-dispatch is exactly the nit-loop churn this eliminates.
             # Blocking verdicts are never cached, so any hit is safe→DONE.
             #
-            # A cache hit is honoured ONLY when the reviewer-config
-            # fingerprint (active reviewer roster + resolved models) also
-            # matches (task 2749 amendment): the committed tree alone does
-            # not capture review-input identity, so a byte-identical tree
-            # reviewed under a CHANGED roster / re-pinned model (e.g. a new
-            # reviewer, or metadata.model_overrides) must force a fresh
-            # review rather than short-circuit to a stale verdict the new
-            # config never produced.
+            # A hit is honoured only through verdict_minted_under: minted
+            # under the current reviewer-config fingerprint (task 2749
+            # amendment).
             #
             # Nor is a hit honoured while a defect closure or retirement on
             # the task awaits its ruling: only a review can rule on it.
@@ -9799,14 +9784,8 @@ class TaskWorkflow:
                         cached = self.artifacts.get_cached_verdict(
                             review_tree_hash
                         )
-                        # Positive match required: skip only when a verdict
-                        # exists AND the current config fingerprint is known
-                        # AND it equals the one the verdict was minted under.
                         if (
-                            cached is not None
-                            and review_fingerprint is not None
-                            and cached.get('reviewer_fingerprint')
-                            == review_fingerprint
+                            verdict_minted_under(cached, review_fingerprint)
                             and not await self._defect_records_await_a_ruling()
                         ):
                             logger.info(
