@@ -17,9 +17,10 @@ queue, the allocator's ``host_states()`` and the persisted
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -29,7 +30,15 @@ from _drift_lanes import registered_drift_lanes
 from _gate_fixtures import TEST_DEPLOYED_SHA
 from _git_fixtures import seed_repo
 from _lane_test_helpers import get_head
-from _merge_lane_fakes import FakeClock, FakeVerifier, VerifyScript, delegates_to, hangs_until
+from _merge_lane_fakes import (
+    FakeClock,
+    FakeVerifier,
+    VerifyScript,
+    delegates_to,
+    hangs_until,
+    lane_scene_config,
+)
+from _merge_worker_drive import make_merge_request
 from _orch_helpers import wait_responsive
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
@@ -45,6 +54,7 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, Ver
 from orchestrator.drift_conclusion import DriftLeg
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
+from orchestrator.merge_lane import MergeLane, intake
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
 from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
@@ -1474,3 +1484,158 @@ class TestEnvCheckCannotBreakVerdictDriftCheck:
         (warning,) = _env_warnings()
         assert warning.exc_info is not None, 'the warning must carry the traceback'
         assert 'task-env-check' in warning.getMessage()
+
+
+# ---------------------------------------------------------------------------
+# task 11001: the lane owns the check -- it resumes an owed leg at startup, and
+# a slot a leg holds shows in occupancy as a drift_check lease
+# ---------------------------------------------------------------------------
+
+_LANE_GIT = GitConfig(
+    main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees',
+    push_after_advance=False,
+)
+_DRIFT_LEASE = {
+    'host': 'local', 'task_id': 'task-sampled', 'request_id': 'req-laptop',
+    'activity': 'drift_check', 'host_quarantined': False,
+}
+
+
+def _laptop_double() -> MagicMock:
+    laptop = MagicMock()
+    laptop.name = 'laptop'
+    laptop.is_local = False
+    laptop.run_merge_verify = AsyncMock(return_value=_PASS)
+    laptop.cancel_verify = AsyncMock(return_value=0)
+    laptop.probe_clean = AsyncMock(return_value=True)
+    return laptop
+
+
+@dataclasses.dataclass(frozen=True)
+class _LaneScene:
+    """A running lane over a real repo at tmp_path, Lever C on with a 'laptop'
+    double, and an owed sample of main's tip persisted where the lane reads it."""
+
+    lane: MergeLane
+    queue: asyncio.Queue
+    config: OrchestratorConfig
+    store: DriftStateStore
+    owed: DriftCheckState
+    events: _RecordingEventStore
+    laptop: MagicMock
+
+    def local_slot(self) -> str:
+        return next(h['slot_state'] for h in self.lane.snapshot()['hosts'] if h['name'] == 'local')
+
+
+@contextlib.asynccontextmanager
+async def _running_drift_lane(tmp_path: Path, verifier: FakeVerifier) -> AsyncIterator[_LaneScene]:
+    repo = seed_repo(tmp_path)
+    config = lane_scene_config(
+        repo, _LANE_GIT,
+        verify_runners=[
+            VerifyRunnerConfig(
+                name='laptop', ssh_host='laptop.local', git_remote='origin', df_checkout_path='/df',
+            ),
+        ],
+        verify_drift_check_every_n_lands=1,
+        verify_env_probes=_LEVER_C_OFF,
+        merge_verify_breadth='full',
+    )
+    store = DriftStateStore(tmp_path / 'data' / 'orchestrator' / 'drift_check_state.json')
+    owed = DriftCheckState(land_count=1, owed=True, sample=DriftSample(
+        merge_sha=await get_head(repo), task_id='task-sampled', request_id='req-laptop',
+        first_host='laptop', remote=_ACCEPTED,
+    ))
+    store.save(owed)
+    queue: asyncio.Queue = asyncio.Queue()
+    events = _RecordingEventStore()
+    laptop = _laptop_double()
+    lane = MergeLane(
+        GitOps(_LANE_GIT, repo), queue, verifier=verifier, event_store=events,
+        remote_runners=[laptop], clock=FakeClock(),
+    )
+    running = asyncio.ensure_future(lane.run())
+    try:
+        yield _LaneScene(lane, queue, config, store, owed, events, laptop)
+    finally:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(lane.stop(), timeout=_WAIT_SECS)
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+def _hosts_busy_without_a_lease(snapshot: dict) -> list[str]:
+    leased = {row['host'] for row in snapshot['occupancy']['leases']}
+    return [
+        host['name'] for host in snapshot['hosts']
+        if host['slot_state'] == 'busy' and host['name'] not in leased
+    ]
+
+
+def _heartbeat_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith('merge queue heartbeat')]
+
+
+@pytest.mark.asyncio
+class TestTheLaneOwnsTheDriftCheck:
+    """MergeLane.resume_drift_check runs an owed leg at startup, and the slot it holds is a lease."""
+
+    async def test_a_resumed_leg_holds_local_as_a_drift_check_lease_until_it_concludes(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        gate, entered = asyncio.Event(), asyncio.Event()
+        verifier = FakeVerifier(default=hangs_until(gate, entered=entered))
+        async with _running_drift_lane(tmp_path, verifier) as scene:
+            assert scene.lane.resume_drift_check(scene.config) is None
+            await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='resumed local leg entered')
+
+            snapshot = scene.lane.snapshot()
+            occupancy = snapshot['occupancy']
+            assert occupancy['leases'] == [_DRIFT_LEASE]
+            assert occupancy['inflight_by_host'] == {'local': ['task-sampled']}
+            assert occupancy['hosts_busy'] == 1
+            assert occupancy['verifying_by_host'] == {}, 'a drift leg holds the host but is not a merge verify'
+            assert scene.local_slot() == 'busy'
+            assert _hosts_busy_without_a_lease(snapshot) == []
+
+            scene.lane.halt_admission('hold one request in its buffer so the heartbeat emits')
+            await intake.enqueue_merge_request(
+                scene.queue,
+                make_merge_request('task-queued', 'task/task-queued', scene.config.project_root, scene.config),
+                scene.events,
+            )
+            with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+                await _until(lambda: bool(scene.events.data_for(EventType.merge_heartbeat)))
+            beat = scene.events.data_for(EventType.merge_heartbeat)[0]
+            assert beat['occupancy']['leases'] == [_DRIFT_LEASE]
+            assert any('local=task-sampled(drift_check)' in line for line in _heartbeat_lines(caplog)), (
+                _heartbeat_lines(caplog)
+            )
+
+            gate.set()
+            await _until(lambda: scene.store.load() == DriftCheckState(land_count=1))
+            assert scene.lane.snapshot()['occupancy']['leases'] == []
+            assert scene.local_slot() == 'free'
+
+        assert scene.events.types().count(EventType.verdict_parity_ok) == 1
+        assert verifier.entered_count == 1
+        scene.laptop.run_merge_verify.assert_not_awaited()
+
+    async def test_stopping_the_lane_cancels_a_running_leg_and_leaves_it_owed(
+        self, tmp_path: Path,
+    ) -> None:
+        gate, entered = asyncio.Event(), asyncio.Event()
+        async with _running_drift_lane(
+            tmp_path, FakeVerifier(default=hangs_until(gate, entered=entered)),
+        ) as scene:
+            scene.lane.resume_drift_check(scene.config)
+            await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='resumed local leg entered')
+
+            await asyncio.wait_for(scene.lane.stop(), timeout=_WAIT_SECS)
+
+            assert scene.store.load() == scene.owed
+            assert scene.local_slot() == 'free'
+            assert scene.lane.snapshot()['occupancy']['leases'] == []
+
+        assert EventType.verdict_parity_ok not in scene.events.types()
