@@ -2126,7 +2126,7 @@ stream, cross_repo, cross_repo_project, human_curator_gate,
 human_curator_adjudicated_at, last_blocked_at, merge_first_enqueued_at,
 merge_phase_liveness, recurrence, execution_class, pure_gate_from, merge_lane, pending_since,
 pending_since_backfilled, claimant_exception, audit_trail_rotation,
-plan_text_fp, plan_authored_at,
+plan_text_fp, plan_authored_at, premise_correction,
 main_health_signature, ptodo_fingerprints, superseded_by,
 cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
 filed_from_project, review_suggestions_not_filed
@@ -3156,6 +3156,31 @@ event carrying the advisory plus `writer_source` (`update_task` or
 `curator_combine`) and `agent_id`. That includes a curator combine
 rewriting a planned task's text, which no caller is told about. Contract:
 `plans/task-amendment-delivery-prd.md` §9 C7.
+
+### Correcting a refuted premise
+
+An architect that refutes a premise of the task text while still planning
+the real remedy records it with the `record_premise_correction` plan tool.
+After planning, the orchestrator prepends a correction block to the task's
+description, and replaces the title when the architect gave a corrected one.
+The write is a compare-and-swap `update_task` against the text the architect
+read, and it records what it applied in `metadata.premise_correction`
+(`{corrections: [...], title_before}`). The plan's text fingerprint is
+re-stamped from the corrected text when the pass confirmed the plan, or when
+the plan was already current against the text the correction was composed on;
+then the correction does not itself force a re-plan. A pass that did not
+confirm otherwise keeps the plan's old stamp, and its base commit, so the next
+dispatch still revalidates drift no architect confirmed against. On a task
+already planned once, whose `metadata.plan_text_fp` is stamped, the write draws
+one `amendment_advisory` and one `task_text_amended` event as above; its
+`will_replan` prediction is false only when that re-stamp happened, and true
+otherwise. If the text changed concurrently, the write is skipped and the next
+architect pass retries it. The swap guards only the description and details, so
+the stored title is re-read just before the write: a retitle that landed since
+dispatch stands, and the correction block is still written. The composition and idempotency rules are in
+`orchestrator/src/orchestrator/premise_correction.py`, the stamp rule in
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_architect_plan`
+(task 4560).
 
 ### Declared files follow moved code
 

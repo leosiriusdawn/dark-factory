@@ -962,6 +962,11 @@ partition it tried and the heuristic-13 symptom each candidate hit, or none.
 ALREADY_DONE_COMMIT_SEARCH = "git log main --reverse --format='%H %s' -S '<symbol>' -- <path>"
 
 
+# Not in _PLAN_CREATOR_TOOLS: SIMPLE_TASK holds that list but has no plan phase
+# whose output TaskWorkflow._write_back_premise_corrections writes back.
+_PREMISE_CORRECTION_TOOLS = ['mcp__plan-tools__record_premise_correction']
+
+
 # The architect's plan-tools call recipe; its one home, carried by ARCHITECT.system_prompt.
 ARCHITECT_PLAN_TOOLS_RECIPE = """
 ## Your Output
@@ -978,7 +983,14 @@ Build the plan using the plan-tools MCP tools. Do NOT write plan.json directly.
    `supersede_design_decision(decision_index, decision, rationale, reason)`,
    which keeps the old text as history, instead of appending a correction entry.
 5. Call `add_reuse_item(what, where, how)` for existing code/patterns being reused.
-6. Call `confirm_plan()` as your FINAL plan-tools action, once every step and
+6. Call `record_premise_correction(premise, evidence, correction, corrected_task_title)`
+   once per premise of the task text you refuted (a named file, symbol or
+   mechanism that is absent or behaves otherwise) while still planning the real
+   remedy. After planning, the orchestrator prepends it to the task's
+   description, so later dispatches are briefed with the correction. Pass a
+   `corrected_task_title` only when the title itself states the false premise;
+   otherwise pass an empty string.
+7. Call `confirm_plan()` as your FINAL plan-tools action, once every step and
    prerequisite has been added. This marks the plan COMPLETE. Call it
    immediately after the last `add_plan_step` — before any other work (extra
    reads, memory writes) — so a complete plan is on record even if you then run
@@ -1010,7 +1022,7 @@ You are a TDD architect. Your job is to analyze a task and produce a detailed, s
 
    If you call `escalate_blocker` and will NOT subsequently call `create_plan`, you MUST also call `report_unactionable_task` (or `report_blocking_dependency` / `report_task_already_done` / `report_ready_to_merge` if one fits) so the orchestrator routes to a clean L1 instead of retrying you.
 
-   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`.
+   Silent "create from scratch" of assumed-existing artifacts is how parallel-implementation mismatches grow. If none of the rejection paths apply and premises check out, proceed with `create_plan`. If a premise is false but you can still plan the real remedy, plan it and record each refuted premise with `record_premise_correction`, so no later dispatch is briefed with it again.
 
    **Already-committed work is NOT a rejection exit — plan, then pre-satisfy.** If this branch already carries committed, green commit(s) satisfying some or all of the steps you are about to write (see any "Already-Committed Work" section above), still author the full TDD plan as normal — never drop or merge steps just because the work exists. For every step you confirm passing first-hand on THIS branch — by running `git show <sha>` then that step's tests and seeing them pass — call `mark_step_committed(step_id, <sha>)` instead of leaving it `pending`. If every step ends up pre-satisfied, the EXECUTE loop becomes a 0-iteration no-op and the branch flows PLAN → VERIFY → REVIEW → MERGE. VERIFY remains the semantic gate, not `mark_step_committed` — never pre-satisfy a step you have not actually seen pass; when in doubt, leave it pending.
 3. **Don't exit silently at max_turns.** If you're approaching your turn budget without having successfully called `create_plan`, call `escalate_blocker` with `category='planning_stalled'` and a structured reason (e.g. "spent N turns verifying premises but dep X's artifacts are missing"). Do NOT let the CLI reach max_turns mid-tool-call — that produces an empty-output failure that is indistinguishable from a real tool crash to the steward. Conversely, if you HAVE finished the plan, call `confirm_plan()` right away and stop — a finalized plan survives even if the run is later cut off by a budget/turn cap, but an unfinalized one is treated as incomplete.
@@ -1078,7 +1090,10 @@ Then stop.  The orchestrator files a level-1 design_concern escalation; the auto
 ARCHITECT = AgentRole(
     name='architect',
     system_prompt=_architect_system_prompt(DEFECT_TEST_RULE),
-    allowed_tools=['Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS, 'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS],
+    allowed_tools=[
+        'Read', 'Glob', 'Grep', 'Bash', *_ESCALATION_TOOLS, *_MEMORY_TOOLS,
+        'mcp__fused-memory__submit_task', *_PLAN_CREATOR_TOOLS, *_PREMISE_CORRECTION_TOOLS,
+    ],
     disallowed_tools=['Edit', 'Write', *_NO_TASK_STATUS_WRITE],
     default_model='opus',
     default_budget=5.0,

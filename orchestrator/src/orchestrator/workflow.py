@@ -79,6 +79,7 @@ from shared.transcript_archive import (
 from shared.usage_gate import SessionBudgetExhausted as _SessionBudgetExhausted
 from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
+from orchestrator import premise_correction
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
 from orchestrator.agents.invocation_scope import invocation_scope
@@ -6211,7 +6212,8 @@ class TaskWorkflow:
             return outcome
 
         # Stamp provenance and acquire lock (run_id — task 3563; see _drive)
-        await self._stamp_architect_plan(finalized_before_invoke)
+        applied = await self._write_back_premise_corrections()
+        await self._stamp_architect_plan(finalized_before_invoke, applied=applied)
         self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id)
         self.plan = self.artifacts.read_plan()
 
@@ -6675,18 +6677,76 @@ class TaskWorkflow:
             )
         return drift
 
-    async def _stamp_architect_plan(self, finalized_before_invoke: object) -> None:
-        """Mint the text fingerprint only when this pass confirmed the plan.
+    async def _stamp_architect_plan(
+        self, finalized_before_invoke: object, *,
+        applied: premise_correction.TaskTextAmendment | None,
+    ) -> None:
+        """Re-mint only the provenance this pass makes truthful.
 
-        confirm_plan() rewrites ``_finalized_at``, so an unchanged marker means
-        the architect left the prior plan untouched (salvaged after a cap, or
-        exited without confirming) and the plan keeps the fingerprint it has.
+        A pass that confirmed (confirm_plan() rewrites ``_finalized_at``) is
+        authored against this dispatch's text and base, *applied* being that
+        plan's own correction. A pass that did not confirm, but whose *applied*
+        correction was composed on the very text the plan is stamped against,
+        re-mints the text fingerprint alone and keeps the base. Any other pass
+        keeps the plan's fingerprint and base, so the next dispatch still sees
+        the drift no architect confirmed against.
         """
         assert self.artifacts is not None
         if self.plan.get('_finalized_at') != finalized_before_invoke:
             await self._stamp_authored_plan()
+        elif applied is not None and self._stamped_task_text_fp() == applied.expected_text_fp:
+            await self._stamp_task_text(base_commit=None)
         else:
             self.artifacts.stamp_plan_provenance(self.session_id)
+
+    async def _write_back_premise_corrections(
+        self,
+    ) -> premise_correction.TaskTextAmendment | None:
+        """Prepend the plan's new premise corrections to the task text; the amendment written, else None.
+
+        Best-effort, as ``_mirror_plan_text_fp``: a stale compare-and-swap or a
+        failed write leaves nothing recorded as applied, so the next architect
+        pass retries, and PLAN proceeds either way. A retitle is dropped when
+        the stored title moved since dispatch, which the swap does not guard.
+        """
+        assert self.artifacts is not None
+        compose = partial(
+            premise_correction.amendment_for, self.task, self.artifacts.read_plan(),
+            at=datetime.now(UTC).isoformat(), session_id=self.session_id,
+        )
+        amendment = compose()
+        retitles = amendment is not None and amendment.title is not None
+        if retitles and not await self._stored_title_unchanged():
+            amendment = compose(retitle=False)
+        if amendment is None:
+            return None
+        try:
+            written = await self.scheduler.amend_task_text(
+                self.task_id,
+                description=amendment.description,
+                title=amendment.title,
+                metadata=dict(amendment.metadata),
+                expected_text_fp=amendment.expected_text_fp,
+            )
+        except Exception as exc:
+            logger.warning('Task %s: premise-correction write-back failed: %s', self.task_id, exc)
+            return None
+        if not written:
+            logger.warning(
+                'Task %s: premise-correction write-back refused (the task text '
+                'changed since dispatch, or the store rejected it)', self.task_id,
+            )
+            return None
+        self.task['description'] = amendment.description
+        if amendment.title is not None:
+            self.task['title'] = amendment.title
+        self._mutable_task_metadata().update(amendment.metadata)
+        return amendment
+
+    async def _stored_title_unchanged(self) -> bool:
+        """Whether the store still holds the title this dispatch read; an unreadable task counts as moved."""
+        stored = await self.scheduler.get_task(self.task_id)
+        return stored is not None and (stored.get('title') or '') == (self.task.get('title') or '')
 
     def _stamped_task_text_fp(self) -> str | None:
         assert self.artifacts is not None
@@ -6695,9 +6755,14 @@ class TaskWorkflow:
     async def _stamp_authored_plan(self) -> None:
         """Provenance-stamp a plan just authored against ``self.task`` and the dispatch base, and mirror its text fingerprint."""
         assert self.artifacts is not None
+        await self._stamp_task_text(base_commit=self.artifacts.read_base_commit())
+
+    async def _stamp_task_text(self, *, base_commit: str | None) -> None:
+        """Stamp ``self.task``'s text fingerprint, and *base_commit* unless None, then mirror the fingerprint."""
+        assert self.artifacts is not None
         fp = self._current_task_text_fp()
         self.artifacts.stamp_plan_provenance(
-            self.session_id, task_text_fp=fp, base_commit=self.artifacts.read_base_commit(),
+            self.session_id, task_text_fp=fp, base_commit=base_commit,
         )
         await self._mirror_plan_text_fp(fp, self.artifacts.read_plan().get('_created_at'))
 

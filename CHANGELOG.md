@@ -27,6 +27,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+#### A premise the architect refuted is written back to the task text (task 4560)
+
+A new architect-only plan tool, `record_premise_correction(premise, evidence,
+correction, corrected_task_title)`, records a premise of the task text that
+planning refuted in plan.json `premise_corrections`. After planning, the
+orchestrator prepends a correction block to the task's description, and
+replaces its title when a corrected one was given, through
+`Scheduler.amend_task_text`: a compare-and-swap `update_task` against the text
+the architect read. What it applied is kept in the new blessed metadata key
+`premise_correction` (`{corrections, title_before}`), so a correction is
+written once. The plan's text fingerprint is re-stamped from the corrected
+text when the pass confirmed the plan or the plan was already current against
+the text the correction was composed on, so the write-back does not itself
+force a re-plan; an unconfirmed pass otherwise keeps the plan's old stamp and
+base commit, so drift no architect confirmed against is still revalidated
+(`workflow.py::TaskWorkflow._stamp_architect_plan`). A stale or failed
+write is skipped with a WARNING and retried by the next architect pass. A
+retitle that landed since dispatch stands: the swap guards only the description
+and details, so the stored title is re-read and the corrected title dropped when
+it moved. Later
+architect dispatches, the steward and reviewers are briefed with the corrected
+text (`docs/task-authoring.md` §9 "Correcting a refuted premise").
+
 #### The steward heals a confirmed main break through `ensure_main_fix_task` (task 8795)
 
 A new escalation-server tool, `ensure_main_fix_task(escalation_id)`, is for the

@@ -1195,6 +1195,16 @@ class SchedulerFacade(Protocol):
     async def update_task(
         self, task_id: str, metadata: str | dict, *, append: bool = ...,
     ) -> bool: ...
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool: ...
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = ...,
     ) -> dict: ...
@@ -4751,6 +4761,39 @@ class Scheduler:
             'project_root': self._project_root,
             'metadata_mode': mode,
         }
+        return await self._dispatch_update_task(task_id, arguments)
+
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool:
+        """Replace the task's description (and title, unless None) with a metadata merge.
+
+        A compare-and-swap: fused-memory's ``update_task`` refuses the write
+        when the stored description and details no longer fingerprint to
+        *expected_text_fp* (task 4650). Returns False on that refusal, any
+        other rejection, or a transport failure.
+        """
+        arguments: dict = {
+            'id': task_id,
+            'project_root': self._project_root,
+            'description': description,
+            'metadata': json.dumps(metadata),
+            'metadata_mode': 'merge',
+            'expected_text_fp': expected_text_fp,
+        }
+        if title is not None:
+            arguments['title'] = title
+        return await self._dispatch_update_task(task_id, arguments)
+
+    async def _dispatch_update_task(self, task_id: str, arguments: dict) -> bool:
+        """Send fused-memory ``update_task``; True only when it neither errored nor rejected."""
         try:
             result = await self.dispatch_tool(
                 'update_task',
@@ -4768,7 +4811,7 @@ class Scheduler:
             # HTTP/mcp_call wire path, content = result['result'] is the CallToolResult
             # dict, so content.get('error_type') is always None — the fields are one
             # level deeper.  Delegate to extract_structured_rejection(result) which
-            # correctly unwraps both shapes (mirrors set_task_status at :1608).
+            # correctly unwraps both shapes (mirrors set_task_status).
             if (rej := extract_structured_rejection(result)) is not None:
                 logger.error('Failed to update task %s: rejected %r', task_id, rej)
                 return False

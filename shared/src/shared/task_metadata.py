@@ -1783,6 +1783,12 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # fused-memory's amendment advisory (task 4034).
         'plan_text_fp',
         'plan_authored_at',
+        # The plan-time premise corrections written back to the task text (task
+        # 4560): written by orchestrator TaskWorkflow._write_back_premise_corrections
+        # through Scheduler.amend_task_text; read back by
+        # orchestrator/src/orchestrator/premise_correction.py::amendment_for as its
+        # idempotency record.
+        'premise_correction',
         # The sha-independent main-break signature a fix-main task owns (task 5471):
         # written by orchestrator/src/orchestrator/main_health_fix_owner.py, which
         # also reads it back through find_tasks_by_metadata as its dedupe key.
