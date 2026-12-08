@@ -19,7 +19,15 @@ import pytest_asyncio
 
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
-from fused_memory.reconciliation.flag_dedup import filter_suppressed, write_suppression_record
+from fused_memory.reconciliation.flag_dedup import (
+    EntityStandingSuppressionResult,
+    filter_suppressed,
+    write_suppression_record,
+)
+from fused_memory.reconciliation.stage1_flag_chain import (
+    FlagChainContext,
+    run_stage1_flag_chain,
+)
 
 PROJECT = 'p'
 
@@ -275,3 +283,46 @@ class TestPartialHitRecord:
             {'run_id': 'run-1', 'subject': '3105,4223', 'uncovered': ['4223']}
         ]
         assert payload['partial_hit_count'] == 1
+
+
+async def _no_storm_escape(result: EntityStandingSuppressionResult) -> None:
+    return None
+
+
+def _chain_context(service: Any) -> FlagChainContext:
+    taskmaster = AsyncMock()
+    taskmaster.get_task = AsyncMock(return_value={'id': '3105', 'status': 'in-progress'})
+    return FlagChainContext(
+        memory_service=service,
+        taskmaster=taskmaster,
+        escalate_suppression_storm=_no_storm_escape,
+        project_id=PROJECT,
+        project_root='/tmp/test',
+        known_projects={},
+        run_id='run-b4',
+        events=[],
+        active_tasks=None,
+    )
+
+
+class TestStage1FlagChain:
+    @pytest.mark.asyncio
+    async def test_a_partial_drop_is_published_and_recorded(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+        unrelated = _flag('100')
+
+        outcome = await run_stage1_flag_chain(
+            [_flag('3105,4223', 'missing_deliverable'), dict(unrelated)], _chain_context(service)
+        )
+
+        assert [f['task_id'] for f in outcome.kept_flags] == ['100']
+        assert outcome.stats['stage1_flag_suppression_partial_drops'] == 1
+        assert (await _payload(service, '3105'))['partial_hits'] == [
+            {'run_id': 'run-b4', 'subject': '3105,4223', 'uncovered': ['4223']}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_partial_drop_stat_is_zero_without_suppression(self, service):
+        outcome = await run_stage1_flag_chain([_flag('100')], _chain_context(service))
+
+        assert outcome.stats['stage1_flag_suppression_partial_drops'] == 0
