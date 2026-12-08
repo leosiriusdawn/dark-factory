@@ -75,9 +75,12 @@ full submitted payload survives the restart sweep:
 changes only `status`, `reason` and `resolved_at`.  No curator will decide THIS
 ticket, but `get_ticket(ticket_id)` returns its `candidate_json`.
 
-A `failed` ticket does not prove its finding was lost: the same work may have
-landed through another filing.  Probe for an owner before refiling, per the
+When recovering a failed ticket after the fact, from a `ticket_failure`
+escalation, a `failed` record does not prove its finding was lost: the same
+work may have landed through another filing since.  Probe for an owner before
+refiling, per the
 [`escalation-watcher-auto` `ticket_failure` rule](../escalation-watcher-auto/SKILL.md#ticket_failure).
+A caller retrying its own just-failed submission follows the Policy below.
 
 **Policy:** retry the full `submit_task + resolve_ticket` pair exactly **once**
 with the **same metadata**.  The "once" budget applies to the `submit_task`

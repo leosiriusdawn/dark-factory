@@ -374,6 +374,9 @@ Every auto-closed L2 **MUST** be enumerated in the rotation digest — see [Dige
    mcp__fused-memory__submit_task / mcp__fused-memory__resolve_ticket available?
    All present → full mode
    Any missing → DEGRADED (see Graceful Degradation)
+   Also: are the ticket_failure probe reads mcp__fused-memory__get_ticket AND
+   mcp__fused-memory__find_tasks_by_metadata available? Either missing → promote
+   every ticket_failure record (see Graceful Degradation); the rest of the mode stands.
 3. Drain and deduplicate pending L1 escalations (exact call shapes: Draining pending escalations):
    a. get_pending_escalations(level=1) → candidate_l1s
       (FULL shape: the handlers read agent_role and detail)
@@ -1026,8 +1029,11 @@ For each ticket in `json.loads(esc["detail"])`:
 ```python
 row = mcp__fused-memory__get_ticket(ticket_id=<ticket_id>)
 candidate = json.loads(row["candidate_json"])
-kwargs = candidate["kwargs"]      # title, description, priority
-meta = candidate["metadata"]      # spawned_from, escalation_id, suggestion_hash, files, source
+kwargs = candidate["kwargs"]      # title or prompt, description, details, priority, task_kind, ...
+meta = candidate["metadata"] or {}  # None when the caller sent none
+if isinstance(meta, str):
+    meta = json.loads(meta)       # a caller may send metadata as a JSON string
+title = kwargs.get("title") or kwargs.get("prompt")  # a prompt=-only submission has no title
 # {"error": "not_found", ...}, any other error, or unparseable candidate_json
 #   → this ticket cannot be reconstructed → promote.
 ```
@@ -1047,27 +1053,30 @@ if meta.get("source") == "watcher-ticket-failure-refile":
 mcp__fused-memory__find_tasks_by_metadata(project_root=<root>, key="spawned_from", value=meta["spawned_from"])
 mcp__fused-memory__find_tasks_by_metadata(project_root=<root>, key="suggestion_hash", value=meta["suggestion_hash"])  # when present
 # Semantic: the title, then a paraphrase of the description. 0.1 is deliberate.
-mcp__fused-memory__search_tasks(project_root=<root>, query=kwargs["title"], score_threshold=0.1)
+mcp__fused-memory__search_tasks(project_root=<root>, query=title, score_threshold=0.1)
 mcp__fused-memory__search_tasks(project_root=<root>, query="<paraphrase of kwargs['description']>", score_threshold=0.1)
 # A reply with "degraded": true, or an error → the probe did not run → promote, never "nothing found".
 ```
 
 **4. Owned.** An owner in `pending`/`in-progress`/`blocked`/`deferred`/`review`/`done` → the ticket is "owned by task N"; never refile. A `cancelled` owner → promote: a refile would reverse a cancel.
 
-**5. Not owned → refile once.** The description stands alone: the original title and description verbatim, plus the original ticket id, its failure reason, the `spawned_from` task and this escalation id.
+**5. Not owned → refile once.** The refile carries the original submission verbatim: its title, description, `details`, `dependencies`, priority, `task_kind` and every metadata key, with the description extended by the original ticket id, its failure reason, the `spawned_from` task and this escalation id. The refile keys overlay the original metadata. The original `suggestion_hash` is kept, so sibling tickets of one finding (a `server_restart` retry) share one R4 key. Overwriting `source` and `spawn_context` takes a refiled follow-up out of the follow-up hold. That is deliberate: `source` is the loop-breaker key.
 
 ```python
 ticket = mcp__fused-memory__submit_task(
-    title=kwargs["title"],
-    description="<kwargs['description'] verbatim> + provenance: <ticket_id>, <reason>, spawned_from, esc id",
+    title=title,
+    description="<kwargs.get('description') verbatim> + provenance: <ticket_id>, <reason>, spawned_from, esc id",
+    details=kwargs.get("details"),
+    dependencies=kwargs.get("dependencies"),
     priority=kwargs.get("priority", "low"),
+    task_kind=kwargs.get("task_kind", "normal"),
     metadata={
+        **meta,
         "source": "watcher-ticket-failure-refile",
         "spawn_context": "watcher_ticket_failure_refile",
         "spawned_from": meta.get("spawned_from") or "N/A",
-        "files": meta.get("files", []),
         "escalation_id": esc["id"],
-        "suggestion_hash": hashlib.sha256(ticket_id.encode()).hexdigest()[:16],
+        "suggestion_hash": meta.get("suggestion_hash") or hashlib.sha256(ticket_id.encode()).hexdigest()[:16],
     },
     project_root=<root>,
 )
@@ -1096,7 +1105,7 @@ mcp__escalation__resolve_issue(
 
 Any other outcome → promote the record via [Convert to tracked work](#convert-to-tracked-work-file-and-resolve) step 4, with every ticket's outcome in `evidence`.
 
-Add to digest: `TICKET-FAILURE (L1 <id>): <ticket_id> → owned by task N | refiled as task N (created|combined) | refused: <reason> [benign|converted]`
+Add to digest: `TICKET-FAILURE (L1 <id>): <ticket_id> → owned by task N | refiled as task N (created|combined) | refused: <reason>; ... [benign|converted]`
 
 #### Done-step-commit "orphan" amend-fold (`orphan-reaper-amend-folded-step-recurring-df`)
 
@@ -1638,13 +1647,13 @@ Add to digest: `PROMOTED (L2 <id>): <category> — <task_id or N/A> — <summary
 
 ## Graceful Degradation
 
-Feature-detect **once at startup** (step 2 in the Main Loop) by checking whether each tool appears in your available toolset: `mcp__escalation__promote_to_l2`, and the filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_ticket`. Never make a trial call — it would mutate the queue or file a task.
+Feature-detect **once at startup** (step 2 in the Main Loop) by checking whether each tool appears in your available toolset: `mcp__escalation__promote_to_l2`, the filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_ticket`, and the [`ticket_failure`](#ticket_failure) probe reads `mcp__fused-memory__get_ticket` / `mcp__fused-memory__find_tasks_by_metadata`. Never make a trial call — it would mutate the queue or file a task.
 
 | Condition | Behaviour |
 |-----------|-----------|
 | All present | Full mode: every L1 ends resolved, filed-and-resolved or promoted ([Terminal dispositions](#terminal-dispositions--never-park)). |
 | Filing pair **absent** | Promote every item you would have filed, with its content verbatim in `evidence`. The tree stays total. |
-| `get_ticket` **absent** (an orchestrator not yet restarted onto the task-5255 grant) | Promote every [`ticket_failure`](#ticket_failure) record with its `detail` verbatim in `evidence`. |
+| `get_ticket` or `find_tasks_by_metadata` **absent** (an orchestrator not yet restarted onto the task-5255 grant) | Promote every [`ticket_failure`](#ticket_failure) record with its `detail` verbatim in `evidence`. |
 | `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — a real-task `scope_violation` that is not a clean file-level widening and a cancel-children residue record included — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
 
 Nothing durable records the items the `promote_to_l2`-absent state leaves pending. The digest is this rotation's final chat message and no component reads it, so it is not a fallback. What an operator sees is the symptom: `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` keeps re-arming rotations on them.
@@ -1689,6 +1698,9 @@ Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <too
 - FILED: infra_issue — task-61 — tracked as task 6120 (created) — residual: scripts/watcher-rearm.sh still reads the pre-6118 queue path [converted]
 - FILED: review_suggestions — task-71 — tracked as task 6122 (created) — 4 review suggestion(s) the curator never received [converted]
 
+### Ticket failure (probe-then-refile)
+- TICKET-FAILURE (L1 esc-task-curator-12): tkt_0RSY04GQ884D1NFRRFXH5BVVE8 → refiled as task 6901 (created); tkt_0RSY04VQQ9JESXRC7ZFKSY628J → owned by task 6816 [converted]
+
 ### Promoted to L2
 - PROMOTED (L2 esc-42-7): task_failure — task-12 — verify exhausted after 3 attempts
     Proposal: fix import in tests/test_foo.py line 42 [risk: low]
@@ -1732,6 +1744,6 @@ Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <too
 - PENDING: dependency_discovered — task-33 — no matching task for: "GraphitiV2 migration complete"
 ```
 
-The trailing `[actionable]` / `[benign]` / `[converted]` tag on each `DISPATCHED`, `FILED` and `AUTO-CLOSED` line (the stale-L0 strand recover-and-route close included) is the `resolution_class` you stamped on that resolve/close — recorded on **every** `resolve_issue` you make (see [Classify the resolution](#classify-the-resolution-resolution_class)). `PROMOTED` and `LEFT FOR RELEASE EDGE` lines carry no class (nothing was resolved).
+The trailing `[actionable]` / `[benign]` / `[converted]` tag on each `DISPATCHED`, `FILED`, `TICKET-FAILURE` and `AUTO-CLOSED` line (the stale-L0 strand recover-and-route close included) is the `resolution_class` you stamped on that resolve/close — recorded on **every** `resolve_issue` you make (see [Classify the resolution](#classify-the-resolution-resolution_class)). `PROMOTED` and `LEFT FOR RELEASE EDGE` lines carry no class (nothing was resolved).
 
 Maintain a running in-context summary as you handle each escalation. Emit the final digest only once, as your last output before returning.
