@@ -1598,13 +1598,13 @@ async def test_replay_dead_letters_reenqueues_and_clears(tmp_path):
         seed_dead_letters(dl, seeded)
         assert len(dl.read_text().strip().splitlines()) == 3
 
-        counts = q.replay_dead_letters()
+        counts = await asyncio.to_thread(q.replay_dead_letters)
         assert counts == {'replayed': 3, 'failed': 0}
         assert journaled_events(ej) == {e.id: e for e in seeded}
         # File no longer holds the replayed records.
         assert (dl.read_text().strip() if dl.exists() else '') == ''
         # Second call → nothing to replay (no re-replay).
-        assert q.replay_dead_letters() == {'replayed': 0, 'failed': 0}
+        assert await asyncio.to_thread(q.replay_dead_letters) == {'replayed': 0, 'failed': 0}
 
 
 @pytest.mark.asyncio
@@ -1618,7 +1618,7 @@ async def test_replay_dead_letters_filters_by_project_id(tmp_path):
         seed_dead_letters(dl, proj_a)
         seed_dead_letters(dl, [_make_event(project_id='proj-b') for _ in range(3)])
 
-        counts = q.replay_dead_letters(project_id='proj-a')
+        counts = await asyncio.to_thread(q.replay_dead_letters, project_id='proj-a')
         assert counts == {'replayed': 2, 'failed': 0}
         assert journaled_events(ej) == {e.id: e for e in proj_a}
         # Non-matching proj-b records are preserved in the file.
@@ -1639,7 +1639,7 @@ async def test_replay_dead_letters_preserves_unparseable(tmp_path):
         with dl.open('a', encoding='utf-8') as fh:
             fh.write('{not valid json\n')
 
-        counts = q.replay_dead_letters()
+        counts = await asyncio.to_thread(q.replay_dead_letters)
         assert counts == {'replayed': 1, 'failed': 1}
         assert journaled_events(ej) == {good.id: good}
         # The malformed line survives; the good record was replayed out.

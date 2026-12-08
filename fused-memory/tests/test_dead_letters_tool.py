@@ -835,6 +835,25 @@ class TestReplayEventDeadLettersTool:
             )
 
     @pytest.mark.asyncio
+    async def test_an_empty_dead_letter_file_replays_nothing(self, tmp_path):
+        """The post-deploy signal: the tool, run against a started queue with no
+        dead-letter file, reports an empty replay rather than an error."""
+        eq = EventQueue(AsyncMock(), dead_letter_path=tmp_path / 'dl.jsonl')
+        await eq.start()
+        try:
+            svc = AsyncMock()
+            svc.durable_queue = None
+            server = create_mcp_server(svc, event_queue=eq)
+
+            result = await server._tool_manager.call_tool(
+                'replay_event_dead_letters', {},
+            )
+        finally:
+            await eq.close()
+
+        assert result == {'status': 'replayed', 'replayed': 0, 'failed': 0}
+
+    @pytest.mark.asyncio
     async def test_project_id_forwarded_to_event_queue(self, tmp_path):
         """project_id is forwarded to EventQueue.replay_dead_letters and the
         returned counts are mapped into the tool envelope."""
