@@ -25,6 +25,7 @@ import logging
 import math
 import os
 import shlex
+import shutil
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,6 +33,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _lane_episode_fakes import Clock, FakeLedgerClient
+from _offline_lane_drive import await_lane_passes
 from _orch_helpers import pydantic_spec
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
@@ -64,7 +66,7 @@ from orchestrator.offline_lane_records import (
     Phase,
     RunRecord,
 )
-from orchestrator.offline_lane_runs import ConfirmRunner
+from orchestrator.offline_lane_runs import ConfirmRunner, Provisioner, provision_worktree
 from orchestrator.pytest_temp_root import (
     KEEP_EVERY_SESSION_ADDOPTS,
     PYTEST_ADDOPTS_ENV,
@@ -94,6 +96,7 @@ def _make_config(tmp_path: Path, **git_overrides) -> MagicMock:
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.project_root = tmp_path
     config.git = GitConfig(**git_overrides)
+    config.verify_cold_preprovision_command = ''
     return config
 
 
@@ -109,6 +112,7 @@ def _make_worker(
     task_client=None,
     escalation_queue=None,
     now: Callable[[], datetime] | None = None,
+    provision: Provisioner = provision_worktree,
 ) -> OfflineLaneWorker:
     """Build an OfflineLaneWorker wired with mock deps for isolated testing."""
     return OfflineLaneWorker(
@@ -122,6 +126,7 @@ def _make_worker(
         task_client=task_client,
         escalation_queue=escalation_queue,
         now=now,
+        provision=provision,
     )
 
 
@@ -1599,8 +1604,9 @@ async def test_run_once_no_generic_commands_is_reify_byte_identical(tmp_path: Pa
 # run() — the idle poll ticks the engine and runs the rechecks it names
 #
 # The worker's engine is replaced by a scripted one so each tick's answer is
-# chosen; every leg's seam logs ``<leg>@<head>`` and every worktree reset
-# ``reset@<head>``, so a test reads the whole sequence of the loop's work.
+# chosen; every leg's seam logs ``<leg>@<head>``, every worktree reset
+# ``reset@<head>`` and every provision of the reset worktree ``provision``,
+# so a test reads the whole sequence of the loop's work.
 # ---------------------------------------------------------------------------
 
 
@@ -1667,6 +1673,7 @@ class _LoopRig:
             self.worker = _make_worker(
                 tmp_path, git_ops=git_ops, config=config,
                 suite_runner=self._suite_runner, command_runner=self._command_runner,
+                provision=self._provision,
             )
 
     async def _event(self, event: str) -> None:
@@ -1677,6 +1684,10 @@ class _LoopRig:
     async def _reset(self, head: str) -> Path:
         await self._event(f'reset@{head}')
         return Path('/tmp/_offline-deep')
+
+    async def _provision(self, wt: Path, command: str, timeout: float) -> bool:
+        await self._event('provision')
+        return True
 
     async def _suite_runner(self, wt: Path, head: str, threads: int) -> tuple[int, str]:
         await self._event(f'numeric@{head}')
@@ -1716,9 +1727,9 @@ def _due(*commands: str) -> TickResult:
     return TickResult(commands, ())
 
 
-_FULL_PASS_AT_HEAD1 = ['reset@HEAD1', 'numeric@HEAD1', 'q@HEAD1', 'r@HEAD1']
-_FULL_PASS_AT_HEAD2 = ['reset@HEAD2', 'numeric@HEAD2', 'q@HEAD2', 'r@HEAD2']
-_FULL_PASS_AT_HEAD3 = ['reset@HEAD3', 'numeric@HEAD3', 'q@HEAD3', 'r@HEAD3']
+_FULL_PASS_AT_HEAD1 = ['reset@HEAD1', 'provision', 'numeric@HEAD1', 'q@HEAD1', 'r@HEAD1']
+_FULL_PASS_AT_HEAD2 = ['reset@HEAD2', 'provision', 'numeric@HEAD2', 'q@HEAD2', 'r@HEAD2']
+_FULL_PASS_AT_HEAD3 = ['reset@HEAD3', 'provision', 'numeric@HEAD3', 'q@HEAD3', 'r@HEAD3']
 
 
 @pytest.mark.timeout(10)
@@ -1779,7 +1790,7 @@ async def test_a_due_command_gets_one_recheck_pass_and_a_merge_landing_during_it
 
     assert events == [
         'tick@HEAD1', *_FULL_PASS_AT_HEAD1,
-        'tick@HEAD1', 'reset@HEAD1', 'q@HEAD1',
+        'tick@HEAD1', 'reset@HEAD1', 'provision', 'q@HEAD1',
         *_FULL_PASS_AT_HEAD2,
         'tick@HEAD2',
     ]
@@ -1805,7 +1816,7 @@ async def test_a_recheck_leaves_a_missed_advance_to_the_backstop(tmp_path: Path)
 
     assert events == [
         'tick@HEAD1', *_FULL_PASS_AT_HEAD1,
-        'tick@HEAD1', 'reset@HEAD1', 'q@HEAD1',
+        'tick@HEAD1', 'reset@HEAD1', 'provision', 'q@HEAD1',
         'tick@HEAD2', *_FULL_PASS_AT_HEAD2,
         'tick@HEAD2',
     ]
@@ -1875,3 +1886,39 @@ async def test_a_raising_tick_at_a_new_head_still_runs_a_full_pass_there(tmp_pat
 
     assert events == ['tick@HEAD1', *_FULL_PASS_AT_HEAD1, 'tick@HEAD2', *_FULL_PASS_AT_HEAD2, 'tick@HEAD2']
     assert rig.engine.tick_times == [_POLL_SECS, 2 * _POLL_SECS, 3 * _POLL_SECS + 60.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_every_pass_runs_the_preprovision_command_in_its_reset_worktree_before_any_leg(tmp_path: Path):
+    """With no provision seam injected, each pass runs the project's ``verify_cold_preprovision_command``
+    in the worktree its reset handed back, before the first leg; the reset wipes what the last one built,
+    as ``git clean -xfd`` does, so only a provision of that very pass leaves the leg a provisioned tree."""
+    wt_path = tmp_path / '_offline-deep'
+
+    async def _reset_wiping_the_tree(head: str) -> Path:
+        shutil.rmtree(wt_path, ignore_errors=True)
+        wt_path.mkdir()
+        return wt_path
+
+    git_ops = MagicMock()
+    git_ops.get_main_sha = AsyncMock(return_value='HEAD1')
+    git_ops.reset_persistent_offline_deep_worktree = AsyncMock(side_effect=_reset_wiping_the_tree)
+    config = _make_config(
+        tmp_path, offline_lane_legacy_numeric_enabled=False,
+        offline_lane_commands=[LaneCommand(name='q', command='pytest q')],
+    )
+    config.verify_cold_preprovision_command = 'touch provisioned'
+    provisioned_at_leg: list[bool] = []
+
+    async def _command_runner(cmd: LaneCommand, wt: Path, head: str) -> tuple[int, str]:
+        provisioned_at_leg.append((wt / 'provisioned').exists())
+        return (0, '')
+
+    worker = _make_worker(tmp_path, git_ops=git_ops, config=config, command_runner=_command_runner)
+
+    for _ in range(2):
+        await worker.on_post_merge('task-1', 'HEAD1', 'HEAD1')
+        await await_lane_passes(worker, 1)
+
+    assert provisioned_at_leg == [True, True]
