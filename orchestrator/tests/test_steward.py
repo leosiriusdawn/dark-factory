@@ -433,7 +433,7 @@ class TestStewardInvokeWithCapRetryWiring:
         """The rebuild_prompt closure re-reads the live record, re-queries pending
         escalations and calls build_steward_initial_prompt with both."""
         live = _make_escalation(detail='as filed')
-        esc = dataclasses.replace(live, detail='pre-triaged', summary='triaged summary')
+        esc = dataclasses.replace(live, detail='handled copy', summary='handled summary')
         steward.escalation_queue.get.return_value = live
         mcp_config = mock_mcp.mcp_config_json()
         fresh_pending = [_make_escalation(id='esc-42-9')]
@@ -460,7 +460,7 @@ class TestStewardInvokeWithCapRetryWiring:
         )
         mock_briefing.build_steward_initial_prompt.assert_called_once_with(
             task=steward.task,
-            escalation={**live.to_dict(), 'detail': esc.detail, 'summary': esc.summary},
+            escalation=live.to_dict(),
             pending_escalations=[e.to_dict() for e in fresh_pending],
             worktree=steward.worktree,
             handled=(),
