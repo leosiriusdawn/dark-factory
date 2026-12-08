@@ -20,7 +20,12 @@ are fitted to the rig:
 
 Only the agent subprocess is faked, at ``orchestrator.workflow.invoke_agent``,
 and it serves both sides: the eval worktree and production's are told apart by
-the cwd each invocation is handed.
+the cwd each invocation is handed. That seam is ``invoke_with_cap_retry``'s
+``invoke_fn``, so a cell's cap waits, fail-overs and resumes run for real
+through whatever gate the rig lends the coordinator.
+
+Each released eval worktree's iteration log is read just before its removal,
+so a row can read what a cell's sessions recorded after the cell is gone.
 """
 
 from __future__ import annotations
@@ -32,14 +37,19 @@ import json
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
+from _orch_helpers import build_usage_gate
 from _workflow_helpers import AgentStub, FakeScheduler, agent_side_artifacts
+from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.config_models import AccountConfig
 from shared.cost_store import CostStore
 from shared.eval_lane import is_eval_worktree_path
+from shared.invocation_outcome import CapHit
 from shared.psi import PsiSample
 from shared.usage_gate import UsageGate
 
@@ -58,7 +68,7 @@ from orchestrator.config import (
 from orchestrator.evals.configs import get_config_by_name
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
 from orchestrator.evals.shadow_runner import ImplementerShadowRunner
-from orchestrator.evals.snapshots import eval_worktree_root
+from orchestrator.evals.snapshots import cleanup_eval_worktree, eval_worktree_root
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.harness import TaskReport, task_report_from_run
@@ -151,11 +161,116 @@ def shadow_config(*candidates: str, **fields: Any) -> ShadowEvalConfig:
     })
 
 
+POOL_TOKENS = ('tok-a', 'tok-b')
+"""The OAuth tokens of the two accounts a rig gate leases, account A first."""
+
+
+def two_account_gate(*, wait_for_reset: bool = False) -> UsageGate:
+    """A real UsageGate over two accounts, A then B, as the harness's own gate would be.
+
+    With *wait_for_reset* each capped account is probed again at its reset,
+    and the probe finds it open.
+    """
+    return build_usage_gate(
+        [AccountConfig(name='max-a', oauth_token_env='SHADOW_RIG_TOKEN_A'),
+         AccountConfig(name='max-b', oauth_token_env='SHADOW_RIG_TOKEN_B')],
+        list(POOL_TOKENS),
+        wait_for_reset=wait_for_reset,
+    )
+
+
+async def freeze_pool(gate: UsageGate, *, reset_in: timedelta) -> None:
+    """Cap every account of *gate* until *reset_in* from now: a Claude pool with nothing to lease."""
+    resets_at = datetime.now(UTC) + reset_in
+    for _ in gate.account_names:
+        async with gate.invoke_slot(park=False) as slot:
+            slot.report(CapHit(resets_at=resets_at, reason=REAL_CLI_CAP_HIT_MESSAGES[0]))
+    assert pool_frozen(gate)
+
+
+def pool_frozen(gate: UsageGate) -> bool:
+    """Whether a Claude invocation would have to park on *gate* right now."""
+    soonest = gate.soonest_resets_at
+    return (
+        gate.capped_account_names == gate.account_names
+        and soonest is not None
+        and datetime.now(UTC) < soonest
+    )
+
+
 @dataclass(frozen=True)
 class ImplementerCall:
     cwd: Path
     prompt: str
     shadow: bool
+    backend: str
+    oauth_token: str | None
+    session_id: str | None
+    resume_session_id: str | None
+
+
+@dataclass(frozen=True)
+class Invocation:
+    role: str
+    cwd: Path
+
+
+ShadowScript = Callable[[ImplementerCall, Mapping[str, Any]], AgentResult | None]
+"""How a shadow implementer answers instead of obeying its brief; ``None`` obeys."""
+
+
+_PROGRESSED_SESSION = (
+    {'type': 'user', 'content': 'execute the plan'},
+    {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+        {'type': 'text', 'text': 'reading the plan'},
+        {'type': 'tool_use', 'name': 'Read', 'input': {'file_path': '.task/plan.json'}},
+    ]}},
+)
+
+
+def _write_transcript(config_dir: Path, session_id: str) -> None:
+    """A transcript with work in it, where the CLI keeps one, so the session is resumable."""
+    path = config_dir / 'projects' / 'shadow-rig' / f'{session_id}.jsonl'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(json.dumps(record) + '\n' for record in _PROGRESSED_SESSION))
+
+
+def cap_first_shadow_session() -> ShadowScript:
+    """The first shadow implementer session is capped mid-work on its account; every later one obeys."""
+    capped: list[str] = []
+
+    def script(call: ImplementerCall, kwargs: Mapping[str, Any]) -> AgentResult | None:
+        if capped or call.session_id is None:
+            return None
+        capped.append(call.session_id)
+        if kwargs.get('config_dir') is not None:
+            _write_transcript(Path(kwargs['config_dir']), call.session_id)
+        return AgentResult(
+            success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0], session_id=call.session_id,
+            cost_usd=0.4, turns=3, duration_ms=90_000,
+        )
+
+    return script
+
+
+def observe_shadow_sessions(observation: Callable[[], bool], into: list[bool]) -> ShadowScript:
+    """Every shadow implementer session records *observation* at its dispatch, then obeys."""
+
+    def script(call: ImplementerCall, kwargs: Mapping[str, Any]) -> None:
+        into.append(observation())
+
+    return script
+
+
+def every_shadow_session(answer: AgentResult | BaseException) -> ShadowScript:
+    """Every shadow implementer session answers *answer*, or raises it."""
+
+    def script(call: ImplementerCall, kwargs: Mapping[str, Any]) -> AgentResult:
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    return script
 
 
 class LiveScheduler(FakeScheduler):
@@ -228,22 +343,36 @@ class LiveAgents(AgentStub):
     def __init__(self, plan: dict) -> None:
         super().__init__()
         self.plan = plan
+        self.invocations: list[Invocation] = []
         self.implementer_calls: list[ImplementerCall] = []
+        self.shadow_script: ShadowScript | None = None
         self._gate: asyncio.Event | None = None
         self._held: list[Path] = []
         self._held_changed = asyncio.Condition()
 
     async def invoke_agent(self, **kwargs: Any) -> AgentResult:
         role = self._detect_role(kwargs['system_prompt'])
+        cwd = Path(kwargs['cwd'])
+        self.invocations.append(Invocation(role=role, cwd=cwd))
         if role == 'architect':
-            return self._write_plan(Path(kwargs['cwd']))
+            return self._write_plan(cwd)
         if role != 'implementer':
             return await super().invoke_agent(**kwargs)
-        cwd = Path(kwargs['cwd'])
-        call = ImplementerCall(cwd=cwd, prompt=kwargs['prompt'], shadow=is_eval_worktree_path(cwd))
+        call = ImplementerCall(
+            cwd=cwd,
+            prompt=kwargs['prompt'],
+            shadow=is_eval_worktree_path(cwd),
+            backend=kwargs.get('backend', 'claude'),
+            oauth_token=kwargs.get('oauth_token'),
+            session_id=kwargs.get('session_id'),
+            resume_session_id=kwargs.get('resume_session_id'),
+        )
         self.implementer_calls.append(call)
         if call.shadow and self._gate is not None:
             await self._wait_at_gate(cwd, self._gate)
+        answer = self.shadow_script(call, kwargs) if call.shadow and self.shadow_script else None
+        if answer is not None:
+            return answer
         return await _obey(cwd, one_step=ONE_STEP_ACTION in call.prompt)
 
     def _write_plan(self, cwd: Path) -> AgentResult:
@@ -274,8 +403,12 @@ class LiveAgents(AgentStub):
             )
             return list(self._held)
 
-    def shadow_prompts(self) -> list[str]:
-        return [call.prompt for call in self.implementer_calls if call.shadow]
+    def shadow_calls(self) -> list[ImplementerCall]:
+        return [call for call in self.implementer_calls if call.shadow]
+
+    def production_roles(self, repo: Path) -> list[str]:
+        """The roles production invoked, in order, in the run whose repo is *repo*."""
+        return [inv.role for inv in self.invocations if is_under(inv.cwd, repo)]
 
 
 def _gated_runner(*args: Any, **kwargs: Any) -> ImplementerShadowRunner:
@@ -390,8 +523,19 @@ class LiveShadow:
         self._wired: list[WiredRun] = []
         self.agents = LiveAgents(rig_plan(plan_steps))
         self.usage_gate: UsageGate | None = None
+        self.released_logs: dict[Path, list[dict]] = {}
+        self._baseline: Production | None = None
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', self.agents.invoke_agent)
         monkeypatch.setattr(shadow_wiring, 'ImplementerShadowRunner', _gated_runner)
+        monkeypatch.setattr(
+            'orchestrator.evals.shadow_runner.cleanup_eval_worktree', self._read_log_then_cleanup,
+        )
+
+    async def _read_log_then_cleanup(self, project_root: Path, worktree: Path) -> None:
+        entries, corrupted = agent_side_artifacts(worktree).read_iteration_log()
+        assert corrupted == []
+        self.released_logs[worktree] = entries
+        await cleanup_eval_worktree(project_root, worktree)
 
     def base_config(
         self,
@@ -424,8 +568,15 @@ class LiveShadow:
 
     async def baseline(self, base: OrchestratorConfig) -> TaskReport:
         """The production run with no coordinator: the TaskReport every wired run must equal."""
-        workflow, terminal = await self.production('baseline', base).run(None)
+        self._baseline = self.production('baseline', base)
+        workflow, terminal = await self._baseline.run(None)
         return report_of(workflow, terminal)
+
+    def production_unchanged(self, wired: WiredRun) -> bool:
+        """Whether the wired production invoked the same roles, in order, as the baseline did."""
+        assert self._baseline is not None, 'run the baseline first'
+        roles = self.agents.production_roles
+        return roles(wired.production.repo) == roles(self._baseline.repo)
 
     def wire(
         self,
@@ -466,6 +617,8 @@ class LiveShadow:
         self.agents.release()
         for wired in self._wired:
             await wired.coordinator.aclose()
+        if self.usage_gate is not None:
+            await self.usage_gate.shutdown()
 
 
 def fixture_id_of(cell: ShadowCell) -> str:
