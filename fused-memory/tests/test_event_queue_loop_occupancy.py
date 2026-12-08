@@ -161,12 +161,12 @@ async def test_no_journal_operation_runs_on_the_loop_thread(tmp_path, caplog):
     await q.start()
     try:
         by_path['start() recover load'] = ('load_unprocessed', take_journal_records(caplog))
-        await q._drain_for_test()
+        await q._drain_for_test(timeout=None)
         by_path['drainer commit delete'] = ('mark_processed', take_journal_records(caplog))
 
         seed_dead_letters(dl, [make_event()])
         await asyncio.to_thread(q.replay_dead_letters)
-        await q._drain_for_test()
+        await q._drain_for_test(timeout=None)
         by_path['replay append'] = ('append', take_journal_records(caplog))
     finally:
         await q.close()

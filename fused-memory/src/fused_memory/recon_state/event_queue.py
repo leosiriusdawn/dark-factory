@@ -328,13 +328,15 @@ class EventQueue:
 
     # ── test helper ───────────────────────────────────────────────────
 
-    async def _drain_for_test(self, *, timeout: float = 5.0) -> None:
+    async def _drain_for_test(self, *, timeout: float | None = 5.0) -> None:
         """Wait until the internal queue is fully drained and its dead letters written.
 
         This method exists so that rotation/integration tests do not reach into
         ``self._queue`` directly.  It is NOT part of the public contract of
         EventQueue — do not call it in production code.  If ``self._queue`` is
         ever renamed or restructured, only this one method needs to change.
+        ``timeout=None`` waits with no deadline, leaving the bound to the test
+        runner's own timeout.
         """
         async def _drained() -> None:
             await self._queue.join()

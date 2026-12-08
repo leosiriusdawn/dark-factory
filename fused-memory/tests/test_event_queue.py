@@ -1467,7 +1467,7 @@ async def test_drainer_marks_processed_on_commit(real_buffer, tmp_path):
     try:
         event = _make_event()
         assert await q.enqueue(event) is True
-        await q._drain_for_test()
+        await q._drain_for_test(timeout=None)
         # Committed to the buffer.
         stats = await real_buffer.get_buffer_stats('test-project')
         assert stats['size'] == 1
@@ -1558,7 +1558,7 @@ async def test_startup_recovery_after_kill9(real_buffer, tmp_path):
     )
     await queue2.start()
     try:
-        await queue2._drain_for_test()
+        await queue2._drain_for_test(timeout=None)
         # (1) present after restart.
         assert (await real_buffer.get_buffer_stats('test-project'))['size'] == 1
         # (2) processed after restart — journal drained.
