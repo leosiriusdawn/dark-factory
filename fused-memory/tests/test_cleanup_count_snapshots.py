@@ -11,11 +11,11 @@ import logging
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import complete_paged_read, incomplete_paged_read, load_script_module
+from _maintenance_stores_over import StoresDoubles, stores_over_doubles
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -28,9 +28,7 @@ from fused_memory.backends.graphiti_client import (
     INCOMPLETE_SHORT_READ,
     IncompleteEnumerationError,
 )
-from fused_memory.maintenance._utils import MaintenanceStores
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'cleanup_count_snapshots.py'
@@ -941,17 +939,14 @@ class TestApplyCleanup:
         assert result['failed_invalidations'] == []
 
 
-def _stores_over(graphiti) -> Any:
-    """One run's MaintenanceStores: *graphiti* beside a service double with no
-    backend attribute. Typed Any so the doubles' assert_* API type-checks."""
+def _cleanup_doubles(graphiti) -> StoresDoubles:
+    """One run's stores over *graphiti*, beside a service double with no
+    backend attribute whose three mutators are the cleanup's writes."""
     service = MagicMock(spec=MemoryService)
     service.update_edge = AsyncMock(return_value=None)
     service.add_memory = AsyncMock(return_value=None)
     service.refresh_entity_summary = AsyncMock(return_value=None)
-    return MaintenanceStores(
-        config=MagicMock(), service=service, graphiti=graphiti, mem0=MagicMock(),
-        write_journal=AsyncMock(spec=WriteJournal),
-    )
+    return stores_over_doubles(service=service, graphiti=graphiti)
 
 
 # ===========================================================================
@@ -961,11 +956,11 @@ def _stores_over(graphiti) -> Any:
 class TestRun:
     """Async end-to-end tests for run(args, *, stores)."""
 
-    def _make_stores(
+    def _make_doubles(
         self, entities=None, edges_by_entity=None, *,
         entities_paged=None, edges_paged=None,
-    ):
-        """Build the run's stores: a graph backend serving fixture data beside a
+    ) -> StoresDoubles:
+        """Build the run's doubles: a graph backend serving fixture data beside a
         service double that has no backend attribute.
 
         Both whole-graph reads are the ``enumerate_*`` pair, which returns
@@ -993,7 +988,7 @@ class TestRun:
                 rows_seen=sum(len(v) for v in edges_by_entity.values()),
             ),
         ))
-        return _stores_over(g)
+        return _cleanup_doubles(g)
 
     def _args(self, apply=False, project_id=None, limit_per_project=1000, yes_i_am_sure=False):
         import argparse
@@ -1013,15 +1008,15 @@ class TestRun:
         """Default dry-run: no write calls are made."""
         entities = [{'uuid': 'e1', 'name': 'E1', 'summary': ''}]
         edges = {'e1': [{'uuid': 'snap-edge', 'fact': '1505 done / 148 cancelled', 'name': ''}]}
-        stores = self._make_stores(entities=entities, edges_by_entity=edges)
+        doubles = self._make_doubles(entities=entities, edges_by_entity=edges)
         args = self._args(apply=False, project_id='dark_factory')
         known_map = self._known_map('dark_factory')
 
-        report = await _mod.run(args, stores=stores, known_projects_map=known_map)
+        report = await _mod.run(args, stores=doubles.stores, known_projects_map=known_map)
 
-        stores.service.update_edge.assert_not_awaited()
-        stores.service.add_memory.assert_not_awaited()
-        stores.service.refresh_entity_summary.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
+        doubles.service.add_memory.assert_not_awaited()
+        doubles.service.refresh_entity_summary.assert_not_awaited()
         assert report['dry_run'] is True
         # The matched edge appears in the report
         matched_uuids = [m['edge_uuid'] for m in report.get('matches', [])]
@@ -1055,16 +1050,16 @@ class TestRun:
         lands the invalidation and its rollback-audit memory on the service."""
         entities = [{'uuid': 'e1', 'name': 'E1', 'summary': ''}]
         edges = {'e1': [{'uuid': 'snap-edge', 'fact': '1505 done / 148 cancelled', 'name': ''}]}
-        stores = self._make_stores(entities=entities, edges_by_entity=edges)
+        doubles = self._make_doubles(entities=entities, edges_by_entity=edges)
         args = self._args(apply=True, project_id='dark_factory')
         known_map = self._known_map('dark_factory')
 
-        report = await _mod.run(args, stores=stores, known_projects_map=known_map)
+        report = await _mod.run(args, stores=doubles.stores, known_projects_map=known_map)
 
-        stores.graphiti.enumerate_entity_nodes.assert_awaited_once_with(group_id='dark_factory')
-        stores.graphiti.enumerate_all_valid_edges.assert_awaited_once_with(group_id='dark_factory')
-        stores.service.update_edge.assert_awaited_once()
-        stores.service.add_memory.assert_awaited_once()
+        doubles.graphiti.enumerate_entity_nodes.assert_awaited_once_with(group_id='dark_factory')
+        doubles.graphiti.enumerate_all_valid_edges.assert_awaited_once_with(group_id='dark_factory')
+        doubles.service.update_edge.assert_awaited_once()
+        doubles.service.add_memory.assert_awaited_once()
         assert report['dry_run'] is False
 
     @pytest.mark.asyncio
@@ -1074,15 +1069,15 @@ class TestRun:
         entities = [
             {'uuid': f'e{i}', 'name': f'E{i}', 'summary': ''} for i in range(3)
         ]
-        stores = self._make_stores(entities=entities, edges_by_entity={})
+        doubles = self._make_doubles(entities=entities, edges_by_entity={})
         args = self._args(apply=True, project_id='dark_factory',
                           limit_per_project=2, yes_i_am_sure=False)
         known_map = self._known_map('dark_factory')
 
-        result = await _mod.run(args, stores=stores, known_projects_map=known_map)
+        result = await _mod.run(args, stores=doubles.stores, known_projects_map=known_map)
 
-        stores.service.update_edge.assert_not_awaited()
-        stores.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
+        doubles.graphiti.enumerate_all_valid_edges.assert_not_awaited()
         # Result should indicate abort
         assert result.get('aborted') is True
         assert result.get('exceeding_projects') == ['dark_factory']
@@ -1091,11 +1086,11 @@ class TestRun:
     async def test_unknown_project_id_emits_abort_output(self, capsys):
         """run() with an unknown --project-id prints a JSON abort payload on
         stdout and a human-readable message on stderr; no enumeration happens."""
-        stores = self._make_stores(entities=[], edges_by_entity={})
+        doubles = self._make_doubles(entities=[], edges_by_entity={})
         args = self._args(apply=False, project_id='unknown-id')
         known_map = {'dark_factory': '/p'}
 
-        result = await _mod.run(args, stores=stores, known_projects_map=known_map)
+        result = await _mod.run(args, stores=doubles.stores, known_projects_map=known_map)
 
         # (i) return-value contract preserved
         assert result.get('aborted') is True
@@ -1113,7 +1108,7 @@ class TestRun:
         assert 'unknown-id' in captured.err
 
         # (iv) enumeration did NOT happen (abort before the entity-fetch loop)
-        stores.graphiti.enumerate_entity_nodes.assert_not_awaited()
+        doubles.graphiti.enumerate_entity_nodes.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_limit_cap_abort_emits_abort_output(self, capsys):
@@ -1122,12 +1117,12 @@ class TestRun:
         entities = [
             {'uuid': f'e{i}', 'name': f'E{i}', 'summary': ''} for i in range(3)
         ]
-        stores = self._make_stores(entities=entities, edges_by_entity={})
+        doubles = self._make_doubles(entities=entities, edges_by_entity={})
         args = self._args(apply=True, project_id='dark_factory',
                           limit_per_project=2, yes_i_am_sure=False)
         known_map = self._known_map('dark_factory')
 
-        result = await _mod.run(args, stores=stores, known_projects_map=known_map)
+        result = await _mod.run(args, stores=doubles.stores, known_projects_map=known_map)
 
         # Return-value contract preserved (existing test still passes)
         assert result.get('aborted') is True
@@ -1159,7 +1154,7 @@ class TestRun:
         """
         entities = [_entity('e1', 'E1')]
         edges = {'e1': [{'uuid': 'snap-edge', 'fact': '1505 done / 148 cancelled', 'name': ''}]}
-        stores = self._make_stores(
+        doubles = self._make_doubles(
             entities=entities,
             edges_by_entity=edges,
             edges_paged=incomplete_paged_read(
@@ -1169,7 +1164,7 @@ class TestRun:
 
         report = await _mod.run(
             self._args(apply=False, project_id='dark_factory'),
-            stores=stores,
+            stores=doubles.stores,
             known_projects_map=self._known_map('dark_factory'),
         )
 
@@ -1196,7 +1191,7 @@ class TestRun:
     @pytest.mark.asyncio
     async def test_an_empirically_partial_node_read_is_reported(self):
         """The node read carries its own verdict, under its own keys."""
-        stores = self._make_stores(
+        doubles = self._make_doubles(
             entities=[_entity('e1', 'E1')],
             edges_by_entity={},
             entities_paged=incomplete_paged_read(
@@ -1206,7 +1201,7 @@ class TestRun:
 
         report = await _mod.run(
             self._args(apply=False, project_id='dark_factory'),
-            stores=stores,
+            stores=doubles.stores,
             known_projects_map=self._known_map('dark_factory'),
         )
 
@@ -1232,7 +1227,7 @@ class TestRun:
         runs, so the report path cannot carry this and the payload must.
         """
         entities = [_entity(f'e{i}', f'E{i}') for i in range(3)]
-        stores = self._make_stores(
+        doubles = self._make_doubles(
             entities=entities,
             edges_by_entity={},
             entities_paged=incomplete_paged_read(
@@ -1243,7 +1238,7 @@ class TestRun:
         result = await _mod.run(
             self._args(apply=True, project_id='dark_factory',
                        limit_per_project=2, yes_i_am_sure=False),
-            stores=stores,
+            stores=doubles.stores,
             known_projects_map=self._known_map('dark_factory'),
         )
 
@@ -1269,7 +1264,7 @@ class TestRun:
         edges over a fabricated one.  Structural kinds are deterministic and
         non-transient, so raising on them cannot flap.
         """
-        stores = self._make_stores(
+        doubles = self._make_doubles(
             entities=[_entity('e1', 'E1')],
             edges_by_entity={},
             entities_paged=incomplete_paged_read(INCOMPLETE_PAGE_CAP, rows_seen=1),
@@ -1278,18 +1273,18 @@ class TestRun:
         with pytest.raises(IncompleteEnumerationError):
             await _mod.run(
                 self._args(apply=True, project_id='dark_factory'),
-                stores=stores,
+                stores=doubles.stores,
                 known_projects_map=self._known_map('dark_factory'),
             )
 
-        stores.service.update_edge.assert_not_awaited()
-        stores.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
+        doubles.graphiti.enumerate_all_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_structurally_refused_edge_read_aborts_before_any_write(self):
         """Same guard on the second read: the node read succeeding is not a
         licence to write back over a fabricated edge corpus."""
-        stores = self._make_stores(
+        doubles = self._make_doubles(
             entities=[_entity('e1', 'E1')],
             edges_by_entity={},
             edges_paged=incomplete_paged_read(INCOMPLETE_PAGE_CAP),
@@ -1298,11 +1293,11 @@ class TestRun:
         with pytest.raises(IncompleteEnumerationError):
             await _mod.run(
                 self._args(apply=True, project_id='dark_factory'),
-                stores=stores,
+                stores=doubles.stores,
                 known_projects_map=self._known_map('dark_factory'),
             )
 
-        stores.service.update_edge.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
 
 
 # ===========================================================================
@@ -1325,8 +1320,8 @@ class TestRunApplyStoreMutationPreflight:
     rollback record. Only a run-wide probe ahead of the scan bounds that.
     """
 
-    def _make_stores(self):
-        """Mirror of ``TestRun._make_stores``, wired for a snapshot edge that
+    def _make_doubles(self) -> StoresDoubles:
+        """Mirror of ``TestRun._make_doubles``, wired for a snapshot edge that
         would drive all three mutations."""
         g = MagicMock()
         g.enumerate_entity_nodes = AsyncMock(return_value=(
@@ -1337,7 +1332,7 @@ class TestRunApplyStoreMutationPreflight:
             {'e1': [{'uuid': 'snap-edge', 'fact': '1505 done / 148 cancelled', 'name': ''}]},
             complete_paged_read(rows_seen=1),
         ))
-        return _stores_over(g)
+        return _cleanup_doubles(g)
 
     def _args(self, apply=True, project_id='dark_factory'):
         """Mirror of ``TestRun._args``."""
@@ -1363,20 +1358,20 @@ class TestRunApplyStoreMutationPreflight:
         zero-mutation claim covering only one of them would be vacuous.
         """
         deny(_mod, monkeypatch)
-        stores = self._make_stores()
+        doubles = self._make_doubles()
 
         with pytest.raises(
             StoreMutationUnavailable, match=SENTINEL
         ):
             await _mod.run(
                 self._args(apply=True),
-                stores=stores,
+                stores=doubles.stores,
                 known_projects_map=self._known_map(),
             )
 
-        stores.service.update_edge.assert_not_awaited()
-        stores.service.add_memory.assert_not_awaited()
-        stores.service.refresh_entity_summary.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
+        doubles.service.add_memory.assert_not_awaited()
+        doubles.service.refresh_entity_summary.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_guard_sits_before_every_backend_read(self, monkeypatch):
@@ -1384,17 +1379,17 @@ class TestRunApplyStoreMutationPreflight:
         enumeration nor the second-pass edge scan is paid for by a run that was
         never going to be allowed to mutate."""
         deny(_mod, monkeypatch)
-        stores = self._make_stores()
+        doubles = self._make_doubles()
 
         with pytest.raises(StoreMutationUnavailable):
             await _mod.run(
                 self._args(apply=True),
-                stores=stores,
+                stores=doubles.stores,
                 known_projects_map=self._known_map(),
             )
 
-        stores.graphiti.enumerate_entity_nodes.assert_not_awaited()
-        stores.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        doubles.graphiti.enumerate_entity_nodes.assert_not_awaited()
+        doubles.graphiti.enumerate_all_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_never_gated_on_write_capability(self, monkeypatch):
@@ -1402,35 +1397,35 @@ class TestRunApplyStoreMutationPreflight:
         to mutate -- the audit report stays obtainable from anywhere, with the
         deny still installed."""
         deny(_mod, monkeypatch)
-        stores = self._make_stores()
+        doubles = self._make_doubles()
 
         report = await _mod.run(
             self._args(apply=False),
-            stores=stores,
+            stores=doubles.stores,
             known_projects_map=self._known_map(),
         )
 
         assert report['dry_run'] is True
         assert not report.get('aborted')
-        stores.graphiti.enumerate_entity_nodes.assert_awaited()
-        stores.graphiti.enumerate_all_valid_edges.assert_awaited()
-        stores.service.update_edge.assert_not_awaited()
+        doubles.graphiti.enumerate_entity_nodes.assert_awaited()
+        doubles.graphiti.enumerate_all_valid_edges.assert_awaited()
+        doubles.service.update_edge.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_apply_is_unchanged_when_the_preflight_passes(self):
         """Happy path: a writable environment cleans up exactly as before."""
-        stores = self._make_stores()
+        doubles = self._make_doubles()
 
         report = await _mod.run(
             self._args(apply=True),
-            stores=stores,
+            stores=doubles.stores,
             known_projects_map=self._known_map(),
         )
 
         assert report['dry_run'] is False
-        assert stores.service.update_edge.await_count == 1
-        assert stores.service.add_memory.await_count == 1
-        assert stores.service.refresh_entity_summary.await_count == 1
+        assert doubles.service.update_edge.await_count == 1
+        assert doubles.service.add_memory.await_count == 1
+        assert doubles.service.refresh_entity_summary.await_count == 1
 
     @pytest.mark.asyncio
     async def test_the_probe_names_the_operation_being_gated(self, monkeypatch):
@@ -1441,11 +1436,11 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        stores = self._make_stores()
+        doubles = self._make_doubles()
 
         await _mod.run(
             self._args(apply=True),
-            stores=stores,
+            stores=doubles.stores,
             known_projects_map=self._known_map(),
         )
 
@@ -1464,7 +1459,7 @@ class TestRunApplyStoreMutationPreflight:
         reads carries the diagnosis.
         """
         deny(_mod, monkeypatch)
-        stores = self._make_stores()
+        doubles = self._make_doubles()
         monkeypatch.setattr(sys, 'argv', ['cleanup_count_snapshots.py', '--apply'])
         real_asyncio_run = asyncio.run
 
@@ -1473,7 +1468,7 @@ class TestRunApplyStoreMutationPreflight:
             return real_asyncio_run(
                 _mod.run(
                     self._args(apply=True),
-                    stores=stores,
+                    stores=doubles.stores,
                     known_projects_map=self._known_map(),
                 )
             )
@@ -1492,4 +1487,4 @@ class TestRunApplyStoreMutationPreflight:
             'unless the guard site logs the fail-closed diagnosis itself; '
             f'got: {[rec.getMessage() for rec in caplog.records]}'
         )
-        stores.service.update_edge.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()

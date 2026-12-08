@@ -13,10 +13,10 @@ import sys
 import types
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 import pytest
 from _fm_helpers import load_script_module
+from _maintenance_stores_over import stores_over_doubles
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -3955,19 +3955,6 @@ class _FakeMem0:
         return list(self._hits.get(tuple(vector), []))
 
 
-def _stores_over(config, service, mem0) -> Any:
-    """A MaintenanceStores pairing *service* with *mem0*; it reads no graph."""
-    from unittest.mock import AsyncMock, MagicMock
-
-    from fused_memory.maintenance._utils import MaintenanceStores
-    from fused_memory.services.write_journal import WriteJournal
-
-    return MaintenanceStores(
-        config=config, service=service, graphiti=MagicMock(spec=[]), mem0=mem0,
-        write_journal=AsyncMock(spec=WriteJournal),
-    )
-
-
 class _OpenedStores:
     """One opening of the stand-in ``maintenance_stores``: what ``_run`` held.
 
@@ -3982,17 +3969,19 @@ class _OpenedStores:
 
         from fused_memory.services.memory_service import MemoryService
 
-        service = MagicMock(spec=MemoryService)
-        service.config = config
-        service.delete_memory = AsyncMock(return_value=None)
+        self.service = MagicMock(spec=MemoryService)
+        self.service.config = config
+        self.service.delete_memory = AsyncMock(return_value=None)
         self.mem0 = _FakeMem0(raw_by_category, ann_hits)
-        self.stores = _stores_over(config, service, self.mem0)
+        self.stores = stores_over_doubles(
+            config=config, service=self.service, graphiti=MagicMock(spec=[]), mem0=self.mem0,
+        ).stores
         self.open_as = open_as
         self.closed = False
 
     @property
     def deleted(self) -> list:
-        return [call.args[0] for call in self.stores.service.delete_memory.await_args_list]
+        return [call.args[0] for call in self.service.delete_memory.await_args_list]
 
 
 class _FakeStores:
