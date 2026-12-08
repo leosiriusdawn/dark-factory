@@ -124,6 +124,8 @@ from orchestrator.artifacts import (
     iteration_entry_written_by_orchestrator,
     plan_base_commit,
     plan_task_text_fp,
+    recorded_reviewer_fingerprint,
+    verdict_minted_under,
 )
 from orchestrator.branch_base import own_work_base
 from orchestrator.branch_mergeability import Mergeability, read_branch_state
@@ -310,6 +312,7 @@ from orchestrator.reviewer_failure import (
     should_retry_reviewer,
     triage_reviewer_errors,
 )
+from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.routing import (
     DispatchedRoute,
     PlanShape,
@@ -8944,26 +8947,11 @@ class TaskWorkflow:
         cached = (
             self.artifacts.get_cached_verdict(tree_hash) if tree_hash else None
         )
-        # POSITIVE fingerprint match required — the same contract the canonical
-        # verdict-cache reader enforces (`_execute_verify_review_loop`) and that
-        # `record_review_verdict` documents: a verdict minted under a different
-        # reviewer roster / per-role model config (or with no computable
-        # fingerprint at all) is NOT proof that the CURRENT reviewers would
-        # pass this tree.  Accepting a bare cache hit here would be strictly
-        # weaker than the interactive path — on an UNATTENDED auto-merge lane
-        # whose only downstream gate (the merge worker's scoped re-verify)
-        # covers tests, not review.  Fail-safe: reject → blocked, never a
-        # silent stale-verdict merge.
+        # Only verdict_minted_under is proof the CURRENT reviewers passed this
+        # tree: this unattended lane's only downstream gate (the merge worker's
+        # scoped re-verify) covers tests, not review.
         expected_fingerprint = self._reviewer_config_fingerprint()
-        recorded_fingerprint = (
-            cached.get('reviewer_fingerprint')
-            if isinstance(cached, dict) else None
-        )
-        if (
-            not cached
-            or expected_fingerprint is None
-            or recorded_fingerprint != expected_fingerprint
-        ):
+        if not verdict_minted_under(cached, expected_fingerprint):
             return await _reject(
                 'review_pass',
                 'review has not passed on the branch tree under the current '
@@ -8971,7 +8959,8 @@ class TaskWorkflow:
                 {'tip': tip, 'tree_hash': tree_hash,
                  'cached_verdict': cached,
                  'expected_reviewer_fingerprint': expected_fingerprint,
-                 'recorded_reviewer_fingerprint': recorded_fingerprint},
+                 'recorded_reviewer_fingerprint':
+                     recorded_reviewer_fingerprint(cached)},
             )
 
         # INV-4 storm-escape: a re-invoked architect on the SAME tip must not
@@ -9571,61 +9560,10 @@ class TaskWorkflow:
         return result
 
     def _reviewer_config_fingerprint(self) -> str | None:
-        """Stable digest of the review-input identity for the verdict cache.
-
-        Captures what determines the reviewers that WOULD run — the active
-        reviewer roster (``reviewers_for`` the configured generation) plus,
-        per reviewer role, its prompt harness version, its configured model
-        (``config.models`` at the ``_config_key`` collapsed
-        key the resolver itself reads — reviewer* → ``reviewer``), its
-        role-default model, and any per-task ``metadata.model_overrides`` pin
-        (keyed by the FULL role name, matching the resolver's override layer)
-        — so the tree-hash verdict cache (task 2749) can invalidate on a
-        roster or model-config change even when the committed tree is
-        byte-identical.
-
-        Deliberately EXCLUDES volatile per-dispatch inputs (dispatch count,
-        routing tier, plan shape, live model spend / ceilings): those are not
-        a change in review-input *identity*, and folding them in would make
-        the fingerprint churn every dispatch and defeat the cross-dispatch
-        cache this task exists to provide.
-
-        Returns a short sha256 hex digest, or ``None`` on any error — the
-        reader treats a ``None`` fingerprint as "cannot confirm config
-        identity" and forces a full review (fail-safe: a redundant review,
-        never a stale skip).
-        """
-        try:
-            models_cfg = getattr(self.config, 'models', None)
-            metadata = self.task.get('metadata') or {}
-            overrides = metadata.get('model_overrides') or {}
-            if not isinstance(overrides, dict):
-                overrides = {}
-            roster = []
-            for role in reviewers_for(self.config.review.reviewer_briefing):
-                # config.models uses the reviewer* → 'reviewer' collapsed key
-                # (the resolver's own _config_key); metadata.model_overrides
-                # uses the FULL role name (the collapsed key is inert there).
-                configured = getattr(models_cfg, _config_key(role.name), None)
-                override = overrides.get(role.name)
-                roster.append(
-                    [
-                        role.name,
-                        None if configured is None else str(configured),
-                        str(role.default_model),
-                        None if override is None else str(override),
-                        str(role.prompt_harness_version),
-                    ]
-                )
-            payload = json.dumps(sorted(roster), sort_keys=True)
-            return hashlib.sha256(payload.encode()).hexdigest()[:16]
-        except Exception as exc:
-            logger.warning(
-                'Task %s: reviewer-config fingerprint failed (%s) — verdict '
-                'cache will force a full review',
-                self.task_id, exc,
-            )
-            return None
+        """This task's :func:`orchestrator.reviewer_fingerprint.reviewer_config_fingerprint`."""
+        return reviewer_config_fingerprint(
+            self.config, self.task.get('metadata'), task_id=self.task_id,
+        )
 
     def _emit_review_completed(self, cycle: int, reviews: ReviewAggregation) -> None:
         if self.event_store is None:
@@ -9821,14 +9759,9 @@ class TaskWorkflow:
             # re-dispatch is exactly the nit-loop churn this eliminates.
             # Blocking verdicts are never cached, so any hit is safe→DONE.
             #
-            # A cache hit is honoured ONLY when the reviewer-config
-            # fingerprint (active reviewer roster + resolved models) also
-            # matches (task 2749 amendment): the committed tree alone does
-            # not capture review-input identity, so a byte-identical tree
-            # reviewed under a CHANGED roster / re-pinned model (e.g. a new
-            # reviewer, or metadata.model_overrides) must force a fresh
-            # review rather than short-circuit to a stale verdict the new
-            # config never produced.
+            # A hit is honoured only through verdict_minted_under: minted
+            # under the current reviewer-config fingerprint (task 2749
+            # amendment).
             #
             # Nor is a hit honoured while a defect closure or retirement on
             # the task awaits its ruling: only a review can rule on it.
@@ -9851,14 +9784,8 @@ class TaskWorkflow:
                         cached = self.artifacts.get_cached_verdict(
                             review_tree_hash
                         )
-                        # Positive match required: skip only when a verdict
-                        # exists AND the current config fingerprint is known
-                        # AND it equals the one the verdict was minted under.
                         if (
-                            cached is not None
-                            and review_fingerprint is not None
-                            and cached.get('reviewer_fingerprint')
-                            == review_fingerprint
+                            verdict_minted_under(cached, review_fingerprint)
                             and not await self._defect_records_await_a_ruling()
                         ):
                             logger.info(

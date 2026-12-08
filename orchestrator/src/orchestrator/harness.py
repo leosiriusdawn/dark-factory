@@ -277,6 +277,7 @@ from orchestrator.reserve_work_class import (
     reserve_tier_names_root_cause,
 )
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
+from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.run_slots import DispatchScope, RunSlots
@@ -6484,6 +6485,9 @@ class Harness:
             git_ops=self.git_ops,
             event_store=self.event_store,
             worktree_resolver=self._resolve_task_worktree,
+            reviewer_fingerprint=reviewer_config_fingerprint(
+                self.config, metadata, task_id=tid,
+            ),
         )
         if match is None:
             return False

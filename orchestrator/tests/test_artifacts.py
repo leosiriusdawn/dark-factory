@@ -45,6 +45,8 @@ from orchestrator.artifacts import (
     format_issue_section,
     iteration_entry_written_by_orchestrator,
     plan_task_text_fp,
+    recorded_reviewer_fingerprint,
+    verdict_minted_under,
 )
 from orchestrator.mcp.verdict_tools import _submit_review_verdict
 from orchestrator.review_payload import DefectRuling, NoteDisposition, ReviewPayloadError
@@ -2727,6 +2729,87 @@ class TestReviewVerdictCache:
         rec = artifacts.get_cached_verdict('tree_abc')
         assert rec is not None
         assert rec['reviewer_fingerprint'] is None
+
+    def test_a_blocking_verdict_is_refused_and_nothing_is_recorded(
+        self, artifacts: TaskArtifacts,
+    ):
+        with pytest.raises(ValueError, match='BLOCKING'):
+            artifacts.record_review_verdict('T', 'BLOCKING', False, reviewer_fingerprint='FP1')
+
+        assert artifacts.get_cached_verdict('T') is None
+
+
+class TestVerdictMintedUnder:
+    """A cached verdict counts only when minted under the expected fingerprint; None never matches."""
+
+    @pytest.mark.parametrize('verdict', ['PASS', 'suggestions_only'])
+    def test_a_verdict_minted_under_the_expected_fingerprint_counts(
+        self, artifacts: TaskArtifacts, verdict: str,
+    ):
+        artifacts.record_review_verdict('T', verdict, False, reviewer_fingerprint='FP1')
+
+        assert verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_hand_written_blocking_verdict_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(json.dumps(
+            {'verdicts': {'T': {'verdict': 'BLOCKING', 'reviewer_fingerprint': 'FP1'}}},
+        ))
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_verdict_minted_under_another_fingerprint_does_not(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP2')
+
+    def test_a_verdict_minted_with_no_fingerprint_does_not(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False)
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    @pytest.mark.parametrize('recorded', ['FP1', None])
+    def test_an_unknown_expected_fingerprint_never_matches(
+        self, artifacts: TaskArtifacts, recorded: str | None,
+    ):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint=recorded)
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), None)
+
+    def test_a_cache_miss_does_not(self, artifacts: TaskArtifacts):
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_non_dict_record_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(
+            json.dumps({'verdicts': {'T': 'garbage'}}),
+        )
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+
+class TestRecordedReviewerFingerprint:
+    """The fingerprint a cached verdict record was minted under; None when there is none."""
+
+    def test_reads_the_recorded_fingerprint(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) == 'FP1'
+
+    def test_a_verdict_minted_with_no_fingerprint_reads_none(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False)
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
+    def test_a_cache_miss_reads_none(self, artifacts: TaskArtifacts):
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
+    def test_a_non_dict_record_reads_none(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(
+            json.dumps({'verdicts': {'T': 'garbage'}}),
+        )
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
 
 
 class TestReviewCounters:
