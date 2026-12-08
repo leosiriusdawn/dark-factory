@@ -256,21 +256,19 @@ def test_store_records_imports_nothing_from_memory_service():
     assert 'memory_service' not in imported_names_from(tree, 'fused_memory.services')
 
 
-def _module_level_sequence_literals(tree: ast.Module) -> list[tuple[object, ...]]:
-    literals = []
-    for node in tree.body:
-        value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
-        if isinstance(value, (ast.Tuple, ast.List)):
-            try:
-                literals.append(tuple(ast.literal_eval(value)))
-            except ValueError:
-                continue
-    return literals
+def _collection_literal_strings(tree: ast.Module) -> list[set[str]]:
+    """The string elements of every tuple, list and set literal anywhere in *tree*."""
+    return [
+        {elt.value for elt in node.elts if isinstance(elt, ast.Constant) and isinstance(elt.value, str)}
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set))
+    ]
 
 
 def test_store_records_reads_the_shared_content_keys_and_restates_none():
     tree = parse_python_module(STORE_RECORDS)
     assert 'mem0_payload_text' in imported_names_from(tree, 'fused_memory.utils.mem0_content_keys')
-    assert tuple(MEM0_CONTENT_KEYS) not in _module_level_sequence_literals(tree)
+    restating = [lit for lit in _collection_literal_strings(tree) if lit & set(MEM0_CONTENT_KEYS)]
+    assert restating == []
     for key in MEM0_CONTENT_KEYS:
         assert metadata_row_text({'metadata': {key: 't'}}) == 't'

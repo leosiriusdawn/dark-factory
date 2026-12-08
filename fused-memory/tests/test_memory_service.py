@@ -2467,8 +2467,6 @@ class TestFastPathPersistsSeamNormalizedValues:
         overwrite and content arms would drop it. That is the three-route
         split this change closed, reopened without a single failing test.
         """
-        from fused_memory.services import memory_metadata_policy
-
         real = memory_metadata_policy.validate_memory_metadata
 
         def _dropping(meta, **kwargs):

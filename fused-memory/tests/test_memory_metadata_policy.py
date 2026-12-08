@@ -171,8 +171,6 @@ class TestCycleSummaryRunIdBackfillHelper:
          runs, so on the real reconciliation stage-agent path
          meta['_causation_id'] is always absent and the run_id value lives
          only in this parameter.
-
-    RED: the helper does not exist yet (ImportError).
     """
 
     def test_missing_run_id_backfills_from_meta_causation_id(self):
@@ -232,7 +230,8 @@ class TestCycleSummaryRunIdBackfillHelper:
 
 # ---------------------------------------------------------------------------
 # Task 2620 amendment: normalize_task_id_metadata helper tests (extracted
-# shared helper, sibling of apply_cycle_summary_metadata_tagging above)
+# shared helper, sibling of
+# services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging)
 # ---------------------------------------------------------------------------
 
 class TestNormalizeTaskIdMetadata:
