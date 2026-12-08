@@ -30,7 +30,6 @@ pytestmark = pytest.mark.medium
 
 JOURNAL_LOGGER = event_journal.__name__
 QUEUE_LOGGER = event_queue.__name__
-WRITER_THREAD_PREFIX = 'event-journal-writer'
 
 
 async def heartbeat(ticks: int) -> int:
@@ -184,9 +183,8 @@ async def test_no_journal_operation_runs_on_the_loop_thread(tmp_path, caplog):
     for path, (operation, records) in by_path.items():
         messages = [(r.threadName, r.getMessage()) for r in records]
         assert any(operation in r.getMessage().split() for r in records), (path, messages)
-        assert all((r.threadName or '').startswith(WRITER_THREAD_PREFIX) for r in records), (
-            path, messages,
-        )
+        writer = event_journal.WRITER_THREAD_NAME_PREFIX
+        assert all((r.threadName or '').startswith(writer) for r in records), (path, messages)
         assert all(r.threadName != loop_thread for r in records), (path, messages)
 
 

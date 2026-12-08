@@ -15,39 +15,22 @@ import asyncio
 import logging
 import sqlite3
 import threading
-import uuid
-from datetime import UTC, datetime
 from unittest.mock import ANY, patch
 
 import pytest
+from _dead_letter_helpers import make_event
 from shared import sqlite_sync_base
 
-from fused_memory.models.reconciliation import (
-    EventSource,
-    EventType,
-    ReconciliationEvent,
-)
+from fused_memory.models.reconciliation import ReconciliationEvent
 from fused_memory.recon_state import event_journal as event_journal_module
-from fused_memory.recon_state.event_journal import EventJournal
-
-WRITER_THREAD_PREFIX = 'event-journal-writer'
+from fused_memory.recon_state.event_journal import WRITER_THREAD_NAME_PREFIX, EventJournal
 
 
-def _make_event(
-    project_id: str = 'test-project',
-    event_type: EventType = EventType.task_created,
-    agent_id: str | None = 'agent-x',
-) -> ReconciliationEvent:
-    """Mirror of test_event_queue.py's _make_event, with a non-None agent_id
-    so round-trip assertions cover the nullable column."""
-    return ReconciliationEvent(
-        id=str(uuid.uuid4()),
-        type=event_type,
-        source=EventSource.agent,
-        project_id=project_id,
-        timestamp=datetime.now(UTC),
-        payload={'test': True, 'nested': {'a': 1}},
-        agent_id=agent_id,
+def _make_event() -> ReconciliationEvent:
+    """The shared ``make_event`` with an agent_id and a nested payload, so
+    round-trip assertions cover the nullable column and nested JSON."""
+    return make_event().model_copy(
+        update={'agent_id': 'agent-x', 'payload': {'test': True, 'nested': {'a': 1}}},
     )
 
 
@@ -156,7 +139,7 @@ async def test_every_journal_operation_runs_on_its_writer_thread(tmp_path, caplo
         )
     loop_thread = threading.current_thread().name
     for record in records:
-        assert (record.threadName or '').startswith(WRITER_THREAD_PREFIX), record.threadName
+        assert (record.threadName or '').startswith(WRITER_THREAD_NAME_PREFIX), record.threadName
         assert record.threadName != loop_thread
         assert record.threadName in record.getMessage()
 

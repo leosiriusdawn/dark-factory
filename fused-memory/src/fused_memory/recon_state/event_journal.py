@@ -10,8 +10,9 @@ surviving row (see ``EventQueue.recover``).
 
 One writer thread
 -----------------
-A dedicated single-worker thread, ``event-journal-writer``, opens the stdlib
-``sqlite3`` connection and runs every statement on it, in submission order.
+A dedicated single-worker thread, named by ``WRITER_THREAD_NAME_PREFIX``,
+opens the stdlib ``sqlite3`` connection and runs every statement on it, in
+submission order.
 The connection keeps sqlite3's default ``check_same_thread``, so sqlite3 itself
 refuses any other thread. :meth:`EventJournal.append`,
 :meth:`EventJournal.mark_processed` and :meth:`EventJournal.load_unprocessed`
@@ -41,6 +42,8 @@ from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 from fused_memory.models.reconciliation import ReconciliationEvent
 
 logger = logging.getLogger(__name__)
+
+WRITER_THREAD_NAME_PREFIX = 'event-journal-writer'
 
 _JOURNAL_BUSY_TIMEOUT_MS = 5000
 
@@ -74,7 +77,7 @@ class EventJournal:
     def __init__(self, path: Path | str):
         self._path = Path(path)
         self._executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix='event-journal-writer',
+            max_workers=1, thread_name_prefix=WRITER_THREAD_NAME_PREFIX,
         )
         self._submit_lock = threading.Lock()
         self._closed = False
