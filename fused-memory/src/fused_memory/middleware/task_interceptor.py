@@ -1391,13 +1391,13 @@ class TaskInterceptor:
     async def _journal(self, event: ReconciliationEvent) -> None:
         """Hand off an event for persistence.
 
-        WP-B: when a fire-and-forget ``EventQueue`` is configured, enqueue
-        synchronously and return immediately — the MCP hot path never
-        awaits SQLite. Without a queue (legacy / test setups), fall back
-        to an inline ``buffer.push``.
+        WP-B: when an ``EventQueue`` is configured, await its durable
+        hand-off, whose journal append runs off the event loop; the buffer
+        commit happens later on the queue's drainer. Without a queue (legacy /
+        test setups), fall back to an inline ``buffer.push``.
         """
         if self.event_queue is not None:
-            self.event_queue.enqueue(event)
+            await self.event_queue.enqueue(event)
             return
         # Legacy inline push (no queue wired) — tests and degraded setups.
         buffer = self.buffer

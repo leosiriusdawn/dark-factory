@@ -399,18 +399,18 @@ class EventQueue:
         """
         await _await_after_queued_loop_callbacks(self._dead_letter_writer.flushed())
 
-    # ── enqueue (sync, non-blocking, event-loop thread only) ───────────
+    # ── enqueue (awaited, event-loop thread only) ──────────────────────
 
-    def enqueue(self, event: ReconciliationEvent) -> bool:
-        """Try to enqueue an event. Returns True on accept, False on overflow.
+    async def enqueue(self, event: ReconciliationEvent) -> bool:
+        """Enqueue an event. Returns True on accept, False on overflow.
 
-        On overflow the event is handed to the dead-letter writer and an
-        overflow warning is logged (rate-limited to once per
-        ``overflow_warn_interval_seconds``).
+        Callers await it; it returns once the event is durable in the journal
+        (when one is configured) and on the in-memory queue. On overflow the
+        event is handed to the dead-letter writer and an overflow warning is
+        logged (rate-limited to once per ``overflow_warn_interval_seconds``).
 
-        Call it on the thread running the queue's event loop: the in-memory
-        queue and the journal connection are both loop-thread-only, and a
-        journaled overflow schedules its row release on the running loop.
+        Await it on the thread running the queue's event loop: the in-memory
+        ``asyncio.Queue`` is not thread-safe.
         """
         if self._closed:
             # Shutting down — divert straight to dead-letter so nothing is lost.
@@ -748,16 +748,6 @@ class EventQueue:
 
     # ── replay dead-letters ────────────────────────────────────────────
 
-    async def _enqueue_on_loop(self, event: ReconciliationEvent) -> bool:
-        """Coroutine wrapper around :meth:`enqueue`.
-
-        Lets :meth:`replay_dead_letters` marshal the (thread-unsafe)
-        ``asyncio.Queue`` mutation inside :meth:`enqueue` back onto the
-        event-loop thread via ``run_coroutine_threadsafe``. Always runs on the
-        loop thread.
-        """
-        return self.enqueue(event)
-
     def _loop_for_replay(self) -> asyncio.AbstractEventLoop:
         """Return the queue's loop, refusing a caller whose own thread runs a loop.
 
@@ -862,9 +852,7 @@ class EventQueue:
                     continue
                 # Normal enqueue path → re-journaled (durable-at-enqueue) and
                 # overflow-safe (an overflow goes back to the dead-letter writer).
-                asyncio.run_coroutine_threadsafe(
-                    self._enqueue_on_loop(event), loop,
-                ).result()
+                asyncio.run_coroutine_threadsafe(self.enqueue(event), loop).result()
                 replayed += 1
             snapshot.unlink(missing_ok=True)
 
