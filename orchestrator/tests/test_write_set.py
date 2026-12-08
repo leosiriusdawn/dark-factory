@@ -571,6 +571,7 @@ _PROJECT_OWNED_TOOL_HOMES = frozenset({
     'CARGO_HOME', 'RUSTUP_HOME', 'GRADLE_USER_HOME',
     'CODE_INDEX_PATH', 'UV_TOOL_DIR', 'XDG_CACHE_HOME',
 })
+_TASK_ROOT_GRACE_SECS = 14 * 24 * 3600.0
 
 
 class TestSandboxToolEnv:
@@ -601,12 +602,18 @@ class TestSandboxToolEnv:
         for target in redirects:
             target.mkdir(parents=True)
             (target / 'cached-entry').write_text('cache')
+        written_before_grace = time.time() - 2 * _TASK_ROOT_GRACE_SECS
+        for dirpath, dirnames, filenames in os.walk(ws.task_root):
+            for name in (*dirnames, *filenames):
+                os.utime(Path(dirpath) / name, (written_before_grace, written_before_grace))
+        os.utime(ws.task_root, (written_before_grace, written_before_grace))
 
         async def all_done(ids: list[str]) -> tuple[Mapping[str, str], Exception | None]:
             return {task_id: 'done' for task_id in ids}, None
 
         result = asyncio.run(sweep_task_roots(
-            ws.worktree.parent, read_statuses=all_done, grace_secs=1.0, now=time.time() + 60,
+            ws.worktree.parent, read_statuses=all_done,
+            grace_secs=_TASK_ROOT_GRACE_SECS, now=time.time(),
         ))
 
         assert result.failures == ()
