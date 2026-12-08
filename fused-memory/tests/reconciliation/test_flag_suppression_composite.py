@@ -9,6 +9,8 @@ operator's public writer, :func:`write_suppression_record`.
 
 from __future__ import annotations
 
+import json
+import logging
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -16,7 +18,7 @@ import pytest
 import pytest_asyncio
 
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.recon_state.recon_ledger import ReconLedgerStore
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.flag_dedup import filter_suppressed, write_suppression_record
 
 PROJECT = 'p'
@@ -90,3 +92,186 @@ class TestCompositeDrop:
         componentless: list[object] = [None, '', ',', True, 3105.5]
 
         assert await _kept_task_ids(service, [_flag(t) for t in componentless]) == componentless
+
+
+async def _rows(service: Any) -> dict[tuple[str, str], ReconLedgerRecord]:
+    rows = await service.recon_ledger.list_suppressions(PROJECT)
+    return {(row.task_id, row.flag_type): row for row in rows}
+
+
+async def _payload(service: Any, task_id: str, flag_type: str = '') -> dict[str, Any]:
+    return json.loads((await _rows(service))[(task_id, flag_type)].payload_json)
+
+
+class _DelegatingLedger:
+    """The real store, with the methods named in *overrides* replaced."""
+
+    def __init__(self, real: ReconLedgerStore, **overrides: Any) -> None:
+        self._real = real
+        self._overrides = overrides
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(self._real, name)
+
+
+class TestPartialHitRecord:
+    @pytest.mark.asyncio
+    async def test_partial_drops_are_recorded_on_the_row_in_flag_order(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+        before = (await _rows(service))[('3105', '')]
+
+        outcome = await filter_suppressed(
+            service,
+            PROJECT,
+            [_flag('3105,4223'), _flag('3105, 4223'), _flag('4223,3105'), _flag('3105')],
+            run_id='run-1',
+        )
+
+        after = (await _rows(service))[('3105', '')]
+        payload = json.loads(after.payload_json)
+        assert payload['partial_hits'] == [
+            {'run_id': 'run-1', 'subject': '3105,4223', 'uncovered': ['4223']},
+            {'run_id': 'run-1', 'subject': '3105, 4223', 'uncovered': ['4223']},
+            {'run_id': 'run-1', 'subject': '4223,3105', 'uncovered': ['4223']},
+        ]
+        assert payload['partial_hit_count'] == 3
+        assert outcome.partial_drops == 3
+        assert (payload['kind'], payload['task_id']) == ('stage1_flag_suppression', '3105')
+        assert after.state == 'active'
+        assert (after.created_at, after.expires_at) == (before.created_at, before.expires_at)
+
+    @pytest.mark.asyncio
+    async def test_composite_row_covering_the_flag_records_nothing(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id='3105,4223')
+
+        outcome = await filter_suppressed(service, PROJECT, [_flag('3105,4223')], run_id='run-1')
+
+        assert 'partial_hits' not in await _payload(service, '3105,4223')
+        assert outcome.partial_drops == 0
+
+    @pytest.mark.asyncio
+    async def test_rows_jointly_covering_the_flag_record_nothing(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+        await write_suppression_record(service, project_id=PROJECT, task_id=4223)
+
+        outcome = await filter_suppressed(service, PROJECT, [_flag('3105,4223')], run_id='run-1')
+
+        assert 'partial_hits' not in await _payload(service, '3105')
+        assert 'partial_hits' not in await _payload(service, '4223')
+        assert outcome.partial_drops == 0
+
+    @pytest.mark.asyncio
+    async def test_every_matching_row_records_the_hit(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+        await write_suppression_record(
+            service, project_id=PROJECT, task_id=3105, flag_types=['missing_deliverable']
+        )
+        hit = {'run_id': 'run-1', 'subject': '3105,9999', 'uncovered': ['9999']}
+
+        await filter_suppressed(
+            service, PROJECT, [_flag('3105,9999', 'missing_deliverable')], run_id='run-1'
+        )
+
+        assert (await _payload(service, '3105'))['partial_hits'] == [hit]
+        assert (await _payload(service, '3105', 'missing_deliverable'))['partial_hits'] == [hit]
+
+    @pytest.mark.asyncio
+    async def test_history_keeps_the_ten_newest_hits(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+        for run_id, count in (('run-1', 5), ('run-2', 4), ('run-3', 3)):
+            flags = [_flag(f'3105,{n}') for n in range(count)]
+            await filter_suppressed(service, PROJECT, flags, run_id=run_id)
+
+        payload = await _payload(service, '3105')
+
+        assert [(h['run_id'], h['subject']) for h in payload['partial_hits']] == [
+            ('run-1', '3105,2'),
+            ('run-1', '3105,3'),
+            ('run-1', '3105,4'),
+            ('run-2', '3105,0'),
+            ('run-2', '3105,1'),
+            ('run-2', '3105,2'),
+            ('run-2', '3105,3'),
+            ('run-3', '3105,0'),
+            ('run-3', '3105,1'),
+            ('run-3', '3105,2'),
+        ]
+        assert payload['partial_hit_count'] == 12
+
+    @pytest.mark.asyncio
+    async def test_a_row_lifted_between_read_and_write_gains_nothing(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+        real = service.recon_ledger
+
+        async def list_then_lift(project_id: str) -> list[ReconLedgerRecord]:
+            rows = await real.list_suppressions(project_id)
+            await real.mark_addressed(
+                project_id,
+                'stage1_flag_suppression',
+                '3105',
+                '',
+                '',
+                addressed_by='operator',
+                addressed_run_id='lift',
+            )
+            return rows
+
+        service.recon_ledger = _DelegatingLedger(real, list_suppressions=list_then_lift)
+
+        outcome = await filter_suppressed(service, PROJECT, [_flag('3105,4223')], run_id='run-1')
+
+        assert outcome.kept_flags == []
+        lifted = (await real.list_by_kind(PROJECT, 'stage1_flag_suppression', 'addressed'))[0]
+        assert lifted.state == 'addressed'
+        assert 'partial_hits' not in json.loads(lifted.payload_json)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_record_write_never_undrops_the_flag(self, service, caplog):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+
+        async def failing_upsert(*_args: object, **_kwargs: object) -> bool:
+            raise RuntimeError('disk full')
+
+        service.recon_ledger = _DelegatingLedger(
+            service.recon_ledger, upsert_if_state=failing_upsert
+        )
+
+        with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.flag_dedup'):
+            outcome = await filter_suppressed(
+                service, PROJECT, [_flag('3105,4223')], run_id='run-1'
+            )
+
+        assert outcome.kept_flags == []
+        assert outcome.partial_drops == 1
+        assert any(
+            r.levelno == logging.WARNING and '3105' in r.getMessage() for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_malformed_history_restarts_from_this_call(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+        row = (await _rows(service))[('3105', '')]
+        malformed = {**json.loads(row.payload_json), 'partial_hits': 'x', 'partial_hit_count': True}
+        await service.recon_ledger.upsert(
+            ReconLedgerRecord(
+                project_id=row.project_id,
+                record_kind=row.record_kind,
+                payload_json=json.dumps(malformed),
+                state=row.state,
+                created_at=row.created_at,
+                task_id=row.task_id,
+                flag_type=row.flag_type,
+                run_id=row.run_id,
+                expires_at=row.expires_at,
+            )
+        )
+
+        await filter_suppressed(service, PROJECT, [_flag('3105,4223')], run_id='run-1')
+
+        payload = await _payload(service, '3105')
+        assert payload['partial_hits'] == [
+            {'run_id': 'run-1', 'subject': '3105,4223', 'uncovered': ['4223']}
+        ]
+        assert payload['partial_hit_count'] == 1
