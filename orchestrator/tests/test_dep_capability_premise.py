@@ -120,8 +120,13 @@ class TestJudgePremise:
         ('dependent', 'dep_status', 'dep_row'),
         [
             pytest.param(None, 'done', None, id='dependent-row-missing'),
+            pytest.param({'id': '5413'}, 'done', None, id='dependent-row-lacks-dependencies'),
             pytest.param(_dependent(5408), None, None, id='dep-status-missing'),
             pytest.param(_dependent(5408), 'done', None, id='dep-row-missing'),
+            pytest.param(
+                _dependent(5408), 'done', {'id': '5408', 'status': 'done'},
+                id='dep-row-lacks-metadata',
+            ),
             pytest.param(
                 _dependent(5408), 'done', _dep_row(['not-a-dict', {'name': 'other'}]),
                 id='only-unreadable-entry-could-be-the-check',
@@ -188,11 +193,18 @@ class FakeTaskStore:
         return {tid: row['status'] for tid, row in self._rows.items() if tid in ids}, None
 
 
-def _rewired_store(**kwargs: Any) -> FakeTaskStore:
+def _premise_store(
+    *,
+    dependent_deps: list[int],
+    dep_status: str = 'done',
+    dep_checks: list[Any] | None = None,
+    **kwargs: Any,
+) -> FakeTaskStore:
+    dep_row = _declaring_row() if dep_checks is None else _dep_row(dep_checks)
     return FakeTaskStore(
         {
-            '5413': {'id': '5413', 'status': 'blocked', 'dependencies': [5409, 5476]},
-            '5408': {**_declaring_row(), 'status': 'done'},
+            '5413': {'id': '5413', 'status': 'blocked', 'dependencies': dependent_deps},
+            '5408': {**dep_row, 'status': dep_status},
             '5409': {'id': '5409', 'status': 'pending'},
             '5476': {'id': '5476', 'status': 'pending'},
         },
@@ -200,12 +212,12 @@ def _rewired_store(**kwargs: Any) -> FakeTaskStore:
     )
 
 
+def _rewired_store(**kwargs: Any) -> FakeTaskStore:
+    return _premise_store(dependent_deps=[5409, 5476], **kwargs)
+
+
 def _intact_store() -> FakeTaskStore:
-    return FakeTaskStore({
-        '5413': {'id': '5413', 'status': 'blocked', 'dependencies': [5408, 5409]},
-        '5408': {**_declaring_row(), 'status': 'done'},
-        '5409': {'id': '5409', 'status': 'pending'},
-    })
+    return _premise_store(dependent_deps=[5408, 5409])
 
 
 @pytest.fixture
@@ -241,13 +253,39 @@ def _still_pending(queue: EscalationQueue, esc_id: str) -> bool:
     return record is not None and record.status == 'pending'
 
 
+_WITHDRAWALS = [
+    pytest.param(
+        {'dependent_deps': [5409, 5476]},
+        {'premise': 'edge-removed', 'current_deps': ['5409', '5476'], 'dep_status': 'done'},
+        'task 5413 no longer depends on task 5408',
+        ['5413'],
+        id='edge-removed',
+    ),
+    pytest.param(
+        {'dependent_deps': [5408, 5409], 'dep_status': 'pending'},
+        {'premise': 'dep-reopened', 'current_deps': ['5408', '5409'], 'dep_status': 'pending'},
+        'task 5408 is now pending',
+        ['5413'],
+        id='dep-reopened',
+    ),
+    pytest.param(
+        {'dependent_deps': [5408, 5409], 'dep_checks': []},
+        {'premise': 'check-undeclared', 'current_deps': ['5408', '5409'], 'dep_status': 'done'},
+        f'task 5408 no longer declares check {CHECK_NAME!r}',
+        ['5413', '5408'],
+        id='check-undeclared',
+    ),
+]
+
+
 @pytest.mark.asyncio
 class TestStalePremiseSweep:
-    async def test_rewired_away_dep_dismisses_the_record_as_stale_premise(
-        self, queue, event_store,
+    @pytest.mark.parametrize(('store_shape', 'premise', 'clause', 'task_reads'), _WITHDRAWALS)
+    async def test_a_withdrawn_premise_dismisses_the_record_as_stale_premise(
+        self, queue, event_store, store_shape, premise, clause, task_reads,
     ):
         _file(queue)
-        store = _rewired_store()
+        store = _premise_store(**store_shape)
 
         closed = await _sweep(queue, store, event_store)
 
@@ -259,22 +297,20 @@ class TestStalePremiseSweep:
         assert record.resolution_action == 'resume'
         assert record.resolved_by == 'harness-escalation-revalidation-sweep'
         assert record.resolution is not None
-        for needle in ('stale-premise', '5408', '5409', '5476'):
+        for needle in ('stale-premise', clause, *premise['current_deps']):
             assert needle in record.resolution
         (event,) = _resolved_events(event_store)
         assert event['task_id'] == '5413'
         assert event['data'] == {
             'escalation_id': 'esc-5413-1',
-            'premise': 'edge-removed',
             'cited_dep': '5408',
-            'current_deps': ['5409', '5476'],
-            'dep_status': 'done',
             'check_name': CHECK_NAME,
             'category': 'dependency_capability',
             'resolution_class': 'stale-premise',
             'level': 2,
+            **premise,
         }
-        assert store.get_task_calls == ['5413']
+        assert store.get_task_calls == task_reads
 
     async def test_intact_premise_leaves_the_record_untouched(self, queue, event_store):
         before = _file(queue)
@@ -325,18 +361,24 @@ class TestStalePremiseSweep:
         assert _still_pending(queue, 'esc-5413-1')
         assert _resolved_events(event_store) == []
 
-    async def test_a_non_premise_record_is_ignored(self, queue, event_store):
+    async def test_a_non_premise_record_is_ignored_without_any_read(
+        self, queue, event_store, monkeypatch,
+    ):
         _file(
             queue, id='esc-777-1', task_id='777', agent_role='orchestrator',
             category='task_failure', severity='blocking', level=1,
             delivered_check_owner=None,
+        )
+        parent_scans: list[list[str]] = []
+        monkeypatch.setattr(
+            queue, 'pending_l2_parents', lambda ids: parent_scans.append(list(ids)) or {},
         )
         store = _rewired_store()
 
         closed = await _sweep(queue, store, event_store)
 
         assert closed == frozenset()
-        assert '777' not in store.get_task_calls
+        assert (parent_scans, store.get_statuses_calls, store.get_task_calls) == ([], [], [])
         assert _still_pending(queue, 'esc-777-1')
 
     async def test_a_record_another_closer_resolved_first_is_not_claimed(

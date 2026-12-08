@@ -12,7 +12,8 @@ delivered-check gate re-judge it against its current dependencies.
 :func:`judge_premise` is the pure rule.  :class:`StalePremiseSweep` reads the
 evidence, holds a record a pending L2 or a declared pin protects, and
 dismisses a withdrawn one with ``resolution_action='resume'``, which the
-harness's resolve callback turns into the re-pend.
+harness's resolve callback turns into a re-pend unless a live claimant or the
+re-block guard holds the task.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from typing import Any, Protocol
 
 from escalation.categories import EscalationCategory
 from escalation.declared_pins import blocking_pin_declarations
-from escalation.models import Escalation
+from escalation.models import DeliveredCheckOwner, Escalation
 from escalation.queue import EscalationQueue, blank_resolve_outcome
 from shared.declared_checks import declared_checks
 from shared.task_fields import dependency_ids
@@ -92,42 +93,68 @@ def judge_premise(
     """Judge whether *record*'s premise still holds; evidence is read in conjunct order.
 
     *dependent* is the blocked task's row, *dep_status* and *dep_row* the cited
-    dependency's status and row.  Missing or unreadable evidence is UNREADABLE,
-    which never withdraws.
+    dependency's status and row.  Missing or unreadable evidence, a row field
+    included, is UNREADABLE, which never withdraws.
     """
-    dep, check_name = _owner(record)
-    current_deps = tuple(dependency_ids(dependent)) if dependent is not None else ()
-    state = _relation_state(dep, dependent, current_deps, dep_status)
-    if state is None:
-        state = _check_declaration(dep_row, check_name)
-    return PremiseVerdict(state, dep, check_name, current_deps, dep_status)
+    return _relate(record, dependent, dep_status).judge(dep_row)
 
 
-def needs_dep_row(
-    record: Escalation, *, dependent: Mapping[str, Any] | None, dep_status: str | None,
-) -> bool:
-    """Whether :func:`judge_premise` reads *dep_row* for this evidence."""
-    if dependent is None:
-        return False
-    dep, _ = _owner(record)
-    return _relation_state(dep, dependent, tuple(dependency_ids(dependent)), dep_status) is None
+@dataclass(frozen=True)
+class _Relation:
+    """The first two conjuncts judged; ``state`` is None while both hold."""
+
+    state: PremiseState | None
+    cited_dep: str
+    check_name: str
+    current_deps: tuple[str, ...]
+    dep_status: str | None
+
+    @property
+    def needs_dep_row(self) -> bool:
+        return self.state is None
+
+    def judge(self, dep_row: Mapping[str, Any] | None) -> PremiseVerdict:
+        state = self.state if self.state is not None else _check_declaration(
+            dep_row, self.check_name,
+        )
+        return PremiseVerdict(
+            state, self.cited_dep, self.check_name, self.current_deps, self.dep_status,
+        )
 
 
-def _owner(record: Escalation) -> tuple[str, str]:
+def _relate(
+    record: Escalation, dependent: Mapping[str, Any] | None, dep_status: str | None,
+) -> _Relation:
+    dep = _cited_dep(record)
+    current_deps = _current_deps(dependent)
+    return _Relation(
+        _relation_state(dep, current_deps, dep_status),
+        dep, _owner(record)['check_name'], current_deps or (), dep_status,
+    )
+
+
+def _owner(record: Escalation) -> DeliveredCheckOwner:
     owner = record.delivered_check_owner
     if owner is None:
         raise ValueError(f'{record.id} carries no delivered_check_owner; it is not a premise record')
-    return str(owner['task_id']), owner['check_name']
+    return owner
+
+
+def _cited_dep(record: Escalation) -> str:
+    return str(_owner(record)['task_id'])
+
+
+def _current_deps(dependent: Mapping[str, Any] | None) -> tuple[str, ...] | None:
+    """The dependent's dependency ids, or None when its row or the field is missing."""
+    if dependent is None or dependent.get('dependencies') is None:
+        return None
+    return tuple(dependency_ids(dependent))
 
 
 def _relation_state(
-    dep: str,
-    dependent: Mapping[str, Any] | None,
-    current_deps: tuple[str, ...],
-    dep_status: str | None,
+    dep: str, current_deps: tuple[str, ...] | None, dep_status: str | None,
 ) -> PremiseState | None:
-    """The first two conjuncts' state, or None when both hold."""
-    if dependent is None:
+    if current_deps is None:
         return PremiseState.UNREADABLE
     if dep not in current_deps:
         return PremiseState.EDGE_REMOVED
@@ -139,7 +166,9 @@ def _relation_state(
 
 
 def _check_declaration(dep_row: Mapping[str, Any] | None, check_name: str) -> PremiseState:
-    metadata = coerce_task_metadata(dep_row.get('metadata')) if dep_row is not None else None
+    if dep_row is None or dep_row.get('metadata') is None:
+        return PremiseState.UNREADABLE
+    metadata = coerce_task_metadata(dep_row['metadata'])
     if metadata is None:
         return PremiseState.UNREADABLE
     declared = declared_checks(metadata)
@@ -174,7 +203,10 @@ class StalePremiseSweep:
         A failed status read closes nothing this pass.  A failure on one record
         is logged and skips only that record.
         """
-        candidates = self._unprotected([r for r in records if is_premise_record(r)])
+        premise_records = [r for r in records if is_premise_record(r)]
+        if not premise_records:
+            return frozenset()
+        candidates = self._unprotected(premise_records)
         if not candidates:
             return frozenset()
         dep_statuses = await self._dep_statuses(candidates)
@@ -183,7 +215,7 @@ class StalePremiseSweep:
         closed: set[str] = set()
         for record in candidates:
             try:
-                verdict = await self._judge(record, dep_statuses.get(_owner(record)[0]))
+                verdict = await self._judge(record, dep_statuses.get(_cited_dep(record)))
                 if verdict.withdrawn and self._close(record, verdict):
                     closed.add(record.id)
             except Exception:
@@ -203,7 +235,7 @@ class StalePremiseSweep:
 
     async def _dep_statuses(self, records: list[Escalation]) -> dict[str, str] | None:
         """The cited dependencies' statuses, or None when the read failed."""
-        deps = sorted({_owner(r)[0] for r in records})
+        deps = sorted({_cited_dep(r) for r in records})
         statuses, err = await self._store.get_statuses(deps)
         if err is not None:
             logger.info(
@@ -213,13 +245,11 @@ class StalePremiseSweep:
         return statuses
 
     async def _judge(self, record: Escalation, dep_status: str | None) -> PremiseVerdict:
-        dependent = await self._store.get_task(record.task_id)
+        relation = _relate(record, await self._store.get_task(record.task_id), dep_status)
         dep_row = (
-            await self._store.get_task(_owner(record)[0])
-            if needs_dep_row(record, dependent=dependent, dep_status=dep_status)
-            else None
+            await self._store.get_task(relation.cited_dep) if relation.needs_dep_row else None
         )
-        return judge_premise(record, dependent=dependent, dep_status=dep_status, dep_row=dep_row)
+        return relation.judge(dep_row)
 
     def _close(self, record: Escalation, verdict: PremiseVerdict) -> bool:
         """Dismiss *record* with a resume; False when another closer got there first."""
@@ -252,7 +282,7 @@ class StalePremiseSweep:
                 },
             )
         logger.info(
-            'Stale-premise sweep: dismissed L%d %s (%s; cited dep %s) and re-pended task %s',
+            'Stale-premise sweep: dismissed L%d %s (%s; cited dep %s); resume requested for task %s',
             record.level, record.id, verdict.state, verdict.cited_dep, record.task_id,
         )
         return True
@@ -268,7 +298,8 @@ def _resolution_text(record: Escalation, verdict: PremiseVerdict) -> str:
         f'{RESOLUTION_CLASS}: task {record.task_id} was blocked because dep '
         f'{verdict.cited_dep} was terminal while check {verdict.check_name!r} failed '
         f'on main; that premise is withdrawn: {clause}. Task {record.task_id}\'s '
-        f'dependencies now: [{current}]. Dismissed and re-pended ({RESOLUTION_ACTION}); '
-        'its dependency gate and the delivered-check gate now hold it behind its '
-        'current dependencies.'
+        f'dependencies now: [{current}]. Dismissed with {RESOLUTION_ACTION}: the harness '
+        f're-pends task {record.task_id} unless a live claimant, its status or the '
+        're-block guard holds it; once pending, its dependency gate and the '
+        'delivered-check gate hold it behind its current dependencies.'
     )
