@@ -55,6 +55,24 @@ def _make_qdrant_mock(*, delete_error: Exception | None = None) -> AsyncMock:
     return client
 
 
+class _RawClientOpener:
+    """The ``open_qdrant`` run() is handed: each opening yields *client* and
+    records the config it was opened over."""
+
+    def __init__(self, client: AsyncMock) -> None:
+        self.client = client
+        self.opened: list[Any] = []
+
+    @asynccontextmanager
+    async def __call__(self, config: Any):
+        self.opened.append(config)
+        yield self.client
+
+
+def _opener(*, delete_error: Exception | None = None) -> _RawClientOpener:
+    return _RawClientOpener(_make_qdrant_mock(delete_error=delete_error))
+
+
 def _malformed_doubles(payload: dict | None) -> StoresDoubles:
     """One run's stores. Its Mem0 double's ``get_point_by_id`` returns
     *payload* (None is an absent record); the service double has no backend
@@ -295,22 +313,24 @@ class TestResolveExitCode:
 # ===========================================================================
 
 class TestRun:
-    """Tests for async run(args, stores, qdrant_client) -> dict.
+    """Tests for async run(args, stores, *, open_qdrant) -> dict.
 
     The payload is read through the stores' Mem0 backend; the raw client is
-    only the point delete's transport."""
+    only the point delete's transport, opened for that delete alone."""
 
     @pytest.mark.asyncio
     async def test_the_payload_is_read_through_the_stores_mem0_backend(self):
         doubles = _malformed_doubles(_MALFORMED)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
-        await _mod.run(_args('028edb1f', apply=False, project_id='reify'), doubles.stores, client)
+        await _mod.run(
+            _args('028edb1f', apply=False, project_id='reify'), doubles.stores, open_qdrant=opener,
+        )
 
         doubles.mem0.get_point_by_id.assert_awaited_once_with(
             '028edb1f', Scope(project_id='reify'),
         )
-        assert client.mock_calls == [], 'a read never touches the raw client'
+        assert opener.opened == [], 'a read never opens the raw client'
 
     @pytest.mark.asyncio
     async def test_the_collection_is_the_scopes_under_the_configured_prefix(self):
@@ -318,7 +338,7 @@ class TestRun:
         doubles.config.mem0.collection_prefix = 'legacy'
 
         report = await _mod.run(
-            _args(apply=False, project_id='reify'), doubles.stores, _make_qdrant_mock(),
+            _args(apply=False, project_id='reify'), doubles.stores, open_qdrant=_opener(),
         )
 
         assert report['collection'] == 'legacy_reify'
@@ -328,15 +348,15 @@ class TestRun:
         """(a) apply=False + malformed: report reflects the classification,
         dry_run True, deleted False, and delete is never awaited."""
         doubles = _malformed_doubles(_MALFORMED)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
-        report = await _mod.run(_args(apply=False), doubles.stores, client)
+        report = await _mod.run(_args(apply=False), doubles.stores, open_qdrant=opener)
 
         assert report['classification'] == 'malformed'
         assert report['dry_run'] is True
         assert report['deleted'] is False
         assert report['payload'] == _MALFORMED
-        client.delete.assert_not_awaited()
+        assert opener.opened == []
         assert _mod.resolve_exit_code(report) == 0
 
     @pytest.mark.asyncio
@@ -346,11 +366,12 @@ class TestRun:
         from qdrant_client.http import models as qmodels
 
         doubles = _malformed_doubles(_MALFORMED)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
-        report = await _mod.run(_args(apply=True), doubles.stores, client)
+        report = await _mod.run(_args(apply=True), doubles.stores, open_qdrant=opener)
 
-        client.delete.assert_awaited_once_with(
+        assert opener.opened == [doubles.config], 'the raw client is opened over the run config'
+        opener.client.delete.assert_awaited_once_with(
             collection_name=_COLLECTION,
             points_selector=qmodels.PointIdsList(points=['id1']),
         )
@@ -364,12 +385,12 @@ class TestRun:
         classification 'healthy', exit code 1 (loud refusal), and a WARNING
         is logged."""
         doubles = _malformed_doubles(_HEALTHY)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
         with caplog.at_level('WARNING'):
-            report = await _mod.run(_args(apply=True), doubles.stores, client)
+            report = await _mod.run(_args(apply=True), doubles.stores, open_qdrant=opener)
 
-        client.delete.assert_not_awaited()
+        assert opener.opened == [], 'a refused delete never opens the raw client'
         assert report['classification'] == 'healthy'
         assert report['deleted'] is False
         assert _mod.resolve_exit_code(report) == 1
@@ -382,11 +403,11 @@ class TestRun:
         """(d) apply=True + absent (get_point_by_id -> None): no delete
         attempted, classification 'absent', exit code 0 (idempotent success)."""
         doubles = _malformed_doubles(None)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
-        report = await _mod.run(_args('already-gone', apply=True), doubles.stores, client)
+        report = await _mod.run(_args('already-gone', apply=True), doubles.stores, open_qdrant=opener)
 
-        client.delete.assert_not_awaited()
+        assert opener.opened == [], 'nothing to delete, so the raw client is never opened'
         assert report['classification'] == 'absent'
         assert report['deleted'] is False
         assert report['payload'] is None
@@ -396,11 +417,11 @@ class TestRun:
     async def test_dry_run_healthy_no_delete(self):
         """(e) apply=False + healthy: no delete attempted, exit code 0."""
         doubles = _malformed_doubles(_HEALTHY)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
-        report = await _mod.run(_args(apply=False), doubles.stores, client)
+        report = await _mod.run(_args(apply=False), doubles.stores, open_qdrant=opener)
 
-        client.delete.assert_not_awaited()
+        assert opener.opened == []
         assert report['classification'] == 'healthy'
         assert report['deleted'] is False
         assert _mod.resolve_exit_code(report) == 0
@@ -418,7 +439,7 @@ class TestRunJournalsThePointDelete:
     async def test_an_applied_delete_journals_one_success_row(self):
         doubles = _malformed_doubles(_MALFORMED)
 
-        await _mod.run(_args('028edb1f', apply=True), doubles.stores, _make_qdrant_mock())
+        await _mod.run(_args('028edb1f', apply=True), doubles.stores, open_qdrant=_opener())
 
         rows = _journal_rows(doubles.write_journal)
         assert [
@@ -432,10 +453,10 @@ class TestRunJournalsThePointDelete:
     @pytest.mark.asyncio
     async def test_a_raising_delete_journals_one_failure_row_and_propagates(self):
         doubles = _malformed_doubles(_MALFORMED)
-        client = _make_qdrant_mock(delete_error=ConnectionError('qdrant unreachable'))
+        opener = _opener(delete_error=ConnectionError('qdrant unreachable'))
 
         with pytest.raises(ConnectionError, match='qdrant unreachable'):
-            await _mod.run(_args(apply=True), doubles.stores, client)
+            await _mod.run(_args(apply=True), doubles.stores, open_qdrant=opener)
 
         rows = _journal_rows(doubles.write_journal)
         assert [(row['operation'], row['success']) for row in rows] == [
@@ -452,12 +473,12 @@ class TestRunJournalsThePointDelete:
     async def test_a_run_that_deletes_nothing_journals_nothing(self, payload, apply):
         """Positive control: test_an_applied_delete_journals_one_success_row."""
         doubles = _malformed_doubles(payload)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
-        await _mod.run(_args(apply=apply), doubles.stores, client)
+        await _mod.run(_args(apply=apply), doubles.stores, open_qdrant=opener)
 
         assert _journal_rows(doubles.write_journal) == []
-        assert client.mock_calls == [], 'the raw client is never touched'
+        assert opener.opened == [], 'the raw client is never opened'
 
 
 # ===========================================================================
@@ -527,14 +548,14 @@ class TestRunApplyStoreMutationPreflight:
         """The whole point: refuse to start rather than half-complete."""
         deny(_mod, monkeypatch)
         doubles = _malformed_doubles(_MALFORMED)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
         with pytest.raises(
             StoreMutationUnavailable, match=SENTINEL
         ):
-            await _mod.run(_args(apply=True), doubles.stores, client)
+            await _mod.run(_args(apply=True), doubles.stores, open_qdrant=opener)
 
-        client.delete.assert_not_awaited()
+        assert opener.opened == [], 'a refused run never opens the raw client'
         assert _journal_rows(doubles.write_journal) == []
 
     @pytest.mark.asyncio
@@ -545,13 +566,13 @@ class TestRunApplyStoreMutationPreflight:
         round-trip to a store it was never going to be allowed to mutate."""
         deny(_mod, monkeypatch)
         doubles = _malformed_doubles(_MALFORMED)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
         with pytest.raises(StoreMutationUnavailable):
-            await _mod.run(_args(apply=True), doubles.stores, client)
+            await _mod.run(_args(apply=True), doubles.stores, open_qdrant=opener)
 
         doubles.mem0.get_point_by_id.assert_not_awaited()
-        client.delete.assert_not_awaited()
+        assert opener.opened == []
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_never_gated_on_write_capability(self, monkeypatch):
@@ -562,26 +583,26 @@ class TestRunApplyStoreMutationPreflight:
         """
         deny(_mod, monkeypatch)
         doubles = _malformed_doubles(_MALFORMED)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
-        report = await _mod.run(_args(apply=False), doubles.stores, client)
+        report = await _mod.run(_args(apply=False), doubles.stores, open_qdrant=opener)
 
         assert report['classification'] == 'malformed'
         assert report['dry_run'] is True
         assert report['deleted'] is False
         doubles.mem0.get_point_by_id.assert_awaited_once()
-        client.delete.assert_not_awaited()
+        assert opener.opened == []
         assert _mod.resolve_exit_code(report) == 0
 
     @pytest.mark.asyncio
     async def test_apply_is_unchanged_when_the_preflight_passes(self):
         """Happy path: a writable environment deletes exactly as before."""
         doubles = _malformed_doubles(_MALFORMED)
-        client = _make_qdrant_mock()
+        opener = _opener()
 
-        report = await _mod.run(_args(apply=True), doubles.stores, client)
+        report = await _mod.run(_args(apply=True), doubles.stores, open_qdrant=opener)
 
-        client.delete.assert_awaited_once()
+        opener.client.delete.assert_awaited_once()
         assert report['classification'] == 'malformed'
         assert report['dry_run'] is False
         assert report['deleted'] is True
@@ -598,7 +619,7 @@ class TestRunApplyStoreMutationPreflight:
         )
 
         await _mod.run(
-            _args(apply=True), _malformed_doubles(_MALFORMED).stores, _make_qdrant_mock(),
+            _args(apply=True), _malformed_doubles(_MALFORMED).stores, open_qdrant=_opener(),
         )
 
         assert len(calls) == 1, 'probed ONCE per run, not once per record'
@@ -615,11 +636,12 @@ class TestRunApplyStoreMutationPreflight:
         -- together with the guard site's own fail-closed diagnosis, which is
         all that distinguishes this exit 2 from a crashed cleanup in a journal.
 
-        Sync, not async: ``main`` calls ``asyncio.run`` itself. Its two
-        openers are patched on their home module, so no live store is built.
+        Sync, not async: ``main`` calls ``asyncio.run`` itself. The store
+        factory and the raw client's transport class are patched on their home
+        module, so no live store or client is built.
         """
         deny(_mod, monkeypatch)
-        doubles, client, _ = _patch_main_openers(
+        doubles, client_cls = _patch_main_openers(
             monkeypatch, make_fake_maintenance_stores, _MALFORMED,
         )
         monkeypatch.setattr(
@@ -639,20 +661,23 @@ class TestRunApplyStoreMutationPreflight:
             'the guard site must log the fail-closed diagnosis itself; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
-        client.delete.assert_not_awaited()
+        client_cls.assert_not_called()
         doubles.mem0.get_point_by_id.assert_not_awaited()
 
 
 # ===========================================================================
-# Tests: main() opens the stores and the raw client, and runs on them
+# Tests: main() opens the stores, and run() the raw client, over one config
 # ===========================================================================
 
 def _patch_main_openers(monkeypatch, make_fake_maintenance_stores, payload: dict | None):
-    """Patch main's two openers on their home module, and the config it builds.
+    """Patch the store factory and the raw client's transport class on their
+    home module, and the config main builds.
 
-    Returns ``(doubles, client, opened)``: the doubles behind the stores the
-    patched ``maintenance_stores`` yields, the raw client the patched
-    ``open_qdrant_client`` yields, and the configs that opener was entered with.
+    ``run`` reaches the real ``open_qdrant_client`` through its default, so
+    the client is replaced one layer down, where that opener builds it.
+    Returns ``(doubles, client_cls)``: the doubles behind the stores the
+    patched ``maintenance_stores`` yields, and the AsyncQdrantClient class
+    double, whose instance is the raw client.
     """
     from fused_memory.config import schema as _schema
 
@@ -661,27 +686,19 @@ def _patch_main_openers(monkeypatch, make_fake_maintenance_stores, payload: dict
         doubles.config, doubles.service, graphiti=doubles.graphiti, mem0=doubles.mem0,
         write_journal=doubles.write_journal,
     )
-    client = _make_qdrant_mock()
-    opened: list[Any] = []
-
-    @asynccontextmanager
-    async def fake_open_qdrant_client(config):
-        opened.append(config)
-        yield client
+    client_cls = MagicMock(name='AsyncQdrantClient', return_value=_make_qdrant_mock())
 
     monkeypatch.setattr(_schema, 'FusedMemoryConfig', lambda: doubles.config)
     monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake_stores)
-    monkeypatch.setattr(
-        'fused_memory.maintenance._utils.open_qdrant_client', fake_open_qdrant_client,
-    )
-    return doubles, client, opened
+    monkeypatch.setattr('fused_memory.maintenance._utils.AsyncQdrantClient', client_cls)
+    return doubles, client_cls
 
 
 class TestMainWiring:
     def test_an_applied_run_deletes_through_the_opened_client_and_journals_it(
         self, monkeypatch, capsys, make_fake_maintenance_stores,
     ):
-        doubles, client, opened = _patch_main_openers(
+        doubles, client_cls = _patch_main_openers(
             monkeypatch, make_fake_maintenance_stores, _MALFORMED,
         )
         monkeypatch.setattr(
@@ -692,11 +709,16 @@ class TestMainWiring:
         exit_code = _mod.main()
 
         assert exit_code == 0
-        assert opened == [doubles.config], 'the raw client is opened over the run config'
+        client_cls.assert_called_once()
+        assert client_cls.call_args.kwargs['url'] is doubles.config.mem0.qdrant_url, (
+            'the raw client is opened over the run config'
+        )
         doubles.mem0.get_point_by_id.assert_awaited_once_with(
             'id1', Scope(project_id='dark_factory'),
         )
+        client = client_cls.return_value
         client.delete.assert_awaited_once()
+        client.close.assert_awaited_once()
         assert [row['operation'] for row in _journal_rows(doubles.write_journal)] == [
             _POINT_DELETE_OPERATION,
         ]

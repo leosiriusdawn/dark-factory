@@ -74,15 +74,13 @@ import argparse
 import asyncio
 import json
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+from fused_memory.maintenance._utils import MaintenanceStores, open_qdrant_client
 from fused_memory.models.scope import Scope
 from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.utils.mem0_content_keys import mem0_payload_text
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
-
-if TYPE_CHECKING:
-    from fused_memory.maintenance._utils import MaintenanceStores
 
 logger = logging.getLogger('clear_malformed_empty_memory')
 
@@ -188,12 +186,19 @@ def resolve_exit_code(report: dict) -> int:
     return 0
 
 
-async def run(args: Any, stores: MaintenanceStores, qdrant_client: Any) -> dict:
+async def run(
+    args: Any,
+    stores: MaintenanceStores,
+    *,
+    open_qdrant=open_qdrant_client,
+) -> dict:
     """Read, classify, and (under --apply) delete the fingerprint-confirmed
     malformed record at args.memory_id in args.project_id's collection.
 
-    The payload is read through ``stores.mem0``; *qdrant_client* is the
-    transport of the point delete only.
+    The payload is read through ``stores.mem0``. The point delete goes through
+    the raw client *open_qdrant* opens over ``stores.config``, which is opened
+    only for that delete: a dry run, a refused run, or one that finds nothing
+    to delete never opens it.
 
     Dry-run (``args.apply`` falsy) performs ZERO mutations: the returned
     report is a preview only. Under ``--apply``:
@@ -233,16 +238,18 @@ async def run(args: Any, stores: MaintenanceStores, qdrant_client: Any) -> dict:
     # The extra_detail below is scoped to what THIS function controls -- no payload
     # retrieved, nothing mutated -- rather than claiming a doomed --apply costs
     # nothing: ``main`` has already opened the stores (constructing and
-    # initializing the MemoryService) and the raw Qdrant client before ``run``
-    # is entered. None of that mutates, so the narrower claim is the true one
-    # and is the one made.
+    # initializing the MemoryService) before ``run`` is entered. None of that
+    # mutates, so the narrower claim is the true one and is the one made. The
+    # raw Qdrant client is opened only after this guard, for the delete itself,
+    # so a refused run never opens it.
     if not dry_run:
         assert_store_mutation_allowed(
             operation='clear_malformed_empty_memory --apply',
             logger=logger,
             extra_detail=(
                 'it is not a process that may mutate the shared store. No payload '
-                'was retrieved and nothing was mutated.'
+                'was retrieved, nothing was mutated, and no Qdrant client was '
+                'opened.'
             ),
         )
 
@@ -253,12 +260,15 @@ async def run(args: Any, stores: MaintenanceStores, qdrant_client: Any) -> dict:
     deleted = False
 
     if args.apply and classification == 'malformed':
-        async with journaled_op(
-            stores.write_journal,
-            'clear_malformed_empty_memory_point_delete',
-            {'memory_id': args.memory_id, 'collection': collection_name},
-            source='maintenance',
-            project_id=args.project_id,
+        async with (
+            open_qdrant(stores.config) as qdrant_client,
+            journaled_op(
+                stores.write_journal,
+                'clear_malformed_empty_memory_point_delete',
+                {'memory_id': args.memory_id, 'collection': collection_name},
+                source='maintenance',
+                project_id=args.project_id,
+            ),
         ):
             await delete_point(qdrant_client, collection_name, args.memory_id)
         deleted = True
@@ -327,7 +337,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
-    """Parse CLI args, open the run's stores and raw Qdrant client, and run the cleanup."""
+    """Parse CLI args, open the run's stores, and run the cleanup."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(name)s %(levelname)s %(message)s',
@@ -341,14 +351,11 @@ def main() -> int:
 
     async def _run_live() -> dict:
         from fused_memory.config.schema import FusedMemoryConfig
-        from fused_memory.maintenance._utils import maintenance_stores, open_qdrant_client
+        from fused_memory.maintenance._utils import maintenance_stores
 
         config = FusedMemoryConfig()
-        async with (
-            maintenance_stores(config=config) as stores,
-            open_qdrant_client(config) as qdrant_client,
-        ):
-            return await run(args, stores, qdrant_client)
+        async with maintenance_stores(config=config) as stores:
+            return await run(args, stores)
 
     try:
         report = asyncio.run(_run_live())
