@@ -239,6 +239,7 @@ def _with_status(task_id: str, status: str) -> dict:
     return {**make_task(task_id), 'status': status}
 
 
+@pytest.mark.defect('review:5388:c57dbfb63c97')
 @pytest.mark.parametrize('status', ['blocked', 'in-progress'])
 @pytest.mark.parametrize('outcome', [WorkflowOutcome.BLOCKED, WorkflowOutcome.CANCELLED])
 @pytest.mark.asyncio

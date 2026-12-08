@@ -408,6 +408,7 @@ def _landing(task_id: str) -> dict[str, Any]:
     }
 
 
+@pytest.mark.defect('review:5388:c57dbfb63c97')
 @pytest.mark.asyncio
 class TestARunEndSettlesNothing:
     """A run that ends BLOCKED or CANCELLED is routinely re-dispatched and lands (PRD row 5)."""
