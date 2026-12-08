@@ -1189,6 +1189,16 @@ class DeliveredChecksConfig(BaseModel):
             'descriptor timeout_secs.'
         ),
     )
+    premise_recheck_after_days: int = Field(
+        default=14,
+        ge=1,
+        description=(
+            "Age in days past which a premise-carrying delivered check's "
+            'premise.as_of files one info escalation against the task that '
+            'declares it, asking for a recheck. Must be >= 1. Never changes a '
+            'verdict or a dispatch (docs/task-authoring.md §3.3).'
+        ),
+    )
 
 
 class SessionResumeConfig(BaseModel):
@@ -8051,6 +8061,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'delivered_checks.enabled',
         'delivered_checks.grace_cycles',
         'delivered_checks.check_timeout_secs',
+        # The premise-recheck warning threshold (task 4700): warn-only, same tier.
+        'delivered_checks.premise_recheck_after_days',
         # Escalation-revalidation terminal-subject category allowlist (task
         # 2724) — green-tier hot-reloadable via mcp__escalation__reload_config.
         # A frozenset[str] leaf: _iter_leaves yields it as an atomic set-valued
