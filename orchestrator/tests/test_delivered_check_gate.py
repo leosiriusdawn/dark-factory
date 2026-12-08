@@ -2071,6 +2071,18 @@ class TestDeliveredChecksConfig:
         assert 'delivered_checks.grace_cycles' in RELOADABLE_FIELDS
         assert 'delivered_checks.check_timeout_secs' in RELOADABLE_FIELDS
 
+    # --- task 4700 knob: premise_recheck_after_days ---
+
+    def test_default_premise_recheck_after_days_is_14(self):
+        assert DeliveredChecksConfig().premise_recheck_after_days == 14
+
+    def test_premise_recheck_after_days_rejects_zero(self):
+        with pytest.raises(ValidationError):
+            DeliveredChecksConfig(premise_recheck_after_days=0)
+
+    def test_premise_recheck_after_days_is_hot_reloadable(self):
+        assert 'delivered_checks.premise_recheck_after_days' in RELOADABLE_FIELDS
+
 
 # ---------------------------------------------------------------------------
 # TestDeliveredCheckGateEnabledSwitch (task 2583 — step-5 RED / step-6 GREEN)
