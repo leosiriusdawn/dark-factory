@@ -661,7 +661,7 @@ class TestRunApplyStoreMutationPreflight:
             'the guard site must log the fail-closed diagnosis itself; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
-        client_cls.assert_not_called()
+        assert client_cls.call_count == 0, 'the raw client is never opened'
         doubles.mem0.get_point_by_id.assert_not_awaited()
 
 
