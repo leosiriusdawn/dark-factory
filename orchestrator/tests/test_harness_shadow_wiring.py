@@ -5,8 +5,8 @@ Driven through the harness's lifecycle services and its slot path:
   gate before the merge worker, reconciles a previous run's held cells, and
   closes it on stop;
 - 'shadow-expire' expires overdue awaiting cells;
-- each slot hands the coordinator to its workflow and reports the task's
-  terminal outcome to it.
+- each slot hands the coordinator to its workflow, and a run's end, however
+  it ends, settles no cell: a landing or the task's cancellation does.
 
 The merge worker's sink is pinned in test_harness_shadow_merge_sink.py, the
 one file here that touches the merge lane.
@@ -35,7 +35,13 @@ from orchestrator.requeue_cause import RequeueCause
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.shadow_eval import ShadowCoordinator
-from orchestrator.shadow_types import CostBasis, PlanSource, ShadowCellState, ShadowShape
+from orchestrator.shadow_types import (
+    CostBasis,
+    PlanSource,
+    ReferenceKind,
+    ShadowCellState,
+    ShadowShape,
+)
 from orchestrator.shadow_wiring import SHADOW_EXPIRE_INTERVAL_SECS
 from orchestrator.slot_lease import SlotLease
 from orchestrator.verify_categories import FailureCategory
@@ -71,11 +77,14 @@ def _managed(harness: Harness, name: str) -> ManagedService:
     return service
 
 
-def _cell(index: int, *, state: ShadowCellState, run_id: str, opened_at: datetime) -> ShadowCell:
+def _cell(
+    index: int, *, state: ShadowCellState, run_id: str, opened_at: datetime,
+    task_id: str | None = None,
+) -> ShadowCell:
     return ShadowCell(
         cell_id=f'01JHARNESS{index:03d}',
         project_id=_PROJECT,
-        task_id=f'task-{index:03d}',
+        task_id=task_id or f'task-{index:03d}',
         shape=ShadowShape.IMPLEMENTER,
         candidate='claude-sonnet-max',
         incumbent='opus',
@@ -320,26 +329,20 @@ class TestSlotWiring:
             report = await harness._run_slot(_assignment(), _lease(harness))
         return coordinator, builds, report
 
-    async def test_the_workflow_gets_the_coordinator_which_hears_the_outcome(
-        self, run_harness, monkeypatch,
-    ):
+    async def test_the_workflow_gets_the_coordinator(self, run_harness, monkeypatch):
         coordinator, builds, report = await self._slot(
             run_harness, monkeypatch, AsyncMock(return_value=_done()),
         )
 
         assert builds.kwargs['shadow_coordinator'] is coordinator
         assert report is not None and report.outcome is WorkflowOutcome.DONE
-        coordinator.notify_production_terminal.assert_called_once_with(_TASK, WorkflowOutcome.DONE)
 
     async def test_a_hard_cancelled_slot_reports_cancelled(self, run_harness, monkeypatch):
-        coordinator, _builds, report = await self._slot(
+        _coordinator, _builds, report = await self._slot(
             run_harness, monkeypatch, AsyncMock(side_effect=asyncio.CancelledError()),
         )
 
         assert report is not None and report.outcome is WorkflowOutcome.CANCELLED
-        coordinator.notify_production_terminal.assert_called_once_with(
-            _TASK, WorkflowOutcome.CANCELLED,
-        )
 
     async def test_without_a_coordinator_the_workflow_gets_none(self, tmp_path):
         harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
@@ -349,3 +352,80 @@ class TestSlotWiring:
             await harness._run_slot(_assignment(), _lease(harness))
 
         assert builds.kwargs['shadow_coordinator'] is None
+
+
+_LANDED_SHA = 'b' * 40
+
+
+def _landing(task_id: str) -> dict[str, Any]:
+    return {
+        'request_id': f'req-{task_id}',
+        'task_id': task_id,
+        'branch': f'task/{task_id}',
+        'state': 'done',
+        'merge_sha': _LANDED_SHA,
+        'superseded_by': None,
+    }
+
+
+@pytest.mark.asyncio
+class TestARunEndSettlesNothing:
+    """A run that ends BLOCKED or CANCELLED is routinely re-dispatched and lands (PRD row 5)."""
+
+    async def _end_a_run(self, harness: Harness, run: AsyncMock) -> ShadowCell:
+        await _managed(harness, 'shadow-eval').start()
+        awaiting = _cell(4, state=ShadowCellState.AWAITING_REFERENCE, run_id=_RUN_ID,
+                         opened_at=datetime.now(UTC) - timedelta(minutes=30), task_id=_TASK)
+        _run_store(harness).insert_shadow_cell(awaiting)
+        builds = _WorkflowBuilds(run)
+        with builds.patching:
+            await harness._run_slot(_assignment(), _lease(harness))
+        await self._coordinator(harness).join()
+        return awaiting
+
+    @staticmethod
+    def _coordinator(harness: Harness) -> ShadowCoordinator:
+        coordinator = harness._shadow_coordinator
+        assert coordinator is not None
+        return coordinator
+
+    @staticmethod
+    def _row(harness: Harness, cell: ShadowCell) -> ShadowCell:
+        row = _run_store(harness).get_shadow_cell(cell.cell_id)
+        assert row is not None
+        return row
+
+    async def test_a_hard_cancelled_slot_leaves_the_cell_for_the_landing(self, run_harness):
+        cell = await self._end_a_run(
+            run_harness, AsyncMock(side_effect=asyncio.CancelledError()),
+        )
+
+        assert self._row(run_harness, cell).state is ShadowCellState.AWAITING_REFERENCE
+
+        coordinator = self._coordinator(run_harness)
+        coordinator.notify_merge_finalized(_landing(_TASK))
+        await coordinator.join()
+
+        row = self._row(run_harness, cell)
+        assert row.state is ShadowCellState.SETTLED
+        assert (row.reference_kind, row.reference_sha) == (ReferenceKind.LANDED, _LANDED_SHA)
+
+    async def test_a_drained_run_settles_nothing(self, run_harness):
+        drained = TerminalReport(
+            outcome=WorkflowOutcome.CANCELLED, reason='', phase=WorkflowState.EXECUTE, detail='',
+            category=None, hard_cancelled=True,
+        )
+
+        cell = await self._end_a_run(run_harness, AsyncMock(return_value=drained))
+
+        assert self._row(run_harness, cell).state is ShadowCellState.AWAITING_REFERENCE
+
+    async def test_a_blocked_run_settles_nothing(self, run_harness):
+        blocked = TerminalReport(
+            outcome=WorkflowOutcome.BLOCKED, reason='verify failed', phase=WorkflowState.BLOCKED,
+            detail='', category=None, blocked_from_phase=WorkflowState.VERIFY,
+        )
+
+        cell = await self._end_a_run(run_harness, AsyncMock(return_value=blocked))
+
+        assert self._row(run_harness, cell).state is ShadowCellState.AWAITING_REFERENCE

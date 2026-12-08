@@ -1,9 +1,9 @@
 """The coordinator's synchronous notify entry points and its phase-edge rule (task 5388).
 
 The workflow reports raw machine moves and the merge lane reports settled
-requests from synchronous code, so ``notify_transition``,
-``notify_merge_finalized`` and ``notify_production_terminal`` return at once
-and do their work in a trigger task the coordinator owns. Which moves are
+requests from synchronous code, so ``notify_transition`` and
+``notify_merge_finalized`` return at once and do their work in a trigger task
+the coordinator owns. Which moves are
 phase edges is the pure ``phase_edges`` rule; ``SHAPE_TRIGGERS`` still decides
 which edge opens which shape.
 
@@ -34,7 +34,7 @@ from orchestrator.event_store import EventType
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import CellRunOutcome, RunEnd, phase_edges, run_end_change
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape, ShadowStormCause
-from orchestrator.workflow_types import WorkflowOutcome, WorkflowState
+from orchestrator.workflow_types import WorkflowState
 
 _S = ShadowCellState
 _W = WorkflowState
@@ -172,16 +172,6 @@ class TestNotifiesSettle:
         assert cell.state is _S.SETTLED
         assert (cell.reference_kind, cell.reference_sha) == (ReferenceKind.LANDED, _SHA)
 
-    async def test_a_cancelled_production_settles_it_unreferenced(self, rig):
-        await _planning_done(rig)
-
-        rig.coordinator.notify_production_terminal(_TASK, WorkflowOutcome.CANCELLED)
-        await rig.coordinator.join()
-
-        [cell] = _cells(rig)
-        assert cell.state is _S.SETTLED
-        assert cell.reference_kind is ReferenceKind.NONE
-
 
 @pytest.mark.asyncio
 class TestNotifiesAreSynchronousAndSafe:
@@ -189,18 +179,16 @@ class TestNotifiesAreSynchronousAndSafe:
         returned = [
             rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.EXECUTE),
             rig.coordinator.notify_merge_finalized({'state': 'done'}),
-            rig.coordinator.notify_production_terminal(_TASK, WorkflowOutcome.DONE),
         ]
         await rig.coordinator.join()
 
-        assert returned == [None, None, None]
+        assert returned == [None, None]
 
     async def test_a_notify_after_close_has_begun_does_nothing(self, rig):
         await rig.coordinator.aclose()
 
         rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.EXECUTE)
         rig.coordinator.notify_merge_finalized({'task_id': _TASK, 'state': 'done', 'merge_sha': _SHA})
-        rig.coordinator.notify_production_terminal(_TASK, WorkflowOutcome.CANCELLED)
         await rig.coordinator.join()
 
         assert rig.reader.reads == []

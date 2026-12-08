@@ -57,7 +57,7 @@ from orchestrator.shadow_types import (
     ShadowCellState,
     ShadowShape,
 )
-from orchestrator.workflow_types import WorkflowOutcome, WorkflowState
+from orchestrator.workflow_types import WorkflowState
 
 _S = ShadowCellState
 
@@ -698,15 +698,21 @@ async def test_a_declined_leg_one_opens_no_leg_two_and_records_the_decline(tmp_p
     assert leg_one is not None
     assert leg_one.state is _S.AWAITING_REFERENCE
 
-    await rig.coordinator.on_production_terminal('5387', WorkflowOutcome.CANCELLED)
+    landed_sha = 'f' * 40
+    await rig.coordinator.on_merge_finalized(
+        {'task_id': '5387', 'request_id': 'req-5387', 'branch': 'task/5387',
+         'state': 'done', 'merge_sha': landed_sha},
+    )
 
     leg_one = rig.store.get_shadow_cell(leg_one_id)
     assert leg_one is not None
-    assert (leg_one.state, leg_one.reference_kind) == (_S.SETTLED, ReferenceKind.NONE)
+    assert (leg_one.state, leg_one.reference_kind, leg_one.reference_sha) == (
+        _S.SETTLED, ReferenceKind.LANDED, landed_sha,
+    )
     [request] = rig.runner.ran
     outcome = rig.runner.scripts[(ShadowShape.ARCHITECT, 'claude-sonnet-max')].outcome
     assert outcome is not None and outcome.metrics is not None
-    score = score_architect_cell(outcome.metrics, ShadowReference.none(), None)
+    score = score_architect_cell(outcome.metrics, ShadowReference.landed(landed_sha), None)
     assert score.terminal_kind == 'already_done'
     assert request.cell.cell_id == leg_one_id
 

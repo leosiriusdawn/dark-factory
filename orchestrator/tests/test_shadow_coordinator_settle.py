@@ -1,8 +1,9 @@
 """The coordinator's settle path (plans/live-shadow-eval-prd.md C2/C4, rows 4 and 5).
 
-A cell settles exactly once: on a landing, on a non-landing production
-terminal, or by a late-reference catch-up when its run completes after
-production's outcome is already recorded.
+A cell settles exactly once: on a landing, when its task's live record says
+cancelled, or by a late-reference catch-up when its run completes after either
+is already observable. A production run that ends blocked or cancelled settles
+nothing: such a task is routinely re-dispatched and lands.
 """
 
 from __future__ import annotations
@@ -27,7 +28,6 @@ from shared.cost_store import CostStore
 from orchestrator.event_store import EventType
 from orchestrator.harness import TaskReport
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
-from orchestrator.shadow_scoring import ShadowReference, score_implementer_cell
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
 from orchestrator.workflow_types import WorkflowOutcome, WorkflowState
 
@@ -160,47 +160,6 @@ async def test_a_malformed_payload_settles_nothing_and_never_raises(rig, payload
     assert row.state is _S.AWAITING_REFERENCE
 
 
-@pytest.mark.parametrize('outcome', [WorkflowOutcome.CANCELLED, WorkflowOutcome.BLOCKED])
-@pytest.mark.asyncio
-async def test_a_production_terminal_without_a_landing_settles_none(rig, outcome):
-    cell = await _awaiting_cell(rig)
-
-    settled = await rig.coordinator.on_production_terminal('5387', outcome)
-
-    assert settled == [cell.cell_id]
-    row = rig.store.get_shadow_cell(cell.cell_id)
-    assert row is not None
-    assert row.state is _S.SETTLED
-    assert (row.reference_kind, row.reference_sha) == (ReferenceKind.NONE, None)
-    assert row.settled_at == rig.clock.now()
-    metrics = rig.runner.default.metrics
-    assert metrics is not None
-    assert score_implementer_cell(metrics, ShadowReference.none()).composite_score is None
-    [event] = _settled_events(rig)
-    assert (event['data']['reference_kind'], event['data']['reference_sha']) == ('none', None)
-
-
-@pytest.mark.parametrize(
-    'outcome',
-    [
-        WorkflowOutcome.DONE,
-        WorkflowOutcome.REQUEUED,
-        WorkflowOutcome.SOFT_CANCELLED,
-        WorkflowOutcome.MERGE_DEFERRED,
-        WorkflowOutcome.ESCALATED,
-        WorkflowOutcome.PLANNED,
-    ],
-)
-@pytest.mark.asyncio
-async def test_other_production_outcomes_settle_nothing(rig, outcome):
-    cell = await _awaiting_cell(rig)
-
-    assert await rig.coordinator.on_production_terminal('5387', outcome) == []
-    row = rig.store.get_shadow_cell(cell.cell_id)
-    assert row is not None
-    assert row.state is _S.AWAITING_REFERENCE
-
-
 @pytest.mark.asyncio
 async def test_a_running_cell_is_never_settled(rig):
     release = asyncio.Event()
@@ -208,7 +167,6 @@ async def test_a_running_cell_is_never_settled(rig):
     [cell_id] = await rig.coordinator.on_phase(make_task('5387'), WorkflowState.PLAN, entering=False)
     await wait_responsive(rig.runner.run_started.wait(), label='the shadow implementer run starts')
 
-    assert await rig.coordinator.on_production_terminal('5387', WorkflowOutcome.CANCELLED) == []
     row = rig.store.get_shadow_cell(cell_id)
     assert row is not None
     assert row.state is _S.RUNNING
@@ -254,27 +212,62 @@ async def test_a_landing_recorded_while_the_cell_ran_settles_it_at_completion(ri
     assert len(_settled_events(rig)) == 1
 
 
-def _record_production_outcome(rig: CoordinatorRig, task_id: str, completed_at) -> None:
+def _record_production_outcome(
+    rig: CoordinatorRig, task_id: str, completed_at,
+    outcome: WorkflowOutcome = WorkflowOutcome.CANCELLED,
+) -> None:
     rig.store.start_run(RUN_ID, PROJECT_ID, START.isoformat())
     rig.store.save_task_result(
         RUN_ID,
         TaskReport(
             task_id=task_id,
             title='t',
-            outcome=WorkflowOutcome.CANCELLED,
+            outcome=outcome,
             completed_at=completed_at.isoformat(),
         ),
         PROJECT_ID,
     )
 
 
+def _with_status(task_id: str, status: str) -> dict:
+    return {**make_task(task_id), 'status': status}
+
+
+@pytest.mark.parametrize('status', ['blocked', 'in-progress'])
+@pytest.mark.parametrize('outcome', [WorkflowOutcome.BLOCKED, WorkflowOutcome.CANCELLED])
 @pytest.mark.asyncio
-async def test_a_terminal_recorded_while_the_cell_ran_settles_it_none_at_completion(rig):
+async def test_a_run_that_ended_while_the_cell_ran_leaves_it_for_the_landing(rig, outcome, status):
+    def end_production_run(request) -> None:
+        task_id = request.cell.task_id
+        _record_production_outcome(rig, task_id, START + timedelta(hours=1), outcome)
+        rig.reader.tasks[task_id] = _with_status(task_id, status)
+
     rig.runner.script(
-        ShadowShape.IMPLEMENTER, _CANDIDATE, outcome=completed(),
-        before_return=lambda request: _record_production_outcome(
-            rig, request.cell.task_id, START + timedelta(hours=1),
-        ),
+        ShadowShape.IMPLEMENTER, _CANDIDATE, outcome=completed(), before_return=end_production_run,
+    )
+
+    [cell_id] = await rig.coordinator.on_phase(make_task('5387'), WorkflowState.PLAN, entering=False)
+    await rig.coordinator.join()
+
+    row = rig.store.get_shadow_cell(cell_id)
+    assert row is not None
+    assert row.state is _S.AWAITING_REFERENCE
+
+    assert await rig.coordinator.on_merge_finalized(_merge_payload('5387', 'done')) == [cell_id]
+    row = rig.store.get_shadow_cell(cell_id)
+    assert row is not None
+    assert (row.state, row.reference_kind, row.reference_sha) == (
+        _S.SETTLED, ReferenceKind.LANDED, _SHA,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_task_cancelled_while_the_cell_ran_settles_it_none_at_completion(rig):
+    def cancel_the_task(request) -> None:
+        rig.reader.tasks[request.cell.task_id] = _with_status(request.cell.task_id, 'cancelled')
+
+    rig.runner.script(
+        ShadowShape.IMPLEMENTER, _CANDIDATE, outcome=completed(), before_return=cancel_the_task,
     )
 
     [cell_id] = await rig.coordinator.on_phase(make_task('5387'), WorkflowState.PLAN, entering=False)
@@ -302,7 +295,6 @@ async def test_settling_one_task_never_touches_another(rig):
     cell_u = await _awaiting_cell(rig, '5388')
 
     assert await rig.coordinator.on_merge_finalized(_merge_payload('5387', 'done')) == [cell_t.cell_id]
-    assert await rig.coordinator.on_production_terminal('5387', WorkflowOutcome.CANCELLED) == []
 
     row_u = rig.store.get_shadow_cell(cell_u.cell_id)
     assert row_u is not None
