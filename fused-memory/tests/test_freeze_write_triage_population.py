@@ -6,6 +6,7 @@ three reads the freeze makes (``mem0.scroll_all_by_metadata``, ``search`` and
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -61,19 +62,34 @@ class _Mem0:
 
 
 class _Store:
-    """The memory service the freeze reads through."""
+    """The memory service the freeze reads through. It carries no backend."""
 
-    def __init__(
-        self,
-        scrolled: dict[tuple[str, str], list[dict]] | None = None,
-        by_id: dict[tuple[str, str], dict] | None = None,
-    ) -> None:
-        self.mem0 = _Mem0(scrolled or {})
+    def __init__(self, by_id: dict[tuple[str, str], dict] | None = None) -> None:
         self._by_id = by_id or {}
         self.search = AsyncMock()
 
     async def get_memory_by_id(self, project_id: str, memory_id: str) -> dict | None:
         return self._by_id.get((project_id, memory_id))
+
+
+def _stores_over(service: _Store, mem0: _Mem0) -> Any:
+    """A MaintenanceStores pairing *service* with *mem0*; it reads no graph."""
+    from fused_memory.maintenance._utils import MaintenanceStores
+    from fused_memory.services.write_journal import WriteJournal
+
+    return MaintenanceStores(
+        config=types.SimpleNamespace(), service=service, graphiti=types.SimpleNamespace(),
+        mem0=mem0, write_journal=AsyncMock(spec=WriteJournal),
+    )
+
+
+def _population_stores(
+    scrolled: dict[tuple[str, str], list[dict]] | None = None,
+    by_id: dict[tuple[str, str], dict] | None = None,
+) -> Any:
+    """The stores the population read takes: *scrolled* rows on the Mem0
+    double, *by_id* behind the service double."""
+    return _stores_over(_Store(by_id=by_id), _Mem0(scrolled or {}))
 
 
 def _scrolled(memory_id: str, created_at: str | None, category: str) -> dict:
@@ -84,17 +100,17 @@ def _stored(memory_id: str, **metadata: Any) -> dict:
     return {'id': memory_id, 'content': f'content of {memory_id}', 'metadata': metadata}
 
 
-def _enumerate(store: _Store, projects=('dark_factory', 'reify')):
+def _enumerate(stores: Any, projects=('dark_factory', 'reify')):
     import asyncio
 
     return asyncio.run(_mod().enumerate_population(
-        store, projects=projects, since=SINCE, frozen_at=FROZEN_AT,
+        stores, projects=projects, since=SINCE, frozen_at=FROZEN_AT,
     ))
 
 
-def _one_project_store(rows: list[tuple[str, str | None, dict]]) -> _Store:
+def _one_project_store(rows: list[tuple[str, str | None, dict]]) -> Any:
     """``procedural_knowledge`` rows in dark_factory, each live with *metadata*."""
-    return _Store(
+    return _population_stores(
         scrolled={('dark_factory', 'procedural_knowledge'): [
             _scrolled(memory_id, created_at, 'procedural_knowledge')
             for memory_id, created_at, _ in rows
@@ -112,7 +128,7 @@ def _ids(writes: list[dict]) -> list[str]:
 
 class TestEnumeration:
     def test_every_project_scrolls_every_mem0_primary_category(self) -> None:
-        store = _Store()
+        store = _population_stores()
         _enumerate(store)
         assert store.mem0.calls == [
             (project, {'category': category})
@@ -146,7 +162,7 @@ class TestEnumeration:
         assert excluded['undated'] == 1
 
     def test_a_record_that_vanished_before_its_read_is_excluded_and_counted(self) -> None:
-        store = _Store(
+        store = _population_stores(
             scrolled={('reify', 'observations_and_summaries'): [
                 _scrolled('gone', '2026-09-30T10:00:00+00:00', 'observations_and_summaries'),
                 _scrolled('here', '2026-09-30T11:00:00+00:00', 'observations_and_summaries'),
@@ -191,7 +207,7 @@ class TestEnumeration:
         assert write['declares_attach_keys'] is declares_attach_keys(metadata)
 
     def test_each_write_carries_its_identity(self) -> None:
-        store = _Store(
+        store = _population_stores(
             scrolled={('reify', 'preferences_and_norms'): [
                 _scrolled('m', '2026-09-28T18:30:00-07:00', 'preferences_and_norms'),
             ]},
@@ -220,7 +236,7 @@ class TestEnumeration:
             (project, row['id']): _stored(row['id'])
             for (project, _), scrolled in rows.items() for row in scrolled
         }
-        writes, _ = _enumerate(_Store(scrolled=rows, by_id=by_id))
+        writes, _ = _enumerate(_population_stores(scrolled=rows, by_id=by_id))
         assert _ids(writes) == ['early', 'late', 'a-tie', 'b-tie', 'r1']
 
 
@@ -521,16 +537,18 @@ class TestFreezeSnapshot:
     def test_the_top_level_records_what_was_frozen_and_how(self) -> None:
         import asyncio
 
-        store = _searching_store(
-            {'content of m': [_row('x', 0.7)]},
-            by_id={('reify', 'm'): _stored('m')},
+        stores = _stores_over(
+            _searching_store(
+                {'content of m': [_row('x', 0.7)]},
+                by_id={('reify', 'm'): _stored('m')},
+            ),
+            _Mem0({('reify', 'procedural_knowledge'): [
+                _scrolled('m', '2026-09-30T10:00:00+00:00', 'procedural_knowledge'),
+                _scrolled('undated', None, 'procedural_knowledge'),
+            ]}),
         )
-        store.mem0 = _Mem0({('reify', 'procedural_knowledge'): [
-            _scrolled('m', '2026-09-30T10:00:00+00:00', 'procedural_knowledge'),
-            _scrolled('undated', None, 'procedural_knowledge'),
-        ]})
         snapshot = asyncio.run(_mod().freeze_snapshot(
-            store, projects=('reify',), since=SINCE, frozen_at=FROZEN_AT,
+            stores, projects=('reify',), since=SINCE, frozen_at=FROZEN_AT,
             k=K, t_high=T_HIGH, t_low=T_LOW,
         ))
         assert {key: snapshot[key] for key in (
@@ -593,3 +611,23 @@ class TestTheCommandLine:
         monkeypatch.setattr('fused_memory.services.memory_service.MemoryService', never_opened)
         with pytest.raises(FileExistsError, match='write-triage-population-'):
             _mod().main(['--out-root', str(tmp_path)])
+
+    def test_the_live_freeze_reads_through_stores_opened_read_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_config: Any,
+    ) -> None:
+        from fused_memory.maintenance._utils import ServiceOpen
+
+        stores = _population_stores()
+        opened: list[Any] = []
+
+        @contextlib.asynccontextmanager
+        async def opener(config_path=None, *, config=None, open_as=None, recon_ledger=None):
+            opened.append(open_as)
+            yield stores
+
+        monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', lambda: mock_config)
+        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', opener)
+
+        assert _mod().main(['--out-root', str(tmp_path), '--projects', 'reify']) == 0
+        assert opened == [ServiceOpen.READS]
+        assert stores.mem0.calls == [('reify', {'category': category}) for category in CATEGORIES]
