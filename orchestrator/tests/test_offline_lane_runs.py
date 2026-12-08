@@ -65,6 +65,9 @@ def test_command_cwd_accepts_a_worktree_reached_through_a_symlink(tmp_path: Path
 
 
 _PROVISION_LOGGER = 'orchestrator.offline_lane_runs'
+# Far above the suite's 420 s pytest timeout: where the bound is not under test, a hang is the pytest
+# timeout's to catch, never a cut-off by provision_worktree that would decide the verdict.
+_UNREACHED_BOUND_SECS = 3600.0
 
 
 def _provision_records(caplog: pytest.LogCaptureFixture, level: int) -> list[logging.LogRecord]:
@@ -75,7 +78,9 @@ def _provision_records(caplog: pytest.LogCaptureFixture, level: int) -> list[log
 async def test_provision_worktree_runs_the_command_through_the_shell_in_the_worktree_under_the_lane_env(
     tmp_path: Path,
 ):
-    provisioned = await provision_worktree(tmp_path, f'echo "${LANE_ROLE_VARIABLE}" > provisioned', 30.0)
+    command = f'echo "${LANE_ROLE_VARIABLE}" > provisioned'
+
+    provisioned = await provision_worktree(tmp_path, command, _UNREACHED_BOUND_SECS)
 
     assert provisioned is True
     assert (tmp_path / 'provisioned').read_text().strip() == OFFLINE_LANE_ROLE
@@ -83,7 +88,7 @@ async def test_provision_worktree_runs_the_command_through_the_shell_in_the_work
 
 @pytest.mark.asyncio
 async def test_provision_worktree_with_an_empty_command_runs_nothing(tmp_path: Path):
-    assert await provision_worktree(tmp_path, '', 30.0) is True
+    assert await provision_worktree(tmp_path, '', _UNREACHED_BOUND_SECS) is True
     assert list(tmp_path.iterdir()) == []
 
 
@@ -94,7 +99,7 @@ async def test_provision_worktree_reports_a_failing_command_with_its_exit_status
     caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
     command = 'echo jsdom-missing; exit 3'
 
-    assert await provision_worktree(tmp_path, command, 30.0) is False
+    assert await provision_worktree(tmp_path, command, _UNREACHED_BOUND_SECS) is False
 
     [warning] = _provision_records(caplog, logging.WARNING)
     message = warning.getMessage()
@@ -105,6 +110,7 @@ async def test_provision_worktree_reports_a_failing_command_with_its_exit_status
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+@pytest.mark.timing(reason='provision_worktree cuts off a command that outlives its bound')
 async def test_provision_worktree_cuts_off_a_command_that_outlives_its_bound(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ):
@@ -122,6 +128,6 @@ async def test_provision_worktree_that_cannot_start_returns_false_rather_than_ra
 ):
     caplog.set_level(logging.INFO, logger=_PROVISION_LOGGER)
 
-    assert await provision_worktree(tmp_path / 'missing', 'true', 30.0) is False
+    assert await provision_worktree(tmp_path / 'missing', 'true', _UNREACHED_BOUND_SECS) is False
 
     assert _provision_records(caplog, logging.ERROR)

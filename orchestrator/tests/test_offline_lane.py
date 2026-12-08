@@ -1922,3 +1922,37 @@ async def test_every_pass_runs_the_preprovision_command_in_its_reset_worktree_be
         await await_lane_passes(worker, 1)
 
     assert provisioned_at_leg == [True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_failed_provision_still_runs_every_leg_of_its_pass_in_order(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    """Fail-open at the worker: a provision command that exits non-zero is logged, and every leg of the
+    pass still runs, in order, in the tree that provision left behind."""
+    caplog.set_level(logging.WARNING, logger='orchestrator.offline_lane_runs')
+    wt_path = tmp_path / '_offline-deep'
+    wt_path.mkdir()
+    git_ops = MagicMock()
+    git_ops.get_main_sha = AsyncMock(return_value='HEAD1')
+    git_ops.reset_persistent_offline_deep_worktree = AsyncMock(return_value=wt_path)
+    config = _make_config(
+        tmp_path, offline_lane_legacy_numeric_enabled=False,
+        offline_lane_commands=[LaneCommand(name='q', command='pytest q'), LaneCommand(name='r', command='pytest r')],
+    )
+    config.verify_cold_preprovision_command = 'touch provisioned; exit 1'
+    legs_run: list[tuple[str, bool]] = []
+
+    async def _command_runner(cmd: LaneCommand, wt: Path, head: str) -> tuple[int, str]:
+        legs_run.append((f'{cmd.name}@{head}', (wt / 'provisioned').exists()))
+        return (0, '')
+
+    worker = _make_worker(tmp_path, git_ops=git_ops, config=config, command_runner=_command_runner)
+
+    await worker.on_post_merge('task-1', 'HEAD1', 'HEAD1')
+    await await_lane_passes(worker, 1)
+
+    assert legs_run == [('q@HEAD1', True), ('r@HEAD1', True)]
+    [failed] = [record for record in caplog.records if record.name == 'orchestrator.offline_lane_runs']
+    assert 'failed (exit 1)' in failed.getMessage()
