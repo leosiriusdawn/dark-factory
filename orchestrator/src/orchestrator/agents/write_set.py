@@ -408,11 +408,13 @@ _TOOL_CACHE_REDIRECTS: tuple[tuple[str, str], ...] = (
 
 def sandbox_tool_env(write_set: WriteSet) -> dict[str, str]:
     """The pure-cache env vars a sandboxed role gets, each redirected to a
-    subdir of contract row 2 (the lane ``.task-meta/<name>/``). PURE like
-    ``compute_write_set``: no mkdir, since row 2 exists from
-    ``TaskArtifacts.init`` and the tool creates its own cache dir beneath it.
-    Callers layer it UNDER every config env layer. Policy, including which vars
-    are deliberately absent and why: ``docs/sandbox-fleet-status.md`` §Tool
-    caches.
+    subdir of contract row 2b (the dispatch's task root, by default
+    ``.task-meta/task-<id>/``), which
+    ``orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc`` reclaims once
+    the task is terminal. PURE like ``compute_write_set``: no mkdir, since
+    row 2b exists from ``TaskArtifacts.init`` and the tool creates its own cache
+    dir beneath it. Callers layer it UNDER every config env layer. Policy,
+    including which vars are deliberately absent and why:
+    ``docs/sandbox-fleet-status.md`` §Tool caches.
     """
-    return {var: str(write_set.task_meta / subdir) for var, subdir in _TOOL_CACHE_REDIRECTS}
+    return {var: str(write_set.task_root / subdir) for var, subdir in _TOOL_CACHE_REDIRECTS}
