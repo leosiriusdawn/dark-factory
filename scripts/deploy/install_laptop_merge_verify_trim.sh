@@ -44,8 +44,11 @@ set -euo pipefail
 #      --check / --dry-run stops here and prints the plan.
 #   3. Copy the four files and the drop-in to the host (staging dir, then
 #      install; a differing installed unit or drop-in is backed up first).
-#   4. Repoint the crontab's gc-worktree-targets.sh line from the dirty
-#      checkout's copy to the installed one (crontab backed up first).
+#   4. Canonicalise the crontab: every non-comment line naming the checkout's
+#      gc-worktree-targets.sh or the installed copy runs exactly
+#      `REIFY_WORKTREE_BASE=<base> <lib>/gc-worktree-targets.sh`, keeping its
+#      schedule and redirection; with no such line, a default line is
+#      appended. Written only when it changed, after a backup.
 #   5. daemon-reload, enable --now the timer, confirm enabled + active.
 #   6. Run the service once in the foreground and require Result=success;
 #      print free space before and after and the service's journal tail.
@@ -174,11 +177,13 @@ tar -C "$REIFY_SOURCE_ROOT" -cf - "${DELIVERABLES[@]}" -C "$DROP_IN_ROOT" "deplo
 # ── 4-6. install, repoint cron, enable, run once ──────────────────────────
 # Single-quoted heredoc: expanded on the HOST. Positional args:
 #   $1 UNIT  $2 LIB_REL  $3 CRON_OLD  $4 BACKUP_LABEL  $5 TARGET_DIR  $6 DROP_IN
-printf -v remote_args '%q ' "$UNIT" "$LIB_REL" "$CRON_OLD" "$BACKUP_LABEL" "$TARGET_DIR" "$DROP_IN"
+#   $7 WORKTREE_BASE
+printf -v remote_args '%q ' "$UNIT" "$LIB_REL" "$CRON_OLD" "$BACKUP_LABEL" "$TARGET_DIR" "$DROP_IN" \
+    "$WORKTREE_BASE"
 $SSH "$SSH_HOST" "bash -s -- $remote_args" <<'APPLY_EOF' \
     || die "install on $SSH_HOST failed (see output above)"
 set -euo pipefail
-unit="$1"; lib="$HOME/$2"; cron_old="$3"; label="$4"; target="$5"; drop_in="$6"
+unit="$1"; lib="$HOME/$2"; cron_old="$3"; label="$4"; target="$5"; drop_in="$6"; base="$7"
 stage="$lib/.staging"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$unit_dir/$(dirname "$drop_in")"
@@ -195,18 +200,51 @@ rm -rf "$stage"
 echo "installed $unit.{service,timer} and $drop_in into $unit_dir and scripts into $lib"
 
 cron_new="$lib/gc-worktree-targets.sh"
+cron_cmd="REIFY_WORKTREE_BASE=$base $cron_new"
+default_line="0 */2 * * * $cron_cmd >> $lib/gc-worktree-targets.log 2>&1"
+env_word='REIFY_WORKTREE_BASE=[^[:space:]]+[[:space:]]+'
+
+# stdin: a crontab. stdout: the same crontab with every gc line running
+# exactly $cron_cmd, plus $default_line when it had no gc line.
+canonical_crontab() {
+    local line seen=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" =~ ^[[:space:]]*# ]] \
+                || [[ "$line" != *"$cron_old"* && "$line" != *"$cron_new"* ]]; then
+            printf '%s\n' "$line"
+            continue
+        fi
+        seen=1
+        while [[ "$line" =~ $env_word ]]; do
+            line="${line/"${BASH_REMATCH[0]}"/}"
+        done
+        line="${line//"$cron_old"/"$cron_new"}"
+        printf '%s\n' "${line//"$cron_new"/"$cron_cmd"}"
+    done
+    [ -n "$seen" ] || printf '%s\n' "$default_line"
+}
+
 current="$(crontab -l 2>/dev/null || true)"
-if [[ "$current" == *"$cron_old"* ]]; then
-    printf '%s\n' "$current" >"$lib/crontab.bak-$label"
-    while IFS= read -r line; do
-        printf '%s\n' "${line//"$cron_old"/"$cron_new"}"
-    done <<<"$current" | crontab -
-    [[ "$(crontab -l)" == *"$cron_new"* ]] || { echo "ERROR: crontab repoint did not take" >&2; exit 1; }
-    echo "crontab: gc-worktree-targets.sh now runs $cron_new (backup $lib/crontab.bak-$label)"
-elif [[ "$current" == *"$cron_new"* ]]; then
-    echo "crontab: already runs $cron_new (no-op)"
+if [ -n "$current" ]; then
+    canonical="$(canonical_crontab <<<"$current")"
 else
-    echo "crontab: no gc-worktree-targets.sh line to repoint"
+    canonical="$(canonical_crontab </dev/null)"
+fi
+if [ "$canonical" = "$current" ]; then
+    echo "crontab: already runs $cron_cmd (no-op)"
+else
+    backup_note=""
+    if [ -n "$current" ]; then
+        printf '%s\n' "$current" >"$lib/crontab.bak-$label"
+        backup_note=" (backup $lib/crontab.bak-$label)"
+    fi
+    printf '%s\n' "$canonical" | crontab -
+    [ "$(crontab -l)" = "$canonical" ] || { echo "ERROR: crontab update did not take" >&2; exit 1; }
+    if [ "$canonical" = "$default_line" ] || [ "$canonical" = "$current"$'\n'"$default_line" ]; then
+        echo "crontab: added $default_line$backup_note"
+    else
+        echo "crontab: gc-worktree-targets.sh now runs $cron_cmd$backup_note"
+    fi
 fi
 
 systemctl --user daemon-reload
