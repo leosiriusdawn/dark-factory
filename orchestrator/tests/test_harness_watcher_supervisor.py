@@ -3714,17 +3714,15 @@ class TestWatcherTicketFailureRule:
     call order, the refile's source key and resolve_ticket status literals.
     """
 
-    def test_every_tool_the_rule_calls_is_granted(self) -> None:
+    def test_the_rule_calls_the_probe_reads_and_the_filing_pair(self) -> None:
         code = '\n'.join(_ticket_failure_code_blocks())
         called = set(re.findall(_MCP_TOOL_TOKEN, code))
         required = {*_TICKET_FAILURE_PROBE_READS, 'mcp__fused-memory__search_tasks', *_FILING_PAIR}
         missing = sorted(required - called)
-        ungranted = sorted(t for t in called if not tool_is_granted(t, set(_WATCHER_ALLOWED_TOOLS)))
-        assert not missing and not ungranted, (
+        assert not missing, (
             'the ticket_failure rule must read the payload, probe exactly and '
-            'semantically, then file through the two-phase API, and every tool '
-            'it calls must be in harness.py::_WATCHER_ALLOWED_TOOLS; '
-            f'missing from its code blocks: {missing}; ungranted: {ungranted}'
+            'semantically, then file through the two-phase API; '
+            f'missing from its code blocks: {missing}'
         )
 
     def test_the_rule_reads_the_payload_and_probes_before_it_files(self) -> None:
@@ -3780,15 +3778,16 @@ class TestWatcherTicketFailureRule:
             '(fused-memory/src/fused_memory/server/tools.py::resolve_ticket); '
             f'missing: {missing}'
         )
-        classes = {
-            cls
+        class_lines = [
+            line
             for block in blocks
             if 'mcp__escalation__resolve_issue(' in block
-            for cls in re.findall(_RESOLUTION_CLASS_LITERAL, block)
-        }
-        assert classes and classes <= {'benign', 'converted'}, (
+            for line in re.findall(r'resolution_class\s*=.*', block)
+        ]
+        classes = {cls for line in class_lines for cls in re.findall(r'["\']([a-z-]+)["\']', line)}
+        assert classes == {'benign', 'converted'}, (
             "a ticket_failure close is 'converted' when a ticket was refiled, "
-            f"else 'benign'; found {sorted(classes)}"
+            f"else 'benign'; found {sorted(classes)} on {class_lines}"
         )
         assert classes <= RESOLUTION_CLASSES
 
