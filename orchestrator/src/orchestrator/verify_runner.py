@@ -856,7 +856,20 @@ class VerifyCancelledByDispatcher(asyncio.CancelledError):
     (task 13291). Like ConcurrentDispatchError, it is deliberately not a
     RunnerUnavailable, so no caller benches the host or re-runs the verify on
     another one; it propagates as the cancellation it is.
+
+    ``request_id`` names the cancelled dispatch and ``host`` the runner it ran
+    on, as the lane's ``merge_verify_cancelled`` row names it.  ``exit_code``
+    is the verify ssh's exit: None when the verify never started, 0 when it
+    answered a no-verdict summary.
     """
+
+    def __init__(
+        self, *args: object, request_id: str, host: str, exit_code: int | None,
+    ) -> None:
+        super().__init__(*args)
+        self.request_id = request_id
+        self.host = host
+        self.exit_code = exit_code
 
 
 # ---------------------------------------------------------------------------
@@ -2324,7 +2337,8 @@ class RemoteRunner:
                     if self._cancelled_by_this_dispatcher(request_id):
                         raise VerifyCancelledByDispatcher(
                             f'{self.name!r} returned no verdict after this dispatcher '
-                            f'cancelled request {request_id!r}: {outcome.result.summary}'
+                            f'cancelled request {request_id!r}: {outcome.result.summary}',
+                            request_id=request_id, host=self.name, exit_code=0,
                         )
                     raise self._no_verdict_unavailable(outcome, sha, archive)
                 return outcome
@@ -2343,7 +2357,8 @@ class RemoteRunner:
         if self._cancelled_by_this_dispatcher(request_id):
             raise VerifyCancelledByDispatcher(
                 f'request {request_id!r} was cancelled before its verify ssh to '
-                f'{self._ssh_host!r} started'
+                f'{self._ssh_host!r} started',
+                request_id=request_id, host=self.name, exit_code=None,
             )
         self._verify_started_request_id = request_id
         ssh_t0 = time.monotonic()
@@ -2381,7 +2396,8 @@ class RemoteRunner:
         if self._cancelled_by_this_dispatcher(request_id):
             return VerifyCancelledByDispatcher(
                 f'ssh {self._ssh_host} exited {rc} after this dispatcher cancelled '
-                f'request {request_id!r}: {elide_middle(stderr)}'
+                f'request {request_id!r}: {elide_middle(stderr)}',
+                request_id=request_id, host=self.name, exit_code=rc,
             )
         return RunnerUnavailable(
             f'ssh {self._ssh_host} exited {rc}: {stderr}', kind=classify_remote_exit(rc),
@@ -2631,8 +2647,8 @@ class RemoteRunner:
         cancel its local dispatch.  An OSError (host unreachable) returns a
         non-zero sentinel so the caller treats it as a cancel failure.
 
-        Either way, the dispatch it cancels ends in VerifyCancelledByDispatcher
-        unless a verdict still arrives, so a cancel never reads as a host outage.
+        Either way, the cancelled dispatch then ends as :meth:`_dispatch` says
+        for a request this method signalled.
         """
         request_id = self._inflight_request_id
         if request_id is None:

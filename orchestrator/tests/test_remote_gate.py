@@ -1375,36 +1375,6 @@ async def test_a_failed_verify_command_is_classed_by_its_exit(verify, kind):
     assert exc.kind == kind
 
 
-@pytest.mark.asyncio
-async def test_cancel_verify_runs_through_the_gate_binary():
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def held_verify() -> tuple[int, str, str]:
-        entered.set()
-        await release.wait()
-        return (137, '', 'Killed')
-
-    transport = _Scripted(verify=held_verify)
-    runner = _scripted_runner(transport, config_path='/etc/orch.yaml')
-    dispatch = asyncio.create_task(runner.run_merge_verify('mergesha', _spec()))
-    await entered.wait()
-
-    assert await runner.cancel_verify() == 0
-    release.set()
-    with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
-        await dispatch
-
-    [(_, cancel, _)] = [call for call in transport.calls if call[0] == 'cancel']
-    assert gate_argv_for(cancel[-1]) == [
-        'cancel-verify', '--request-id', 'rid', '--config', '/etc/orch.yaml',
-    ]
-    # Killed by this dispatcher's own cancel: a cancellation, never a host outage.
-    assert isinstance(excinfo.value, asyncio.CancelledError)
-    assert not isinstance(excinfo.value, RunnerUnavailable)
-    assert '137' in str(excinfo.value)
-    assert "'rid'" in str(excinfo.value)
-
-
 # What leo-laptop's host shim answers a cancel sent through a gate not yet built.
 _UNBUILT_GATE_CANCEL = (127, '', f'/usr/local/bin/orchestrator: line 50: {_GATE_BIN}: No such file or directory')
 
@@ -1471,6 +1441,9 @@ async def test_a_dispatch_cancelled_before_its_verify_ssh_never_starts_it(held_r
         await dispatch
 
     assert isinstance(excinfo.value, asyncio.CancelledError)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', None,
+    )
     assert 'verify' not in transport.roles()
     assert 'cancel' not in transport.roles()
 
@@ -1502,6 +1475,30 @@ def _killed_by_the_cancel(transport: _Scripted, verify: tuple[int, str, str]) ->
     return entered
 
 
+@pytest.mark.asyncio
+async def test_cancel_verify_runs_through_the_gate_binary():
+    transport = _Scripted()
+    entered = _killed_by_the_cancel(transport, (137, '', 'Killed'))
+    runner = _scripted_runner(transport, config_path='/etc/orch.yaml')
+    dispatch = asyncio.create_task(runner.run_merge_verify('mergesha', _spec()))
+    await entered.wait()
+
+    assert await runner.cancel_verify() == 0
+    with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
+        await dispatch
+
+    [(_, cancel, _)] = [call for call in transport.calls if call[0] == 'cancel']
+    assert gate_argv_for(cancel[-1]) == [
+        'cancel-verify', '--request-id', 'rid', '--config', '/etc/orch.yaml',
+    ]
+    # Killed by this dispatcher's own cancel: a cancellation, never a host outage.
+    assert isinstance(excinfo.value, asyncio.CancelledError)
+    assert not isinstance(excinfo.value, RunnerUnavailable)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', 137,
+    )
+
+
 async def _cancelled_mid_verify(verify: tuple[int, str, str]) -> VerifyResult:
     """Dispatch, cancel once the verify ssh has started, and await the dispatch."""
     transport = _Scripted()
@@ -1527,7 +1524,9 @@ async def test_a_no_verdict_after_this_dispatchers_cancel_is_its_cancellation():
         await _cancelled_mid_verify((0, result_to_json(_SIGNAL_KILLED), ''))
 
     assert not isinstance(excinfo.value, RunnerUnavailable)
-    assert SIGNAL_KILL_SUMMARY_MARKER in str(excinfo.value)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', 0,
+    )
 
 
 @pytest.mark.asyncio
