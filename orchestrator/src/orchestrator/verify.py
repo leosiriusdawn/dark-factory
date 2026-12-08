@@ -1235,18 +1235,20 @@ def _leg_aborted_without_verdict(tool: ToolKind, rc: int, output: str) -> bool:
 #      phrasing is absent — the in-progress ``<nodeid>`` line pytest-xdist
 #      prints immediately before reporting ``[gwN] node down: Not properly
 #      terminated`` for the worker that was running it.
-# The FAILED/ERROR summary-line patterns and the node-down-preceding pattern
-# are all line-anchored (``^``), like the _PYTEST_* patterns above, so they
-# don't false-match indented traceback prose. _XDIST_CRASH_NODEID_RE is the
-# one exception: the crash notice is not line-anchored (it can appear
-# mid-line), so it instead relies on its distinctive literal "crashed while
-# running" prefix to avoid false matches.
+# Every surface is line-anchored (``^``), like the _PYTEST_* patterns above,
+# so none false-matches indented traceback prose. The crash notice is
+# anchored on the longrepr of xdist's ``dsession.py::handle_crashitem``,
+# which pytest prints at column 0 of the test's FAILURES section. Its only
+# real mid-line copy, the short-summary suffix ``FAILED X - worker 'gwN'
+# crashed while running 'X'``, names the same node as its own FAILED line. A
+# nested run's notice quoted on a traceback ``E   `` line is therefore not a
+# surface (task 12697).
 # Every extracted id passes through ``strip_xdist_group_suffix``.
 _FAILED_LINE_NODEID_RE = re.compile(r'^FAILED\s+(\S+\.py::\S+)', re.MULTILINE)
 _ERROR_LINE_NODEID_RE = re.compile(r'^ERROR\s+(\S+\.py::\S+)', re.MULTILINE)
 _ERROR_LINE_FILE_RE = re.compile(r'^ERROR\s+(\S+\.py)(?:\s|$)', re.MULTILINE)
 _XDIST_CRASH_NODEID_RE = re.compile(
-    r"crashed while running '?([^'\s]+\.py::[^'\s]+)'?", re.MULTILINE,
+    r"^worker '?gw\d+'? crashed while running '?([^'\s]+\.py::[^'\s]+)'?", re.MULTILINE,
 )
 _XDIST_NODE_DOWN_PRECEDING_NODEID_RE = re.compile(
     r'^(\S+\.py::\S+?)\s*\n\[gw\d+\] node down: Not properly terminated',
