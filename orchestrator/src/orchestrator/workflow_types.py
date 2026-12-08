@@ -166,8 +166,15 @@ class TerminalReport:
     # transient_api_error_status``.
     # PRODUCERS — the phases that SET this on a REQUEUED report — are γ
     # (execute), ι (debugfix), η (review) and θ (planning and simple_task,
-    # task 3322). Every other construction site leaves it ``None``.
+    # task 3322). One BLOCKED report carries it too: an exhausted EXECUTE
+    # states its last failed implementer's status (task 5388), which no 4xx
+    # can turn into a requeue route. Every other construction site leaves it
+    # ``None``.
     api_error_status: int | None = None
+    # True only on the block that spent the cap-wait sanity bound
+    # (``AllAccountsCappedException``): the run waited out the account pool,
+    # so the block says nothing about the work (task 5388).
+    cap_patience_spent: bool = False
     # Task 6771: the structured cause of a REQUEUED exit, threaded
     # ``TerminalReport -> TaskReport -> Scheduler.record_requeue ->
     # RequeueRecord`` and onto the retry_cap_exhausted escalation's
