@@ -124,6 +124,23 @@ class TestResolveFindingTaskTargetMultiPartTaskId:
         assert resolve_finding_task_target(finding, 'dark_factory') == '4458'
 
 
+class TestResolveFindingTaskTargetNonIdValues:
+    """Only a str or an int names a task; any other value is never stringified into one."""
+
+    @pytest.mark.parametrize('task_id', [True, False, 4458.0, ['4458'], {'id': 4458}])
+    def test_a_bare_non_id_value_is_not_routed(self, task_id):
+        assert resolve_finding_task_target({'task_id': task_id}, 'dark_factory') is None
+
+    def test_a_non_id_citation_is_skipped_for_a_later_good_one(self):
+        finding = {
+            'cited_tasks': [
+                {'project_id': 'dark_factory', 'task_id': True},
+                _citation('dark_factory', '4458'),
+            ],
+        }
+        assert resolve_finding_task_target(finding, 'dark_factory') == '4458'
+
+
 class TestResolveFindingTaskTargetCitedTasksFallback:
     """The `cited_tasks` fallback, and the same-project guard on it."""
 
