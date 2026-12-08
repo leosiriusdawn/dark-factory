@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings
 
+from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.schema import (
     ConsolidationAutoConfig,
     CuratorConfig,
@@ -2739,6 +2740,44 @@ class TestProceduralTopicClusterTopicIdSlug:
         monkeypatch.setenv('CONFIG_PATH', str(config_file))
         clusters = FusedMemoryConfig().reconciliation.procedural_knowledge_topic_guard_clusters
         assert [c.topic_id for c in clusters] == ['eval-worktree-plan-tools-missing']
+
+
+class TestProceduralTopicClusterGateField:
+    """``gate``: the project-qualified gate task a cluster routes blocked writers to (task 5541)."""
+
+    GATED = {'topic_id': 't-a', 'phrases': ['a', 'b'], 'gate': {'project_id': 'dark_factory', 'task_id': 4242}}
+
+    def test_defaults_to_none(self):
+        assert ProceduralTopicCluster(topic_id='t-a', phrases=['a', 'b']).gate is None
+
+    def test_config_dict_shape_validates_to_a_qualified_ref(self):
+        cluster = ProceduralTopicCluster.model_validate(self.GATED)
+        assert isinstance(cluster.gate, QualifiedTaskRef)
+        assert cluster.gate.qualified_id == 'dark_factory:4242'
+
+    def test_persisted_json_round_trip(self):
+        cluster = ProceduralTopicCluster.model_validate(self.GATED)
+        restored = ProceduralTopicCluster.model_validate(json.loads(json.dumps(cluster.model_dump(mode='json'))))
+        assert restored == cluster
+
+    def test_row_persisted_before_the_field_existed_validates_with_no_gate(self):
+        cluster = ProceduralTopicCluster.model_validate({'topic_id': 't-a', 'phrases': ['a', 'b'], 'hint': 'h'})
+        assert cluster.gate is None
+
+    def test_root_config_loads_a_gated_cluster(self):
+        cfg = FusedMemoryConfig.model_validate(
+            {'reconciliation': {'procedural_knowledge_topic_guard_clusters': [self.GATED]}},
+        )
+        [cluster] = cfg.reconciliation.procedural_knowledge_topic_guard_clusters
+        assert cluster.gate == QualifiedTaskRef(project_id='dark_factory', task_id=4242)
+
+    def test_root_config_rejects_a_non_canonical_gate_project(self):
+        malformed = {**self.GATED, 'gate': {'project_id': 'dark-factory', 'task_id': 1}}
+        with pytest.raises(ValidationError) as excinfo:
+            FusedMemoryConfig.model_validate(
+                {'reconciliation': {'procedural_knowledge_topic_guard_clusters': [malformed]}},
+            )
+        assert 'dark-factory' in str(excinfo.value)
 
 
 def _seeded_cluster(topic_id: str) -> ProceduralTopicCluster:
