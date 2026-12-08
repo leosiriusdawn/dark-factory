@@ -831,7 +831,7 @@ _BACKGROUND_REAP_TOOLS = frozenset(
 
 # The three tools of the ``mcp__verdict-tools__`` server
 # (``orchestrator/src/orchestrator/mcp/verdict_tools.py::create_server``; prefix
-# registered at ``orchestrator/src/orchestrator/agents/roles.py:23``).  Calling
+# registered at ``orchestrator/src/orchestrator/agents/roles.py::_FAMILY_TOOL_PREFIXES``).  Calling
 # one writes the role's whole deliverable to ``verdicts/<role>.json``, so the
 # session is by construction not waiting on anything (task 3639).  The set is
 # explicit rather than a ``submit_*`` prefix rule: ``submit_task`` is called

@@ -23,17 +23,19 @@ def sha256_16(data: str) -> str:
 
     Canonical shape contract: every 16-char sha256-hex token in this module
     (``suggestion_hash``, ``review_suggestion_payload_hash``) is produced
-    through this helper.  Two fused-memory sites and one shared site use equivalent
+    through this helper.  Three fused-memory sites and one shared site use equivalent
     inline ``hashlib.sha256(...).hexdigest()[:16]`` expressions and share the
     same shape contract (stdlib-only — neither ``fused-memory`` nor ``shared``
     depends on ``orchestrator``, so routing through this helper is not
     possible without adding a new workspace dependency edge):
 
-    * ``fused_memory/src/fused_memory/middleware/curator_types.py::CandidateTask.payload_hash``
+    * ``fused-memory/src/fused_memory/middleware/curator_types.py::CandidateTask.payload_hash``
       — curator decision-cache key; combine-on-combine drift guard.
-    * ``fused_memory/src/fused_memory/middleware/candidate_key.py::compute_candidate_key``
+    * ``fused-memory/src/fused_memory/middleware/candidate_key.py::compute_candidate_key``
       — the task "sameness" key; ``TaskCurator._normalize_key`` delegates to it
       for the R3 pre-LLM short-circuit.
+    * ``fused-memory/src/fused_memory/middleware/followup_packing.py::_sha256_16``
+      — behind ``member_text_fp`` and ``pack_key``, the follow-up packing keys.
     * ``shared/src/shared/followup_items.py::_sha256_16`` — behind ``item_key``
       and the follow-up bundle's server-derived ``suggestion_hash``.
 

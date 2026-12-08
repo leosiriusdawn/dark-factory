@@ -20655,7 +20655,8 @@ class TaskWorkflow:
         covers the whole of "the steward is alive":
 
         - ``invocations`` increments after EVERY invocation returns
-          (steward.py:597) — one tick per completed
+          (``orchestrator/src/orchestrator/steward.py::TaskSteward._handle_escalation``)
+          — one tick per completed
           invocation, including each timeout-kill retry.  That is the "one more
           invocation ceiling legitimately consumed" event
           :meth:`_wait_for_resolution` needs in order to extend its idle window

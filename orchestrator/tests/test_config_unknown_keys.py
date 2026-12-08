@@ -26,6 +26,7 @@ from orchestrator.config import (
     ConfigKeyCensusConfig,
     ConfigUnknownKey,
     OrchestratorConfig,
+    apply_reload,
     census_config_keys,
     census_unknown_config_keys,
     config_unknown_keys_signature,
@@ -212,8 +213,6 @@ def test_a_stale_triage_knob_never_fails_a_load(tmp_path, monkeypatch):
 
 
 def test_a_stale_triage_knob_never_fails_a_reload(tmp_path, monkeypatch):
-    from orchestrator.config import apply_reload
-
     clean = _write_yaml(tmp_path, {'project_root': str(tmp_path)}, name='clean.yaml')
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(clean))
     live = load_config(clean)
