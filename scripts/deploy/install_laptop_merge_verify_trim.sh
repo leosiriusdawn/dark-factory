@@ -26,7 +26,8 @@ set -euo pipefail
 #       when it skips because a verify holds the lane lock
 #   deploy/systemd/reify-merge-verify-trim.timer
 # and with reify 11426: the service builds its lock and target paths from
-# ${REIFY_WORKTREE_BASE}, and gc-worktree-targets.sh reads REIFY_WORKTREE_BASE.
+# ${REIFY_WORKTREE_BASE}, and gc-worktree-targets.sh expands ${REIFY_WORKTREE_BASE
+# (a comment naming the variable is not a read).
 # The roster's worktree base reaches both through that variable: a drop-in,
 # reify-merge-verify-trim.service.d/worktree-base.conf, generated here, and the
 # gc cron line. The base is refused unless it matches SAFE_WORKTREE_BASE_RE: it
@@ -46,6 +47,8 @@ set -euo pipefail
 #   nothing, and exits 1 on any drift, so it fails before an install.
 #   3. Copy the four files and the drop-in to the host (staging dir, then
 #      install; a differing installed unit or drop-in is backed up first).
+#      The crontab is read before the install: a `crontab -l` failure other
+#      than "no crontab for <user>" aborts with nothing installed.
 #   4. Canonicalise the crontab: every non-comment line naming the checkout's
 #      gc-worktree-targets.sh or the installed copy runs exactly
 #      `REIFY_WORKTREE_BASE=<base> <lib>/gc-worktree-targets.sh`, keeping its
@@ -127,8 +130,8 @@ grep -qF "_merge-verify" "$REIFY_SOURCE_ROOT/$GC_SCRIPT" \
     || die "$GC_SCRIPT does not mention _merge-verify; it would still wipe the warm target"
 grep -qF '${REIFY_WORKTREE_BASE}' "$REIFY_SOURCE_ROOT/$SERVICE_SRC" \
     || die "$SERVICE_SRC does not build its paths from \${REIFY_WORKTREE_BASE} (reify 11426); the roster's worktree base would be ignored"
-grep -qF 'REIFY_WORKTREE_BASE' "$REIFY_SOURCE_ROOT/$GC_SCRIPT" \
-    || die "$GC_SCRIPT does not read REIFY_WORKTREE_BASE (reify 11426); the roster's worktree base would be ignored"
+grep -qF '${REIFY_WORKTREE_BASE' "$REIFY_SOURCE_ROOT/$GC_SCRIPT" \
+    || die "$GC_SCRIPT does not expand \${REIFY_WORKTREE_BASE (reify 11426); the roster's worktree base would be ignored"
 log "deliverables OK in $REIFY_SOURCE_ROOT"
 
 assignments="$("$PY" "$HELPER" resolve "$ROSTER_HOST" "$ROSTER_PROJECT")" \
@@ -178,28 +181,38 @@ fi
 
 sha256_of() { local line; line="$(sha256sum -- "$1")"; printf '%s' "${line%% *}"; }
 
+# One `<staged relpath>=<sha256>` word per artefact the host receives.
+expected_pairs=()
+for rel in "${DELIVERABLES[@]}"; do
+    expected_pairs+=("$rel=$(sha256_of "$REIFY_SOURCE_ROOT/$rel")")
+done
+expected_pairs+=("deploy/systemd/$DROP_IN=$(sha256_of "$DROP_IN_ROOT/deploy/systemd/$DROP_IN")")
+
 # ── 4-6 (apply) or the drift comparison (check), on the host ──────────────
 # Single-quoted heredoc: expanded on the HOST. Positional args:
 #   $1 MODE (check|apply)  $2 UNIT  $3 LIB_REL  $4 CRON_OLD  $5 WORKTREE_BASE
-#   $6 BACKUP_LABEL  $7 TARGET_DIR  $8 DROP_IN
-#   $9.. expected sha256: trim script, gc script, service, timer, drop-in
+#   $6 BACKUP_LABEL  $7 TARGET_DIR  $8.. expected_pairs
 printf -v remote_args '%q ' "$MODE" "$UNIT" "$LIB_REL" "$CRON_OLD" "$WORKTREE_BASE" \
-    "$BACKUP_LABEL" "$TARGET_DIR" "$DROP_IN" \
-    "$(sha256_of "$REIFY_SOURCE_ROOT/$TRIM_SCRIPT")" \
-    "$(sha256_of "$REIFY_SOURCE_ROOT/$GC_SCRIPT")" \
-    "$(sha256_of "$REIFY_SOURCE_ROOT/$SERVICE_SRC")" \
-    "$(sha256_of "$REIFY_SOURCE_ROOT/$TIMER_SRC")" \
-    "$(sha256_of "$DROP_IN_ROOT/deploy/systemd/$DROP_IN")"
+    "$BACKUP_LABEL" "$TARGET_DIR" "${expected_pairs[@]}"
 $SSH "$SSH_HOST" "bash -s -- $remote_args" <<'REMOTE_EOF' \
     || die "$MODE on $SSH_HOST failed (see output above)"
 set -euo pipefail
 mode="$1"; unit="$2"; lib="$HOME/$3"; cron_old="$4"; base="$5"; label="$6"; target="$7"
-drop_in="$8"; shift 8
+shift 7
 stage="$lib/.staging"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-scripts=("$lib/prune-unconsulted-target.sh" "$lib/gc-worktree-targets.sh")
-installed=("${scripts[@]}" "$unit_dir/$unit.service" "$unit_dir/$unit.timer" "$unit_dir/$drop_in")
-expected_sums=("$@")
+
+# Each artefact's install location follows from its staged relpath.
+staged=(); installed=(); expected_sums=(); scripts=()
+for pair in "$@"; do
+    rel="${pair%%=*}"
+    case "$rel" in
+        scripts/*) path="$lib/${rel#scripts/}"; scripts+=("$path") ;;
+        deploy/systemd/*) path="$unit_dir/${rel#deploy/systemd/}" ;;
+        *) echo "ERROR: no install location for $rel" >&2; exit 1 ;;
+    esac
+    staged+=("$rel"); installed+=("$path"); expected_sums+=("${pair#*=}")
+done
 
 cron_new="$lib/gc-worktree-targets.sh"
 cron_cmd="REIFY_WORKTREE_BASE=$base $cron_new"
@@ -265,19 +278,39 @@ if [ "$mode" = check ]; then
     exit 0
 fi
 
-mkdir -p "$unit_dir/$(dirname "$drop_in")"
-for f in "$unit.service" "$unit.timer" "$drop_in"; do
-    if [ -f "$unit_dir/$f" ] && ! cmp -s "$stage/deploy/systemd/$f" "$unit_dir/$f"; then
-        cp "$unit_dir/$f" "$lib/$(basename "$f").bak-$label"
+# Read before installing anything. Only "no crontab for <user>" means empty:
+# any other failure must not let the canonical write replace the whole crontab.
+crontab_err="$(mktemp)"
+crontab_rc=0
+current="$(crontab -l 2>"$crontab_err")" || crontab_rc=$?
+if [ "$crontab_rc" -ne 0 ]; then
+    if grep -q 'no crontab for' "$crontab_err"; then
+        current=""
+    else
+        cat "$crontab_err" >&2
+        rm -f "$crontab_err"
+        echo "ERROR: crontab -l failed (rc=$crontab_rc); nothing installed" >&2
+        exit 1
     fi
-    install -m 0644 "$stage/deploy/systemd/$f" "$unit_dir/$f"
-done
-install -m 0755 "$stage/scripts/prune-unconsulted-target.sh" "$lib/prune-unconsulted-target.sh"
-install -m 0755 "$stage/scripts/gc-worktree-targets.sh" "$lib/gc-worktree-targets.sh"
-rm -rf "$stage"
-echo "installed $unit.{service,timer} and $drop_in into $unit_dir and scripts into $lib"
+fi
+rm -f "$crontab_err"
 
-current="$(crontab -l 2>/dev/null || true)"
+for i in "${!staged[@]}"; do
+    src="$stage/${staged[$i]}"; dest="${installed[$i]}"
+    mkdir -p "$(dirname "$dest")"
+    case "${staged[$i]}" in
+        scripts/*) install -m 0755 "$src" "$dest" ;;
+        *)
+            if [ -f "$dest" ] && ! cmp -s "$src" "$dest"; then
+                cp "$dest" "$lib/$(basename "$dest").bak-$label"
+            fi
+            install -m 0644 "$src" "$dest"
+            ;;
+    esac
+done
+rm -rf "$stage"
+echo "installed ${installed[*]}"
+
 canonical="$(canonical_of "$current")"
 if [ "$canonical" = "$current" ]; then
     echo "crontab: already runs $cron_cmd (no-op)"

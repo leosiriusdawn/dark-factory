@@ -57,7 +57,8 @@ SHIMS = {
         'echo "$*" >>"$FAKE_STATE/systemctl.log"\n'
         'case "$*" in\n'
         '  "--user show-environment") [ -z "${FAKE_NO_BUS:-}" ] ;;\n'
-        '  "--user enable --now "*) touch "$FAKE_STATE/timer-enabled" ;;\n'
+        '  "--user enable --now "*) [ -n "${FAKE_ENABLE_NOOP:-}" ]'
+        ' || touch "$FAKE_STATE/timer-enabled" ;;\n'
         '  "--user is-enabled "*) [ -f "$FAKE_STATE/timer-enabled" ] && echo enabled'
         ' || { echo disabled; exit 1; } ;;\n'
         '  "--user is-active "*) [ -f "$FAKE_STATE/timer-enabled" ] && echo active'
@@ -69,10 +70,13 @@ SHIMS = {
     ),
     "crontab": (
         'if [ "$1" = "-l" ]; then\n'
+        '  [ -z "${FAKE_CRONTAB_LIST_FAIL:-}" ]'
+        ' || { echo "crontab: cannot open spool" >&2; exit 1; }\n'
         '  [ -f "$FAKE_STATE/crontab" ] || { echo "no crontab for leo" >&2; exit 1; }\n'
         '  cat "$FAKE_STATE/crontab"\n'
         'elif [ "$1" = "-" ]; then\n'
-        '  cat >"$FAKE_STATE/crontab"\n'
+        '  if [ -n "${FAKE_CRONTAB_WRITE_NOOP:-}" ]; then cat >/dev/null;'
+        ' else cat >"$FAKE_STATE/crontab"; fi\n'
         'fi\n'
     ),
     "findmnt": 'echo "${FAKE_MOUNT_OPTS:-rw,relatime}"\n',
@@ -257,6 +261,7 @@ def test_every_ssh_call_goes_to_the_roster_ssh_host(world):
 def test_a_host_or_project_missing_from_the_roster_refuses_before_ssh(world, env):
     result = run(world, **env)
     assert result.returncode == 1
+    assert "cannot resolve" in result.stderr
     assert ssh_hosts(world) == []
     assert_nothing_installed(world)
 
@@ -401,10 +406,11 @@ def _disable_timer(world):
 
 
 @pytest.mark.parametrize("mutate, names", [
-    (_change_source_trim, lambda w: str(lib(w) / "prune-unconsulted-target.sh")),
-    (_rewrite_drop_in, lambda w: str(drop_in(w))),
-    (_delete_gc_line, lambda w: "crontab"),
-    (_disable_timer, lambda w: f"{UNIT}.timer"),
+    (_change_source_trim,
+     lambda w: f"differs from what apply installs: {lib(w) / 'prune-unconsulted-target.sh'}"),
+    (_rewrite_drop_in, lambda w: f"differs from what apply installs: {drop_in(w)}"),
+    (_delete_gc_line, lambda w: "crontab: not in canonical form"),
+    (_disable_timer, lambda w: f"{UNIT}.timer is-enabled=disabled"),
 ])
 def test_check_reports_drift_after_apply(world, mutate, names):
     assert run(world).returncode == 0
@@ -447,6 +453,11 @@ def test_missing_deliverable_refuses_before_touching_the_host(world, rel):
      "REIFY_WORKTREE_BASE"),
     (lambda s: (s / "scripts/gc-worktree-targets.sh").write_text(
         "#!/usr/bin/env bash\nWORKTREE_DIR=$HOME/src/reify/.worktrees\n"
+        'case "$wt" in *_merge-verify*) continue ;; esac\n'),
+     "REIFY_WORKTREE_BASE"),
+    (lambda s: (s / "scripts/gc-worktree-targets.sh").write_text(
+        "#!/usr/bin/env bash\n#   REIFY_WORKTREE_BASE=DIR   sweep root\n"
+        "WORKTREE_DIR=$HOME/src/reify/.worktrees\n"
         'case "$wt" in *_merge-verify*) continue ;; esac\n'),
      "REIFY_WORKTREE_BASE"),
 ])
@@ -516,6 +527,32 @@ def test_failed_first_run_exits_non_zero(world, env):
     result = run(world, **env)
     assert result.returncode == 1
     assert "fake journal" in result.stderr
+
+
+@pytest.mark.parametrize("env, drift_line", [
+    ({"FAKE_ENABLE_NOOP": "1"}, f"{UNIT}.timer is-enabled"),
+    ({"FAKE_CRONTAB_WRITE_NOOP": "1"}, "crontab: not in canonical form"),
+])
+def test_apply_fails_when_drift_remains_after_enable(world, env, drift_line):
+    result = run(world, **env)
+
+    assert result.returncode == 1
+    assert drift_line in result.stderr
+    assert "still differs from the install after apply" in result.stderr
+    assert f"--user start {UNIT}.service" not in systemctl_calls(world)
+
+
+def test_a_failing_crontab_read_aborts_before_installing(world):
+    before = (world["state"] / "crontab").read_text()
+
+    result = run(world, FAKE_CRONTAB_LIST_FAIL="1")
+
+    assert result.returncode == 1
+    assert "cannot open spool" in result.stderr
+    assert "crontab -l failed" in result.stderr
+    assert (world["state"] / "crontab").read_text() == before
+    assert not (lib(world) / "crontab.bak-testlabel").exists()
+    assert_nothing_installed(world)
 
 
 def test_unexpected_argument_is_cli_misuse(world):
