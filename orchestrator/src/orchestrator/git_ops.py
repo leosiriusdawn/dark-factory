@@ -10692,22 +10692,30 @@ class GitOps:
         subprocess error (e.g. a vanished/non-git worktree), logs a warning
         and returns ``None``.
         """
+        return await self._rev_parse_tree('HEAD', worktree)
+
+    async def get_commit_tree_hash(self, commit: str) -> str | None:
+        """The committed tree of *commit*, resolved in project_root, which shares the object
+        store with every lane; ``None`` on any failure, like :meth:`get_head_tree_hash`."""
+        return await self._rev_parse_tree(commit, self.project_root)
+
+    async def _rev_parse_tree(self, rev: str, cwd: Path) -> str | None:
         try:
             rc, stdout, stderr = await _run(
-                ['git', 'rev-parse', 'HEAD^{tree}'],
-                cwd=worktree,
+                ['git', 'rev-parse', f'{rev}^{{tree}}'],
+                cwd=cwd,
             )
         except Exception as exc:
             logger.warning(
-                'get_head_tree_hash: git failed in %s: %s', worktree, exc
+                'rev-parse %s^{tree}: git failed in %s: %s', rev, cwd, exc
             )
             return None
         tree_hash = stdout.strip()
         if rc == 0 and tree_hash:
             return tree_hash
         logger.warning(
-            'get_head_tree_hash: unexpected rc=%s in %s: %s',
-            rc, worktree, stderr.strip(),
+            'rev-parse %s^{tree}: unexpected rc=%s in %s: %s',
+            rev, rc, cwd, stderr.strip(),
         )
         return None
 
