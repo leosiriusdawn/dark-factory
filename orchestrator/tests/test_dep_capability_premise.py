@@ -10,7 +10,7 @@ task store that records the reads the sweep asks for.
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from typing import Any
 
@@ -144,8 +144,7 @@ class TestJudgePremise:
             _record(), dependent=_dependent(5409), dep_status='done', dep_row=None,
         )
         assert isinstance(verdict, PremiseVerdict)
-        with pytest.raises(AttributeError):
-            verdict.state = PremiseState.INTACT  # type: ignore[misc]
+        pytest.raises(FrozenInstanceError, setattr, verdict, 'state', PremiseState.INTACT)
 
 
 class TestIsPremiseRecord:
