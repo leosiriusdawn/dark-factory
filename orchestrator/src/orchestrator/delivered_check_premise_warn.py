@@ -48,7 +48,7 @@ class _OverdueCheck:
 
 
 class PremiseRecheckWarner:
-    """Warns once per (task, check name, ``as_of``), across calls, restarts and resolution.
+    """Warns once per (task, check name, ``as_of``) while its record is in the queue or archive.
 
     ``_warned`` memoises the keys known to be filed and is pruned on every call
     to the keys overdue in that call, so it stays bounded. The keys it lacks

@@ -908,9 +908,18 @@ carry a premise, whatever its `expect`. An undated check never warns.
   category `risk_identified`) against the task that DECLARES the check, naming
   the check, the claim and its age. That role is not a mechanical one, so the
   info-L0 router hands the record to the curator rather than closing it. There
-  is at most one escalation per (task, check name, `as_of`): across ticks,
-  across orchestrator restarts, and after the record is resolved
+  is at most one escalation per (task, check name, `as_of`)
   (`orchestrator/src/orchestrator/delivered_check_premise_warn.py::PremiseRecheckWarner`).
+  That holds across ticks and orchestrator restarts, and after the record is
+  resolved, for as long as the record stays in the escalation archive: about
+  30 days (`escalation/src/escalation/archive.py::DEFAULT_RETENTION_DAYS`).
+  Once the archive has pruned it, a premise that is still overdue and was
+  never re-dated can warn again.
+  The sweep reads only a terminal producer that some pending task still
+  depends on, so a premise warns only while the gate is still evaluating its
+  check. Once every dependent has dispatched, the premise is never read again.
+  A premise on a `kind: manual` sidecar check is accepted, but a manual check
+  is never copied into `metadata.delivered_checks`, so it never warns.
   The check's verdict and its dependents' dispatch never change. Even a
   malformed stored premise is ignored for the verdict
   (`shared/src/shared/capability_manifest.py::DeliveredCheckMeta.predicate_of`).
@@ -918,7 +927,8 @@ carry a premise, whatever its `expect`. An undated check never warns.
 - **The remedy is the recheck.** Re-verify the stated claim, then re-date
   `as_of` on BOTH the sidecar and the task record. If the claim has rotted, fix
   or drop the check instead. Re-dating mints a new dedupe key, so the next lapse
-  warns again, while resolving the escalation without re-dating stays silent. On
+  warns again, while resolving the escalation without re-dating stays silent
+  until the archive prunes the record. On
   the task record, `update_task` takes the whole list: `delivered_checks` is one
   top-level key, and `metadata_mode='merge'` replaces it wholesale, so send
   every entry.

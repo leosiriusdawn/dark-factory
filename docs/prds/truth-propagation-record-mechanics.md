@@ -163,6 +163,13 @@ No intra-batch dependencies — four independent leaves.
    hot-reloadable; a premise is overdue iff its age exceeds it. The dedupe
    key is `(task_id, check name, premise.as_of)`, stored as the
    escalation's opaque `dedupe_fingerprint` and matched against the queue's
-   archive too, so a restart or a resolution never re-files and re-dating
-   `as_of` mints a new key. Authority:
+   archive too. A restart or a resolution therefore does not re-file while
+   the record stays in the archive (about 30 days,
+   `escalation/src/escalation/archive.py::DEFAULT_RETENTION_DAYS`). Once it
+   is pruned, a premise still overdue and never re-dated can warn again, at
+   most about once per retention window per key. Re-dating `as_of` mints a
+   new key. A premise is evaluated only while the gate still evaluates its
+   producer, that is, while some pending task depends on it, and a premise
+   on a `kind: manual` check never warns because a manual check is never
+   copied into metadata. Authority:
    `orchestrator/src/orchestrator/delivered_check_premise_warn.py::PremiseRecheckWarner`.
