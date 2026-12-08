@@ -3705,8 +3705,8 @@ def create_mcp_server(
         the content matches a
         known-contradictory topic cluster
         (error_type=ProceduralKnowledgeKnownTopicClusterWriteRejected) — do NOT
-        add another entry; follow the block's hint. The block carries a
-        structured, project-qualified `gate` only while that gate task is open;
+        add another entry; follow the block's hint, which routes you to the
+        block's project-qualified `gate` only while that gate task is open;
         and (2) a cosine near-duplicate guard when the content matches an
         existing entry at high similarity
         (error_type=ProceduralKnowledgeNearDuplicateWriteRejected). For either,
