@@ -5608,7 +5608,7 @@ class TestBriefingKnownGapsRefresh:
         )
 
         taskmaster.get_tasks.assert_not_awaited()
-        taskmaster.add_task.assert_not_called()
+        taskmaster.add_task.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_an_unavailable_injected_tree_does_not_suppress_the_dedup_fetch(
