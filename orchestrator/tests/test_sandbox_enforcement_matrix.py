@@ -54,7 +54,11 @@ from shared.sandbox.landlock import (
 from shared.sandbox.landlock import build_landlock_command, is_landlock_available
 from shared.testing_own_time import run_on_own_time
 
-from orchestrator.agents.write_set import compute_write_set, ensure_sandbox_dirs
+from orchestrator.agents.write_set import (
+    compute_write_set,
+    ensure_sandbox_dirs,
+    sandbox_tool_env,
+)
 from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
 from orchestrator.mcp import markup_journal, plan_tools
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
@@ -256,6 +260,7 @@ class _Scaffold:
     uv_data: Path
     tree_sitter_cache: Path
     cache_sibling: Path
+    home_npm: Path
     claude_fleet: Path
     settings_json: Path
 
@@ -271,7 +276,8 @@ def _run_sandboxed(
     must-pre-exist carve-outs OUTSIDE the sandbox via the real
     ``ensure_sandbox_dirs()``, feed its ``writable_paths()`` into
     ``build_landlock_command()`` as ``writable_extras`` (never a hand-rolled
-    path list — INV-5), and run with ``HOME`` redirected to the scaffold's
+    path list — INV-5), and run with the real ``sandbox_tool_env()`` cache
+    redirects overlaid on the env and ``HOME`` redirected to the scaffold's
     hermetic fake home.
     """
     write_set = compute_write_set(
@@ -286,7 +292,7 @@ def _run_sandboxed(
     return subprocess.run(
         cmd,
         cwd=str(cwd or scaffold.worktree),
-        env={**os.environ, 'HOME': str(scaffold.home)},
+        env={**os.environ, **sandbox_tool_env(write_set), 'HOME': str(scaffold.home)},
         capture_output=True,
         text=True,
         timeout=_RUN_TIMEOUT,
@@ -452,6 +458,9 @@ def landlock_matrix_scaffold():
         cache_sibling = home / '.cache' / 'other-tool'
         cache_sibling.mkdir(parents=True)
         claude_fleet = home / '.claude' / 'fleet'
+        # Row 08c: ~/.npm exists, so its denied half is a true EACCES.
+        home_npm = home / '.npm'
+        home_npm.mkdir()
 
         # Row 9: ~/.claude/settings.json is a file directly under ~/.claude/
         # (NOT under the fleet/ carve-out), so it is outside the write set —
@@ -487,7 +496,7 @@ def landlock_matrix_scaffold():
             plan_symlink=plan_symlink, plan_target=plan_target,
             uv_cache=uv_cache, uv_data=uv_data,
             tree_sitter_cache=tree_sitter_cache, cache_sibling=cache_sibling,
-            claude_fleet=claude_fleet, settings_json=settings_json,
+            home_npm=home_npm, claude_fleet=claude_fleet, settings_json=settings_json,
         )
     finally:
         shutil.rmtree(base, ignore_errors=True)
@@ -726,6 +735,37 @@ class TestSandboxEnforcementMatrix:
         # not silently hand sandboxed roles every other tool cache.
         assert 'sibling_denied' in result.stdout, result.stdout
         assert not sibling_marker.exists()
+
+    def test_row08c_npm_cache_redirect_writable_home_npm_ro(
+        self, landlock_matrix_scaffold,
+    ):
+        # Task 4840: an extension of the uv/tree-sitter cache group, like 08b.
+        # npm's cache is redirected (sandbox_tool_env) under the lane
+        # .task-meta/<name>/ rather than granted at ~/.npm. The tool must be
+        # able to create its own cache root there from inside the sandbox,
+        # while ~/.npm stays read-only.
+        scaffold = landlock_matrix_scaffold
+        redirect_root = scaffold.task_meta / 'npm-cache'
+        assert not redirect_root.exists()
+
+        probe = uuid.uuid4().hex
+        home_npm_marker = scaffold.home_npm / probe
+        inner = [
+            '/bin/sh', '-c',
+            (
+                f'(mkdir -p "$npm_config_cache" && touch "$npm_config_cache/{probe}" '
+                '&& echo redirect_ok || echo redirect_denied) && '
+                f'(touch "$HOME/.npm/{probe}" 2>/dev/null && echo home_npm_ok || echo home_npm_denied) && '
+                'echo end'
+            ),
+        ]
+        result = _run_sandboxed(scaffold, inner)
+        assert result.returncode == 0, result.stderr
+        assert 'end' in result.stdout
+        assert 'redirect_ok' in result.stdout, result.stdout
+        assert (redirect_root / probe).exists()
+        assert 'home_npm_denied' in result.stdout, result.stdout
+        assert not home_npm_marker.exists()
 
     # -- Group 5: ~/.claude narrowing (rows 9/10) -------------------------
 
