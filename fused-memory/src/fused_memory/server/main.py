@@ -39,7 +39,7 @@ from fused_memory.embedder.endpoint_probe import (  # noqa: E402  # debt: task 1
 from fused_memory.models.invocation_ledger import (  # noqa: E402  # debt: task 10130
     invocations_ledger_path,
 )
-from fused_memory.recon_state.audit_trail_rotation import (  # noqa: E402
+from fused_memory.recon_state.audit_trail_rotation import (  # noqa: E402  # debt: task 10130
     memory_service_archive,
 )
 from fused_memory.reconciliation.consolidation_gate import (  # noqa: E402
