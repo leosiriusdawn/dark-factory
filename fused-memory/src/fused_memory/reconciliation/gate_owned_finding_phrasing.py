@@ -58,6 +58,7 @@ from collections.abc import Iterable
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
 )
+from fused_memory.reconciliation.flag_identity import parse_flag_subject
 from fused_memory.reconciliation.task_metadata_selection import select_task_ids_by_metadata
 
 #: Leading marker of :data:`CANONICAL_HUMAN_GATE_ACTION`, and the short
@@ -256,9 +257,12 @@ def stamp_curator_gate_sweep_provenance(flags):
 def _flag_cited_task_ids(flag, project_id=None):
     """Return the set of str task ids *flag* cites, from both id channels.
 
-    Reads the top-level ``task_id`` — split on ``','`` and stripped, because
-    ``FINDING_ITEM_SCHEMA`` documents a comma-joined multi-id shape — plus
-    every ``cited_tasks[i]['task_id']``.  ``cited_tasks`` is the AUTHORITATIVE
+    Reads the top-level ``task_id`` plus every ``cited_tasks[i]['task_id']``,
+    each parsed with
+    ``fused_memory/reconciliation/flag_identity.py::parse_flag_subject`` into
+    its components, because ``FINDING_ITEM_SCHEMA`` documents a comma-joined
+    multi-id shape; a composite citation therefore matches a gate id in
+    either component.  ``cited_tasks`` is the AUTHORITATIVE
     dedup key per that schema, and a finding may carry its task ONLY there (the
     shape observed in autopilot_video run 8b2d3371), so reading ``task_id``
     alone would miss the very population this module exists for.
@@ -275,19 +279,13 @@ def _flag_cited_task_ids(flag, project_id=None):
     which carries no project at all and so remains the one residual ambiguity.
     Omitting *project_id* keeps the unscoped behaviour.
 
-    None and blank ids contribute nothing.  Malformed shapes (a non-list
+    A value with no components (None, blank, or anything but a ``str`` or
+    ``int``) contributes nothing.  Malformed shapes (a non-list
     ``cited_tasks``, a non-dict entry) are skipped rather than raised on.
 
     Pure: no I/O, no side effects.
     """
-    ids = set()
-
-    raw_tid = flag.get('task_id')
-    if raw_tid is not None:
-        for part in str(raw_tid).split(','):
-            part = part.strip()
-            if part:
-                ids.add(part)
+    ids = set(parse_flag_subject(flag.get('task_id')).components)
 
     local_project = None if project_id is None else str(project_id)
     cited = flag.get('cited_tasks')
@@ -302,12 +300,7 @@ def _flag_cited_task_ids(flag, project_id=None):
                 and str(entry_project) != local_project
             ):
                 continue
-            raw = entry.get('task_id')
-            if raw is None:
-                continue
-            cited_id = str(raw).strip()
-            if cited_id:
-                ids.add(cited_id)
+            ids.update(parse_flag_subject(entry.get('task_id')).components)
 
     return ids
 
