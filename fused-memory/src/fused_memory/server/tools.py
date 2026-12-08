@@ -300,6 +300,8 @@ from fused_memory.services.read_telemetry import (
     fallback_search_summary,
     summarize_search_query,
     summarize_search_results,
+    summarize_task_search,
+    task_search_params,
 )
 from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
 from fused_memory.services.supersession_mark import mark_superseded
@@ -10633,10 +10635,7 @@ def create_mcp_server(
         score_threshold: float,
         similar_to: str | int | None,
     ) -> dict[str, Any]:
-        """search_tasks' validation, then its dispatch to the interceptor."""
-        _normalized = _normalize_project_root(project_root)
-        if isinstance(_normalized, dict):
-            return _normalized
+        """search_tasks' validation, then its dispatch to the interceptor; *project_root* is normalised."""
         if (query is None) == (similar_to is None):
             return {
                 'error': 'give exactly one of query and similar_to',
@@ -10654,11 +10653,11 @@ def create_mcp_server(
         limit = min(limit, 100)
         if similar_to is not None:
             return await task_interceptor.similar_tasks(
-                _normalized, str(similar_to), limit=limit, score_threshold=score_threshold,
+                project_root, str(similar_to), limit=limit, score_threshold=score_threshold,
             )
         assert query is not None
         return await task_interceptor.search_tasks(
-            project_root=_normalized,
+            project_root=project_root,
             query=query,
             limit=limit,
             score_threshold=score_threshold,
@@ -10718,7 +10717,29 @@ def create_mcp_server(
             caller_agent_id: Who is ASKING — recorded in the journal, never used to filter
             caller_task_id: Which task is asking — recorded in the journal, never used to filter
         """
-        return await _search_tasks_reply(project_root, query, limit, score_threshold, similar_to)
+        params = task_search_params(
+            query=query, similar_to=similar_to, limit=limit, score_threshold=score_threshold,
+            caller_agent_id=caller_agent_id, caller_task_id=caller_task_id,
+        )
+        agent_id, session_id = _resolve_identity(None, None, ctx)
+        normalized = _normalize_project_root(project_root)
+        project_id = None if isinstance(normalized, dict) else resolve_project_id(normalized)
+        try:
+            reply = normalized if isinstance(normalized, dict) else await _search_tasks_reply(
+                normalized, query, limit, score_threshold, similar_to,
+            )
+        except Exception as e:
+            await _log_read(
+                operation='search_tasks', project_id=project_id, agent_id=agent_id,
+                session_id=session_id, params=params, success=False, error=str(e),
+            )
+            raise
+        await _log_read(
+            operation='search_tasks', project_id=project_id, agent_id=agent_id,
+            session_id=session_id, params=params, result_summary=summarize_task_search(reply),
+            success='error' not in reply, error=reply.get('error'),
+        )
+        return reply
 
     @mcp.tool()
     @mcp_tool_errors()
