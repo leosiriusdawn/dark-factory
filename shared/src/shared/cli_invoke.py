@@ -829,8 +829,8 @@ _BACKGROUND_REAP_TOOLS = frozenset(
     {'BashOutput', 'KillShell', 'KillBash', 'TaskOutput', 'TaskStop'}
 )
 
-# The four tools of the ``mcp__verdict-tools__`` server
-# (``orchestrator/src/orchestrator/mcp/verdict_tools.py:175-233``; prefix
+# The three tools of the ``mcp__verdict-tools__`` server
+# (``orchestrator/src/orchestrator/mcp/verdict_tools.py::create_server``; prefix
 # registered at ``orchestrator/src/orchestrator/agents/roles.py:23``).  Calling
 # one writes the role's whole deliverable to ``verdicts/<role>.json``, so the
 # session is by construction not waiting on anything (task 3639).  The set is
@@ -840,7 +840,7 @@ _BACKGROUND_REAP_TOOLS = frozenset(
 # ``confirm_plan`` is excluded on the same reasoning.
 _TERMINAL_SUBMISSION_TOOLS = frozenset({
     'submit_review_verdict', 'submit_completion_verdict',
-    'submit_triage', 'submit_merge_disposition',
+    'submit_merge_disposition',
 })
 
 

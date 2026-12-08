@@ -1,7 +1,7 @@
 """Verdict-tools MCP server -- stdio tool server for verdict-artifact writes.
 
 Spawned per-agent invocation by the orchestrator (mirrors plan_tools.py).
-A role-specific agent (reviewer/judge/triage/merger) submits its structured
+A role-specific agent (reviewer/judge/merger) submits its structured
 verdict via the single tool registered for its ``--verdict-role``. The tool
 writes a schema-versioned envelope to ``verdicts/<role>.json`` under the
 task's ``TaskArtifacts`` root — the role-derived filename is authoritative
@@ -87,7 +87,7 @@ def _envelope(role: str, session_id: str, payload: dict) -> dict:
 # reviewer==role identity check, the verdict enum, the note_dispositions
 # and defect_rulings shapes below, and each issue's severity, kind and other fields checked
 # against the contract in orchestrator/review_issue_contract.py) — the
-# other three payloads (completion/triage/merge) have no enum-like fields
+# other two payloads (completion/merge) have no enum-like fields
 # today, so they write whatever they receive. Booleans and lists are still
 # type-checked at the pydantic MCP tool boundary in create_server(). Add
 # parallel validation here if any of those payloads gain a constrained
@@ -100,7 +100,7 @@ def _write_and_ack(
 ) -> dict[str, Any]:
     """Envelope *payload*, write it to ``verdicts/<role>.json``, and return
     the ``{'status': 'ok', 'role': role}`` acknowledgement shared by all
-    four ``_submit_*`` functions below.
+    three ``_submit_*`` functions below.
     """
     artifacts.write_verdict(role, _envelope(role, session_id, payload))
     return {'status': 'ok', 'role': role}
@@ -221,22 +221,6 @@ def _submit_completion_verdict(
     return _write_and_ack(artifacts, role, session_id, payload)
 
 
-def _submit_triage(
-    artifacts: TaskArtifacts,
-    role: str,
-    session_id: str,
-    accepted: list[dict],
-    skipped: list[dict],
-    proposed_task_groups: list[dict],
-) -> dict[str, Any]:
-    payload = {
-        'accepted': accepted,
-        'skipped': skipped,
-        'proposed_task_groups': proposed_task_groups,
-    }
-    return _write_and_ack(artifacts, role, session_id, payload)
-
-
 def _submit_merge_disposition(
     artifacts: TaskArtifacts,
     role: str,
@@ -259,7 +243,7 @@ def _submit_merge_disposition(
 # treated as a reviewer-panel member's name (defined in roles.py, task β) —
 # verdict_tools stays decoupled from that list and falls back to
 # submit_review_verdict for it.
-_SINGLETON_ROLE_TOOLS = frozenset({'judge', 'triage', 'merger'})
+_SINGLETON_ROLE_TOOLS = frozenset({'judge', 'merger'})
 
 
 _MARKUP_OUTCOMES_AS_JQ = ', '.join(f'"{outcome}"' for outcome in MARKUP_OUTCOMES)
@@ -390,7 +374,7 @@ def create_server(
     # --- Leaked tool-call envelope markup (task 3690, PRD section 4 C2) ---
     #
     # Registered HERE, BEFORE the `if role == ...` chain below, so ONE
-    # registration covers all four branches and a fifth branch added later
+    # registration covers all three branches and a fourth branch added later
     # cannot be born unguarded. A per-branch registration would be exactly the
     # silent gap this task exists to close.
     #
@@ -528,25 +512,6 @@ def create_server(
                 artifacts, role, session_id,
                 complete, reasoning, uncovered_plan_steps, substantive_work,
             )
-    elif role == 'triage':
-        @mcp.tool()
-        @accepts_markup_override
-        def submit_triage(
-            accepted: list[dict],
-            skipped: list[dict],
-            proposed_task_groups: list[dict],
-        ) -> dict[str, Any]:
-            """Submit the triage verdict for this task.
-
-            Args:
-                accepted: Suggestions accepted for follow-up tasks.
-                skipped: Suggestions skipped, with reasons.
-                proposed_task_groups: Proposed grouping of accepted suggestions.
-            """
-            return _submit_triage(
-                artifacts, role, session_id,
-                accepted, skipped, proposed_task_groups,
-            )
     elif role == 'merger':
         @mcp.tool()
         @accepts_markup_override
@@ -664,7 +629,7 @@ def _artifacts_from_args(
     )
     parser.add_argument(
         '--verdict-role', type=str, required=True,
-        help='The role submitting a verdict (judge/triage/merger, or a '
+        help='The role submitting a verdict (judge/merger, or a '
              'reviewer-panel name) — selects the one registered tool and '
              'the authoritative verdicts/<role>.json filename.',
     )

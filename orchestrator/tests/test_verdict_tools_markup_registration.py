@@ -280,7 +280,7 @@ class TestSubmitReviewVerdictForwardsRepaired:
 # ---------------------------------------------------------------------------
 
 
-#: ``create_server`` has four registration branches. The guard must be attached
+#: ``create_server`` has three registration branches. The guard must be attached
 #: on the SHARED path so no branch can miss it — a per-branch registration is
 #: exactly the silent gap this task exists to close, and it would be invisible
 #: to a test that only ever built one role.
@@ -288,7 +288,7 @@ ALL_BRANCHES = (*sorted(_SINGLETON_ROLE_TOOLS), REVIEWER_ROLE)
 
 
 class TestPolicyDeclaredAndStrictValidationOff:
-    """INV-1 plus PRD boundary row B15, parameterised over all four branches."""
+    """INV-1 plus PRD boundary row B15, parameterised over all three branches."""
 
     @pytest.mark.parametrize('role', ALL_BRANCHES)
     def test_the_guard_is_registered(self, artifacts: TaskArtifacts, role: str):
@@ -339,10 +339,10 @@ class TestPolicyDeclaredAndStrictValidationOff:
     def test_the_branches_are_all_of_them(self, artifacts: TaskArtifacts):
         """A guard on the parameterisation itself.
 
-        If ``create_server`` grows a fifth branch, this fails rather than
+        If ``create_server`` grows a fourth branch, this fails rather than
         letting the new branch go unregistered and untested.
         """
-        assert len(ALL_BRANCHES) == 4
+        assert len(ALL_BRANCHES) == 3
         assert set(ALL_BRANCHES) - {REVIEWER_ROLE} == _SINGLETON_ROLE_TOOLS
 
 
@@ -726,7 +726,7 @@ class TestEveryRoleToolDeclaresTheOverrideParameter:
     records 4012ec18-55c0-4a7c-9806-04d2d397f868 and
     decb3e1b-05af-4761-9e08-486fa08044c0), which is a property of one client
     build and not a contract. Each role registers exactly one tool, so the
-    declaration is checked on all four branches.
+    declaration is checked on all three branches.
     """
 
     @staticmethod
