@@ -505,16 +505,6 @@ class TestFlakeDebtDrainPass:
         assert record.category == 'infra_issue'
 
 
-class _McpAt:
-    """An ``McpLifecycle`` stand-in whose only state is the URL it serves."""
-
-    def __init__(self, url: str) -> None:
-        self.url = url
-
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
-        return {'mcpServers': {}}
-
-
 class TestDeferredSuggestionRecoveryPass:
     """The registered ``deferred-suggestion-recovery`` pass files a done task's queue (task 12181).
 
@@ -536,7 +526,6 @@ class TestDeferredSuggestionRecoveryPass:
         config.fused_memory.url = server.url
         h = Harness(config)
         h._build_lifecycle_registry()
-        h.mcp = _McpAt(server.url)  # type: ignore[assignment]
         h.scheduler.get_statuses = AsyncMock(return_value=({'77': 'done'}, None))
         h.scheduler.get_task = AsyncMock(
             return_value={'id': '77', 'title': 'T', 'description': 'd', 'metadata': {}},
