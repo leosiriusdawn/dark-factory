@@ -2077,6 +2077,7 @@
     "orchestrator/tests/_lane_test_helpers.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_main_probe_doubles.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_merge_deep_scene.py": {"patch_targets": ["inflight_verify.release_chain_build_lane", "verify_dispatch.run_post_merge_verify", "worker.release_chain_build_lane"], "private_reads": 14},
+    "orchestrator/tests/_merge_intake_fixtures.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_merge_lane_census.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_merge_lane_fakes.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/_merge_phase_fixtures.py": {"patch_targets": [], "private_reads": 6},
