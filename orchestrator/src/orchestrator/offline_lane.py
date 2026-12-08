@@ -320,7 +320,7 @@ class OfflineLaneWorker:
         await self._run_legs(wt, head, legs)
 
     async def _fresh_tree(self, head: str) -> Path:
-        """The offline-deep worktree reset to *head* and provisioned as the merge gate provisions its own."""
+        """The offline-deep worktree reset to *head*, provisioned with the merge gate's command under the lane's own env and run bound."""
         wt = await self.git_ops.reset_persistent_offline_deep_worktree(head)
         await self._provision(wt, self.config.verify_cold_preprovision_command, self._run_timeout_secs())
         return wt

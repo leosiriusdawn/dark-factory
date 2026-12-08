@@ -284,6 +284,10 @@ class _Overran:
 
     killed: bool
 
+    @property
+    def aftermath(self) -> str:
+        return 'its process group was killed' if self.killed else 'not every process it left could be killed'
+
 
 async def _terminate_group(proc: asyncio.subprocess.Process) -> None:
     await terminate_process_group(proc, proc.pid)
@@ -309,8 +313,7 @@ async def _within_bound(
 def _log_overrun(lane_pass: LanePass, phase: Phase, timeout_secs: float, overran: _Overran) -> None:
     logger.warning(
         'offline-lane: %s %s run head=%s timed out after %ss; %s',
-        lane_pass.command, phase.value, lane_pass.head[:12], timeout_secs,
-        'its process group was killed' if overran.killed else 'not every process it left could be killed',
+        lane_pass.command, phase.value, lane_pass.head[:12], timeout_secs, overran.aftermath,
     )
 
 
@@ -415,6 +418,42 @@ def _no_exit(started: float) -> ProbeResult:
     return ProbeResult(ProbeKind.BROKEN, None, None, '', time.monotonic() - started)
 
 
+class _Captured(NamedTuple):
+    """A bounded child's exit status and decoded output; ``stderr`` is empty when it was merged into ``stdout``."""
+
+    returncode: int | None
+    stdout: str
+    stderr: str
+
+
+async def _run_captured(
+    argv: Sequence[str], *, cwd: Path, timeout_secs: float, stderr: int, what: str,
+) -> _Captured | None:
+    """Run *argv* as a new session's leader in *cwd* under the lane env, bounded by *timeout_secs*, capturing its output.
+
+    *stderr* is where its stderr goes: ``asyncio.subprocess.PIPE`` apart, ``asyncio.subprocess.STDOUT`` merged.
+    None if it never exited, because it could not start or outlived its bound; the log names *what* and says which.
+    """
+    try:
+        proc = await spawn_group_leader(
+            *argv,
+            kill_group=_terminate_group,
+            cwd=str(cwd),
+            env=_lane_env(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=stderr,
+        )
+    except OSError:
+        logger.exception('offline-lane: %s could not start', what)
+        return None
+    answer = await _within_bound(proc, proc.communicate(), timeout_secs, cwd)
+    if isinstance(answer, _Overran):
+        logger.error('offline-lane: %s timed out after %ss; %s', what, timeout_secs, answer.aftermath)
+        return None
+    out, err = answer
+    return _Captured(proc.returncode, out.decode(errors='replace'), (err or b'').decode(errors='replace'))
+
+
 async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
     """Run *command*'s ``outage_probe`` once in its cwd, at normal priority, bounded by its timeout.
 
@@ -424,30 +463,20 @@ async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
         raise ValueError(f'{command.name}: declares no outage_probe')
     started = time.monotonic()
     cwd = await asyncio.to_thread(command_cwd, worktree, command)
-    try:
-        proc = await spawn_group_leader(
-            'sh', '-c', command.outage_probe,
-            kill_group=_terminate_group,
-            cwd=str(cwd),
-            env=_lane_env(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError:
-        logger.exception('offline-lane: %s: outage probe could not start', command.name)
+    captured = await _run_captured(
+        ('sh', '-c', command.outage_probe),
+        cwd=cwd,
+        timeout_secs=command.outage_probe_timeout_secs,
+        stderr=asyncio.subprocess.PIPE,
+        what=f'{command.name}: outage probe',
+    )
+    if captured is None:
         return _no_exit(started)
-    answer = await _within_bound(proc, proc.communicate(), command.outage_probe_timeout_secs, cwd)
-    if isinstance(answer, _Overran):
-        logger.error(
-            'offline-lane: %s: outage probe timed out after %ss', command.name, command.outage_probe_timeout_secs,
-        )
-        return _no_exit(started)
-    stdout, stderr = answer
-    result = probe_result(proc.returncode, stdout.decode(errors='replace'), time.monotonic() - started)
+    result = probe_result(captured.returncode, captured.stdout, time.monotonic() - started)
     if result.result == ProbeKind.BROKEN:
         logger.warning(
             'offline-lane: %s: outage probe is broken (exit %s); stderr tail: %s',
-            command.name, proc.returncode, stderr.decode(errors='replace')[-_TAIL_CHARS:],
+            command.name, captured.returncode, captured.stderr[-_TAIL_CHARS:],
         )
     return result
 
@@ -461,27 +490,19 @@ async def provision_worktree(worktree: Path, command: str, timeout_secs: float) 
     if not command:
         return True
     started = time.monotonic()
-    try:
-        proc = await spawn_group_leader(
-            *nice_prefix('background'), 'sh', '-c', command,
-            kill_group=_terminate_group,
-            cwd=str(worktree),
-            env=_lane_env(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-    except OSError:
-        logger.exception('offline-lane: provision %r could not start in %s', command, worktree)
+    captured = await _run_captured(
+        (*nice_prefix('background'), 'sh', '-c', command),
+        cwd=worktree,
+        timeout_secs=timeout_secs,
+        stderr=asyncio.subprocess.STDOUT,
+        what=f'provision {command!r} in {worktree}',
+    )
+    if captured is None:
         return False
-    answer = await _within_bound(proc, proc.communicate(), timeout_secs, worktree)
-    if isinstance(answer, _Overran):
-        logger.error('offline-lane: provision %r in %s timed out after %ss', command, worktree, timeout_secs)
-        return False
-    output, _ = answer
-    if proc.returncode != 0:
+    if captured.returncode != 0:
         logger.warning(
             'offline-lane: provision %r in %s failed (exit %s); the legs run anyway; output tail: %s',
-            command, worktree, proc.returncode, output.decode(errors='replace')[-_TAIL_CHARS:],
+            command, worktree, captured.returncode, captured.stdout[-_TAIL_CHARS:],
         )
         return False
     logger.info('offline-lane: provisioned %s in %.1fs', worktree, time.monotonic() - started)
