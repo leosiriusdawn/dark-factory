@@ -749,13 +749,16 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     on main means the task is a gate: add the dependency on the code task and `resume`, so it fires
     again later (Leo, 2026-10-31, solar_challenge_platform esc-1538-2; precedents 1490, 1503, 1498,
     1545 and 1567).
-15. Pinning the owner of a `flake_ledger_non_convergence` age alarm when that owner task has never
-    been dispatched: it is `pending`, with no claimant and no `plan_authored_at` (or a plan but no
-    run). Verify yourself first: the owner is the task the alarm names; it is still open; and none
-    of its done siblings already fixed the test on main (if one did, close it `found_on_main`
-    instead, under line 12). Pin it with `set_task_priority_override(pinned=True)`, then leave the
-    alarm standing against its owner (Leo, 2026-12-08: "pin, and adopt the standing rule";
-    precedents 1073=A, 12697, 12763).
+15. Pinning the owner of a `flake_ledger_non_convergence` age alarm, and the tasks it waits on,
+    when they have never been dispatched: `pending`, with no claimant and no `plan_authored_at` (or
+    a plan but no run). Verify yourself first: the owner is the task the alarm names; it is still
+    open; and none of its done siblings already fixed the test on main (if one did, close it
+    `found_on_main` instead, under line 12). Pin the owner with
+    `set_task_priority_override(pinned=True)`; then walk its dependency chain and pin every
+    never-dispatched `pending` dependency whose own dependencies are all done or pinned in this
+    same act. Leave the alarm standing against its owner (Leo, 2026-12-08: "pin, and adopt the
+    standing rule"; widened the same day to dependencies; precedents 1073=A, 12697, 12763 with
+    9492).
 
 Lines 11, 12, 14 and 15 are exceptions to the always-ask list below: 11, 12 and 14 to the
 scope-change class, 15 to pin-queue placement. Cancelling a task WITH
