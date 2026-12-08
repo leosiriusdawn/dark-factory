@@ -205,9 +205,7 @@ class TestRunCompletionJudgeVerdictRouting:
 
         Post-η the completion verdict arrives via the submit_completion_verdict
         tool + on-disk artifact, so ``_run_completion_judge`` must NOT pass
-        ``output_schema`` to ``_invoke`` at all. Mirrors
-        ``test_steward.py::test_pre_triage_invocation_uses_verdict_tools_mcp_config``
-        (the ε/triage precedent).
+        ``output_schema`` to ``_invoke`` at all.
         """
         f = self._setup(tmp_path)
         f.wf._invoke = AsyncMock(  # type: ignore[method-assign]

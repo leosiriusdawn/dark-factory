@@ -836,7 +836,6 @@ most for reasoning about safety:
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
 | `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 100 |
 | `simple_task` | Fast path (`complexity='simple'`) | Single-agent explore → plan → implement → commit; sandboxed | sonnet / high / $2.50 / 50 |
-| `triage` (defined in `agents/triage.py`, outside `ROLES`) | Fallback only: steward pre-triage of a `review_suggestions` escalation of ≥ `suggestion_triage_threshold` (10) suggestions, filed only when curator intake does not take the batch (`workflow.py::TaskWorkflow._escalate_suggestions`) | ACCEPT/SKIP classification of review suggestions | sonnet / medium / $2 / 25 |
 | `module_tagger` (no `AgentRole`) | Retired: disabled at every production call site by `harness.py::_MODULE_TAGGER_ENABLED` (False); deletion pending per `plans/module-tagger-retirement-prd.md` | Predicts `metadata.files` for module-lock prediction | haiku / medium / $2 / 30 |
 | `unblock_auto` (skill-level) | `/unblock-low-risk`, watcher dry-run | Read-only, risk-labelled fix proposal | sonnet / high / $5 / 50 / 1200s |
 | `escalation-watcher-auto` (skill-level) | L1 rotations | Triage loop over pending escalations; rotates on a time/count limit | sonnet / high / $40 per rotation / 400 turns |
