@@ -1,8 +1,10 @@
 """The live shadow-eval coordinator: which cells open, how they run, settle and pause.
 
 Each orchestrator process owns one coordinator. It turns production's phase
-events into shadow cells, drives each cell's run, settles the cell against
-production's own outcome, and pauses itself on a storm. The pure policy
+moves into shadow cells, drives each cell's run, settles the cell against
+production's own outcome, and pauses itself on a storm. Synchronous callers
+(the workflow, the merge lane) reach it through the ``notify_*`` methods, which
+return at once and leave the work to a trigger task the coordinator owns. The pure policy
 (sampling, the open-gate walk, the storm guards) is module functions over
 typed snapshots; the coordinator only gathers those snapshots and records
 their consequences. Design: plans/live-shadow-eval-prd.md C2.
@@ -16,7 +18,7 @@ import json
 import logging
 import sqlite3
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -26,6 +28,7 @@ from typing import Any, Protocol
 
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
+from shared.task_statuses import TaskStatus
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import CANDIDATE_ENDPOINT_PRICES, EvalConfig, get_config_by_name
@@ -48,7 +51,7 @@ from orchestrator.shadow_types import (
     ShadowShape,
     ShadowStormCause,
 )
-from orchestrator.workflow_types import WorkflowOutcome, WorkflowState
+from orchestrator.workflow_types import STATE_TO_STATUS, WorkflowOutcome, WorkflowState
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +90,7 @@ __all__ = [
     'evaluate_storm',
     'failure_streak_tripped',
     'host_verdict',
+    'phase_edges',
     'run_end_change',
     'runner_raised_reason',
     'sample_point',
@@ -184,6 +188,27 @@ SHAPE_TRIGGERS: Mapping[tuple[WorkflowState, bool], frozenset[ShadowShape]] = Ma
 
 def shapes_triggered_by(phase: WorkflowState, entering: bool) -> frozenset[ShadowShape]:
     return SHAPE_TRIGGERS.get((phase, entering), frozenset())
+
+
+# A move out of these exits no phase, as the workflow's phase_exit emit rule has it.
+_NEVER_EXITED = frozenset({WorkflowState.DONE, WorkflowState.BLOCKED})
+
+
+def phase_edges(
+    prev: WorkflowState, new: WorkflowState,
+) -> tuple[tuple[WorkflowState, bool], ...]:
+    """The ``(phase, entering)`` edges of one raw workflow move.
+
+    The new phase is always entered. *prev* is exited, which means completed,
+    only when the workflow moved on to work: a self-move re-enters a phase and
+    ends nothing (the task-start PLAN -> PLAN), and leaving for a stop (BLOCKED,
+    CANCELLED, ESCALATED, DONE) completes nothing.
+    """
+    entered = ((new, True),)
+    moved_on_to_work = prev is not new and STATE_TO_STATUS[new] is TaskStatus.IN_PROGRESS
+    if not moved_on_to_work or prev in _NEVER_EXITED:
+        return entered
+    return ((prev, False), *entered)
 
 
 def shape_enabled(shape: ShadowShape, enabled_shapes: frozenset[ShadowShape]) -> bool:
@@ -481,6 +506,7 @@ class RunEnd(StrEnum):
     COMPLETED = 'completed'
     USAGE_CAP = 'usage_cap'
     CREDITS_EXHAUSTED = 'credits_exhausted'
+    PROVIDER_LIMIT = 'provider_limit'
 
 
 class CellEndReason(StrEnum):
@@ -490,6 +516,7 @@ class CellEndReason(StrEnum):
     ORPHANED_BY_RESTART = 'orphaned_by_restart'
     USAGE_CAP = 'usage_cap'
     CREDITS_EXHAUSTED = ShadowSkipReason.CREDITS_EXHAUSTED.value
+    PROVIDER_LIMIT = 'provider_limit'
     RUNNER_RAISED = 'runner_raised'
     CANCELLED_AT_SHUTDOWN = 'cancelled_at_shutdown'
 
@@ -556,6 +583,7 @@ class ShadowRunner(Protocol):
 _CAP_REASONS: Mapping[RunEnd, CellEndReason] = MappingProxyType({
     RunEnd.USAGE_CAP: CellEndReason.USAGE_CAP,
     RunEnd.CREDITS_EXHAUSTED: CellEndReason.CREDITS_EXHAUSTED,
+    RunEnd.PROVIDER_LIMIT: CellEndReason.PROVIDER_LIMIT,
 })
 
 
@@ -688,7 +716,8 @@ class ShadowCoordinatorDeps:
     """Every effect boundary of the coordinator.
 
     ``isolation`` has no default: until the isolation probe lands, a default
-    would claim an isolation nobody checked.
+    would claim an isolation nobody checked. Nor has ``read_task``, the live
+    task record a transition opens cells from: ``None`` when there is none.
     """
 
     store: RunStore
@@ -700,6 +729,7 @@ class ShadowCoordinatorDeps:
     isolation: Callable[[], bool]
     read_host_sample: Callable[[], PsiSample]
     psi_config: PsiAdmissionConfig
+    read_task: Callable[[str], Awaitable[dict | None]]
     resolve_candidate: Callable[[str], EvalConfig | None] = get_config_by_name
 
 
@@ -729,11 +759,80 @@ class ShadowCoordinator:
         self.run_id = run_id
         self._incumbents = MappingProxyType(dict(incumbents))
         self._drives: set[asyncio.Task[None]] = set()
+        self._triggers: set[asyncio.Task[None]] = set()
         self._closing = False
         self._open_lock = asyncio.Lock()
         self._storm_lock = asyncio.Lock()
         self._storm = _UNPAUSED
         self._cost_unreadable_streak = 0
+
+    # -- notify: the synchronous callers' doors ------------------------------
+
+    def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None:
+        """The workflow's hook for every raw machine move. Returns at once; never raises."""
+        self._spawn_trigger(
+            f'shadow-transition-{task_id}', lambda: self._on_transition(task_id, prev, new),
+        )
+
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
+        """The merge lane's hook for every settled request. Returns at once; never raises."""
+        self._spawn_trigger('shadow-merge-finalized', lambda: self.on_merge_finalized(payload))
+
+    def notify_production_terminal(self, task_id: str, outcome: WorkflowOutcome) -> None:
+        """The harness's hook for a task's terminal outcome. Returns at once; never raises."""
+        self._spawn_trigger(
+            f'shadow-terminal-{task_id}', lambda: self.on_production_terminal(task_id, outcome),
+        )
+
+    def _spawn_trigger(self, name: str, work: Callable[[], Awaitable[object]]) -> None:
+        """Start *work* as a trigger task the coordinator owns; none once closing."""
+        if self._closing:
+            return
+        try:
+            trigger = asyncio.create_task(self._run_trigger(name, work), name=name)
+        except Exception:
+            logger.exception('shadow coordinator: could not start the %s trigger', name)
+            return
+        self._triggers.add(trigger)
+        trigger.add_done_callback(self._triggers.discard)
+
+    @staticmethod
+    async def _run_trigger(name: str, work: Callable[[], Awaitable[object]]) -> None:
+        try:
+            await work()
+        except Exception:
+            logger.exception('shadow coordinator: the %s trigger failed', name)
+
+    async def _on_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None:
+        """Open what the move's edges trigger, from the task's live record."""
+        edges = phase_edges(prev, new)
+        if not any(self._edge_opens_a_shape(phase, entering) for phase, entering in edges):
+            return
+        task = await self._read_live_task(task_id)
+        if task is None:
+            return
+        for phase, entering in edges:
+            await self.on_phase(task, phase, entering)
+
+    def _edge_opens_a_shape(self, phase: WorkflowState, entering: bool) -> bool:
+        enabled = frozenset(self._config.shapes)
+        return self._config.enabled and any(
+            shape_enabled(shape, enabled) for shape in shapes_triggered_by(phase, entering)
+        )
+
+    async def _read_live_task(self, task_id: str) -> dict | None:
+        """The task's record now: its branch_base_sha is written after dispatch began."""
+        try:
+            task = await self._deps.read_task(task_id)
+        except Exception:
+            logger.warning(
+                'shadow coordinator: reading task %s failed; it opens no cell', task_id,
+                exc_info=True,
+            )
+            return None
+        if task is None:
+            logger.warning('shadow coordinator: task %s has no record; it opens no cell', task_id)
+        return task
 
     # -- open ---------------------------------------------------------------
 
@@ -1334,9 +1433,9 @@ class ShadowCoordinator:
     # -- lifetime -----------------------------------------------------------
 
     async def join(self) -> None:
-        """Wait for every live drive, including any a finishing drive spawned."""
-        while self._drives:
-            await asyncio.gather(*list(self._drives), return_exceptions=True)
+        """Wait for every live trigger and drive, including any one of them spawned."""
+        while self._triggers or self._drives:
+            await asyncio.gather(*self._triggers, *self._drives, return_exceptions=True)
 
     async def aclose(self) -> None:
         """Cancel every drive, then fail whatever cell this run still holds (INV-6).
@@ -1348,12 +1447,12 @@ class ShadowCoordinator:
         own successor. An insert that lands after the sweep, such as one from
         an ``on_phase`` arriving once closing has begun, is left to the next
         start's ``reconcile_on_start``; task 7674 makes that open refuse.
+
+        Triggers are cancelled before drives, so none opens a cell mid-close.
         """
         self._closing = True
-        drives = list(self._drives)
-        for drive in drives:
-            drive.cancel()
-        await asyncio.gather(*drives, return_exceptions=True)
+        await _cancel_and_gather(self._triggers)
+        await _cancel_and_gather(self._drives)
         for cell in await asyncio.to_thread(self._fail_still_held):
             await self._emit_ended(cell)
 
@@ -1390,3 +1489,9 @@ class ShadowCoordinator:
             data={'reason': reason.value, 'shape': shape.value, 'candidate': candidate, **detail},
         )
 
+
+async def _cancel_and_gather(tasks: Collection[asyncio.Task[None]]) -> None:
+    pending = list(tasks)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
