@@ -652,13 +652,16 @@ cell with the exception class in `reason`).
 > - **Failed and cap-excluded cells** emit `shadow_cell_ended`, not `shadow_cell_settled`.
 > - **Settling has three entries:**
 >   - `on_merge_finalized`, keyed on the payload's `task_id`;
->   - the settle sweep `shadow_eval.py::ShadowCoordinator.settle_cancelled`, the
->     non-landing settle that row 5 needs. The harness's `shadow-settle` pass runs it before
->     `expire`, every `shadow_wiring.py::SHADOW_SETTLE_INTERVAL_SECS`. It reads each awaiting
->     task's live record once and settles a `cancelled` task's awaiting cells
->     `reference_kind=none`;
->   - a late-reference catch-up when a run completes. It reads a landing from the event
->     store and a cancellation from the task's live record, never a run outcome from
+>   - the settle sweep `shadow_eval.py::ShadowCoordinator.settle_observed`. The harness's
+>     `shadow-settle` pass runs it before `expire`, every
+>     `shadow_wiring.py::SHADOW_SETTLE_INTERVAL_SECS`. It settles each awaiting cell from
+>     whatever reference is observable, by the same rule as the catch-up below: a landing
+>     whose live notice was missed or cancelled at shutdown, or the non-landing settle that
+>     row 5 needs. Per task it reads the event store once and the live record at most once.
+>     An absent record (a deleted task) is not a cancellation: its cells expire;
+>   - a late-reference catch-up when a run completes. It settles the cell against a landing
+>     recorded since the cell opened, read from the event store, else `reference_kind=none`
+>     when the task's live record is `cancelled`. It never reads a run outcome from
 >     `task_results`.
 > - **Who writes `settled_at`:** only a transition into `settled`/`expired`
 >   (`ShadowCellState.stamps_settled_at`, enforced in `run_store.py::RunStore.advance_shadow_cell`),
@@ -753,7 +756,7 @@ entry in `config.py::RELOADABLE_FIELDS`),
 | 2 | Sampled-out task opens nothing | hash outside `sample_rate` | no row; one `shadow_cell_skipped(reason=sampled_out)` event |
 | 3 | Isolation not landed | 4757 or 3096 absent (probe: invocation kwargs lack `strict_mcp_config=True`) | no cell; `skipped(reason=isolation_unavailable)`; coordinator `storm_state.paused=False` |
 | 4 | Production lands | cell `awaiting_reference`; `merge_finalized(state=done, merge_sha=X)` | cell `settled`, `reference_kind=landed`, `reference_sha=X`; result JSON path set; one `shadow_cell_settled` |
-| 5 | Production blocks and is cancelled | cell awaiting; `merge_finalized` never fires; task status `cancelled` observed in its live record, by the `settle_cancelled` sweep or the completion catch-up | cell `settled`, `reference_kind=none`, `composite_score=None` |
+| 5 | Production blocks and is cancelled | cell awaiting; `merge_finalized` never fires; task status `cancelled` observed in its live record, by the `settle_observed` sweep or the completion catch-up | cell `settled`, `reference_kind=none`, `composite_score=None` |
 | 6 | Deadline passes | cell awaiting; `now > settle_deadline` | `expire()` → state `expired`, reason `settle_deadline`; never re-opened |
 | 7 | Cap hit mid-cell (re-bound 2026-11-25 to rows 7a–7d by decision 6's amendment; executed by `orchestrator/tests/test_shadow_live_boundary.py::TestRow7CapsWaitLikeProduction`) | see 7a–7d | production's invocations and `TaskReport` are unaffected in every one of 7a–7d |
 | 7a | Claude-pool cap, another account open | the borrowed gate has two accounts; the cell's first implementer session is capped on account A, with a resumable transcript | exactly one further implementer invocation, on account B, resuming that session; the cell ends `awaiting_reference`, not `cap_excluded` |

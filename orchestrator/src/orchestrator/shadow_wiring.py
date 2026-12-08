@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from escalation.categories import EscalationCategory
 from shared.psi import read_psi_sample
+from shared.task_read import TaskRead
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.evals.results import ResultStore
@@ -58,7 +59,7 @@ __all__ = [
 ]
 
 SHADOW_SETTLE_INTERVAL_SECS = 600.0
-"""How often the harness settles a cancelled task's awaiting cells, then expires overdue ones."""
+"""How often the harness settles every awaiting cell whose reference is observable, then expires overdue ones."""
 
 SHADOW_RESULTS_DIR = Path('data') / 'orchestrator' / 'shadow_results'
 """Where each cell's eval result is written, relative to the project root."""
@@ -67,7 +68,7 @@ SHADOW_RESULTS_DIR = Path('data') / 'orchestrator' / 'shadow_results'
 class TaskRecordSource(Protocol):
     """The scheduler's read of a task's live record."""
 
-    async def get_task(self, task_id: str, /) -> dict | None: ...
+    async def read_task(self, task_id: str, /) -> TaskRead: ...
 
 
 def incumbent_names(config: OrchestratorConfig) -> dict[ShadowShape, str]:
@@ -163,7 +164,7 @@ def build_shadow_coordinator(
         isolation=functools.partial(shadow_isolation_available, config),
         read_host_sample=functools.partial(read_psi_sample, project_id=project_id),
         psi_config=config.psi_admission,
-        read_task=scheduler.get_task,
+        read_task=scheduler.read_task,
     )
     try:
         return ShadowCoordinator(

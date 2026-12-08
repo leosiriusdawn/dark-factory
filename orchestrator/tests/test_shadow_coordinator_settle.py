@@ -1,14 +1,16 @@
 """The coordinator's settle path (plans/live-shadow-eval-prd.md C2/C4, rows 4 and 5).
 
-A cell settles exactly once: on a landing, when its task's live record says
-cancelled, or by a late-reference catch-up when its run completes after either
-is already observable. A production run that ends blocked or cancelled settles
-nothing: such a task is routinely re-dispatched and lands.
+A cell settles exactly once: on a landing's live notice, or from whatever is
+observable when its run completes or the periodic sweep passes: a landing
+recorded since it opened, or a live record that says cancelled. A production run
+that ends blocked or cancelled settles nothing: such a task is routinely
+re-dispatched and lands.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import timedelta
 
 import pytest
@@ -172,7 +174,7 @@ async def test_a_running_cell_is_never_settled(rig):
     await wait_responsive(rig.runner.run_started.wait(), label='the shadow implementer run starts')
     rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
 
-    assert await rig.coordinator.settle_cancelled() == []
+    assert await rig.coordinator.settle_observed() == []
     row = rig.store.get_shadow_cell(cell_id)
     assert row is not None
     assert row.state is _S.RUNNING
@@ -304,7 +306,7 @@ async def test_settling_one_task_never_touches_another(rig):
     assert await rig.coordinator.on_merge_finalized(_merge_payload('5387', 'done')) == [cell_t.cell_id]
     rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
     rig.reader.tasks['5388'] = _with_status('5388', 'in-progress')
-    assert await rig.coordinator.settle_cancelled() == []
+    assert await rig.coordinator.settle_observed() == []
 
     row_u = rig.store.get_shadow_cell(cell_u.cell_id)
     assert row_u is not None
@@ -312,7 +314,7 @@ async def test_settling_one_task_never_touches_another(rig):
     assert [c.state for c in _cells(rig, '5387')] == [_S.SETTLED]
 
 
-# -- the cancelled-task settle sweep (row 5's live trigger) -------------------
+# -- the observed-reference settle sweep (row 5's live trigger) ---------------
 
 
 @pytest_asyncio.fixture
@@ -336,7 +338,7 @@ async def test_the_sweep_settles_a_cancelled_tasks_awaiting_cells_none(two_candi
     rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
     rig.clock.advance(timedelta(hours=3))
 
-    settled = await rig.coordinator.settle_cancelled()
+    settled = await rig.coordinator.settle_observed()
 
     assert sorted(settled) == sorted(opened)
     for cell_id in opened:
@@ -371,7 +373,7 @@ async def test_the_sweep_settles_nothing_unless_the_record_says_cancelled(rig, r
     cell = await _awaiting_cell(rig)
     rig.reader.tasks['5387'] = record
 
-    assert await rig.coordinator.settle_cancelled() == []
+    assert await rig.coordinator.settle_observed() == []
     row = rig.store.get_shadow_cell(cell.cell_id)
     assert row is not None
     assert row.state is _S.AWAITING_REFERENCE
@@ -387,7 +389,7 @@ async def test_the_sweep_reads_each_task_once(two_candidate_rig):
     rig.reader.tasks['5388'] = _with_status('5388', 'in-progress')
     rig.reader.reads.clear()
 
-    await rig.coordinator.settle_cancelled()
+    await rig.coordinator.settle_observed()
 
     assert sorted(rig.reader.reads) == ['5387', '5388']
 
@@ -401,12 +403,63 @@ async def test_an_unreadable_task_is_skipped_and_the_sweep_goes_on(rig, unreadab
         rig.reader.raises_for['5387'] = RuntimeError('task store down')
     rig.reader.tasks['5388'] = _with_status('5388', 'cancelled')
 
-    settled = await rig.coordinator.settle_cancelled()
+    settled = await rig.coordinator.settle_observed()
 
     assert settled == [cell_u.cell_id]
     row_t = rig.store.get_shadow_cell(cell_t.cell_id)
     assert row_t is not None
     assert row_t.state is _S.AWAITING_REFERENCE
+
+
+def _record_landing(rig: CoordinatorRig, task_id: str) -> None:
+    rig.events.emit(
+        EventType.merge_finalized, task_id=task_id, phase='merge', data=_merge_payload(task_id, 'done'),
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_settles_a_landing_whose_notice_never_arrived(two_candidate_rig):
+    rig = two_candidate_rig
+    opened = await _awaiting_cells(rig, '5387')
+    _record_landing(rig, '5387')
+    rig.reader.reads.clear()
+
+    settled = await rig.coordinator.settle_observed()
+
+    assert sorted(settled) == sorted(opened)
+    for cell_id in opened:
+        row = rig.store.get_shadow_cell(cell_id)
+        assert row is not None
+        assert (row.state, row.reference_kind, row.reference_sha) == (
+            _S.SETTLED, ReferenceKind.LANDED, _SHA,
+        )
+    assert rig.reader.reads == []
+
+
+@pytest.mark.asyncio
+async def test_a_landing_outranks_a_later_cancellation_in_the_sweep(rig):
+    cell = await _awaiting_cell(rig)
+    _record_landing(rig, '5387')
+    rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
+
+    assert await rig.coordinator.settle_observed() == [cell.cell_id]
+    row = rig.store.get_shadow_cell(cell.cell_id)
+    assert row is not None
+    assert (row.reference_kind, row.reference_sha) == (ReferenceKind.LANDED, _SHA)
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_tasks_cell_waits_for_expiry_without_a_warning_each_pass(rig, caplog):
+    cell = await _awaiting_cell(rig)
+    rig.reader.tasks.pop('5387', None)
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
+        assert await rig.coordinator.settle_observed() == []
+
+    row = rig.store.get_shadow_cell(cell.cell_id)
+    assert row is not None
+    assert row.state is _S.AWAITING_REFERENCE
+    assert caplog.records == []
 
 
 @pytest.mark.asyncio
@@ -423,7 +476,7 @@ async def test_the_sweep_leaves_a_cancelled_tasks_running_and_failed_cells(two_c
     rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
     rig.reader.reads.clear()
 
-    assert await rig.coordinator.settle_cancelled() == []
+    assert await rig.coordinator.settle_observed() == []
     assert sorted(cell.state for cell in _cells(rig, '5387')) == sorted([_S.RUNNING, _S.FAILED])
     assert rig.reader.reads == []
 

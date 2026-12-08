@@ -28,6 +28,7 @@ from typing import Any, Protocol
 
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
+from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 from shared.task_statuses import TaskStatus
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
@@ -618,16 +619,17 @@ _LANDING_STATES = frozenset({'done', 'done_wip_recovery'})
 
 
 
-def task_is_cancelled(task: Mapping[str, Any] | None) -> bool:
-    """Whether a live task record says the task was cancelled, so it will not land.
+def task_is_cancelled(read: TaskRead) -> bool:
+    """Whether a live task read says the task was cancelled, so it will not land.
 
     A run that ends blocked or cancelled says nothing of the kind: such a task
-    is routinely re-dispatched and lands. A missing or unknown status is False.
+    is routinely re-dispatched and lands. An absent or unreadable record, and
+    a missing or unknown status, are False.
     """
-    if task is None:
+    if not isinstance(read, TaskFound):
         return False
     try:
-        return TaskStatus(task.get('status')) is TaskStatus.CANCELLED
+        return TaskStatus(read.task.get('status')) is TaskStatus.CANCELLED
     except ValueError:
         return False
 
@@ -661,6 +663,14 @@ class MergeFinalized:
         if self.state in _LANDING_STATES and self.merge_sha is not None:
             return ShadowReference.landed(self.merge_sha)
         return None
+
+
+@dataclass(frozen=True)
+class _Landing:
+    """A task's latest recorded landing: what it landed, and when the merge finished."""
+
+    reference: ShadowReference
+    finished_at: datetime
 
 
 # Awaiting cells accumulate for up to settle_deadline_hours, so one sweep's
@@ -729,7 +739,8 @@ class ShadowCoordinatorDeps:
 
     ``isolation`` has no default: until the isolation probe lands, a default
     would claim an isolation nobody checked. Nor has ``read_task``, the live
-    task record a transition opens cells from: ``None`` when there is none.
+    task record a transition opens cells from and a settle reads a
+    cancellation from.
     """
 
     store: RunStore
@@ -741,7 +752,7 @@ class ShadowCoordinatorDeps:
     isolation: Callable[[], bool]
     read_host_sample: Callable[[], PsiSample]
     psi_config: PsiAdmissionConfig
-    read_task: Callable[[str], Awaitable[dict | None]]
+    read_task: Callable[[str], Awaitable[TaskRead]]
     resolve_candidate: Callable[[str], EvalConfig | None] = get_config_by_name
 
 
@@ -814,11 +825,13 @@ class ShadowCoordinator:
         edges = phase_edges(prev, new)
         if not any(self._edge_opens_a_shape(phase, entering) for phase, entering in edges):
             return
-        task = await self._read_live_task(task_id)
-        if task is None:
+        read = await self._read_live_task(task_id)
+        if isinstance(read, TaskAbsent):
+            logger.warning('shadow coordinator: task %s has no record', task_id)
+        if not isinstance(read, TaskFound):
             return
         for phase, entering in edges:
-            await self.on_phase(task, phase, entering)
+            await self.on_phase(read.task, phase, entering)
 
     def _edge_opens_a_shape(self, phase: WorkflowState, entering: bool) -> bool:
         enabled = frozenset(self._config.shapes)
@@ -826,22 +839,25 @@ class ShadowCoordinator:
             shape_enabled(shape, enabled) for shape in shapes_triggered_by(phase, entering)
         )
 
-    async def _read_live_task(self, task_id: str) -> dict | None:
-        """The task's record now, or None (logged) when it cannot be read.
+    async def _read_live_task(self, task_id: str) -> TaskRead:
+        """The task's record now. Never raises; a failed read is logged here.
 
         Read live, not from a dispatch snapshot: branch_base_sha is written
-        after dispatch began, and a cancellation at any time.
+        after dispatch began, and a cancellation at any time. What an absent
+        record means is the caller's to say: a task opening cells should have
+        one, while a deleted task's awaiting cells are read every settle pass
+        until they expire.
         """
         try:
-            task = await self._deps.read_task(task_id)
-        except Exception:
+            read = await self._deps.read_task(task_id)
+        except Exception as exc:
             logger.warning(
                 'shadow coordinator: reading task %s failed', task_id, exc_info=True,
             )
-            return None
-        if task is None:
-            logger.warning('shadow coordinator: task %s has no record', task_id)
-        return task
+            return TaskReadFailed(f'{type(exc).__name__}: {exc}')
+        if isinstance(read, TaskReadFailed):
+            logger.warning('shadow coordinator: reading task %s failed: %s', task_id, read.reason)
+        return read
 
     # -- open ---------------------------------------------------------------
 
@@ -1094,7 +1110,7 @@ class ShadowCoordinator:
         if ended.state is ShadowCellState.CAP_EXCLUDED:
             await self._emit_ended(ended)
             return
-        await self._catch_up(ended)
+        await self._settle_observed(ended.task_id, [ended])
         if ended.shape is ShadowShape.ARCHITECT:
             await self._maybe_open_leg_two(request, outcome)
 
@@ -1159,10 +1175,12 @@ class ShadowCoordinator:
             return []
         return await self._settle_task(finalized.task_id, reference)
 
-    async def settle_cancelled(self) -> list[str]:
-        """Settle unreferenced every awaiting cell whose task's live record is cancelled.
+    async def settle_observed(self) -> list[str]:
+        """Settle every awaiting cell whose reference is observable now; the cell ids settled.
 
-        The cell ids settled. Never raises.
+        The periodic pass behind both live settles: a landing whose notice was
+        missed or cancelled at shutdown, and a cancelled task, which has no
+        notice at all. Never raises.
         """
         settled: list[str] = []
         try:
@@ -1170,11 +1188,15 @@ class ShadowCoordinator:
                 self._deps.store.find_shadow_cells,
                 self._query(states=frozenset({ShadowCellState.AWAITING_REFERENCE})),
             )
-            for task_id in dict.fromkeys(cell.task_id for cell in awaiting):
-                if task_is_cancelled(await self._read_live_task(task_id)):
-                    settled.extend(await self._settle_task(task_id, ShadowReference.none()))
+            by_task: dict[str, list[ShadowCell]] = {}
+            for cell in awaiting:
+                by_task.setdefault(cell.task_id, []).append(cell)
+            for task_id, cells in by_task.items():
+                settled.extend(await self._settle_observed(task_id, cells))
+            if settled:
+                await self._evaluate_storm()
         except Exception:
-            logger.exception('shadow coordinator: the cancelled-task settle sweep failed')
+            logger.exception('shadow coordinator: the observed-reference settle sweep failed')
         return settled
 
     async def _settle_task(self, task_id: str, reference: ShadowReference) -> list[str]:
@@ -1220,39 +1242,54 @@ class ShadowCoordinator:
         await self._emit(EventType.shadow_cell_settled, closed, **event)
         return True
 
-    async def _catch_up(self, cell: ShadowCell) -> None:
-        """Settle a just-completed cell whose reference is already observable.
+    async def _settle_observed(self, task_id: str, cells: Sequence[ShadowCell]) -> list[str]:
+        """Settle one task's awaiting *cells* against what is observable now; the ids settled.
 
-        Unsettled, the cell stays awaiting: settle or expire still owns it.
+        The late-reference catch-up and the periodic sweep both settle here.
+        An unsettled cell stays awaiting: a later settle or expire owns it.
+        Never raises.
         """
         try:
-            reference = await self._observed_reference(cell)
-            if reference is not None:
-                await self._settle(cell, reference)
+            settled: list[str] = []
+            for cell, reference in await self._observed_references(task_id, cells):
+                if await self._settle(cell, reference):
+                    settled.append(cell.cell_id)
+            return settled
         except Exception:
             logger.warning(
-                'shadow cell %s: late-reference catch-up failed; settle or expire still owns it',
-                cell.cell_id, exc_info=True,
+                'shadow coordinator: settling task %s from observed references failed; '
+                'a later settle or expire still owns its cells', task_id, exc_info=True,
             )
+            return []
 
-    async def _observed_reference(self, cell: ShadowCell) -> ShadowReference | None:
-        """A landing since the cell opened; else none when the task's live record is cancelled."""
-        landed = await asyncio.to_thread(self._landed_since_open, cell)
-        if landed is not None:
-            return landed
-        if task_is_cancelled(await self._read_live_task(cell.task_id)):
-            return ShadowReference.none()
-        return None
+    async def _observed_references(
+        self, task_id: str, cells: Sequence[ShadowCell],
+    ) -> list[tuple[ShadowCell, ShadowReference]]:
+        """Each of one task's cells whose reference is observable, paired with it.
 
-    def _landed_since_open(self, cell: ShadowCell) -> ShadowReference | None:
-        finalized = self._deps.events.latest_merge_finalized(task_id=cell.task_id, cross_run=True)
+        A cell takes a landing recorded since it opened, else none when the
+        task's live record is cancelled. The live record is read at most once.
+        """
+        landing = await asyncio.to_thread(self._latest_landing, task_id)
+        observed: list[tuple[ShadowCell, ShadowReference]] = []
+        unlanded: list[ShadowCell] = []
+        for cell in cells:
+            if landing is not None and landing.finished_at >= cell.opened_at:
+                observed.append((cell, landing.reference))
+            else:
+                unlanded.append(cell)
+        if unlanded and task_is_cancelled(await self._read_live_task(task_id)):
+            observed.extend((cell, ShadowReference.none()) for cell in unlanded)
+        return observed
+
+    def _latest_landing(self, task_id: str) -> _Landing | None:
+        finalized = self._deps.events.latest_merge_finalized(task_id=task_id, cross_run=True)
         if finalized is None:
             return None
         reference = MergeFinalized.from_payload(finalized).reference()
-        finished_at = datetime.fromisoformat(finalized['finished_at'])
-        if reference is not None and finished_at >= cell.opened_at:
-            return reference
-        return None
+        if reference is None:
+            return None
+        return _Landing(reference, datetime.fromisoformat(finalized['finished_at']))
 
     # -- expiry and restart -------------------------------------------------
 

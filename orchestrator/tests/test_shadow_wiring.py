@@ -20,6 +20,7 @@ import pytest
 import pytest_asyncio
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
+from shared.task_read import TaskAbsent, TaskFound, TaskRead
 from shared.usage_gate import UsageGate
 
 from orchestrator import shadow_wiring
@@ -55,9 +56,10 @@ class _Scheduler:
         self.tasks: dict[str, dict] = {}
         self.reads: list[str] = []
 
-    async def get_task(self, task_id: str) -> dict | None:
+    async def read_task(self, task_id: str) -> TaskRead:
         self.reads.append(task_id)
-        return self.tasks.get(task_id)
+        task = self.tasks.get(task_id)
+        return TaskAbsent() if task is None else TaskFound(task)
 
 
 def _config(tmp_path: Path, **fields: Any) -> OrchestratorConfig:

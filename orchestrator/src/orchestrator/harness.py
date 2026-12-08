@@ -13022,13 +13022,13 @@ class Harness:
             await self._shadow_coordinator.aclose()
 
     async def _run_shadow_settle_pass(self) -> None:
-        """``pass_fn`` for 'shadow-settle': settle cancelled tasks' awaiting cells, then expire.
+        """``pass_fn`` for 'shadow-settle': settle what is observable, then expire.
 
-        Settling first means a cancelled task's overdue cell settles none
-        rather than expiring.
+        Settling first means an overdue cell whose task landed or was
+        cancelled settles rather than expiring.
         """
         if self._shadow_coordinator is not None:
-            await self._shadow_coordinator.settle_cancelled()
+            await self._shadow_coordinator.settle_observed()
             await self._shadow_coordinator.expire(datetime.now(UTC))
 
     async def _start_merge_worker(self) -> None:

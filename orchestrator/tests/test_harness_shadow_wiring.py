@@ -25,6 +25,7 @@ import pytest
 import pytest_asyncio
 from _run_slot_driver import build_slot_harness
 from shared.cost_store import CostStore
+from shared.task_read import TaskFound
 from shared.usage_gate import UsageGate
 
 from orchestrator import harness as harness_mod
@@ -275,8 +276,8 @@ def _settle_pass(harness: Harness) -> BackgroundService:
 class TestShadowSettleService:
     async def _awaiting(self, harness: Harness, *, age: timedelta, status: str) -> ShadowCell:
         """An awaiting cell of _TASK, whose live record the coordinator reads as *status*."""
-        harness.scheduler.get_task = AsyncMock(
-            return_value={'id': _TASK, 'status': status, 'metadata': {}},
+        harness.scheduler.read_task = AsyncMock(
+            return_value=TaskFound({'id': _TASK, 'status': status, 'metadata': {}}),
         )
         await _managed(harness, 'shadow-eval').start()
         cell = _cell(5, state=ShadowCellState.AWAITING_REFERENCE, run_id='run-old',

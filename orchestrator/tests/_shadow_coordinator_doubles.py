@@ -19,6 +19,7 @@ from typing import Any
 
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
+from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import (
@@ -192,7 +193,7 @@ class FakeTaskReader:
         self.block: asyncio.Event | None = None
         self.read_started = asyncio.Event()
 
-    async def __call__(self, task_id: str) -> dict | None:
+    async def __call__(self, task_id: str) -> TaskRead:
         self.reads.append(task_id)
         self.read_started.set()
         if self.block is not None:
@@ -200,7 +201,8 @@ class FakeTaskReader:
         raises = self.raises or self.raises_for.get(task_id)
         if raises is not None:
             raise raises
-        return self.tasks.get(task_id)
+        task = self.tasks.get(task_id)
+        return TaskAbsent() if task is None else TaskFound(task)
 
 
 class RecordingEscalator:

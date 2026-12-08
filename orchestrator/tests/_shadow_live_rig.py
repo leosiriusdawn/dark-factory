@@ -52,6 +52,7 @@ from shared.cost_store import CostStore
 from shared.eval_lane import is_eval_worktree_path
 from shared.invocation_outcome import CapHit
 from shared.psi import PsiSample
+from shared.task_read import TaskAbsent, TaskFound
 from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator import shadow_wiring
@@ -326,6 +327,10 @@ class LiveScheduler(FakeScheduler):
     async def get_task(self, task_id: str) -> dict | None:
         return copy.deepcopy(self.task_data.get(task_id))
 
+    async def read_task(self, task_id: str) -> TaskFound | TaskAbsent:
+        task = await self.get_task(task_id)
+        return TaskAbsent() if task is None else TaskFound(task)
+
 
 @dataclass(frozen=True)
 class TaskRead:
@@ -343,9 +348,9 @@ class TaskReads:
         self._read_plan = read_plan
         self.reads: list[TaskRead] = []
 
-    async def get_task(self, task_id: str, /) -> dict | None:
+    async def read_task(self, task_id: str, /) -> TaskFound | TaskAbsent:
         self.reads.append(TaskRead(task_id, self._read_plan(task_id)))
-        return await self._scheduler.get_task(task_id)
+        return await self._scheduler.read_task(task_id)
 
 
 async def _obey(cwd: Path, *, one_step: bool) -> AgentResult:
