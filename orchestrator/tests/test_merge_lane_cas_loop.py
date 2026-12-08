@@ -69,9 +69,12 @@ class TestAdvancePastLostCas:
         assert {(c.sha, c.verified_base) for c in ports.advanced} == {(_SHA, _BASE)}
         assert ports.rows == [(OutcomeKind.cas_retry, 1, None), (OutcomeKind.cas_retry, 2, None)]
 
-    @pytest.mark.parametrize('result', ['not_descendant', 'rebased_pending_reverify'])
-    async def test_any_other_result_is_handed_back_at_once(self, result: str) -> None:
-        outcome = AdvanceOutcome(result)  # type: ignore[arg-type]
+    @pytest.mark.parametrize(
+        'outcome',
+        [AdvanceOutcome('not_descendant'), AdvanceOutcome('rebased_pending_reverify')],
+        ids=['not_descendant', 'rebased_pending_reverify'],
+    )
+    async def test_any_other_result_is_handed_back_at_once(self, outcome: AdvanceOutcome) -> None:
         ports = _ScriptedPorts([outcome])
         start = CasCursor.start(_SHA, verified_on=_BASE)
 
