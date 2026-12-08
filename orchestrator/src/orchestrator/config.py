@@ -4954,6 +4954,12 @@ class OrchestratorConfig(BaseSettings):
     # TaskVerifySpec, applied by verify_spec_shared.py::apply_spec_to_host_config),
     # so the deployed value still lives only in dark-factory-orchestrator.yaml,
     # and a remote host's copy is a fallback.
+    # A second consumer is the offline lane (task 13110). Its reset's
+    # ``git clean -xfd`` deletes ``.venv`` and ``node_modules``, so after every
+    # reset, before any leg, offline_lane.py::OfflineLaneWorker._fresh_tree runs
+    # this command in the ``_offline-deep`` worktree through
+    # offline_lane_runs.py::provision_worktree. It fails open there too: the
+    # lane logs a failed provision and its legs run anyway.
     verify_cold_preprovision_command: str = Field(default='')
 
     # Per-model USD/1M-token prices for backends without native cost
