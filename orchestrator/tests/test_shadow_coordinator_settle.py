@@ -14,6 +14,7 @@ from datetime import timedelta
 import pytest
 import pytest_asyncio
 from _orch_helpers import wait_responsive
+from _poll_responsive import poll_responsive
 from _shadow_coordinator_doubles import (
     PROJECT_ID,
     RUN_ID,
@@ -22,18 +23,21 @@ from _shadow_coordinator_doubles import (
     build_coordinator,
     completed,
     make_task,
+    shadow_config,
 )
 from shared.cost_store import CostStore
 
 from orchestrator.event_store import EventType
 from orchestrator.harness import TaskReport
 from orchestrator.run_store import ShadowCell, ShadowCellQuery
+from orchestrator.shadow_scoring import ShadowReference, score_implementer_cell
 from orchestrator.shadow_types import ReferenceKind, ShadowCellState, ShadowShape
 from orchestrator.workflow_types import WorkflowOutcome, WorkflowState
 
 _S = ShadowCellState
 _SHA = 'f' * 40
 _CANDIDATE = 'claude-sonnet-max'
+_SECOND = 'minimax-m3.1-flash-endpoint'
 
 
 @pytest_asyncio.fixture
@@ -166,7 +170,9 @@ async def test_a_running_cell_is_never_settled(rig):
     rig.runner.script(ShadowShape.IMPLEMENTER, _CANDIDATE, block=release)
     [cell_id] = await rig.coordinator.on_phase(make_task('5387'), WorkflowState.PLAN, entering=False)
     await wait_responsive(rig.runner.run_started.wait(), label='the shadow implementer run starts')
+    rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
 
+    assert await rig.coordinator.settle_cancelled() == []
     row = rig.store.get_shadow_cell(cell_id)
     assert row is not None
     assert row.state is _S.RUNNING
@@ -295,8 +301,130 @@ async def test_settling_one_task_never_touches_another(rig):
     cell_u = await _awaiting_cell(rig, '5388')
 
     assert await rig.coordinator.on_merge_finalized(_merge_payload('5387', 'done')) == [cell_t.cell_id]
+    rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
+    rig.reader.tasks['5388'] = _with_status('5388', 'in-progress')
+    assert await rig.coordinator.settle_cancelled() == []
 
     row_u = rig.store.get_shadow_cell(cell_u.cell_id)
     assert row_u is not None
     assert row_u.state is _S.AWAITING_REFERENCE
     assert [c.state for c in _cells(rig, '5387')] == [_S.SETTLED]
+
+
+# -- the cancelled-task settle sweep (row 5's live trigger) -------------------
+
+
+@pytest_asyncio.fixture
+async def two_candidate_rig(tmp_path, costs) -> CoordinatorRig:
+    return build_coordinator(tmp_path, costs, config=shadow_config(candidates=[_CANDIDATE, _SECOND]))
+
+
+async def _awaiting_cells(rig: CoordinatorRig, task_id: str) -> list[str]:
+    """Every candidate's cell for *task_id*, run to awaiting while the task has no record."""
+    opened = await rig.coordinator.on_phase(make_task(task_id), WorkflowState.PLAN, entering=False)
+    await rig.coordinator.join()
+    assert {cell.state for cell in _cells(rig, task_id)} == {_S.AWAITING_REFERENCE}
+    return opened
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_settles_a_cancelled_tasks_awaiting_cells_none(two_candidate_rig):
+    rig = two_candidate_rig
+    opened = await _awaiting_cells(rig, '5387')
+    assert len(opened) == 2
+    rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
+    rig.clock.advance(timedelta(hours=3))
+
+    settled = await rig.coordinator.settle_cancelled()
+
+    assert sorted(settled) == sorted(opened)
+    for cell_id in opened:
+        row = rig.store.get_shadow_cell(cell_id)
+        assert row is not None
+        assert row.state is _S.SETTLED
+        assert (row.reference_kind, row.reference_sha) == (ReferenceKind.NONE, None)
+        assert row.settled_at == rig.clock.now()
+    metrics = rig.runner.default.metrics
+    assert metrics is not None
+    assert score_implementer_cell(metrics, ShadowReference.none()).composite_score is None
+    events = _settled_events(rig)
+    assert [event['data']['reference_kind'] for event in events] == ['none', 'none']
+
+
+@pytest.mark.parametrize(
+    'record',
+    [
+        *[_with_status('5387', status) for status in (
+            'blocked', 'pending', 'in-progress', 'deferred', 'done', 'merge-deferred',
+        )],
+        make_task('5387'),
+        _with_status('5387', 'abandoned-ish'),
+    ],
+    ids=[
+        'blocked', 'pending', 'in-progress', 'deferred', 'done', 'merge-deferred',
+        'no-status', 'unknown-status',
+    ],
+)
+@pytest.mark.asyncio
+async def test_the_sweep_settles_nothing_unless_the_record_says_cancelled(rig, record):
+    cell = await _awaiting_cell(rig)
+    rig.reader.tasks['5387'] = record
+
+    assert await rig.coordinator.settle_cancelled() == []
+    row = rig.store.get_shadow_cell(cell.cell_id)
+    assert row is not None
+    assert row.state is _S.AWAITING_REFERENCE
+    assert _settled_events(rig) == []
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_reads_each_task_once(two_candidate_rig):
+    rig = two_candidate_rig
+    await _awaiting_cells(rig, '5387')
+    await _awaiting_cells(rig, '5388')
+    rig.reader.tasks['5387'] = _with_status('5387', 'in-progress')
+    rig.reader.tasks['5388'] = _with_status('5388', 'in-progress')
+    rig.reader.reads.clear()
+
+    await rig.coordinator.settle_cancelled()
+
+    assert sorted(rig.reader.reads) == ['5387', '5388']
+
+
+@pytest.mark.parametrize('unreadable', ['raises', 'no-record'])
+@pytest.mark.asyncio
+async def test_an_unreadable_task_is_skipped_and_the_sweep_goes_on(rig, unreadable):
+    cell_t = await _awaiting_cell(rig, '5387')
+    cell_u = await _awaiting_cell(rig, '5388')
+    if unreadable == 'raises':
+        rig.reader.raises_for['5387'] = RuntimeError('task store down')
+    rig.reader.tasks['5388'] = _with_status('5388', 'cancelled')
+
+    settled = await rig.coordinator.settle_cancelled()
+
+    assert settled == [cell_u.cell_id]
+    row_t = rig.store.get_shadow_cell(cell_t.cell_id)
+    assert row_t is not None
+    assert row_t.state is _S.AWAITING_REFERENCE
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_leaves_a_cancelled_tasks_running_and_failed_cells(two_candidate_rig):
+    rig = two_candidate_rig
+    release = asyncio.Event()
+    rig.runner.script(ShadowShape.IMPLEMENTER, _CANDIDATE, block=release)
+    rig.runner.script(ShadowShape.IMPLEMENTER, _SECOND, run_raises=RuntimeError('boom'))
+    await rig.coordinator.on_phase(make_task('5387'), WorkflowState.PLAN, entering=False)
+    await poll_responsive(
+        lambda: sorted(cell.state for cell in _cells(rig, '5387')) == sorted([_S.RUNNING, _S.FAILED]),
+        label='one cell running and the other failed',
+    )
+    rig.reader.tasks['5387'] = _with_status('5387', 'cancelled')
+    rig.reader.reads.clear()
+
+    assert await rig.coordinator.settle_cancelled() == []
+    assert sorted(cell.state for cell in _cells(rig, '5387')) == sorted([_S.RUNNING, _S.FAILED])
+    assert rig.reader.reads == []
+
+    release.set()
+    await rig.coordinator.join()

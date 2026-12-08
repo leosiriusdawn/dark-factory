@@ -4,7 +4,8 @@ Driven through the harness's lifecycle services and its slot path:
 - 'shadow-eval' builds the coordinator from the run's own stores and usage
   gate before the merge worker, reconciles a previous run's held cells, and
   closes it on stop;
-- 'shadow-expire' expires overdue awaiting cells;
+- 'shadow-settle' settles a cancelled task's awaiting cells unreferenced,
+  then expires overdue ones;
 - each slot hands the coordinator to its workflow, and a run's end, however
   it ends, settles no cell: a landing or the task's cancellation does.
 
@@ -42,7 +43,7 @@ from orchestrator.shadow_types import (
     ShadowCellState,
     ShadowShape,
 )
-from orchestrator.shadow_wiring import SHADOW_EXPIRE_INTERVAL_SECS
+from orchestrator.shadow_wiring import SHADOW_SETTLE_INTERVAL_SECS
 from orchestrator.slot_lease import SlotLease
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.workflow import WorkflowMetrics
@@ -191,7 +192,7 @@ class TestTaskReportFromRun:
 
 
 class TestRegistration:
-    def test_shadow_eval_starts_before_the_merge_worker_and_expire_sweeps(self, tmp_path):
+    def test_shadow_eval_starts_before_the_merge_worker_and_settle_sweeps(self, tmp_path):
         harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
         harness._build_lifecycle_registry()
         assert harness._lifecycle is not None
@@ -199,9 +200,10 @@ class TestRegistration:
         names = [s.name for s in harness._lifecycle.services]
 
         assert names.index('shadow-eval') == names.index('merge-worker') - 1
-        expire = _service(harness, 'shadow-expire')
-        assert isinstance(expire, BackgroundService)
-        assert expire.interval_secs == SHADOW_EXPIRE_INTERVAL_SECS
+        assert 'shadow-expire' not in names
+        settle = _service(harness, 'shadow-settle')
+        assert isinstance(settle, BackgroundService)
+        assert settle.interval_secs == SHADOW_SETTLE_INTERVAL_SECS
 
 
 @pytest.mark.asyncio
@@ -263,29 +265,71 @@ class TestShadowEvalService:
         assert captured.kwargs['shadow_coordinator'] is None
 
 
+def _settle_pass(harness: Harness) -> BackgroundService:
+    settle = _service(harness, 'shadow-settle')
+    assert isinstance(settle, BackgroundService)
+    return settle
+
+
+def _live_status(harness: Harness, status: str) -> None:
+    harness.scheduler.get_task.return_value = {'id': _TASK, 'status': status, 'metadata': {}}
+
+
 @pytest.mark.asyncio
-class TestShadowExpireService:
+class TestShadowSettleService:
+    async def _awaiting(self, harness: Harness, *, age: timedelta) -> ShadowCell:
+        await _managed(harness, 'shadow-eval').start()
+        cell = _cell(5, state=ShadowCellState.AWAITING_REFERENCE, run_id='run-old',
+                     opened_at=datetime.now(UTC) - age, task_id=_TASK)
+        _run_store(harness).insert_shadow_cell(cell)
+        return cell
+
+    async def test_a_pass_settles_a_cancelled_tasks_cell_none(self, run_harness):
+        cell = await self._awaiting(run_harness, age=timedelta(minutes=30))
+        _live_status(run_harness, 'cancelled')
+
+        await _settle_pass(run_harness).pass_fn()
+
+        row = _run_store(run_harness).get_shadow_cell(cell.cell_id)
+        assert row is not None
+        assert (row.state, row.reference_kind) == (ShadowCellState.SETTLED, ReferenceKind.NONE)
+
+    async def test_a_pass_leaves_a_blocked_tasks_cell_awaiting(self, run_harness):
+        cell = await self._awaiting(run_harness, age=timedelta(minutes=30))
+        _live_status(run_harness, 'blocked')
+
+        await _settle_pass(run_harness).pass_fn()
+
+        row = _run_store(run_harness).get_shadow_cell(cell.cell_id)
+        assert row is not None
+        assert row.state is ShadowCellState.AWAITING_REFERENCE
+
     async def test_a_pass_expires_an_overdue_awaiting_cell(self, run_harness):
-        await _managed(run_harness, 'shadow-eval').start()
-        store = _run_store(run_harness)
-        overdue = _cell(3, state=ShadowCellState.AWAITING_REFERENCE, run_id='run-old',
-                        opened_at=datetime.now(UTC) - timedelta(hours=200))
-        store.insert_shadow_cell(overdue)
-        expire = _service(run_harness, 'shadow-expire')
-        assert isinstance(expire, BackgroundService)
+        overdue = await self._awaiting(run_harness, age=timedelta(hours=200))
+        _live_status(run_harness, 'in-progress')
 
-        await expire.pass_fn()
+        await _settle_pass(run_harness).pass_fn()
 
-        row = store.get_shadow_cell(overdue.cell_id)
+        row = _run_store(run_harness).get_shadow_cell(overdue.cell_id)
         assert row is not None
         assert (row.state, row.reason) == (ShadowCellState.EXPIRED, 'settle_deadline')
 
+    async def test_a_cancelled_tasks_overdue_cell_settles_none_rather_than_expiring(
+        self, run_harness,
+    ):
+        overdue = await self._awaiting(run_harness, age=timedelta(hours=200))
+        _live_status(run_harness, 'cancelled')
+
+        await _settle_pass(run_harness).pass_fn()
+
+        row = _run_store(run_harness).get_shadow_cell(overdue.cell_id)
+        assert row is not None
+        assert (row.state, row.reference_kind) == (ShadowCellState.SETTLED, ReferenceKind.NONE)
+
     async def test_a_pass_without_a_coordinator_does_nothing(self, tmp_path):
         harness = build_slot_harness(_config(tmp_path), task_id=_TASK)
-        expire = _service(harness, 'shadow-expire')
-        assert isinstance(expire, BackgroundService)
 
-        await expire.pass_fn()
+        await _settle_pass(harness).pass_fn()
 
 
 def _done() -> TerminalReport:

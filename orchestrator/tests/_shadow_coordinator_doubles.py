@@ -180,13 +180,15 @@ class FakeRunner:
 class FakeTaskReader:
     """The coordinator's live task read: answers from ``tasks``, recording every read.
 
-    It raises ``raises`` when set, and waits on ``block`` first when set.
+    It raises ``raises`` when set, or ``raises_for[task_id]`` for that task
+    alone, and waits on ``block`` first when set.
     """
 
     def __init__(self) -> None:
         self.tasks: dict[str, dict] = {}
         self.reads: list[str] = []
         self.raises: BaseException | None = None
+        self.raises_for: dict[str, BaseException] = {}
         self.block: asyncio.Event | None = None
         self.read_started = asyncio.Event()
 
@@ -195,8 +197,9 @@ class FakeTaskReader:
         self.read_started.set()
         if self.block is not None:
             await self.block.wait()
-        if self.raises is not None:
-            raise self.raises
+        raises = self.raises or self.raises_for.get(task_id)
+        if raises is not None:
+            raise raises
         return self.tasks.get(task_id)
 
 
