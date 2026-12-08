@@ -44,7 +44,7 @@ from typing import Any
 import pytest
 from _eval_config_lookup import named_eval_config
 from _git_fixtures import seed_repo
-from _orch_helpers import build_usage_gate
+from _orch_helpers import build_usage_gate, wait_responsive
 from _workflow_helpers import AgentStub, FakeScheduler, agent_side_artifacts
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.config_models import AccountConfig
@@ -430,11 +430,18 @@ class LiveAgents(AgentStub):
             self._gate.set()
 
     async def until_held(self, count: int, *, timeout: float = 60.0) -> list[Path]:
-        """Wait until *count* shadow implementers wait at the hold; the cwds they were handed."""
+        """Wait until *count* shadow implementers wait at the hold; the cwds they were handed.
+
+        Charged in event-loop-responsive time: before the hold each cell cuts
+        a worktree and sets up its eval, which a loaded host stretches.
+        """
+        return await wait_responsive(
+            self._held_at_least(count), timeout=timeout, label=f'{count} shadow implementer(s) held',
+        )
+
+    async def _held_at_least(self, count: int) -> list[Path]:
         async with self._held_changed:
-            await asyncio.wait_for(
-                self._held_changed.wait_for(lambda: len(self._held) >= count), timeout,
-            )
+            await self._held_changed.wait_for(lambda: len(self._held) >= count)
             return list(self._held)
 
     def shadow_calls(self) -> list[ImplementerCall]:
