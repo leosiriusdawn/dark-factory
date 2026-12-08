@@ -4,11 +4,12 @@ set -euo pipefail
 # install_laptop_merge_verify_trim.sh
 #
 # SCOPE: workstation-side, idempotent install of reify's merge-verify target
-# trim (reify task 9246) onto the remote verify host leo-laptop, over ssh.
-# It is the before_done.script of a dark_factory deterministic deploy task that
-# depends on reify:9246, so the DeterministicRunner runs it once, after 9246
-# lands. Any non-zero exit makes the runner file a born-at-L2 escalation and
-# block the task; it never re-runs the script.
+# trim (reify task 9246) onto one remote verify host, over BatchMode ssh. The
+# host's ssh name, its reify checkout and its worktree base come from that
+# host's verify-host roster entry (scripts/deploy/task_verify_lanes_roster.py
+# resolve), never from this script. Usable as the before_done.script of a
+# deterministic deploy task: any non-zero exit makes the DeterministicRunner
+# file a born-at-L2 escalation and block the task; it never re-runs the script.
 #
 # WHY IT EXISTS: leo-laptop's root fs filled on 2026-10-16 (esc-5509-2) because
 # reify's persistent .worktrees/_merge-verify/target keeps every superseded
@@ -27,7 +28,8 @@ set -euo pipefail
 #
 # ORDER OF OPERATIONS (each step aborts non-zero on any problem)
 #   1. The four deliverables are present in the reify source checkout and
-#      meet the contract above.
+#      meet the contract above. Then the roster entry gives the ssh host, the
+#      reify checkout on the host and its worktree base.
 #   2. The host answers ssh (BatchMode) and passes a read-only preflight: a
 #      systemd --user bus, crontab, the _merge-verify target dir, and a mount
 #      that tracks atime (the trim reads atime; noatime would make it unsafe).
@@ -45,19 +47,25 @@ set -euo pipefail
 # Env overrides:
 #   SSH                ssh invocation prefix
 #                      (default: "ssh -o BatchMode=yes -o ConnectTimeout=15")
-#   LAPTOP_HOST        target host (default: leo-laptop)
+#   ROSTER_HOST        the roster's host name (default: laptop)
+#   ROSTER_PROJECT     the roster's project id on that host (default: reify)
 #   REIFY_SOURCE_ROOT  workstation reify checkout the files are copied from
 #                      (default: /home/leo/src/reify)
-#   REMOTE_REIFY_ROOT  reify checkout path ON THE HOST, used to find the
-#                      _merge-verify target and the crontab's old script path
-#                      (default: /home/leo/src/reify)
 #   BACKUP_LABEL       suffix for crontab / unit backups (default: a timestamp)
+#   VERIFY_HOST_PYTHON interpreter for the roster helper
+#                      (default: this checkout's .venv)
+#   ORCH_VERIFY_HOSTS_FILE passes through to the roster helper.
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECKOUT="$(cd "$HERE/../.." && pwd)"
+HELPER="$HERE/task_verify_lanes_roster.py"
 
 SSH="${SSH:-ssh -o BatchMode=yes -o ConnectTimeout=15}"
-LAPTOP_HOST="${LAPTOP_HOST:-leo-laptop}"
+ROSTER_HOST="${ROSTER_HOST:-laptop}"
+ROSTER_PROJECT="${ROSTER_PROJECT:-reify}"
 REIFY_SOURCE_ROOT="${REIFY_SOURCE_ROOT:-/home/leo/src/reify}"
-REMOTE_REIFY_ROOT="${REMOTE_REIFY_ROOT:-/home/leo/src/reify}"
 BACKUP_LABEL="${BACKUP_LABEL:-$(date +%Y%m%d%H%M%S)}"
+PY="${VERIFY_HOST_PYTHON:-$CHECKOUT/.venv/bin/python}"
 
 UNIT="reify-merge-verify-trim"
 LIB_REL=".local/lib/reify-verify-host"
@@ -98,14 +106,19 @@ grep -qF "_merge-verify" "$REIFY_SOURCE_ROOT/$GC_SCRIPT" \
     || die "$GC_SCRIPT does not mention _merge-verify; it would still wipe the warm target"
 log "deliverables OK in $REIFY_SOURCE_ROOT"
 
+assignments="$("$PY" "$HELPER" resolve "$ROSTER_HOST" "$ROSTER_PROJECT")" \
+    || die "cannot resolve $ROSTER_PROJECT on $ROSTER_HOST from the roster"
+eval "$assignments"
+TARGET_DIR="$WORKTREE_BASE/_merge-verify/target"
+CRON_OLD="$PROJECT_ROOT/$GC_SCRIPT"
+
 # ── 2. reachability + read-only preflight ─────────────────────────────────
-$SSH "$LAPTOP_HOST" true || die "ssh $LAPTOP_HOST failed (BatchMode)"
+$SSH "$SSH_HOST" true || die "ssh $SSH_HOST failed (BatchMode)"
 
-TARGET_DIR="$REMOTE_REIFY_ROOT/.worktrees/_merge-verify/target"
-CRON_OLD="$REMOTE_REIFY_ROOT/$GC_SCRIPT"
-
+# ssh joins its arguments into one remote command line, so each is quoted.
+printf -v remote_args '%q ' "$TARGET_DIR"
 # Single-quoted heredoc: expanded on the HOST. $1 = TARGET_DIR.
-$SSH "$LAPTOP_HOST" bash -s -- "$TARGET_DIR" <<'PREFLIGHT_EOF' || die "preflight failed on $LAPTOP_HOST"
+$SSH "$SSH_HOST" "bash -s -- $remote_args" <<'PREFLIGHT_EOF' || die "preflight failed on $SSH_HOST"
 set -euo pipefail
 target="$1"
 systemctl --user show-environment >/dev/null 2>&1 \
@@ -120,7 +133,7 @@ echo "preflight OK: $target (mount $opts), free: $(df -h --output=avail "$target
 PREFLIGHT_EOF
 
 if [ "$MODE" = "check" ]; then
-    log "check mode: would install ${DELIVERABLES[*]} into ~/$LIB_REL and the user unit dir on $LAPTOP_HOST,"
+    log "check mode: would install ${DELIVERABLES[*]} into ~/$LIB_REL and the user unit dir on $SSH_HOST,"
     log "  repoint the crontab line $CRON_OLD -> ~/$LIB_REL/gc-worktree-targets.sh,"
     log "  enable --now $UNIT.timer, and run $UNIT.service once. Nothing changed."
     exit 0
@@ -129,14 +142,15 @@ fi
 # ── 3. copy the deliverables to a staging dir on the host ─────────────────
 STAGE_REL="$LIB_REL/.staging"
 tar -C "$REIFY_SOURCE_ROOT" -cf - "${DELIVERABLES[@]}" \
-    | $SSH "$LAPTOP_HOST" "rm -rf $STAGE_REL && mkdir -p $STAGE_REL && tar -xf - -C $STAGE_REL" \
-    || die "copying the deliverables to $LAPTOP_HOST failed"
+    | $SSH "$SSH_HOST" "rm -rf $STAGE_REL && mkdir -p $STAGE_REL && tar -xf - -C $STAGE_REL" \
+    || die "copying the deliverables to $SSH_HOST failed"
 
 # ── 4-6. install, repoint cron, enable, run once ──────────────────────────
 # Single-quoted heredoc: expanded on the HOST. Positional args:
 #   $1 UNIT  $2 LIB_REL  $3 CRON_OLD  $4 BACKUP_LABEL  $5 TARGET_DIR
-$SSH "$LAPTOP_HOST" bash -s -- "$UNIT" "$LIB_REL" "$CRON_OLD" "$BACKUP_LABEL" "$TARGET_DIR" <<'APPLY_EOF' \
-    || die "install on $LAPTOP_HOST failed (see output above)"
+printf -v remote_args '%q ' "$UNIT" "$LIB_REL" "$CRON_OLD" "$BACKUP_LABEL" "$TARGET_DIR"
+$SSH "$SSH_HOST" "bash -s -- $remote_args" <<'APPLY_EOF' \
+    || die "install on $SSH_HOST failed (see output above)"
 set -euo pipefail
 unit="$1"; lib="$HOME/$2"; cron_old="$3"; label="$4"; target="$5"
 stage="$lib/.staging"
@@ -198,4 +212,4 @@ if command -v loginctl >/dev/null \
 fi
 APPLY_EOF
 
-log "done: $UNIT.timer installed and verified on $LAPTOP_HOST"
+log "done: $UNIT.timer installed and verified on $SSH_HOST"
