@@ -1159,6 +1159,24 @@ class ShadowCoordinator:
             return []
         return await self._settle_task(finalized.task_id, reference)
 
+    async def settle_cancelled(self) -> list[str]:
+        """Settle unreferenced every awaiting cell whose task's live record is cancelled.
+
+        The cell ids settled. Never raises.
+        """
+        settled: list[str] = []
+        try:
+            awaiting = await asyncio.to_thread(
+                self._deps.store.find_shadow_cells,
+                self._query(states=frozenset({ShadowCellState.AWAITING_REFERENCE})),
+            )
+            for task_id in dict.fromkeys(cell.task_id for cell in awaiting):
+                if task_is_cancelled(await self._read_live_task(task_id)):
+                    settled.extend(await self._settle_task(task_id, ShadowReference.none()))
+        except Exception:
+            logger.exception('shadow coordinator: the cancelled-task settle sweep failed')
+        return settled
+
     async def _settle_task(self, task_id: str, reference: ShadowReference) -> list[str]:
         """The one settle path of both entry points; like on_phase, it never raises."""
         try:

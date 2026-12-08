@@ -48,8 +48,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    'SHADOW_EXPIRE_INTERVAL_SECS',
     'SHADOW_RESULTS_DIR',
+    'SHADOW_SETTLE_INTERVAL_SECS',
     'TaskRecordSource',
     'build_shadow_coordinator',
     'incumbent_names',
@@ -57,8 +57,8 @@ __all__ = [
     'storm_escalator',
 ]
 
-SHADOW_EXPIRE_INTERVAL_SECS = 600.0
-"""How often the harness expires awaiting cells whose settle deadline has passed."""
+SHADOW_SETTLE_INTERVAL_SECS = 600.0
+"""How often the harness settles a cancelled task's awaiting cells, then expires overdue ones."""
 
 SHADOW_RESULTS_DIR = Path('data') / 'orchestrator' / 'shadow_results'
 """Where each cell's eval result is written, relative to the project root."""

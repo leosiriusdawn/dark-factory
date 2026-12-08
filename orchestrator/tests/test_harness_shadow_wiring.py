@@ -271,13 +271,13 @@ def _settle_pass(harness: Harness) -> BackgroundService:
     return settle
 
 
-def _live_status(harness: Harness, status: str) -> None:
-    harness.scheduler.get_task.return_value = {'id': _TASK, 'status': status, 'metadata': {}}
-
-
 @pytest.mark.asyncio
 class TestShadowSettleService:
-    async def _awaiting(self, harness: Harness, *, age: timedelta) -> ShadowCell:
+    async def _awaiting(self, harness: Harness, *, age: timedelta, status: str) -> ShadowCell:
+        """An awaiting cell of _TASK, whose live record the coordinator reads as *status*."""
+        harness.scheduler.get_task = AsyncMock(
+            return_value={'id': _TASK, 'status': status, 'metadata': {}},
+        )
         await _managed(harness, 'shadow-eval').start()
         cell = _cell(5, state=ShadowCellState.AWAITING_REFERENCE, run_id='run-old',
                      opened_at=datetime.now(UTC) - age, task_id=_TASK)
@@ -285,8 +285,7 @@ class TestShadowSettleService:
         return cell
 
     async def test_a_pass_settles_a_cancelled_tasks_cell_none(self, run_harness):
-        cell = await self._awaiting(run_harness, age=timedelta(minutes=30))
-        _live_status(run_harness, 'cancelled')
+        cell = await self._awaiting(run_harness, age=timedelta(minutes=30), status='cancelled')
 
         await _settle_pass(run_harness).pass_fn()
 
@@ -295,8 +294,7 @@ class TestShadowSettleService:
         assert (row.state, row.reference_kind) == (ShadowCellState.SETTLED, ReferenceKind.NONE)
 
     async def test_a_pass_leaves_a_blocked_tasks_cell_awaiting(self, run_harness):
-        cell = await self._awaiting(run_harness, age=timedelta(minutes=30))
-        _live_status(run_harness, 'blocked')
+        cell = await self._awaiting(run_harness, age=timedelta(minutes=30), status='blocked')
 
         await _settle_pass(run_harness).pass_fn()
 
@@ -305,8 +303,7 @@ class TestShadowSettleService:
         assert row.state is ShadowCellState.AWAITING_REFERENCE
 
     async def test_a_pass_expires_an_overdue_awaiting_cell(self, run_harness):
-        overdue = await self._awaiting(run_harness, age=timedelta(hours=200))
-        _live_status(run_harness, 'in-progress')
+        overdue = await self._awaiting(run_harness, age=timedelta(hours=200), status='in-progress')
 
         await _settle_pass(run_harness).pass_fn()
 
@@ -317,8 +314,7 @@ class TestShadowSettleService:
     async def test_a_cancelled_tasks_overdue_cell_settles_none_rather_than_expiring(
         self, run_harness,
     ):
-        overdue = await self._awaiting(run_harness, age=timedelta(hours=200))
-        _live_status(run_harness, 'cancelled')
+        overdue = await self._awaiting(run_harness, age=timedelta(hours=200), status='cancelled')
 
         await _settle_pass(run_harness).pass_fn()
 

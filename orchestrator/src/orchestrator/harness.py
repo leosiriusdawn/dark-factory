@@ -300,7 +300,7 @@ from orchestrator.service_restart import (
     schedule_detached_systemd_restart,
 )
 from orchestrator.shadow_eval import ShadowCoordinator
-from orchestrator.shadow_wiring import SHADOW_EXPIRE_INTERVAL_SECS, build_shadow_coordinator
+from orchestrator.shadow_wiring import SHADOW_SETTLE_INTERVAL_SECS, build_shadow_coordinator
 from orchestrator.slot_exception_backstop import (
     SlotExceptionStreaks,
     block_repeated_slot_failure,
@@ -2665,7 +2665,7 @@ class Harness:
         ptodo-liveness-sweep, deferred-suggestion-recovery, task-meta-gc,
         stale-service-restart, merge-heartbeat, verify-admission-watch,
         flake-debt-drain, flake-debt-resolution, flake-ledger-health,
-        progress-age, shadow-expire.
+        progress-age, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2872,9 +2872,9 @@ class Harness:
         ))
         registry.register(self._progress_age_service(sweep_backoff))
         registry.register(BackgroundService(
-            name='shadow-expire',
-            pass_fn=self._run_shadow_expire_pass,
-            interval_secs=SHADOW_EXPIRE_INTERVAL_SECS,
+            name='shadow-settle',
+            pass_fn=self._run_shadow_settle_pass,
+            interval_secs=SHADOW_SETTLE_INTERVAL_SECS,
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -13021,9 +13021,14 @@ class Harness:
         if self._shadow_coordinator is not None:
             await self._shadow_coordinator.aclose()
 
-    async def _run_shadow_expire_pass(self) -> None:
-        """``pass_fn`` for 'shadow-expire': expire awaiting cells past their settle deadline."""
+    async def _run_shadow_settle_pass(self) -> None:
+        """``pass_fn`` for 'shadow-settle': settle cancelled tasks' awaiting cells, then expire.
+
+        Settling first means a cancelled task's overdue cell settles none
+        rather than expiring.
+        """
         if self._shadow_coordinator is not None:
+            await self._shadow_coordinator.settle_cancelled()
             await self._shadow_coordinator.expire(datetime.now(UTC))
 
     async def _start_merge_worker(self) -> None:
