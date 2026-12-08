@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 from _audit_stall import AuditStall, stalling_first_audit_event
-from _orch_helpers import wait_responsive
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 from _poll_responsive import poll_responsive
 
 from orchestrator.verify_categories import FailureCategory, IncompleteRunCause
@@ -639,12 +639,12 @@ async def test_each_channel_filesystem_op_runs_off_the_event_loop(
         task = asyncio.create_task(leg(tmp_path, arm))
         await poll_responsive(
             lambda: bool(armed) and armed[0].reached(),
-            timeout=15.0, label=f'the channel {event} to be reached',
+            timeout=MERGE_RESULT_TIMEOUT, label=f'the channel {event} to be reached',
         )
         [stall] = armed
         assert not stall.blocked_loop, f'the channel {event} ran on the event loop thread'
         stall.release()
-        await wait_responsive(task, timeout=15.0, label=f'the leg to end once its {event} is released')
+        await wait_responsive(task, timeout=MERGE_RESULT_TIMEOUT, label=f'the leg to end once its {event} is released')
 
 
 async def _yield_to_the_loop(times: int) -> None:
@@ -668,11 +668,11 @@ async def test_a_leg_cancelled_while_its_channel_is_being_created_leaves_no_chan
         'tempfile.mkstemp', path_fragment=CHANNEL_FILE_FRAGMENT, loop_thread=threading.get_ident(),
     ) as stall:
         task = asyncio.create_task(leg())
-        await poll_responsive(stall.reached, timeout=15.0, label='the channel create to be reached')
+        await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the channel create to be reached')
         assert not stall.blocked_loop, 'the channel create ran on the event loop thread'
         task.cancel()
         stall.release()
-        await wait_responsive(asyncio.wait([task]), timeout=15.0, label='the cancelled leg to end')
+        await wait_responsive(asyncio.wait([task]), timeout=MERGE_RESULT_TIMEOUT, label='the cancelled leg to end')
 
     assert task.cancelled()
     assert _channel_files(tmp_path) == []
@@ -693,19 +693,19 @@ async def test_a_leg_cancelled_again_while_its_channel_is_being_removed_ends_onl
             await asyncio.Event().wait()
 
     task = asyncio.create_task(leg())
-    await wait_responsive(in_body.wait(), timeout=15.0, label='the leg to reach its body')
+    await wait_responsive(in_body.wait(), timeout=MERGE_RESULT_TIMEOUT, label='the leg to reach its body')
     with stalling_first_audit_event(
         'os.remove', path_fragment=CHANNEL_FILE_FRAGMENT, loop_thread=threading.get_ident(),
     ) as stall:
         task.cancel()
-        await poll_responsive(stall.reached, timeout=15.0, label='the channel remove to be reached')
+        await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the channel remove to be reached')
         assert not stall.blocked_loop, 'the channel remove ran on the event loop thread'
         task.cancel()
         await _yield_to_the_loop(5)
 
         assert not task.done(), 'the leg ended while its channel was still being removed'
         stall.release()
-        await wait_responsive(asyncio.wait([task]), timeout=15.0, label='the leg to end once its channel is removed')
+        await wait_responsive(asyncio.wait([task]), timeout=MERGE_RESULT_TIMEOUT, label='the leg to end once its channel is removed')
 
     assert task.cancelled()
     [path] = paths

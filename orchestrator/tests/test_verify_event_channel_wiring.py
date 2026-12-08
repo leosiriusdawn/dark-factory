@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from _audit_stall import stalling_first_audit_event
+from _orch_helpers import MERGE_RESULT_TIMEOUT
 from _poll_responsive import poll_responsive
 from _verify_leg_scripts import (
     FIXTURES,
@@ -154,7 +155,7 @@ async def test_the_leg_channel_is_created_off_the_event_loop(tmp_path: Path) -> 
         'tempfile.mkstemp', path_fragment='df-verify-events-', loop_thread=threading.get_ident(),
     ) as stall:
         task = asyncio.create_task(verify(tmp_path))
-        await poll_responsive(stall.reached, timeout=30.0, label='the leg channel create to be reached')
+        await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the leg channel create to be reached')
         assert not stall.blocked_loop, 'run_verification created the leg channel on the event loop thread'
         stall.release()
         result = await task
