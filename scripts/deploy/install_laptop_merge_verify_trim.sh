@@ -25,16 +25,25 @@ set -euo pipefail
 #       %h/.local/lib/reify-verify-host/prune-unconsulted-target.sh and exits 0
 #       when it skips because a verify holds the lane lock
 #   deploy/systemd/reify-merge-verify-trim.timer
+# and with reify 11426: the service builds its lock and target paths from
+# ${REIFY_WORKTREE_BASE}, and gc-worktree-targets.sh reads REIFY_WORKTREE_BASE.
+# The roster's worktree base reaches both through that variable: a drop-in,
+# reify-merge-verify-trim.service.d/worktree-base.conf, generated here, and the
+# gc cron line. The base is refused unless it matches SAFE_WORKTREE_BASE_RE: it
+# is written into a unit file (% is a specifier) and a crontab line (% is a
+# newline, whitespace splits words).
 #
 # ORDER OF OPERATIONS (each step aborts non-zero on any problem)
 #   1. The four deliverables are present in the reify source checkout and
 #      meet the contract above. Then the roster entry gives the ssh host, the
-#      reify checkout on the host and its worktree base.
+#      reify checkout on the host and its worktree base, which must be safe;
+#      the drop-in is generated on the workstation.
 #   2. The host answers ssh (BatchMode) and passes a read-only preflight: a
 #      systemd --user bus, crontab, the _merge-verify target dir, and a mount
 #      that tracks atime (the trim reads atime; noatime would make it unsafe).
 #      --check / --dry-run stops here and prints the plan.
-#   3. Copy the four files to the host (staging dir, then install).
+#   3. Copy the four files and the drop-in to the host (staging dir, then
+#      install; a differing installed unit or drop-in is backed up first).
 #   4. Repoint the crontab's gc-worktree-targets.sh line from the dirty
 #      checkout's copy to the installed one (crontab backed up first).
 #   5. daemon-reload, enable --now the timer, confirm enabled + active.
@@ -74,6 +83,8 @@ GC_SCRIPT="scripts/gc-worktree-targets.sh"
 SERVICE_SRC="deploy/systemd/$UNIT.service"
 TIMER_SRC="deploy/systemd/$UNIT.timer"
 DELIVERABLES=("$TRIM_SCRIPT" "$GC_SCRIPT" "$SERVICE_SRC" "$TIMER_SRC")
+readonly DROP_IN="$UNIT.service.d/worktree-base.conf"
+readonly SAFE_WORKTREE_BASE_RE='^/[A-Za-z0-9._/+@-]+$'
 
 MODE="apply"
 for arg in "$@"; do
@@ -104,13 +115,28 @@ grep -qF "%h/$LIB_REL/prune-unconsulted-target.sh" "$REIFY_SOURCE_ROOT/$SERVICE_
     || die "$SERVICE_SRC does not run %h/$LIB_REL/prune-unconsulted-target.sh (the installed copy)"
 grep -qF "_merge-verify" "$REIFY_SOURCE_ROOT/$GC_SCRIPT" \
     || die "$GC_SCRIPT does not mention _merge-verify; it would still wipe the warm target"
+grep -qF '${REIFY_WORKTREE_BASE}' "$REIFY_SOURCE_ROOT/$SERVICE_SRC" \
+    || die "$SERVICE_SRC does not build its paths from \${REIFY_WORKTREE_BASE} (reify 11426); the roster's worktree base would be ignored"
+grep -qF 'REIFY_WORKTREE_BASE' "$REIFY_SOURCE_ROOT/$GC_SCRIPT" \
+    || die "$GC_SCRIPT does not read REIFY_WORKTREE_BASE (reify 11426); the roster's worktree base would be ignored"
 log "deliverables OK in $REIFY_SOURCE_ROOT"
 
 assignments="$("$PY" "$HELPER" resolve "$ROSTER_HOST" "$ROSTER_PROJECT")" \
     || die "cannot resolve $ROSTER_PROJECT on $ROSTER_HOST from the roster"
 eval "$assignments"
+[[ "$WORKTREE_BASE" =~ $SAFE_WORKTREE_BASE_RE ]] \
+    || die "the worktree base '$WORKTREE_BASE' does not match $SAFE_WORKTREE_BASE_RE: it is written into a systemd unit (% is a specifier) and a crontab line (% is a newline, whitespace splits words)"
 TARGET_DIR="$WORKTREE_BASE/_merge-verify/target"
 CRON_OLD="$PROJECT_ROOT/$GC_SCRIPT"
+
+DROP_IN_ROOT="$(mktemp -d)"
+trap 'rm -rf "$DROP_IN_ROOT"' EXIT
+mkdir -p "$DROP_IN_ROOT/deploy/systemd/$(dirname "$DROP_IN")"
+printf '%s\n' \
+    "# Written by dark-factory's install_laptop_merge_verify_trim.sh from the verify-host roster." \
+    "[Service]" \
+    "Environment=REIFY_WORKTREE_BASE=$WORKTREE_BASE" \
+    >"$DROP_IN_ROOT/deploy/systemd/$DROP_IN"
 
 # ── 2. reachability + read-only preflight ─────────────────────────────────
 $SSH "$SSH_HOST" true || die "ssh $SSH_HOST failed (BatchMode)"
@@ -141,32 +167,32 @@ fi
 
 # ── 3. copy the deliverables to a staging dir on the host ─────────────────
 STAGE_REL="$LIB_REL/.staging"
-tar -C "$REIFY_SOURCE_ROOT" -cf - "${DELIVERABLES[@]}" \
+tar -C "$REIFY_SOURCE_ROOT" -cf - "${DELIVERABLES[@]}" -C "$DROP_IN_ROOT" "deploy/systemd/$DROP_IN" \
     | $SSH "$SSH_HOST" "rm -rf $STAGE_REL && mkdir -p $STAGE_REL && tar -xf - -C $STAGE_REL" \
     || die "copying the deliverables to $SSH_HOST failed"
 
 # ── 4-6. install, repoint cron, enable, run once ──────────────────────────
 # Single-quoted heredoc: expanded on the HOST. Positional args:
-#   $1 UNIT  $2 LIB_REL  $3 CRON_OLD  $4 BACKUP_LABEL  $5 TARGET_DIR
-printf -v remote_args '%q ' "$UNIT" "$LIB_REL" "$CRON_OLD" "$BACKUP_LABEL" "$TARGET_DIR"
+#   $1 UNIT  $2 LIB_REL  $3 CRON_OLD  $4 BACKUP_LABEL  $5 TARGET_DIR  $6 DROP_IN
+printf -v remote_args '%q ' "$UNIT" "$LIB_REL" "$CRON_OLD" "$BACKUP_LABEL" "$TARGET_DIR" "$DROP_IN"
 $SSH "$SSH_HOST" "bash -s -- $remote_args" <<'APPLY_EOF' \
     || die "install on $SSH_HOST failed (see output above)"
 set -euo pipefail
-unit="$1"; lib="$HOME/$2"; cron_old="$3"; label="$4"; target="$5"
+unit="$1"; lib="$HOME/$2"; cron_old="$3"; label="$4"; target="$5"; drop_in="$6"
 stage="$lib/.staging"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-mkdir -p "$unit_dir"
+mkdir -p "$unit_dir/$(dirname "$drop_in")"
 
-for f in "$unit.service" "$unit.timer"; do
+for f in "$unit.service" "$unit.timer" "$drop_in"; do
     if [ -f "$unit_dir/$f" ] && ! cmp -s "$stage/deploy/systemd/$f" "$unit_dir/$f"; then
-        cp "$unit_dir/$f" "$lib/$f.bak-$label"
+        cp "$unit_dir/$f" "$lib/$(basename "$f").bak-$label"
     fi
     install -m 0644 "$stage/deploy/systemd/$f" "$unit_dir/$f"
 done
 install -m 0755 "$stage/scripts/prune-unconsulted-target.sh" "$lib/prune-unconsulted-target.sh"
 install -m 0755 "$stage/scripts/gc-worktree-targets.sh" "$lib/gc-worktree-targets.sh"
 rm -rf "$stage"
-echo "installed $unit.{service,timer} into $unit_dir and scripts into $lib"
+echo "installed $unit.{service,timer} and $drop_in into $unit_dir and scripts into $lib"
 
 cron_new="$lib/gc-worktree-targets.sh"
 current="$(crontab -l 2>/dev/null || true)"
