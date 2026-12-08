@@ -1364,6 +1364,7 @@ class GraphitiBackend:
         self._graph_access: GraphAccess | None = None
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
         self._write_timeout: float = config.queue.backend_write_timeout_seconds
+        self._episode_timeout: float = config.queue.write_timeout_max_seconds
         # First-write provisioning runs INSIDE the triggering write's own budget
         # (the durable queue's whole-write wait_for), so it gets the read budget:
         # spending the write budget there would let a hung index read time out
@@ -1469,6 +1470,12 @@ class GraphitiBackend:
         """``await_within`` under this backend's WRITE budget."""
         return await await_within(
             awaitable, store=STORE, op=op, budget_s=self._write_timeout,
+        )
+
+    async def _timed_episode_write(self, awaitable: Awaitable[_T], op: str) -> _T:
+        """``await_within`` under the longest a queued attempt may run."""
+        return await await_within(
+            awaitable, store=STORE, op=op, budget_s=self._episode_timeout,
         )
 
     # --- Per-request driver routing ---
@@ -1866,6 +1873,10 @@ class GraphitiBackend:
         ``extraction_category`` selects the extraction route of the backend's
         LLM client (llm_clients.py::CategoryRoutedLLMClient).
 
+        The whole LLM pipeline runs under ``queue.write_timeout_max_seconds``,
+        the longest a queued attempt may run, so the queue's escalated attempt
+        budget is never undercut by a shorter inner one.
+
         ``unverified_claim`` (task 3142) prefixes ``source_description`` with
         ``'[unverified_claim] '``, exactly as ``temporal_context`` prefixes it
         with ``'[temporal:X] '``. It is applied OUTERMOST so the caveat is the
@@ -1903,7 +1914,7 @@ class GraphitiBackend:
             source_description = f'[unverified_claim] {source_description}'
         try:
             with extraction_category_scope(extraction_category):
-                return await self._timed_write(
+                return await self._timed_episode_write(
                     client.add_episode(
                         name=name,
                         episode_body=content,

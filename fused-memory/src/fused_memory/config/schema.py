@@ -16,6 +16,7 @@ from pydantic_settings import (
 from shared.config_models import UsageCapConfig
 from shared.project_layout import USAGE_ACCOUNTS_FILE_ENV, USAGE_ACCOUNTS_RELPATH
 
+from fused_memory.attempt_budget import AttemptBudgetPolicy
 from fused_memory.config.checkout_anchor import anchor_at_checkout
 from fused_memory.config.overlay import (
     OVERLAY_ENV_VAR,
@@ -677,6 +678,7 @@ class QueueConfig(BaseModel):
         'APITimeoutError',
     ])
     write_timeout_seconds: float = Field(default=120.0)
+    write_timeout_max_seconds: float = Field(default=480.0)
     backend_read_timeout_seconds: float = Field(default=30.0)
     backend_write_timeout_seconds: float = Field(default=120.0)
     search_timeout_seconds: float = Field(default=15.0)
@@ -688,6 +690,13 @@ class QueueConfig(BaseModel):
     @classmethod
     def _anchor_data_dir(cls, value: str) -> str:
         return anchor_at_checkout(value)
+
+    @model_validator(mode='after')
+    def _validate_attempt_budget(self) -> 'QueueConfig':
+        AttemptBudgetPolicy(
+            base_s=self.write_timeout_seconds, max_s=self.write_timeout_max_seconds,
+        )
+        return self
 
     @model_validator(mode='after')
     def _validate_transient_max_attempts(self) -> 'QueueConfig':
