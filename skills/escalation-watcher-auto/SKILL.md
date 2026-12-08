@@ -1060,9 +1060,12 @@ mcp__fused-memory__search_tasks(project_root=<root>, query="<paraphrase of kwarg
 
 **4. Owned.** An owner in `pending`/`in-progress`/`blocked`/`deferred`/`review`/`done` → the ticket is "owned by task N"; never refile. A `cancelled` owner → promote: a refile would reverse a cancel.
 
-**5. Not owned → refile once.** The refile carries the original submission verbatim: its title, description, `details`, `dependencies`, priority, `task_kind` and every metadata key, with the description extended by the original ticket id, its failure reason, the `spawned_from` task and this escalation id. The refile keys overlay the original metadata. The original `suggestion_hash` is kept, so sibling tickets of one finding (a `server_restart` retry) share one R4 key. Overwriting `source` and `spawn_context` takes a refiled follow-up out of the follow-up hold. That is deliberate: `source` is the loop-breaker key.
+**5. Not owned → refile once.** The refile carries the original submission verbatim: its title, description, `details`, `dependencies`, priority, `task_kind` and every metadata key the caller sent (the server-stamped `declared_scope` and `_causation_id` dropped), with the description extended by the original ticket id, its failure reason, the `spawned_from` task and this escalation id. The refile keys overlay the original metadata. The original `suggestion_hash` is kept, so sibling tickets of one finding (a `server_restart` retry) share one R4 key. Overwriting `source` and `spawn_context` takes a refiled follow-up out of the follow-up hold. That is deliberate: `source` is the loop-breaker key.
 
 ```python
+# get_ticket's metadata is the post-stamp value: submit_task refuses a carried
+# declared_scope, and _causation_id is the original run's attribution.
+orig = {k: v for k, v in meta.items() if k not in ("declared_scope", "_causation_id")}
 ticket = mcp__fused-memory__submit_task(
     title=title,
     description="<kwargs.get('description') verbatim> + provenance: <ticket_id>, <reason>, spawned_from, esc id",
@@ -1071,7 +1074,7 @@ ticket = mcp__fused-memory__submit_task(
     priority=kwargs.get("priority", "low"),
     task_kind=kwargs.get("task_kind", "normal"),
     metadata={
-        **meta,
+        **orig,
         "source": "watcher-ticket-failure-refile",
         "spawn_context": "watcher_ticket_failure_refile",
         "spawned_from": meta.get("spawned_from") or "N/A",
@@ -1080,6 +1083,7 @@ ticket = mcp__fused-memory__submit_task(
     },
     project_root=<root>,
 )
+# {"error": ..., "error_type": ...} with NO "ticket" key → nothing was filed → promote with the error.
 result = mcp__fused-memory__resolve_ticket(ticket=ticket["ticket"], project_root=<root>)
 # "created" | "combined" → refiled as task result["task_id"]; "combined" is the curator
 #              catching a racing refile: expected and safe, so add no race-avoidance.

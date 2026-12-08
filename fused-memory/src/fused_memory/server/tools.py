@@ -10676,6 +10676,9 @@ def create_mcp_server(
         the row names its own ``project_id``. The row is durable, so a ticket a
         restart marked ``failed``/``server_restart`` still carries its whole
         submitted payload in ``candidate_json`` (stored JSON text).
+        That payload is stored after submit_task's stamping: its metadata
+        carries ``declared_scope``, which a new submit_task refuses, so drop
+        the stamped keys before resubmitting it.
 
         Answers:
         - the row verbatim, every tickets column;
