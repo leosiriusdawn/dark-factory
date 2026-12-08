@@ -45,14 +45,16 @@ def _cycle_stage(
 ) -> MemoryConsolidator:
     """One cycle's fresh stage whose memory surface reports one edgeless 'tasks 42' node."""
     stage = make_consolidator(
-        project_root='/tmp/reify', project_id=_PROJECT, degenerate_lock_busy_streaks=streaks,
+        project_root='/tmp/reify',
+        project_id=_PROJECT,
+        degenerate_lock_busy_streaks=streaks,
+        filtered_task_tree=FilteredTaskTree(done_tasks=[{'id': 42}]),
+        escalation_queue=queue,
     )
-    stage.filtered_task_tree = FilteredTaskTree(done_tasks=[{'id': 42}])
     stage.memory.find_duplicate_entity_nodes = AsyncMock(
         return_value=[{'uuid': 'node-42', 'created_at': 100, 'edge_count': 0}],
     )
     stage.memory.delete_entity = delete_entity
-    stage._escalation_queue = queue
     return stage
 
 

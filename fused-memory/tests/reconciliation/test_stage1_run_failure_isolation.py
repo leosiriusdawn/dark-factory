@@ -26,6 +26,7 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage
 
 CONSOLIDATOR = 'fused_memory.reconciliation.stages.memory_consolidator'
 FLAG_CHAIN = 'fused_memory.reconciliation.stage1_flag_chain'
@@ -86,13 +87,14 @@ BEST_EFFORT_STEPS = [
 
 def _stage(tmp_path: Path) -> MemoryConsolidator:
     """A stage on which every full-cycle step is reached."""
-    stage = make_consolidator()
-    stage.memory.recon_ledger = None
-    stage._escalation_queue = EscalationQueue(tmp_path / 'escalations')
-    stage.filtered_task_tree = FilteredTaskTree(
-        active_tasks=[{'id': '100', 'status': 'pending'}],
-        done_tasks=[{'id': '7', 'status': 'done'}],
+    stage = make_consolidator(
+        escalation_queue=EscalationQueue(tmp_path / 'escalations'),
+        filtered_task_tree=FilteredTaskTree(
+            active_tasks=[{'id': '100', 'status': 'pending'}],
+            done_tasks=[{'id': '7', 'status': 'done'}],
+        ),
     )
+    stage.memory.recon_ledger = None
     return stage
 
 
@@ -131,7 +133,8 @@ def _full_cycle(failing_callee: str, error: BaseException, cycle_summary: AsyncM
 
 
 async def _run(stage: MemoryConsolidator) -> StageReport:
-    return await stage.run(
+    return await run_stage(
+        stage,
         events=[],
         watermark=Watermark(project_id=stage.project_id),
         prior_reports=[],

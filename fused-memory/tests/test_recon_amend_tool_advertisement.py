@@ -22,6 +22,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from reconciliation.stage_builders import build_stage
 
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import (
@@ -203,10 +204,9 @@ class TestDisallowListForAmendAndEpisodeTools:
         from shared.cli_invoke import build_claude_argv
         from test_stages import _mock_stage_deps
 
-        from fused_memory.models.reconciliation import StageId
         from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 
-        stage = IntegrityCheck(StageId.integrity_check, **_mock_stage_deps())
+        stage = build_stage(IntegrityCheck, _mock_stage_deps())
         disallowed_tools = stage.get_disallowed_tools()
 
         cmd, temp_files = build_claude_argv(

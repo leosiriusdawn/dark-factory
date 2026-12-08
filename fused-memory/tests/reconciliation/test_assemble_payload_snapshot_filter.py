@@ -16,7 +16,8 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
-from reconciliation.consolidator_fixtures import make_consolidator, make_scope
+from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import assemble, run_stage
 
 _SNAPSHOT_LINE = '1505 done / 148 cancelled / 1653 total'
 _BENIGN_LINE_A = 'Entity summary line A'
@@ -64,7 +65,7 @@ class TestAssemblePayloadSnapshotStripping:
         )
 
         watermark = Watermark(project_id='test_project')
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert _SNAPSHOT_LINE not in result, (
             f'Snapshot line must be stripped from assembled payload; got result:\n{result!r}'
@@ -95,20 +96,21 @@ class TestAssemblePayloadSnapshotStripping:
         - Benign surrounding lines are present.
         - stage._entity_summary_snapshot_lines_stripped == 1.
         """
-        stage = make_consolidator()
-        stage.assembled_payload = AssembledPayload(
-            events=[],
-            context_items={
-                'k': ContextItem(
-                    id='k',
-                    source='graphiti',
-                    formatted='Ctx head\n3355 done, 290 cancelled, 3358 total\nCtx tail',
-                )
-            },
+        stage = make_consolidator(
+            assembled_payload=AssembledPayload(
+                events=[],
+                context_items={
+                    'k': ContextItem(
+                        id='k',
+                        source='graphiti',
+                        formatted='Ctx head\n3355 done, 290 cancelled, 3358 total\nCtx tail',
+                    )
+                },
+            ),
         )
 
         watermark = Watermark(project_id='test_project')
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '3355 done' not in result, (
             f'Snapshot line must be stripped from assembled context; got result:\n{result!r}'
@@ -134,10 +136,12 @@ class TestAssembledPayloadDisclosesTheTokenBudgetClip:
 
     @pytest.mark.asyncio
     async def test_deferred_events_render_a_clip_note(self):
-        stage = make_consolidator()
-        stage.assembled_payload = AssembledPayload(events=[], events_remaining=7, token_budget=65_000)
+        stage = make_consolidator(
+            assembled_payload=AssembledPayload(events=[], events_remaining=7, token_budget=65_000),
+        )
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=Watermark(project_id='test_project'), prior_reports=[],
         )
 
@@ -151,10 +155,12 @@ class TestAssembledPayloadDisclosesTheTokenBudgetClip:
 
     @pytest.mark.asyncio
     async def test_no_deferred_events_render_no_note(self):
-        stage = make_consolidator()
-        stage.assembled_payload = AssembledPayload(events=[], events_remaining=0, token_budget=65_000)
+        stage = make_consolidator(
+            assembled_payload=AssembledPayload(events=[], events_remaining=0, token_budget=65_000),
+        )
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=Watermark(project_id='test_project'), prior_reports=[],
         )
 
@@ -186,7 +192,8 @@ def _memories(*contents: str, created_at: tuple[str, ...] = ()) -> dict:
 
 
 async def _time_windowed_payload(stage, watermark: Watermark | None = None) -> str:
-    return await stage.assemble_payload(
+    return await assemble(
+        stage,
         events=[], watermark=watermark or Watermark(project_id='test_project'), prior_reports=[],
     )
 
@@ -241,9 +248,7 @@ class TestTimeWindowedPayloadDisclosesClips:
 
     @pytest.mark.asyncio
     async def test_a_fetch_that_fills_its_limit_renders_a_fetch_cap_note(self):
-        stage = make_consolidator()
-        stage.episode_limit = 2
-        stage.memory_limit = 3
+        stage = make_consolidator(episode_limit=2, memory_limit=3)
         stage.memory.get_episodes = AsyncMock(return_value=_episodes('a', 'b'))
         stage.memory.list_memories = AsyncMock(return_value=_memories('x', 'y', 'z'))
 
@@ -259,8 +264,7 @@ class TestTimeWindowedPayloadDisclosesClips:
     @pytest.mark.asyncio
     async def test_a_full_episode_fetch_that_reached_the_watermark_renders_no_note(self):
         """Episodes arrive newest-first, so one at or before the watermark proves nothing newer was cut."""
-        stage = make_consolidator()
-        stage.episode_limit = 2
+        stage = make_consolidator(episode_limit=2)
         stage.memory.get_episodes = AsyncMock(return_value=_episodes(
             'new', 'old', created_at=('2026-05-28T12:00:00Z', '2026-05-27T00:00:00Z'),
         ))
@@ -277,8 +281,7 @@ class TestTimeWindowedPayloadDisclosesClips:
     @pytest.mark.asyncio
     async def test_a_full_mem0_fetch_notes_even_past_the_watermark(self):
         """mem0's get_all is not recency-ordered, so a dropped old record proves nothing about the rest."""
-        stage = make_consolidator()
-        stage.memory_limit = 2
+        stage = make_consolidator(memory_limit=2)
         stage.memory.list_memories = AsyncMock(return_value=_memories(
             'new', 'old', created_at=('2026-05-28T12:00:00+00:00', '2026-05-27T00:00:00+00:00'),
         ))
@@ -293,9 +296,7 @@ class TestTimeWindowedPayloadDisclosesClips:
 
     @pytest.mark.asyncio
     async def test_a_fetch_under_its_limit_renders_no_note(self):
-        stage = make_consolidator()
-        stage.episode_limit = 2
-        stage.memory_limit = 3
+        stage = make_consolidator(episode_limit=2, memory_limit=3)
         stage.memory.get_episodes = AsyncMock(return_value=_episodes('a'))
         stage.memory.list_memories = AsyncMock(return_value=_memories('x', 'y'))
 
@@ -314,8 +315,7 @@ class TestRunSurfacesSnapshotStrippedStat:
 
         Mirrors the census-inconsistency pattern from TestMemoryConsolidatorRunWiring.
         """
-        stage = make_consolidator()
-        stage.scope = make_scope('test_project', stage.scope.project_root)
+        stage = make_consolidator(project_id='test_project')
         stage._entity_summary_snapshot_lines_stripped = 3
 
         base_report = StageReport(
@@ -327,7 +327,8 @@ class TestRunSurfacesSnapshotStrippedStat:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],

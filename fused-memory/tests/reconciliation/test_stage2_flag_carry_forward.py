@@ -30,6 +30,7 @@ from fused_memory.reconciliation.summary_pool import (
     trailing_incomplete_agent_run_ids,
     write_cycle_summary,
 )
+from reconciliation.stage_builders import build_stage, run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -255,12 +256,12 @@ class TestStage2CarriesForwardMarkers:
         taskmaster.get_tasks.return_value = {'tasks': []}
         journal = AsyncMock()
         journal.get_run = AsyncMock(return_value=SimpleNamespace(started_at=_T_RUN))
-        stage = TaskKnowledgeSync(
-            StageId.task_knowledge_sync,
-            memory_service,
-            taskmaster,
-            journal,
-            ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test'),
+        stage = build_stage(
+            TaskKnowledgeSync,
+            memory_service=memory_service,
+            taskmaster=taskmaster,
+            journal=journal,
+            config=ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test'),
             scope=ProjectScope(ProjectId(_PROJECT), ProjectRoot('/tmp/test')),
         )
         cli = AsyncMock(return_value=StageResult(
@@ -271,7 +272,8 @@ class TestStage2CarriesForwardMarkers:
             model='test-model',
         ))
         with patch('fused_memory.reconciliation.stages.base.run_stage_via_cli', new=cli):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[], watermark=Watermark(project_id=_PROJECT),
                 prior_reports=[], run_id=run_id,
             )

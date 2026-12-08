@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from reconciliation.stage_builders import assemble, build_stage
 
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
@@ -286,18 +287,11 @@ class TestFlagContentFingerprint:
 # ---------------------------------------------------------------------------
 
 
-def _make_configured_stage(
-    deps: dict, *, project_id: str, project_root: str, run_id: str = 'test-run'
-):
-    """Mirror tests/test_stages.py's make_configured_task_knowledge_sync_stage."""
-    from fused_memory.models.reconciliation import StageId
+def _make_configured_stage(deps: dict, *, project_id: str, project_root: str, **ctor):
+    """A TaskKnowledgeSync over *deps*, scoped to the given project; *ctor* overrides any dep."""
     from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-    stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **deps)
-    stage.scope = _scope(project_id, stage.scope.project_root)
-    stage.scope = _scope(stage.scope.project_id, project_root)
-    stage._current_run_id = run_id
-    return stage
+    return build_stage(TaskKnowledgeSync, deps, scope=_scope(project_id, project_root), **ctor)
 
 
 class TestAssemblePayloadReconReportChannel:
@@ -371,14 +365,16 @@ class TestAssemblePayloadReconReportChannel:
         """A systemic_pattern finding absent from stage1_report.items_flagged
         (simulating Mem0-channel suppression) still reaches the Stage 2 payload
         via the recon_report channel, tagged _source='recon_report_systemic'."""
-        stage = _make_configured_stage(
-            mock_deps, project_id='autopilot_video', project_root='/home/leo/src/autopilot-video'
-        )
         finding = self._systemic_finding()
-        stage._recon_report_state = _FakeReconReportState(findings=[finding])
+        stage = _make_configured_stage(
+            mock_deps,
+            project_id='autopilot_video',
+            project_root='/home/leo/src/autopilot-video',
+            recon_report_state=_FakeReconReportState(findings=[finding]),
+        )
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel: suppressed, nothing here
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         assert '452' in payload
         assert 'live_workflow_recurrence_counter_needed' in payload
@@ -394,15 +390,17 @@ class TestAssemblePayloadReconReportChannel:
         projection and render into the Stage 2 payload — so Stage 2 can see the
         finding is already adjudicated. RED until the :2758 projection carries
         the key (it renders verbatim via _format_flagged)."""
-        stage = _make_configured_stage(
-            mock_deps, project_id='autopilot_video', project_root='/home/leo/src/autopilot-video'
-        )
         finding = self._systemic_finding()
         finding['standing_decision_id'] = 'ENT-UUID:structural_size_conflation'
-        stage._recon_report_state = _FakeReconReportState(findings=[finding])
+        stage = _make_configured_stage(
+            mock_deps,
+            project_id='autopilot_video',
+            project_root='/home/leo/src/autopilot-video',
+            recon_report_state=_FakeReconReportState(findings=[finding]),
+        )
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel suppressed
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         assert 'standing_decision_id' in payload
         assert 'ENT-UUID:structural_size_conflation' in payload
@@ -414,9 +412,6 @@ class TestAssemblePayloadReconReportChannel:
     ):
         """task-4653: the superseded claim must not reach Stage 2's
         combined_flags, while its live replacement does."""
-        stage = _make_configured_stage(
-            mock_deps, project_id='autopilot_video', project_root='/home/leo/src/autopilot-video'
-        )
         superseded = self._systemic_finding()
         superseded['description'] = 'the retired claim about task 452'
         superseded['superseded_by'] = 'rr-finding-2'
@@ -425,12 +420,17 @@ class TestAssemblePayloadReconReportChannel:
         )
         replacement['finding_id'] = 'rr-finding-2'
         replacement['description'] = 'the live replacement claim about task 452'
-        stage._recon_report_state = _FakeReconReportState(
-            findings=[superseded, replacement]
+        stage = _make_configured_stage(
+            mock_deps,
+            project_id='autopilot_video',
+            project_root='/home/leo/src/autopilot-video',
+            recon_report_state=_FakeReconReportState(
+                findings=[superseded, replacement]
+            ),
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         assert 'the live replacement claim about task 452' in payload
         assert 'the retired claim about task 452' not in payload, (
@@ -443,11 +443,13 @@ class TestAssemblePayloadReconReportChannel:
     ):
         """When the same (task_id, flag_type) is already in stage1_report.items_flagged,
         the recon_report channel poll must not render it a second time."""
-        stage = _make_configured_stage(
-            mock_deps, project_id='autopilot_video', project_root='/home/leo/src/autopilot-video'
-        )
         finding = self._systemic_finding()
-        stage._recon_report_state = _FakeReconReportState(findings=[finding])
+        stage = _make_configured_stage(
+            mock_deps,
+            project_id='autopilot_video',
+            project_root='/home/leo/src/autopilot-video',
+            recon_report_state=_FakeReconReportState(findings=[finding]),
+        )
         stage1_report = self._stage1_report(items_flagged=[
             {
                 'task_id': '452',
@@ -456,7 +458,7 @@ class TestAssemblePayloadReconReportChannel:
             },
         ])
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         assert payload.count('live_workflow_recurrence_counter_needed') == 1
         assert stage._recon_report_systemic_polled == 0
@@ -485,14 +487,16 @@ class TestAssemblePayloadReconReportChannel:
                 created_at=None,
             ),
         ]
-        stage = _make_configured_stage(
-            mock_deps, project_id='autopilot_video', project_root='/home/leo/src/autopilot-video'
-        )
         finding = self._systemic_finding()
-        stage._recon_report_state = _FakeReconReportState(findings=[finding])
+        stage = _make_configured_stage(
+            mock_deps,
+            project_id='autopilot_video',
+            project_root='/home/leo/src/autopilot-video',
+            recon_report_state=_FakeReconReportState(findings=[finding]),
+        )
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         assert payload.count('live_workflow_recurrence_counter_needed') == 1
         assert stage._recon_report_systemic_polled == 0
@@ -522,17 +526,19 @@ class TestAssemblePayloadReconReportChannel:
                 created_at=None,
             ),
         ]
-        stage = _make_configured_stage(
-            mock_deps, project_id='autopilot_video', project_root='/home/leo/src/autopilot-video'
-        )
         # task_id=None -> compute_flag_signature(finding) is None regardless
         # of flag_type, so the existing signature-only dedup misses this
         # cross-channel duplicate (RED on current code).
         finding = self._systemic_finding(task_id=None, flag_type='systemic_counter_gap')
-        stage._recon_report_state = _FakeReconReportState(findings=[finding])
+        stage = _make_configured_stage(
+            mock_deps,
+            project_id='autopilot_video',
+            project_root='/home/leo/src/autopilot-video',
+            recon_report_state=_FakeReconReportState(findings=[finding]),
+        )
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         assert payload.count(text) == 1
         assert stage._recon_report_systemic_polled == 0
@@ -563,14 +569,16 @@ class TestAssemblePayloadReconReportChannel:
                 created_at=None,
             ),
         ]
-        stage = _make_configured_stage(
-            mock_deps, project_id='autopilot_video', project_root='/home/leo/src/autopilot-video'
-        )
         finding = self._systemic_finding(flag_type=None)  # task_id defaults to '452'
-        stage._recon_report_state = _FakeReconReportState(findings=[finding])
+        stage = _make_configured_stage(
+            mock_deps,
+            project_id='autopilot_video',
+            project_root='/home/leo/src/autopilot-video',
+            recon_report_state=_FakeReconReportState(findings=[finding]),
+        )
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         assert payload.count(text) == 1
         assert stage._recon_report_systemic_polled == 0
@@ -599,14 +607,16 @@ class TestAssemblePayloadReconReportChannel:
                 created_at=None,
             ),
         ]
-        stage = _make_configured_stage(
-            mock_deps, project_id='autopilot_video', project_root='/home/leo/src/autopilot-video'
-        )
         finding = self._systemic_finding()  # distinct task_id/flag_type/content
-        stage._recon_report_state = _FakeReconReportState(findings=[finding])
+        stage = _make_configured_stage(
+            mock_deps,
+            project_id='autopilot_video',
+            project_root='/home/leo/src/autopilot-video',
+            recon_report_state=_FakeReconReportState(findings=[finding]),
+        )
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         assert 'live workflow recurrence counter needed for task 452' in payload
         assert stage._recon_report_systemic_polled == 1

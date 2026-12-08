@@ -34,6 +34,7 @@ from fused_memory.reconciliation.stages import memory_consolidator as memory_con
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage, set_stage_inputs
 
 
 def _tree() -> FilteredTaskTree:
@@ -77,9 +78,11 @@ def stage(tmp_path, ledger, wiring, monkeypatch):
         'run_auto_consolidation',
         functools.partial(run_auto_consolidation, adjudicator=wiring),
     )
-    stage = make_consolidator(project_root='/tmp/auto-consolidation-wiring')
-    stage._escalation_queue = EscalationQueue(tmp_path / 'esc')
-    stage.filtered_task_tree = _tree()
+    stage = make_consolidator(
+        project_root='/tmp/auto-consolidation-wiring',
+        escalation_queue=EscalationQueue(tmp_path / 'esc'),
+        filtered_task_tree=_tree(),
+    )
     stage.memory.config.consolidation_auto = ConsolidationAutoConfig(enabled_projects=[])
     stage.memory.recon_ledger = ledger
     stage.memory.get_memories_by_metadata = AsyncMock(return_value=[])
@@ -88,7 +91,8 @@ def stage(tmp_path, ledger, wiring, monkeypatch):
 
 async def _run(stage, run_id='run-wiring') -> StageReport:
     with patch.object(BaseStage, 'run', new=AsyncMock(return_value=_base_report())):
-        return await stage.run(
+        return await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='test_project'),
             prior_reports=[],
@@ -113,7 +117,7 @@ async def test_an_unstaged_full_cycle_publishes_the_adjudicator_identity(stage, 
 
 @pytest.mark.asyncio
 async def test_a_remediation_pass_still_publishes_every_key(stage):
-    stage.remediation_findings = []
+    set_stage_inputs(stage, remediation_findings=[])
 
     report = await _run(stage)
 
@@ -138,7 +142,7 @@ async def test_the_config_is_read_live_each_cycle(stage):
 @pytest.mark.asyncio
 async def test_no_task_tree_fails_closed(stage):
     stage.memory.config.consolidation_auto.enabled_projects = ['test_project']
-    stage.filtered_task_tree = None
+    set_stage_inputs(stage, filtered_task_tree=None)
 
     report = await _run(stage)
 
@@ -148,8 +152,11 @@ async def test_no_task_tree_fails_closed(stage):
 @pytest.mark.asyncio
 async def test_an_unavailable_task_tree_fails_closed(stage):
     stage.memory.config.consolidation_auto.enabled_projects = ['test_project']
-    stage.filtered_task_tree = FilteredTaskTree(
-        unavailable_reason=TaskTreeUnavailableReason.fetch_error,
+    set_stage_inputs(
+        stage,
+        filtered_task_tree=FilteredTaskTree(
+            unavailable_reason=TaskTreeUnavailableReason.fetch_error,
+        ),
     )
 
     report = await _run(stage)

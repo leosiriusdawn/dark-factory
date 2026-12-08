@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 
+from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
@@ -35,6 +36,7 @@ from fused_memory.reconciliation.standing_decision_growth_sweep import (
     maybe_escalate_growth_sweep_failures,
     sweep_entity_standing_decision_growth,
 )
+from reconciliation.stage_builders import build_stage
 
 _PROJECT_ID = 'dark_factory'
 _DECIDED_AT = '2026-07-01T00:00:00+00:00'
@@ -382,15 +384,17 @@ class TestGrowthSweepEscalationFiler:
 
 def _stage(*, ledger=None, edges=0, raises=False, remediation=False, queue=None,
            journal=None):
-    """A lightweight TaskKnowledgeSync (via __new__) with only the attributes the
-    growth-sweep orchestrator method reads."""
-    stage = TaskKnowledgeSync.__new__(TaskKnowledgeSync)
-    stage.scope = ProjectScope(ProjectId(_PROJECT_ID), ProjectRoot('/x'))
-    stage.memory = _svc(ledger, edges=edges, raises=raises) if ledger is not None else MagicMock()
-    stage.journal = journal if journal is not None else _FakeJournal([])  # type: ignore[assignment]
-    stage._escalation_queue = queue
-    stage.remediation_mode = remediation
-    return stage
+    """A TaskKnowledgeSync whose collaborators are the ones the growth-sweep orchestrator method reads."""
+    return build_stage(
+        TaskKnowledgeSync,
+        memory_service=_svc(ledger, edges=edges, raises=raises) if ledger is not None else MagicMock(),
+        taskmaster=None,
+        journal=journal if journal is not None else _FakeJournal([]),
+        config=ReconciliationConfig(),
+        scope=ProjectScope(ProjectId(_PROJECT_ID), ProjectRoot('/x')),
+        escalation_queue=queue,
+        remediation_mode=remediation,
+    )
 
 
 # Two prior failed full+completed cycles: with a confirmed current failure the

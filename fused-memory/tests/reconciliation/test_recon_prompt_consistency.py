@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from fused_memory.models.reconciliation import AssembledPayload, StageId, Watermark
+from fused_memory.models.reconciliation import AssembledPayload, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.reconciliation.recon_prose_grammar import (
@@ -31,6 +31,7 @@ from reconciliation.harness_fixtures import (
     make_memory_service,
     make_reconciliation_config,
 )
+from reconciliation.stage_builders import assemble, binds_run_id, build_stage
 
 PROJECT_ID = 'test_proj'
 SCOPE_ROOT = '/tmp/test_proj'
@@ -48,30 +49,24 @@ def _deps(project_id: str = PROJECT_ID) -> dict:
     }
 
 
-def _stage1():
-    return make_consolidator(project_id=PROJECT_ID, project_root=SCOPE_ROOT)
+def _stage1(**inputs):
+    return make_consolidator(project_id=PROJECT_ID, project_root=SCOPE_ROOT, **inputs)
 
 
 def _stage1_assembled():
-    stage = _stage1()
-    stage.assembled_payload = AssembledPayload(events=[], context_items={})
-    return stage
+    return _stage1(assembled_payload=AssembledPayload(events=[], context_items={}))
 
 
 def _stage1_remediation():
-    stage = _stage1()
-    stage.remediation_findings = [{'description': 'test finding'}]
-    return stage
+    return _stage1(remediation_findings=[{'description': 'test finding'}])
 
 
 def _stage2(project_id: str = PROJECT_ID):
-    stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **_deps(project_id))
-    stage._current_run_id = 'test-run'
-    return stage
+    return build_stage(TaskKnowledgeSync, _deps(project_id))
 
 
 def _stage3():
-    return IntegrityCheck(StageId.integrity_check, **_deps())
+    return build_stage(IntegrityCheck, _deps())
 
 
 _STAGE_FACTORIES: dict[str, Callable[[], BaseStage]] = {
@@ -85,7 +80,8 @@ _STAGE_FACTORIES: dict[str, Callable[[], BaseStage]] = {
 
 async def _assembled_payload(payload_name: str) -> str:
     stage = _STAGE_FACTORIES[payload_name]()
-    return await stage.assemble_payload([], Watermark(project_id=PROJECT_ID), [])
+    run_id = 'test-run' if binds_run_id(stage) else None
+    return await assemble(stage, [], Watermark(project_id=PROJECT_ID), [], run_id=run_id)
 
 
 def _section(text: str, heading: str) -> str:

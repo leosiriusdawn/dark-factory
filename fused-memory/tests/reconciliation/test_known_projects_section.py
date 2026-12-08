@@ -13,13 +13,14 @@ from unittest.mock import AsyncMock
 import pytest
 
 from fused_memory.config.schema import ReconciliationConfig
-from fused_memory.models.reconciliation import StageId, Watermark
+from fused_memory.models.reconciliation import Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.known_projects_section import (
     KNOWN_PROJECTS_HEADER,
     render_known_projects_section,
 )
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from reconciliation.stage_builders import assemble, build_stage
 
 THREE_PROJECTS = {
     'reify': '/home/leo/src/reify',
@@ -79,13 +80,13 @@ class TestRenderKnownProjectsSection:
 
 class TestStage3PayloadRendersKnownProjects:
     async def _payload(self, known_projects: dict[str, str]) -> str:
-        stage = IntegrityCheck(
-            StageId.integrity_check,
-            **_deps(),
+        stage = build_stage(
+            IntegrityCheck,
+            _deps(),
             scope=_scope('reify', '/home/leo/src/reify'),
             known_projects=known_projects,
         )
-        return await stage.assemble_payload([], Watermark(project_id='reify'), [])
+        return await assemble(stage, [], Watermark(project_id='reify'), [])
 
     @pytest.mark.asyncio
     async def test_payload_embeds_the_known_projects_section_when_multiple_projects_registered(
