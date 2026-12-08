@@ -340,7 +340,8 @@ class TestModesAndRecording:
         ):
             calling_line = sys._getframe().f_lineno + 1
             os.system('true')
-        assert (record[0].filename, record[0].lineno) == (__file__, calling_line)
+        warning = record.pop(CostClassWarning)
+        assert (warning.filename, warning.lineno) == (__file__, calling_line)
 
     def test_off_lets_the_call_proceed_silently_and_still_records(self) -> None:
         with cost_class_scope(declared=SMALL, mode=Mode.OFF, label='inner') as scope, warnings.catch_warnings():
