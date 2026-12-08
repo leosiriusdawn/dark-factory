@@ -2335,6 +2335,47 @@ class TestStewardReleaseProbeSlotOnException:
 
 
 # ---------------------------------------------------------------------------
+# Review suggestions reach the steward session directly
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestReviewSuggestionsReachTheSessionDirectly:
+    """A review_suggestions escalation is handled by the steward session alone."""
+
+    async def test_large_batch_dispatches_only_the_steward(self, steward):
+        from orchestrator.agents.roles import STEWARD
+        from orchestrator.review_suggestions.dedup import hash_marker
+
+        suggestions = [
+            {
+                'description': f'suggestion {i}', 'location': f'file_{i}.py',
+                'reviewer': 'bot', 'category': 'style',
+            }
+            for i in range(12)
+        ]
+        detail = hash_marker('abcdef0123456789') + json.dumps(suggestions)
+        esc = _make_escalation(
+            detail=detail, summary='12 review suggestions',
+            category='review_suggestions',
+        )
+        steward.escalation_queue.get.return_value = _make_escalation(
+            status='resolved', resolution='fixed',
+        )
+        with patch(
+            'orchestrator.steward.invoke_agent',
+            new_callable=AsyncMock, return_value=_make_result(),
+        ) as mock_invoke:
+            await steward._handle_escalation(esc)
+
+        mock_invoke.assert_awaited_once()
+        assert mock_invoke.call_args.kwargs['system_prompt'] == STEWARD.system_prompt
+        rendered = steward.briefing.build_steward_initial_prompt.call_args.kwargs['escalation']
+        assert rendered['detail'] == detail
+        assert rendered['summary'] == '12 review suggestions'
+
+
+# ---------------------------------------------------------------------------
 # Usage gate cleanup in _pre_triage_suggestions
 # ---------------------------------------------------------------------------
 
