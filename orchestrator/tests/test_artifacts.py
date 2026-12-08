@@ -2729,16 +2729,32 @@ class TestReviewVerdictCache:
         assert rec is not None
         assert rec['reviewer_fingerprint'] is None
 
+    def test_a_blocking_verdict_is_refused_and_nothing_is_recorded(
+        self, artifacts: TaskArtifacts,
+    ):
+        with pytest.raises(ValueError, match='BLOCKING'):
+            artifacts.record_review_verdict('T', 'BLOCKING', False, reviewer_fingerprint='FP1')
+
+        assert artifacts.get_cached_verdict('T') is None
+
 
 class TestVerdictMintedUnder:
     """A cached verdict counts only when minted under the expected fingerprint; None never matches."""
 
+    @pytest.mark.parametrize('verdict', ['PASS', 'suggestions_only'])
     def test_a_verdict_minted_under_the_expected_fingerprint_counts(
-        self, artifacts: TaskArtifacts,
+        self, artifacts: TaskArtifacts, verdict: str,
     ):
-        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+        artifacts.record_review_verdict('T', verdict, False, reviewer_fingerprint='FP1')
 
         assert verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_hand_written_blocking_verdict_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(json.dumps(
+            {'verdicts': {'T': {'verdict': 'BLOCKING', 'reviewer_fingerprint': 'FP1'}}},
+        ))
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
 
     def test_a_verdict_minted_under_another_fingerprint_does_not(
         self, artifacts: TaskArtifacts,

@@ -872,16 +872,21 @@ def _is_nonempty_file(path: Path) -> bool:
     return stat.S_ISREG(status.st_mode) and status.st_size > 0
 
 
+_CACHEABLE_VERDICTS = frozenset({'PASS', 'suggestions_only'})
+
+
 def verdict_minted_under(
     record: object, reviewer_fingerprint: str | None,
 ) -> TypeGuard[dict[str, Any]]:
-    """Whether a cached verdict *record* (``TaskArtifacts.get_cached_verdict``) was minted
-    under *reviewer_fingerprint*, the only proof that today's reviewers passed that tree.
-    An unknown fingerprint (``None``) never matches, so the caller re-reviews.
+    """Whether a cached verdict *record* (``TaskArtifacts.get_cached_verdict``) is a
+    passing verdict minted under *reviewer_fingerprint*, the only proof that today's
+    reviewers passed that tree. An unknown fingerprint (``None``) never matches, so the
+    caller re-reviews.
     """
     return (
         reviewer_fingerprint is not None
         and isinstance(record, dict)
+        and record.get('verdict') in _CACHEABLE_VERDICTS
         and record.get('reviewer_fingerprint') == reviewer_fingerprint
     )
 
@@ -1514,8 +1519,9 @@ class TaskArtifacts:
 
         Read-modify-write of ``review_state.json`` that preserves the
         lifetime counters and any other recorded verdicts.  Only PASS /
-        suggestions_only verdicts are ever recorded by the caller — a
-        cache hit therefore unconditionally short-circuits REVIEW to DONE.
+        suggestions_only verdicts are recorded (any other raises
+        ``ValueError``), and :func:`verdict_minted_under` honours only those,
+        so a cache hit is always proof of a passing review.
 
         ``reviewer_fingerprint`` (optional) captures the identity of the
         review inputs — the active reviewer roster and their resolved
@@ -1526,6 +1532,11 @@ class TaskArtifacts:
         compute a fingerprint; such a record never matches, so it fails safe
         to a full review rather than a stale skip.
         """
+        if verdict not in _CACHEABLE_VERDICTS:
+            raise ValueError(
+                f'only a passing review verdict is cacheable, got {verdict!r} '
+                f'(cacheable: {sorted(_CACHEABLE_VERDICTS)})'
+            )
         state = self.read_review_state()
         state['verdicts'][tree_hash] = {
             'verdict': verdict,
