@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -58,11 +58,6 @@ _KILLED = (137, '', 'Killed')
 _LOST = (255, '', 'Connection to leo-laptop closed by remote host.')
 _UNREACHABLE = (255, '', 'ssh: connect to host leo-laptop port 22: Connection refused')
 
-# The loop-responsive budget for a cancel's release condition: long enough for
-# the lane to act on the killed verify first, short enough that a lane
-# deadlocked on the reply fails its scene by name rather than at the test cap.
-_CANCEL_RELEASE_SECS = 10.0
-
 FirstVerify = Literal['held', 'passes', 'lost']
 
 
@@ -72,7 +67,7 @@ class _Laptop:
     The first verify ssh is *first_verify*: 'held' until a cancel-verify kills
     it (exit 137), 'passes' at once, or 'lost' (exit 255, no cancel).  Every
     later verify passes at once.  A cancel-verify kills the held verify, then
-    holds its own reply until ``answer_cancel_when()`` holds, by default once
+    holds its own reply until ``answer_cancel_after()`` returns, by default once
     the killed dispatch has unwound.  Health always fails.
     """
 
@@ -82,7 +77,7 @@ class _Laptop:
         self.cancel_answered = asyncio.Event()
         self.verifies = 0
         self.cancels = 0
-        self.answer_cancel_when: Callable[[], bool] = lambda: not self.runner.dispatch_in_flight
+        self.answer_cancel_after: Callable[[], Awaitable[object]] = self._dispatch_unwound
         self._first_verify = first_verify
         self._killed = asyncio.Event()
 
@@ -113,12 +108,15 @@ class _Laptop:
     async def _cancel(self) -> tuple[int, str, str]:
         self.cancels += 1
         self._killed.set()
-        await poll_responsive(
-            self.answer_cancel_when, timeout=_CANCEL_RELEASE_SECS,
-            label="the laptop's cancel-verify reply awaiting its release condition",
-        )
+        await self.answer_cancel_after()
         self.cancel_answered.set()
         return (0, '', '')
+
+    async def _dispatch_unwound(self) -> None:
+        await poll_responsive(
+            lambda: not self.runner.dispatch_in_flight,
+            label="the laptop's cancel-verify reply awaiting the killed dispatch's unwind",
+        )
 
 
 @dataclass(frozen=True)
@@ -252,7 +250,7 @@ class TestAnAdoptedRemoteVerify:
         async with running_lane(s.lane) as run:
             try:
                 head = await s.submit('rc-head')
-                laptop.answer_cancel_when = head.result.done
+                laptop.answer_cancel_after = lambda: asyncio.wait({head.result})
                 await run.reaches(head_started, label='the head verifying', unresolved=[head])
                 follower = await s.submit('rc-follower')
                 outcomes: list[MergeOutcome] = [await run.outcome(req) for req in (head, follower)]
@@ -358,6 +356,7 @@ class TestOtherLaneCancelsOfARemoteVerify:
             await s.lane.stop()
 
         assert s.laptop.cancels == 1
+        assert s.laptop.cancel_answered.is_set(), 'the stop drain swallows a reply that was never released'
         assert s.cancel_causes('rc-head') == ['shutdown']
         assert s.voided_by_runner_unavailable() == []
         s.assert_laptop_never_benched()

@@ -320,6 +320,7 @@ from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import (
     run_scoped_verification,
 )
+from orchestrator.verify_cancel import elide_middle
 from orchestrator.verify_runner import (
     HostAllocator,
     HostLease,
@@ -14567,7 +14568,7 @@ class SpeculativeMergeWorker:
         logger.info(
             'Task %s: its own verify ended runner-unavailable (%s), but verify %s '
             'passed and contains it; it lands on that verdict',
-            entry.item.request.task_id, vr.reason, vouch.verdict.request_id,
+            entry.item.request.task_id, elide_middle(str(vr.reason)), vouch.verdict.request_id,
         )
         return None
 
