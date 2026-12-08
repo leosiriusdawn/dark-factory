@@ -509,8 +509,22 @@ def _leaves_no_task_pending() -> Iterator[None]:
     assert asyncio.all_tasks() <= before
 
 
+def _between_two_rechecks(act: Callable[[], object]) -> list[float]:
+    """Run *act* before ``until``'s first re-check; the list gets the loop time it ran at."""
+    loop = asyncio.get_running_loop()
+    ran_at: list[float] = []
+
+    def run() -> None:
+        ran_at.append(loop.time())
+        act()
+
+    loop.call_later(_BETWEEN_TWO_RECHECKS_LOOP_SECS, run)
+    return ran_at
+
+
 _PAST_ANY_DEADLINE_LOOP_SECS = 10_000_000  # under 2**24, where the virtual clock stops firing timers: tkt_0RXWH83CCRAQ589CQP69S9RCFF
 _HELD_PAST_OUTCOMES_DEADLINE_LOOP_SECS = 600  # five times outcome's default 120 s; each until re-check costs one loop iteration, so not _PAST_ANY_DEADLINE_LOOP_SECS
+_BETWEEN_TWO_RECHECKS_LOOP_SECS = 0.01  # short of until's first 0.05 s re-check, so a wait still at this loop time woke on the event itself
 
 _OUTCOME_WAITS = pytest.mark.parametrize(
     'wait', [{}, {'timeout': None}], ids=['default-deadline', 'no-deadline'],
@@ -690,6 +704,32 @@ class TestLaneRunUntil:
             with _leaves_no_task_pending():
                 with pytest.raises(RuntimeError, match='boom'):
                     await run.until(lambda: False, label='N+1 awaiting verify')
+
+    @virtual_clock_test
+    async def test_a_watched_request_resolving_wakes_the_wait_before_the_next_recheck(self):
+        request = _request('N+1')
+        resolved_at = _between_two_rechecks(lambda: request.result.set_result('merged'))
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RequestResolvedBeforeBarrier):
+                    await run.until(
+                        lambda: False, label='N+1 awaiting verify', unresolved=(request,),
+                    )
+                assert [asyncio.get_running_loop().time()] == resolved_at
+
+    @virtual_clock_test
+    async def test_the_lane_stopping_wakes_the_wait_before_the_next_recheck(self):
+        stop = asyncio.Event()
+        stopped_at = _between_two_rechecks(stop.set)
+
+        async def runs_until_stopped() -> None:
+            await stop.wait()
+
+        async with _lane_run(runs_until_stopped) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(LaneStoppedBeforeBarrier):
+                    await run.until(lambda: False, label='N+1 awaiting verify')
+                assert [asyncio.get_running_loop().time()] == stopped_at
 
     @virtual_clock_test
     async def test_no_loop_clock_deadline_ends_the_wait(self):
