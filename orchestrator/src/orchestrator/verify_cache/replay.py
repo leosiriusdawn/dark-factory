@@ -179,8 +179,9 @@ class ReplayPlan:
         return None if prefix is None else self.tests.get(prefix)
 
     def without_replayed(self, mc: ModuleConfig) -> ModuleConfig | None:
-        """*mc* minus its replayed legs; None when nothing is left to run."""
-        return without_legs(mc, self.replayed_legs(mc.prefix))
+        """*mc* minus its replayed legs; None when replaying left nothing to run."""
+        replayed = self.replayed_legs(mc.prefix)
+        return without_legs(mc, replayed) if replayed else mc
 
     def settle(
         self, ran_units: Sequence[VerifyUnit], legs: Sequence[LegRun],

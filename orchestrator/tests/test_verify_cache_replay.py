@@ -315,6 +315,15 @@ class TestPlanReplay:
         assert replay.without_replayed(alpha) is None
         assert replay.without_replayed(beta) == beta
 
+    @pytest.mark.asyncio
+    async def test_a_command_less_module_with_nothing_replayed_still_runs(
+        self, repo, modules, access,
+    ):
+        replay = await _replay(repo, modules, access)
+        bare = ModuleConfig(prefix='gamma', test_command=None, lint_command=None, type_check_command=None)
+
+        assert replay.without_replayed(bare) == bare
+
 
 # ---------------------------------------------------------------------------
 # The key's code identity: the process's DeployedSha, never wherever the code
