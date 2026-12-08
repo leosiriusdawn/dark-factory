@@ -701,8 +701,8 @@ class TestBoundaryTest9CombinedOverrides:
 
 
 def _full_role_config():
-    """Stock config carrying all four role-keyed out-of-band roles
-    (steward/triage/deep_reviewer/module_tagger) on the config sub-models, so
+    """Stock config carrying all three role-keyed out-of-band roles
+    (steward/deep_reviewer/module_tagger) on the config sub-models, so
     each resolves at ``resolve_route``'s layer-3 config (source_layer='config',
     byte-equivalent to pre-η). unblock_auto is NOT here — its settings live on
     the top-level ``config.unblock_auto`` block, not the role-keyed sub-models,
@@ -711,7 +711,6 @@ def _full_role_config():
     cfg.fused_memory.project_id = 'dark_factory'
     for role, model, budget, turns, effort in (
         ('steward', 'opus', 5.0, 100, 'high'),
-        ('triage', 'sonnet', 2.0, 25, 'medium'),
         ('deep_reviewer', 'opus', 10.0, 50, 'max'),
         ('module_tagger', 'haiku', 1.0, 15, 'medium'),
     ):
@@ -733,10 +732,6 @@ _BYTE_EQUIV_CASES = [
     pytest.param(
         'steward', _full_role_config, RoleDefaults('haiku', 'low', 0.01, 1),
         'config', 'opus', 'high', 5.0, 100, id='steward',
-    ),
-    pytest.param(
-        'triage', _full_role_config, RoleDefaults('haiku', 'low', 0.01, 1),
-        'config', 'sonnet', 'medium', 2.0, 25, id='triage',
     ),
     pytest.param(
         'deep_reviewer', _full_role_config, RoleDefaults('haiku', 'low', 0.01, 1),
@@ -764,14 +759,14 @@ async def test_cross_site_byte_equivalence_at_stock_config(
     exp_budget, exp_turns,
 ) -> None:
     """Cross-site byte-equivalence guard (PRD invariant 3 / decision 8): at stock
-    config (empty overrides, no shipped rule matching any of the five roles),
+    config (empty overrides, no shipped rule matching any of the four roles),
     every out-of-band role resolves through the shared helper to EXACTLY its
     pre-η (model, effort, budget_usd, max_turns) — config layer for
-    steward/triage/deep_reviewer/module_tagger, role_default for unblock_auto
+    steward/deep_reviewer/module_tagger, role_default for unblock_auto
     (no config.models.unblock_auto field) — and the emitted routing_decision
     faithfully carries that resolved tuple.
 
-    This is the resolver-contract table all five sites share; the per-site
+    This is the resolver-contract table all four sites share; the per-site
     tests above additionally assert how each site wires the decision into its
     own ``invoke_with_cap_retry`` call (e.g. module_tagger deliberately does not
     pass ``effort`` — the decision still records it here, for observability)."""
