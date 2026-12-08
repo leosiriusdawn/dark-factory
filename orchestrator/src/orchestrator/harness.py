@@ -720,7 +720,7 @@ _IDLE_POLL_LOG_SECS: float = 180.0
 # Scoped to what escalation triage actually needs: file reads, foreground
 # escalation.watcher subprocess, safe git reads, and the MCP tools for
 # autonomous dispatch (update_task, add_dependency, resolve_issue), plus the
-# submit_task/resolve_ticket filing pair.
+# submit_task/resolve_ticket filing pair and the ticket_failure probe reads.
 # Defence-in-depth mirrors the unblock-auto precedent (dry_run_unblock.py).
 #
 # NOTE — this allowlist is ADVISORY, not the durable enforcement boundary.
@@ -788,6 +788,11 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__search',
     # Read-only existence lookup for dependency_discovered and workflow_slot_wedged (task 10426)
     'mcp__fused-memory__search_tasks',
+    # Read-only ticket_failure probe (task 5255): the failed ticket's
+    # candidate_json payload, and an exact metadata lookup that also sees
+    # deferred and cancelled tasks, which search_tasks does not.
+    'mcp__fused-memory__get_ticket',
+    'mcp__fused-memory__find_tasks_by_metadata',
     'mcp__fused-memory__update_task',
     'mcp__fused-memory__add_dependency',
     # Convert-to-tracked-work filing (task 3726): submit_task files the
