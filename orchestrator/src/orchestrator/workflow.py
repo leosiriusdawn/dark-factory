@@ -15487,8 +15487,9 @@ class TaskWorkflow:
         role.
 
         *tool_env* (write_set.py::sandbox_tool_env, passed only for sandboxed
-        invocations) is the BASE layer: the global env_overrides and every
-        role_env_overrides entry override it, and it is not counted as infra
+        invocations) is the BASE layer: every role_env_overrides entry
+        overrides it, and so does the global env_overrides for the
+        config.py::ENV_OVERRIDE_ROLES roles only. It is not counted as infra
         for the clobber warning.
         """
         merged: dict[str, str] = {}
