@@ -62,6 +62,41 @@ resolve through the same shared function and refuse with
   (PRD §Docs-only main grant).
 - merger, steward and architect Bash are not confined.
 
+## Tool caches
+
+- **The rule.** The write set never gains a row for a tool's home-directory
+  cache (`~/.npm`, `~/.cargo`, `~/.gradle`, ...). The reasons are task 3686's
+  (`docs/toolcall-xml-leak-sweep-2026-08-05/investigation.md` §"Decision (2)"):
+  the grant reaches every sandboxed role, it inverts worktree containment, and
+  a sandboxed write there is later read by unsandboxed processes on the host.
+- **Harness redirect.**
+  `orchestrator/src/orchestrator/agents/write_set.py::sandbox_tool_env`
+  redirects each pure-cache env var under the dispatch's lane
+  `.task-meta/<name>/` (contract row 2) for every sandboxed invocation. A
+  pure-cache var relocates nothing but re-fetchable cache content, so the
+  redirect changes cost, never what a tool reads or builds. It is the base
+  layer of the agent env: `env_overrides` and `role_env_overrides` override it.
+  Today it covers `npm_config_cache`, at `<lane>/npm-cache`. The cost: the
+  cache is cold once per lane occupant, and it is reaped with the lane's meta
+  root.
+- **Project-owned.** A var that also relocates config, installed tools, data
+  or a build's identity is never set by the harness. A project that needs one
+  sets it in `role_env_overrides`, and in `verify_env` as well when build
+  identity couples:
+  - `CARGO_HOME`: reify keeps the agent and verify values in lockstep, because
+    cargo's fingerprint embeds the registry source path. A harness default
+    would dirty every registry dep in a `target/` shared with verify.
+  - `GRADLE_USER_HOME`: know-live sets it. The dir also holds
+    `gradle.properties` and `init.d`.
+  - `CODE_INDEX_PATH`, `UV_TOOL_DIR`: reify's jcodemunch scripts redirect
+    these. The index and the installed tools are what the tool reads.
+- **Predating grants.** `~/.cache/uv` (row 7) and `~/.cache/tree-sitter`
+  (row 8, task 3382) stay as they are.
+- **Missing directories.** `ensure_sandbox_dirs` pre-creates every granted
+  carve-out outside the sandbox, and both backends name a dropped grant. A
+  redirect target needs neither: row 2 exists from `TaskArtifacts.init`, and
+  the tool creates its own cache dir beneath it.
+
 ## Census
 
 Measured 2026-12-05 21:40Z on the fleet host, from `DASHBOARD_KNOWN_PROJECT_ROOTS`
@@ -127,3 +162,9 @@ systemctl --user list-units 'orchestrator-*.service' --no-legend
   and their agents take their fixture project's `role_env_overrides`. It
   replaced D12, the eval runner's forced `enabled: false` (S1 μ, task 9849).
 - Each sibling's own registry holds its row; nothing in this repo does.
+- The §Tool caches redirect: `orchestrator/tests/test_write_set.py::TestSandboxToolEnv`
+  (derivation, and that project-owned homes are absent),
+  `orchestrator/tests/test_workflow_sandbox_events.py::TestInvokeRedirectsToolCaches`
+  (delivery to sandboxed roles only, project override wins) and
+  `orchestrator/tests/test_sandbox_enforcement_matrix.py` row 08c (real
+  landlock: the redirect target is creatable, `~/.npm` stays read-only).

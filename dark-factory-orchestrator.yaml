@@ -1172,8 +1172,10 @@ verify_env:
 # That is a known sandbox artifact, not a host condition: agents/write_set.py::
 # compute_write_set grants ~/.cache/uv and ~/.claude/fleet but has no ~/.npm
 # row, so npm cannot write _cacache/_logs and aborts with EACCES before it
-# ever execs pyright (task 3162 owns the fix; the `sudo chown -R` the npm
-# error text suggests is a confirmed no-op — the tree is already owned by the invoking user).
+# ever execs pyright (since task 4840, a sandboxed role's npm_config_cache is
+# redirected under its lane `.task-meta/<name>/`; see docs/sandbox-fleet-status.md
+# §Tool caches. The `sudo chown -R` the npm error text suggests is a confirmed
+# no-op — the tree is already owned by the invoking user).
 # The unsandboxed daemon that runs the real probe is unaffected. The table's
 # rc=127 for uv predates the remote prelude (task 7097): it was a PATH-scope
 # artefact of the bare non-login shell, not a missing install (`ssh <host>
