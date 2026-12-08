@@ -140,6 +140,16 @@ def _skips(wired: WiredRun) -> list[tuple[str, str]]:
     )
 
 
+def _unstamped(plan: dict) -> dict:
+    """*plan* without ``_created_at``, which production re-stamps after every implementer iteration.
+
+    A cell's runner reads production's plan when it prepares the cell, so
+    production may already have re-stamped it since planning ended
+    (workflow.py::TaskWorkflow._execute_iterations → artifacts.py::TaskArtifacts.stamp_plan_provenance).
+    """
+    return {key: value for key, value in plan.items() if key != '_created_at'}
+
+
 def _imports_of(path: Path) -> set[str]:
     """Every module and name a source file imports directly."""
     names: set[str] = set()
@@ -176,7 +186,7 @@ class TestOpenTiming:
         assert {cell.state for cell in cells} == {ShadowCellState.AWAITING_REFERENCE}
         assert _skips(wired) == []
         for fixture in fixtures:
-            assert fixture['plan'] == {**fresh_plan(read.plan), 'task_id': fixture['id']}
+            assert _unstamped(fixture['plan']) == _unstamped({**fresh_plan(read.plan), 'task_id': fixture['id']})
 
         await wired.run()
         await wired.coordinator.join()

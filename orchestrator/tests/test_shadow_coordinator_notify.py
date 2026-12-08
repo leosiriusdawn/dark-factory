@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 import pytest
 import pytest_asyncio
 from _orch_helpers import wait_responsive
+from _poll_responsive import poll_responsive
 from _shadow_coordinator_doubles import (
     PROJECT_ID,
     CoordinatorRig,
@@ -126,18 +127,13 @@ class TestTransitionsOpenCells:
             rig.runner.script(ShadowShape.IMPLEMENTER, name, block=gate)
 
         rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.EXECUTE)
-        await wait_responsive(_both_running(rig), timeout=30, label='both cells running')
+        await poll_responsive(lambda: len(rig.runner.ran) >= 2, label='both cells running')
 
         assert {cell.state for cell in _cells(rig)} == {_S.RUNNING}
         assert {request.candidate.name for request in rig.runner.ran} == {_METERED, _SECOND}
         gate.set()
         await rig.coordinator.join()
         assert {cell.state for cell in _cells(rig)} == {_S.AWAITING_REFERENCE}
-
-
-async def _both_running(rig: CoordinatorRig) -> None:
-    while len(rig.runner.ran) < 2:
-        await asyncio.sleep(0.01)
 
 
 @pytest.mark.asyncio
@@ -214,14 +210,14 @@ class TestNotifiesAreSynchronousAndSafe:
         gate = asyncio.Event()
         rig.runner.script(ShadowShape.IMPLEMENTER, _METERED, block=gate)
         rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.EXECUTE)
-        await wait_responsive(rig.runner.run_started.wait(), timeout=30, label='cell running')
+        await wait_responsive(rig.runner.run_started.wait(), label='cell running')
         rig.reader.block = asyncio.Event()
         rig.reader.read_started.clear()
         rig.reader.tasks['5388'] = make_task('5388')
         rig.coordinator.notify_transition('5388', _W.PLAN, _W.EXECUTE)
-        await wait_responsive(rig.reader.read_started.wait(), timeout=30, label='read blocked')
+        await wait_responsive(rig.reader.read_started.wait(), label='read blocked')
 
-        await wait_responsive(rig.coordinator.aclose(), timeout=30, label='aclose')
+        await wait_responsive(rig.coordinator.aclose(), label='aclose')
 
         [cell] = _cells(rig)
         assert cell.task_id == _TASK
