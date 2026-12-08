@@ -76,7 +76,10 @@ _DEEP_LANDING_MODULE = 'test_merge_queue_deep_landing.py'
 
 #: How many timeout marker sites that module must carry -- an EQUALITY, argued
 #: at :meth:`TestDeepLandingModuleMarkers.test_the_census_is_not_vacuous`.
-_DEEP_LANDING_MARKER_SITES = 9
+#: Task 5582's nine, plus task 11001's TestADueDriftCheckSamplesTheLandedChainTip,
+#: whose worst test measured 153 git spawns (2026-12-08), under the worst
+#: already covered, so DEEP_LANDING_SCENE_SPAWN_BUDGET stands.
+_DEEP_LANDING_MARKER_SITES = 10
 
 #: The ONE module-level fixture those nine classes opt into to have their git
 #: spawns counted against DEEP_LANDING_SCENE_SPAWN_BUDGET.  Non-autouse by
@@ -1369,7 +1372,7 @@ class TestDeepLandingModuleMarkers:
         )
 
     def test_the_census_is_not_vacuous(self) -> None:
-        """Exactly nine sites, so a sweep that sees nothing fails loudly.
+        """Exactly _DEEP_LANDING_MARKER_SITES sites, so a sweep that sees nothing fails loudly.
 
         An EQUALITY and not a floor, unlike
         test_timeout_marker_inversion_guard.py::_MIN_DEEP_GATE_MARKER_SITES

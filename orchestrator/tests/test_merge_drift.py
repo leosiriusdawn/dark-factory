@@ -29,7 +29,6 @@ import pytest
 from _drift_lanes import registered_drift_lanes
 from _gate_fixtures import TEST_DEPLOYED_SHA
 from _git_fixtures import seed_repo
-from _lane_test_helpers import get_head
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
@@ -740,7 +739,7 @@ class TestDriftCheckHoldsLaneLease:
         before the lane's cleanup, which would otherwise skip on our own lease
         and leak the tree.
         """
-        head = await get_head(drift_git_ops.project_root)
+        head = await drift_git_ops.get_main_sha()
         recorded: list[tuple[str, bool, Path]] = []
 
         async def _reaping_scoped(worktree: Path, *_args: Any, **_kwargs: Any) -> VerifyResult:
@@ -796,7 +795,7 @@ async def _warm_scene(tmp_path: Path, *, warm_base: bool) -> tuple[_DriftScene, 
         tmp_path, git_ops=git_ops, project_root=repo,
         state_path=tmp_path / 'drift_check_state.json',
     )
-    return scene, await get_head(repo)
+    return scene, await git_ops.get_main_sha()
 
 
 @pytest.mark.asyncio
@@ -1542,9 +1541,10 @@ async def _running_drift_lane(tmp_path: Path, verifier: FakeVerifier) -> AsyncIt
         verify_env_probes=_LEVER_C_OFF,
         merge_verify_breadth='full',
     )
+    git_ops = GitOps(_LANE_GIT, repo)
     store = DriftStateStore(tmp_path / 'data' / 'orchestrator' / 'drift_check_state.json')
     owed = DriftCheckState(land_count=1, owed=True, sample=DriftSample(
-        merge_sha=await get_head(repo), task_id='task-sampled', request_id='req-laptop',
+        merge_sha=await git_ops.get_main_sha(), task_id='task-sampled', request_id='req-laptop',
         first_host='laptop', remote=_ACCEPTED,
     ))
     store.save(owed)
@@ -1552,7 +1552,7 @@ async def _running_drift_lane(tmp_path: Path, verifier: FakeVerifier) -> AsyncIt
     events = _RecordingEventStore()
     laptop = _laptop_double()
     lane = MergeLane(
-        GitOps(_LANE_GIT, repo), queue, verifier=verifier, event_store=events,
+        git_ops, queue, verifier=verifier, event_store=events,
         remote_runners=[laptop], clock=FakeClock(),
     )
     running = asyncio.ensure_future(lane.run())
