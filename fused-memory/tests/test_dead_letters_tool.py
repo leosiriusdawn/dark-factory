@@ -782,7 +782,7 @@ class TestReplayEventDeadLettersTool:
             assert result == {'status': 'replayed', 'replayed': 3, 'failed': 0}, (
                 f'Unexpected replay result: {result}'
             )
-            assert journaled_events(ej) == {e.id: e for e in seeded}
+            assert await journaled_events(ej) == {e.id: e for e in seeded}
             # The dead-letter file no longer holds the replayed records.
             assert (dl.read_text().strip() if dl.exists() else '') == ''
 

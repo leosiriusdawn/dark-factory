@@ -7,7 +7,6 @@ import contextlib
 import json
 import logging
 import pathlib
-import threading
 import time
 import uuid
 from concurrent.futures import Future
@@ -18,6 +17,7 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 from _dead_letter_helpers import (
+    held_journal_write_lock,
     hold_fifo,
     journaled_events,
     journaled_ids,
@@ -34,7 +34,6 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
 from fused_memory.recon_state.event_buffer import EventBuffer
-from fused_memory.recon_state.event_journal import EventJournal
 from fused_memory.recon_state.event_queue import EventQueue, _iter_lines_reversed
 
 pytestmark = pytest.mark.medium
@@ -123,12 +122,10 @@ async def _wait_for_drained(queue, expected: int, *, timeout: float = 10.0) -> d
 def _signal_after_commits(buffer: EventBuffer, count: int) -> asyncio.Event:
     """Wrap ``buffer.push`` so the returned Event is set once ``count`` pushes have returned.
 
-    The Event is set inside the drainer's own push call, so its synchronous post-push
-    bookkeeping (journal mark_processed, events_committed, task_done) has already run
-    when a waiter resumes. That relies on no await point after push in
-    fused-memory/src/fused_memory/recon_state/event_queue.py::EventQueue._commit_with_retry
-    / _drain_loop. Await ``.wait()`` bare; pytest-timeout bounds a drainer that never
-    commits.
+    The Event is set inside the drainer's own push call, so the buffer holds the
+    committed events when a waiter resumes; the drainer's post-push work (the
+    journal row release among it) may not have run yet. Await ``.wait()`` bare;
+    pytest-timeout bounds a drainer that never commits.
     """
     committed = asyncio.Event()
     inner_push = buffer.push
@@ -1421,22 +1418,16 @@ async def test_enqueue_is_durable_before_drain(real_buffer, tmp_path):
     )
     try:
         event = _make_event()
-        # NOTE: no q.start() — no drainer. The durable write must have already
-        # happened synchronously inside enqueue().
+        # NOTE: no q.start() — no drainer. The durable write must already have
+        # committed when enqueue() returned.
         assert await q.enqueue(event) is True
         # The in-memory queue still holds it (dispatch cache over the durable row).
         assert q._queue.qsize() == 1
         # A FRESH EventJournal over the same path sees the durable row — proof
         # the row survived independently of the (never-started) drainer.
-        journal = EventJournal(ej_path)
-        try:
-            recovered = journal.load_unprocessed()
-        finally:
-            journal.close()
-        assert [e.id for e in recovered] == [event.id]
+        assert await journaled_events(ej_path) == {event.id: event}
     finally:
-        if q._journal is not None:
-            q._journal.close()
+        await q.close()
 
 
 @pytest.mark.asyncio
@@ -1463,7 +1454,6 @@ async def test_drainer_marks_processed_on_commit(real_buffer, tmp_path):
     removed — the in-memory queue is a pure dispatch cache over the durable row.
     """
     ej_path = tmp_path / 'ej.db'
-    committed = _signal_after_commits(real_buffer, 1)
     q = EventQueue(
         real_buffer,
         dead_letter_path=tmp_path / 'dl.jsonl',
@@ -1477,12 +1467,12 @@ async def test_drainer_marks_processed_on_commit(real_buffer, tmp_path):
     try:
         event = _make_event()
         assert await q.enqueue(event) is True
-        await committed.wait()
+        await q._drain_for_test()
         # Committed to the buffer.
         stats = await real_buffer.get_buffer_stats('test-project')
         assert stats['size'] == 1
         # Journal row removed (drainer marked it processed after the push).
-        assert journaled_events(ej_path) == {}
+        assert await journaled_events(ej_path) == {}
     finally:
         await q.close()
 
@@ -1523,7 +1513,7 @@ async def test_drainer_marks_processed_on_dead_letter(tmp_path):
         assert len(lines) == 1
         assert json.loads(lines[0])['reason'] == 'non_retriable'
         # Journal row removed — durability handed off to the dead-letter file.
-        assert journaled_events(ej_path) == {}
+        assert await journaled_events(ej_path) == {}
     finally:
         await q.close()
 
@@ -1549,14 +1539,14 @@ async def test_startup_recovery_after_kill9(real_buffer, tmp_path):
     assert await queue1.enqueue(event) is True
     # Not in the buffer yet — no drainer ran.
     assert (await real_buffer.get_buffer_stats('test-project'))['size'] == 0
-    # Release queue1's journal fd (a real kill -9 frees it via OS cleanup); the
-    # INSERT was already committed at append, so the row survives.
-    if queue1._journal is not None:
-        queue1._journal.close()
+    # Release queue1's journal fd (a real kill -9 frees it via OS cleanup). A
+    # never-started queue's close leaves its row: the INSERT was already
+    # committed at append, and no drainer ever released it.
+    await queue1.close()
+    assert await journaled_events(ej_path) == {event.id: event}
 
     # queue2: fresh EventQueue over the SAME buffer + journal_path. start()
     # must recover() the unprocessed row and re-enqueue it for the drainer.
-    committed = _signal_after_commits(real_buffer, 1)
     queue2 = EventQueue(
         real_buffer,
         dead_letter_path=tmp_path / 'dl.jsonl',
@@ -1568,11 +1558,11 @@ async def test_startup_recovery_after_kill9(real_buffer, tmp_path):
     )
     await queue2.start()
     try:
-        await committed.wait()
+        await queue2._drain_for_test()
         # (1) present after restart.
         assert (await real_buffer.get_buffer_stats('test-project'))['size'] == 1
         # (2) processed after restart — journal drained.
-        assert journaled_events(ej_path) == {}
+        assert await journaled_events(ej_path) == {}
     finally:
         await queue2.close()
 
@@ -1599,7 +1589,7 @@ async def test_replay_dead_letters_reenqueues_and_clears(tmp_path):
 
         counts = await asyncio.to_thread(q.replay_dead_letters)
         assert counts == {'replayed': 3, 'failed': 0}
-        assert journaled_events(ej) == {e.id: e for e in seeded}
+        assert await journaled_events(ej) == {e.id: e for e in seeded}
         # File no longer holds the replayed records.
         assert (dl.read_text().strip() if dl.exists() else '') == ''
         # Second call → nothing to replay (no re-replay).
@@ -1619,7 +1609,7 @@ async def test_replay_dead_letters_filters_by_project_id(tmp_path):
 
         counts = await asyncio.to_thread(q.replay_dead_letters, project_id='proj-a')
         assert counts == {'replayed': 2, 'failed': 0}
-        assert journaled_events(ej) == {e.id: e for e in proj_a}
+        assert await journaled_events(ej) == {e.id: e for e in proj_a}
         # Non-matching proj-b records are preserved in the file.
         remaining = q.read_dead_letters()
         assert len(remaining) == 3
@@ -1640,7 +1630,7 @@ async def test_replay_dead_letters_preserves_unparseable(tmp_path):
 
         counts = await asyncio.to_thread(q.replay_dead_letters)
         assert counts == {'replayed': 1, 'failed': 1}
-        assert journaled_events(ej) == {good.id: good}
+        assert await journaled_events(ej) == {good.id: good}
         # The malformed line survives; the good record was replayed out.
         assert dl.read_text().splitlines() == ['{not valid json']
 
@@ -1679,13 +1669,13 @@ async def test_overflow_journal_row_survives_until_its_dead_letter_is_written(tm
     ej = tmp_path / 'ej.db'
     e1, e2 = _make_event(), _make_event()
     async with overflowed_queue(held.path, e1, e2, journal_path=ej) as q:
-        assert e2.id in journaled_ids(ej)
+        assert e2.id in await journaled_ids(ej)
 
         held.release.set()
         await q.flush_dead_letters()
 
         assert [r['event']['id'] for r in held.records()] == [e2.id]
-        journaled = journaled_ids(ej)
+        journaled = await journaled_ids(ej)
         assert e1.id in journaled
         assert e2.id not in journaled
 
@@ -1717,7 +1707,7 @@ async def test_failed_dead_letter_write_keeps_the_journal_row(tmp_path):
     async with overflowed_queue(tmp_path / 'blocker' / 'dl.jsonl', e1, e2, journal_path=ej) as q:
         await q.flush_dead_letters()
 
-        assert e2.id in journaled_ids(ej)
+        assert e2.id in await journaled_ids(ej)
         assert q.stats()['dead_letters'] == 0
 
 
@@ -1768,7 +1758,7 @@ async def test_close_leaves_every_handed_off_record_on_disk_and_its_row_released
                 f'unparseable dead-letter line {line!r} stats={stats} logs={logs}',
             ) from exc
     dead_lettered = {r['event']['id'] for r in records}
-    journaled = journaled_ids(ej)
+    journaled = await journaled_ids(ej)
     placement = {
         index: sorted(
             store
@@ -1791,71 +1781,43 @@ async def test_close_leaves_every_handed_off_record_on_disk_and_its_row_released
 
 
 @pytest.mark.asyncio
-async def test_flush_dead_letters_returns_only_after_the_journal_row_release_is_scheduled(
-    monkeypatch, tmp_path,
-):
-    """flush_dead_letters(), and so close(), must not return before a written
-    record's journal-row release has been queued on the loop.
+async def test_flush_dead_letters_returns_only_after_the_journal_row_is_released(tmp_path):
+    """flush_dead_letters(), and so close(), must not return while a written
+    record's journal row is still in the journal.
 
-    This race lets a dead-lettered event stay journaled (the
-    test_close_leaves_every_handed_off_record_on_disk_and_its_row_released
-    flake). The writer thread's first hop onto the loop is parked to hold
-    that ordering open.
+    That race lets a dead-lettered event stay journaled for recover() to
+    redeliver. A contending writer holds the journal's write lock, so the
+    row's DELETE waits in sqlite's busy wait after the record is on disk.
     """
-    loop = asyncio.get_running_loop()
-    loop_thread = threading.get_ident()
-    real_hop = loop.call_soon_threadsafe
-    hop_parked = asyncio.Event()
-    unpark = threading.Event()
-    parked = False
-
-    def park_first_off_loop_hop(callback, *args, **kwargs):
-        nonlocal parked
-        if threading.get_ident() != loop_thread and not parked:
-            parked = True
-            real_hop(hop_parked.set)
-            unpark.wait()
-        return real_hop(callback, *args, **kwargs)
-
-    monkeypatch.setattr(loop, 'call_soon_threadsafe', park_first_off_loop_hop)
     held = hold_fifo(tmp_path / 'dl.jsonl')
     ej = tmp_path / 'ej.db'
-    q = EventQueue(AsyncMock(), dead_letter_path=held.path, journal_path=ej, maxsize=1)
-    try:
-        e1, e2 = _make_event(), _make_event()
-        assert await q.enqueue(e1) is True
-        assert await q.enqueue(e2) is False
-        held.release.set()
-        await hop_parked.wait()
+    e1, e2 = _make_event(), _make_event()
+    async with overflowed_queue(held.path, e1, e2, journal_path=ej) as q:
+        with held_journal_write_lock(ej):
+            held.release.set()
+            flush = asyncio.ensure_future(q.flush_dead_letters())
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not flush.done(), (
+                'flush_dead_letters() returned while the journal row release '
+                'was still waiting on the journal write lock'
+            )
 
-        flush = asyncio.ensure_future(q.flush_dead_letters())
-        # Without the ordering guarantee, flush completes within three loop iterations.
-        for _ in range(10):
-            await asyncio.sleep(0)
-        assert not flush.done(), (
-            'flush_dead_letters() returned before the writer thread queued the '
-            'journal-row release'
-        )
-
-        unpark.set()
         await flush
-        journaled = journaled_ids(ej)
+        journaled = await journaled_ids(ej)
         assert e2.id not in journaled
         assert e1.id in journaled
-    finally:
-        unpark.set()
-        await q.close()
 
 
 @pytest.mark.asyncio
 async def test_flush_dead_letters_releases_the_row_of_a_write_that_finished_before_the_flush(
     monkeypatch, tmp_path,
 ):
-    """A record already on disk when flush_dead_letters() is called still has
-    its journal-row release run before the flush returns.
+    """A record already on disk when flush_dead_letters() is called has its
+    journal row released by the time the flush returns.
 
-    Blocking on the write's future holds the loop thread, so the release the
-    writer thread queued on the loop has not run when the flush starts.
+    The test blocks the loop thread on the write's future, so the flush starts
+    only after the dead-letter writer thread has settled that write.
     """
     writes = record_dead_letter_writes(monkeypatch)
     ej = tmp_path / 'ej.db'
@@ -1866,7 +1828,7 @@ async def test_flush_dead_letters_releases_the_row_of_a_write_that_finished_befo
 
         await q.flush_dead_letters()
 
-        journaled = journaled_ids(ej)
+        journaled = await journaled_ids(ej)
         assert e2.id not in journaled
         assert e1.id in journaled
 
@@ -1875,8 +1837,8 @@ async def test_flush_dead_letters_releases_the_row_of_a_write_that_finished_befo
 async def test_close_releases_the_row_of_a_write_that_finished_before_close(
     monkeypatch, tmp_path,
 ):
-    """close() runs the journal-row release of a record already on disk before
-    it closes the journal, so recover() cannot redeliver a dead-lettered event."""
+    """A record already on disk before close() has its journal row released
+    when close() returns, so recover() cannot redeliver a dead-lettered event."""
     writes = record_dead_letter_writes(monkeypatch)
     ej = tmp_path / 'ej.db'
     e1, e2 = _make_event(), _make_event()
@@ -1884,7 +1846,7 @@ async def test_close_releases_the_row_of_a_write_that_finished_before_close(
         [written] = writes
         assert written.result(timeout=5) is True
 
-    assert journaled_ids(ej) == {e1.id}
+    assert await journaled_ids(ej) == {e1.id}
 
 
 @pytest.mark.asyncio
@@ -1914,7 +1876,7 @@ async def test_a_cancelled_flush_leaves_no_error_on_the_loop_when_its_write_sett
         await q.flush_dead_letters()
 
         assert contexts == []
-        assert e2.id not in journaled_ids(ej)
+        assert e2.id not in await journaled_ids(ej)
     finally:
         held.release.set()
         await q.close()

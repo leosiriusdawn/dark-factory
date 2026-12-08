@@ -13,6 +13,11 @@ whose second event has already overflowed to the dead-letter writer.
 the test every write's future, so it can wait until a write has resolved.
 ``make_event`` builds the event these fixtures carry, so test files share one
 builder without importing each other.
+
+Journal fixtures: ``journaled_events`` and ``journaled_ids`` are awaited, since
+a fresh journal reads on its own writer thread. ``held_journal_write_lock``
+holds a real contending sqlite write lock on a journal file, so the journal's
+next write sits in its busy wait until the block exits.
 """
 
 from __future__ import annotations
@@ -20,9 +25,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import threading
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +41,7 @@ from fused_memory.recon_state.event_journal import EventJournal
 from fused_memory.recon_state.event_queue import EventQueue
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
     from concurrent.futures import Future
     from typing import Any
 
@@ -179,14 +185,26 @@ async def parked_queue(
         await queue.close()
 
 
-def journaled_events(journal_path: Path) -> dict[str, ReconciliationEvent]:
+async def journaled_events(journal_path: Path) -> dict[str, ReconciliationEvent]:
     """Events a FRESH journal over ``journal_path`` still lists as unprocessed, by id."""
     journal = EventJournal(journal_path)
     try:
-        return {event.id: event for event in journal.load_unprocessed()}
+        return {event.id: event for event in await journal.load_unprocessed()}
     finally:
-        journal.close()
+        await asyncio.to_thread(journal.close)
 
 
-def journaled_ids(journal_path: Path) -> set[str]:
-    return set(journaled_events(journal_path))
+async def journaled_ids(journal_path: Path) -> set[str]:
+    return set(await journaled_events(journal_path))
+
+
+@contextmanager
+def held_journal_write_lock(journal_path: Path) -> Iterator[None]:
+    """Hold the write lock of the existing journal at ``journal_path`` until the block exits."""
+    contender = sqlite3.connect(str(journal_path), isolation_level=None)
+    try:
+        contender.execute('BEGIN IMMEDIATE')
+        yield
+        contender.execute('ROLLBACK')
+    finally:
+        contender.close()
