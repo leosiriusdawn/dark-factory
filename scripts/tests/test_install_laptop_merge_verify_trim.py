@@ -169,6 +169,14 @@ def worktree_base(world):
     return world["remote_reify"] / WORKTREE_DIR
 
 
+def gc_command(world):
+    return f"REIFY_WORKTREE_BASE={worktree_base(world)} {lib(world)}/gc-worktree-targets.sh"
+
+
+def default_gc_line(world):
+    return f"0 */2 * * * {gc_command(world)} >> {lib(world)}/gc-worktree-targets.log 2>&1"
+
+
 def cron_filler():
     entry = "15 3 * * * /usr/bin/true\n"
     return entry * (CRON_FILLER_BYTES // len(entry) + 1)
@@ -210,7 +218,7 @@ def test_apply_installs_repoints_cron_enables_and_runs_once(world):
     assert not (lib(world) / ".staging").exists()
 
     crontab = (world["state"] / "crontab").read_text()
-    assert f"0 */2 * * * {lib(world)}/gc-worktree-targets.sh >> /tmp/gc-worktree-targets.log 2>&1" in crontab
+    assert f"0 */2 * * * {gc_command(world)} >> /tmp/gc-worktree-targets.log 2>&1" in crontab
     assert str(world["cron_old"]) not in crontab
     assert "15 3 * * * /usr/bin/true" in crontab
     assert str(world["cron_old"]) in (lib(world) / "crontab.bak-testlabel").read_text()
@@ -245,7 +253,7 @@ def test_apply_repoints_a_crontab_longer_than_a_pipe_buffer(world):
     result = run(world)
 
     assert result.returncode == 0, result.stderr
-    repointed = seeded.replace(str(world["cron_old"]), f"{lib(world)}/gc-worktree-targets.sh")
+    repointed = seeded.replace(str(world["cron_old"]), gc_command(world))
     assert differing_lines(crontab_file.read_text(), repointed) == []
     assert differing_lines((lib(world) / "crontab.bak-testlabel").read_text(), seeded) == []
 
@@ -253,7 +261,7 @@ def test_apply_repoints_a_crontab_longer_than_a_pipe_buffer(world):
 def test_apply_leaves_an_already_repointed_long_crontab_alone(world):
     crontab_file = world["state"] / "crontab"
     seeded = (
-        f"0 */2 * * * {lib(world)}/gc-worktree-targets.sh >> /tmp/gc-worktree-targets.log 2>&1\n"
+        f"0 */2 * * * {gc_command(world)} >> /tmp/gc-worktree-targets.log 2>&1\n"
         + cron_filler()
     )
     crontab_file.write_text(seeded)
@@ -273,6 +281,66 @@ def test_second_apply_is_a_no_op_for_the_crontab(world):
     assert result.returncode == 0, result.stderr
     assert "already runs" in result.stdout
     assert (world["state"] / "crontab").read_text() == crontab_after_first
+
+
+def test_apply_adds_the_worktree_base_to_an_already_repointed_line(world):
+    crontab_file = world["state"] / "crontab"
+    seeded = f"0 */2 * * * {lib(world)}/gc-worktree-targets.sh >> /tmp/x.log 2>&1\n"
+    crontab_file.write_text(seeded)
+
+    result = run(world)
+
+    assert result.returncode == 0, result.stderr
+    assert crontab_file.read_text() == f"0 */2 * * * {gc_command(world)} >> /tmp/x.log 2>&1\n"
+    assert (lib(world) / "crontab.bak-testlabel").read_text() == seeded
+
+
+def test_apply_replaces_a_stale_worktree_base_on_the_gc_line(world):
+    crontab_file = world["state"] / "crontab"
+    crontab_file.write_text(
+        f"0 */2 * * * REIFY_WORKTREE_BASE=/old {lib(world)}/gc-worktree-targets.sh >> /tmp/x.log 2>&1\n"
+    )
+
+    result = run(world)
+
+    assert result.returncode == 0, result.stderr
+    crontab = crontab_file.read_text()
+    assert crontab == f"0 */2 * * * {gc_command(world)} >> /tmp/x.log 2>&1\n"
+    assert "/old" not in crontab
+
+
+def test_apply_adds_the_gc_line_when_there_is_no_crontab(world):
+    crontab_file = world["state"] / "crontab"
+    crontab_file.unlink()
+
+    result = run(world)
+
+    assert result.returncode == 0, result.stderr
+    assert crontab_file.read_text() == default_gc_line(world) + "\n"
+    assert not (lib(world) / "crontab.bak-testlabel").exists()
+
+
+def test_apply_appends_the_gc_line_to_a_crontab_without_one(world):
+    crontab_file = world["state"] / "crontab"
+    seeded = "15 3 * * * /usr/bin/true\n"
+    crontab_file.write_text(seeded)
+
+    result = run(world)
+
+    assert result.returncode == 0, result.stderr
+    assert crontab_file.read_text() == seeded + default_gc_line(world) + "\n"
+    assert (lib(world) / "crontab.bak-testlabel").read_text() == seeded
+
+
+def test_a_comment_naming_the_gc_script_is_left_alone(world):
+    crontab_file = world["state"] / "crontab"
+    comment = f"# 0 */2 * * * {world['cron_old']}\n"
+    crontab_file.write_text(comment)
+
+    result = run(world)
+
+    assert result.returncode == 0, result.stderr
+    assert crontab_file.read_text() == comment + default_gc_line(world) + "\n"
 
 
 def test_check_mode_changes_nothing(world):
