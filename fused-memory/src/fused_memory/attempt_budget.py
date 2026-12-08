@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+_DOUBLINGS_PAST_ANY_CAP = 64
+
 
 @dataclass(frozen=True)
 class AttemptBudgetPolicy:
@@ -16,7 +18,7 @@ class AttemptBudgetPolicy:
             )
 
     def budget_for(self, overruns: int) -> float:
-        return min(self.base_s * 2**overruns, self.max_s)
+        return min(self.base_s * 2.0 ** min(overruns, _DOUBLINGS_PAST_ANY_CAP), self.max_s)
 
 
 class AttemptBudgetOverrun(TimeoutError):

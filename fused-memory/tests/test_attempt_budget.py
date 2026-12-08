@@ -7,7 +7,7 @@ from fused_memory.attempt_budget import AttemptBudgetOverrun, AttemptBudgetPolic
 
 class TestAttemptBudgetPolicy:
     @pytest.mark.parametrize(
-        ('overruns', 'expected'), [(0, 120.0), (1, 240.0), (2, 480.0), (5, 480.0)]
+        ('overruns', 'expected'), [(0, 120.0), (1, 240.0), (2, 480.0), (5, 480.0), (5000, 480.0)]
     )
     def test_the_budget_doubles_per_overrun_up_to_the_cap(self, overruns, expected):
         policy = AttemptBudgetPolicy(base_s=120.0, max_s=480.0)
