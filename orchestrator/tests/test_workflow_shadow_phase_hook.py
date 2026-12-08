@@ -144,17 +144,6 @@ def store(tmp_path: Path) -> EventStore:
 
 
 class TestRawMovesReachTheSink:
-    def test_leaving_planning_is_one_call_after_both_phase_rows(self, tmp_path, store):
-        sink = RecordingSink(store)
-        workflow = _workflow(_plain_config(tmp_path), store, sink)
-
-        workflow._enter_phase(EXECUTE)
-
-        assert [(s.task_id, s.prev, s.new) for s in sink.seen] == [(TASK_ID, PLAN, EXECUTE)]
-        assert sink.seen[0].phase_rows_at_call == (
-            ('phase_exit', 'plan'), ('phase_enter', 'execute'),
-        )
-
     def test_the_task_start_self_move_is_reported_unfiltered(self, tmp_path, store):
         sink = RecordingSink(store)
         workflow = _workflow(_plain_config(tmp_path), store, sink)
@@ -227,7 +216,7 @@ def _initial_plan() -> dict:
 
 
 @pytest.mark.asyncio
-async def test_a_run_from_an_initial_plan_reports_leaving_planning_with_the_plan_on_disk(
+async def test_a_run_from_an_initial_plan_reports_leaving_planning_after_both_phase_rows(
     tmp_path, monkeypatch,
 ):
     repo = tmp_path / 'repo'
@@ -259,4 +248,5 @@ async def test_a_run_from_an_initial_plan_reports_leaving_planning_with_the_plan
 
     first = sink.seen[0]
     assert (first.task_id, first.prev, first.new) == (TASK_ID, PLAN, EXECUTE)
+    assert first.phase_rows_at_call == (('phase_exit', 'plan'), ('phase_enter', 'execute'))
     assert first.plan_on_disk is True
