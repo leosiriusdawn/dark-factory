@@ -3155,10 +3155,14 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
 
 # ---------------------------------------------------------------------------
 # Tools SKILL.md depends on are granted and not disallowed (tasks 1501, 2629,
-# 3176, 3726, 3999, 4081, 10426)
+# 3176, 3726, 3999, 4081, 5255, 10426)
 # ---------------------------------------------------------------------------
 
 _FILING_PAIR = ('mcp__fused-memory__submit_task', 'mcp__fused-memory__resolve_ticket')
+_TICKET_FAILURE_PROBE_READS = (
+    'mcp__fused-memory__get_ticket',
+    'mcp__fused-memory__find_tasks_by_metadata',
+)
 _RECORD_AND_MERGE_STATE_READS = (
     'mcp__escalation__get_escalation',
     'mcp__escalation__get_task_escalation_history',
@@ -3187,6 +3191,11 @@ _REQUIRED_GRANTS: tuple[tuple[str, str], ...] = (
     ('mcp__fused-memory__search_tasks',
      "SKILL.md's existence checks call it, so a refused lookup would read as "
      "'no matching task' (task 10426)"),
+    *((tool, "the ticket_failure rule reads the failed ticket's durable "
+             'candidate_json payload with get_ticket and probes for the finding '
+             'by exact metadata with find_tasks_by_metadata before refiling; '
+             'ticket status cannot tell a lost finding from a landed one (task 5255)')
+      for tool in _TICKET_FAILURE_PROBE_READS),
 )
 
 
@@ -3410,6 +3419,7 @@ class TestWatcherSkillDrainProtocol:
 
 _READ_ONLY_GRANTED_MCP_TOOLS = frozenset({
     *_RECORD_AND_MERGE_STATE_READS,
+    *_TICKET_FAILURE_PROBE_READS,
     'mcp__escalation__get_pending_escalations',
     'mcp__escalation__get_task_escalations',
     'mcp__fused-memory__get_task',
