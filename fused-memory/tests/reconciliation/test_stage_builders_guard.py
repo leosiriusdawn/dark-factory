@@ -64,24 +64,8 @@ class Site:
 # Temporary migration scaffolding (task 9788): each test step removes a group, each impl step migrates it.
 _NOT_YET_MIGRATED: Mapping[str, frozenset[Rule]] = MappingProxyType({
     'reconciliation/stage_fixtures.py': frozenset({Rule.construct, Rule.write}),
-    'reconciliation/test_base_stage_cutover.py': frozenset({Rule.construct}),
-    'reconciliation/test_cutover_end_to_end.py': frozenset({Rule.construct}),
-    'reconciliation/test_integrity_check_dangling_citation_scan.py': frozenset({Rule.construct}),
-    'reconciliation/test_known_projects_section.py': frozenset({Rule.construct}),
     'reconciliation/test_live_workflow_section.py': frozenset({Rule.write}),
-    'reconciliation/test_recon_prompt_consistency.py': frozenset({Rule.construct, Rule.write}),
     'reconciliation/test_stage1.py': frozenset({Rule.construct, Rule.write}),
-    'reconciliation/test_stage2_flag_carry_forward.py': frozenset({Rule.construct}),
-    'reconciliation/test_stage2_recon_report_channel.py': frozenset({Rule.construct, Rule.write}),
-    'reconciliation/test_stage_agent_outcome.py': frozenset({Rule.construct}),
-    'reconciliation/test_standing_decision_growth_sweep.py': frozenset({Rule.construct, Rule.write}),
-    'reconciliation/test_task_count_snapshot_retired.py': frozenset({Rule.construct}),
-    'reconciliation/test_task_knowledge_sync_citation_verify.py': frozenset({Rule.construct, Rule.write}),
-    'test_harness.py': frozenset({Rule.construct, Rule.write}),
-    'test_recon_amend_tool_advertisement.py': frozenset({Rule.construct}),
-    'test_recon_gate_closure_guidance.py': frozenset({Rule.construct, Rule.write}),
-    'test_stage2_stats_audit.py': frozenset({Rule.construct}),
-    'test_stage2_tasks_created_accounting.py': frozenset({Rule.construct}),
     'test_stages.py': frozenset({Rule.construct, Rule.write}),
 })
 
