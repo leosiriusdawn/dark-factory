@@ -787,6 +787,7 @@ the blocked dependent is only re-pended.
 | ≥1 check FAILED, streak reaches `grace_cycles` | Born-at-L2 `dependency_capability` escalation naming the failed check/pattern-or-script/dep id/`main` SHA and the check's owner and declaration sites (`delivered_check_owner`); dependent → `blocked`; streak cleared (re-fires on a later re-crossing) |
 | A check ERRORS (git/script failure) or exceeds `check_timeout_secs` | Fail-safe wait — dep left uncached, **no** streak bump on either counter, retried next tick |
 | `delivered_checks.enabled = false` | Gate entirely inert — no sweep, no cache, no streaks, no escalation; the dep gate takes its legacy arm-off path as if the metadata didn't exist |
+| An open `dependency_capability` record's cited dep is no longer a dependency of the blocked task, no longer terminal, or no longer declares the check | Not the scheduler: the deterministic recon sweep dismisses the record as `stale-premise` and re-pends the dependent (see "Stale-premise carve-out" below) |
 
 The born-at-L2 escalation (`agent_role='orchestrator-scheduler'`,
 `severity='critical'`) bypasses the auto-watcher and routes straight to a
@@ -893,8 +894,22 @@ from it.
 blocked by this escalation is **not auto-re-pended**. Once the underlying
 capability actually lands on `main` (or the check itself is fixed), an
 operator must manually set the dependent back to `pending` to reopen it —
-resolving the escalation records the human decision but does not by itself
+a `close_only` resolution records the human decision but does not by itself
 unblock the task.
+
+**Stale-premise carve-out** (task 3048): the record's premise is that its
+cited dependency (`delivered_check_owner.task_id`) is still one of the blocked
+task's dependencies, is still terminal, and still declares the check. When any
+of the three stops holding, the escalation-revalidation pass
+(`orchestrator/src/orchestrator/dep_capability_premise.py::StalePremiseSweep`,
+run by the deterministic recon sweep every
+`deterministic_recon_sweep_interval_secs`, kill switch
+`escalation_revalidation_enabled`) dismisses the record with resolution class
+`stale-premise` and re-pends the dependent (`resolution_action='resume'`). Its
+dependency gate then holds it behind its current dependencies, and the
+delivered-check gate files afresh if a check on a current terminal dependency
+still fails. A record without `delivered_check_owner`, or one a pending L2 or a
+declared pin holds, is never swept.
 
 ### 3.4 The follow-up holder (`metadata.followup_holder`)
 

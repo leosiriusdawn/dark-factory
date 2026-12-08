@@ -40,6 +40,11 @@ _RE_PEND_LINE = (
     'Blocked dependents are NOT auto-re-pended — set task {dependent} back to pending '
     'once the check passes on main.'
 )
+_STALE_PREMISE_LINE = (
+    'Exception: if the blocked task stops depending on task {o}, task {o} is re-opened, '
+    'or task {o} no longer declares {check_name!r}, the orchestrator dismisses this record '
+    'as stale-premise and re-pends the blocked task itself within one deterministic recon sweep.'
+)
 
 
 def derive_check_owner(
@@ -79,10 +84,12 @@ def verify_check_owner(
 
 
 def render_check_owner(owner: DeliveredCheckOwner | None, *, dependent_id: str) -> str:
-    """The owner / declaration sites / remedy / re-pend block of the detail.
+    """The owner / declaration sites / remedy / re-pend / stale-premise block of the detail.
 
-    The dependent's id appears only in the final re-pend line. With no owner
-    (a caller that predates the owner keywords) only that line is rendered.
+    The dependent's id appears only in the re-pend line. With no owner (a
+    caller that predates the owner keywords) only that line is rendered: the
+    stale-premise sweep cannot judge an owner-less record, so its carve-out is
+    withheld.
     """
     re_pend = _RE_PEND_LINE.format(dependent=dependent_id)
     if owner is None:
@@ -100,6 +107,7 @@ def render_check_owner(owner: DeliveredCheckOwner | None, *, dependent_id: str) 
             sidecar_line,
             _REMEDY_LINE.format(o=o),
             re_pend,
+            _STALE_PREMISE_LINE.format(o=o, check_name=owner['check_name']),
         ]
     )
 

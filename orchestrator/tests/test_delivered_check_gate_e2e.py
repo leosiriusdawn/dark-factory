@@ -45,6 +45,7 @@ from _recording_event_store import _RecordingEventStore
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.dep_capability_premise import is_premise_record
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 
@@ -938,8 +939,9 @@ class TestRecordNamesTheCheckOwner:
         }
         lines = esc.detail.splitlines()
         assert f'Check owner: task {self._PRODUCER}, the dependency.' in esc.detail
-        assert [line for line in lines if self._DEPENDENT in line] == [lines[-1]]
-        assert lines[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        assert [line for line in lines if self._DEPENDENT in line] == [lines[-2]]
+        assert lines[-2].startswith('Blocked dependents are NOT auto-re-pended')
+        assert lines[-1].startswith('Exception: if the blocked task stops depending')
         assert esc.summary.startswith(
             f'DEP_CAPABILITY_NOT_DELIVERED: task {self._DEPENDENT} — dep {self._PRODUCER} '
             f'done but check {_OWNER_CAP!r} fails on main@'
@@ -1002,6 +1004,25 @@ class TestRecordNamesTheCheckOwner:
         assert f'Sidecar: none (task {self._PRODUCER} has no prd_path)' in escs[0].detail
 
     @pytest.mark.asyncio
+    async def test_the_filed_record_is_one_the_stale_premise_sweep_judges(
+        self, tmp_path: Path
+    ) -> None:
+        """The scheduler and the harness filer, not a hand-built record, must
+        produce what the task-3048 sweep matches, or a renamed role or
+        category would silently stop every stale-premise close."""
+        harness, _session = _drive_to_l2(
+            tmp_path / 'repo', tmp_path / 'esc',
+            marker_rel_path=_OWNER_MARKER,
+            check=self._check(),
+            producer_id=self._PRODUCER, dependent_id=self._DEPENDENT,
+        )
+
+        escs = await _tick_through_grace(harness, self._DEPENDENT)
+
+        assert len(escs) == 1, escs
+        assert is_premise_record(escs[0])
+
+    @pytest.mark.asyncio
     async def test_a_raising_verify_never_costs_the_escalation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1029,6 +1050,8 @@ class TestRecordNamesTheCheckOwner:
             'check_name': _OWNER_CAP,
             'sidecar': {'path': _OWNER_SIDECAR, 'on_main': 'unverified'},
         }
-        assert esc.detail.splitlines()[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        *_, re_pend, stale_premise = esc.detail.splitlines()
+        assert re_pend.startswith('Blocked dependents are NOT auto-re-pended')
+        assert stale_premise.startswith('Exception: if the blocked task stops depending')
         status = next(t['status'] for t in session.tasks if str(t['id']) == self._DEPENDENT)
         assert status == 'blocked'

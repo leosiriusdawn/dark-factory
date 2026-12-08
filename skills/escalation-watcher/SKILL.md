@@ -2188,7 +2188,18 @@ Filed by the scheduler (`agent_role='orchestrator-scheduler'`) when a dependency
 The record's task is the blocked DEPENDENT; the check belongs to the dependency named in
 `delivered_check_owner.task_id`. Read it from the record JSON in the item's own queue; the prose
 fallback, the field meanings and why not `get_escalation` are in the "Investigate before you
-`record`" bullet above. Two cases, with opposite responses (`docs/task-authoring.md` §3.3):
+`record`" bullet above.
+
+**Check the premise before recommending any repair.** The record rests on three facts: the blocked
+task still depends on `delivered_check_owner.task_id`, that task is still terminal, and it still
+declares the check. If the dependent no longer depends on it, or it was re-opened or dropped the
+check, the premise is withdrawn and there is nothing to repair: do not recommend re-opening the old
+owner (the esc-5413-1 incident). The orchestrator's stale-premise pass closes such records on its
+own within one deterministic recon sweep (`docs/task-authoring.md` §3.3); if one is still pending,
+close it with `action='resume'` and `resolution_class='stale-premise'`, the class the pass stamps.
+
+With the premise intact there are two cases, with opposite responses (`docs/task-authoring.md`
+§3.3):
 
 1. **The capability is on main and the check is stale or mis-authored.** An `AUTHORING DIAGNOSIS`
    block, or your own `git grep` at `main` finding the capability elsewhere, shows this. Fix the
