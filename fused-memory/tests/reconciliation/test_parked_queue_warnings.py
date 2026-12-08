@@ -105,9 +105,11 @@ async def test_the_harness_warns_on_a_queue_holding_only_parked_rows(tmp_path, c
 
 @pytest.mark.asyncio
 async def test_stage1_warns_on_a_queue_holding_only_parked_rows(caplog):
-    stage = make_consolidator(project_root='/tmp/reify')
-    stage.graphiti_queue_health = summarize_graphiti_queue_health(
-        {'counts': {'parked': PARKED_ROWS}, 'oldest_pending_age_seconds': 86400.0},
+    stage = make_consolidator(
+        project_root='/tmp/reify',
+        graphiti_queue_health=summarize_graphiti_queue_health(
+            {'counts': {'parked': PARKED_ROWS}, 'oldest_pending_age_seconds': 86400.0},
+        ),
     )
 
     with (

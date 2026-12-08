@@ -84,7 +84,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from mcp.server.fastmcp import FastMCP
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import build_stage, run_stage, set_stage_inputs
 
 from fused_memory.config.schema import (
     ConsolidationAutoConfig,
@@ -232,7 +232,10 @@ class World:
         included), is called with this world's adjudicator and the clock *now*
         (None: the executor's own).
         """
-        self.stage.filtered_task_tree = filter_task_tree({'tasks': list(active_tasks)})
+        set_stage_inputs(
+            self.stage,
+            filtered_task_tree=filter_task_tree({'tasks': list(active_tasks)}),
+        )
         emissions: list[dict[str, Any]] = []
 
         async def llm_turn(*_args: Any, **_kwargs: Any) -> StageReport:
@@ -366,7 +369,10 @@ def build_world(
     project_id: str = PROJECT_ID,
     config: ConsolidationAutoConfig | None = None,
 ) -> World:
-    stage = make_consolidator(project_root=str(tmp_path / 'project'), project_id=project_id)
+    queue = EscalationQueue(tmp_path / 'esc')
+    stage = make_consolidator(
+        project_root=str(tmp_path / 'project'), project_id=project_id, escalation_queue=queue,
+    )
     fake = FakeMemoryService(
         ledger, consolidation_auto=config if config is not None else enabled_config(),
     )
@@ -377,8 +383,6 @@ def build_world(
     memory.config.consolidation_auto = fake.config.consolidation_auto
     memory.config.mem0_update = fake.config.mem0_update
     del memory.durable_queue
-    queue = EscalationQueue(tmp_path / 'esc')
-    stage._escalation_queue = queue
     tasks = FakeTaskBackend()
     assert stage.taskmaster is not None
     stage.taskmaster.add_task = tasks.add_task
@@ -440,13 +444,15 @@ def stage_disallowed_tools() -> dict[StageId, list[str]]:
     stages = [
         make_consolidator(),
         *(
-            stage_class(
-                stage_id, AsyncMock(), AsyncMock(), AsyncMock(), ReconciliationConfig(), scope=scope,
+            build_stage(
+                stage_class,
+                memory_service=AsyncMock(),
+                taskmaster=AsyncMock(),
+                journal=AsyncMock(),
+                config=ReconciliationConfig(),
+                scope=scope,
             )
-            for stage_class, stage_id in (
-                (TaskKnowledgeSync, StageId.task_knowledge_sync),
-                (IntegrityCheck, StageId.integrity_check),
-            )
+            for stage_class in (TaskKnowledgeSync, IntegrityCheck)
         ),
     ]
     return {stage.stage_id: stage.get_disallowed_tools() for stage in stages}

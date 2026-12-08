@@ -153,11 +153,13 @@ def test_set_stage_inputs_overwrites_inputs_on_a_built_stage():
     assert stage.memory_limit == 0
 
 
-@pytest.mark.parametrize('stage_cls', sorted(PIPELINE_STAGES, key=lambda cls: cls.__name__))
-def test_every_pipeline_input_is_declared_on_its_class(stage_cls):
-    undeclared = sorted(name for name in PIPELINE_STAGES[stage_cls].harness_set_inputs if not hasattr(stage_cls, name))
+def test_every_pipeline_input_is_declared_on_its_class():
+    undeclared = {
+        stage_cls.__name__: sorted(name for name in entry.harness_set_inputs if not hasattr(stage_cls, name))
+        for stage_cls, entry in PIPELINE_STAGES.items()
+    }
 
-    assert not undeclared, f'PIPELINE_STAGES lists {undeclared} for {stage_cls.__name__}, which declares none of them'
+    assert not any(undeclared.values()), f'PIPELINE_STAGES lists inputs their class does not declare: {undeclared}'
 
 
 @pytest.mark.asyncio

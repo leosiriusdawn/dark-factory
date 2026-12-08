@@ -127,7 +127,7 @@ def _writes_stage_input(receiver: ast.expr, attr: str) -> bool:
     return attr in STAGE_INPUTS and (_terminal_name(receiver), attr) not in NON_STAGE_WRITES
 
 
-def _assignment_targets(node: ast.AST) -> list[ast.expr]:
+def _assignment_targets(node: ast.stmt) -> list[ast.expr]:
     if isinstance(node, ast.Assign):
         return node.targets
     if isinstance(node, ast.AugAssign) or (isinstance(node, ast.AnnAssign) and node.value is not None):
@@ -172,13 +172,14 @@ def stage_handling_sites(tree: ast.Module, path: str = '<snippet>') -> list[Site
     stage_classes = _stage_class_names(tree)
     sites: list[Site] = []
     for node in ast.walk(tree):
-        for target in _assignment_targets(node):
+        if isinstance(node, ast.stmt):
             sites.extend(
                 Site(path, node.lineno, Rule.write)
+                for target in _assignment_targets(node)
                 for attribute in _attribute_targets(target)
                 if _writes_stage_input(attribute.value, attribute.attr)
             )
-        if isinstance(node, ast.Call):
+        elif isinstance(node, ast.Call):
             sites.extend(Site(path, node.lineno, rule) for rule in _call_rules(node, stage_classes))
     return sorted(sites)
 

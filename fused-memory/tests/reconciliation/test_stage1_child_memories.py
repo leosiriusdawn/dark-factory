@@ -104,8 +104,7 @@ async def _render_backlog_payload(memories: list[dict] | None = None) -> str:
         payload={'content_preview': 'uv sync before pytest', 'category': 'procedural_knowledge'},
     )
     ap = await assembler.assemble([event], 'test_project')
-    stage = make_consolidator()
-    stage.assembled_payload = ap
+    stage = make_consolidator(assembled_payload=ap)
     return await assemble(
         stage,
         events=ap.events, watermark=Watermark(project_id='test_project'), prior_reports=[]

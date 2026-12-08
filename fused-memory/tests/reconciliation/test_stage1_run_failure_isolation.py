@@ -87,13 +87,14 @@ BEST_EFFORT_STEPS = [
 
 def _stage(tmp_path: Path) -> MemoryConsolidator:
     """A stage on which every full-cycle step is reached."""
-    stage = make_consolidator()
-    stage.memory.recon_ledger = None
-    stage._escalation_queue = EscalationQueue(tmp_path / 'escalations')
-    stage.filtered_task_tree = FilteredTaskTree(
-        active_tasks=[{'id': '100', 'status': 'pending'}],
-        done_tasks=[{'id': '7', 'status': 'done'}],
+    stage = make_consolidator(
+        escalation_queue=EscalationQueue(tmp_path / 'escalations'),
+        filtered_task_tree=FilteredTaskTree(
+            active_tasks=[{'id': '100', 'status': 'pending'}],
+            done_tasks=[{'id': '7', 'status': 'done'}],
+        ),
     )
+    stage.memory.recon_ledger = None
     return stage
 
 

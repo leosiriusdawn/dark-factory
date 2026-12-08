@@ -14,6 +14,7 @@ time, so a same-day-earlier episode re-surfaced on every cycle forever.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -36,7 +37,7 @@ from fused_memory.reconciliation.episode_window import (
 from fused_memory.reconciliation.stage1_payload_format import is_newer_than_watermark
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from reconciliation.stage_builders import assemble, run_stage
+from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
 
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
@@ -44,7 +45,7 @@ def _scope(project_id: str, project_root: str) -> ProjectScope:
     return ProjectScope(ProjectId(project_id), ProjectRoot(project_root))
 
 
-def _make_consolidator(project_root: str = '/tmp/test') -> MemoryConsolidator:
+def _make_consolidator(project_root: str = '/tmp/test', **inputs: Any) -> MemoryConsolidator:
     """Build a MemoryConsolidator with mocked deps — mirrors test_assemble_payload_snapshot_filter.py."""
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
@@ -53,17 +54,15 @@ def _make_consolidator(project_root: str = '/tmp/test') -> MemoryConsolidator:
     memory_mock.get_status = AsyncMock(return_value={})
     memory_mock.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
 
-    stage = MemoryConsolidator(
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
+    return build_stage(
+        MemoryConsolidator,
+        memory_service=memory_mock,
+        taskmaster=AsyncMock(),
+        journal=AsyncMock(),
+        config=config,
         scope=_scope('test_project', project_root),
+        **{'episode_limit': 5, 'memory_limit': 10, **inputs},
     )
-    stage.episode_limit = 5
-    stage.memory_limit = 10
-    return stage
 
 
 INCIDENT_UUID = '894fbe90-2eee-4329-83b4-eddd9f81e48d'
@@ -709,10 +708,9 @@ class TestAssembledPathOmitsFreshnessCutoffs:
 
     @pytest.mark.asyncio
     async def test_assembled_path_omits_freshness_cutoff_lines(self):
-        stage = _make_consolidator()
+        stage = _make_consolidator(assembled_payload=AssembledPayload(events=[], context_items={}))
         episode_ts = datetime(2026, 8, 20, 12, 0, 0, tzinfo=UTC)
         memory_ts = datetime(2026, 8, 21, 6, 30, 0, tzinfo=UTC)
-        stage.assembled_payload = AssembledPayload(events=[], context_items={})
         watermark = Watermark(
             project_id='test_project',
             last_full_run_id='run-abc',
@@ -741,9 +739,8 @@ class TestAssembledPathOmitsFreshnessCutoffs:
         """A reused stage instance must not leak a stale undatable count
         from a prior time-windowed assemble_payload call into the assembled
         path — mirrors the existing _fetch_degraded_sources reset hazard."""
-        stage = _make_consolidator()
+        stage = _make_consolidator(assembled_payload=AssembledPayload(events=[], context_items={}))
         stage._undatable_freshness_records = 7  # simulate a stale leak from a prior call
-        stage.assembled_payload = AssembledPayload(events=[], context_items={})
         watermark = Watermark(project_id='test_project')
 
         await assemble(stage, events=[], watermark=watermark, prior_reports=[])
@@ -845,7 +842,7 @@ class TestUnfinishedGraphitiWriteSample:
         first = await self._run(stage)
         assert recorded_unfinished_write_start(_run_with_stage1(first)) == unfinished
 
-        stage.assembled_payload = AssembledPayload(events=[], context_items={})
+        set_stage_inputs(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
         second = await self._run(stage)
 
         assert UNFINISHED_WRITE_START_STAT in second.stats
@@ -859,7 +856,7 @@ class TestUnfinishedGraphitiWriteSample:
         first = await self._run(stage)
         assert recorded_unfinished_write_start(_run_with_stage1(first)) == unfinished
 
-        stage.remediation_findings = [{'description': 'fix me'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
         second = await self._run(stage)
 
         assert UNFINISHED_WRITE_START_STAT in second.stats

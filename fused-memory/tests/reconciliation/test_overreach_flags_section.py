@@ -42,7 +42,7 @@ from fused_memory.services.overreach_shadow import (
 )
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
-from reconciliation.stage_builders import assemble
+from reconciliation.stage_builders import assemble, set_stage_inputs
 
 MODULE_LOGGER = 'fused_memory.reconciliation.overreach_flags'
 PROJECT, OTHER = 'proj', 'other'
@@ -268,9 +268,7 @@ class TestRender:
 
 
 def _stage(flags: OverreachFlagPage | None) -> MemoryConsolidator:
-    stage = make_consolidator(project_root='/home/leo/src/test_proj')
-    stage.overreach_flags = flags
-    return stage
+    return make_consolidator(project_root='/home/leo/src/test_proj', overreach_flags=flags)
 
 
 async def _payload(stage: MemoryConsolidator) -> str:
@@ -281,7 +279,7 @@ async def _payload(stage: MemoryConsolidator) -> str:
 
 
 def _assembled(stage: MemoryConsolidator) -> MemoryConsolidator:
-    stage.assembled_payload = AssembledPayload(events=[], context_items={})
+    set_stage_inputs(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
     return stage
 
 
@@ -297,7 +295,7 @@ class TestConsolidatorWiring:
     @pytest.mark.asyncio
     async def test_the_remediation_payload_does_not(self) -> None:
         stage = _stage(PAGE)
-        stage.remediation_findings = [{'description': 'fix this'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix this'}])
         assert FLAGS_SECTION_HEADER not in await _payload(stage)
 
     @pytest.mark.asyncio

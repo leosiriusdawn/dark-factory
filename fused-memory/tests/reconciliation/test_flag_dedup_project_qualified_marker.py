@@ -340,10 +340,9 @@ class TestConsolidatorAcknowledgesByMarkerIdentity:
         await _seed_marker(ledger, suppressed_sig[0], project_id=self.PROJECT_ID, flag_type=self.ST)
         await _seed_marker(ledger, '777', project_id=self.PROJECT_ID, flag_type=self.ST)
 
-        stage = make_consolidator(project_root=self.PROJECT_ROOT)
+        stage = make_consolidator(project_root=self.PROJECT_ROOT, known_projects={'reify': self.FOREIGN_ROOT})
         assert stage.memory is not None and stage.taskmaster is not None
         stage.memory.recon_ledger = ledger
-        stage.known_projects = {'reify': self.FOREIGN_ROOT}
         stage.taskmaster.get_task = AsyncMock(side_effect=self._get_task)
         base_report = StageReport(
             stage=StageId.memory_consolidator,

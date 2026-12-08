@@ -96,16 +96,17 @@ class TestAssemblePayloadSnapshotStripping:
         - Benign surrounding lines are present.
         - stage._entity_summary_snapshot_lines_stripped == 1.
         """
-        stage = make_consolidator()
-        stage.assembled_payload = AssembledPayload(
-            events=[],
-            context_items={
-                'k': ContextItem(
-                    id='k',
-                    source='graphiti',
-                    formatted='Ctx head\n3355 done, 290 cancelled, 3358 total\nCtx tail',
-                )
-            },
+        stage = make_consolidator(
+            assembled_payload=AssembledPayload(
+                events=[],
+                context_items={
+                    'k': ContextItem(
+                        id='k',
+                        source='graphiti',
+                        formatted='Ctx head\n3355 done, 290 cancelled, 3358 total\nCtx tail',
+                    )
+                },
+            ),
         )
 
         watermark = Watermark(project_id='test_project')
@@ -135,8 +136,9 @@ class TestAssembledPayloadDisclosesTheTokenBudgetClip:
 
     @pytest.mark.asyncio
     async def test_deferred_events_render_a_clip_note(self):
-        stage = make_consolidator()
-        stage.assembled_payload = AssembledPayload(events=[], events_remaining=7, token_budget=65_000)
+        stage = make_consolidator(
+            assembled_payload=AssembledPayload(events=[], events_remaining=7, token_budget=65_000),
+        )
 
         result = await assemble(
             stage,
@@ -153,8 +155,9 @@ class TestAssembledPayloadDisclosesTheTokenBudgetClip:
 
     @pytest.mark.asyncio
     async def test_no_deferred_events_render_no_note(self):
-        stage = make_consolidator()
-        stage.assembled_payload = AssembledPayload(events=[], events_remaining=0, token_budget=65_000)
+        stage = make_consolidator(
+            assembled_payload=AssembledPayload(events=[], events_remaining=0, token_budget=65_000),
+        )
 
         result = await assemble(
             stage,
@@ -245,9 +248,7 @@ class TestTimeWindowedPayloadDisclosesClips:
 
     @pytest.mark.asyncio
     async def test_a_fetch_that_fills_its_limit_renders_a_fetch_cap_note(self):
-        stage = make_consolidator()
-        stage.episode_limit = 2
-        stage.memory_limit = 3
+        stage = make_consolidator(episode_limit=2, memory_limit=3)
         stage.memory.get_episodes = AsyncMock(return_value=_episodes('a', 'b'))
         stage.memory.list_memories = AsyncMock(return_value=_memories('x', 'y', 'z'))
 
@@ -263,8 +264,7 @@ class TestTimeWindowedPayloadDisclosesClips:
     @pytest.mark.asyncio
     async def test_a_full_episode_fetch_that_reached_the_watermark_renders_no_note(self):
         """Episodes arrive newest-first, so one at or before the watermark proves nothing newer was cut."""
-        stage = make_consolidator()
-        stage.episode_limit = 2
+        stage = make_consolidator(episode_limit=2)
         stage.memory.get_episodes = AsyncMock(return_value=_episodes(
             'new', 'old', created_at=('2026-05-28T12:00:00Z', '2026-05-27T00:00:00Z'),
         ))
@@ -281,8 +281,7 @@ class TestTimeWindowedPayloadDisclosesClips:
     @pytest.mark.asyncio
     async def test_a_full_mem0_fetch_notes_even_past_the_watermark(self):
         """mem0's get_all is not recency-ordered, so a dropped old record proves nothing about the rest."""
-        stage = make_consolidator()
-        stage.memory_limit = 2
+        stage = make_consolidator(memory_limit=2)
         stage.memory.list_memories = AsyncMock(return_value=_memories(
             'new', 'old', created_at=('2026-05-28T12:00:00+00:00', '2026-05-27T00:00:00+00:00'),
         ))
@@ -297,9 +296,7 @@ class TestTimeWindowedPayloadDisclosesClips:
 
     @pytest.mark.asyncio
     async def test_a_fetch_under_its_limit_renders_no_note(self):
-        stage = make_consolidator()
-        stage.episode_limit = 2
-        stage.memory_limit = 3
+        stage = make_consolidator(episode_limit=2, memory_limit=3)
         stage.memory.get_episodes = AsyncMock(return_value=_episodes('a'))
         stage.memory.list_memories = AsyncMock(return_value=_memories('x', 'y'))
 
