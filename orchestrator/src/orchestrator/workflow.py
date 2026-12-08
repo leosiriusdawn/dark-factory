@@ -4357,24 +4357,35 @@ class TaskWorkflow:
     async def _flush_deferred_suggestions(self, reviewed: ReviewedTip) -> None:
         """Route the deferred review suggestions, never blocking the DONE tail or the train hand-off.
 
-        Nothing retries the flush, so one that raises files what the queue
-        holds for steward triage and leaves the queue on disk.
+        A flush that raises files what the queue holds for steward triage and
+        clears it, or keeps it on disk for the deferred-suggestion recovery
+        when there is no escalation queue to file it to.
         """
         try:
             await self._route_deferred_review_suggestions(reviewed)
         except Exception:
             logger.warning(
                 'Task %s: flushing the deferred review suggestions failed; the '
-                'queue stays on disk and is filed for steward triage',
+                'queue is filed for steward triage',
                 self.task_id, exc_info=True,
             )
             await self._escalate_unflushed_suggestions()
 
     async def _escalate_unflushed_suggestions(self) -> None:
-        """File the deferred queue's latest raises for steward triage; a failure is only logged."""
+        """File the deferred queue's latest raises for steward triage and clear it; a failure is only logged."""
+        if self.escalation_queue is None:
+            logger.warning(
+                'Task %s: no escalation queue to file the unflushed review '
+                'suggestions to; the deferred queue stays on disk for the '
+                'deferred-suggestion recovery',
+                self.task_id,
+            )
+            return
         try:
+            assert self.artifacts is not None
             queued = latest_raises(self._read_deferred_queue())
             await self._escalate_suggestions(_suggestion_batch([e.suggestion for e in queued]))
+            self.artifacts.clear_deferred_suggestions()
         except Exception:
             logger.warning(
                 'Task %s: filing the unflushed review suggestions for steward '
