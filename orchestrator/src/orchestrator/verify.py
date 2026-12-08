@@ -5948,7 +5948,72 @@ class VerifyScopeReapReport:
     reaped: tuple[str, ...] = ()
     survivors: tuple[str, ...] = ()
     unconfirmed: tuple[str, ...] = ()
+    spared: tuple[str, ...] = ()
+    undated: tuple[str, ...] = ()
+    vanished: tuple[str, ...] = ()
     enumeration_failure: SystemctlOutcome | None = None
+
+
+@dataclass(frozen=True)
+class IncarnationStart:
+    """When this orchestrator incarnation began, on CLOCK_MONOTONIC in microseconds: the clock systemd stamps ActiveEnterTimestampMonotonic on."""
+
+    monotonic_usec: int
+
+    @classmethod
+    def now(cls) -> 'IncarnationStart':
+        return cls(time.monotonic_ns() // 1_000)
+
+
+class ScopeOrigin(StrEnum):
+    PREDECESSOR = 'predecessor'
+    CURRENT = 'current'
+    UNDATED = 'undated'
+    VANISHED = 'vanished'
+
+
+_SCOPE_ORIGIN_PROPERTIES = 'LoadState,ActiveEnterTimestampMonotonic'
+
+
+def _show_properties(stdout: str) -> dict[str, str]:
+    """The ``Key=Value`` lines of a ``systemctl show --property=...`` reply.
+
+    systemd prints the requested properties in its own order, not the
+    requested one, so they are read by name.
+    """
+    properties: dict[str, str] = {}
+    for line in stdout.splitlines():
+        key, sep, value = line.partition('=')
+        if sep:
+            properties[key.strip()] = value.strip()
+    return properties
+
+
+def _scope_origin(
+    probe: SystemctlOutcome, incarnation_start: IncarnationStart,
+) -> ScopeOrigin:
+    """Classify a ``systemctl --user show --property=LoadState,
+    ActiveEnterTimestampMonotonic`` *probe* against *incarnation_start*.
+
+    A unit systemd no longer knows (LoadState ``not-found``) finished and was
+    collected after it was listed: VANISHED.  Otherwise systemd prints 0 for a
+    unit that was never active, so 0, like a failed probe or a non-integer
+    stamp, proves nothing and is UNDATED.
+    """
+    if not probe.ok:
+        return ScopeOrigin.UNDATED
+    properties = _show_properties(probe.stdout)
+    if properties.get('LoadState') == 'not-found':
+        return ScopeOrigin.VANISHED
+    try:
+        stamp = int(properties.get('ActiveEnterTimestampMonotonic', ''))
+    except ValueError:
+        return ScopeOrigin.UNDATED
+    if stamp <= 0:
+        return ScopeOrigin.UNDATED
+    if stamp < incarnation_start.monotonic_usec:
+        return ScopeOrigin.PREDECESSOR
+    return ScopeOrigin.CURRENT
 
 
 class ScopeLiveness(StrEnum):
@@ -5998,14 +6063,105 @@ def _tagged_scope_units(listing: str, tag: str) -> tuple[str, ...]:
     return tuple(units)
 
 
-async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapReport:
+class ScopeDisposition(StrEnum):
+    """What the sweep did with one listed scope."""
+
+    REAPED = 'reaped'
+    SURVIVED = 'survived'
+    UNCONFIRMED = 'unconfirmed'
+    SPARED = 'spared'
+    UNDATED = 'undated'
+    VANISHED = 'vanished'
+
+
+@dataclass(frozen=True)
+class _ScopeSweep:
+    """One listed scope, its disposition, and the probe that decided it."""
+
+    unit: str
+    disposition: ScopeDisposition
+    probe: SystemctlOutcome
+
+
+async def _sweep_scope(unit: str, incarnation_start: IncarnationStart) -> _ScopeSweep:
+    """Kill *unit* only if systemd shows it became active before
+    *incarnation_start*; any other origin leaves it untouched."""
+    origin_probe = await run_systemctl_user(
+        'show', unit, f'--property={_SCOPE_ORIGIN_PROPERTIES}',
+        timeout_secs=_SCOPE_PROBE_TIMEOUT_SECS,
+    )
+    match _scope_origin(origin_probe, incarnation_start):
+        case ScopeOrigin.PREDECESSOR:
+            return await _reap_predecessor_scope(unit)
+        case ScopeOrigin.CURRENT:
+            return _ScopeSweep(unit, ScopeDisposition.SPARED, origin_probe)
+        case ScopeOrigin.UNDATED:
+            return _ScopeSweep(unit, ScopeDisposition.UNDATED, origin_probe)
+        case ScopeOrigin.VANISHED:
+            return _ScopeSweep(unit, ScopeDisposition.VANISHED, origin_probe)
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+async def _reap_predecessor_scope(unit: str) -> _ScopeSweep:
+    """SIGKILL and stop a predecessor's *unit*, then report what ``is-active``
+    says became of it."""
+    await _kill_cgroup_scope(unit)
+    liveness_probe = await run_systemctl_user(
+        'is-active', unit, timeout_secs=_SCOPE_PROBE_TIMEOUT_SECS,
+    )
+    match _scope_liveness(liveness_probe):
+        case ScopeLiveness.GONE:
+            return _ScopeSweep(unit, ScopeDisposition.REAPED, liveness_probe)
+        case ScopeLiveness.ACTIVE:
+            return _ScopeSweep(unit, ScopeDisposition.SURVIVED, liveness_probe)
+        case ScopeLiveness.UNKNOWN:
+            return _ScopeSweep(unit, ScopeDisposition.UNCONFIRMED, liveness_probe)
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _warn_unresolved_scopes(sweeps: list[_ScopeSweep]) -> None:
+    """One WARNING per disposition that needs an operator's eye."""
+    survivors = [s.unit for s in sweeps if s.disposition is ScopeDisposition.SURVIVED]
+    if survivors:
+        logger.warning(
+            'Verify-scope reaper: %d leftover scope(s) survived the reap '
+            'attempt and are STILL ACTIVE (manual cleanup may be needed): %s',
+            len(survivors),
+            ', '.join(survivors),
+        )
+    unconfirmed = [s.probe for s in sweeps if s.disposition is ScopeDisposition.UNCONFIRMED]
+    if unconfirmed:
+        logger.warning(
+            'Verify-scope reaper: %d leftover scope(s) could not be confirmed '
+            'gone after the reap attempt and were not counted as reaped: %s',
+            len(unconfirmed),
+            '; '.join(probe.describe() for probe in unconfirmed),
+        )
+    undated = [s.probe for s in sweeps if s.disposition is ScopeDisposition.UNDATED]
+    if undated:
+        logger.warning(
+            'Verify-scope reaper: %d scope(s) were left running because their '
+            'start time could not be read: %s',
+            len(undated),
+            '; '.join(
+                f'{probe.describe()} stdout={probe.stdout.strip()!r}'
+                for probe in undated
+            ),
+        )
+
+
+async def reap_leftover_verify_scopes(
+    project_root: Path, incarnation_start: IncarnationStart,
+) -> VerifyScopeReapReport:
     """Stop THIS project's leftover transient verify-scope units at startup.
 
     A crash/SIGKILL of a prior orchestrator incarnation can strand a
     ``df-verify-{tag}-{uuid}.scope`` whose processes keep running (the
     controller died but the scope's cgroup subtree — bash → cargo → rustc —
-    lives on).  Run once before the first dispatch, this sweep enumerates and
-    reaps ONLY this project's leftovers and returns a report.  ``reaped``
+    lives on).  Run once at startup, this sweep enumerates and reaps ONLY
+    this project's leftovers and returns a report.  ``reaped``
     holds only the scopes an ``is-active`` probe CONFIRMED gone after the
     reap.  A scope the probe shows still active goes to ``survivors``, and one
     the probe cannot classify (it failed, or printed no known state) goes to
@@ -6017,9 +6173,17 @@ async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapRepo
     ``df-verify-{tag}-*.scope`` (``shared.verify_scope_tag.scope_tag_for``) AND
     the listed names are DEFENSIVELY re-filtered to the same shape, so a
     sibling project's LIVE in-flight verify scope can never be reaped even if
-    the ``systemctl`` glob were to over-return.  systemd guarantees one
-    incarnation per unit, and this runs before this incarnation's first
-    dispatch, so any same-tag scope is necessarily a dead predecessor's leak.
+    the ``systemctl`` glob were to over-return.
+
+    A same-tag scope is a leftover only if its ActiveEnterTimestampMonotonic
+    is earlier than *incarnation_start*: the singleton project lock means the
+    predecessor was dead by then.  Startup services can launch verifies
+    before this sweep runs (task 3501), so a scope that became active at or
+    after *incarnation_start* is this incarnation's own and goes to
+    ``spared``, untouched.  A scope whose activation time cannot be read is
+    never killed: it goes to ``undated``, logged at WARNING.  A listed scope
+    systemd no longer knows by the time it is probed finished on its own and
+    goes to ``vanished``.
 
     A failed enumeration (spawn failure, timeout, non-zero exit) is reported
     as ``enumeration_failure`` with a WARNING, never as an empty success.  A
@@ -6041,41 +6205,22 @@ async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapRepo
             tag, listing.describe(),
         )
         return VerifyScopeReapReport(enumeration_failure=listing)
-    reaped: list[str] = []
-    survivors: list[str] = []
-    unconfirmed: list[str] = []
-    unconfirmed_probes: list[SystemctlOutcome] = []
-    for unit in _tagged_scope_units(listing.stdout, tag):
-        await _kill_cgroup_scope(unit)
-        probe = await run_systemctl_user(
-            'is-active', unit, timeout_secs=_SCOPE_PROBE_TIMEOUT_SECS,
-        )
-        match _scope_liveness(probe):
-            case ScopeLiveness.GONE:
-                reaped.append(unit)
-            case ScopeLiveness.ACTIVE:
-                survivors.append(unit)
-            case ScopeLiveness.UNKNOWN:
-                unconfirmed.append(unit)
-                unconfirmed_probes.append(probe)
-    if survivors:
-        logger.warning(
-            'Verify-scope reaper: %d leftover scope(s) survived the reap '
-            'attempt and are STILL ACTIVE (manual cleanup may be needed): %s',
-            len(survivors),
-            ', '.join(survivors),
-        )
-    if unconfirmed:
-        logger.warning(
-            'Verify-scope reaper: %d leftover scope(s) could not be confirmed '
-            'gone after the reap attempt and were not counted as reaped: %s',
-            len(unconfirmed),
-            '; '.join(probe.describe() for probe in unconfirmed_probes),
-        )
+    sweeps = [
+        await _sweep_scope(unit, incarnation_start)
+        for unit in _tagged_scope_units(listing.stdout, tag)
+    ]
+    _warn_unresolved_scopes(sweeps)
+
+    def units(disposition: ScopeDisposition) -> tuple[str, ...]:
+        return tuple(s.unit for s in sweeps if s.disposition is disposition)
+
     return VerifyScopeReapReport(
-        reaped=tuple(reaped),
-        survivors=tuple(survivors),
-        unconfirmed=tuple(unconfirmed),
+        reaped=units(ScopeDisposition.REAPED),
+        survivors=units(ScopeDisposition.SURVIVED),
+        unconfirmed=units(ScopeDisposition.UNCONFIRMED),
+        spared=units(ScopeDisposition.SPARED),
+        undated=units(ScopeDisposition.UNDATED),
+        vanished=units(ScopeDisposition.VANISHED),
     )
 
 
