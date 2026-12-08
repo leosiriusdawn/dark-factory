@@ -7,9 +7,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from orchestrator.deferred_suggestion_recovery import run_recovery_pass
 
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.deferred_suggestion_recovery import run_recovery_pass
 from orchestrator.review_suggestions.deferral import DeferredSuggestion
 
 pytestmark = pytest.mark.medium
