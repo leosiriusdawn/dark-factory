@@ -361,6 +361,7 @@ from shared.task_statuses import TaskStatus
 
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.recon_ledger import (
+    SUPPRESSION_STATE_ACTIVE,
     ReconLedgerRecord,
     nonnegative_int_from_payload,
 )
@@ -542,27 +543,26 @@ def _warn_flag_type_family_collisions(
     See :func:`filter_suppressed`'s ACCEPTED RISK paragraph.  A component
     already covered by a wildcard row seen earlier is not examined further.
     """
-    raw_types_by_component: dict[str, dict[str, set[str]] | None] = {}
+    wildcard_components: set[str] = set()
+    raw_types_by_component: dict[str, dict[str, set[str]]] = {}
     for row in active:
         flag_type = row.record.flag_type
         for component in sorted(row.components):
-            if component in raw_types_by_component and raw_types_by_component[component] is None:
+            if component in wildcard_components:
                 continue
             if row.family is None:
-                raw_types_by_component[component] = None
+                wildcard_components.add(component)
                 continue
-            families = raw_types_by_component.get(component)
-            if families is None:
-                families = raw_types_by_component[component] = {}
+            families = raw_types_by_component.setdefault(component, {})
             raw_variants = families.setdefault(row.family, set())
             if raw_variants and flag_type not in raw_variants:
-                _warn_flag_type_family_collision(
+                _log_family_collision_once(
                     project_id, component, row.family, raw_variants | {flag_type}
                 )
             raw_variants.add(flag_type)
 
 
-def _warn_flag_type_family_collision(
+def _log_family_collision_once(
     project_id: str, component: str, family: str, raw_flag_types: set[str]
 ) -> None:
     collision_key = (project_id, component, family)
@@ -645,7 +645,7 @@ async def filter_suppressed(
     entries (``run_id`` is *run_id*), and :data:`PARTIAL_HIT_COUNT_PAYLOAD_KEY`
     counts every hit ever recorded.  Every drop is decided first; then each
     row gets ONE read-modify-write per call, of the payload this call listed,
-    through ``upsert_if_state(..., existing_state='active')`` so a row lifted
+    through ``upsert_if_state`` gated on ``SUPPRESSION_STATE_ACTIVE`` so a row lifted
     meanwhile is never revived.  A hit lost to a concurrent write of the same
     row is accepted.  The record is best-effort: a payload that is not a JSON
     object is left untouched, a malformed history restarts from this call's
@@ -767,7 +767,8 @@ async def _record_partial_hits(
     }
     try:
         written = await ledger.upsert_if_state(
-            replace(record, payload_json=json.dumps(updated)), existing_state=STATE_ACTIVE
+            replace(record, payload_json=json.dumps(updated)),
+            existing_state=SUPPRESSION_STATE_ACTIVE,
         )
     except Exception:
         logger.warning(
@@ -2189,7 +2190,7 @@ async def write_suppression_record(
                 project_id=project_id,
                 record_kind=STAGE1_FLAG_SUPPRESSION_KIND,
                 payload_json=payload_json,
-                state='active',
+                state=SUPPRESSION_STATE_ACTIVE,
                 created_at=now_iso,
                 task_id=tid,
                 flag_type=str(ft),

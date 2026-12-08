@@ -118,6 +118,11 @@ SCHEMA_SQL = TABLE_SQL + INDEX_SQL
 # changing either side should check the other.
 MARKER_KINDS = ('stage1_flag_marker', 'stage2_persistence_marker', 'flag_for_stage2')
 
+# The state of a stage1_flag_suppression row that still suppresses.
+# mark_addressed() lifts it to 'addressed'. Distinct from the standing-decision
+# vocabulary in standing_decision_constants, which only shares the spelling.
+SUPPRESSION_STATE_ACTIVE = 'active'
+
 # record_kind for a Mem0 deletion tombstone (task 3041).
 #
 # Defined HERE rather than in reconciliation.mem0_tombstone (which owns the
@@ -549,7 +554,9 @@ class ReconLedgerStore:
 
     async def list_suppressions(self, project_id: str) -> list[ReconLedgerRecord]:
         """Return the active ``stage1_flag_suppression`` rows for a project."""
-        return await self.list_by_kind(project_id, 'stage1_flag_suppression', 'active')
+        return await self.list_by_kind(
+            project_id, 'stage1_flag_suppression', SUPPRESSION_STATE_ACTIVE
+        )
 
     async def marker_task_ids(self, project_id: str) -> set[str]:
         """Return the distinct non-empty ``task_id`` values across
