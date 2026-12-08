@@ -8,12 +8,13 @@ which move is a phase edge is the coordinator's job
 
 The workflow is real and built through ``build_workflow`` with an eval-mode
 MCP stub and a real ``EventStore``. Only the agent subprocess is faked, in the
-one test that drives ``run()``.
+one test that drives ``run()``, which runs without a merge queue: only its
+first move is asserted. Nothing here imports a merge-lane module, so the lane
+ratchet does not count this file.
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,12 +22,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _eval_config_lookup import named_eval_config
-from _merge_lane_fakes import lane_scene_config
 from _workflow_helpers import (
     AgentStub,
     FakeScheduler,
     _derive_meta_root_like_production,
     _init_repo,
+    _make_git_ops,
 )
 
 from orchestrator.agents import memory_recall
@@ -34,8 +35,6 @@ from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeLane
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, build_workflow
@@ -123,20 +122,18 @@ def _plain_config(root: Path) -> OrchestratorConfig:
 
 
 def _workflow(
-    orch: OrchestratorConfig, store: EventStore, sink=None, *,
-    plan: dict | None = None, merge_queue: asyncio.Queue | None = None,
+    orch: OrchestratorConfig, store: EventStore, sink=None, *, plan: dict | None = None,
 ) -> TaskWorkflow:
     extra = {} if sink is None else {'shadow_coordinator': sink}
     return build_workflow(
         assignment=_assignment(plan),
         config=orch,
-        git_ops=GitOps(orch.git, orch.project_root),
+        git_ops=_make_git_ops(orch.project_root),
         scheduler=FakeScheduler(),
         briefing=BriefingAssembler(orch),
         mcp=eval_mcp_lifecycle(orch),
         event_store=store,
         initial_plan=plan,
-        merge_queue=merge_queue,
         **extra,
     )
 
@@ -236,25 +233,14 @@ async def test_a_run_from_an_initial_plan_reports_leaving_planning_with_the_plan
     repo = tmp_path / 'repo'
     repo.mkdir()
     _init_repo(repo)
-    base = lane_scene_config(
-        repo,
-        GitConfig(main_branch='main', branch_prefix='task/', remote='origin',
-                  worktree_dir='.worktrees'),
-        max_concurrent_tasks=1,
-    )
     orch = build_eval_orch_config(
         named_eval_config('claude-sonnet-max'),
         {'id': TASK_ID, 'project_root': str(repo)},
-        base_config=base,
+        base_config=_plain_config(repo),
     )
     store = EventStore(tmp_path / 'runs.db', run_id='run-initial-plan')
     sink = RecordingSink(store)
-    merge_queue: asyncio.Queue = asyncio.Queue()
-    asyncio.create_task(
-        MergeLane(GitOps(orch.git, orch.project_root), merge_queue).run(),
-        name='test-merge-worker',
-    )
-    workflow = _workflow(orch, store, sink, plan=_initial_plan(), merge_queue=merge_queue)
+    workflow = _workflow(orch, store, sink, plan=_initial_plan())
     sink.workflow = workflow
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', AgentStub().invoke_agent)
     monkeypatch.setattr(
