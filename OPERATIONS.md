@@ -2566,16 +2566,36 @@ slot is still freed only after a clean probe shows no stale verify running
 there. Like a restart, a clear resets the host's per-commit sticky count, so
 its next skew bench is a first one again.
 
-**Drift-check outcomes** (task 11000). The periodic drift check runs one
-landed commit's full gate on the dispatching host and on a remote. It benches
-no host and never halts the queue. Each check writes one event to `runs.db`:
+**When a drift check runs** (task 11001). Every
+`verify_drift_check_every_n_lands`-th counted landing makes one drift check
+owed (`drift_check_owed`); a check already owed is never owed twice. The next
+landing that rests on a remote host's passing merge verify, whose commit is
+already on main, settles it: the check samples that verify's commit
+(`drift_check_sampled`, naming the commit, the vouching request, the remote,
+and the legs still to run). A chain head is not sampled, because its tip is
+not on main yet; the tip link's landing is. When the gate breadth is full, the
+remote verdict is accepted as that host's leg; otherwise that leg runs too.
+Each leg that runs takes its host's next free slot, ahead of queued merges. It
+honours the operator halt and the restart drain, and while it holds the slot
+it shows in `merge_heartbeat` `occupancy.leases` with activity `drift_check`.
+A leg held by a halt, by a remote quarantined when the leg claims it, or by a
+warm lane that cannot be seeded runs nothing, logs why at INFO, and stays owed
+until a later landing re-arms it.
+The owed check, its sample and each recorded leg persist in
+`data/orchestrator/drift_check_state.json`, so a restart resumes a killed leg
+on the same commit. The env probes run once, at the tick that makes a check
+owed, and hold no slot. `drift_check_deferred` is no longer emitted.
+
+**Drift-check outcomes** (task 11000). The drift check runs one landed
+commit's full gate on the dispatching host and on a remote. It benches no host
+and never halts the queue. Each check writes one event to `runs.db`:
 `verdict_parity_ok` (the hosts agree), `drift_check_flaked` (the failing leg
 passed its same-commit re-run on its own host), `drift_check_fixed_since`
 (it failed again but passed at main's descendant tip), `drift_check_diverged`
 (it failed both, so one deduplicated L1 `verify_drift_divergence` is filed,
 task `__drift__`), or `drift_check_no_result` (a leg or re-run ended without a
-verdict, or could not get its host; `reason` says which, and the check fires
-again at the next landing). Every `drift_check_*` event carries each run's leg, host,
+verdict, or could not get its host; `reason` says which, and the check stays
+owed and samples afresh). Every `drift_check_*` event carries each run's leg, host,
 sha, verdict, category and completion. A diverged escalation's detail holds two
 failing runs of the same leg and names the host that failed; its suggested
 action re-proves the remote only when the remote is the host that failed.

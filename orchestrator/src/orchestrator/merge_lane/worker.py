@@ -114,7 +114,8 @@ from orchestrator.merge_lane.docs_landing import (
     DocsReturned,
     land_docs_request,
 )
-from orchestrator.merge_lane.drift import _maybe_run_drift_check
+from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
+from orchestrator.merge_lane.drift_state import DriftStateStore
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
     POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX,
@@ -303,6 +304,7 @@ from orchestrator.merge_lane.vouching_verdict import (
     LandingAttribution,
     Vouch,
     VouchingVerdict,
+    resting_verdict,
 )
 from orchestrator.merge_verify_facts import (
     ChainDepthReason,
@@ -3691,7 +3693,7 @@ class _WorkerDocsLandingPorts:
         return self._worker._request_abandoned(req)
 
     def halted(self) -> bool:
-        return self._worker._docs_landing_halted()
+        return self._worker._new_work_halted()
 
 
 class MergeMetrics:
@@ -4846,7 +4848,7 @@ class SpeculativeMergeWorker:
     # This is DEFENSE-IN-DEPTH, not the primary protection.  A live throwaway
     # verify worktree now holds `merge_verify_lease(lane_dir=wt)` for the
     # duration of its verify (merge_lane/shadow.py::_run_cold_shadow_verify /
-    # merge_lane/drift.py::_run_drift_check), so remove_merge_worktree_guarded returns
+    # merge_lane/liveness.py::drift_check_lane), so remove_merge_worktree_guarded returns
     # 'skipped_lease_held' and skips it regardless of age.  This floor covers
     # any live-but-unleased tree on a path not yet enumerated.  Kept as a class
     # attribute so tests can monkeypatch it small, matching the
@@ -5056,17 +5058,26 @@ class SpeculativeMergeWorker:
         self._shadow_state_path: Path | None = (
             _root / 'data' / 'orchestrator' / 'warm_verify_shadow.json'
         ) if _root is not None else None
-        # Drift-check cadence persistence (task 2886 fix 1a) — same None-safe
-        # project_root-derived pattern as _shadow_state_path above.  Persisting
-        # the drift land counter here (authoritative over the in-memory
-        # _drift_land_count below) is what makes the drift-check cadence survive
-        # the ~8h fleet redeploy that used to reset the counter before it ever
-        # reached verify_drift_check_every_n_lands (root cause: the drift check
-        # had NEVER fired in any runs.db).  None on bare-harness workers so
-        # _maybe_run_drift_check falls back to the in-memory counter there.
-        self._drift_state_path: Path | None = (
-            _root / 'data' / 'orchestrator' / 'drift_check_state.json'
-        ) if _root is not None else None
+        # The Lever-C drift check (task 11001).  Its owed check and sample
+        # persist next to the other data files so they survive the fleet
+        # redeploy, and stay in memory on a bare worker with no project_root.
+        # The ports re-read the live attributes because tests re-assign them
+        # after construction, and the drift legs honour the same halts as
+        # every other new work (_new_work_halted).
+        self._drift = DriftCheck(
+            DriftStateStore(
+                _root / 'data' / 'orchestrator' / 'drift_check_state.json' if _root is not None else None,
+            ),
+            DriftCheckPorts(
+                git_ops=lambda: self._git_ops,
+                allocator=lambda config: self._ensure_host_allocator(config),
+                verifier=lambda: self._verifier,
+                event_store=lambda: self._event_store,
+                escalation_queue=lambda: self._escalation_queue,
+                on_unavailable=lambda name, exc: self.bench_unavailable_runner(name, exc),
+                halted=lambda: self._new_work_halted(),
+            ),
+        )
         # Durable landed-row journal (task 2153 / W1 α): survives until the
         # scheduler's consult-before-dispatch gate (δ, separate task) confirms
         # the task is done and calls consume(). None-safe (mirrors
@@ -5283,10 +5294,6 @@ class SpeculativeMergeWorker:
         # _frozen_inflight_entries now derive the same information via
         # self._lifecycle.current(rid) and the _finalizing_head_entry() /
         # _resolve_merging_requests() helpers below.
-        # Lever C drift detective: land counter.  _drift_land_count increments
-        # on every 'done' land; additive across submissions.  A confirmed
-        # drift divergence files a deduplicated escalation and benches no host.
-        self._drift_land_count: int = 0
         # The lane's remote verify hosts out of the pool (tasks 1795, 3043,
         # 6565), and the sole lane-side writer of the shared quarantine set
         # and the per-host RunnerUnavailable tracker.  An injected
@@ -5308,12 +5315,6 @@ class SpeculativeMergeWorker:
         # config knob set by _ensure_host_allocator; the default keeps
         # bare-worker tests green).
         self._reprobe_interval_s: float = 120.0
-        # In-flight drift-detective asyncio.Tasks.  asyncio keeps only a WEAK
-        # reference to running tasks, so without a strong ref here the drift
-        # detective can be GC'd mid-run and a remote-PASS / local-FAIL
-        # divergence would go undetected — defeating the safety control.
-        # Mirrors the _shadow_compare_tasks pattern (see :func:`_maybe_schedule_shadow_compare`).
-        self._drift_check_tasks: set[asyncio.Task] = set()  # type: ignore[type-arg]
         # β worker-lifetime host allocator (one slot per host, config-selected order: verify_host_policy).
         # None until first _ensure_host_allocator(config) call — lazily built
         # because config arrives per-MergeRequest, not at __init__ time.
@@ -5493,8 +5494,8 @@ class SpeculativeMergeWorker:
         #       (git_ops.py:2075) — guard in _register_owned_merge_worktree keeps
         #       it out.
         #   (b) Cold-shadow (_run_cold_shadow_verify :7670) and drift-check
-        #       (_run_drift_check :7912) _merge-* creators are short-lived local
-        #       executions — out of ledger scope.
+        #       (liveness.py::drift_check_lane) _merge-* creators are short-lived
+        #       local executions — out of ledger scope.
         #   (c) reverify_member_solo's _solo-* worktrees (git_ops.materialize_
         #       member_solo) use a different prefix the reaper never scans
         #       (git_ops.py:2069) — out of ledger scope.
@@ -6303,6 +6304,15 @@ class SpeculativeMergeWorker:
         snapshot.  Idempotent; see :meth:`_ensure_host_allocator`.
         """
         return self._ensure_host_allocator(config)
+
+    def resume_drift_check(self, config: OrchestratorConfig) -> asyncio.Task[None] | None:
+        """Start the legs a persisted drift check still owes, as at startup (task 11001).
+
+        Returns at once with the legs' task, or None when none are owed; the
+        legs run in the background and wait for their hosts' slots.  The
+        harness calls it once the lane is running.
+        """
+        return self._drift.resume(config)
 
     def _ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator:
         """Lazily build and cache the worker-lifetime HostAllocator.
@@ -8228,7 +8238,7 @@ class SpeculativeMergeWorker:
         a live verify: throwaway verify worktrees hold
         ``merge_verify_lease(lane_dir=wt)`` for the duration of their verify
         (``merge_lane/shadow.py::_run_cold_shadow_verify`` /
-        ``merge_lane/drift.py::_run_drift_check``), so
+        ``merge_lane/liveness.py::drift_check_lane``), so
         :meth:`GitOps.remove_merge_worktree_guarded` refuses them with
         ``'skipped_lease_held'`` regardless of age.
 
@@ -8376,7 +8386,7 @@ class SpeculativeMergeWorker:
         protection: a live throwaway verify worktree holds
         ``merge_verify_lease(lane_dir=wt)`` across its verify
         (``merge_lane/shadow.py::_run_cold_shadow_verify`` /
-        ``merge_lane/drift.py::_run_drift_check``), so this sweep skips it via
+        ``merge_lane/liveness.py::drift_check_lane``), so this sweep skips it via
         ``'skipped_lease_held'`` regardless of age.
 
         Rate-limited by :attr:`_reap_interval_s` (default 300s), mirroring
@@ -8851,12 +8861,17 @@ class SpeculativeMergeWorker:
         held: Sequence[tuple[MergeRequest, VerifyInFlight]],
     ) -> list[LeaseRow]:
         """One :class:`LeaseRow` per entry with a host -- the finalize head, then
-        *occupying* -- and then one per *held* inline verify."""
+        *occupying* -- then one per *held* inline verify, then one per slot a
+        drift-check leg holds (task 11001), which holds a lease but is not live."""
         entry_rows = [
             row for entry in (fh_entry, *occupying)
             if entry is not None and (row := self._entry_row(entry)) is not None
         ]
-        return entry_rows + [self._held_row(request, record) for request, record in held]
+        return [
+            *entry_rows,
+            *(self._held_row(request, record) for request, record in held),
+            *self._drift.lease_rows(self._host_quarantine.is_quarantined),
+        ]
 
     def _entry_row(self, entry: InflightEntry) -> LeaseRow | None:
         """*entry*'s held lease, or the host it released at its verdict (task 8526)."""
@@ -8996,7 +9011,8 @@ class SpeculativeMergeWorker:
             inflight_by_host: {host: [task_id, ...]} — lossless, every leased
               occupant present.  Ordered finalize head first, then _inflight
               order, then each verify the merger runs inline on that host
-              (task 5245).
+              (task 5245), then a drift-check leg holding that host's slot,
+              under the sampled task's id (task 11001).
             inflight_total: leased occupants plus entries released at their
               verdict and awaiting landing (task 8526).
             hosts_busy / by_host / inflight_by_host are LEASE occupancy: a
@@ -9009,7 +9025,8 @@ class SpeculativeMergeWorker:
               is a 'verifying' row exactly while it runs; its landing
               afterwards is no row, though a lease it still holds reads its
               slot busy.  A train left unleased on local is a row on local
-              beside the slot's holder.
+              beside the slot's holder.  A drift-check leg is a 'drift_check'
+              row while it holds its host's slot; it is not live.
             verifying_by_host: {host: [task_id, ...]} for the leases whose
               activity is live and whose host is not quarantined.
           hosts: list of per-host state dicts (task 3275), one per host the
@@ -10520,15 +10537,9 @@ class SpeculativeMergeWorker:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reprobe_task
 
-        # Cancel in-flight drift-check detective tasks so their finally blocks run
-        # (i.e. _run_drift_check's cleanup_merge_worktree call executes during
-        # CancelledError unwinding rather than leaking the throwaway verify worktree).
-        # Take a snapshot before iterating: the done-callback mutates the set.
-        for _dt in list(self._drift_check_tasks):
-            if not _dt.done():
-                _dt.cancel()
-                with contextlib.suppress(BaseException):
-                    await _dt
+        # Cancel a running drift leg so its lane removes its throwaway tree and
+        # its slot is released while unwinding; the leg stays owed.
+        await self._drift.stop()
 
         # η: cancel any still-in-flight merge-verify dry-run investigations
         # (spawned by spawn_merge_verify_dry_run and tracked in
@@ -10536,7 +10547,7 @@ class SpeculativeMergeWorker:
         # does git subprocess work and an LLM agent invocation — is not left
         # running after shutdown has been requested (task 2141 amendment
         # pass, review finding `resource_cleanup`). Mirrors the
-        # _drift_check_tasks drain immediately above and
+        # drift check's stop immediately above and
         # workflow.TaskWorkflow's own background_tasks cleanup. Take a
         # snapshot before iterating: the done-callback mutates the set.
         # Cancel every one before awaiting any: a cancelled deferred
@@ -10883,7 +10894,7 @@ class SpeculativeMergeWorker:
         does; a merge that is not docs-only sends it back to the normal lane.
         """
         self._speculation_controller.on_abort()
-        if self._docs_landing_halted():
+        if self._new_work_halted():
             self._hold_docs_request(req)
             return
         result = await land_docs_request(
@@ -10915,8 +10926,8 @@ class SpeculativeMergeWorker:
             return 'awaiting_host'
         return _REGISTRY_STATE_TO_WIRE[state]
 
-    def _docs_landing_halted(self) -> bool:
-        """Whether a halt holds a docs landing: the operator halt or the restart drain's admission halt."""
+    def _new_work_halted(self) -> bool:
+        """Whether a halt holds new work (a docs landing, a drift leg): the operator halt or the restart drain's admission halt."""
         return self.is_operator_halted or self.is_admission_halted
 
     def _hold_docs_request(self, req: MergeRequest) -> None:
@@ -14208,10 +14219,11 @@ class SpeculativeMergeWorker:
         merge_queue.py extraction bar asks for a straight factoring or none at
         all, and this is not one: the head path owns a CAS RETRY LOOP, an
         ephemeral/warm ``merge_wt`` to dispose, ``_maybe_schedule_shadow_compare``,
-        ``_maybe_run_drift_check``, ``promote_warm_base_if_due``, a
-        ``_GenerationChainContext`` and a ``started_monotonic`` — none of which
-        a link has (it has no ``RealMergeItem`` at all, only a queued
-        ``MergeRequest`` and a SHA).  Unifying them would need a flag argument
+        ``promote_warm_base_if_due``, a ``_GenerationChainContext`` and a
+        ``started_monotonic`` — none of which a link has (it has no
+        ``RealMergeItem`` at all, only a queued ``MergeRequest`` and a SHA).
+        A landed link does tell the drift check, uncounted: the tip link's
+        landing is what puts the green tip on main for it to sample (task 11001).  Unifying them would need a flag argument
         per difference, which the local standard rules out.  What IS shared is
         the terminal TRIO itself: ``_journal_landed_then_advance`` →
         ``_finalize_advanced_merge`` → ``_resolve_or_drop_abandoned``, called
@@ -14382,6 +14394,9 @@ class SpeculativeMergeWorker:
                                 'on_merge_landed hook raised for task %s; ignoring '
                                 '(fail-open)', link_req.task_id, exc_info=True,
                             )
+                    await self._drift.note_landing(
+                        link_req.config, verdict, task_id=link_req.task_id, counted=False,
+                    )
             except (MergeVerifyLeaseContended, MergeVerifyLeaseHeld) as exc:
                 # TASK 3003's DEFER CLASSIFICATION, INHERITED.  Placed BEFORE
                 # the generic arm below — that ORDER is the whole opt-in, the
@@ -15449,9 +15464,14 @@ class SpeculativeMergeWorker:
                 event_store=self._event_store,
                 verifier=self._verifier,
             )
-            await _maybe_run_drift_check(
-                self, self._git_ops, req, merge_commit,
-                verifier=self._verifier,
+            await self._drift.note_landing(
+                req.config,
+                resting_verdict(
+                    attribution, candidate.chain_vouch,
+                    VouchingVerdict(req.request_id, merge_commit, entry.verify_host),
+                ),
+                task_id=req.task_id,
+                counted=True,
             )
             # Which landings promote, and when:
             # orchestrator/src/orchestrator/git_ops.py::GitOps::promote_warm_base_if_due.

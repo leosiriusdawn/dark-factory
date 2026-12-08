@@ -75,6 +75,13 @@ ORDINARY_LANDING = LandingAttribution()
 """A sequential landing on its own verify: no chain yield, no vouch."""
 
 
+def resting_verdict(
+    attribution: LandingAttribution, chain_vouch: VouchingVerdict | None, own: VouchingVerdict,
+) -> VouchingVerdict:
+    """The verify a landing rested on: its adopter's, else its chain tip's, else its *own* (task 11001)."""
+    return attribution.vouched_by or chain_vouch or own
+
+
 def finalized_fields(verdict: VouchingVerdict | None) -> dict[str, str | None]:
     """The three merge_finalized keys naming *verdict*, all null without one."""
     return {

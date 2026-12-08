@@ -2101,6 +2101,8 @@ class LeaseActivity(StrEnum):
     until landing too, as does a hand-built entry.
     VERIFIED_PENDING_LANDING holds no lease: the verdict is in, the lease was
     released, and the entry awaits its in-order landing (task 8526).
+    DRIFT_CHECK is a lease the drift check holds for one of its legs (task
+    11001): it holds the host but is not a merge verify, so it is not live.
     """
 
     DISPATCHING = 'dispatching'
@@ -2108,6 +2110,7 @@ class LeaseActivity(StrEnum):
     NO_LIVE_DISPATCH = 'no_live_dispatch'
     FINISHED = 'finished'
     VERIFIED_PENDING_LANDING = 'verified_pending_landing'
+    DRIFT_CHECK = 'drift_check'
 
     @property
     def is_live(self) -> bool:
