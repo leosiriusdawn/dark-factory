@@ -51,8 +51,9 @@ class PremiseRecheckWarner:
     """Warns once per (task, check name, ``as_of``), across calls, restarts and resolution.
 
     ``_warned`` memoises the keys known to be filed and is pruned on every call
-    to the keys overdue in that call, so it stays bounded. A key it lacks is
-    looked up in the queue, archive included, before anything is filed.
+    to the keys overdue in that call, so it stays bounded. The keys it lacks
+    are looked up in the queue, archive included, with one lookup per task per
+    call, before anything is filed.
     """
 
     def __init__(self) -> None:
@@ -72,18 +73,55 @@ class PremiseRecheckWarner:
         self._warned &= overdue.keys()
         if queue is None:
             return ()
-        filed: list[str] = []
+        unwarned_by_dep: dict[str, dict[str, _OverdueCheck]] = {}
         for fingerprint, item in overdue.items():
-            if fingerprint in self._warned:
+            if fingerprint not in self._warned:
+                unwarned_by_dep.setdefault(item.dep_id, {})[fingerprint] = item
+        filed: list[str] = []
+        for dep_id, unwarned in unwarned_by_dep.items():
+            filed.extend(
+                self._file_unless_filed(
+                    queue,
+                    dep_id,
+                    unwarned,
+                    recheck_after_days=recheck_after_days,
+                    main_sha=main_sha,
+                )
+            )
+        return tuple(filed)
+
+    def _file_unless_filed(
+        self,
+        queue: EscalationQueue,
+        dep_id: str,
+        unwarned: Mapping[str, _OverdueCheck],
+        *,
+        recheck_after_days: int,
+        main_sha: str,
+    ) -> list[str]:
+        try:
+            prior = queue.get_by_task(dep_id, agent_role=PREMISE_RECHECK_ROLE)
+        except Exception:
+            logger.warning(
+                'Failed to look up delivered_check premise warnings for task %s',
+                dep_id,
+                exc_info=True,
+            )
+            return []
+        already_filed = unwarned.keys() & {record.dedupe_fingerprint for record in prior}
+        self._warned |= already_filed
+        filed: list[str] = []
+        for fingerprint, item in unwarned.items():
+            if fingerprint in already_filed:
                 continue
-            escalation_id = self._file_unless_filed(
+            escalation_id = self._file(
                 queue, fingerprint, item, recheck_after_days=recheck_after_days, main_sha=main_sha
             )
             if escalation_id is not None:
                 filed.append(escalation_id)
-        return tuple(filed)
+        return filed
 
-    def _file_unless_filed(
+    def _file(
         self,
         queue: EscalationQueue,
         fingerprint: str,
@@ -93,10 +131,6 @@ class PremiseRecheckWarner:
         main_sha: str,
     ) -> str | None:
         try:
-            prior = queue.get_by_task(item.dep_id, agent_role=PREMISE_RECHECK_ROLE)
-            if any(record.dedupe_fingerprint == fingerprint for record in prior):
-                self._warned.add(fingerprint)
-                return None
             escalation = _render_escalation(
                 queue.make_id(item.dep_id),
                 item,

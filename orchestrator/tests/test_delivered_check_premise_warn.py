@@ -131,6 +131,51 @@ class TestDedupe:
         assert record.dedupe_fingerprint == premise_recheck_fingerprint('20', 'second', _as_of(40))
 
 
+class _CountingQueue(EscalationQueue):
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self.lookups: list[str] = []
+
+    def get_by_task(self, task_id, status=None, level=None, agent_role=None):
+        self.lookups.append(task_id)
+        return super().get_by_task(task_id, status=status, level=level, agent_role=agent_role)
+
+
+class TestDurableLookup:
+    """The archive-wide lookup is paid once per task per call, and never for a memoised key."""
+
+    def test_one_lookup_per_dep_whatever_its_overdue_check_count(self, tmp_path):
+        queue = _CountingQueue(tmp_path / 'esc')
+        deps = _deps(**{
+            '20': [_check('a', age_days=30), _check('b', age_days=40), _check('c', age_days=50)],
+            '21': [_check('d', age_days=30)],
+        })
+
+        filed = _warn(PremiseRecheckWarner(), queue, deps)
+
+        assert len(filed) == 4
+        assert sorted(queue.lookups) == ['20', '21']
+
+    def test_a_restarted_warner_dedupes_every_check_of_a_dep_from_one_lookup(self, tmp_path):
+        queue = _CountingQueue(tmp_path / 'esc')
+        deps = _deps(**{'20': [_check('a', age_days=30), _check('b', age_days=40)]})
+        _warn(PremiseRecheckWarner(), queue, deps)
+        queue.lookups.clear()
+
+        assert _warn(PremiseRecheckWarner(), queue, deps) == ()
+        assert queue.lookups == ['20']
+
+    def test_memoised_keys_cost_no_lookup(self, tmp_path):
+        queue = _CountingQueue(tmp_path / 'esc')
+        warner = PremiseRecheckWarner()
+        deps = _deps(**{'20': [_check('a', age_days=30), _check('b', age_days=40)]})
+        _warn(warner, queue, deps)
+        queue.lookups.clear()
+
+        assert _warn(warner, queue, deps) == ()
+        assert queue.lookups == []
+
+
 class TestFilesNothing:
     def test_a_fresh_premise_files_nothing(self, queue):
         assert _warn(PremiseRecheckWarner(), queue, _deps(**{'20': [_check('c', age_days=3)]})) == ()
@@ -150,6 +195,22 @@ class TestNeverRaises:
     def test_no_queue_files_nothing(self):
         deps = _deps(**{'20': [_check('c', age_days=30)]})
         assert _warn(PremiseRecheckWarner(), None, deps) == ()
+
+    def test_a_failed_lookup_files_nothing_for_that_dep_only(self, tmp_path):
+        class _UnreadableTaskQueue(EscalationQueue):
+            def get_by_task(self, task_id, status=None, level=None, agent_role=None):
+                if task_id == '20':
+                    raise OSError('archive unreadable')
+                return super().get_by_task(task_id, status=status, level=level, agent_role=agent_role)
+
+        queue = _UnreadableTaskQueue(tmp_path / 'esc')
+        deps = _deps(**{'20': [_check('a', age_days=30)], '21': [_check('b', age_days=30)]})
+
+        (filed,) = _warn(PremiseRecheckWarner(), queue, deps)
+
+        record = queue.get(filed)
+        assert record is not None
+        assert record.task_id == '21'
 
     def test_a_failed_filing_is_not_memoised(self, tmp_path, queue):
         warner = PremiseRecheckWarner()
