@@ -92,6 +92,7 @@ from orchestrator import (
     substrate_gate,
 )
 from orchestrator import digest as digest_mod
+from orchestrator import verify as verify_mod
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -9953,8 +9954,6 @@ class Harness:
         A raise is caught and logged as a bounded ``logger.error`` so a
         reaper fault never breaks startup.
         """
-        from orchestrator import verify as verify_mod
-
         try:
             report = await verify_mod.reap_leftover_verify_scopes(
                 self.config.project_root, incarnation_start,
@@ -16655,7 +16654,6 @@ class Harness:
         does for a timeout; only the tip-advanced arm suppresses it.
         """
         from orchestrator import critical_gate
-        from orchestrator import verify as verify_mod
 
         main_sha: str = await self.git_ops.get_main_sha()  # type: ignore[union-attr]
         if not main_sha:
