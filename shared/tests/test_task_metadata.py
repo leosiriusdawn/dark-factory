@@ -955,6 +955,10 @@ class TestModelOverridesShapeAuthority:
         with pytest.raises(ValueError, match='bogus_role'):
             validate_model_overrides({'bogus_role': 'haiku'})
 
+    def test_retired_triage_role_is_rejected(self):
+        with pytest.raises(ValueError, match='triage'):
+            validate_model_overrides({'triage': 'haiku'})
+
     def test_non_string_value_raises(self):
         with pytest.raises(ValueError):
             validate_model_overrides({'implementer': 123})
