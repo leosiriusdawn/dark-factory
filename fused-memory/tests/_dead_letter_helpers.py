@@ -11,6 +11,13 @@ the drain. ``overflowed_queue`` is an unstarted EventQueue of capacity one
 whose second event has already overflowed to the dead-letter writer.
 ``record_dead_letter_writes`` spies on ``DeadLetterWriter.append`` and hands
 the test every write's future, so it can wait until a write has resolved.
+``make_event`` builds the event these fixtures carry, so test files share one
+builder without importing each other.
+
+Journal fixtures: ``journaled_events`` and ``journaled_ids`` are awaited, since
+a fresh journal reads on its own writer thread. ``held_journal_write_lock``
+holds a real contending sqlite write lock on a journal file, so the journal's
+next write sits in its busy wait until the block exits.
 """
 
 from __future__ import annotations
@@ -18,26 +25,39 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sqlite3
 import threading
-from contextlib import asynccontextmanager
+import uuid
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
+from fused_memory.models.reconciliation import EventSource, EventType, ReconciliationEvent
 from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
 from fused_memory.recon_state.event_journal import EventJournal
 from fused_memory.recon_state.event_queue import EventQueue
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncIterator, Callable, Iterator, Mapping
     from concurrent.futures import Future
     from typing import Any
 
     import pytest
 
-    from fused_memory.models.reconciliation import ReconciliationEvent
+
+def make_event(project_id: str = 'test-project') -> ReconciliationEvent:
+    """A fresh ``task_created`` event from an agent, unique by its uuid4 id."""
+    return ReconciliationEvent(
+        id=str(uuid.uuid4()),
+        type=EventType.task_created,
+        source=EventSource.agent,
+        project_id=project_id,
+        timestamp=datetime.now(UTC),
+        payload={'test': True},
+    )
 
 
 def seed_dead_letters(path: Path, events: list[ReconciliationEvent]) -> None:
@@ -127,23 +147,31 @@ async def overflowed_queue(
         AsyncMock(), dead_letter_path=dead_letter_path, journal_path=journal_path, maxsize=1,
     )
     try:
-        assert queue.enqueue(accepted) is True
-        assert queue.enqueue(overflowed) is False
+        assert await queue.enqueue(accepted) is True
+        assert await queue.enqueue(overflowed) is False
         yield queue
     finally:
         await queue.close()
 
 
 @asynccontextmanager
-async def parked_queue(dead_letter_path: Path, journal_path: Path) -> AsyncIterator[EventQueue]:
+async def parked_queue(
+    dead_letter_path: Path,
+    journal_path: Path,
+    *,
+    pushed: list[ReconciliationEvent] | None = None,
+) -> AsyncIterator[EventQueue]:
     """A started EventQueue whose drainer parks in ``push`` until the block exits.
 
     Leaving the block releases the drainer before closing the queue, so
     close() drains rather than timing out and dead-lettering what is left.
+    When ``pushed`` is given, every event the drainer pushes is appended to it.
     """
     released = asyncio.Event()
 
-    async def park(_event: ReconciliationEvent) -> None:
+    async def park(event: ReconciliationEvent) -> None:
+        if pushed is not None:
+            pushed.append(event)
         await released.wait()
 
     buffer = AsyncMock()
@@ -157,14 +185,26 @@ async def parked_queue(dead_letter_path: Path, journal_path: Path) -> AsyncItera
         await queue.close()
 
 
-def journaled_events(journal_path: Path) -> dict[str, ReconciliationEvent]:
+async def journaled_events(journal_path: Path) -> dict[str, ReconciliationEvent]:
     """Events a FRESH journal over ``journal_path`` still lists as unprocessed, by id."""
     journal = EventJournal(journal_path)
     try:
-        return {event.id: event for event in journal.load_unprocessed()}
+        return {event.id: event for event in await journal.load_unprocessed()}
     finally:
-        journal.close()
+        await asyncio.to_thread(journal.close)
 
 
-def journaled_ids(journal_path: Path) -> set[str]:
-    return set(journaled_events(journal_path))
+async def journaled_ids(journal_path: Path) -> set[str]:
+    return set(await journaled_events(journal_path))
+
+
+@contextmanager
+def held_journal_write_lock(journal_path: Path) -> Iterator[None]:
+    """Hold the write lock of the existing journal at ``journal_path`` until the block exits."""
+    contender = sqlite3.connect(str(journal_path), isolation_level=None)
+    try:
+        contender.execute('BEGIN IMMEDIATE')
+        yield
+        contender.execute('ROLLBACK')
+    finally:
+        contender.close()
