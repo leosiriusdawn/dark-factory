@@ -5948,7 +5948,49 @@ class VerifyScopeReapReport:
     reaped: tuple[str, ...] = ()
     survivors: tuple[str, ...] = ()
     unconfirmed: tuple[str, ...] = ()
+    spared: tuple[str, ...] = ()
+    undated: tuple[str, ...] = ()
     enumeration_failure: SystemctlOutcome | None = None
+
+
+@dataclass(frozen=True)
+class IncarnationStart:
+    """When this orchestrator incarnation began, on CLOCK_MONOTONIC in microseconds: the clock systemd stamps ActiveEnterTimestampMonotonic on."""
+
+    monotonic_usec: int
+
+    @classmethod
+    def now(cls) -> 'IncarnationStart':
+        return cls(time.monotonic_ns() // 1_000)
+
+
+class ScopeOrigin(StrEnum):
+    PREDECESSOR = 'predecessor'
+    CURRENT = 'current'
+    UNDATED = 'undated'
+
+
+def _scope_origin(
+    probe: SystemctlOutcome, incarnation_start: IncarnationStart,
+) -> ScopeOrigin:
+    """Classify a ``systemctl --user show --property=ActiveEnterTimestampMonotonic
+    --value`` *probe* against *incarnation_start*.
+
+    systemd prints 0 for a unit that was never active or is not loaded, so 0,
+    like a failed probe or a non-integer stamp, proves nothing and is UNDATED.
+    """
+    if not probe.ok:
+        return ScopeOrigin.UNDATED
+    lines = probe.stdout.splitlines()
+    try:
+        stamp = int(lines[0].strip()) if lines else 0
+    except ValueError:
+        return ScopeOrigin.UNDATED
+    if stamp <= 0:
+        return ScopeOrigin.UNDATED
+    if stamp < incarnation_start.monotonic_usec:
+        return ScopeOrigin.PREDECESSOR
+    return ScopeOrigin.CURRENT
 
 
 class ScopeLiveness(StrEnum):
@@ -5998,14 +6040,16 @@ def _tagged_scope_units(listing: str, tag: str) -> tuple[str, ...]:
     return tuple(units)
 
 
-async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapReport:
+async def reap_leftover_verify_scopes(
+    project_root: Path, incarnation_start: IncarnationStart,
+) -> VerifyScopeReapReport:
     """Stop THIS project's leftover transient verify-scope units at startup.
 
     A crash/SIGKILL of a prior orchestrator incarnation can strand a
     ``df-verify-{tag}-{uuid}.scope`` whose processes keep running (the
     controller died but the scope's cgroup subtree — bash → cargo → rustc —
-    lives on).  Run once before the first dispatch, this sweep enumerates and
-    reaps ONLY this project's leftovers and returns a report.  ``reaped``
+    lives on).  Run once at startup, this sweep enumerates and reaps ONLY
+    this project's leftovers and returns a report.  ``reaped``
     holds only the scopes an ``is-active`` probe CONFIRMED gone after the
     reap.  A scope the probe shows still active goes to ``survivors``, and one
     the probe cannot classify (it failed, or printed no known state) goes to
@@ -6017,9 +6061,15 @@ async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapRepo
     ``df-verify-{tag}-*.scope`` (``shared.verify_scope_tag.scope_tag_for``) AND
     the listed names are DEFENSIVELY re-filtered to the same shape, so a
     sibling project's LIVE in-flight verify scope can never be reaped even if
-    the ``systemctl`` glob were to over-return.  systemd guarantees one
-    incarnation per unit, and this runs before this incarnation's first
-    dispatch, so any same-tag scope is necessarily a dead predecessor's leak.
+    the ``systemctl`` glob were to over-return.
+
+    A same-tag scope is a leftover only if its ActiveEnterTimestampMonotonic
+    is earlier than *incarnation_start*: the singleton project lock means the
+    predecessor was dead by then.  Startup services can launch verifies
+    before this sweep runs (task 3501), so a scope that became active at or
+    after *incarnation_start* is this incarnation's own and goes to
+    ``spared``, untouched.  A scope whose activation time cannot be read is
+    never killed: it goes to ``undated``, logged at WARNING.
 
     A failed enumeration (spawn failure, timeout, non-zero exit) is reported
     as ``enumeration_failure`` with a WARNING, never as an empty success.  A
@@ -6045,7 +6095,24 @@ async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapRepo
     survivors: list[str] = []
     unconfirmed: list[str] = []
     unconfirmed_probes: list[SystemctlOutcome] = []
+    spared: list[str] = []
+    undated: list[str] = []
+    undated_probes: list[SystemctlOutcome] = []
     for unit in _tagged_scope_units(listing.stdout, tag):
+        stamp = await run_systemctl_user(
+            'show', unit, '--property=ActiveEnterTimestampMonotonic', '--value',
+            timeout_secs=_SCOPE_PROBE_TIMEOUT_SECS,
+        )
+        match _scope_origin(stamp, incarnation_start):
+            case ScopeOrigin.CURRENT:
+                spared.append(unit)
+                continue
+            case ScopeOrigin.UNDATED:
+                undated.append(unit)
+                undated_probes.append(stamp)
+                continue
+            case ScopeOrigin.PREDECESSOR:
+                pass
         await _kill_cgroup_scope(unit)
         probe = await run_systemctl_user(
             'is-active', unit, timeout_secs=_SCOPE_PROBE_TIMEOUT_SECS,
@@ -6072,10 +6139,19 @@ async def reap_leftover_verify_scopes(project_root: Path) -> VerifyScopeReapRepo
             len(unconfirmed),
             '; '.join(probe.describe() for probe in unconfirmed_probes),
         )
+    if undated:
+        logger.warning(
+            'Verify-scope reaper: %d scope(s) were left running because their '
+            'start time could not be read: %s',
+            len(undated),
+            '; '.join(probe.describe() for probe in undated_probes),
+        )
     return VerifyScopeReapReport(
         reaped=tuple(reaped),
         survivors=tuple(survivors),
         unconfirmed=tuple(unconfirmed),
+        spared=tuple(spared),
+        undated=tuple(undated),
     )
 
 
