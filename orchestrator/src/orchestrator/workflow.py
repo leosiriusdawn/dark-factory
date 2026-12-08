@@ -7131,13 +7131,16 @@ class TaskWorkflow:
 
         A NARROW single-key merge write, mirroring ``_stamp_simple_saturated``
         below (task 3579).  Both call sites stamp immediately after
-        ``_reconcile_plan_scope``, whose lock refinement persists the refined
-        ``metadata.files`` backend-only and never refreshes
-        ``self.task['metadata']`` — so writing the whole in-memory blob at
-        shallow-merge mode would re-assert the stale dispatch-time ``files``
-        over the value just persisted, reverting the task's scope.  A payload
-        holding only ``optimistic_path`` cannot clobber a sibling key under
-        any merge mode.
+        ``_reconcile_plan_scope``, which can persist ``metadata.files`` by two
+        routes.  A lock refinement (a module-set change) persists it inside the
+        scheduler's ``handle_blast_radius_expansion`` and leaves
+        ``self.task['metadata']`` holding the stale dispatch-time ``files``;
+        the heal route, ``_heal_metadata_files_if_diverged`` (task 3113),
+        writes through ``_write_metadata_files``, which refreshes the in-memory
+        mirror once the write lands.  After a lock refinement, writing the
+        whole in-memory blob would re-assert the stale ``files`` over the value
+        just persisted, reverting the task's scope.  A payload holding only
+        ``optimistic_path`` cannot clobber a sibling key under any merge mode.
         """
         try:
             await self.scheduler.update_task(
