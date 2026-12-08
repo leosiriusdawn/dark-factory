@@ -47,7 +47,7 @@ from orchestrator.verify_cmd import (
     split_chain_tail,
     strip_cwd,
 )
-from orchestrator.verify_evidence import Leg
+from orchestrator.verify_evidence import Leg, module_leg_name
 from orchestrator.verify_fallback_floor import (
     fallback_test_floor_reason,
     has_configured_suite,
@@ -358,6 +358,10 @@ class VerifyPlan:
     def restricted_to(self, modules: frozenset[str]) -> VerifyPlan:
         """This plan with only the runs of *modules*, each unchanged."""
         return replace(self, runs=tuple(run for run in self.runs if run.module_prefix in modules))
+
+    def restricted_to_units(self, units: frozenset[str]) -> VerifyPlan:
+        """This plan with only the runs of the module legs *units* names, each unchanged."""
+        return replace(self, runs=tuple(run for run in self.runs if _run_unit(run) in units))
 
 
 def _log_dropped_chain_clauses(raw: str, keyword: str, retained: str) -> None:
@@ -2192,6 +2196,11 @@ def planned_run_leg(run: PlannedRun) -> Leg | None:
     """The check *run* plans, from its reason prefix; None for a run keyed to no
     check, such as the fallback's single 'no .py files touched' SKIPPED run."""
     return _leg_of_reason(run.reason)
+
+
+def _run_unit(run: PlannedRun) -> str | None:
+    leg = planned_run_leg(run)
+    return None if leg is None else module_leg_name(run.module_prefix, leg)
 
 
 def _is_sentinel_prefix(module_prefix: str) -> bool:

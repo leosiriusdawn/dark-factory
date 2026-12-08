@@ -19,7 +19,7 @@ from _task_workflow_scene import (
     task_workflow,
 )
 
-from orchestrator import verify_evidence
+from orchestrator import main_probe_units, verify_evidence
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -27,7 +27,9 @@ from orchestrator.git_ops import GitOps
 from orchestrator.verify import VerifyResult, run_scoped_verification, run_verification
 from orchestrator.verify_admission_record import AdmissionLeg
 from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_evidence import (
+    UnitFailure,
     UnitOutcome,
     UnitTier,
     VerifyUnit,
@@ -123,6 +125,42 @@ class TestPlanHash:
         assert (result.plan_hash is None) is not has_plan
 
 
+RUFF_F401_ONLY = """\
+F401 [*] `os` imported but unused
+ --> a.py:1:8
+  |
+1 | import os
+  |        ^^
+  |
+help: Remove unused import: `os`
+
+Found 1 error.
+[*] 1 fixable with the `--fix` option.
+"""
+
+RUFF_F401_AND_E741 = """\
+F401 [*] `os` imported but unused
+ --> a.py:1:8
+  |
+1 | import os
+  |        ^^
+2 | l = 1
+  |
+help: Remove unused import: `os`
+
+E741 Ambiguous variable name: `l`
+ --> a.py:2:1
+  |
+1 | import os
+2 | l = 1
+  | ^
+  |
+
+Found 2 errors.
+[*] 1 fixable with the `--fix` option.
+"""
+
+
 def _module_unit(module: str, leg: str, outcome: UnitOutcome) -> VerifyUnit:
     return VerifyUnit(
         unit=f'module:{module}:{leg}', tier=UnitTier.MODULE, key=None,
@@ -142,11 +180,66 @@ class TestUnitsOnResult:
     async def test_each_leg_that_ran_is_a_unit_with_its_outcome(self, tmp_path):
         result = await self._green_test_red_lint(tmp_path)
 
+        # `false` prints nothing, so its leg's own hint is the empty-output hint ''.
         assert result.units == (
             _module_unit('alpha', 'test', UnitOutcome.RAN_GREEN),
-            _module_unit('alpha', 'lint', UnitOutcome.RAN_RED),
+            dataclasses.replace(
+                _module_unit('alpha', 'lint', UnitOutcome.RAN_RED),
+                failure=UnitFailure(category=FailureCategory.LINT_ERROR, cause_hint=''),
+            ),
         )
         assert result.cache_mode is CacheMode.OFF
+
+    @pytest.mark.asyncio
+    async def test_each_red_unit_carries_its_own_leg_failure(self, tmp_path):
+        module = ModuleConfig(
+            prefix='alpha',
+            test_command='true',
+            lint_command="sh -c 'printf \"a.py:1:1: F401 unused\\nFound 1 error.\\n\"; exit 1'",
+            type_check_command=(
+                "sh -c 'printf \"/x/a.py:3:5 - error: bad\\n1 error, 0 warnings, 0 informations \\n\"; exit 1'"
+            ),
+        )
+
+        result = await run_verification(tmp_path, OrchestratorConfig(), module, role='merge')
+
+        assert result.units is not None
+        failures = {unit.unit: unit.failure for unit in result.units}
+        assert failures == {
+            'module:alpha:test': None,
+            'module:alpha:lint': UnitFailure(FailureCategory.LINT_ERROR, 'Found 1 error.'),
+            'module:alpha:type': UnitFailure(FailureCategory.TYPE_ERROR, '1 error, 0 warnings, 0 informations'),
+        }
+        assert result.cause_hint == 'Found 1 error. | 1 error, 0 warnings, 0 informations'
+
+    @staticmethod
+    async def _ruff_lint_run(worktree: Path, ruff_output: str) -> VerifyResult:
+        worktree.mkdir(parents=True, exist_ok=True)
+        (worktree / 'ruff.out').write_text(ruff_output)
+        module = ModuleConfig(
+            prefix='alpha', test_command=None, lint_command="sh -c 'cat ruff.out; exit 1'",
+            type_check_command=None,
+        )
+        return await run_verification(worktree, OrchestratorConfig(), module, role='merge')
+
+    @pytest.mark.asyncio
+    async def test_a_lint_unit_hint_is_ruffs_error_tally_not_its_fixable_footer(self, tmp_path):
+        result = await self._ruff_lint_run(tmp_path, RUFF_F401_AND_E741)
+
+        assert result.units is not None
+        (lint,) = result.units
+        assert lint.failure == UnitFailure(FailureCategory.LINT_ERROR, 'Found 2 errors.')
+        assert result.cause_hint == '[*] 1 fixable with the `--fix` option.'
+
+    @pytest.mark.asyncio
+    async def test_a_non_fixable_error_added_to_a_unit_red_on_main_is_not_reproduced(self, tmp_path):
+        branch = await self._ruff_lint_run(tmp_path / 'branch', RUFF_F401_AND_E741)
+        main = await self._ruff_lint_run(tmp_path / 'main', RUFF_F401_ONLY)
+        reds = main_probe_units.lint_type_reds(branch.units, ['alpha'])
+        assert reds is not None
+
+        assert not main_probe_units.reproduced_on_main(reds, main.units)
+        assert main_probe_units.reproduced_on_main(reds, branch.units)
 
     @pytest.mark.asyncio
     async def test_units_round_trip_the_wire_codec(self, tmp_path):
@@ -250,6 +343,93 @@ class TestUnitVocabulary:
         fields = verify_evidence.verify_event_fields(_result(units=units))
 
         assert [unit['reason'] for unit in fields['units']] == ['hit', None]
+
+
+_TYPE_FAILURE = UnitFailure(
+    category=FailureCategory.TYPE_ERROR, cause_hint='1 error, 0 warnings, 0 informations',
+)
+
+
+class TestUnitFailure:
+    def test_a_red_unit_failure_round_trips_the_verify_result_codec(self):
+        unit = dataclasses.replace(_module_unit('alpha', 'type', UnitOutcome.RAN_RED), failure=_TYPE_FAILURE)
+
+        rebuilt = result_from_dict(json.loads(json.dumps(result_to_dict(_result(units=(unit,))))))
+
+        assert rebuilt.units is not None
+        assert rebuilt.units == (unit,)
+        (rebuilt_unit,) = rebuilt.units
+        assert rebuilt_unit.failure is not None
+        assert isinstance(rebuilt_unit.failure.category, FailureCategory)
+
+    def test_a_wire_unit_from_an_older_remote_rebuilds_without_a_failure(self):
+        wire = result_to_dict(_result())
+        wire['units'] = [{
+            'unit': 'module:alpha:type', 'tier': 'module', 'key': None,
+            'outcome': 'ran_red', 'evidence_event_id': None,
+        }]
+
+        units = result_from_dict(wire).units
+
+        assert units is not None
+        (unit,) = units
+        assert unit.failure is None
+
+    def test_only_a_ran_red_unit_carries_a_failure(self):
+        with pytest.raises(ValueError, match=r'module:alpha:type.*ran_green'):
+            VerifyUnit(
+                unit='module:alpha:type', tier=UnitTier.MODULE, key=None,
+                outcome=UnitOutcome.RAN_GREEN, failure=_TYPE_FAILURE,
+            )
+
+    def test_an_unknown_failure_category_is_refused_by_name(self):
+        wire = result_to_dict(_result())
+        wire['units'] = [{
+            'unit': 'module:alpha:type', 'tier': 'module', 'key': None,
+            'outcome': 'ran_red', 'evidence_event_id': None,
+            'failure': {'category': 'bogus_category', 'cause_hint': ''},
+        }]
+
+        with pytest.raises(ValueError, match='bogus_category'):
+            result_from_dict(wire)
+
+    def test_a_unit_without_a_failure_has_no_failure_field(self):
+        assert 'failure' not in _module_unit('alpha', 'type', UnitOutcome.RAN_RED).to_dict()
+
+    def test_a_unit_with_a_failure_wires_its_category_and_hint(self):
+        unit = dataclasses.replace(_module_unit('alpha', 'type', UnitOutcome.RAN_RED), failure=_TYPE_FAILURE)
+
+        assert unit.to_dict()['failure'] == {
+            'category': 'type_error', 'cause_hint': '1 error, 0 warnings, 0 informations',
+        }
+
+    def test_a_module_leg_unit_carries_the_failure_it_is_given(self):
+        assert module_leg_unit('scripts', 'type', 1, failure=_TYPE_FAILURE).failure == _TYPE_FAILURE
+
+
+class TestWithoutLegs:
+    def test_dropping_the_test_leg_keeps_lint_and_type(self):
+        stripped = verify_evidence.without_legs(_ALPHA, {verify_evidence.Leg.TEST})
+
+        assert stripped is not None
+        assert (stripped.test_command, stripped.lint_command, stripped.type_check_command) == (
+            None, _ALPHA.lint_command, _ALPHA.type_check_command,
+        )
+
+    def test_the_prefix_and_every_non_command_field_survive(self):
+        module = dataclasses.replace(_ALPHA, verify_command_timeout_secs=77.0, verify_env={"K": "v"})
+
+        stripped = verify_evidence.without_legs(module, {verify_evidence.Leg.LINT})
+
+        assert stripped == dataclasses.replace(module, lint_command=None)
+
+    def test_dropping_every_leg_with_a_command_is_none(self):
+        module = dataclasses.replace(_ALPHA, type_check_command=None)
+
+        assert verify_evidence.without_legs(module, {verify_evidence.Leg.TEST, verify_evidence.Leg.LINT}) is None
+
+    def test_dropping_nothing_is_the_same_config(self):
+        assert verify_evidence.without_legs(_ALPHA, ()) == _ALPHA
 
 
 def _tally(**overrides: Any) -> verify_evidence.PerTestTally:
@@ -371,11 +551,13 @@ class TestMergeVerifyEventCarriesUnits:
 
         (row,) = store.fetch_events_by_type(EventType.merge_verify)
         data = row['data']
+        red_failure = {'failure': {'category': 'unknown_test_failure', 'cause_hint': ''}}
         assert sorted(data['units'], key=lambda unit: unit['unit']) == [
             {
                 'unit': f'module:{module}:{leg}', 'tier': 'module', 'key': None,
                 'outcome': 'ran_red' if (module, leg) == ('beta', 'test') else 'ran_green',
                 'evidence_event_id': None, 'reason': None,
+                **(red_failure if (module, leg) == ('beta', 'test') else {}),
             }
             for module in ('alpha', 'beta') for leg in ('lint', 'test', 'type')
         ]
