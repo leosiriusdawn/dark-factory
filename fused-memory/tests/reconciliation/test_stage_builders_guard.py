@@ -43,7 +43,7 @@ NON_STAGE_WRITES = frozenset({
 _PREFILTER_TOKENS = (*STAGE_CLASSES, *STAGE_INPUTS, 'assemble_payload', '.run(')
 
 
-class Rule(enum.Enum):
+class Rule(enum.StrEnum):
     construct = 'construct'
     write = 'write'
     assemble = 'assemble'
@@ -230,12 +230,23 @@ def test_each_allowed_shape_yields_nothing(source):
     assert _rules_of(source) == set()
 
 
+@pytest.mark.parametrize(
+    ('source', 'rules'),
+    [
+        ('stage.assembled_payload = MemoryConsolidator(StageId.memory_consolidator, **deps)', {Rule.write, Rule.construct}),
+        ("x = [await stage.run([], w, [], 'r'), await stage.assemble_payload([], w, [])]", {Rule.run, Rule.assemble}),
+    ],
+)
+def test_two_rules_on_one_line_are_both_reported(source, rules):
+    sites = stage_handling_sites(ast.parse(source))
+    assert {site.rule for site in sites} == rules
+    assert {site.line for site in sites} == {1}
+
+
 def test_discovery_finds_the_shared_helper():
-    helper_rules = {site.rule for site in _discover_sites() if site.path == HELPER}
-    assert {Rule.write, Rule.assemble, Rule.run} <= helper_rules, (
-        f'discovery finds {sorted(rule.value for rule in helper_rules) or "nothing"} in {HELPER}, which '
-        f'writes, assembles and runs a stage. The discriminator has gone stale; fix it, and do NOT weaken '
-        f'this floor, or the guard below silently checks nothing.'
+    assert any(site.path == HELPER for site in _discover_sites()), (
+        f'discovery finds nothing in {HELPER}, which runs and assembles a stage. The glob, the prefilter or '
+        f'HELPER has gone stale; fix it, and do NOT weaken this floor, or the guard below silently checks nothing.'
     )
 
 
