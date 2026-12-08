@@ -6822,7 +6822,7 @@ class OrchestratorConfig(BaseSettings):
         this makes that silent no-op visible at config load/reload.
 
         CAVEAT: KNOWN_ROLE_NAMES is a superset that also includes collapsed
-        config-only keys ('reviewer', 'triage', 'module_tagger') which pass
+        config-only keys ('reviewer', 'module_tagger') which pass
         this check but are still inert here -- exactly as documented for
         metadata.model_overrides -- because _build_agent_env keys strictly on
         the full dispatch role.name (e.g. 'reviewer_comprehensive'), never the

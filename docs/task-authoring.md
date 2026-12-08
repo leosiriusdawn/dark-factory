@@ -2134,24 +2134,24 @@ effort/budget_usd/max_turns).
 `orchestrator.agents.roles.ROLES` (e.g. `implementer`,
 `reviewer_comprehensive`), not a collapsed config key.
 `resettled_adjudicator` is also a pinnable full dispatch name, though it is
-outside `ROLES`. `reviewer`, `triage`, and `module_tagger` are accepted by
+outside `ROLES`. `reviewer` and `module_tagger` are accepted by
 the shape guard (`KNOWN_ROLE_NAMES` is a superset covering `ROLES`, the
 dispatch identities outside it such as `resettled_adjudicator`, and
 `ModelsConfig`'s collapsed keys) but are accepted-but-**inert** as
 override keys — the resolver's layer-1 reader keys strictly on the literal
 `role_name` it was invoked with, never the collapsed config key, so an
-override authored under one of these three collapsed keys silently never
+override authored under one of these two collapsed keys silently never
 matches at resolve time.
 
 The full known-role set today (`shared.task_metadata.KNOWN_ROLE_NAMES`):
 
 ```
 architect, implementer, debugger, reviewer, reviewer_comprehensive,
-merger, steward, triage, module_tagger, deep_reviewer, judge, simple_task,
+merger, steward, module_tagger, deep_reviewer, judge, simple_task,
 resettled_adjudicator
 ```
 
-Of these, `reviewer`, `triage`, and `module_tagger` are the accepted-but-
+Of these, `reviewer` and `module_tagger` are the accepted-but-
 inert collapsed-config-key names — never use them as a `model_overrides`
 key if you want the pin to actually take effect.
 
