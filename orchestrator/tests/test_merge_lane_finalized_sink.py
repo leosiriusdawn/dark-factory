@@ -141,9 +141,10 @@ async def test_a_landed_request_reaches_the_sink_once_with_the_events_payload(tm
     assert payload['merge_sha'] == MERGE_SHA
     assert payload['snapshot_tip'] == 'b' * 40
     [event] = events.fetch_events_by_type(EventType.merge_finalized)
-    shared = set(payload) & set(event['data'])
-    assert shared >= PAYLOAD_KEYS - {'task_id'}
-    assert {key: payload[key] for key in shared} == {key: event['data'][key] for key in shared}
+    record_keys = PAYLOAD_KEYS - {'task_id'}
+    assert {key: payload[key] for key in record_keys} == {
+        key: event['data'][key] for key in record_keys
+    }
 
 
 async def test_a_cancelled_request_reaches_the_sink_as_abandoned(tmp_path):
