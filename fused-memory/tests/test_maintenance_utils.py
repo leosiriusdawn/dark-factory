@@ -669,15 +669,16 @@ class TestOpenQdrantClient:
         """The same url and timeout Mem0Backend._get_async_qdrant builds its client with."""
         from fused_memory.maintenance._utils import open_qdrant_client
 
+        built = client_cls.return_value
         async with open_qdrant_client(mock_config) as client:
-            assert client is client_cls.return_value
+            assert client is built
             client_cls.assert_called_once_with(
                 url=mock_config.mem0.qdrant_url,
                 timeout=int(mock_config.queue.backend_read_timeout_seconds),
             )
-            client.close.assert_not_awaited()
+            built.close.assert_not_awaited()
 
-        client.close.assert_awaited_once()
+        built.close.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_a_body_error_still_closes_and_propagates_unchanged(self, client_cls, mock_config):
