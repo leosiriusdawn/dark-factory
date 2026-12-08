@@ -4371,6 +4371,22 @@ class TaskWorkflow:
             )
             await self._escalate_unflushed_suggestions()
 
+    async def flush_review_suggestions_after_landing(self) -> None:
+        """File the deferred queue of a task that went done outside this workflow's merge tail.
+
+        Built by the harness's deferred-suggestion recovery (task 12181) on a
+        workflow that never ran; the reviewed head is the task branch's tip.
+        """
+        if self.artifacts is not None:
+            raise RuntimeError(
+                f'Task {self.task_id}: flush_review_suggestions_after_landing is '
+                f'only for a workflow that never ran, but its artifacts are bound'
+            )
+        self.artifacts = TaskArtifacts.for_task_id(self.git_ops.worktree_base, self.task_id)
+        branch = f'{self.config.git.branch_prefix}{self.task_id}'
+        head = await self.git_ops.resolve_branch_sha(branch) or ''
+        await self._flush_deferred_suggestions(ReviewedTip(head, ''))
+
     async def _escalate_unflushed_suggestions(self) -> None:
         """File the deferred queue's latest raises for steward triage and clear it; a failure is only logged."""
         if self.escalation_queue is None:
@@ -19759,9 +19775,9 @@ class TaskWorkflow:
             )
         }
         kept_entries = [e for e in latest if id(e.suggestion) in kept]
-        assert self.worktree is not None
+        repo = self.worktree if self.worktree is not None else self.git_ops.project_root
         rewritten_lines = await lines_rewritten_since_raised(
-            self.git_ops, self.worktree, reviewed, (e.raised_at for e in kept_entries),
+            self.git_ops, repo, reviewed, (e.raised_at for e in kept_entries),
         )
         fileable, rewritten = partition_rewritten(
             kept_entries,

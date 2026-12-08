@@ -905,6 +905,11 @@ class TaskArtifacts:
         base = worktree.parent
         return cls(worktree, cls.meta_root_for(base, worktree.name), cls.task_root_for(base, task_id))
 
+    @classmethod
+    def for_task_id(cls, worktree_base: Path, task_id: str) -> TaskArtifacts:
+        """The artifacts of a task whose dispatch lane is unknown; its TASK-rooted artifacts are the task's wherever it ran."""
+        return cls.for_task(worktree_base / task_id, task_id)
+
     @property
     def lane_root(self) -> Path:
         return self._lane_root
