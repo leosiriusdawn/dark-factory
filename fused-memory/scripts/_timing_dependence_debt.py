@@ -39,7 +39,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_usage_gate.py': 25,
     'orchestrator/tests/test_cli.py': 22,
     'orchestrator/tests/test_merge_queue_multihost_wiring.py': 19,
-    'orchestrator/tests/test_verify.py': 19,
+    'orchestrator/tests/test_verify.py': 16,
     'orchestrator/tests/test_verify_admission_order_integration.py': 18,
     'orchestrator/tests/test_workflow_merge_gating_strand.py': 18,
     'orchestrator/tests/test_merge_queue_supervisor.py': 17,
