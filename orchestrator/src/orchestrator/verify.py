@@ -11472,8 +11472,9 @@ async def verify_failure_is_preexisting_on_main(
     recorded failure (``main_probe_units.lint_type_reds``), those units are
     re-run alone on main, scoped as *role* scopes them, and the failure is
     inherited only if every one reproduces its own category and normalised
-    hint. A red test leg the ids cannot speak for keeps the signature probe.
-    Lint and type are therefore now a source of a queue-halting
+    hint. A red test leg the ids cannot speak for keeps the signature probe,
+    but in merge role an attributable id still blames the branch before
+    either probe runs. Lint and type are therefore now a source of a queue-halting
     main_health_red, and a false 'inherited' is the dangerous direction: the
     per-unit hint comparison, which carries the tool's error count, is its
     filter, and a unit red in a probe-skip category is never probed.
@@ -11764,20 +11765,19 @@ async def _verdict_with_lint_type_reds(
         failing_result.units or (), failing_result.failing_test_ids,
         red_module_prefixes_of(failing_result) if role == 'merge' else None,
     )
-    if coverage is main_probe_units.IdCoverage.UNEXPLAINED:
+    id_verdict = None
+    if role == 'merge' and failing_result.failing_test_ids:
+        id_verdict = await _id_diff_verdict(
+            failing_result, config, module_configs, git_ops, main_sha, flake_sink, role=role,
+        )
+        if id_verdict is not None and not id_verdict[0]:
+            return id_verdict
+    if coverage is main_probe_units.IdCoverage.UNEXPLAINED or (
+        coverage is main_probe_units.IdCoverage.EXPLAINED and id_verdict is None
+    ):
         return await _signature_probe_verdict(
             failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
         )
-    if coverage is main_probe_units.IdCoverage.EXPLAINED:
-        verdict = await _id_diff_verdict(
-            failing_result, config, module_configs, git_ops, main_sha, flake_sink, role=role,
-        )
-        if verdict is None:
-            return await _signature_probe_verdict(
-                failing_result, config, module_configs, task_files, git_ops, main_sha, role=role,
-            )
-        if not verdict[0]:
-            return verdict
     if not main_probe_units.probeable(reds):
         return False, ''
     main_units = await _probe_units_on_main(
