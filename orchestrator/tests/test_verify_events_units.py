@@ -19,7 +19,7 @@ from _task_workflow_scene import (
     task_workflow,
 )
 
-from orchestrator import verify_evidence
+from orchestrator import main_probe_units, verify_evidence
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -125,6 +125,42 @@ class TestPlanHash:
         assert (result.plan_hash is None) is not has_plan
 
 
+RUFF_F401_ONLY = """\
+F401 [*] `os` imported but unused
+ --> a.py:1:8
+  |
+1 | import os
+  |        ^^
+  |
+help: Remove unused import: `os`
+
+Found 1 error.
+[*] 1 fixable with the `--fix` option.
+"""
+
+RUFF_F401_AND_E741 = """\
+F401 [*] `os` imported but unused
+ --> a.py:1:8
+  |
+1 | import os
+  |        ^^
+2 | l = 1
+  |
+help: Remove unused import: `os`
+
+E741 Ambiguous variable name: `l`
+ --> a.py:2:1
+  |
+1 | import os
+2 | l = 1
+  | ^
+  |
+
+Found 2 errors.
+[*] 1 fixable with the `--fix` option.
+"""
+
+
 def _module_unit(module: str, leg: str, outcome: UnitOutcome) -> VerifyUnit:
     return VerifyUnit(
         unit=f'module:{module}:{leg}', tier=UnitTier.MODULE, key=None,
@@ -175,6 +211,35 @@ class TestUnitsOnResult:
             'module:alpha:type': UnitFailure(FailureCategory.TYPE_ERROR, '1 error, 0 warnings, 0 informations'),
         }
         assert result.cause_hint == 'Found 1 error. | 1 error, 0 warnings, 0 informations'
+
+    @staticmethod
+    async def _ruff_lint_run(worktree: Path, ruff_output: str) -> VerifyResult:
+        worktree.mkdir(parents=True, exist_ok=True)
+        (worktree / 'ruff.out').write_text(ruff_output)
+        module = ModuleConfig(
+            prefix='alpha', test_command=None, lint_command="sh -c 'cat ruff.out; exit 1'",
+            type_check_command=None,
+        )
+        return await run_verification(worktree, OrchestratorConfig(), module, role='merge')
+
+    @pytest.mark.asyncio
+    async def test_a_lint_unit_hint_is_ruffs_error_tally_not_its_fixable_footer(self, tmp_path):
+        result = await self._ruff_lint_run(tmp_path, RUFF_F401_AND_E741)
+
+        assert result.units is not None
+        (lint,) = result.units
+        assert lint.failure == UnitFailure(FailureCategory.LINT_ERROR, 'Found 2 errors.')
+        assert result.cause_hint == '[*] 1 fixable with the `--fix` option.'
+
+    @pytest.mark.asyncio
+    async def test_a_non_fixable_error_added_to_a_unit_red_on_main_is_not_reproduced(self, tmp_path):
+        branch = await self._ruff_lint_run(tmp_path / 'branch', RUFF_F401_AND_E741)
+        main = await self._ruff_lint_run(tmp_path / 'main', RUFF_F401_ONLY)
+        reds = main_probe_units.lint_type_reds(branch.units, ['alpha'])
+        assert reds is not None
+
+        assert not main_probe_units.reproduced_on_main(reds, main.units)
+        assert main_probe_units.reproduced_on_main(reds, branch.units)
 
     @pytest.mark.asyncio
     async def test_units_round_trip_the_wire_codec(self, tmp_path):

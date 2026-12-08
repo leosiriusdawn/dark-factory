@@ -8238,10 +8238,26 @@ def _incomplete_causes(
 def _unit_failure(
     check: CheckRun, leg_categories: Mapping[LegSlot, FailureCategory],
 ) -> verify_evidence.UnitFailure | None:
-    """*check*'s own failure signature: its leg's category and cause hint; None when it passed."""
+    """*check*'s own failure signature: its leg's category and cause hint; None when it passed.
+
+    A lint leg's hint is the linter's error tally when it prints one, so the
+    contagion guard compares error counts: ruff follows ``Found N errors.``
+    with a ``[*] K fixable`` footer, which the general extractor would quote.
+    """
     if check.rc == 0:
         return None
-    return verify_evidence.UnitFailure(leg_categories[LegSlot(check.label)], _extract_cause_hint(check.output))
+    slot = LegSlot(check.label)
+    hint = _lint_error_tally(check.output) if slot is LegSlot.LINT else None
+    return verify_evidence.UnitFailure(leg_categories[slot], hint or _extract_cause_hint(check.output))
+
+
+_LINT_ERROR_TALLY_RE = re.compile(r'^Found \d+ errors?\b.*$', re.MULTILINE)
+
+
+def _lint_error_tally(output: str) -> str | None:
+    """The last ``Found N error(s)`` line of a linter's *output*, or None."""
+    tallies = _LINT_ERROR_TALLY_RE.findall(output)
+    return tallies[-1].strip()[:200] if tallies else None
 
 
 @_holding_worktree_in_use
@@ -11476,8 +11492,9 @@ async def verify_failure_is_preexisting_on_main(
     but in merge role an attributable id still blames the branch before
     either probe runs. Lint and type are therefore now a source of a queue-halting
     main_health_red, and a false 'inherited' is the dangerous direction: the
-    per-unit hint comparison, which carries the tool's error count, is its
-    filter, and a unit red in a probe-skip category is never probed.
+    per-unit hint comparison is its filter (a lint unit's hint is the
+    linter's error tally, ``_unit_failure``), and a unit red in a probe-skip
+    category is never probed.
 
     CONFIRM GATES: neither decision path trusts a match blindly.  The
     signature-comparison path re-runs through
