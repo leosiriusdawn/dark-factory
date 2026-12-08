@@ -19,6 +19,10 @@ from pathlib import Path
 import pytest
 import yaml
 from _poll_responsive import poll_responsive
+from _xdist_crash_fixtures import (
+    NESTED_CRASH_QUOTING_NODEID,
+    PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT,
+)
 from click.testing import CliRunner
 from shared.proc_group import pid_running
 
@@ -353,6 +357,13 @@ class TestRunAudit:
             (_ALPHA_ONE, FailureKind.FAILED), (_ALPHA_TWO, FailureKind.FAILED), (_BETA_FILE, FailureKind.ERROR),
         } <= parsed, report
         assert all(parse_node(node) for node, _ in parsed), report
+
+    async def test_a_quoted_nested_crash_notice_is_not_reported_as_a_failure(self, tree, capsys):
+        tree.module('alpha', output=PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT, rc=1)
+
+        _, report = await _audit(tree, capsys)
+
+        assert {f.node_id for f in parse_pytest_failures(report)} == {f'alpha::{NESTED_CRASH_QUOTING_NODEID}'}, report
 
     async def test_the_lanes_launch_records_the_qualified_nodes(self, tree, capsys, tmp_path):
         tree.module('alpha', output=_ALPHA_RED, rc=1)
