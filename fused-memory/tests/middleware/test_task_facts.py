@@ -21,6 +21,7 @@ from fused_memory.middleware.task_facts import (
     TaskFacts,
     TaskFactsReader,
     TaskRef,
+    is_task_id,
     read_task_facts,
 )
 from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -407,3 +408,37 @@ def test_task_facts_refuses_a_broken_lookup_invariant(
         TaskFacts(**(base | dict(fields)))
     assert offending in str(refused.value)
     assert "TaskRef(project_id='p', task_id='1')" in str(refused.value)
+
+
+# ── 11. Parsing a ref ──────────────────────────────────────────────────
+
+
+def test_a_bare_id_parses_into_the_default_project():
+    assert TaskRef.parse('42', default_project_id=ALPHA) == TaskRef(ALPHA, '42')
+
+
+def test_a_qualified_ref_parses_into_its_own_project():
+    assert TaskRef.parse('reify:7', default_project_id=ALPHA) == TaskRef('reify', '7')
+
+
+def test_a_qualified_refs_project_is_normalised():
+    assert TaskRef.parse('dark-factory:7', default_project_id=ALPHA) == TaskRef('dark_factory', '7')
+
+
+@pytest.mark.parametrize(
+    'text',
+    ['', '0', '007', '15.2', 'abc', 'reify:', ':7', 'reify:0', 'a:b:3', ' 42', str(2**63), 'reify:' + '9' * 5000],
+)
+def test_a_malformed_ref_is_refused_naming_its_text(text: str):
+    with pytest.raises(ValueError) as refused:
+        TaskRef.parse(text, default_project_id=ALPHA)
+    assert repr(text) in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ('text', 'expected'),
+    [('1', True), (str(2**63 - 1), True), (str(2**63), False), ('9' * 5000, False),
+     ('0', False), ('-3', False), ('007', False), ('4.0', False), ('', False)],
+)
+def test_a_task_id_is_a_positive_integer_within_the_stores_integer_range(text: str, expected: bool):
+    assert is_task_id(text) is expected

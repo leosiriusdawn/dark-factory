@@ -114,7 +114,13 @@ from fused_memory.middleware.routing_intent_guard import (
     routing_intent_warning,
 )
 from fused_memory.middleware.simple_task_files_guard import simple_task_files_error
-from fused_memory.middleware.task_facts import Lookup, TaskFactsReader, TaskRef, read_task_facts
+from fused_memory.middleware.task_facts import (
+    Lookup,
+    TaskFactsReader,
+    TaskRef,
+    is_task_id,
+    read_task_facts,
+)
 from fused_memory.middleware.task_interceptor import (
     TicketStoreNotConfiguredError,
     interceptor_write_succeeded,
@@ -238,6 +244,8 @@ from fused_memory.server.task_facts_reply import (
     entity_task_facts,
     episode_task_facts,
     node_task_facts,
+    parse_task_fact_refs,
+    task_facts_by_ref,
     task_facts_field,
     written_task_facts,
 )
@@ -294,9 +302,12 @@ from fused_memory.services.memory_service import (
     metadata_row_text,
 )
 from fused_memory.services.read_telemetry import (
+    caller_params,
     fallback_search_summary,
     summarize_search_query,
     summarize_search_results,
+    summarize_task_search,
+    task_search_params,
 )
 from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
 from fused_memory.services.supersession_mark import mark_superseded
@@ -324,6 +335,13 @@ if TYPE_CHECKING:
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
+
+_SEARCH_TASKS_MAX_LIMIT = 100
+
+
+def _search_tasks_limit(requested: int) -> int | None:
+    """The limit search_tasks runs with: *requested* clamped to _SEARCH_TASKS_MAX_LIMIT, None when not positive."""
+    return min(requested, _SEARCH_TASKS_MAX_LIMIT) if requested > 0 else None
 
 # Wall-clock bound on the thread-off ``FusedMemoryConfig()`` re-read inside the
 # reload_config tool (mirrors orchestrator.harness._RELOAD_LOAD_TIMEOUT_SECS): a
@@ -4887,11 +4905,8 @@ def create_mcp_server(
         journal_params: dict[str, Any] = {
             **summarize_search_query(query),
             'limit': limit,
+            **caller_params(caller_agent_id=caller_agent_id, caller_task_id=caller_task_id),
         }
-        if caller_agent_id is not None:
-            journal_params['caller_agent_id'] = caller_agent_id
-        if caller_task_id is not None:
-            journal_params['caller_task_id'] = caller_task_id
         try:
             results = await memory_service.search(
                 query=query,
@@ -5006,6 +5021,54 @@ def create_mcp_server(
             # _log_read records the audit failure; @mcp_tool_errors converts
             # this exception to the error dict.
             raise
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def get_task_facts(
+        refs: list[str | int],
+        project_id: str,
+        caller_agent_id: str | None = None,
+        caller_task_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """The live facts of the tasks *refs* name (plans/fused-recall-relations-and-routes-prd.md C4).
+
+        Args:
+            refs: Task refs, each a bare positive id (42 or '42', a task of project_id's
+                project) or '<project>:<id>' ('reify:7'). Duplicates collapse; at most
+                100 distinct refs.
+            project_id: The project a bare id belongs to (required)
+            caller_agent_id: Who is ASKING — attribution only, never used to filter
+            caller_task_id: Which task is asking — attribution only, never used to filter
+
+        Returns:
+            {'read_at', 'tasks': [...]} with one entry per distinct ref, in request
+            order: {'ref' ('project:id'), 'lookup'}, where lookup is 'found' (plus
+            'status', 'title', 'waits_on' [{'ref', 'status'}] and 'finished'
+            ({'how', 'commit'} or null)), 'no_such_task', or 'could_not_check' (plus
+            'reason', e.g. 'project not registered'). A malformed ref, or more than 100
+            refs, answers a ValidationError for the whole call, never an entry.
+        """
+        agent_id, session_id = _resolve_identity(None, None, ctx)
+        project_id, err = _canonicalize_project_id_arg(project_id)
+        if err:
+            return err
+        if err := validate_project_id(project_id):
+            return err
+        try:
+            parsed = parse_task_fact_refs(refs, default_project_id=project_id)
+        except ValueError as e:
+            return {'error': str(e), 'error_type': 'ValidationError'}
+        reply = await task_facts_by_ref(parsed, reader=_task_facts_reader, known_projects=_kp)
+        await _log_read(
+            operation='get_task_facts',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params=caller_params(caller_agent_id=caller_agent_id, caller_task_id=caller_task_id),
+            result_summary={'refs': len(parsed)},
+        )
+        return reply
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -10578,19 +10641,70 @@ def create_mcp_server(
         result['tickets'] = [_summarise_ticket_row(r) for r in rows]
         return result
 
+    async def _search_tasks_reply(
+        project_root: str,
+        query: str | None,
+        limit: int | None,
+        score_threshold: float,
+        similar_to: str | int | None,
+    ) -> dict[str, Any]:
+        """search_tasks' validation, then its dispatch to the interceptor.
+
+        *project_root* is normalised and *limit* is ``_search_tasks_limit``'s.
+        """
+        if (query is None) == (similar_to is None):
+            return {
+                'error': 'give exactly one of query and similar_to',
+                'error_type': 'ValidationError',
+            }
+        if query is not None and not query.strip():
+            return {'error': 'query must be non-empty', 'error_type': 'ValidationError'}
+        if similar_to is not None and not is_task_id(str(similar_to)):
+            return {
+                'error': f'similar_to must be a task id (a positive integer within the task store\'s range), got {similar_to!r}',
+                'error_type': 'ValidationError',
+            }
+        if limit is None:
+            return {'error': 'limit must be positive', 'error_type': 'ValidationError'}
+        if similar_to is not None:
+            return await task_interceptor.similar_tasks(
+                project_root, str(similar_to), limit=limit, score_threshold=score_threshold,
+            )
+        assert query is not None
+        return await task_interceptor.search_tasks(
+            project_root=project_root,
+            query=query,
+            limit=limit,
+            score_threshold=score_threshold,
+        )
+
     @mcp.tool()
     @mcp_tool_errors()
     async def search_tasks(
         project_root: str,
-        query: str,
+        query: str | None = None,
         limit: int = 10,
         score_threshold: float = 0.3,
+        similar_to: str | int | None = None,
+        caller_agent_id: str | None = None,
+        caller_task_id: str | None = None,
+        ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Semantic search over already-filed tasks (NOT memories — use `search` for those).
 
-        Answers "was a task like X already filed?" by matching ``query`` against
+        Give exactly one of ``query`` and ``similar_to``.
+
+        ``query`` answers "was a task like X already filed?" by matching it against
         the curator's corpus of every filed task's title+description+files.
-        Returns matches ranked by cosine similarity, each enriched with its
+
+        ``similar_to`` (a task id) answers "which filed tasks are like task N?" from
+        N's own stored vector, with no embedding call. It leaves out N and every
+        task whose metadata.spawned_from names N. When N has no stored vector the
+        reply is ``{'error', 'error_type': 'NoStoredVector', 'task_id'}`` with no
+        ``results`` key: "this task has no stored vector", which is not an empty
+        result list.
+
+        Matches are ranked by cosine similarity, each enriched with its
         current ``status`` (done/pending/cancelled/…) so you can tell whether a
         near-match is already complete. A ``status`` of ``null`` means the task
         no longer exists.
@@ -10614,23 +10728,34 @@ def create_mcp_server(
             score_threshold: Minimum cosine similarity in 0–1 (default 0.3).
                 Weak matches are dropped server-side; raise it (e.g. 0.7) for
                 near-duplicates only, lower it for broader recall.
+            similar_to: A task id whose stored neighbours to return, instead of a query.
+            caller_agent_id: Who is ASKING — recorded in the journal, never used to filter
+            caller_task_id: Which task is asking — recorded in the journal, never used to filter
         """
-        _normalized = _normalize_project_root(project_root)
-        if isinstance(_normalized, dict):
-            return _normalized
-        project_root = _normalized
-        if not query or not query.strip():
-            return {'error': 'query must be non-empty', 'error_type': 'ValidationError'}
-        if limit <= 0:
-            return {'error': 'limit must be positive', 'error_type': 'ValidationError'}
-        if limit > 100:
-            limit = 100
-        return await task_interceptor.search_tasks(
-            project_root=project_root,
-            query=query,
-            limit=limit,
-            score_threshold=score_threshold,
+        limit_used = _search_tasks_limit(limit)
+        params = task_search_params(
+            query=query, similar_to=similar_to, limit_requested=limit, limit=limit_used,
+            score_threshold=score_threshold, caller_agent_id=caller_agent_id, caller_task_id=caller_task_id,
         )
+        agent_id, session_id = _resolve_identity(None, None, ctx)
+        normalized = _normalize_project_root(project_root)
+        project_id = None if isinstance(normalized, dict) else resolve_project_id(normalized)
+        try:
+            reply = normalized if isinstance(normalized, dict) else await _search_tasks_reply(
+                normalized, query, limit_used, score_threshold, similar_to,
+            )
+        except Exception as e:
+            await _log_read(
+                operation='search_tasks', project_id=project_id, agent_id=agent_id,
+                session_id=session_id, params=params, success=False, error=str(e),
+            )
+            raise
+        await _log_read(
+            operation='search_tasks', project_id=project_id, agent_id=agent_id,
+            session_id=session_id, params=params, result_summary=summarize_task_search(reply),
+            success='error' not in reply, error=reply.get('error'),
+        )
+        return reply
 
     @mcp.tool()
     @mcp_tool_errors()

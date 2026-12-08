@@ -1,5 +1,8 @@
 """The ``task_facts`` field of a read or write tool's reply: plans/live-task-facts-at-recall-prd.md C3.
 
+Also the get_task_facts reply, whose entries are the field's less their binding:
+plans/fused-recall-relations-and-routes-prd.md C4.
+
 A write reply carries the field only when it is unavailable or names a task or an ambiguous number.
 """
 
@@ -26,12 +29,50 @@ from fused_memory.utils.referent_resolution import resolve_referents
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'MAX_TASK_FACTS_REFS',
     'entity_task_facts',
     'episode_task_facts',
     'node_task_facts',
+    'parse_task_fact_refs',
+    'task_facts_by_ref',
+    'task_facts_entry',
     'task_facts_field',
     'written_task_facts',
 ]
+
+MAX_TASK_FACTS_REFS = 100
+
+
+def parse_task_fact_refs(ref_texts: Sequence[str | int], *, default_project_id: str) -> tuple[TaskRef, ...]:
+    """The distinct refs *ref_texts* name, in order of first appearance; an int is a bare id.
+
+    ValueError names every malformed text, or the bound when more than
+    MAX_TASK_FACTS_REFS distinct refs are asked for.
+    """
+    refs: dict[TaskRef, None] = {}
+    malformed: list[str] = []
+    for text in ref_texts:
+        try:
+            refs[TaskRef.parse(str(text), default_project_id=default_project_id)] = None
+        except ValueError as exc:
+            malformed.append(str(exc))
+    if malformed:
+        raise ValueError('; '.join(malformed))
+    if len(refs) > MAX_TASK_FACTS_REFS:
+        raise ValueError(f'{len(refs)} distinct task refs asked for; at most {MAX_TASK_FACTS_REFS} are accepted')
+    return tuple(refs)
+
+
+async def task_facts_by_ref(
+    refs: Sequence[TaskRef], *, reader: TaskFactsReader | None, known_projects: Mapping[str, str],
+) -> dict[str, Any]:
+    """One ``task_facts_entry`` per ref, in order, from one read."""
+    read_at = datetime.now(UTC)
+    facts = await read_task_facts(refs, reader=reader, known_projects=known_projects)
+    return {
+        'read_at': read_at.isoformat(timespec='seconds'),
+        'tasks': [task_facts_entry(facts[ref]) for ref in refs],
+    }
 
 
 async def task_facts_field(
@@ -153,12 +194,17 @@ def _serialize(
 
 
 def _task_entry(bound: BoundTask, fact: TaskFacts) -> dict[str, Any]:
-    entry: dict[str, Any] = {
+    return {
         'ref': _ref(bound.ref),
         'binding': bound.binding.value,
         'result_ids': list(bound.result_ids),
-        'lookup': fact.lookup.value,
+        **task_facts_entry(fact),
     }
+
+
+def task_facts_entry(fact: TaskFacts) -> dict[str, Any]:
+    """One task's facts: ref and lookup, then the found fields or the could-not-check reason."""
+    entry: dict[str, Any] = {'ref': _ref(fact.ref), 'lookup': fact.lookup.value}
     if fact.lookup is Lookup.FOUND:
         entry.update(
             status=fact.status,

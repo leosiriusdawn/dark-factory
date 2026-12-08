@@ -446,6 +446,26 @@ class TestSchedulerChronicFlakeTaskClient:
         assert result == [{'title': 'De-flake test_a.sh', 'status': 'pending'}]
 
     @pytest.mark.asyncio
+    async def test_search_tasks_is_attributed_to_the_chronic_flake_caller(self):
+        from orchestrator.chronic_flake import CHRONIC_FLAKE_CALLER_AGENT_ID
+        scheduler, client = await self._client({'results': []})
+        await client.search_tasks('test_a.sh')
+        assert scheduler.calls[0][1] == {
+            'project_root': '/proj', 'query': 'test_a.sh',
+            'caller_agent_id': CHRONIC_FLAKE_CALLER_AGENT_ID,
+        }
+
+    @pytest.mark.asyncio
+    async def test_search_tasks_carries_a_caller_task_id_when_given(self):
+        from orchestrator.chronic_flake import CHRONIC_FLAKE_CALLER_AGENT_ID
+        scheduler, client = await self._client({'results': []})
+        await client.search_tasks('test_a.sh', caller_task_id='812')
+        assert scheduler.calls[0][1] == {
+            'project_root': '/proj', 'query': 'test_a.sh',
+            'caller_agent_id': CHRONIC_FLAKE_CALLER_AGENT_ID, 'caller_task_id': '812',
+        }
+
+    @pytest.mark.asyncio
     async def test_search_tasks_extracts_from_structured_content(self):
         envelope = {
             'structuredContent': {'results': [{'title': 'De-flake test_b.sh', 'status': 'done'}]}

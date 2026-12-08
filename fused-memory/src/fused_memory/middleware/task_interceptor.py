@@ -19,6 +19,7 @@ from shared.cancel_dispositions import (
     CancelChildrenInvalidReason,
     CancelDispositionEntryVariant,
     DispositionSource,
+    sibling_lookup_values,
 )
 from shared.declared_scope import (
     DECLARED_SCOPE_METADATA_KEY,
@@ -91,6 +92,7 @@ from fused_memory.middleware.cancel_children_gate import (
     CancelRequest,
     Transition,
     enforce_reader,
+    find_all,
     known_roots_reader,
     parse_cancel_request,
     stamped_dispositions,
@@ -227,7 +229,12 @@ from fused_memory.middleware.task_creation_journal import (
     CreationAttribution,
     creation_operation_for,
 )
-from fused_memory.middleware.task_curator import CorpusSearchError, TaskCurator, flatten_task_tree
+from fused_memory.middleware.task_curator import (
+    CorpusSearchError,
+    NoStoredVectorError,
+    TaskCurator,
+    flatten_task_tree,
+)
 from fused_memory.middleware.ticket_store import (
     OPEN_TICKET_STATUSES,
     FailOpenMode,
@@ -7213,29 +7220,62 @@ class TaskInterceptor:
         """
         curator = await self._get_curator()
         if curator is None:
-            return {
-                'error': 'Task curator is not enabled',
-                'error_type': 'ConfigurationError',
-                'results': [],
-            }
+            return _curator_disabled_reply()
         project_id = resolve_project_id(project_root)
         try:
             hits = await curator.search_corpus(
                 query, project_id, limit=limit, score_threshold=score_threshold,
             )
         except CorpusSearchError as exc:
-            logger.warning(
-                'search_tasks: corpus search failed for %s; answering degraded',
-                project_id, exc_info=True,
+            return _degraded_corpus_reply('search_tasks', project_id, exc)
+        return await self._with_live_status(project_root, hits)
+
+    async def similar_tasks(
+        self,
+        project_root: str,
+        task_id: str,
+        *,
+        limit: int = 10,
+        score_threshold: float = 0.3,
+    ) -> dict[str, Any]:
+        """The filed tasks nearest *task_id*'s stored vector, enriched with live status.
+
+        Leaves out the task itself and every task whose metadata.spawned_from
+        names it, whatever their status. Makes no embedding call.
+
+        Returns:
+            ``{'results': [...]}`` as search_tasks does, its ConfigurationError
+            and degraded shapes as well, and ``{'error', 'error_type':
+            'NoStoredVector', 'task_id'}`` (no 'results' key) when the task has
+            no stored vector, which is not "nothing similar".
+        """
+        curator = await self._get_curator()
+        if curator is None:
+            return _curator_disabled_reply()
+        project_id = resolve_project_id(project_root)
+        spawned = await self._spawned_task_ids(project_root, task_id)
+        try:
+            hits = await curator.search_corpus_near_task(
+                task_id, project_id,
+                limit=limit, score_threshold=score_threshold, exclude_task_ids=spawned,
             )
-            return {
-                'results': [],
-                'degraded': True,
-                'error': str(exc),
-                'error_type': exc.error_type,
-                'billing_exhausted': exc.billing_exhausted,
-            }
-        # Enrich with live status via a single status read for the whole set.
+        except NoStoredVectorError as exc:
+            return {'error': str(exc), 'error_type': exc.error_type, 'task_id': task_id}
+        except CorpusSearchError as exc:
+            return _degraded_corpus_reply('similar_tasks', project_id, exc)
+        return await self._with_live_status(project_root, hits)
+
+    async def _spawned_task_ids(self, project_root: str, task_id: str) -> set[str]:
+        """Every task whose metadata.spawned_from names *task_id*, in either stored form."""
+        tm = await self._ensure_taskmaster()
+        return {
+            str(row['task_id'])
+            for value in sibling_lookup_values(task_id)
+            for row in await find_all(tm, project_root, 'spawned_from', value, tag=None)
+        }
+
+    async def _with_live_status(self, project_root: str, hits: list[dict[str, Any]]) -> dict[str, Any]:
+        """``{'results': hits}``, each hit carrying its live status from one status read."""
         statuses = await self.get_statuses(project_root)
         for hit in hits:
             hit['status'] = statuses.get(str(hit.get('task_id')))
@@ -7992,4 +8032,26 @@ def _consolidation_not_closed_error(
             ".considered_and_kept` as {id, note, recorded_at, recorded_by} — "
             'the note is mandatory.'
         ),
+    }
+
+
+def _curator_disabled_reply() -> dict[str, Any]:
+    return {
+        'error': 'Task curator is not enabled',
+        'error_type': 'ConfigurationError',
+        'results': [],
+    }
+
+
+def _degraded_corpus_reply(operation: str, project_id: str, exc: CorpusSearchError) -> dict[str, Any]:
+    """The answer to a corpus search that failed: unknown, not "nothing similar"."""
+    logger.warning(
+        '%s: corpus search failed for %s; answering degraded', operation, project_id, exc_info=True,
+    )
+    return {
+        'results': [],
+        'degraded': True,
+        'error': str(exc),
+        'error_type': exc.error_type,
+        'billing_exhausted': exc.billing_exhausted,
     }
