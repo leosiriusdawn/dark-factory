@@ -2578,6 +2578,9 @@ remote verdict is accepted as that host's leg; otherwise that leg runs too.
 Each leg that runs takes its host's next free slot, ahead of queued merges. It
 honours the operator halt and the restart drain, and while it holds the slot
 it shows in `merge_heartbeat` `occupancy.leases` with activity `drift_check`.
+A leg held by a halt, by a remote quarantined when the leg claims it, or by a
+warm lane that cannot be seeded runs nothing, logs why at INFO, and stays owed
+until a later landing re-arms it.
 The owed check, its sample and each recorded leg persist in
 `data/orchestrator/drift_check_state.json`, so a restart resumes a killed leg
 on the same commit. The env probes run once, at the tick that makes a check

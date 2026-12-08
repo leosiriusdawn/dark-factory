@@ -20,8 +20,10 @@ resumes on the same commit with only the legs still owed (:meth:`DriftCheck.resu
 
 A leg honours the halts a merge dispatch honours (operator halt, the restart
 drain's admission halt), checked before it claims and again once the slot is
-handed over; a halted leg, or one whose warm lane cannot be seeded, runs
-nothing, holds nothing and stays owed for the next landing.  The env probes
+handed over; a halted leg, a remote leg whose host is quarantined when it
+claims, or a local leg whose warm lane cannot be seeded runs nothing, holds
+nothing and stays owed for the next landing.  A remote that raises
+RunnerUnavailable is benched before its slot is released.  The env probes
 run once at the tick that owes a check, against a remote named without a
 lease, so they take no slot.
 
@@ -73,10 +75,10 @@ class DriftCheckPorts:
 
     git_ops: Callable[[], GitOps]
     allocator: Callable[[OrchestratorConfig], HostAllocator]
-    verifier: VerifyPort
+    verifier: Callable[[], VerifyPort]
     event_store: Callable[[], EventStore | None]
     escalation_queue: Callable[[], Any]
-    on_unavailable: RunnerUnavailableSink | None
+    on_unavailable: RunnerUnavailableSink
     halted: Callable[[], bool]
 
 
@@ -182,23 +184,20 @@ class _HeldLease:
 class _DriftLegProbe:
     """:class:`~orchestrator.drift_conclusion.DivergenceProbe` over one sample's hosts.
 
-    A re-run claims its host's next free slot afresh, as a first leg does, and
-    persists nothing.
+    A re-run claims its host's next free slot afresh, as a leg's own run does,
+    and persists nothing.  An unavailable remote, already benched on its slot,
+    re-runs to no verdict.
     """
 
     run_on_slot: Callable[[DriftLeg, str], Awaitable[VerifyResult]]
     git_ops: GitOps
-    remote_name: str
-    on_unavailable: RunnerUnavailableSink | None
 
     async def rerun(self, leg: DriftLeg, sha: str) -> VerifyResult | None:
         try:
             return await self.run_on_slot(leg, sha)
-        except RunnerUnavailable as exc:
+        except RunnerUnavailable:
             if leg is DriftLeg.LOCAL:
                 raise
-            if self.on_unavailable is not None:
-                self.on_unavailable(self.remote_name, exc)
             return None
 
     async def descendant_tip(self, sha: str) -> str | None:
@@ -368,11 +367,11 @@ class DriftCheck:
         self._record_outcome(sample, result)
 
     def _detector(self, run: _SampleRun) -> DriftDetector:
+        """The detector over *run*'s legs; a leg benches its own unavailable remote, so the pool has no sink."""
         pool = VerifyRunnerPool(
             [self._leg_runner(run, DriftLeg.LOCAL), self._leg_runner(run, DriftLeg.REMOTE)],
             event_store=self._ports.event_store(),
             task_id=run.sample.task_id,
-            on_unavailable=self._ports.on_unavailable,
         )
         return DriftDetector(
             pool,
@@ -385,8 +384,6 @@ class DriftCheck:
         return _DriftLegProbe(
             run_on_slot=lambda leg, sha: self._on_claimed_slot(run, leg, sha),
             git_ops=self._ports.git_ops(),
-            remote_name=run.sample.first_host,
-            on_unavailable=self._ports.on_unavailable,
         )
 
     def _leg_runner(self, run: _SampleRun, leg: DriftLeg) -> _DriftLegRunner:
@@ -394,9 +391,10 @@ class DriftCheck:
         side = _LocalLegRunner if leg is DriftLeg.LOCAL else _RemoteLegRunner
         if recorded is not None:
             return side(run.host(leg), _recorded(recorded))
-        return side(run.host(leg), lambda sha, _spec: self._first_leg(run, leg, sha))
+        return side(run.host(leg), lambda sha, _spec: self._run_and_record_leg(run, leg, sha))
 
-    async def _first_leg(self, run: _SampleRun, leg: DriftLeg, sha: str) -> VerifyResult:
+    async def _run_and_record_leg(self, run: _SampleRun, leg: DriftLeg, sha: str) -> VerifyResult:
+        """Run a leg the sample still owes and persist its result; a re-run records nothing."""
         result = await self._on_claimed_slot(run, leg, sha)
         self._record_leg(run.sample, leg, result)
         return result
@@ -409,26 +407,44 @@ class DriftCheck:
         try:
             if leg is DriftLeg.LOCAL:
                 return await self._run_local(run, sha)
-            return await lease.runner.run_merge_verify(sha, run.spec)
+            return await self._run_remote(run, lease, sha)
         finally:
             self._held.remove(held)
             await run.allocator.release(lease)
 
     async def _claim(self, run: _SampleRun, leg: DriftLeg) -> HostLease:
-        """*leg*'s host slot, the next one free; a halt before or at the hand-over holds the leg."""
+        """*leg*'s host slot, the next one free.
+
+        A halt before or at the hand-over holds the leg, as does a remote
+        quarantined when the leg claims it: a quarantined slot is never handed over.
+        """
         if self._ports.halted():
             raise _DriftLegHeld('the merge queue is halted')
         if leg is DriftLeg.LOCAL:
             lease = await run.allocator.acquire_local_when_free(lambda: None)
         else:
-            lease = await run.allocator.acquire_remote_when_free(run.sample.first_host)
+            lease = await self._claim_remote(run)
         if self._ports.halted():
             await run.allocator.release(lease)
             raise _DriftLegHeld('the merge queue halted while the leg waited for its slot')
         return lease
 
+    async def _claim_remote(self, run: _SampleRun) -> HostLease:
+        host = run.sample.first_host
+        if run.allocator.is_quarantined(host):
+            raise _DriftLegHeld(f'remote {host} is quarantined')
+        return await run.allocator.acquire_remote_when_free(host)
+
+    async def _run_remote(self, run: _SampleRun, lease: HostLease, sha: str) -> VerifyResult:
+        """The remote leg on its held *lease*; an unavailable host is benched while the slot is still held."""
+        try:
+            return await lease.runner.run_merge_verify(sha, run.spec)
+        except RunnerUnavailable as exc:
+            self._ports.on_unavailable(lease.name, exc)
+            raise
+
     async def _run_local(self, run: _SampleRun, sha: str) -> VerifyResult:
-        verifier = self._ports.verifier
+        verifier = self._ports.verifier()
         try:
             async with drift_check_lane(self._ports.git_ops(), sha) as wt:
                 runner = LocalRunner(

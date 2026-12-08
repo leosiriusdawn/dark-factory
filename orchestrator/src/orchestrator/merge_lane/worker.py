@@ -3693,7 +3693,7 @@ class _WorkerDocsLandingPorts:
         return self._worker._request_abandoned(req)
 
     def halted(self) -> bool:
-        return self._worker._docs_landing_halted()
+        return self._worker._new_work_halted()
 
 
 class MergeMetrics:
@@ -5062,7 +5062,8 @@ class SpeculativeMergeWorker:
         # persist next to the other data files so they survive the fleet
         # redeploy, and stay in memory on a bare worker with no project_root.
         # The ports re-read the live attributes because tests re-assign them
-        # after construction.
+        # after construction, and the drift legs honour the same halts as
+        # every other new work (_new_work_halted).
         self._drift = DriftCheck(
             DriftStateStore(
                 _root / 'data' / 'orchestrator' / 'drift_check_state.json' if _root is not None else None,
@@ -5070,11 +5071,11 @@ class SpeculativeMergeWorker:
             DriftCheckPorts(
                 git_ops=lambda: self._git_ops,
                 allocator=lambda config: self._ensure_host_allocator(config),
-                verifier=self._verifier,
+                verifier=lambda: self._verifier,
                 event_store=lambda: self._event_store,
                 escalation_queue=lambda: self._escalation_queue,
                 on_unavailable=lambda name, exc: self.bench_unavailable_runner(name, exc),
-                halted=lambda: self.is_operator_halted or self.is_admission_halted,
+                halted=lambda: self._new_work_halted(),
             ),
         )
         # Durable landed-row journal (task 2153 / W1 α): survives until the
@@ -6304,13 +6305,14 @@ class SpeculativeMergeWorker:
         """
         return self._ensure_host_allocator(config)
 
-    def resume_drift_check(self, config: OrchestratorConfig) -> None:
+    def resume_drift_check(self, config: OrchestratorConfig) -> asyncio.Task[None] | None:
         """Start the legs a persisted drift check still owes, as at startup (task 11001).
 
-        Returns at once; the legs run in the background and wait for their
-        hosts' slots.  The harness calls it once the lane is running.
+        Returns at once with the legs' task, or None when none are owed; the
+        legs run in the background and wait for their hosts' slots.  The
+        harness calls it once the lane is running.
         """
-        self._drift.resume(config)
+        return self._drift.resume(config)
 
     def _ensure_host_allocator(self, config: OrchestratorConfig) -> HostAllocator:
         """Lazily build and cache the worker-lifetime HostAllocator.
@@ -10892,7 +10894,7 @@ class SpeculativeMergeWorker:
         does; a merge that is not docs-only sends it back to the normal lane.
         """
         self._speculation_controller.on_abort()
-        if self._docs_landing_halted():
+        if self._new_work_halted():
             self._hold_docs_request(req)
             return
         result = await land_docs_request(
@@ -10924,8 +10926,8 @@ class SpeculativeMergeWorker:
             return 'awaiting_host'
         return _REGISTRY_STATE_TO_WIRE[state]
 
-    def _docs_landing_halted(self) -> bool:
-        """Whether a halt holds a docs landing: the operator halt or the restart drain's admission halt."""
+    def _new_work_halted(self) -> bool:
+        """Whether a halt holds new work (a docs landing, a drift leg): the operator halt or the restart drain's admission halt."""
         return self.is_operator_halted or self.is_admission_halted
 
     def _hold_docs_request(self, req: MergeRequest) -> None:
@@ -14392,10 +14394,9 @@ class SpeculativeMergeWorker:
                                 'on_merge_landed hook raised for task %s; ignoring '
                                 '(fail-open)', link_req.task_id, exc_info=True,
                             )
-                    if verdict is not None:
-                        await self._drift.note_landing(
-                            link_req.config, verdict, task_id=link_req.task_id, counted=False,
-                        )
+                    await self._drift.note_landing(
+                        link_req.config, verdict, task_id=link_req.task_id, counted=False,
+                    )
             except (MergeVerifyLeaseContended, MergeVerifyLeaseHeld) as exc:
                 # TASK 3003's DEFER CLASSIFICATION, INHERITED.  Placed BEFORE
                 # the generic arm below — that ORDER is the whole opt-in, the

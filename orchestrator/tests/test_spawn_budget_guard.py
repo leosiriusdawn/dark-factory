@@ -81,7 +81,7 @@ _DEEP_LANDING_MODULE = 'test_merge_queue_deep_landing.py'
 #: already covered, so DEEP_LANDING_SCENE_SPAWN_BUDGET stands.
 _DEEP_LANDING_MARKER_SITES = 10
 
-#: The ONE module-level fixture those nine classes opt into to have their git
+#: The ONE module-level fixture those ten classes opt into to have their git
 #: spawns counted against DEEP_LANDING_SCENE_SPAWN_BUDGET.  Non-autouse by
 #: design -- the two classes in that module measured at ZERO spawns would hit
 #: the verdict's blind-seam branch and fail by construction.

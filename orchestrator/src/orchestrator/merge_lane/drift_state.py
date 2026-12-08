@@ -62,7 +62,9 @@ class DriftSample:
             self.leg(leg) is None, f'the {leg} leg is recorded once; it is already recorded',
             merge_sha=self.merge_sha,
         )
-        return dataclasses.replace(self, **{str(leg): result})
+        if leg is DriftLeg.LOCAL:
+            return dataclasses.replace(self, local=result)
+        return dataclasses.replace(self, remote=result)
 
 
 @dataclass(frozen=True)
