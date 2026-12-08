@@ -23,12 +23,13 @@ from _dead_letter_helpers import (
 )
 
 from fused_memory.models.reconciliation import ReconciliationEvent
-from fused_memory.recon_state import event_journal
+from fused_memory.recon_state import event_journal, event_queue
 from fused_memory.recon_state.event_queue import EventQueue
 
 pytestmark = pytest.mark.medium
 
 JOURNAL_LOGGER = event_journal.__name__
+QUEUE_LOGGER = event_queue.__name__
 WRITER_THREAD_PREFIX = 'event-journal-writer'
 
 
@@ -96,6 +97,42 @@ async def test_a_cancelled_enqueue_still_queues_its_journaled_event(tmp_path):
 
         assert q.stats()['queue_depth'] == 2
         assert set(await journaled_events(ej)) == {e1.id, e2.id}
+    finally:
+        await q.close()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_enqueue_whose_append_then_fails_logs_the_lost_event(tmp_path, caplog):
+    """No caller is left to receive the append error of a cancelled enqueue, so
+    the queue logs it naming the event, which is neither journaled nor queued.
+
+    The append ahead of it waits on a contending writer, which keeps the
+    unserializable event's append queued on the writer thread until the caller
+    has been cancelled.
+    """
+    caplog.set_level(logging.ERROR, logger=QUEUE_LOGGER)
+    ej = tmp_path / 'ej.db'
+    q = EventQueue(AsyncMock(), dead_letter_path=tmp_path / 'dl.jsonl', journal_path=ej)
+    ahead, behind = make_event(), make_event()
+    unserializable = make_event().model_copy(update={'payload': {'value': object()}})
+    try:
+        with held_journal_write_lock(ej):
+            first = asyncio.ensure_future(q.enqueue(ahead))
+            assert await heartbeat(3) == 3
+            doomed = asyncio.ensure_future(q.enqueue(unserializable))
+            assert await heartbeat(3) == 3
+            doomed.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await doomed
+
+        assert await first is True
+        assert await q.enqueue(behind) is True
+        assert await heartbeat(2) == 2
+
+        failures = [r.getMessage() for r in caplog.records if r.name == QUEUE_LOGGER]
+        assert [unserializable.id in message for message in failures] == [True], failures
+        assert set(await journaled_events(ej)) == {ahead.id, behind.id}
+        assert q.stats()['queue_depth'] == 2
     finally:
         await q.close()
 

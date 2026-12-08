@@ -363,7 +363,9 @@ class EventQueue:
 
         With a journal, the append and the put run as one hand-off shielded
         from the caller's cancellation, so a caller cancelled mid-append still
-        leaves its event on the in-memory queue once the row commits.
+        leaves its event on the in-memory queue once the row commits. A failed
+        append raises to the caller and is logged naming the event, the only
+        report a cancelled caller's failure gets.
 
         Await it on the thread running the queue's event loop: the in-memory
         ``asyncio.Queue`` is not thread-safe.
@@ -385,7 +387,17 @@ class EventQueue:
         # hard kill between here and the drainer's commit cannot silently drop
         # it. The in-memory queue is a dispatch cache over this durable row;
         # startup recover() re-enqueues survivors.
-        await journal.append(event)
+        try:
+            await journal.append(event)
+        except Exception:
+            # A caller cancelled mid-append never sees this error; the log is
+            # then the only record of the lost event.
+            logger.exception(
+                'EventQueue: journal append failed for event=%s; the event is '
+                'neither journaled nor queued',
+                event.id,
+            )
+            raise
         return self._put_or_divert(event)
 
     def _put_or_divert(self, event: ReconciliationEvent) -> bool:
