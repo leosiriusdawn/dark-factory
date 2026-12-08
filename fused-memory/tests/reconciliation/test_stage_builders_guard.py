@@ -65,7 +65,7 @@ class Site:
 _NOT_YET_MIGRATED: Mapping[str, frozenset[Rule]] = MappingProxyType({
     'reconciliation/stage_fixtures.py': frozenset({Rule.construct, Rule.write}),
     'reconciliation/test_live_workflow_section.py': frozenset({Rule.write}),
-    'test_stages.py': frozenset({Rule.construct, Rule.write}),
+    'test_stages.py': frozenset({Rule.write}),
 })
 
 
