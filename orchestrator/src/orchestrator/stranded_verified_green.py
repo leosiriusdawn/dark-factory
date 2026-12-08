@@ -31,7 +31,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from orchestrator.artifacts import TaskArtifacts, verdict_minted_under
+from orchestrator.artifacts import (
+    TaskArtifacts,
+    recorded_reviewer_fingerprint,
+    verdict_minted_under,
+)
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.task_runtime import _derive_phase
@@ -230,7 +234,7 @@ async def detect_verified_green(
                 'current reviewer config (tip=%s tree=%s cached_verdict=%s '
                 'expected_reviewer_fingerprint=%s recorded_reviewer_fingerprint=%s)',
                 task_id, tip, tree, cached, reviewer_fingerprint,
-                cached.get('reviewer_fingerprint') if isinstance(cached, dict) else None,
+                recorded_reviewer_fingerprint(cached),
             )
             return None
 

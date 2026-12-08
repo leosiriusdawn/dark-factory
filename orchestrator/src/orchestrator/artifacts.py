@@ -887,8 +887,16 @@ def verdict_minted_under(
         reviewer_fingerprint is not None
         and isinstance(record, dict)
         and record.get('verdict') in _CACHEABLE_VERDICTS
-        and record.get('reviewer_fingerprint') == reviewer_fingerprint
+        and recorded_reviewer_fingerprint(record) == reviewer_fingerprint
     )
+
+
+def recorded_reviewer_fingerprint(record: object) -> str | None:
+    """The reviewer fingerprint a cached verdict *record* was minted under, if any."""
+    if not isinstance(record, dict):
+        return None
+    fingerprint = record.get('reviewer_fingerprint')
+    return fingerprint if isinstance(fingerprint, str) else None
 
 
 class TaskArtifacts:

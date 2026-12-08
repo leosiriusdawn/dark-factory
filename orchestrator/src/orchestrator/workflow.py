@@ -124,6 +124,7 @@ from orchestrator.artifacts import (
     iteration_entry_written_by_orchestrator,
     plan_base_commit,
     plan_task_text_fp,
+    recorded_reviewer_fingerprint,
     verdict_minted_under,
 )
 from orchestrator.branch_base import own_work_base
@@ -8950,10 +8951,6 @@ class TaskWorkflow:
         # tree: this unattended lane's only downstream gate (the merge worker's
         # scoped re-verify) covers tests, not review.
         expected_fingerprint = self._reviewer_config_fingerprint()
-        recorded_fingerprint = (
-            cached.get('reviewer_fingerprint')
-            if isinstance(cached, dict) else None
-        )
         if not verdict_minted_under(cached, expected_fingerprint):
             return await _reject(
                 'review_pass',
@@ -8962,7 +8959,8 @@ class TaskWorkflow:
                 {'tip': tip, 'tree_hash': tree_hash,
                  'cached_verdict': cached,
                  'expected_reviewer_fingerprint': expected_fingerprint,
-                 'recorded_reviewer_fingerprint': recorded_fingerprint},
+                 'recorded_reviewer_fingerprint':
+                     recorded_reviewer_fingerprint(cached)},
             )
 
         # INV-4 storm-escape: a re-invoked architect on the SAME tip must not
