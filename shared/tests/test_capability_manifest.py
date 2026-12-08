@@ -1715,3 +1715,24 @@ class TestDescriptorPremise:
     def test_metadata_check_entry_refuses_a_manual_check(self):
         with pytest.raises(ValidationError):
             metadata_check_entry('cap', DeliveredCheck(kind='manual', reason='by hand'))
+
+
+    def test_predicate_of_ignores_a_malformed_premise(self):
+        raw = {**self.PATH_ABSENT, 'premise': {'stated': '', 'as_of': 'yesterday'}}
+        check = DeliveredCheckMeta.predicate_of(raw)
+        assert isinstance(check, DeliveredCheckMeta)
+        assert check.premise is None
+
+    def test_predicate_of_still_rejects_a_malformed_predicate(self):
+        with pytest.raises(ValidationError):
+            DeliveredCheckMeta.predicate_of(
+                {'name': 'c', 'kind': 'grep', 'expect': 'present', 'premise': self.PREMISE}
+            )
+
+    def test_predicate_of_still_rejects_an_unknown_key(self):
+        with pytest.raises(ValidationError):
+            DeliveredCheckMeta.predicate_of({**self.PATH_ABSENT, 'typo': 'x'})
+
+    def test_predicate_of_a_well_formed_premise_equals_the_premise_less_check(self):
+        with_premise = DeliveredCheckMeta.predicate_of({**self.PATH_ABSENT, 'premise': self.PREMISE})
+        assert with_premise == DeliveredCheckMeta.model_validate(self.PATH_ABSENT)

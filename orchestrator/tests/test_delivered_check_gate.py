@@ -22,6 +22,7 @@ import contextlib
 import logging
 import os
 import signal
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -173,6 +174,53 @@ class TestRunnerGrepKind:
         result = await run_delivered_check(check, project_root='/proj', runner=runner)
 
         assert result is expected
+
+
+class TestRunnerPremiseNeverChangesVerdict:
+    """A check's premise annotates it and never changes its verdict (task 4700).
+
+    The grep finds no match (rc 1), so an ``expect='absent'`` check is
+    DELIVERED and an ``expect='present'`` one FAILED, whatever its premise.
+    """
+
+    OLD_PREMISE = {
+        'stated': 'nothing still names the legacy shim',
+        'as_of': (date.today() - timedelta(days=400)).isoformat(),
+    }
+    MALFORMED_PREMISE = {'stated': '', 'as_of': 'last year'}
+
+    @staticmethod
+    async def _no_match(argv, **kwargs):
+        return (1, '', '')
+
+    @staticmethod
+    def _grep(expect: str, **extra: object) -> dict[str, object]:
+        return {'name': 'cap', 'kind': 'grep', 'pattern': 'LegacyShim', 'expect': expect, **extra}
+
+    async def _verdict(self, check: dict[str, object]) -> DeliveredCheckResult:
+        return await run_delivered_check(check, project_root='/proj', runner=self._no_match)
+
+    @pytest.mark.asyncio
+    async def test_an_overdue_premise_leaves_an_absent_check_delivered(self):
+        assert await self._verdict(self._grep('absent')) is DeliveredCheckResult.DELIVERED
+        assert (
+            await self._verdict(self._grep('absent', premise=self.OLD_PREMISE))
+            is DeliveredCheckResult.DELIVERED
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_stored_premise_leaves_an_absent_check_delivered(self):
+        assert (
+            await self._verdict(self._grep('absent', premise=self.MALFORMED_PREMISE))
+            is DeliveredCheckResult.DELIVERED
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_stored_premise_leaves_a_present_check_failed(self):
+        assert (
+            await self._verdict(self._grep('present', premise=self.MALFORMED_PREMISE))
+            is DeliveredCheckResult.FAILED
+        )
 
 
 # ---------------------------------------------------------------------------
