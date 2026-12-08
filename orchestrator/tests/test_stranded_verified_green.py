@@ -416,6 +416,8 @@ class TestDetectVerifiedGreen:
         pytest.param({'recorded_fingerprint': 'STALE'}, id='verdict-under-another-fingerprint'),
         pytest.param({'recorded_fingerprint': None}, id='verdict-with-no-fingerprint'),
         pytest.param({'tip_tree': None}, id='tip-tree-unresolvable'),
+        # The verdict is for _TREE under _FP; the tip resolves elsewhere.
+        pytest.param({'tip_tree': 'tree-of-some-other-commit'}, id='verdict-for-another-tree'),
     ])
     async def test_none_when_a_condition_misses(self, tmp_path: Path, knobs: dict) -> None:
         assert await _detect(_build_env(tmp_path, **knobs)) is None
