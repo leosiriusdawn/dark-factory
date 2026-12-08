@@ -2196,7 +2196,7 @@ declares the check. If the dependent no longer depends on it, or it was re-opene
 check, the premise is withdrawn and there is nothing to repair: do not recommend re-opening the old
 owner (the esc-5413-1 incident). The orchestrator's stale-premise pass closes such records on its
 own within one deterministic recon sweep (`docs/task-authoring.md` §3.3); if one is still pending,
-close it with `action='resume'`.
+close it with `action='resume'` and `resolution_class='stale-premise'`, the class the pass stamps.
 
 With the premise intact there are two cases, with opposite responses (`docs/task-authoring.md`
 §3.3):

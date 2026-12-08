@@ -894,7 +894,7 @@ from it.
 blocked by this escalation is **not auto-re-pended**. Once the underlying
 capability actually lands on `main` (or the check itself is fixed), an
 operator must manually set the dependent back to `pending` to reopen it —
-resolving the escalation records the human decision but does not by itself
+a `close_only` resolution records the human decision but does not by itself
 unblock the task.
 
 **Stale-premise carve-out** (task 3048): the record's premise is that its
