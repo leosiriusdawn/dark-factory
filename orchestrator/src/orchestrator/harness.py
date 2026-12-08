@@ -141,6 +141,7 @@ from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     gate_mark_done_on_delivered_checks,
 )
+from orchestrator.dep_capability_premise import StalePremiseSweep
 from orchestrator.deploy_state import DeployPhase, DeployState
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.deterministic_runner import (
@@ -17220,6 +17221,29 @@ class Harness:
             )
             return frozenset()
 
+    async def _withdraw_stale_dep_capability_premises(
+        self, pending: list[Escalation],
+    ) -> frozenset[str]:
+        """Dismiss and re-pend the dependency_capability records whose premise was withdrawn (Source D).
+
+        The rule is ``orchestrator/src/orchestrator/dep_capability_premise.py``.
+        Returns the ids closed this pass. Never raises: a failed sweep closes
+        nothing.
+        """
+        if not self.config.escalation_revalidation_enabled or self._escalation_queue is None:
+            return frozenset()
+        try:
+            sweep = StalePremiseSweep(
+                queue=self._escalation_queue, store=self.scheduler, event_store=self.event_store,
+            )
+            return await sweep.run(pending)
+        except Exception:
+            logger.error(
+                'Deterministic-recon-sweep: Source-D stale-premise sweep failed; '
+                'closing nothing this pass', exc_info=True,
+            )
+            return frozenset()
+
     async def _run_scheduled_deploy_settle_pass(self) -> None:
         """Advance every scheduled self-deploy whose restart can now be judged.
 
@@ -17271,6 +17295,11 @@ class Harness:
         pass) and closes the moot ones, once per pass. Source B skips every id
         it closed. A Source-C failure closes nothing and Source B runs as
         before.
+
+        Source D: right after Source C, ``_withdraw_stale_dep_capability_premises``
+        dismisses and re-pends the dependency_capability records whose cited
+        dependency premise was withdrawn, under Source C's kill switch; Source B
+        skips those ids too.
 
         A and B are mutually exclusive per task ACROSS passes by construction
         (A requires an empty pending queue; B requires an open escalation) —
@@ -17440,6 +17469,10 @@ class Harness:
         pending = self._escalation_queue.get_pending()
         closed = await self._close_moot_escalations(
             [esc for esc in pending if esc.task_id not in recovered_this_pass],
+        )
+        closed |= await self._withdraw_stale_dep_capability_premises(
+            [esc for esc in pending
+             if esc.task_id not in recovered_this_pass and esc.id not in closed],
         )
 
         for esc in pending:
