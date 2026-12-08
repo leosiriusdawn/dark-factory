@@ -8,11 +8,15 @@ channel DF hands them.
 
 from __future__ import annotations
 
+import asyncio
 import shlex
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
+from _audit_stall import stalling_first_audit_event
+from _poll_responsive import poll_responsive
 from _verify_leg_scripts import (
     FIXTURES,
     POOL,
@@ -140,6 +144,25 @@ async def test_each_leg_gets_its_own_channel_removed_after_the_verify(
     assert test_header['verify_id'] != lint_header['verify_id']
     assert not Path(test_path).exists()
     assert not Path(lint_path).exists()
+
+
+@pytest.mark.asyncio
+async def test_the_leg_channel_is_created_off_the_event_loop(tmp_path: Path) -> None:
+    write_leg(tmp_path, 'test_leg.sh', record_channel('channel.txt') + 'exit 0\n')
+
+    with stalling_first_audit_event(
+        'tempfile.mkstemp', path_fragment='df-verify-events-', loop_thread=threading.get_ident(),
+    ) as stall:
+        task = asyncio.create_task(verify(tmp_path))
+        await poll_responsive(stall.reached, timeout=30.0, label='the leg channel create to be reached')
+        assert not stall.blocked_loop, 'run_verification created the leg channel on the event loop thread'
+        stall.release()
+        result = await task
+
+    assert result.passed, result.summary
+    path, header = side_file(tmp_path, 'channel.txt')
+    assert path
+    assert header is not None and header['event'] == 'channel_open'
 
 
 @pytest.mark.asyncio
