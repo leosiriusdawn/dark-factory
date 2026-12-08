@@ -28,6 +28,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final, Literal, get_args
 
@@ -63,6 +64,7 @@ __all__ = [
 ]
 
 SIDECAR_SUFFIX: Final = '.capability-manifest.yaml'
+_PREMISE_FIELD: Final = 'premise'
 
 
 def sidecar_path(prd_key: str) -> str:
@@ -265,7 +267,7 @@ class _CheckFieldsBase(BaseModel):
     def _omit_absent_premise(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         dumped = handler(self)
         if self.premise is None:
-            dumped.pop('premise', None)
+            dumped.pop(_PREMISE_FIELD, None)
         return dumped
 
 
@@ -603,6 +605,11 @@ class DeliveredCheckMeta(_CheckFieldsBase):
             timeout_secs=self.timeout_secs,
         )
         return self
+
+    @classmethod
+    def predicate_of(cls, raw: Mapping[str, Any]) -> DeliveredCheckMeta:
+        """Validate *raw* without its premise: a premise annotates a check and never decides its verdict."""
+        return cls.model_validate({k: v for k, v in raw.items() if k != _PREMISE_FIELD})
 
 
 def metadata_check_entry(capability_name: str, check: DeliveredCheck) -> dict[str, Any]:
