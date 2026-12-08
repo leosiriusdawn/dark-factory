@@ -19,12 +19,6 @@ from unittest.mock import MagicMock
 import pytest
 import pytest_asyncio
 from escalation.queue import EscalationQueue
-from orchestrator.shadow_wiring import (
-    build_shadow_coordinator,
-    incumbent_names,
-    production_plan_reader,
-    storm_escalator,
-)
 from shared.cost_store import CostStore
 from shared.usage_gate import UsageGate
 
@@ -38,6 +32,12 @@ from orchestrator.git_ops import GitOps
 from orchestrator.run_store import RunStore
 from orchestrator.shadow_eval import ShadowCoordinator, StormTrip
 from orchestrator.shadow_types import ShadowShape, ShadowStormCause
+from orchestrator.shadow_wiring import (
+    build_shadow_coordinator,
+    incumbent_names,
+    production_plan_reader,
+    storm_escalator,
+)
 from orchestrator.workflow_types import WorkflowState
 
 _PROJECT = 'dark_factory'
@@ -104,6 +104,7 @@ def _build(
     )
 
 
+@pytest.mark.asyncio
 class TestBuild:
     @pytest.mark.parametrize('missing', ['run_store', 'event_store', 'cost_store'])
     async def test_a_missing_store_builds_nothing_and_says_which(
@@ -242,6 +243,7 @@ class TestProductionPlanReader:
         assert production_plan_reader(git_ops)(_TASK) is None
 
 
+@pytest.mark.asyncio
 class TestStormEscalator:
     async def test_two_trips_file_one_open_l1_under_the_project_sentinel(self, tmp_path):
         queue = EscalationQueue(tmp_path / 'escalations')
