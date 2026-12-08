@@ -27,7 +27,7 @@ import enum
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from shared.asyncio_tasks import cancel_bounded
 from shared.quality_series.rows import CharterClass
@@ -51,6 +51,7 @@ __all__ = [
     "IllegalTransition",
     "PublishedStewardOutcome",
     "RequeueKind",
+    "ShadowPhaseSink",
     "StewardBudgetExhausted",
     "classify_failure",
     "StewardInterrupted",
@@ -1066,6 +1067,17 @@ class PublishedStewardOutcome:
 
 class IllegalTransition(Exception):
     """Raised by :meth:`WorkflowStateMachine.transition` on an illegal move."""
+
+
+class ShadowPhaseSink(Protocol):
+    """Who hears every completed workflow machine move (task 5388).
+
+    The workflow reports each raw ``prev -> new`` move, self-moves included,
+    and applies no shadow policy: which moves are phase edges is the
+    listener's decision (``orchestrator/shadow_eval.py::phase_edges``).
+    """
+
+    def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None: ...
 
 
 # WorkflowState -> TaskStatus projection consumed by WorkflowStateMachine.transition.

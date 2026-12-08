@@ -382,6 +382,7 @@ from orchestrator.workflow_types import (  # noqa: F401  re-export shim
     OnTerminalEntry,
     PublishedStewardOutcome,
     RequeueKind,
+    ShadowPhaseSink,
     StewardBudgetExhausted,
     StewardInterrupted,
     StewardOutcome,
@@ -1667,6 +1668,7 @@ class TaskWorkflow:
         task_priority: TaskPriorityLookup | None = None,
         verify_cache: CacheAccess | None = None,
         stack_target: StackTarget | None = None,
+        shadow_coordinator: ShadowPhaseSink | None = None,
     ):
         self.assignment = assignment
         self.config = config
@@ -1704,6 +1706,8 @@ class TaskWorkflow:
         # Task 10473: the predecessor commit this task's branch is stacked on
         # (early start); None dispatches off main as before.
         self._stack_target = stack_target
+        # Task 5388: hears every machine move (_enter_phase); None hears nothing.
+        self.shadow_coordinator = shadow_coordinator
 
         self.machine = WorkflowStateMachine(WorkflowState.PLAN)
         self._phase_cost_at_entry: float = 0.0
@@ -3012,6 +3016,19 @@ class TaskWorkflow:
                     runner=self._verify_green_runner,
                 )
         self._phase_cost_at_entry = self.metrics.total_cost_usd
+        self._notify_shadow_transition(prev, new_state)
+
+    def _notify_shadow_transition(self, prev: WorkflowState, new: WorkflowState) -> None:
+        """Report a completed machine move to the shadow coordinator; never raises."""
+        if self.shadow_coordinator is None:
+            return
+        try:
+            self.shadow_coordinator.notify_transition(self.task_id, prev, new)
+        except Exception:
+            logger.warning(
+                'Task %s: shadow coordinator refused the %s -> %s move',
+                self.task_id, prev.value, new.value, exc_info=True,
+            )
 
     def _artifact_roots(self, worktree: Path) -> tuple[Path, Path]:
         """The ``(lane root, task root)`` every dispatch into *worktree* uses.
@@ -21107,6 +21124,7 @@ def build_workflow(
     task_priority: TaskPriorityLookup | None = None,
     verify_cache: CacheAccess | None = None,
     stack_target: StackTarget | None = None,
+    shadow_coordinator: ShadowPhaseSink | None = None,
 ) -> TaskWorkflow:
     """Single construction point for :class:`TaskWorkflow` (PRD C2 / Invariant P2).
 
@@ -21146,4 +21164,5 @@ def build_workflow(
         task_priority=task_priority,
         verify_cache=verify_cache,
         stack_target=stack_target,
+        shadow_coordinator=shadow_coordinator,
     )
