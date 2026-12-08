@@ -65,7 +65,7 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 #     2026-11-27; `scripts/timeout_headroom_selfcheck.py --dry-run`), so
 #     W = 2363.17 and B = max(min_budget(W) = 4700,
 #     min_leg_budget_for_ceiling(W, the longest anchored ceiling this leg's
-#     tests hold)) = 4800. Task 13083 raised bare_magicmock_repo_scan
+#     tests hold)) = 4700 at task 9396. Task 13083 raised bare_magicmock_repo_scan
 #     (shared/src/shared/testing_ceiling_anchors.py::MAGICMOCK_REPO_SCAN_TEST_TIMEOUT)
 #     1500 -> 2160 with no budget change. Task 13236 raised whole_tree_scan
 #     (shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -112,9 +112,10 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 #
 # (7) RAISE THEM TOGETHER. If this suite grows enough to approach 4800s,
 # RE-MEASURE and raise this value,
-# MEASURED_MODULE_SUITE_WORST_SECS['fused-memory'] in
-# tests/scripts/test_module_verify_budgets.py, and the family-band figure in
-# shared/orchestrator.yaml paragraph (3) — never quietly widen one.
+# and MEASURED_MODULE_SUITE_WORST_SECS['fused-memory'] in
+# tests/scripts/test_module_verify_budgets.py — never quietly widen one. The
+# family-band figure in shared/orchestrator.yaml paragraph (3) is recorded
+# there as history and does not move with this key.
 #
 # (8) GATED BY tests/scripts/test_module_verify_budgets.py::
 # test_module_carries_its_own_measured_verify_budget[fused-memory] and, for

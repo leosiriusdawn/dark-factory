@@ -1470,11 +1470,16 @@ passed.
 
 ### Why no retirement
 
-The row measured current tree-pass code. The pass last changed in
-47b0b631dc (2026-12-05, the dedicated builder, task 9396) and a62823b3ea
-(2026-11-19, four worker processes). c45dcf48e2 (2026-12-05) touched
-`test_tree_pass_build.py` too, but only to move the ceiling's import to
-`shared.testing_ceiling_anchors`. Under the tree-pass files, task 12177's tip
+The row measured current tree-pass code: every change to the tree-pass files
+(`git log -- orchestrator/tests/_tree_pass_workers.py
+orchestrator/tests/test_tree_pass_workers.py
+orchestrator/tests/test_tree_pass_build.py`) is dated 2026-12-05 or earlier,
+before task 12177's 2026-12-07 row. The latest are 47b0b631dc (2026-12-05,
+the dedicated builder, task 9396) and c45dcf48e2 (2026-12-05, which only moved
+the ceiling's import to `shared.testing_ceiling_anchors`). Earlier ones
+include 84584e5140 (2026-12-03, cost-class marks only), the 2026-11-21
+worker-import fixes ending in 324eb98010, and a62823b3ea (2026-11-19, four
+worker processes). Under the tree-pass files, task 12177's tip
 differs from its main parent only in `orchestrator/tests/conftest.py`'s
 `progress_age` lines, which are not part of the pass.
 
