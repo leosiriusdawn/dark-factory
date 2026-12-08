@@ -29,7 +29,7 @@ from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import CorpusSearchError, NoStoredVectorError, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]

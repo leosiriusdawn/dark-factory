@@ -16,7 +16,7 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation.event_queue import EventQueue
+from fused_memory.recon_state.event_queue import EventQueue
 from fused_memory.server.tools import (
     _DEAD_LETTER_PAYLOAD_MAX_BYTES,
     _truncate_payload,

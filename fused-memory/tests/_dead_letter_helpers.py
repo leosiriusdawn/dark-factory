@@ -26,9 +26,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
 
-from fused_memory.reconciliation.dead_letter_writer import DeadLetterWriter
-from fused_memory.reconciliation.event_journal import EventJournal
-from fused_memory.reconciliation.event_queue import EventQueue
+from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
+from fused_memory.recon_state.event_journal import EventJournal
+from fused_memory.recon_state.event_queue import EventQueue
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping

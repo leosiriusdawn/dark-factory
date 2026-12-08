@@ -1,7 +1,7 @@
 """Synchronous durable write-ahead journal for reconciliation events.
 
 :class:`EventJournal` is the durable-at-enqueue store backing
-:class:`~fused_memory.reconciliation.event_queue.EventQueue`. Every event is
+:class:`~fused_memory.recon_state.event_queue.EventQueue`. Every event is
 persisted here **synchronously** (a WAL + ``synchronous=FULL`` commit that
 completes before the call returns) *before* it is handed to the in-memory
 ``asyncio.Queue``. This makes the in-memory queue a dispatch cache over a

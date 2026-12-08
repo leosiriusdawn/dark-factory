@@ -39,7 +39,7 @@ from fused_memory.services import memory_service
 from fused_memory.services.write_journal import WriteJournal
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+    from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
 logger = logging.getLogger(__name__)
 

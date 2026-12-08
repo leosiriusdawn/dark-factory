@@ -4,7 +4,7 @@ This module provides code-level annotation of Stage 1's ``items_flagged``
 output.  The LLM has no memory of prior cycles, so the same (task_id,
 flag_type) pair can be emitted cycle after cycle.  Dedup/suppression/
 acknowledge state is persisted in the ``recon_ledger`` SQLite-backed table
-(:mod:`fused_memory.reconciliation.recon_ledger`), reached through
+(:mod:`fused_memory.recon_state.recon_ledger`), reached through
 ``memory_service.recon_ledger`` (task 2227).  The ledger is authoritative
 and the only thing this module reads back.  ``dedup_flags``'s Mem0
 ``stage1_flag_marker`` mirror write has been retired (task 2406, option
@@ -349,6 +349,10 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 from shared.task_statuses import TaskStatus
 
 from fused_memory.models.memory import AddMemoryResponse
+from fused_memory.recon_state.recon_ledger import (
+    ReconLedgerRecord,
+    nonnegative_int_from_payload,
+)
 from fused_memory.reconciliation.flag_identity import (
     FlagTypeFamily,
     canonical_flag_type_family,
@@ -367,10 +371,6 @@ from fused_memory.reconciliation.flag_record_contract import (
 )
 from fused_memory.reconciliation.flag_shape import collect_str_values, contains_any_casefolded
 from fused_memory.reconciliation.internal_writers import is_internal_writer
-from fused_memory.reconciliation.recon_ledger import (
-    ReconLedgerRecord,
-    nonnegative_int_from_payload,
-)
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_TOKEN_FAMILIES,
     STATE_ACTIVE,
@@ -4475,7 +4475,7 @@ async def acknowledge_flag_marker(
 
     Args:
         memory_service: Service exposing ``.recon_ledger`` (a
-            :class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore`).
+            :class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore`).
         project_id: Project scope for the ledger lookup/update.
         run_id: Current reconciliation run identifier; stamped as both
             ``addressed_by`` and ``addressed_run_id``.

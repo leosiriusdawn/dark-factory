@@ -247,12 +247,13 @@ from fused_memory.models.reconciliation import (
     ReconciliationEvent,
 )
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.audit_trail_rotation import (
+from fused_memory.recon_state.audit_trail_rotation import (
     AuditTrailArchive,
     RotationOutcome,
     bound_audit_trail,
     task_fingerprint,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.consolidation_gate import (
     GATE_METADATA_KEY,
     declared_gate_topic,
@@ -260,7 +261,6 @@ from fused_memory.reconciliation.consolidation_gate import (
     handrolled_member_enumeration,
     resolve_unstamped_live_ids,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.stale_gate_citation_guard import (
     stale_gate_citation_error,
 )
@@ -274,9 +274,9 @@ if TYPE_CHECKING:
     from fused_memory.middleware.curator_escalator import CuratorEscalator
     from fused_memory.middleware.path_scope_adjudicator import PathScopeAdjudicator
     from fused_memory.middleware.ticket_store import TicketStore
+    from fused_memory.recon_state.event_queue import EventQueue
     from fused_memory.reconciliation.backlog_policy import BacklogPolicy
     from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
-    from fused_memory.reconciliation.event_queue import EventQueue
     from fused_memory.reconciliation.targeted import TargetedReconciler
     from fused_memory.services.write_journal import WriteJournal
 

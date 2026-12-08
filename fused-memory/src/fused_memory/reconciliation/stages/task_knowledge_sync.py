@@ -922,7 +922,7 @@ async def _resolve_terminal_task_ids(
 ) -> list[str]:
     """Resolve the terminal-status task ids for *scope* via ONE bulk status read.
 
-    Feeds :meth:`fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`'s
+    Feeds :meth:`fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`'s
     ``terminal_task_ids`` argument (task 2228 W5-κ). Replaces the per-marker
     ``taskmaster.get_task`` loop previously used by the now-deleted
     ``_sweep_terminal_task_flag_markers``: a single bulk
@@ -981,7 +981,7 @@ async def _gc_recon_markers(
     Replaces three of the original four Mem0 sweeps — the now-deleted
     ``_sweep_stale_fixc_markers``, ``_sweep_stale_flag_markers``, and
     ``_sweep_terminal_task_flag_markers`` — with a single
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc` call
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc` call
     (task 2228 W5-κ): the ledger's ``expires_at < now`` clause replaces the
     age-based sweeps and the fixc residue delete, and its
     ``record_kind IN MARKER_KINDS AND task_id IN terminal_task_ids`` clause
@@ -1001,7 +1001,7 @@ async def _gc_recon_markers(
 
     **Bounding (task 2228 W5-κ amendment)**: before being forwarded to
     ``gc()``, a non-empty ``terminal_task_ids`` is intersected with
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.marker_task_ids`
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.marker_task_ids`
     — the set of task ids that actually have a marker row in the ledger right
     now. A terminal id with no marker row can never match ``gc()``'s
     ``task_id IN (...)`` clause, so dropping it keeps the DELETE's
@@ -1021,12 +1021,12 @@ async def _gc_recon_markers(
     ``'12,15'``) never matches even when every cited task is terminal. This is
     an intentional, fail-safe simplification: such markers are reaped via the
     ``expires_at`` TTL path instead of promptly on terminal transition. See
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc` for
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc` for
     the full rationale.
 
     Args:
         memory_service: Service that may expose a ``recon_ledger``
-            (:class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore`)
+            (:class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore`)
             attribute. Missing/``None`` => no-op (returns ``0``).
         taskmaster: Forwarded to :func:`_resolve_terminal_task_ids`. Falsy => no-op there.
         scope: ``ProjectScope`` supplying ``project_id`` (ledger scope) and
@@ -1267,7 +1267,7 @@ async def _sweep_stale_mem0_pool(
     required to cite a ``metadata.task_id`` that is confirmed TERMINAL before
     it may be retired, mirroring on the Mem0 side the ``task_id IN (...)``
     arm that
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`
     already applies to ledger rows. The semantics are AND, never OR: the gate
     is ADDITIONAL to — never an alternative to — the age cutoff and the two
     protected-record guards above.
@@ -1942,7 +1942,7 @@ async def _sweep_stale_mem0_flag_markers(
 
     Task 2406 retired the Mem0 ``stage1_flag_marker`` mirror write — markers
     now persist only to the ``recon_ledger`` SQLite table, reaped by
-    :func:`_gc_recon_markers` / :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`.
+    :func:`_gc_recon_markers` / :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`.
     Task 2228 W5-κ deleted the prior in-cycle Mem0 sweeps for this source
     (the old ``_sweep_stale_flag_markers`` and
     ``_sweep_terminal_task_flag_markers``) on the assumption that the ledger
@@ -2100,7 +2100,7 @@ async def _sweep_stale_mem0_flag_for_stage2_markers(
     written ONLY to Mem0 by the Stage-1 flag_dedup/LLM ``add_memory`` path
     (``metadata.flag_for_stage2=true``), with no code path that ever upserts
     a ``flag_for_stage2`` row into the ``recon_ledger`` SQLite table. This
-    means :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`
+    means :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`
     STRUCTURALLY cannot reap it — its ``record_kind IN (...)`` clause never
     matches — even though ``recon_self_model.MARKER_LIFECYCLE`` classifies
     ``flag_for_stage2`` as ``deleter=DELETER_GC`` (see that module for the

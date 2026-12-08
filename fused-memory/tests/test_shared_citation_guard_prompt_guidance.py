@@ -22,8 +22,8 @@ from _fused_memory_tool_surface import (
     fused_memory_tool_names_mentioned,
 )
 
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.cli_stage_runner import STAGE1_DISALLOWED, STAGE2_DISALLOWED
-from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT

@@ -15,7 +15,7 @@ import pytest
 
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.reconciliation.audit_trail_rotation import ARCHIVE_AGENT_ID
+from fused_memory.recon_state.audit_trail_rotation import ARCHIVE_AGENT_ID
 
 _ARCHIVE_METADATA = {'source': 'audit_trail_rotation', 'task_id': '3708'}
 

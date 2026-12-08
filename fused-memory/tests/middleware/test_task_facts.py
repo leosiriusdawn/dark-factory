@@ -25,7 +25,7 @@ from fused_memory.middleware.task_facts import (
     read_task_facts,
 )
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 ALPHA = 'alpha_proj'
 BETA = 'beta_proj'

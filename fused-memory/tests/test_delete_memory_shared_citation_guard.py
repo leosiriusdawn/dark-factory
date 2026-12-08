@@ -23,7 +23,7 @@ from _citation_gate_harness import (
 )
 from _fastmcp_tool_result import tool_result_dict
 
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.server.tools import create_mcp_server
 
 pytestmark = [pytest.mark.whole_tree_guard]

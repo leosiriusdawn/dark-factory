@@ -15686,7 +15686,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await s.initialize()
@@ -16528,7 +16528,7 @@ class TestGcReconMarkers:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await s.initialize()
@@ -16541,7 +16541,7 @@ class TestGcReconMarkers:
         terminal, and keeps (c) a live, unexpired marker sharing (a)'s
         task_id under a different flag_type identity — proving the survivor
         isn't kept merely because its sibling row was already deleted."""
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord
+        from fused_memory.recon_state.recon_ledger import ReconLedgerRecord
         from fused_memory.reconciliation.stages.task_knowledge_sync import _gc_recon_markers
 
         expired = ReconLedgerRecord(
@@ -16618,7 +16618,7 @@ class TestGcReconMarkers:
         zeroed out terminal_task_ids and left gc() a no-op expiry-only pass
         for an unrelated reason.
         """
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord
+        from fused_memory.recon_state.recon_ledger import ReconLedgerRecord
         from fused_memory.reconciliation.stages.task_knowledge_sync import _gc_recon_markers
 
         comma_joined = ReconLedgerRecord(
@@ -18089,7 +18089,7 @@ class TestMemoryConsolidatorEntityStandingDecision:
 
     async def _ledger_with_active_decision(self, tmp_path):
         """Real initialized ReconLedgerStore holding ONE active standing decision for self._U."""
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         ledger = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await ledger.initialize()

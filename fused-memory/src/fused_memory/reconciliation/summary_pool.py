@@ -14,7 +14,7 @@ Task 2229 (W5-λ) adds :func:`write_cycle_summary`, which supersedes the
 LLM-driven nonce/verify/reconstruct self-heal chain that used to live in this
 module (task 1572 nonce, task 2366 absence self-heal): Python now writes the
 authoritative per-cycle summary directly to the
-:class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore` from the
+:class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore` from the
 stage's own ``StageReport`` — no LLM turn, no nonce, no absence to self-heal.
 The retired mechanisms (and their nonce generator,
 ``cli_stage_runner.generate_summary_nonce`` / ``build_summary_nonce_section``)
@@ -28,8 +28,8 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from fused_memory.models.reconciliation import StageAgentOutcome
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.mem0_tombstone import record_mem0_deletion_tombstones
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.recon_pool_map import (
     CYCLE_SUMMARY_KIND,
 )
@@ -473,7 +473,7 @@ async def write_cycle_summary(
     reconstruct self-heal, task 2366 and predecessors): Python derives the
     summary directly from *report* — no LLM turn, no dedup race, nothing to
     self-heal — and upserts ONE row into the
-    :class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore` keyed
+    :class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore` keyed
     by ``(project_id, 'cycle_summary', task_id='', flag_type=stage, run_id)``.
     The upsert's ``ON CONFLICT`` on that primary key makes a repeat call for
     the same ``(stage, run_id)`` idempotent — last write wins, row count stays
@@ -507,7 +507,7 @@ async def write_cycle_summary(
 
     Args:
         memory_service: Service that may expose a ``recon_ledger``
-            (:class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore`)
+            (:class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore`)
             attribute. Missing/``None`` => the ledger upsert is skipped
             (returns ``False``); the Mem0 mirror and pool-cap trim still run.
         project_id: Project scope for the ledger row.

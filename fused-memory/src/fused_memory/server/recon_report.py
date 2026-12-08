@@ -2933,7 +2933,7 @@ class ReconReportState:
             # The window this narrowing gives up — the harness calling
             # complete() BEFORE its trailing update_run_stage_reports() — is
             # now closed at the owner's write:
-            # fused-memory/src/fused_memory/reconciliation/journal.py::ReconciliationJournal.update_run_stage_reports
+            # fused-memory/src/fused_memory/recon_state/journal.py::ReconciliationJournal.update_run_stage_reports
             # carries persisted citation repairs forward, so the narrowing
             # costs no correctness. The trade is also deliberate on its own
             # terms: the resident-entry set refused EVERY in-agent repair

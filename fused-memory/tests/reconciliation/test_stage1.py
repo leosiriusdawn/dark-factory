@@ -261,7 +261,7 @@ class TestMemoryConsolidatorDeterministicCycleSummaryWrite:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await s.initialize()
@@ -404,7 +404,7 @@ class TestWriteStage1CycleSummaryHelper:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await s.initialize()
@@ -4099,7 +4099,7 @@ class TestCrossProjectSuppressedFlagIsNotAcknowledged:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await s.initialize()
@@ -4119,8 +4119,8 @@ class TestCrossProjectSuppressedFlagIsNotAcknowledged:
         cannot silently turn this seed into a MISS (which would make the whole
         test pass vacuously — the gate is HIT-only).
         """
+        from fused_memory.recon_state.recon_ledger import ReconLedgerRecord
         from fused_memory.reconciliation.flag_identity import compute_marker_signature
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord
 
         signature = compute_marker_signature(self._suppressed_flag(), project_id=self.PROJECT_ID)
         assert signature is not None, 'the suppressed flag must have a signature'

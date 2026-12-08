@@ -13,7 +13,7 @@ explicitly. There is no ``datetime.now()`` call inside this module, which
 keeps every store operation deterministic and mock-free to test.
 
 The ``recon_ledger`` table lives inside the existing ``reconciliation.db``
-file (shared with :class:`~fused_memory.reconciliation.journal.ReconciliationJournal`),
+file (shared with :class:`~fused_memory.recon_state.journal.ReconciliationJournal`),
 opened via a second ``aiosqlite`` connection, and ``CREATE TABLE IF NOT EXISTS``
 only ever touches this store's own table.
 

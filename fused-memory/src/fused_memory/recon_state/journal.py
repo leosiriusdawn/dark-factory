@@ -9,7 +9,7 @@ import uuid as uuid_mod
 from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any, Protocol
 
 import aiosqlite
 from shared.async_sqlite_base import (
@@ -35,9 +35,6 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.utils.sqlite_connector import Connector
-
-if TYPE_CHECKING:
-    from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
 
@@ -239,6 +236,12 @@ def _extract_target(op: dict) -> str:
     return '?'
 
 
+class CausationOpsSource(Protocol):
+    """The one write-journal read ``ReconciliationJournal`` makes: ops filed under a run id."""
+
+    async def get_ops_by_causation(self, causation_id: str) -> list[dict]: ...
+
+
 class ReconciliationJournal:
     """Persistent journal backed by SQLite — one database per project directory."""
 
@@ -269,14 +272,14 @@ class ReconciliationJournal:
         self.data_dir = data_dir
         self._connect = connect
         self._access: AtomicConnection | None = None
-        self._write_journal: WriteJournal | None = None
+        self._write_journal: CausationOpsSource | None = None
 
-    def set_write_journal(self, write_journal: WriteJournal) -> None:
+    def set_write_journal(self, write_journal: CausationOpsSource) -> None:
         """Store reference for cross-queries (combined run actions)."""
         self._write_journal = write_journal
 
     @property
-    def write_journal(self) -> WriteJournal | None:
+    def write_journal(self) -> CausationOpsSource | None:
         """Paired write journal, if one has been attached."""
         return self._write_journal
 

@@ -22,7 +22,7 @@ import pytest
 import pytest_asyncio
 from _injected_backends import injected_backends
 
-from fused_memory.reconciliation.recon_ledger import (
+from fused_memory.recon_state.recon_ledger import (
     ReconLedgerRecord,
     ReconLedgerStore,
 )

@@ -23,7 +23,7 @@ from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 
 from fused_memory.middleware.dead_letter_escalator import HAS_ESCALATION
 from fused_memory.models.enums import SourceStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.write_journal import WriteJournal
 

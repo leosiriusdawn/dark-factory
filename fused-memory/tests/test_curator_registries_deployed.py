@@ -29,7 +29,7 @@ from fused_memory.middleware.curator_registry import RegistryState
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 pytestmark = [pytest.mark.whole_tree_guard]
 

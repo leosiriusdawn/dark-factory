@@ -52,7 +52,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from fused_memory.reconciliation.coalescing import (
+from fused_memory.recon_state.coalescing import (
     COALESCED_LAST_TIMESTAMP_KEY,
     coalesced_count,
     task_id_key,
@@ -1159,7 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
 
     Run as::
 
-        python -m fused_memory.reconciliation.throughput \\
+        python -m fused_memory.recon_state.throughput \\
             --db data/reconciliation/reconciliation.db --project reify --json
 
     Returns:

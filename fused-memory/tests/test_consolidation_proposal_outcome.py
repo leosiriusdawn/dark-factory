@@ -18,6 +18,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 import pytest_asyncio
 
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_auto import AutoOutcome
 from fused_memory.reconciliation.consolidation_proposal import (
     SHOWN_TEXT_CHARS,
@@ -35,7 +36,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     refusal_streak,
     row_expired,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
 PROJECT_ID = 'dark_factory'
 TOPIC = 'memory-consolidation'
