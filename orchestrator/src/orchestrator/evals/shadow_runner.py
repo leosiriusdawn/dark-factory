@@ -49,6 +49,8 @@ SHADOW_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
 
 _FIXTURE_NAME = 'fixture.json'
 _PLAN_ITEM_KINDS = ('prerequisites', 'steps')
+_EXECUTION_RECORDS = ('deviations',)
+"""Per-item records production appends while executing (``artifacts.py::TaskArtifacts.append_step_deviation``)."""
 
 _RUN_ENDS: Mapping[str, RunEnd] = MappingProxyType({
     CAP_PATIENCE_SPENT_OUTCOME: RunEnd.USAGE_CAP,
@@ -74,12 +76,14 @@ class ProductionPlanMissing(LookupError):
 
 
 def fresh_plan(plan: Mapping[str, Any]) -> dict:
-    """A copy of *plan* with every prerequisite and step pending and uncommitted."""
+    """A copy of *plan* as accepted: every prerequisite and step pending, uncommitted and free of execution records."""
     fresh = copy.deepcopy(dict(plan))
     for kind in _PLAN_ITEM_KINDS:
         for item in fresh.get(kind) or []:
             item['status'] = 'pending'
             item['commit'] = None
+            for record in _EXECUTION_RECORDS:
+                item.pop(record, None)
     return fresh
 
 

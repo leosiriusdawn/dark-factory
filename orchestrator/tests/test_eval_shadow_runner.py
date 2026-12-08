@@ -150,6 +150,19 @@ def test_a_fresh_plan_reopens_every_item_without_touching_its_input() -> None:
     assert [item['id'] for item in items] == ['pre-1', 'step-1', 'step-2']
 
 
+def test_a_fresh_plan_carries_none_of_productions_deviation_records() -> None:
+    production = _production_plan()
+    deviation = {'kind': 'wrong_inference', 'observed': 'production saw this', 'action_taken': 'and did this'}
+    production['steps'][0] = {**production['steps'][0], 'status': 'done', 'deviations': [deviation]}
+    production['prerequisites'] = [{'id': 'pre-1', 'status': 'done', 'deviations': [deviation]}]
+    before = copy.deepcopy(production)
+
+    fresh = fresh_plan(production)
+
+    assert production == before
+    assert [item for item in [*fresh['prerequisites'], *fresh['steps']] if 'deviations' in item] == []
+
+
 @pytest.mark.asyncio
 async def test_a_missing_production_plan_is_refused_before_any_worktree_exists(rig: _Rig) -> None:
     rig.plans['4242'] = None
