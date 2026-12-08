@@ -24,7 +24,7 @@ from escalation.models import Escalation, EvidenceEntry
 from escalation.queue import EscalationQueue
 from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.declared_checks import declared_checks
-from shared.delivered_check_premise import OverduePremise, overdue_premises
+from shared.delivered_check_premise import OverduePremise, overdue_premise
 from shared.elision import elide_at_word
 
 logger = logging.getLogger(__name__)
@@ -120,13 +120,13 @@ def _overdue_checks(
     found: dict[str, _OverdueCheck] = {}
     for dep_id, dep in checked_deps.items():
         for check in declared_checks(dep.get('metadata')).checks:
-            for overdue in overdue_premises(
-                (check,), today=today, recheck_after_days=recheck_after_days
-            ):
-                fingerprint = premise_recheck_fingerprint(
-                    dep_id, overdue.check_name, overdue.premise.as_of
-                )
-                found[fingerprint] = _OverdueCheck(dep_id=dep_id, check=check, overdue=overdue)
+            overdue = overdue_premise(check, today=today, recheck_after_days=recheck_after_days)
+            if overdue is None:
+                continue
+            fingerprint = premise_recheck_fingerprint(
+                dep_id, overdue.check_name, overdue.premise.as_of
+            )
+            found[fingerprint] = _OverdueCheck(dep_id=dep_id, check=check, overdue=overdue)
     return found
 
 

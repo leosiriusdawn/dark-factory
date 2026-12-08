@@ -1,7 +1,8 @@
 """Tests for shared.delivered_check_premise — the dated premise a world-claim check rests on.
 
   - TestCheckPremise: the premise shape, ``{stated, as_of}``.
-  - TestOverduePremises: which raw metadata checks are overdue for a recheck.
+  - TestOverduePremise: whether one raw metadata check is overdue for a recheck.
+  - TestOverduePremises: the overdue checks of a list, in order.
 """
 
 from __future__ import annotations
@@ -11,7 +12,12 @@ from datetime import date
 import pytest
 from pydantic import ValidationError
 
-from shared.delivered_check_premise import CheckPremise, OverduePremise, overdue_premises
+from shared.delivered_check_premise import (
+    CheckPremise,
+    OverduePremise,
+    overdue_premise,
+    overdue_premises,
+)
 
 _VALID = {'stated': 'neither file exists', 'as_of': '2026-08-24'}
 
@@ -77,25 +83,31 @@ def _check(name: object = 'no-legacy-file', **premise: object) -> dict[str, obje
     return check
 
 
+def _overdue_one(check: dict[str, object]) -> OverduePremise | None:
+    return overdue_premise(check, today=_TODAY, recheck_after_days=14)
+
+
 def _overdue(*checks: dict[str, object]) -> tuple[OverduePremise, ...]:
     return overdue_premises(checks, today=_TODAY, recheck_after_days=14)
 
 
-class TestOverduePremises:
+class TestOverduePremise:
     def test_a_premise_exactly_at_the_threshold_is_not_overdue(self) -> None:
-        assert _overdue(_check(stated='gone', as_of='2026-11-14')) == ()
+        assert _overdue_one(_check(stated='gone', as_of='2026-11-14')) is None
 
     def test_a_premise_one_day_past_the_threshold_is_overdue(self) -> None:
-        (overdue,) = _overdue(_check(stated='gone', as_of='2026-11-13'))
-        assert overdue.check_name == 'no-legacy-file'
-        assert overdue.age_days == 15
-        assert overdue.premise == CheckPremise(stated='gone', as_of='2026-11-13')
+        overdue = _overdue_one(_check(stated='gone', as_of='2026-11-13'))
+        assert overdue == OverduePremise(
+            check_name='no-legacy-file',
+            premise=CheckPremise(stated='gone', as_of='2026-11-13'),
+            age_days=15,
+        )
 
     def test_a_future_premise_is_not_overdue(self) -> None:
-        assert _overdue(_check(stated='gone', as_of='2027-01-01')) == ()
+        assert _overdue_one(_check(stated='gone', as_of='2027-01-01')) is None
 
-    def test_a_check_without_a_premise_is_skipped(self) -> None:
-        assert _overdue(_check()) == ()
+    def test_a_check_without_a_premise_is_not_overdue(self) -> None:
+        assert _overdue_one(_check()) is None
 
     @pytest.mark.parametrize(
         'premise',
@@ -107,14 +119,16 @@ class TestOverduePremises:
         ],
         ids=['bad-as_of', 'no-stated', 'str', 'list'],
     )
-    def test_a_malformed_stored_premise_is_skipped(self, premise: object) -> None:
+    def test_a_malformed_stored_premise_is_not_overdue(self, premise: object) -> None:
         check = {**_check(), 'premise': premise}
-        assert _overdue(check) == ()
+        assert _overdue_one(check) is None
 
     @pytest.mark.parametrize('name', [None, 7])
-    def test_a_check_without_a_str_name_is_skipped(self, name: object) -> None:
-        assert _overdue(_check(name, stated='gone', as_of='2026-01-01')) == ()
+    def test_a_check_without_a_str_name_is_not_overdue(self, name: object) -> None:
+        assert _overdue_one(_check(name, stated='gone', as_of='2026-01-01')) is None
 
+
+class TestOverduePremises:
     def test_results_keep_input_order(self) -> None:
         overdue = _overdue(
             _check('b', stated='gone', as_of='2026-01-01'),

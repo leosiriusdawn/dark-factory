@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-__all__ = ['CheckPremise', 'OverduePremise', 'overdue_premises']
+__all__ = ['CheckPremise', 'OverduePremise', 'overdue_premise', 'overdue_premises']
 
 _ISO_DATE = re.compile(r'\d{4}-\d{2}-\d{2}')
 
@@ -66,25 +66,34 @@ class OverduePremise:
     age_days: int
 
 
+def overdue_premise(
+    check: Mapping[str, Any], *, today: date, recheck_after_days: int
+) -> OverduePremise | None:
+    """*check*'s premise when the check is named and the premise is more than *recheck_after_days* old on *today*.
+
+    A malformed stored premise is never overdue: it breached the write
+    boundary, and the ``parse_metadata`` read census already reports it.
+    """
+    name = check.get('name')
+    raw = check.get('premise')
+    if raw is None or not isinstance(name, str):
+        return None
+    try:
+        premise = CheckPremise.model_validate(raw)
+    except ValidationError:
+        return None
+    age = premise.age_days(today)
+    if age <= recheck_after_days:
+        return None
+    return OverduePremise(check_name=name, premise=premise, age_days=age)
+
+
 def overdue_premises(
     checks: Iterable[Mapping[str, Any]], *, today: date, recheck_after_days: int
 ) -> tuple[OverduePremise, ...]:
-    """The named *checks* whose premise is more than *recheck_after_days* old on *today*, in input order.
-
-    A malformed stored premise is skipped: it breached the write boundary, and
-    the ``parse_metadata`` read census already reports it.
-    """
-    overdue: list[OverduePremise] = []
-    for check in checks:
-        name = check.get('name')
-        raw = check.get('premise')
-        if raw is None or not isinstance(name, str):
-            continue
-        try:
-            premise = CheckPremise.model_validate(raw)
-        except ValidationError:
-            continue
-        age = premise.age_days(today)
-        if age > recheck_after_days:
-            overdue.append(OverduePremise(check_name=name, premise=premise, age_days=age))
-    return tuple(overdue)
+    """The :func:`overdue_premise` of each of *checks* that has one, in input order."""
+    found = (
+        overdue_premise(check, today=today, recheck_after_days=recheck_after_days)
+        for check in checks
+    )
+    return tuple(overdue for overdue in found if overdue is not None)
