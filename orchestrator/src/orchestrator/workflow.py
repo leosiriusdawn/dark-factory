@@ -310,6 +310,7 @@ from orchestrator.reviewer_failure import (
     should_retry_reviewer,
     triage_reviewer_errors,
 )
+from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.routing import (
     DispatchedRoute,
     PlanShape,
@@ -9571,61 +9572,8 @@ class TaskWorkflow:
         return result
 
     def _reviewer_config_fingerprint(self) -> str | None:
-        """Stable digest of the review-input identity for the verdict cache.
-
-        Captures what determines the reviewers that WOULD run — the active
-        reviewer roster (``reviewers_for`` the configured generation) plus,
-        per reviewer role, its prompt harness version, its configured model
-        (``config.models`` at the ``_config_key`` collapsed
-        key the resolver itself reads — reviewer* → ``reviewer``), its
-        role-default model, and any per-task ``metadata.model_overrides`` pin
-        (keyed by the FULL role name, matching the resolver's override layer)
-        — so the tree-hash verdict cache (task 2749) can invalidate on a
-        roster or model-config change even when the committed tree is
-        byte-identical.
-
-        Deliberately EXCLUDES volatile per-dispatch inputs (dispatch count,
-        routing tier, plan shape, live model spend / ceilings): those are not
-        a change in review-input *identity*, and folding them in would make
-        the fingerprint churn every dispatch and defeat the cross-dispatch
-        cache this task exists to provide.
-
-        Returns a short sha256 hex digest, or ``None`` on any error — the
-        reader treats a ``None`` fingerprint as "cannot confirm config
-        identity" and forces a full review (fail-safe: a redundant review,
-        never a stale skip).
-        """
-        try:
-            models_cfg = getattr(self.config, 'models', None)
-            metadata = self.task.get('metadata') or {}
-            overrides = metadata.get('model_overrides') or {}
-            if not isinstance(overrides, dict):
-                overrides = {}
-            roster = []
-            for role in reviewers_for(self.config.review.reviewer_briefing):
-                # config.models uses the reviewer* → 'reviewer' collapsed key
-                # (the resolver's own _config_key); metadata.model_overrides
-                # uses the FULL role name (the collapsed key is inert there).
-                configured = getattr(models_cfg, _config_key(role.name), None)
-                override = overrides.get(role.name)
-                roster.append(
-                    [
-                        role.name,
-                        None if configured is None else str(configured),
-                        str(role.default_model),
-                        None if override is None else str(override),
-                        str(role.prompt_harness_version),
-                    ]
-                )
-            payload = json.dumps(sorted(roster), sort_keys=True)
-            return hashlib.sha256(payload.encode()).hexdigest()[:16]
-        except Exception as exc:
-            logger.warning(
-                'Task %s: reviewer-config fingerprint failed (%s) — verdict '
-                'cache will force a full review',
-                self.task_id, exc,
-            )
-            return None
+        """This task's :func:`orchestrator.reviewer_fingerprint.reviewer_config_fingerprint`."""
+        return reviewer_config_fingerprint(self.config, self.task.get('metadata'))
 
     def _emit_review_completed(self, cycle: int, reviews: ReviewAggregation) -> None:
         if self.event_store is None:
