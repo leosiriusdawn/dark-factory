@@ -13087,6 +13087,7 @@ class Harness:
             self._merge_worker.run(), name='merge-worker',
         )
         logger.info('Speculative merge worker started')
+        self._merge_worker.resume_drift_check(self.config)
 
     async def _stop_merge_worker(self) -> None:
         """Stop the merge worker gracefully.

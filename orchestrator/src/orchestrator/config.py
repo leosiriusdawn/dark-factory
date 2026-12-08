@@ -6538,9 +6538,11 @@ class OrchestratorConfig(BaseSettings):
         default=20,
         ge=1,
         description=(
-            'When Lever C is on (verify_runners non-empty), run an async drift check '
-            '(local vs remote verdict comparison via DriftDetector) after every Nth '
-            'successful land.  Must be >= 1.  Mirrors the '
+            'When Lever C is on (verify_runners non-empty), every Nth successful '
+            'land makes one async drift check owed (local vs remote verdict '
+            'comparison via DriftDetector).  A due check is satisfied by the next '
+            "landing resting on a remote host's passing merge verify, whose commit "
+            'it samples.  Must be >= 1.  Mirrors the '
             'warm_verify_shadow_compare_every_n_merges cadence knob pattern.'
         ),
     )
@@ -6557,8 +6559,9 @@ class OrchestratorConfig(BaseSettings):
     # false-alarmed by a stray ~/.cargo/bin/rustc on one host.
     #
     # Deliberately NOT in RELOADABLE_FIELDS (restart-only), by choice rather
-    # than necessity: merge_lane/drift.py::_run_drift_check reads it live at
-    # each drift check, so a reload WOULD apply, but the probe set describes
+    # than necessity: merge_lane/drift.py::DriftCheck reads it live when it
+    # runs the env probes, at the tick that makes a check owed, so a reload
+    # WOULD apply, but the probe set describes
     # the verify_runners pool (itself restart-only) and is kept changing in
     # the same restart as the hosts it compares.
     verify_env_probes: list[EnvProbeConfig] = Field(
