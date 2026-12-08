@@ -76,8 +76,8 @@ class TestResolveFindingTaskTargetMultiPartTaskId:
     """A comma-joined task_id must NOT be routed verbatim.
 
     `add_finding` stores the value canonicalized by
-    `recon_report._canonicalize_task_id_string`, which splits on ',', sorts and
-    REJOINS with ',' -- a documented supported shape -- and `flagged_items`
+    `flag_identity.recon_signature_task_id`, which sorts the components and
+    REJOINS them with ',' -- a documented supported shape -- and `flagged_items`
     copies it straight through. Routing `'5040,5149'` verbatim would store a
     record that `get_by_task` (exact equality) misses for BOTH 5040 and 5149,
     recreating the dead-end this module exists to close.
