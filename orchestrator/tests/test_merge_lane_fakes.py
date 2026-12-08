@@ -510,6 +510,7 @@ def _leaves_no_task_pending() -> Iterator[None]:
 
 
 _PAST_ANY_DEADLINE_LOOP_SECS = 10_000_000  # under 2**24, where the virtual clock stops firing timers: tkt_0RXWH83CCRAQ589CQP69S9RCFF
+_HELD_PAST_OUTCOMES_DEADLINE_LOOP_SECS = 600  # five times outcome's default 120 s; each until re-check costs one loop iteration, so not _PAST_ANY_DEADLINE_LOOP_SECS
 
 _OUTCOME_WAITS = pytest.mark.parametrize(
     'wait', [{}, {'timeout': None}], ids=['default-deadline', 'no-deadline'],
@@ -590,6 +591,120 @@ class TestLaneRunReachesABarrier:
             with _leaves_no_task_pending():
                 with pytest.raises(RuntimeError, match='boom'):
                     await run.reaches(barrier, label='H under way')
+
+
+class TestLaneRunUntil:
+    """``LaneRun.until``: wait, with no clock, until a condition on lane state holds.
+
+    It fails at once on the same two states as ``reaches``: the lane's ``run()``
+    ended, or a request that must still be pending was resolved.
+    """
+
+    @pytest.mark.asyncio
+    async def test_it_waits_while_the_lane_runs_then_returns_once_the_condition_holds(self):
+        state = {'holds': False}
+        request = _request('N+1')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                reached = asyncio.create_task(
+                    run.until(
+                        lambda: state['holds'], label='N+1 awaiting verify',
+                        unresolved=(request,),
+                    ),
+                )
+                await asyncio.sleep(0)
+                assert not reached.done()
+
+                state['holds'] = True
+                assert await reached is None
+
+    @pytest.mark.asyncio
+    async def test_a_condition_already_holding_wins_over_a_stopped_lane_and_a_resolved_request(
+        self,
+    ):
+        request = _request('N+1')
+        async with _lane_run(_returns) as run:
+            await asyncio.wait({run.task})
+            request.result.set_result('merged')
+            with _leaves_no_task_pending():
+                assert await run.until(
+                    lambda: True, label='N+1 awaiting verify', unresolved=(request,),
+                ) is None
+
+    @pytest.mark.parametrize('resolve', [_with_a_value, _with_an_exception, _by_cancelling])
+    @pytest.mark.asyncio
+    async def test_a_watched_request_resolved_first_fails_naming_it_and_its_outcome(
+        self, resolve: Callable[[asyncio.Future[Any]], Callable[[object], bool]],
+    ):
+        pending, resolved = _request('H'), _request('S')
+        is_its_outcome = resolve(resolved.result)
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RequestResolvedBeforeBarrier) as raised:
+                    await run.until(
+                        lambda: False, label='S awaiting verify',
+                        unresolved=(pending, resolved),
+                    )
+
+        assert raised.value.label == 'S awaiting verify'
+        assert raised.value.task_id == 'S'
+        assert is_its_outcome(raised.value.outcome)
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_request_resolved_while_waiting_fails_naming_it(self):
+        request = _request('N+1')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                waiting = asyncio.create_task(
+                    run.until(
+                        lambda: False, label='N+1 awaiting verify', unresolved=(request,),
+                    ),
+                )
+                await asyncio.sleep(0)
+                assert not waiting.done()
+
+                request.result.set_result('merged')
+                with pytest.raises(RequestResolvedBeforeBarrier) as raised:
+                    await waiting
+
+        assert raised.value.task_id == 'N+1'
+        assert raised.value.outcome == 'merged'
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_returns_first_fails_naming_the_condition(self):
+        async with _lane_run(_returns) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(LaneStoppedBeforeBarrier) as raised:
+                    await run.until(
+                        lambda: False, label='N+1 awaiting verify',
+                        unresolved=(_request('N+1'),),
+                    )
+
+        assert raised.value.label == 'N+1 awaiting verify'
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
+        async with _lane_run(_raises_boom) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RuntimeError, match='boom'):
+                    await run.until(lambda: False, label='N+1 awaiting verify')
+
+    @virtual_clock_test
+    async def test_no_loop_clock_deadline_ends_the_wait(self):
+        """No loop-clock deadline armed by ``until`` fires before the condition holds."""
+        state = {'holds': False}
+        request = _request('N+1')
+        asyncio.get_running_loop().call_later(
+            _HELD_PAST_OUTCOMES_DEADLINE_LOOP_SECS, state.__setitem__, 'holds', True,
+        )
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                assert await run.until(
+                    lambda: state['holds'], label='N+1 awaiting verify',
+                    unresolved=(request,),
+                ) is None
 
 
 class TestLaneRunOutcome:
