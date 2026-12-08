@@ -141,8 +141,8 @@ async def overflowed_queue(
         AsyncMock(), dead_letter_path=dead_letter_path, journal_path=journal_path, maxsize=1,
     )
     try:
-        assert queue.enqueue(accepted) is True
-        assert queue.enqueue(overflowed) is False
+        assert await queue.enqueue(accepted) is True
+        assert await queue.enqueue(overflowed) is False
         yield queue
     finally:
         await queue.close()
