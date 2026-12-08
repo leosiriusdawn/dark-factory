@@ -1,4 +1,4 @@
-"""The shared tree pass with its files shared out across a few worker interpreters.
+"""The shared tree pass with its files shared out across up to ``WORKER_PROCESSES`` worker interpreters.
 
 The parent lists every analysis's files once (``_tree_scan.py::list_files``),
 partitions the union by file size, and hands each worker the paths it is to
@@ -54,9 +54,9 @@ __all__ = [
     'tree_pass_for',
 ]
 
-#: At most this many workers, whatever the host: the suite already runs under
-#: several xdist workers on a shared, oversubscribed host.
-WORKER_PROCESSES = 4
+#: Never more workers than usable CPUs or files, and at most this many: beyond
+#: it each worker's start-up and guard-module imports cost about as much as its share.
+WORKER_PROCESSES = 16
 
 _OUTPUT_TAIL_CHARS = 4000
 

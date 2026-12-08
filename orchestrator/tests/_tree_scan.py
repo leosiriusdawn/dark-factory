@@ -5,8 +5,9 @@ A guard module declares its :class:`TreeAnalysis` objects in a module-level
 ``TREE_ANALYSES`` and takes the session ``tree_pass`` fixture
 (``conftest.py::tree_pass``).  The fixture discovers every analysis requested by
 the collected items and runs them all in one pass, its files shared out across
-a few worker processes (``_tree_pass_workers.py``); :meth:`TreePass.run` is the
-same pass in this process.  Either way each file is read and parsed at most
+worker processes, never more than usable CPUs (``_tree_pass_workers.py``);
+:meth:`TreePass.run` is the same pass in this process.  Either way each file
+is read and parsed at most
 once, lazily, by one process, handed to every interested extractor, and
 dropped before the next, so at most one tree is ever live per process.
 Extractors return immutable, AST-free facts; anything else is recorded as a
