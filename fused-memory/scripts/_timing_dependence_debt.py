@@ -62,7 +62,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/_verify_boundary_harness.py': 7,
     'orchestrator/tests/test_file_mutex.py': 7,
     'orchestrator/tests/test_harness_cancel_workflow.py': 7,
-    'orchestrator/tests/test_harness_verify_scope_reaper.py': 7,
+    'orchestrator/tests/test_harness_verify_scope_reaper.py': 5,
     'orchestrator/tests/test_mark_blocked_outcome_scoping.py': 7,
     'orchestrator/tests/test_merge_lane_lookahead_hold.py': 7,
     'orchestrator/tests/test_reify_multi_account.py': 7,
