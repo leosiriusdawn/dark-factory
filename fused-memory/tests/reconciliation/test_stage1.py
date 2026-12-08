@@ -89,6 +89,7 @@ from fused_memory.services.live_workflow_detector import WorkflowLiveness
 # Add a new shared consolidator fixture there, not here.
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 from reconciliation.harness_fixtures import make_harness, make_harness_config
+from reconciliation.stage_builders import assemble, run_stage
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -106,7 +107,8 @@ class TestStage1PayloadThreadsProjectRootLegacy:
         stage = make_consolidator(project_root='/home/leo/src/test_proj')
         watermark = Watermark(project_id='test_project')
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=watermark, prior_reports=[]
         )
 
@@ -141,7 +143,8 @@ class TestStage1PayloadThreadsProjectRootAssembled:
         )
 
         watermark = Watermark(project_id='test_project')
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=watermark, prior_reports=[]
         )
 
@@ -195,7 +198,8 @@ class TestStage1RemediationPayloadIncludesProjectRootDirective:
         stage.remediation_findings = []
         watermark = Watermark(project_id='test_project')
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=watermark, prior_reports=[]
         )
 
@@ -285,7 +289,8 @@ class TestMemoryConsolidatorDeterministicCycleSummaryWrite:
 
         watermark = Watermark(project_id='test_project')
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=self._base_report())):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[], watermark=watermark, prior_reports=[], run_id=run_id,
             )
 
@@ -359,7 +364,7 @@ class TestMemoryConsolidatorDeterministicCycleSummaryWrite:
         stage = make_consolidator(project_root='/tmp/reify')
         watermark = Watermark(project_id='test_project')
 
-        payload = await stage.assemble_payload([], watermark, [])
+        payload = await assemble(stage, [], watermark, [])
 
         for forbidden in ('### Per-Cycle Summary Nonce', 'summary_nonce', 'retry_nonce'):
             assert forbidden not in payload, (
@@ -1016,7 +1021,8 @@ class TestMemoryConsolidatorRunWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1084,7 +1090,8 @@ class TestMemoryConsolidatorRunWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[event_high_id, event_low_id],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1144,7 +1151,8 @@ class TestMemoryConsolidatorRunWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1207,7 +1215,8 @@ class TestMemoryConsolidatorRunWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1257,7 +1266,8 @@ class TestMemoryConsolidatorRunWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1314,7 +1324,8 @@ class TestMemoryConsolidatorRunWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1370,7 +1381,8 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1416,7 +1428,8 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await stage.run(
+            await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1449,7 +1462,8 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1504,7 +1518,8 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1546,7 +1561,8 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await stage.run(
+            await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1579,7 +1595,8 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1629,7 +1646,8 @@ class TestMemoryConsolidatorIndexHealthWiring:
                 new=dedup_mock,
             ),
         ):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1682,7 +1700,8 @@ class TestMemoryConsolidatorIndexHealthWiring:
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await stage.run(
+            await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1730,7 +1749,8 @@ class TestMemoryConsolidatorIndexHealthWiring:
             ),
             caplog.at_level(logging.WARNING),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1804,7 +1824,8 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1840,7 +1861,8 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -1885,7 +1907,8 @@ class TestStage1PayloadTaskCountCensus:
         stage = self._make_stage_with_census()
         watermark = Watermark(project_id='test_project')
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=watermark, prior_reports=[]
         )
 
@@ -1911,7 +1934,8 @@ class TestStage1PayloadTaskCountCensus:
         stage.assembled_payload = AssembledPayload(events=[], context_items={})
         watermark = Watermark(project_id='test_project')
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=watermark, prior_reports=[]
         )
 
@@ -1935,7 +1959,8 @@ class TestStage1PayloadTaskCountCensus:
         # task_count_verification defaults to None — don't set it
         watermark = Watermark(project_id='test_project')
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=watermark, prior_reports=[]
         )
 
@@ -2013,7 +2038,8 @@ class TestStaleCountSnapshotCorrectionWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -2072,7 +2098,7 @@ class TestConsolidatorFetchDegradedSources:
         watermark = Watermark(project_id='test_project')
 
         with caplog.at_level(logging.WARNING, logger='fused_memory'):
-            await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+            await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         # Must emit a WARNING for the episodes fetch failure, with the specific event key
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -2108,7 +2134,7 @@ class TestConsolidatorFetchDegradedSources:
         stage.memory.list_memories = AsyncMock(side_effect=RuntimeError('mem0 down'))
         watermark = Watermark(project_id='test_project')
 
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         degraded = getattr(stage, '_fetch_degraded_sources', None)
         assert degraded is not None, (
@@ -2132,7 +2158,7 @@ class TestConsolidatorFetchDegradedSources:
         watermark = Watermark(project_id='test_project')
 
         with caplog.at_level(logging.WARNING, logger='fused_memory'):
-            await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+            await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         # Must emit a WARNING for the status fetch failure, with the specific event key
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -2162,7 +2188,7 @@ class TestConsolidatorFetchDegradedSources:
         stage = make_consolidator()
         watermark = Watermark(project_id='test_project')
 
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         degraded = getattr(stage, '_fetch_degraded_sources', None)
         assert degraded is not None, (
@@ -2189,7 +2215,7 @@ class TestConsolidatorFetchDegradedSources:
         watermark = Watermark(project_id='test_project')
 
         with caplog.at_level(logging.WARNING, logger='fused_memory'):
-            await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+            await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         # Must emit a WARNING for the status fetch failure, with the specific event key
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
@@ -2227,7 +2253,7 @@ class TestConsolidatorFetchDegradedSources:
 
         # Call 1: get_status raises → 'status' should be tracked
         stage.memory.get_status = AsyncMock(side_effect=RuntimeError('status backend down'))
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
         degraded_after_call1 = getattr(stage, '_fetch_degraded_sources', None)
         assert degraded_after_call1 is not None, (
             '_fetch_degraded_sources attribute does not exist on MemoryConsolidator.'
@@ -2239,7 +2265,7 @@ class TestConsolidatorFetchDegradedSources:
 
         # Call 2: get_status succeeds → _fetch_degraded_sources must be reset to []
         stage.memory.get_status = AsyncMock(return_value={})
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
         degraded_after_call2 = getattr(stage, '_fetch_degraded_sources', None)
         assert degraded_after_call2 == [], (
             f"Call 2 (clean): expected _fetch_degraded_sources == [], got: {degraded_after_call2!r}. "
@@ -2276,7 +2302,7 @@ class TestConsolidatorRunFetchDegradedStat:
         # Pre-populate _fetch_degraded_sources by calling assemble_payload directly first.
         # Then test the run() wiring via the BaseStage.run mock approach.
         watermark = Watermark(project_id='test_project')
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         # Now run() should copy _fetch_degraded_sources to report.stats
         base_report = StageReport(
@@ -2288,7 +2314,8 @@ class TestConsolidatorRunFetchDegradedStat:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=watermark,
                 prior_reports=[],
@@ -2312,7 +2339,7 @@ class TestConsolidatorRunFetchDegradedStat:
 
         watermark = Watermark(project_id='test_project')
         # Clean fetch — no exceptions
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -2323,7 +2350,8 @@ class TestConsolidatorRunFetchDegradedStat:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=watermark,
                 prior_reports=[],
@@ -2351,7 +2379,7 @@ class TestConsolidatorRunFetchDegradedStat:
         watermark = Watermark(project_id='test_project')
         # Pre-populate _fetch_degraded_sources by calling assemble_payload directly.
         # This exercises _format_assembled_payload (the assembled path).
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         # Now run() should copy _fetch_degraded_sources to report.stats
         base_report = StageReport(
@@ -2363,7 +2391,8 @@ class TestConsolidatorRunFetchDegradedStat:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=watermark,
                 prior_reports=[],
@@ -2413,7 +2442,7 @@ class TestAFailedContextFetchIsUnknownToStage1:
             events=[self._event()], context_items={}, context_fetch_failures=failures,
         )
         watermark = Watermark(project_id='test_project')
-        text = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        text = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
         base_report = StageReport(
             stage=StageId.memory_consolidator,
             started_at=datetime.now(UTC),
@@ -2422,7 +2451,8 @@ class TestAFailedContextFetchIsUnknownToStage1:
             stats={},
         )
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[], watermark=watermark, prior_reports=[], run_id='run-ctx-fetch',
             )
         return text, report
@@ -2535,7 +2565,7 @@ class TestStage1PayloadLiveWorkflowSignalsSection:
         stage.filtered_task_tree = self._make_tree([live_task, other_task])
         watermark = Watermark(project_id='test_project')
 
-        payload = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### Live-Workflow Signals' in payload, (
             f"Expected '### Live-Workflow Signals' section in payload; "
@@ -2570,7 +2600,7 @@ class TestStage1PayloadLiveWorkflowSignalsSection:
         )
         watermark = Watermark(project_id='test_project')
 
-        payload = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### Live-Workflow Signals' not in payload, (
             f"Expected '### Live-Workflow Signals' absent when no task is live; "
@@ -2605,7 +2635,7 @@ class TestStage1PayloadLiveWorkflowSignalsSection:
         assert stage.filtered_task_tree is None
         watermark = Watermark(project_id='test_project')
 
-        payload = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### Live-Workflow Signals' not in payload, (
             f"Expected '### Live-Workflow Signals' absent when filtered_task_tree is None; "
@@ -2742,7 +2772,7 @@ class TestStage1RemediationPayloadLiveWorkflowSection:
         stage.filtered_task_tree = self._make_tree([live_task, other_task])
         watermark = Watermark(project_id='test_project')
 
-        payload = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### Live-Workflow Signals' in payload, (
             f"Expected '### Live-Workflow Signals' section in remediation payload; "
@@ -2778,7 +2808,7 @@ class TestStage1RemediationPayloadLiveWorkflowSection:
         )
         watermark = Watermark(project_id='test_project')
 
-        payload = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### Live-Workflow Signals' not in payload, (
             f"Expected '### Live-Workflow Signals' absent when no task is live in remediation "
@@ -2810,7 +2840,7 @@ class TestStage1RemediationPayloadLiveWorkflowSection:
         assert stage.filtered_task_tree is None
         watermark = Watermark(project_id='test_project')
 
-        payload = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### Live-Workflow Signals' not in payload, (
             f"Expected '### Live-Workflow Signals' absent when filtered_task_tree is None in "
@@ -2871,7 +2901,8 @@ class TestDegenerateTaskNodeSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -2936,7 +2967,8 @@ class TestDegenerateTaskNodeSweepGuards:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -2971,7 +3003,8 @@ class TestDegenerateTaskNodeSweepGuards:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3022,7 +3055,8 @@ class TestDegenerateTaskNodeSweepGuards:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3092,7 +3126,8 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3166,7 +3201,8 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
             stats={},
         )
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3278,7 +3314,8 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3362,7 +3399,8 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3447,7 +3485,8 @@ class TestStalePriorityOverrideEdgeSweepWiring:
                 new=AsyncMock(return_value={'999': {'ttl_until': None}}),
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3514,7 +3553,8 @@ class TestStalePriorityOverrideEdgeSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3585,7 +3625,8 @@ class TestSweepEnumerationCompletenessWiring:
 
     async def _run(self, stage) -> StageReport:
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=self._base_report())):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3695,7 +3736,8 @@ class TestSweepEnumerationCompletenessWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3814,7 +3856,8 @@ class TestAlreadyTrackedSystemicPatternWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3871,7 +3914,8 @@ class TestAlreadyTrackedSystemicPatternWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -3924,7 +3968,8 @@ class TestDedupFlagsCrossProjectWiring:
                 new=dedup_mock,
             ),
         ):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4150,7 +4195,8 @@ class TestCrossProjectSuppressedFlagIsNotAcknowledged:
                 new=ack_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id=self.PROJECT_ID),
                 prior_reports=[],
@@ -4279,7 +4325,8 @@ class TestMemoryConsolidatorCitationVerificationWiring:
             ),
             _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4339,7 +4386,8 @@ class TestMemoryConsolidatorCitationVerificationWiring:
             ),
             _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4432,7 +4480,8 @@ class TestMemoryConsolidatorGateBacklogWiring:
                 new=AsyncMock(return_value=[]),
             ),
         ):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4661,7 +4710,8 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4729,7 +4779,8 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            await stage.run(
+            await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4774,7 +4825,8 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4818,7 +4870,8 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4871,7 +4924,8 @@ class TestCuratorGateResolutionSweepWiring:
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -4953,7 +5007,8 @@ class TestCuratorGateResolutionSweepGuards:
                 new=sweep_mock,
             ),
         ):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -5173,7 +5228,8 @@ class TestStage1PhantomCitationRecurrenceRegression:
             ),
             _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
         ):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -5314,7 +5370,8 @@ class TestStyleOnlyAuthorshipFlagWiring:
                 new=AsyncMock(side_effect=_dedup),
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -5396,7 +5453,8 @@ class TestStyleOnlyAuthorshipFlagWiring:
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -5484,7 +5542,8 @@ class TestAccountedClusterGrowthWiring:
                 new=dedup_mock,
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -5677,7 +5736,8 @@ class TestGateOwnedActionPhrasingWiring:
                 }),
             ),
         ):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -5883,7 +5943,8 @@ class TestGateOwnedActionPhrasingWiring:
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -6013,7 +6074,7 @@ async def _run_assembling_payload(stage: MemoryConsolidator, flags: list[dict]) 
     """Run Stage 1 with BaseStage.run doing what the real one does before the LLM."""
 
     async def assemble_then_report(self, events, watermark, prior_reports, run_id, **_kwargs):
-        await self.assemble_payload(events, watermark, prior_reports)
+        await assemble(self, events, watermark, prior_reports)
         return StageReport(
             stage=StageId.memory_consolidator,
             started_at=datetime.now(UTC),
@@ -6032,7 +6093,8 @@ async def _run_assembling_payload(stage: MemoryConsolidator, flags: list[dict]) 
             new=dedup_passthrough,
         ),
     ):
-        return await stage.run(
+        return await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='test_project'),
             prior_reports=[],
