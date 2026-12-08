@@ -672,20 +672,15 @@ def landing(scene: _Scene) -> _LandingScene:
 @pytest.mark.asyncio
 class TestFlushAfterLanding:
     @pytest.mark.defect(_RECOVERY_DEFECT)
-    async def test_a_queue_a_blocked_merge_left_is_filed_once_the_task_lands_elsewhere(
+    async def test_a_queue_written_from_a_pooled_lane_is_filed_once_the_task_lands(
         self, landing,
     ):
         suggestion = _located('src/a.py:18')
         landing.queue(suggestion, landing.scene.c1)
-        blocked = landing.scene.wf
-        blocked.artifacts = landing.lane_artifacts
-        blocked._run_merge_phase = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-        assert await blocked._merge_and_finalise(BRANCH) is WorkflowOutcome.BLOCKED
-        assert landing.queued() != []
         landing.scene.merge_to_main()
 
         wf, route = landing.never_run()
-        await wf.flush_review_suggestions_after_landing()
+        assert await wf.flush_review_suggestions_after_landing() is True
 
         assert _routed_once(route) == [suggestion]
         assert landing.queued() == []
