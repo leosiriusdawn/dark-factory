@@ -23,8 +23,9 @@ from itertools import zip_longest
 from pathlib import Path
 
 import pytest
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / "deploy" / "install_laptop_merge_verify_trim.sh"
 UNIT = "reify-merge-verify-trim"
