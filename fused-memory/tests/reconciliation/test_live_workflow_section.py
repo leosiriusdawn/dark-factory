@@ -25,7 +25,7 @@ import pytest
 from _fm_git_repos import _init_git_repo
 
 from fused_memory.models.reconciliation import Watermark
-from fused_memory.models.scope import ProjectRoot
+from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation import live_workflow_section as section_module
 from fused_memory.reconciliation.live_workflow_section import (
     LIVE_WORKFLOW_SECTION_HEADER,
@@ -37,11 +37,11 @@ from fused_memory.reconciliation.live_workflow_section import (
     build_live_workflow_snapshot,
     render_live_workflow_section,
 )
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.landed_on_main import LandingEvidence, LandingVerdict
 from fused_memory.services.live_workflow_detector import ClaimantLabel
-from reconciliation.stage_builders import assemble, mock_stage_deps
-from reconciliation.stage_fixtures import make_configured_task_knowledge_sync_stage
+from reconciliation.stage_builders import assemble, build_stage, mock_stage_deps
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -422,12 +422,14 @@ class TestLiveWorkflowSectionIsHonest:
     async def test_stage2_payload_delivers_the_honest_section(self, repo: Path) -> None:
         _hold_project_lock(repo)
         _pending_with_worktree(repo, 3254, when=datetime.now(UTC) - timedelta(hours=48))
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_stage_deps(),
+            scope=ProjectScope(ProjectId('dark_factory'), ProjectRoot(str(repo))),
+            filtered_task_tree=_tree([_unclaimed(3254)]),
         )
-        stage.filtered_task_tree = _tree([_unclaimed(3254)])
 
-        payload = await assemble(stage, [], Watermark(project_id='dark_factory'), [])
+        payload = await assemble(stage, [], Watermark(project_id='dark_factory'), [], run_id='test-run')
 
         _assert_rows_are_honest(_section_of(payload))
 
@@ -437,8 +439,10 @@ class TestLiveWorkflowSectionIsHonest:
 
         _hold_project_lock(repo)
         _pending_with_worktree(repo, 3254, when=datetime.now(UTC) - timedelta(hours=48))
-        stage = make_consolidator(project_root=str(repo))
-        stage.filtered_task_tree = _tree([_unclaimed(3254)])
+        stage = make_consolidator(
+            project_root=str(repo),
+            filtered_task_tree=_tree([_unclaimed(3254)]),
+        )
 
         payload = await assemble(
             stage,
@@ -524,13 +528,15 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
         _pending_with_worktree(repo, 6027, when=datetime.now(UTC) - timedelta(hours=48))
         read_at = datetime.now(UTC) - timedelta(minutes=20)
         task = _heartbeating(6027, heartbeat_at=read_at - timedelta(minutes=1))
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_stage_deps(),
+            scope=ProjectScope(ProjectId('dark_factory'), ProjectRoot(str(repo))),
+            filtered_task_tree=_tree([task]),
+            filtered_task_tree_fetched_at=read_at,
         )
-        stage.filtered_task_tree = _tree([task])
-        stage.filtered_task_tree_fetched_at = read_at
 
-        payload = await assemble(stage, [], Watermark(project_id='dark_factory'), [])
+        payload = await assemble(stage, [], Watermark(project_id='dark_factory'), [], run_id='test-run')
 
         assert LIVE_WORKFLOW_SECTION_HEADER in payload, (
             'the only row was dropped: its heartbeat was aged at render time, not at the tree read'
@@ -545,11 +551,13 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
 
         _pending_with_worktree(repo, 6027, when=datetime.now(UTC) - timedelta(hours=48))
         read_at = datetime.now(UTC) - timedelta(minutes=20)
-        stage = make_consolidator(project_root=str(repo))
-        stage.filtered_task_tree = _tree(
-            [_heartbeating(6027, heartbeat_at=read_at - timedelta(minutes=1))]
+        stage = make_consolidator(
+            project_root=str(repo),
+            filtered_task_tree=_tree(
+                [_heartbeating(6027, heartbeat_at=read_at - timedelta(minutes=1))]
+            ),
+            filtered_task_tree_fetched_at=read_at,
         )
-        stage.filtered_task_tree_fetched_at = read_at
 
         payload = await assemble(
             stage,
@@ -577,11 +585,13 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
         from reconciliation.consolidator_fixtures import make_consolidator
 
         _pending_with_worktree(repo, 6027, when=datetime.now(UTC) - timedelta(hours=48))
-        stage = make_consolidator(project_root=str(repo))
-        stage.filtered_task_tree = _tree(
-            [_heartbeating(6027, heartbeat_at=datetime.now(UTC) - timedelta(minutes=21))]
+        stage = make_consolidator(
+            project_root=str(repo),
+            filtered_task_tree=_tree(
+                [_heartbeating(6027, heartbeat_at=datetime.now(UTC) - timedelta(minutes=21))]
+            ),
+            filtered_task_tree_fetched_at=read_instant,
         )
-        stage.filtered_task_tree_fetched_at = read_instant
 
         with caplog.at_level(logging.WARNING):
             payload = await assemble(
@@ -677,23 +687,24 @@ class TestTheWorktreeAgeThresholdIsConfigurable:
 
     @staticmethod
     def _stage2(repo: Path, task: dict):
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_stage_deps(),
+            scope=ProjectScope(ProjectId('dark_factory'), ProjectRoot(str(repo))),
+            filtered_task_tree=_tree([task]),
         )
-        stage.filtered_task_tree = _tree([task])
         return stage
 
     @staticmethod
     def _stage1(repo: Path, task: dict):
         from reconciliation.consolidator_fixtures import make_consolidator
 
-        stage = make_consolidator(project_root=str(repo))
-        stage.filtered_task_tree = _tree([task])
+        stage = make_consolidator(project_root=str(repo), filtered_task_tree=_tree([task]))
         return stage
 
     @staticmethod
     async def _stage2_payload(stage) -> str:
-        return await assemble(stage, [], Watermark(project_id='dark_factory'), [])
+        return await assemble(stage, [], Watermark(project_id='dark_factory'), [], run_id='test-run')
 
     @staticmethod
     async def _stage1_payload(stage) -> str:
@@ -775,8 +786,10 @@ class TestAStaleWorktreeReadsAsStale:
 
         _hold_project_lock(repo)
         _pending_with_worktree(repo, self._TASK_ID, when=datetime.now(UTC) - timedelta(days=30))
-        stage = make_consolidator(project_root=str(repo))
-        stage.filtered_task_tree = _tree([_unclaimed(self._TASK_ID)])
+        stage = make_consolidator(
+            project_root=str(repo),
+            filtered_task_tree=_tree([_unclaimed(self._TASK_ID)]),
+        )
 
         payload = await assemble(
             stage,

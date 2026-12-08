@@ -33,9 +33,8 @@ from _tool_surface_classification import assert_tool_surface_classified
 from df_pytest_child_env import workspace_child_env
 from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
-from reconciliation.stage_builders import assemble, build_stage, run_stage
+from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
 from reconciliation.stage_builders import mock_stage_deps as _mock_stage_deps
-from reconciliation.stage_fixtures import make_configured_task_knowledge_sync_stage
 from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
@@ -1052,7 +1051,7 @@ class TestMcpConfig:
         assert 'escalation' not in config['mcpServers']
 
     def test_mcp_config_with_escalation_url(self, stage):
-        stage._escalation_url = 'http://127.0.0.1:8103/mcp'
+        set_stage_inputs(stage, escalation_url='http://127.0.0.1:8103/mcp')
         config = stage._build_mcp_config()
         assert 'escalation' in config['mcpServers']
         assert config['mcpServers']['escalation']['url'] == 'http://127.0.0.1:8103/mcp'
@@ -1277,10 +1276,10 @@ class TestTaskKnowledgeSyncPayload:
     @pytest.mark.asyncio
     async def test_get_tasks_uses_project_root_not_project_id(self, mock_deps, watermark):
         """assemble_payload() must pass self.project_root (not self.project_id) to get_tasks."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        await assemble(stage, [], watermark, [])
+        await assemble(stage, [], watermark, [], run_id='test-run')
 
         mock_deps['taskmaster'].get_tasks.assert_called_once_with(
             project_root='/home/leo/src/reify'
@@ -1289,10 +1288,10 @@ class TestTaskKnowledgeSyncPayload:
     @pytest.mark.asyncio
     async def test_payload_uses_dynamic_project_root_in_instructions(self, mock_deps, watermark):
         """assemble_payload() instruction text must use self.project_root, not hardcoded path."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert 'project_root="/home/leo/src/reify"' in payload
         assert 'project_root="/home/leo/src/dark-factory"' not in payload
@@ -1300,21 +1299,21 @@ class TestTaskKnowledgeSyncPayload:
     @pytest.mark.asyncio
     async def test_payload_dark_factory_project_still_works(self, mock_deps, watermark):
         """When project_root IS dark-factory, payload still contains the correct path."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='dark_factory', project_root='/home/leo/src/dark-factory')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('dark_factory', '/home/leo/src/dark-factory'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         wm = Watermark(project_id='dark_factory')
 
-        payload = await assemble(stage, [], wm, [])
+        payload = await assemble(stage, [], wm, [], run_id='test-run')
 
         assert 'project_root="/home/leo/src/dark-factory"' in payload
 
     @pytest.mark.asyncio
     async def test_payload_contains_project_id_for_memory_tools(self, mock_deps, watermark):
         """assemble_payload() instruction text still uses self.project_id for fused-memory calls."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # The project_id should appear in the memory tools instruction (line 98)
         assert 'project_id="reify"' in payload
@@ -1344,9 +1343,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
     async def test_audit_section_windows_done_tasks_by_boundary(self, mock_deps, tmp_path):
         """Done tasks at/after the boundary are audited; a pre-boundary done task is excluded."""
         boundary = datetime(2026, 7, 14, 12, 0, 0, tzinfo=UTC)
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='p', project_root=str(tmp_path)
-        )
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 # done AFTER the boundary → audited
@@ -1364,7 +1361,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
         }
 
         wm = Watermark(project_id='p', last_task_change_timestamp=boundary)
-        payload = await assemble(stage, [], wm, [])
+        payload = await assemble(stage, [], wm, [], run_id='test-run')
 
         assert '### Done-Task Completion-Memory Audit' in payload, (
             'the since-boundary done-task completion-memory audit header must be rendered'
@@ -1389,9 +1386,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
         """
         previous_run_started = datetime(2026, 7, 14, 12, 0, 0, tzinfo=UTC)
         previous_run_completed = datetime(2026, 7, 14, 12, 30, 0, tzinfo=UTC)
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='p', project_root=str(tmp_path)
-        )
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 {'id': 8811, 'status': 'done', 'title': 'Done mid-previous-run',
@@ -1408,7 +1403,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
             last_task_change_timestamp=previous_run_started,
             last_full_run_completed=previous_run_completed,
         )
-        payload = await assemble(stage, [], wm, [])
+        payload = await assemble(stage, [], wm, [], run_id='test-run')
 
         section = _extract_section(payload, '### Done-Task Completion-Memory Audit')
         assert '[8811]' in section
@@ -1432,9 +1427,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
         no-silent-caps safety branch — the overflow note + WARNING log are its
         most safety-critical lines.
         """
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='p', project_root=str(tmp_path)
-        )
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         cap = stage.MAX_DONE_AUDIT_RENDERED
         overflow = 5
         total = cap + overflow
@@ -1456,7 +1449,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': tasks}
 
         wm = Watermark(project_id='p', last_task_change_timestamp=boundary)
-        payload = await assemble(stage, [], wm, [])
+        payload = await assemble(stage, [], wm, [], run_id='test-run')
 
         section = _extract_section(payload, '### Done-Task Completion-Memory Audit')
         # Header still reports the TRUE since-boundary total, not the clipped count.
@@ -1495,10 +1488,12 @@ class TestTaskKnowledgeSyncDoneAuditSection:
         general sync, so the potentially large audit must not be emitted there.
         """
         boundary = datetime(2026, 7, 14, 12, 0, 0, tzinfo=UTC)
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='p', project_root=str(tmp_path)
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('p', str(tmp_path)),
+            remediation_mode=True,
         )
-        stage.remediation_mode = True
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 {'id': 8801, 'status': 'done', 'title': 'After A',
@@ -1507,7 +1502,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
         }
 
         wm = Watermark(project_id='p', last_task_change_timestamp=boundary)
-        payload = await assemble(stage, [], wm, [])
+        payload = await assemble(stage, [], wm, [], run_id='test-run')
 
         assert '### Done-Task Completion-Memory Audit' not in payload, (
             'the done-task audit section must be suppressed in remediation_mode '
@@ -1544,9 +1539,7 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
         }
 
     def _stage(self, mock_deps, tmp_path):
-        return make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='p', project_root=str(tmp_path)
-        )
+        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
 
     @pytest.mark.asyncio
     async def test_gate_audit_enumerates_gate_task_evicted_from_proactive_sample(
@@ -1558,7 +1551,7 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
         ]
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': [*in_progress, self._gate()]}
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         gate_ref = f'[{self._GATE_ID}]'
         assert gate_ref not in _extract_section(payload, '### Proactive Task Sample'), (
@@ -1575,27 +1568,27 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
             'tasks': [{'id': 1, 'status': 'pending', 'title': 'Ordinary'}],
         }
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         assert f'{BLOCKED_GATE_AUDIT_HEADER} (0 gate task(s) awaiting review)' in payload
 
     @pytest.mark.asyncio
     async def test_gate_audit_section_absent_in_remediation_mode(self, mock_deps, tmp_path):
         stage = self._stage(mock_deps, tmp_path)
-        stage.remediation_mode = True
+        set_stage_inputs(stage, remediation_mode=True)
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': [self._gate()]}
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         assert BLOCKED_GATE_AUDIT_HEADER not in payload
 
     @pytest.mark.asyncio
     async def test_gate_audit_reads_harness_injected_tree(self, mock_deps, tmp_path):
         stage = self._stage(mock_deps, tmp_path)
-        stage.filtered_task_tree = filter_task_tree({'tasks': [self._gate()]})
+        set_stage_inputs(stage, filtered_task_tree=filter_task_tree({'tasks': [self._gate()]}))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         assert f'[{self._GATE_ID}]' in _extract_section(payload, BLOCKED_GATE_AUDIT_HEADER)
 
@@ -1615,36 +1608,44 @@ class TestTaskKnowledgeSyncKnownProjectsSection:
     async def test_section_omitted_when_only_one_project_known(self, mock_deps, watermark):
         """A single-project deployment doesn't have a cross-project dimension —
         the section would only add noise."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
-        stage.known_projects = {'reify': '/home/leo/src/reify'}
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('reify', '/home/leo/src/reify'),
+            known_projects={'reify': '/home/leo/src/reify'},
+        )
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         assert '### Known Projects' not in payload
 
     @pytest.mark.asyncio
     async def test_section_omitted_when_no_known_projects(self, mock_deps, watermark):
         """Default empty known_projects (harness hasn't set it) → no section."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         # known_projects unset → empty dict from BaseStage default
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         assert '### Known Projects' not in payload
 
     @pytest.mark.asyncio
     async def test_section_rendered_when_multiple_projects_known(
         self, mock_deps, watermark,
     ):
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
-        stage.known_projects = {
-            'reify': '/home/leo/src/reify',
-            'dark_factory': '/home/leo/src/dark-factory',
-            'autopilot_video': '/home/leo/src/autopilot-video',
-        }
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('reify', '/home/leo/src/reify'),
+            known_projects={
+                'reify': '/home/leo/src/reify',
+                'dark_factory': '/home/leo/src/dark-factory',
+                'autopilot_video': '/home/leo/src/autopilot-video',
+            },
+        )
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         assert '### Known Projects (for cross-project routing)' in payload
         assert 'reify' in payload
         assert '/home/leo/src/reify' in payload
@@ -1654,14 +1655,18 @@ class TestTaskKnowledgeSyncKnownProjectsSection:
 
     @pytest.mark.asyncio
     async def test_section_marks_current_project(self, mock_deps, watermark):
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
-        stage.known_projects = {
-            'reify': '/home/leo/src/reify',
-            'dark_factory': '/home/leo/src/dark-factory',
-        }
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('reify', '/home/leo/src/reify'),
+            known_projects={
+                'reify': '/home/leo/src/reify',
+                'dark_factory': '/home/leo/src/dark-factory',
+            },
+        )
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         # The current project's row carries the "(current)" marker; others don't.
         lines = [
             line for line in payload.splitlines()
@@ -1680,14 +1685,18 @@ class TestTaskKnowledgeSyncKnownProjectsSection:
     async def test_payload_instructs_cross_project_routing(self, mock_deps, watermark):
         """The trailing project_root line points the LLM at "Known Projects"
         for cross-project routing."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
-        stage.known_projects = {
-            'reify': '/home/leo/src/reify',
-            'dark_factory': '/home/leo/src/dark-factory',
-        }
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('reify', '/home/leo/src/reify'),
+            known_projects={
+                'reify': '/home/leo/src/reify',
+                'dark_factory': '/home/leo/src/dark-factory',
+            },
+        )
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         assert 'tasks scoped to this project' in payload
         assert 'For cross-project routing see "Known Projects"' in payload
 
@@ -1710,7 +1719,7 @@ class TestDoneProvenanceSection:
     async def test_commit_provenance_renders_file_list(self, mock_deps, tmp_path):
         """Task with commit provenance → git show file list injected."""
         sha = init_ab_commit_repo(tmp_path)
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='p', project_root=str(tmp_path))
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [{
                 'id': 7, 'status': 'done', 'title': 'Ship A+B',
@@ -1718,7 +1727,7 @@ class TestDoneProvenanceSection:
             }],
         }
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         assert '### Done-task Provenance' in payload
         assert f'commit: {sha}' in payload
@@ -1728,7 +1737,7 @@ class TestDoneProvenanceSection:
     @pytest.mark.asyncio
     async def test_note_only_provenance_renders_note_verbatim(self, mock_deps, tmp_path):
         """Note-only provenance → quoted verbatim, no git call."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='p', project_root=str(tmp_path))
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [{
                 'id': 9, 'status': 'done', 'title': 'Covered by sibling',
@@ -1738,7 +1747,7 @@ class TestDoneProvenanceSection:
             }],
         }
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         assert '### Done-task Provenance' in payload
         assert 'note: implementation landed under task 7' in payload
@@ -1747,12 +1756,12 @@ class TestDoneProvenanceSection:
     @pytest.mark.asyncio
     async def test_missing_provenance_marked_legacy(self, mock_deps, tmp_path):
         """Done task without metadata.done_provenance → 'provenance: unknown (legacy)'."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='p', project_root=str(tmp_path))
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [{'id': 11, 'status': 'done', 'title': 'Legacy'}],
         }
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         section = _extract_section(payload, '### Done-task Provenance')
         assert 'provenance: unknown (legacy)' in section
@@ -1760,12 +1769,12 @@ class TestDoneProvenanceSection:
     @pytest.mark.asyncio
     async def test_no_done_tasks_omits_section(self, mock_deps, tmp_path):
         """Empty done_tasks → provenance section is not injected."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='p', project_root=str(tmp_path))
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [{'id': 1, 'status': 'pending', 'title': 'WIP'}],
         }
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         assert '### Done-task Provenance' not in payload
 
@@ -1773,7 +1782,7 @@ class TestDoneProvenanceSection:
     async def test_invalid_commit_gracefully_omits_file_list(self, mock_deps, tmp_path):
         """Unresolvable commit → section header emitted, no file list, no exception."""
         init_ab_commit_repo(tmp_path)
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='p', project_root=str(tmp_path))
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         bad = 'deadbeef' * 5  # 40 chars but not a real SHA
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [{
@@ -1782,7 +1791,7 @@ class TestDoneProvenanceSection:
             }],
         }
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         section = _extract_section(payload, '### Done-task Provenance')
         assert f'commit: {bad}' in section
@@ -1960,7 +1969,7 @@ class TestDoneProvenanceSection:
         `commit: <sha>` with no `files:` entries at all for a clean merge.
         """
         shas = init_merge_history_repo(tmp_path)
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='p', project_root=str(tmp_path))
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [{
                 'id': 13, 'status': 'done', 'title': 'Ship feature via merge',
@@ -1968,7 +1977,7 @@ class TestDoneProvenanceSection:
             }],
         }
 
-        payload = await assemble(stage, [], Watermark(project_id='p'), [])
+        payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
 
         assert '### Done-task Provenance' in payload
         assert f'commit: {shas["merge"]}' in payload
@@ -2755,7 +2764,7 @@ class TestProactiveSampling:
     async def test_proactive_sample_section_present_in_payload(self, mock_deps, watermark):
         """assemble_payload with active tasks and 0 flagged items produces payload
         containing '### Proactive Task Sample' section header."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 self._make_task(1, 'in-progress'),
@@ -2764,7 +2773,7 @@ class TestProactiveSampling:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Proactive Task Sample' in payload
 
@@ -2822,8 +2831,12 @@ class TestProactiveSampling:
     @pytest.mark.asyncio
     async def test_proactive_sample_skipped_in_remediation_mode(self, mock_deps, watermark):
         """When stage.remediation_mode=True, payload does NOT contain '### Proactive Task Sample'."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.remediation_mode = True
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            remediation_mode=True,
+        )
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 self._make_task(1, 'in-progress'),
@@ -2831,7 +2844,7 @@ class TestProactiveSampling:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Proactive Task Sample' not in payload
 
@@ -2898,11 +2911,9 @@ class TestProactiveSampling:
     @pytest.mark.asyncio
     async def test_stage2_payload_points_cancels_at_get_cancel_children(self, mock_deps, watermark):
         """The Stage 2 user payload's cancel instruction names the read tool, not a bare cancel."""
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
-        )
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert GET_CANCEL_CHILDREN_TOOL in payload
         assert "set_task_status('cancelled')" not in payload
@@ -2982,10 +2993,10 @@ class TestProactiveSampling:
     @pytest.mark.asyncio
     async def test_proactive_sample_empty_task_tree(self, mock_deps, watermark):
         """When taskmaster returns 0 tasks, proactive sample section shows 'No tasks.'."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Proactive Task Sample' in payload
         # Section should contain 'No tasks.' for empty list
@@ -2998,14 +3009,14 @@ class TestProactiveSampling:
     # --- Step 10: 'Your Task' section includes proactive step ---
 
     async def _payload_with_active_tasks(self, mock_deps, watermark) -> str:
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 self._make_task(1, 'in-progress'),
                 self._make_task(2, 'blocked'),
             ]
         }
-        return await assemble(stage, [], watermark, [])
+        return await assemble(stage, [], watermark, [], run_id='test-run')
 
     @pytest.mark.asyncio
     async def test_payload_your_task_includes_proactive_step(self, mock_deps, watermark):
@@ -3501,11 +3512,7 @@ class TestStage2NoTaskIdCeiling:
         and aborting every Stage 2 cycle silently.
         """
         watermark = Watermark(project_id='autopilot_video')
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps,
-            project_id='autopilot_video',
-            project_root='/home/leo/src/autopilot-video',
-        )
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('autopilot_video', '/home/leo/src/autopilot-video'))
         # Synthetic tree with task IDs that exceed the old 606 ceiling
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
@@ -3516,7 +3523,7 @@ class TestStage2NoTaskIdCeiling:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # assemble_payload must complete without aborting and include the
         # high-ID tasks in the rendered output.  Tasks 607 and 608 are
@@ -3562,8 +3569,7 @@ class TestTierConfig:
         )
         assert stage.episode_limit is None
         assert stage.memory_limit is None
-        stage.episode_limit = 125
-        stage.memory_limit = 250
+        set_stage_inputs(stage, episode_limit=125, memory_limit=250)
         assert stage.episode_limit == 125
         assert stage.memory_limit == 250
 
@@ -3589,11 +3595,14 @@ class TestTierConfig:
         memory_mock.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
         stage = build_stage(
             MemoryConsolidator,
-            memory_service=memory_mock, taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
+            memory_service=memory_mock,
+            taskmaster=AsyncMock(),
+            journal=AsyncMock(),
+            config=config,
             scope=_scope('test_project', '/tmp/test'),
+            episode_limit=125,
+            memory_limit=250,
         )
-        stage.episode_limit = 125
-        stage.memory_limit = 250
         watermark = Watermark(project_id='test_project')
         # Should not raise
         result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
@@ -3605,11 +3614,14 @@ class TestTierConfig:
         config = ReconciliationConfig()
         stage = build_stage(
             MemoryConsolidator,
-            memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
+            memory_service=AsyncMock(),
+            taskmaster=AsyncMock(),
+            journal=AsyncMock(),
+            config=config,
             scope=_scope('test_project', '/tmp/test'),
+            remediation_findings=[{'description': 'test finding'}],
         )
         # Set remediation findings but leave limits as None
-        stage.remediation_findings = [{'description': 'test finding'}]
         watermark = Watermark(project_id='test_project')
         with pytest.raises(ValueError, match='episode_limit and memory_limit must be explicitly set'):
             await assemble(stage, events=[], watermark=watermark, prior_reports=[])
@@ -3703,13 +3715,12 @@ class TestStagePayloadProjectIdGuideline:
         )
 
         if extra_setup == 'limits':
-            stage.episode_limit = 125
-            stage.memory_limit = 250
+            set_stage_inputs(stage, episode_limit=125, memory_limit=250)
         elif extra_setup == 'taskmaster':
-            stage._current_run_id = 'test-run'
             mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], Watermark(project_id=project_id), [])
+        run_id = 'test-run' if extra_setup == 'taskmaster' else None
+        payload = await assemble(stage, [], Watermark(project_id=project_id), [], run_id=run_id)
 
         assert PROJECT_ID_GUIDELINE.format(project_id=project_id) in payload
         assert PROJECT_ID_GUIDELINE in stage.get_system_prompt()
@@ -3719,11 +3730,11 @@ class TestStagePayloadProjectIdGuideline:
         self, mock_deps_for_stage
     ):
         """Stage 2 payload additionally includes the project_root= instruction."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps_for_stage, project_id='test_proj', project_root='/home/leo/src/test_proj')
+        stage = build_stage(TaskKnowledgeSync, mock_deps_for_stage, scope=_scope('test_proj', '/home/leo/src/test_proj'))
         mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
         watermark = Watermark(project_id='test_proj')
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert 'project_root="/home/leo/src/test_proj"' in payload
 
@@ -3775,7 +3786,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
     async def test_payload_active_task_tree_uses_filter_task_tree(self, mock_deps, watermark):
         """assemble_payload uses filter_task_tree: payload contains em-dash summary, 'shown'
         parenthetical, blocked task, and deferred task in the Active Task Tree section."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 self._make_task(1, 'pending'),
@@ -3789,7 +3800,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # (a) em-dash summary line produced by format_filtered_task_tree
         assert '\u2014 omitted' in payload, (
@@ -3814,7 +3825,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
     @pytest.mark.asyncio
     async def test_payload_recently_completed_tasks_sorted_desc(self, mock_deps, watermark):
         """assemble_payload sorts recently completed tasks by id descending."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 self._make_task(1, 'in-progress'),
@@ -3825,7 +3836,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # (a) Recently Completed Tasks header present
         assert '### Recently Completed Tasks' in payload, (
@@ -3861,12 +3872,12 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
         lowest_retained = n_tasks - MAX_DONE_TASKS_RETAINED + 1  # = 6 when cap=30
         highest_dropped = n_tasks - MAX_DONE_TASKS_RETAINED       # = 5 when cap=30
 
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [self._make_task(i, 'done') for i in range(1, n_tasks + 1)]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         section = _extract_section(payload, '### Recently Completed Tasks')
         assert section, "Payload missing '### Recently Completed Tasks' section"
@@ -3902,12 +3913,12 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
     @pytest.mark.asyncio
     async def test_payload_recently_completed_discloses_the_done_cap(self, mock_deps, watermark):
         """Done tasks beyond MAX_DONE_TASKS_RETAINED are counted in a window note, not silently dropped."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [self._make_task(i, 'done') for i in range(1, MAX_DONE_TASKS_RETAINED + 6)]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         section = _extract_section(payload, '### Recently Completed Tasks')
         [note] = [line for line in section.splitlines() if line.startswith('_NOTE:')]
@@ -3931,7 +3942,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
         (which also replaced the inspect.getsource source-text tripwire this test used to
         carry as its first assertion — see task 3351).
         """
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 self._make_task(i, 'done')
@@ -3939,7 +3950,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         section = _extract_section(payload, '### Recently Completed Tasks')
         assert section, "Payload missing '### Recently Completed Tasks' section"
@@ -3975,27 +3986,29 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
         injected tree is populated consistently with it.
         """
         n_done = MAX_DONE_TASKS_RETAINED + 5
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
-        )
         done_tasks = [self._make_task(i, 'done') for i in range(1, n_done + 1)]
         # done_count == len(done_tasks) keeps _check_filtered_tree_invariant quiet;
         # all_done_tasks (read by the since-boundary completion-memory audit) and
         # max_task_id are populated to match, so the oversized done_tasks list is the
         # only way this tree differs from a filter_task_tree output.
-        stage.filtered_task_tree = FilteredTaskTree(
-            active_tasks=[],
-            done_tasks=done_tasks,
-            all_done_tasks=list(done_tasks),
-            done_count=n_done,
-            cancelled_tasks=[],
-            cancelled_count=0,
-            other_count=0,
-            total_count=n_done,
-            max_task_id=n_done,
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=FilteredTaskTree(
+                active_tasks=[],
+                done_tasks=done_tasks,
+                all_done_tasks=list(done_tasks),
+                done_count=n_done,
+                cancelled_tasks=[],
+                cancelled_count=0,
+                other_count=0,
+                total_count=n_done,
+                max_task_id=n_done,
+            ),
         )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         section = _extract_section(payload, '### Recently Completed Tasks')
         assert section, "Payload missing '### Recently Completed Tasks' section"
@@ -4022,7 +4035,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
         any list, so they never enter the itertools.chain pool.
         """
         mystery_title = 'Mystery Status Task'
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
                 self._make_task(1, 'in-progress', 'Active Task'),
@@ -4032,7 +4045,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         proactive_section = _extract_section(payload, '### Proactive Task Sample')
         assert proactive_section, "Payload must contain '### Proactive Task Sample' section"
@@ -4086,12 +4099,15 @@ class TestMemoryConsolidatorFilteredTaskTree:
         """assemble_payload includes '### Active Task Tree' when filtered_task_tree is set."""
         stage = build_stage(
             MemoryConsolidator,
-            memory_service=mock_memory, taskmaster=None, journal=AsyncMock(), config=AsyncMock(),
+            memory_service=mock_memory,
+            taskmaster=None,
+            journal=AsyncMock(),
+            config=AsyncMock(),
             scope=_scope('test_project', '/tmp/test'),
+            episode_limit=100,
+            memory_limit=200,
+            filtered_task_tree=self._make_active_tree(3),
         )
-        stage.episode_limit = 100
-        stage.memory_limit = 200
-        stage.filtered_task_tree = self._make_active_tree(3)
 
         payload = await assemble(stage, [], watermark, [])
 
@@ -4103,12 +4119,15 @@ class TestMemoryConsolidatorFilteredTaskTree:
         """assemble_payload does NOT include '### Active Task Tree' when filtered_task_tree is None."""
         stage = build_stage(
             MemoryConsolidator,
-            memory_service=mock_memory, taskmaster=None, journal=AsyncMock(), config=AsyncMock(),
+            memory_service=mock_memory,
+            taskmaster=None,
+            journal=AsyncMock(),
+            config=AsyncMock(),
             scope=_scope('test_project', '/tmp/test'),
+            episode_limit=100,
+            memory_limit=200,
+            filtered_task_tree=None,
         )
-        stage.episode_limit = 100
-        stage.memory_limit = 200
-        stage.filtered_task_tree = None
 
         payload = await assemble(stage, [], watermark, [])
 
@@ -4129,13 +4148,16 @@ class TestMemoryConsolidatorFilteredTaskTree:
         )
         stage = build_stage(
             MemoryConsolidator,
-            memory_service=mock_memory, taskmaster=None, journal=AsyncMock(), config=AsyncMock(),
+            memory_service=mock_memory,
+            taskmaster=None,
+            journal=AsyncMock(),
+            config=AsyncMock(),
             scope=_scope('test_project', '/tmp/test'),
+            episode_limit=100,
+            memory_limit=200,
+            assembled_payload=ap,
+            filtered_task_tree=self._make_active_tree(2),
         )
-        stage.episode_limit = 100
-        stage.memory_limit = 200
-        stage.assembled_payload = ap
-        stage.filtered_task_tree = self._make_active_tree(2)
 
         payload = await stage._format_assembled_payload(watermark)
 
@@ -4187,13 +4209,17 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
     @pytest.mark.asyncio
     async def test_uses_harness_filtered_tree_when_set(self, mock_deps, watermark):
         """When filtered_task_tree is set, assemble_payload uses it and skips get_tasks."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.filtered_task_tree = self._make_tree(
-            [self._make_task(10, 'in-progress'), self._make_task(20, 'pending')],
-            done_count=0,
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree(
+                [self._make_task(10, 'in-progress'), self._make_task(20, 'pending')],
+                done_count=0,
+            ),
         )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # get_tasks must NOT be called
         mock_deps['taskmaster'].get_tasks.assert_not_called()
@@ -4211,8 +4237,12 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
     @pytest.mark.asyncio
     async def test_fallback_self_fetch_uses_shared_filter(self, mock_deps, watermark):
         """When filtered_task_tree is None, fallback fetch includes blocked/deferred tasks."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.filtered_task_tree = None  # no harness-provided tree
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=None,  # no harness-provided tree
+        )
 
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
@@ -4223,7 +4253,7 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # Active section must include blocked and deferred tasks
         assert '### Active Task Tree' in payload
@@ -4233,20 +4263,24 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
     @pytest.mark.asyncio
     async def test_proactive_sample_derived_from_filtered_tree(self, mock_deps, watermark):
         """With filtered_task_tree set, proactive sample is drawn from active_tasks, not a self-fetch."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.filtered_task_tree = self._make_tree(
-            [
-                self._make_task(1, 'in-progress'),
-                self._make_task(2, 'blocked'),
-                self._make_task(3, 'pending'),
-                self._make_task(4, 'pending'),
-                self._make_task(5, 'pending'),
-                self._make_task(6, 'pending'),
-            ],
-            done_count=0,
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree(
+                [
+                    self._make_task(1, 'in-progress'),
+                    self._make_task(2, 'blocked'),
+                    self._make_task(3, 'pending'),
+                    self._make_task(4, 'pending'),
+                    self._make_task(5, 'pending'),
+                    self._make_task(6, 'pending'),
+                ],
+                done_count=0,
+            ),
         )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # get_tasks must NOT be called
         mock_deps['taskmaster'].get_tasks.assert_not_called()
@@ -4261,16 +4295,20 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
         can include tasks from those lists (not just active_tasks)."""
         done_tasks = [self._make_task(tid, 'done') for tid in range(2, 7)]   # ids 2-6
         cancelled_task = self._make_task(7, 'cancelled')
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.filtered_task_tree = self._make_tree(
-            [self._make_task(1, 'in-progress')],  # only 1 active task
-            done_count=5,
-            cancelled_count=1,
-            done_tasks=done_tasks,
-            cancelled_tasks=[cancelled_task],
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree(
+                [self._make_task(1, 'in-progress')],  # only 1 active task
+                done_count=5,
+                cancelled_count=1,
+                done_tasks=done_tasks,
+                cancelled_tasks=[cancelled_task],
+            ),
         )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         mock_deps['taskmaster'].get_tasks.assert_not_called()
         proactive_section = _extract_section(payload, '### Proactive Task Sample')
@@ -4289,14 +4327,18 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
     ):
         """When filtered_task_tree has done_tasks populated, Recently Completed renders them."""
         done_task = self._make_task(99, 'done')
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.filtered_task_tree = self._make_tree(
-            [self._make_task(10, 'in-progress')],
-            done_count=1,
-            done_tasks=[done_task],
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree(
+                [self._make_task(10, 'in-progress')],
+                done_count=1,
+                done_tasks=[done_task],
+            ),
         )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         mock_deps['taskmaster'].get_tasks.assert_not_called()
         assert '### Recently Completed Tasks' in payload
@@ -4313,14 +4355,18 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
             self._make_task(102, 'done'),
             self._make_task(103, 'done'),
         ]
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.filtered_task_tree = self._make_tree(
-            [self._make_task(10, 'in-progress')],
-            done_count=3,
-            done_tasks=done_tasks,
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree(
+                [self._make_task(10, 'in-progress')],
+                done_count=3,
+                done_tasks=done_tasks,
+            ),
         )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # (a) get_tasks must NOT be called
         mock_deps['taskmaster'].get_tasks.assert_not_called()
@@ -4335,8 +4381,12 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
     @pytest.mark.asyncio
     async def test_recently_completed_populated_on_fallback(self, mock_deps, watermark):
         """When filtered_task_tree is None, fallback path populates recently completed tasks."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.filtered_task_tree = None  # no harness-provided tree
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=None,  # no harness-provided tree
+        )
 
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
@@ -4348,7 +4398,7 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Recently Completed Tasks' in payload
         # At least one done task title must appear
@@ -4359,8 +4409,12 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
         self, mock_deps, watermark,
     ):
         """Fallback path: done tasks appear inside Recently Completed section (scoped assertion)."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
-        stage.filtered_task_tree = None  # trigger fallback self-fetch
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=None,  # trigger fallback self-fetch
+        )
 
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
@@ -4372,7 +4426,7 @@ class TestTaskKnowledgeSyncFilteredTaskTree:
             ]
         }
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # (a) Recently Completed Tasks header must be present in fallback path
         assert '### Recently Completed Tasks' in payload, (
@@ -4494,26 +4548,30 @@ class TestInvariantAfterTask643:
         The invariant-violating state can only be reached by external callers that
         construct a ``FilteredTaskTree`` directly (bypassing ``filter_task_tree``).
         """
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=FilteredTaskTree(
+                active_tasks=[self._make_task(1, 'in-progress')],
+                done_tasks=[],
+                done_count=0,
+                cancelled_tasks=[],
+                cancelled_count=4,
+                other_count=0,
+                total_count=5,
+            ),
+        )
         # Construct invariant-violating tree: cancelled_count > 0 but cancelled_tasks is empty.
         # This state is impossible via filter_task_tree() but can arise from external
         # construction — exactly the case the task-828 defensive check guards against.
         # total_count = 1 active + 0 done + 4 cancelled + 0 other = 5
-        stage.filtered_task_tree = FilteredTaskTree(
-            active_tasks=[self._make_task(1, 'in-progress')],
-            done_tasks=[],
-            done_count=0,
-            cancelled_tasks=[],
-            cancelled_count=4,
-            other_count=0,
-            total_count=5,
-        )
 
         with caplog.at_level(
             logging.WARNING,
             logger=_TKS_LOGGER,
         ):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # The warning must be emitted…
         assert any(
@@ -4548,25 +4606,29 @@ class TestInvariantAfterTask643:
         The invariant-violating state can only be reached by external callers that
         construct a ``FilteredTaskTree`` directly (bypassing ``filter_task_tree``).
         """
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='test_project', project_root='/tmp/test_project')
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=FilteredTaskTree(
+                active_tasks=[self._make_task(1, 'in-progress')],
+                done_tasks=[],
+                done_count=5,
+                cancelled_tasks=[],
+                cancelled_count=0,
+                other_count=0,
+                total_count=6,
+            ),
+        )
         # Construct invariant-violating tree: done_count > 0 but done_tasks is empty.
         # This state is impossible via filter_task_tree() but can arise from external
         # construction — exactly the case the task-782 defensive check guards against.
-        stage.filtered_task_tree = FilteredTaskTree(
-            active_tasks=[self._make_task(1, 'in-progress')],
-            done_tasks=[],
-            done_count=5,
-            cancelled_tasks=[],
-            cancelled_count=0,
-            other_count=0,
-            total_count=6,
-        )
 
         with caplog.at_level(
             logging.WARNING,
             logger=_TKS_LOGGER,
         ):
-            await assemble(stage, [], watermark, [])
+            await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert any(
             rec.levelno == logging.WARNING
@@ -5183,14 +5245,14 @@ class TestStage2HandoffShortfallWarning:
         n_items = 200
         stage1_report = _make_stage1_report_with_n_large_items(n_items)
 
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         with caplog.at_level(
             logging.WARNING,
             logger=_REPORT_FORMAT_LOGGER,
         ):
-            await assemble(stage, [], watermark, [stage1_report])
+            await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         # The single collapsed warning comes from format_flagged_items with run_stage='stage2'
         truncation_records = [
@@ -5233,14 +5295,14 @@ class TestStage2HandoffShortfallWarning:
             ],
         )
 
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         with caplog.at_level(
             logging.WARNING,
             logger=_REPORT_FORMAT_LOGGER,
         ):
-            await assemble(stage, [], watermark, [stage1_report])
+            await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
 
         truncation_records = [
             rec for rec in caplog.records
@@ -5630,9 +5692,13 @@ class TestBriefingKnownGapsRefresh:
         (tmp_path / 'review').mkdir()
         (tmp_path / 'review' / 'briefing.yaml').write_text('')
 
-        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', str(tmp_path)))
-        stage.filtered_task_tree = FilteredTaskTree(
-            unavailable_reason=TaskTreeUnavailableReason.fetch_error,
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('reify', str(tmp_path)),
+            filtered_task_tree=FilteredTaskTree(
+                unavailable_reason=TaskTreeUnavailableReason.fetch_error,
+            ),
         )
         mock_deps['taskmaster'].get_tasks.return_value = {
             'tasks': [
@@ -5986,9 +6052,13 @@ class TestMemoryConsolidatorFlagDedup:
     @pytest.mark.asyncio
     async def test_normal_cycle_invokes_dedup_flags(self, mock_deps):
         """Normal (non-remediation) cycle calls dedup_flags with the report's flagged items."""
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/tmp/test'),
+            episode_limit=10,
+            memory_limit=10,
+        )
 
         flagged = [
             {'task_id': '1', 'flag_type': 'missing_deliverable'},
@@ -6036,10 +6106,14 @@ class TestMemoryConsolidatorFlagDedup:
     @pytest.mark.asyncio
     async def test_remediation_run_skips_dedup_flags(self, mock_deps):
         """Remediation runs (remediation_findings set) must NOT call dedup_flags."""
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
-        stage.remediation_findings = [{'description': 'x'}]  # remediation mode
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/tmp/test'),
+            episode_limit=10,
+            memory_limit=10,
+            remediation_findings=[{'description': 'x'}],  # remediation mode
+        )
 
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -6103,9 +6177,9 @@ class TestMemoryConsolidatorTerminalMetadataFilter:
             mock_deps,
             scope=_scope('p', '/proj'),
             taskmaster=taskmaster,
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
 
         cancelled_flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
@@ -6212,9 +6286,9 @@ class TestMemoryConsolidatorStaleBulkGetStatusesFilter:
             mock_deps,
             scope=_scope('p', '/proj'),
             taskmaster=taskmaster,
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
 
         stale_flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
@@ -6373,9 +6447,9 @@ class TestMemoryConsolidatorAlreadyRecordedCaveatFilter:
             _mock_stage_deps(),
             scope=_scope('pump_web_ui', '/proj'),
             taskmaster=taskmaster,
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
         task_18 = {
             'id': 18,
             'title': 'Widen the pump-curve evidence window',
@@ -6468,9 +6542,9 @@ class TestMemoryConsolidatorBenignSweepDeletionFilter:
             _mock_stage_deps(),
             scope=_scope('p', '/proj'),
             taskmaster=taskmaster,
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
         taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
         trim = {'deleter': 'stage1_cycle_summary_trim', 'deleting_run_id': 'run-trim'}
         stage.memory.get_mem0_deletion_tombstone = AsyncMock(
@@ -6586,9 +6660,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             mock_deps,
             scope=_scope('p', '/proj'),
             taskmaster=taskmaster,
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
 
         dropped_flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
@@ -6658,9 +6732,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             mock_deps,
             scope=_scope('p', '/proj'),
             taskmaster=taskmaster,
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
 
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
 
@@ -6714,9 +6788,13 @@ class TestMemoryConsolidatorFlagAcknowledgment:
         stats['stage2_flag_markers_acknowledged'], which is unconditionally set
         (task-2029 amendment).
         """
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            episode_limit=10,
+            memory_limit=10,
+        )
 
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -6756,9 +6834,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             mock_deps,
             scope=_scope('p', '/proj'),
             taskmaster=taskmaster,
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
 
         suppressed_flag = {'task_id': '55', 'flag_type': 'stale_metadata'}
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
@@ -6842,9 +6920,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             mock_deps,
             scope=_scope('p', '/proj'),
             taskmaster=taskmaster,
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
 
         terminal_flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
         suppressed_flag = {'task_id': '55', 'flag_type': 'stale_metadata'}
@@ -6937,11 +7015,15 @@ class TestMemoryConsolidatorStaleOperatorDetector:
     @pytest.mark.asyncio
     async def test_hor_flag_at_threshold_escalated(self, mock_deps):
         """(a) HOR flag at threshold → track called, compute returns stalled, escalate called; stats recorded."""
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
         fake_queue = MagicMock()
-        stage._escalation_queue = fake_queue
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/tmp/test'),
+            episode_limit=10,
+            memory_limit=10,
+            escalation_queue=fake_queue,
+        )
 
         hor_flag = {'task_id': '1155', 'flag_type': 'assumption_invalid', 'resolution_status': 'human_operator_required'}
         base_report = self._make_base_report(items_flagged=[hor_flag])
@@ -6981,11 +7063,15 @@ class TestMemoryConsolidatorStaleOperatorDetector:
     @pytest.mark.asyncio
     async def test_hor_flag_below_threshold_no_escalation(self, mock_deps):
         """(b) stall count below threshold → maybe_escalate NOT called; stalled=0, escalated=0."""
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
         fake_queue = MagicMock()
-        stage._escalation_queue = fake_queue
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/tmp/test'),
+            episode_limit=10,
+            memory_limit=10,
+            escalation_queue=fake_queue,
+        )
 
         hor_flag = {'task_id': '1155', 'resolution_status': 'human_operator_required'}
         base_report = self._make_base_report(items_flagged=[hor_flag])
@@ -7018,10 +7104,14 @@ class TestMemoryConsolidatorStaleOperatorDetector:
     @pytest.mark.asyncio
     async def test_no_hor_flags_zero_cost_path(self, mock_deps):
         """(c) no HOR flags → none of the new helpers are awaited."""
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
-        stage._escalation_queue = MagicMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/tmp/test'),
+            episode_limit=10,
+            memory_limit=10,
+            escalation_queue=MagicMock(),
+        )
 
         non_hor_flag = {'task_id': '99', 'flag_type': 'missing_deliverable', 'resolution_status': 'automated'}
         base_report = self._make_base_report(items_flagged=[non_hor_flag])
@@ -7056,10 +7146,14 @@ class TestMemoryConsolidatorStaleOperatorDetector:
         Tracking is suppressed (not just escalation) to avoid accumulating Mem0
         markers that nothing will ever consume when escalation is unavailable.
         """
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
-        stage._escalation_queue = None  # explicit None
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/tmp/test'),
+            episode_limit=10,
+            memory_limit=10,
+            escalation_queue=None,  # explicit None
+        )
 
         hor_flag = {'task_id': '1155', 'resolution_status': 'human_operator_required'}
         base_report = self._make_base_report(items_flagged=[hor_flag])
@@ -7093,10 +7187,14 @@ class TestMemoryConsolidatorStaleOperatorDetector:
     @pytest.mark.asyncio
     async def test_remediation_mode_skips_all_stall_logic(self, mock_deps):
         """(e) remediation_findings set → ALL stale-operator logic skipped; no crash."""
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
-        stage.remediation_findings = [{'description': 'fix me'}]  # remediation mode
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/tmp/test'),
+            episode_limit=10,
+            memory_limit=10,
+            remediation_findings=[{'description': 'fix me'}],  # remediation mode
+        )
 
         hor_flag = {'task_id': '1155', 'resolution_status': 'human_operator_required'}
         base_report = self._make_base_report(items_flagged=[hor_flag])
@@ -10575,7 +10673,7 @@ class TestTaskKnowledgeSyncActiveQueryFlags:
         from datetime import UTC, datetime
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         # Mem0 active-query flags (both carry matching run_id so they are current)
         mock_deps['memory_service'].search.return_value = [
@@ -10597,7 +10695,7 @@ class TestTaskKnowledgeSyncActiveQueryFlags:
         )
         prior_reports = [stage1_report]
 
-        payload = await assemble(stage, [], watermark, prior_reports)
+        payload = await assemble(stage, [], watermark, prior_reports, run_id='test-run')
         section = _extract_section(payload, '### Stage 1 Flagged Items')
 
         assert 'stage1 flagged content' in section, \
@@ -10613,7 +10711,7 @@ class TestTaskKnowledgeSyncActiveQueryFlags:
         from datetime import UTC, datetime
 
         from fused_memory.models.reconciliation import StageId, StageReport
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.side_effect = RuntimeError('Mem0 unavailable')
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -10629,18 +10727,18 @@ class TestTaskKnowledgeSyncActiveQueryFlags:
         )
 
         # Should not raise
-        payload = await assemble(stage, [], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
         section = _extract_section(payload, '### Stage 1 Flagged Items')
         assert 'stage1 only flag' in section
 
     @pytest.mark.asyncio
     async def test_search_called_with_project_id(self, mock_deps, watermark):
         """memory_service.search must be called with project_id='reify'."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        await assemble(stage, [], watermark, [])
+        await assemble(stage, [], watermark, [], run_id='test-run')
 
         # At least one call to search should have used project_id='reify'
         calls = mock_deps['memory_service'].search.call_args_list
@@ -10715,14 +10813,14 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
 
     @pytest.mark.asyncio
     async def test_task_742_flag_passes_through(self, mock_deps, watermark):
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['memory_service'].search.return_value = [
             self._make_flag('mem-742', 'legitimate finding for task 742', '742', run_id='test-run'),
             self._make_flag('mem-1139', 'some flag for task 1139', '1139', run_id='test-run'),
         ]
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         section = _extract_section(payload, '### Stage 1 Flagged Items')
 
         assert 'legitimate finding for task 742' in section, \
@@ -10731,7 +10829,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
     @pytest.mark.asyncio
     async def test_task_1139_flag_renders(self, mock_deps, watermark):
         """A Mem0 active-query flag with task_id=1139 renders in the payload (no suppression)."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['memory_service'].search.return_value = [
             # run_id='test-run' matches stage._current_run_id so this flag lands in
             # partition.current → active_flags.  With the guard removed it must render.
@@ -10739,7 +10837,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
         ]
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         section = _extract_section(payload, '### Stage 1 Flagged Items')
 
         assert 'some flag for task 1139' in section, \
@@ -10748,7 +10846,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
     @pytest.mark.asyncio
     async def test_bug_mechanics_content_renders(self, mock_deps, watermark):
         """A flag containing the old bug-mechanics content renders in the payload (no suppression)."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         bug_content = (
             'Stage 1 LLM writes flags to Mem0 with metadata.flag_for_stage2 '
             'but does NOT include them in flagged_items'
@@ -10760,7 +10858,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
         ]
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         section = _extract_section(payload, '### Stage 1 Flagged Items')
 
         assert bug_content in section, \
@@ -10774,7 +10872,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
         from datetime import UTC, datetime
 
         from fused_memory.models.reconciliation import StageReport
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
@@ -10791,7 +10889,7 @@ class TestTaskKnowledgeSyncMem0ActiveQueryFlagRendering:
             tokens_used=100,
         )
 
-        payload = await assemble(stage, [], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report], run_id='test-run')
         section = _extract_section(payload, '### Stage 1 Flagged Items')
 
         assert 'stage1 emitted this intentionally for 1139' in section, \
@@ -10853,7 +10951,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
     ):
         """When a flag has 2 prior markers (cycle=3 >= threshold 3), payload shows stale section."""
         import logging
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['memory_service'].add_memory.return_value = {'memory_ids': []}
 
@@ -10862,7 +10960,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
         self._setup_persistence_count(mock_deps, prior_count=2, escalated_count=0)
 
         with caplog.at_level(logging.WARNING):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Stale Flags Requiring Escalation' in payload, \
             'Payload must contain stale-flag section when cycle count >= threshold'
@@ -10872,7 +10970,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
     async def test_stale_flag_warning_logged(self, mock_deps, watermark, caplog):
         """A WARNING is logged with reconciliation.stale_flag_escalated message."""
         import logging
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['memory_service'].add_memory.return_value = {'memory_ids': []}
 
@@ -10880,7 +10978,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
         self._setup_persistence_count(mock_deps, prior_count=2, escalated_count=0)
 
         with caplog.at_level(logging.WARNING):
-            await assemble(stage, [], watermark, [])
+            await assemble(stage, [], watermark, [], run_id='test-run')
 
         stale_records = [
             r for r in caplog.records
@@ -10894,7 +10992,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
     async def test_no_stale_section_when_count_below_threshold(self, mock_deps, watermark, caplog):
         """When persistence count is 1 (no prior markers), no stale-flag section, no warning."""
         import logging
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['memory_service'].add_memory.return_value = {'memory_ids': []}
 
@@ -10902,7 +11000,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
         self._setup_persistence_count(mock_deps, prior_count=0, escalated_count=0)
 
         with caplog.at_level(logging.WARNING):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Stale Flags Requiring Escalation' not in payload
         stale_records = [
@@ -10914,7 +11012,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
     @pytest.mark.asyncio
     async def test_stale_flag_detection_runs_when_no_prior_reports(self, mock_deps, watermark):
         """Stale flag detection runs even with no prior_reports (empty Stage 1)."""
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['memory_service'].add_memory.return_value = {'memory_ids': []}
 
@@ -10922,7 +11020,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
         self._setup_persistence_count(mock_deps, prior_count=2, escalated_count=0)
 
         # No prior_reports → prior_reports=[] (no Stage 1 report)
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         assert '### Stale Flags Requiring Escalation' in payload
 
     @pytest.mark.asyncio
@@ -10936,7 +11034,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
         the stale section and the LLM re-escalates it indefinitely.
         """
         import logging
-        stage = make_configured_task_knowledge_sync_stage(mock_deps, project_id='reify', project_root='/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['memory_service'].add_memory.return_value = {'memory_ids': []}
 
@@ -10945,7 +11043,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
         self._setup_persistence_count(mock_deps, prior_count=5, escalated_count=1)
 
         with caplog.at_level(logging.INFO):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Stale Flags Requiring Escalation' not in payload, \
             'Already-escalated flag must NOT re-appear in the stale section'
@@ -10962,14 +11060,13 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
         """A newly-rendered stale section must persist an escalation marker."""
         from unittest.mock import call as mock_call
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-        stage._current_run_id = 'run-marker-test'
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['memory_service'].add_memory.return_value = {'memory_ids': ['m1']}
 
         mock_deps['memory_service'].search.return_value = [self._make_active_flag('flag-A', run_id='run-marker-test')]
         self._setup_persistence_count(mock_deps, prior_count=2, escalated_count=0)
 
-        await assemble(stage, [], watermark, [])
+        await assemble(stage, [], watermark, [], run_id='run-marker-test')
 
         # Persistence marker (from _track_flag_persistence) AND escalation marker
         # (from _write_escalation_markers) must both be written.
@@ -12324,9 +12421,7 @@ class TestMemoryConsolidatorPayloadIncludesProjectRoot:
     @pytest.mark.asyncio
     async def test_memory_consolidator_payload_emits_use_project_root_directive(self, mock_deps):
         """assemble_payload() must contain Use project_root="/home/leo/src/reify"."""
-        stage = build_stage(MemoryConsolidator, mock_deps)
-        stage.episode_limit = 125
-        stage.memory_limit = 250
+        stage = build_stage(MemoryConsolidator, mock_deps, episode_limit=125, memory_limit=250)
 
         watermark = Watermark(project_id='reify')
         payload = await assemble(stage, [], watermark, [])
@@ -13130,7 +13225,7 @@ class TestBaseStageEscalationQueueAttribute:
         """(b) _escalation_queue is settable and round-trips."""
         stage = build_stage(MemoryConsolidator, mock_deps)
         fake_queue = MagicMock()
-        stage._escalation_queue = fake_queue
+        set_stage_inputs(stage, escalation_queue=fake_queue)
         assert stage._escalation_queue is fake_queue
 
 
@@ -13355,12 +13450,14 @@ class TestStage2HintAttentionDetection:
         task = self._make_task_with_hints(
             10, 'in-progress', [{'entity': 'Foo', 'query': 'q'}]
         )
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree([task]),
         )
-        stage.filtered_task_tree = self._make_tree([task])
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert self._SECTION_HEADER in payload, (
             f'Expected "{self._SECTION_HEADER}" in payload, but it was absent.\n'
@@ -13380,12 +13477,14 @@ class TestStage2HintAttentionDetection:
         task = self._make_task_with_hints(
             20, 'pending', {'entities': ['Bar'], 'queries': ['q']}
         )
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree([task]),
         )
-        stage.filtered_task_tree = self._make_tree([task])
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert self._SECTION_HEADER not in payload, (
             f'Section header must be absent when all active tasks have valid dict hints.\n'
@@ -13396,12 +13495,14 @@ class TestStage2HintAttentionDetection:
     async def test_no_hints_task_appears_in_section(self, mock_deps, watermark):
         """Active task with no memory_hints key must appear in the section (falsy branch)."""
         task = self._make_task_no_hints(30, 'pending')
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree([task]),
         )
-        stage.filtered_task_tree = self._make_tree([task])
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert self._SECTION_HEADER in payload, (
             f'Expected "{self._SECTION_HEADER}" when task has no hints.\n'
@@ -13422,12 +13523,14 @@ class TestStage2HintAttentionDetection:
         dict_task = self._make_task_with_hints(
             50, 'pending', {'entities': ['Y'], 'queries': ['q2']}
         )
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree([list_task, dict_task]),
         )
-        stage.filtered_task_tree = self._make_tree([list_task, dict_task])
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # The section must be present (at least one qualifying task)
         assert self._SECTION_HEADER in payload, (
@@ -13463,12 +13566,14 @@ class TestStage2HintAttentionDetection:
         ``_needs_hint_attention`` returns ``True``.
         """
         task = self._make_task_no_metadata(60, 'pending')
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree([task]),
         )
-        stage.filtered_task_tree = self._make_tree([task])
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert self._SECTION_HEADER in payload, (
             f'Expected "{self._SECTION_HEADER}" when task has no metadata key.\n'
@@ -13487,12 +13592,14 @@ class TestStage2HintAttentionDetection:
         This is the most common production state (no active tasks).  The section
         must be unconditionally absent because there are no candidates to flag.
         """
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree([]),
         )
-        stage.filtered_task_tree = self._make_tree([])
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert self._SECTION_HEADER not in payload, (
             f'Section header must be absent when active_tasks is empty.\n'
@@ -13512,13 +13619,15 @@ class TestStage2HintAttentionDetection:
         task = self._make_task_with_hints(
             11, 'in-progress', [{'entity': 'X', 'query': 'q'}]
         )
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            remediation_mode=True,
+            filtered_task_tree=self._make_tree([task]),
         )
-        stage.remediation_mode = True
-        stage.filtered_task_tree = self._make_tree([task])
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert self._SECTION_HEADER not in payload, (
             f'Hint conversion section must be absent in remediation_mode=True.\n'
@@ -13565,12 +13674,14 @@ class TestStage2HintAttentionDetection:
             for i in range(41, 61)
         ]
 
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree(tasks),
         )
-        stage.filtered_task_tree = self._make_tree(tasks)
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         hint_section = _extract_section(payload, self._SECTION_HEADER)
 
@@ -13635,12 +13746,14 @@ class TestStage2HintAttentionDetection:
         for t in tasks:
             t['title'] = pad
 
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('test_project', '/tmp/test_project'),
+            filtered_task_tree=self._make_tree(tasks),
         )
-        stage.filtered_task_tree = self._make_tree(tasks)
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         active_section = _extract_section(payload, '### Active Task Tree')
         hint_section = _extract_section(payload, self._SECTION_HEADER)
@@ -13670,9 +13783,7 @@ class TestStage2HintAttentionDetection:
     _READ_INSTANT_MISSING_EVENT = 'reconciliation.task_tree_read_instant_missing'
 
     def _stage(self, mock_deps) -> TaskKnowledgeSync:
-        return make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='test_project', project_root='/tmp/test_project'
-        )
+        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
 
     def _read_instant_missing_warnings(self, caplog) -> list[logging.LogRecord]:
         return [
@@ -13685,14 +13796,17 @@ class TestStage2HintAttentionDetection:
     async def test_live_claimed_task_left_out_of_hint_section_only(self, mock_deps, watermark):
         fetched_at = datetime.now(UTC)
         stage = self._stage(mock_deps)
-        stage.filtered_task_tree = self._make_tree([
-            self._make_claimed_task_no_hints(70, 'pending', heartbeat_at=fetched_at - timedelta(minutes=1)),
-            self._make_task_no_hints(71, 'pending'),
-            self._make_claimed_task_no_hints(72, 'pending', heartbeat_at=fetched_at - timedelta(minutes=30)),
-        ])
-        stage.filtered_task_tree_fetched_at = fetched_at
+        set_stage_inputs(
+            stage,
+            filtered_task_tree=self._make_tree([
+                self._make_claimed_task_no_hints(70, 'pending', heartbeat_at=fetched_at - timedelta(minutes=1)),
+                self._make_task_no_hints(71, 'pending'),
+                self._make_claimed_task_no_hints(72, 'pending', heartbeat_at=fetched_at - timedelta(minutes=30)),
+            ]),
+            filtered_task_tree_fetched_at=fetched_at,
+        )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         section = _extract_section(payload, self._SECTION_HEADER)
         assert '[70]' not in section, section
@@ -13705,13 +13819,16 @@ class TestStage2HintAttentionDetection:
         fetched_at = datetime.now(UTC)
         fresh = fetched_at - timedelta(minutes=1)
         stage = self._stage(mock_deps)
-        stage.filtered_task_tree = self._make_tree([
-            self._make_claimed_task_no_hints(70, 'pending', heartbeat_at=fresh),
-            self._make_claimed_task_no_hints(71, 'in-progress', heartbeat_at=fresh),
-        ])
-        stage.filtered_task_tree_fetched_at = fetched_at
+        set_stage_inputs(
+            stage,
+            filtered_task_tree=self._make_tree([
+                self._make_claimed_task_no_hints(70, 'pending', heartbeat_at=fresh),
+                self._make_claimed_task_no_hints(71, 'in-progress', heartbeat_at=fresh),
+            ]),
+            filtered_task_tree_fetched_at=fetched_at,
+        )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert self._SECTION_HEADER not in payload
 
@@ -13721,13 +13838,16 @@ class TestStage2HintAttentionDetection:
     ):
         read_at = datetime(2026, 1, 1, tzinfo=UTC)
         stage = self._stage(mock_deps)
-        stage.filtered_task_tree = self._make_tree([
-            self._make_claimed_task_no_hints(73, 'pending', heartbeat_at=read_at - timedelta(minutes=1)),
-            self._make_task_no_hints(74, 'pending'),
-        ])
-        stage.filtered_task_tree_fetched_at = read_at
+        set_stage_inputs(
+            stage,
+            filtered_task_tree=self._make_tree([
+                self._make_claimed_task_no_hints(73, 'pending', heartbeat_at=read_at - timedelta(minutes=1)),
+                self._make_task_no_hints(74, 'pending'),
+            ]),
+            filtered_task_tree_fetched_at=read_at,
+        )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         section = _extract_section(payload, self._SECTION_HEADER)
         assert '[73]' not in section, section
@@ -13743,15 +13863,18 @@ class TestStage2HintAttentionDetection:
         self, mock_deps, watermark, caplog, read_instant, reason
     ):
         stage = self._stage(mock_deps)
-        stage.filtered_task_tree = self._make_tree([
-            self._make_claimed_task_no_hints(
-                75, 'pending', heartbeat_at=datetime.now(UTC) - timedelta(minutes=1)
-            ),
-        ])
-        stage.filtered_task_tree_fetched_at = read_instant
+        set_stage_inputs(
+            stage,
+            filtered_task_tree=self._make_tree([
+                self._make_claimed_task_no_hints(
+                    75, 'pending', heartbeat_at=datetime.now(UTC) - timedelta(minutes=1)
+                ),
+            ]),
+            filtered_task_tree_fetched_at=read_instant,
+        )
 
         with caplog.at_level(logging.WARNING):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '[75]' not in _extract_section(payload, self._SECTION_HEADER)
         assert [r.__dict__['reason'] for r in self._read_instant_missing_warnings(caplog)] == [
@@ -13773,7 +13896,7 @@ class TestStage2HintAttentionDetection:
         stage = self._stage(mock_deps)
 
         with caplog.at_level(logging.WARNING):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         section = _extract_section(payload, self._SECTION_HEADER)
         assert '[76]' not in section, section
@@ -13992,13 +14115,15 @@ class TestAssemblePayloadLiveWorkflowSignalsSection:
 
         monkeypatch.setattr(lws_module, 'detect_live_workflow', _fake_detect)
 
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='dark_factory', project_root='/project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('dark_factory', '/project'),
+            filtered_task_tree=self._make_filtered_tree_with_tasks([live_task, other_task]),
+            remediation_mode=remediation_mode,
         )
-        stage.filtered_task_tree = self._make_filtered_tree_with_tasks([live_task, other_task])
-        stage.remediation_mode = remediation_mode
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Live-Workflow Signals' in payload, (
             f"Expected '### Live-Workflow Signals' section in payload; got snippet:\n{payload[-500:]!r}"
@@ -14042,12 +14167,14 @@ class TestAssemblePayloadLiveWorkflowSignalsSection:
 
         monkeypatch.setattr(lws_module, 'detect_live_workflow', _fake_detect)
 
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='dark_factory', project_root='/project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('dark_factory', '/project'),
+            filtered_task_tree=self._make_filtered_tree_with_tasks([not_live_task]),
         )
-        stage.filtered_task_tree = self._make_filtered_tree_with_tasks([not_live_task])
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # When no tasks are live, the section should be absent (keeps prompt tight).
         assert '### Live-Workflow Signals' not in payload, (
@@ -14081,13 +14208,15 @@ class TestAssemblePayloadLiveWorkflowSignalsSection:
 
         monkeypatch.setattr(lws_module, 'detect_live_workflow', _fake_detect)
 
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='dark_factory', project_root='/project'
-        )
         live_task = {'id': int(live_task_id), 'title': 'Live task', 'status': 'in-progress'}
-        stage.filtered_task_tree = self._make_filtered_tree_with_tasks([live_task])
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('dark_factory', '/project'),
+            filtered_task_tree=self._make_filtered_tree_with_tasks([live_task]),
+        )
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # Section must be present
         assert '### Live-Workflow Signals' in payload, (
@@ -14142,15 +14271,17 @@ class TestAssemblePayloadLiveWorkflowSignalsSection:
                 stderr='',
             )
 
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='dark_factory', project_root='/project'
-        )
-        stage.filtered_task_tree = self._make_filtered_tree_with_tasks(
-            [deferred_task, pending_task]
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('dark_factory', '/project'),
+            filtered_task_tree=self._make_filtered_tree_with_tasks(
+                [deferred_task, pending_task]
+            ),
         )
 
         with patch('fused_memory.services.live_workflow_detector.run_git', side_effect=as_async_run_git(_no_git_signals)):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Live-Workflow Signals' in payload, (
             f"Expected '### Live-Workflow Signals' section (pending task is live via "
@@ -14227,15 +14358,17 @@ class TestAssemblePayloadLiveWorkflowSignalsSection:
                 args=args, returncode=1, stdout='', stderr='',
             )
 
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='dark_factory', project_root='/project'
-        )
-        stage.filtered_task_tree = self._make_filtered_tree_with_tasks(
-            [blocked_deterministic_task, blocked_normal_task]
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('dark_factory', '/project'),
+            filtered_task_tree=self._make_filtered_tree_with_tasks(
+                [blocked_deterministic_task, blocked_normal_task]
+            ),
         )
 
         with patch('fused_memory.services.live_workflow_detector.run_git', side_effect=as_async_run_git(_no_git_signals)):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         # Task 2409: the normal blocked task (742) no longer keeps the signal in the
         # bare-evidence case (no worktree, no recent commit) — it is inverted from the
@@ -14325,15 +14458,17 @@ class TestAssemblePayloadLiveWorkflowSignalsSection:
                 args=args, returncode=1, stdout='', stderr='',
             )
 
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='dark_factory', project_root='/project'
-        )
-        stage.filtered_task_tree = self._make_filtered_tree_with_tasks(
-            [bare_normal_task, bare_kindless_task, with_worktree_task]
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('dark_factory', '/project'),
+            filtered_task_tree=self._make_filtered_tree_with_tasks(
+                [bare_normal_task, bare_kindless_task, with_worktree_task]
+            ),
         )
 
         with patch('fused_memory.services.live_workflow_detector.run_git', side_effect=as_async_run_git(_signals)):
-            payload = await assemble(stage, [], watermark, [])
+            payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert '### Live-Workflow Signals' in payload, (
             f"Expected '### Live-Workflow Signals' section (the with-worktree task "
@@ -14405,16 +14540,18 @@ class TestAssemblePayloadRequiredSections:
     async def test_payload_carries_registry_renderers_in_order_without_separator(
         self, mock_deps, watermark, monkeypatch, remediation_mode
     ):
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='dark_factory', project_root='/project'
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('dark_factory', '/project'),
+            filtered_task_tree=filter_task_tree(
+                {'tasks': [{'id': 7, 'title': 'Any task', 'status': 'pending'}]}
+            ),
+            remediation_mode=remediation_mode,
         )
-        stage.filtered_task_tree = filter_task_tree(
-            {'tasks': [{'id': 7, 'title': 'Any task', 'status': 'pending'}]}
-        )
-        stage.remediation_mode = remediation_mode
         received = self._install_stub_registry(stage, monkeypatch)
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         assert self.EXPECTED_SECTIONS in payload, (
             "The Stage-2 payload must carry its registry renderers' output "
@@ -14441,12 +14578,10 @@ class TestAssemblePayloadRequiredSections:
             return {'tasks': [{'id': 7, 'title': 'Fetched task', 'status': 'pending'}]}
 
         mock_deps['taskmaster'].get_tasks.side_effect = get_tasks
-        stage = make_configured_task_knowledge_sync_stage(
-            mock_deps, project_id='dark_factory', project_root='/project'
-        )
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('dark_factory', '/project'))
         received = self._install_stub_registry(stage, monkeypatch)
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
         assembled_by = datetime.now(UTC)
 
         assert self.EXPECTED_SECTIONS in payload
@@ -15023,14 +15158,18 @@ class TestIntegrityCheckRecordTaskDumpSpotCheck:
         value.  The mismatch signal is delegated to the Stage-3 LLM (prompt guard);
         the direct-path coverage for mismatch is in TestDetectTaskDumpContamination.
         """
-        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
-        stage.filtered_task_tree = FilteredTaskTree(
-            active_tasks=[
-                {'id': '1654', 'title': 'impl(step-1)', 'status': 'in-progress'},
-                {'id': '1655', 'title': 'test(step-2) write failing test', 'status': 'pending'},
-            ],
-            done_tasks=[],
-            cancelled_tasks=[],
+        stage = build_stage(
+            IntegrityCheck,
+            mock_deps,
+            scope=_scope('dark_factory', '/tmp/test'),
+            filtered_task_tree=FilteredTaskTree(
+                active_tasks=[
+                    {'id': '1654', 'title': 'impl(step-1)', 'status': 'in-progress'},
+                    {'id': '1655', 'title': 'test(step-2) write failing test', 'status': 'pending'},
+                ],
+                done_tasks=[],
+                cancelled_tasks=[],
+            ),
         )
         report = self._fresh_report()
         stage.record_task_dump_spot_check(report)
@@ -15051,14 +15190,18 @@ class TestIntegrityCheckRecordTaskDumpSpotCheck:
 
     def test_clean_tree_does_not_record_stat(self, mock_deps):
         """When filtered_task_tree contains normal titles, no stat is recorded (non-destructive)."""
-        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
-        stage.filtered_task_tree = FilteredTaskTree(
-            active_tasks=[
-                {'id': '1654', 'title': 'Fix authentication bug', 'status': 'in-progress'},
-                {'id': '1655', 'title': 'Add retry logic', 'status': 'pending'},
-            ],
-            done_tasks=[],
-            cancelled_tasks=[],
+        stage = build_stage(
+            IntegrityCheck,
+            mock_deps,
+            scope=_scope('dark_factory', '/tmp/test'),
+            filtered_task_tree=FilteredTaskTree(
+                active_tasks=[
+                    {'id': '1654', 'title': 'Fix authentication bug', 'status': 'in-progress'},
+                    {'id': '1655', 'title': 'Add retry logic', 'status': 'pending'},
+                ],
+                done_tasks=[],
+                cancelled_tasks=[],
+            ),
         )
         report = self._fresh_report()
         stage.record_task_dump_spot_check(report)
@@ -15095,11 +15238,14 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
         mem_svc.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
         stage = build_stage(
             MemoryConsolidator,
-            memory_service=mem_svc, taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
+            memory_service=mem_svc,
+            taskmaster=AsyncMock(),
+            journal=AsyncMock(),
+            config=config,
             scope=_scope('dark_factory', '/tmp/test'),
+            episode_limit=100,
+            memory_limit=200,
         )
-        stage.episode_limit = 100
-        stage.memory_limit = 200
         return stage
 
     @pytest.mark.asyncio
@@ -15173,8 +15319,7 @@ class TestIntegrityCheckTaskCountSnapshotWiring:
 
     @staticmethod
     async def _run(mock_deps, items_flagged: list[dict]) -> StageReport:
-        stage = build_stage(IntegrityCheck, mock_deps)
-        stage.filtered_task_tree = None
+        stage = build_stage(IntegrityCheck, mock_deps, filtered_task_tree=None)
         base_report = StageReport(
             stage=StageId.integrity_check,
             started_at=datetime.now(UTC),
@@ -15267,8 +15412,12 @@ class TestIntegrityCheckContaminationCeilingWiring:
 
         RED: run() does not yet apply the filter or set the stat.
         """
-        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('autopilot_video', '/tmp/test'))
-        stage.filtered_task_tree = None
+        stage = build_stage(
+            IntegrityCheck,
+            mock_deps,
+            scope=_scope('autopilot_video', '/tmp/test'),
+            filtered_task_tree=None,
+        )
 
         ceiling_flag = {
             'task_id': None,
@@ -15325,8 +15474,12 @@ class TestIntegrityCheckContaminationCeilingWiring:
 
         RED: run() does not yet apply the filter or set the stat.
         """
-        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('reify', '/tmp/test'))
-        stage.filtered_task_tree = None
+        stage = build_stage(
+            IntegrityCheck,
+            mock_deps,
+            scope=_scope('reify', '/tmp/test'),
+            filtered_task_tree=None,
+        )
 
         ceiling_flag = {
             'task_id': None,
@@ -15411,9 +15564,12 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
         mock_deps['taskmaster'].get_task = AsyncMock(
             return_value={'id': '42', 'title': 'Foreign task', 'status': 'pending'}
         )
-        stage = build_stage(IntegrityCheck, mock_deps)
-        stage.known_projects = {'origin': '/tmp/test', 'other': '/other'}
-        stage.filtered_task_tree = None
+        stage = build_stage(
+            IntegrityCheck,
+            mock_deps,
+            known_projects={'origin': '/tmp/test', 'other': '/other'},
+            filtered_task_tree=None,
+        )
 
         phantom_flag = {
             'task_id': None,
@@ -15460,9 +15616,12 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
 
         RED: run() does not yet set the stat.
         """
-        stage = build_stage(IntegrityCheck, mock_deps)
-        stage.known_projects = {'origin': '/tmp/test', 'other': '/other'}
-        stage.filtered_task_tree = None
+        stage = build_stage(
+            IntegrityCheck,
+            mock_deps,
+            known_projects={'origin': '/tmp/test', 'other': '/other'},
+            filtered_task_tree=None,
+        )
 
         benign_flag = {
             'task_id': '42',
@@ -15670,8 +15829,12 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         )
 
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-        stage.remediation_mode = True
+        stage = build_stage(
+            TaskKnowledgeSync,
+            mock_deps,
+            scope=_scope('reify', '/home/leo/src/reify'),
+            remediation_mode=True,
+        )
         watermark = Watermark(project_id='reify')
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=remediation_report)):
@@ -15772,12 +15935,10 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
             'scope': _scope('reify', '/home/leo/src/reify'),
         }
         deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        stage = make_configured_task_knowledge_sync_stage(
-            deps, project_id='reify', project_root='/home/leo/src/reify',
-        )
+        stage = build_stage(TaskKnowledgeSync, deps, scope=_scope('reify', '/home/leo/src/reify'))
         watermark = Watermark(project_id='reify')
 
-        payload = await assemble(stage, [], watermark, [])
+        payload = await assemble(stage, [], watermark, [], run_id='test-run')
 
         for forbidden in ('### Per-Cycle Summary Nonce', 'summary_nonce', 'retry_nonce'):
             assert forbidden not in payload, (
@@ -17953,9 +18114,13 @@ class TestMemoryConsolidatorEntityStandingDecision:
     ):
         """(a) A flag matching an active standing decision is suppressed BEFORE
         dedup_flags; an unrelated flag survives; the stat counts the suppression."""
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            episode_limit=10,
+            memory_limit=10,
+        )
 
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
@@ -18015,9 +18180,13 @@ class TestMemoryConsolidatorEntityStandingDecision:
         """(b) Suppression is NOT resolution: a flag dropped by the standing-decision
         filter is EXCLUDED from acknowledge_resolved_flags, so its stage1_flag_marker
         (recurrence history) is preserved for when the decision is later lifted."""
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            episode_limit=10,
+            memory_limit=10,
+        )
 
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
@@ -18075,12 +18244,15 @@ class TestMemoryConsolidatorEntityStandingDecision:
         """
         from escalation.queue import EscalationQueue
 
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
-
         queue = EscalationQueue(tmp_path / 'escalations')
-        stage._escalation_queue = queue
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            episode_limit=10,
+            memory_limit=10,
+            escalation_queue=queue,
+        )
 
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
@@ -18141,10 +18313,14 @@ class TestMemoryConsolidatorEntityStandingDecision:
         has to distinguish "0" from "absent" (reviewer finding correctness,
         amendment pass).
         """
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
-        stage.remediation_findings = [{'description': 'fix me'}]
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            episode_limit=10,
+            memory_limit=10,
+            remediation_findings=[{'description': 'fix me'}],
+        )
 
         base_report = self._make_base_report([self._strong_flag('oversized_entity')])
         esd_mock = AsyncMock()
@@ -18206,9 +18382,9 @@ class TestMemoryConsolidatorSuppressionStreak:
             journal=AsyncMock(),
             config=config,
             scope=_scope('p', '/proj'),
+            episode_limit=10,
+            memory_limit=10,
         )
-        stage.episode_limit = 10
-        stage.memory_limit = 10
         return stage
 
     async def _run_cycle(self, stage, run_id: str, flags: list[dict]) -> StageReport:
@@ -18261,7 +18437,7 @@ class TestMemoryConsolidatorSuppressionStreak:
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path / 'escalations')
-        stage._escalation_queue = queue
+        set_stage_inputs(stage, escalation_queue=queue)
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
 
@@ -18283,7 +18459,7 @@ class TestMemoryConsolidatorSuppressionStreak:
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path / 'escalations')
-        stage._escalation_queue = queue
+        set_stage_inputs(stage, escalation_queue=queue)
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
 
@@ -18359,7 +18535,7 @@ class TestMemoryConsolidatorSuppressionStreak:
             await self._suppressing_cycle(stage, 'r-rem-1')
             await self._suppressing_cycle(stage, 'r-rem-2')
 
-            stage.remediation_findings = [{'description': 'fix me'}]
+            set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
             with patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.'
                 'update_suppression_streaks',
@@ -18379,7 +18555,7 @@ class TestMemoryConsolidatorSuppressionStreak:
         the per-cycle escape reported it, so the two must be handed one N."""
         from escalation.queue import EscalationQueue
 
-        stage._escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        set_stage_inputs(stage, escalation_queue=EscalationQueue(tmp_path / 'escalations'))
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
         storm = AsyncMock(return_value=[])
@@ -18452,9 +18628,13 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         }
 
     def _make_stage(self, mock_deps):
-        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
-        stage.episode_limit = 10
-        stage.memory_limit = 10
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            episode_limit=10,
+            memory_limit=10,
+        )
         # Hook A is not under test here; leave it nothing to read.
         stage.memory.recon_ledger = None
         return stage
@@ -18596,7 +18776,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         """
         stage = self._make_stage(mock_deps)
         self._corroborating_memory(stage)
-        stage.remediation_findings = [{'description': 'fix me'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         specimen = self._stranded_flag(flag_type='stranded_merge_phase_liveness')
         base_report = self._make_base_report([specimen])
@@ -18644,7 +18824,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         stage = self._make_stage(mock_deps)
         stage.memory.get_memories_by_metadata = AsyncMock(return_value=[])
         stage.memory.get_entity = AsyncMock(return_value={'nodes': [], 'edges': []})
-        stage.remediation_findings = [{'description': 'fix me'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         base_report = self._make_base_report([{'task_id': '9', 'flag_type': 'task_absent'}])
 
@@ -18749,7 +18929,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     async def test_guard_failure_on_a_remediation_pass_is_also_swallowed(self, mock_deps):
         """(e) Both paths call the guard, so both must survive its failure."""
         stage = self._make_stage(mock_deps)
-        stage.remediation_findings = [{'description': 'fix me'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
         specimen = self._stranded_flag()
         base_report = self._make_base_report([specimen])
 
@@ -18778,7 +18958,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         stage = self._make_stage(mock_deps)
         self._corroborating_memory(stage)
         queue = EscalationQueue(tmp_path / 'escalations')
-        stage._escalation_queue = queue
+        set_stage_inputs(stage, escalation_queue=queue)
 
         n = PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE + 1
         storm_flags = [self._stranded_flag(flag_type=f'task_stranded_v{i}') for i in range(n)]
@@ -18803,7 +18983,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path / 'escalations')
-        stage._escalation_queue = queue
+        set_stage_inputs(stage, escalation_queue=queue)
         return queue
 
     @staticmethod
@@ -18822,7 +19002,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         stage = self._make_stage(mock_deps)
         self._corroborating_memory(stage)
         queue = self._wire_queue(stage, tmp_path)
-        stage.remediation_findings = [{'description': 'fix me'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         n = PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE + 1
         storm_flags = [self._stranded_flag(flag_type=f'task_stranded_v{i}') for i in range(n)]
@@ -18845,7 +19025,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         stage = self._make_stage(mock_deps)
         self._degraded_memory(stage)
         queue = self._wire_queue(stage, tmp_path)
-        stage.remediation_findings = [{'description': 'fix me'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
         stage.journal.get_recent_runs = AsyncMock(
             return_value=unresolved_passes(
                 '3105', project_id='p', count=UNRESOLVED_CORROBORATION_STREAK_THRESHOLD - 1,
@@ -18903,7 +19083,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         """No result, no disclosure: the escape is gated on the guard having answered."""
         stage = self._make_stage(mock_deps)
         queue = self._wire_queue(stage, tmp_path)
-        stage.remediation_findings = [{'description': 'fix me'}]
+        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
         base_report = self._make_base_report([self._stranded_flag()])
 
         with (
