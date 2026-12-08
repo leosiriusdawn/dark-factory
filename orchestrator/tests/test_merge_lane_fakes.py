@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _held_loop_clock import held_loop_clock, step_held_loop_clock
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
@@ -32,6 +31,7 @@ from _merge_lane_fakes import (
     real_paced_verify_clock,
 )
 from _orch_helpers import wait_responsive
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.verify import VerifyResult
 
@@ -509,7 +509,11 @@ def _leaves_no_task_pending() -> Iterator[None]:
     assert asyncio.all_tasks() <= before
 
 
-_PAST_ANY_DEADLINE_SECS = 1_000_000
+_PAST_ANY_DEADLINE_LOOP_SECS = 10_000_000  # under 2**24, where the virtual clock stops firing timers: tkt_0RXWH83CCRAQ589CQP69S9RCFF
+
+_OUTCOME_WAITS = pytest.mark.parametrize(
+    'wait', [{}, {'timeout': None}], ids=['default-deadline', 'no-deadline'],
+)
 
 
 class TestLaneRunReachesABarrier:
@@ -591,54 +595,51 @@ class TestLaneRunReachesABarrier:
 class TestLaneRunOutcome:
     """``LaneRun.outcome`` watches the lane's ``run()`` while it waits for a request."""
 
+    @_OUTCOME_WAITS
     @pytest.mark.asyncio
-    async def test_a_lane_whose_run_returns_first_fails_naming_the_request(self):
+    async def test_a_lane_whose_run_returns_first_fails_naming_the_request(
+        self, wait: dict[str, float | None],
+    ):
         async with _lane_run(_returns) as run:
             with pytest.raises(LaneStoppedBeforeResolving) as raised:
-                await run.outcome(_request('H'))
+                await run.outcome(_request('H'), **wait)
 
         assert raised.value.task_id == 'H'
         assert isinstance(raised.value, AssertionError)
 
+    @_OUTCOME_WAITS
     @pytest.mark.asyncio
-    async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
+    async def test_a_lane_whose_run_raises_first_propagates_that_exception(
+        self, wait: dict[str, float | None],
+    ):
         async with _lane_run(_raises_boom) as run:
             with pytest.raises(RuntimeError, match='boom'):
-                await run.outcome(_request('H'))
+                await run.outcome(_request('H'), **wait)
 
+    @_OUTCOME_WAITS
     @pytest.mark.asyncio
-    async def test_with_no_timeout_no_clock_reading_ends_the_wait(self):
-        request = _request('H')
-        async with _lane_run() as run:
-            with _leaves_no_task_pending(), held_loop_clock():
-                resolved = asyncio.create_task(run.outcome(request, timeout=None))
-                await asyncio.sleep(0)
-                await step_held_loop_clock(_PAST_ANY_DEADLINE_SECS)
-                assert not resolved.done()
-
-                request.result.set_result('merged')
-                assert await resolved == 'merged'
-
-    @pytest.mark.asyncio
-    async def test_with_no_timeout_a_lane_whose_run_returns_first_fails_naming_the_request(self):
-        async with _lane_run(_returns) as run:
-            with pytest.raises(LaneStoppedBeforeResolving) as raised:
-                await run.outcome(_request('H'), timeout=None)
-
-        assert raised.value.task_id == 'H'
-        assert isinstance(raised.value, AssertionError)
-
-    @pytest.mark.asyncio
-    async def test_with_no_timeout_a_lane_whose_run_raises_first_propagates_that_exception(self):
-        async with _lane_run(_raises_boom) as run:
-            with pytest.raises(RuntimeError, match='boom'):
-                await run.outcome(_request('H'), timeout=None)
-
-    @pytest.mark.asyncio
-    async def test_a_resolved_request_wins_over_a_lane_that_has_returned(self):
+    async def test_a_resolved_request_wins_over_a_lane_that_has_returned(
+        self, wait: dict[str, float | None],
+    ):
         request = _request('H')
         request.result.set_result('merged')
         async with _lane_run(_returns) as run:
-            await asyncio.sleep(0)
-            assert run.task.done()
-            assert await run.outcome(request, timeout=None) == 'merged'
+            await asyncio.wait({run.task})
+            assert await run.outcome(request, **wait) == 'merged'
+
+    @virtual_clock_test
+    async def test_with_no_timeout_no_deadline_ends_the_wait(self):
+        """The request resolves ten million idle loop-clock seconds in.
+
+        A loop-clock deadline fires before that, whenever it was armed. A
+        wall-clock deadline polled in loop-clock slices (``wait_responsive``)
+        would need tens of millions of slices to get there, so its cap ends it
+        first.
+        """
+        request = _request('H')
+        asyncio.get_running_loop().call_later(
+            _PAST_ANY_DEADLINE_LOOP_SECS, request.result.set_result, 'merged',
+        )
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                assert await run.outcome(request, timeout=None) == 'merged'
