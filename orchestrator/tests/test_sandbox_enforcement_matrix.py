@@ -740,12 +740,12 @@ class TestSandboxEnforcementMatrix:
         self, landlock_matrix_scaffold,
     ):
         # Task 4840: an extension of the uv/tree-sitter cache group, like 08b.
-        # npm's cache is redirected (sandbox_tool_env) under the lane
-        # .task-meta/<name>/ rather than granted at ~/.npm. The tool must be
+        # npm's cache is redirected (sandbox_tool_env) under the task root
+        # .task-meta/task-<id>/ rather than granted at ~/.npm. The tool must be
         # able to create its own cache root there from inside the sandbox,
         # while ~/.npm stays read-only.
         scaffold = landlock_matrix_scaffold
-        redirect_root = scaffold.task_meta / 'npm-cache'
+        redirect_root = scaffold.task_root / 'npm-cache'
         assert not redirect_root.exists()
 
         probe = uuid.uuid4().hex

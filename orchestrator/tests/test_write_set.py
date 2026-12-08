@@ -20,9 +20,12 @@ Test coverage:
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import os
 import subprocess
+import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -42,6 +45,7 @@ from orchestrator.agents.write_set import (
 )
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, markup_sink
+from orchestrator.task_meta_gc import sweep_task_roots
 
 pytestmark = pytest.mark.medium
 
@@ -574,10 +578,39 @@ class TestSandboxToolEnv:
     harness redirects for a sandboxed role so a tool's cache lands in a row the
     write set already grants, instead of a home-directory cache it does not."""
 
-    def test_npm_cache_redirects_under_the_lane_task_meta(self, tmp_path: Path):
+    def test_npm_cache_redirects_under_the_task_root(self, tmp_path: Path):
         ws = make_write_set(tmp_path)
 
-        assert sandbox_tool_env(ws)['npm_config_cache'] == str(ws.task_meta / 'npm-cache')
+        assert sandbox_tool_env(ws)['npm_config_cache'] == str(ws.task_root / 'npm-cache')
+
+    def test_every_redirect_lies_inside_the_task_root(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+
+        for var, value in sandbox_tool_env(ws).items():
+            target = Path(value)
+            assert target != ws.task_root and target.is_relative_to(ws.task_root), (
+                f'{var}={value} is not strictly inside the task root {ws.task_root}: '
+                'task_meta_gc.py::TaskMetaGc reclaims only task roots, and a cold '
+                "worktree's lane root is never reaped; see "
+                'docs/sandbox-fleet-status.md §Tool caches'
+            )
+
+    def test_redirect_is_reclaimed_with_its_terminal_task_root(self, tmp_path: Path):
+        ws = make_write_set(tmp_path)
+        redirects = [Path(v) for v in sandbox_tool_env(ws).values()]
+        for target in redirects:
+            target.mkdir(parents=True)
+            (target / 'cached-entry').write_text('cache')
+
+        async def all_done(ids: list[str]) -> tuple[Mapping[str, str], Exception | None]:
+            return {task_id: 'done' for task_id in ids}, None
+
+        result = asyncio.run(sweep_task_roots(
+            ws.worktree.parent, read_statuses=all_done, grace_secs=1.0, now=time.time() + 60,
+        ))
+
+        assert result.failures == ()
+        assert not any(target.exists() for target in redirects)
 
     def test_every_redirect_lies_inside_a_non_tmp_writable_row(self, tmp_path: Path):
         ws = make_write_set(tmp_path)
