@@ -1,0 +1,170 @@
+"""The implementer shape's shadow runner: production's accepted plan, re-run by a candidate in its own worktree.
+
+Implements ``shadow_eval.ShadowRunner`` (``plans/live-shadow-eval-prd.md``,
+task 5388). A cell is prepared as a detached eval worktree at the cell's base
+with its fixture beside it, run through ``run_shadow_eval``, and released by
+removing both. The runner holds no state between calls and none shared across
+cells, so any number of cells run at once.
+
+Waiting on a usage cap belongs to the borrowed gate and
+``invoke_with_cap_retry``. The runner only reports how the run ended: a cell
+that spent the cap-wait sanity bound, or that its provider refused on a limit,
+is excluded rather than scored.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
+from shared.usage_gate import UsageGate
+
+from orchestrator.agents.roles import IMPLEMENTER
+from orchestrator.config import OrchestratorConfig
+from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
+from orchestrator.evals.metrics import EvalMetrics
+from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.evals.runner import CAP_PATIENCE_SPENT_OUTCOME, PROVIDER_LIMIT_OUTCOME
+from orchestrator.evals.shadow_invocation import run_shadow_eval
+from orchestrator.evals.snapshots import cleanup_eval_worktree, create_eval_worktree
+from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
+from orchestrator.shadow_types import ShadowShape
+
+__all__ = [
+    'SHADOW_CELL_CEILING_MINUTES',
+    'ImplementerShadowRunner',
+    'ProductionPlanMissing',
+    'ShapeNotWired',
+    'fresh_plan',
+]
+
+SHADOW_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
+"""A cell's wall-clock ceiling: never shorter than a cap wait the gate may legitimately sit out (task 11768 replaces it)."""
+
+_FIXTURE_NAME = 'fixture.json'
+_PLAN_ITEM_KINDS = ('prerequisites', 'steps')
+
+_RUN_ENDS: Mapping[str, RunEnd] = MappingProxyType({
+    CAP_PATIENCE_SPENT_OUTCOME: RunEnd.USAGE_CAP,
+    PROVIDER_LIMIT_OUTCOME: RunEnd.PROVIDER_LIMIT,
+})
+"""The eval outcomes that say nothing of the candidate; every other outcome is a completed run."""
+
+
+class ShapeNotWired(ValueError):
+    """The cell's shape has no runner here."""
+
+    def __init__(self, shape: ShadowShape) -> None:
+        super().__init__(f'ImplementerShadowRunner runs the implementer shape only (got {shape.value!r})')
+        self.shape = shape
+
+
+class ProductionPlanMissing(LookupError):
+    """Production has no accepted plan for the task, so there is nothing to re-run."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f'no production plan.json for task {task_id!r}')
+        self.task_id = task_id
+
+
+def fresh_plan(plan: Mapping[str, Any]) -> dict:
+    """A copy of *plan* with every prerequisite and step pending and uncommitted."""
+    fresh = copy.deepcopy(dict(plan))
+    for kind in _PLAN_ITEM_KINDS:
+        for item in fresh.get(kind) or []:
+            item['status'] = 'pending'
+            item['commit'] = None
+    return fresh
+
+
+def _fixture_path(worktree: Path) -> Path:
+    return worktree.parent / _FIXTURE_NAME
+
+
+def _served_model(metrics: EvalMetrics) -> str | None:
+    """The model the provider reported serving the implementer, None when no dispatch observed one."""
+    records = (metrics.dispatched_models or {}).get(IMPLEMENTER.name, [])
+    return next((record['served_model_id'] for record in records if record['served_model_id']), None)
+
+
+def _run_outcome(result: EvalResult, results: ResultStore) -> CellRunOutcome:
+    metrics = EvalMetrics.from_dict(result.metrics)
+    return CellRunOutcome(
+        end=_RUN_ENDS.get(result.outcome, RunEnd.COMPLETED),
+        metrics=metrics,
+        result_path=results.path_for(result),
+        cost_usd=metrics.cost_usd,
+        served_model=_served_model(metrics),
+    )
+
+
+class ImplementerShadowRunner:
+    """Runs an implementer-shape cell: the candidate executes production's plan from the task's base."""
+
+    def __init__(
+        self,
+        base_config: OrchestratorConfig,
+        *,
+        usage_gate: UsageGate | None,
+        production_plan: Callable[[str], dict | None],
+        results: ResultStore,
+        verify_commands: Callable[[str], dict[str, str]] = live_verify_commands,
+    ) -> None:
+        self._base_config = base_config
+        self._usage_gate = usage_gate
+        self._production_plan = production_plan
+        self._results = results
+        self._verify_commands = verify_commands
+
+    async def prepare(self, request: CellRequest) -> Path:
+        fixture = self._fixture(request)
+        project_root = self._base_config.project_root
+        worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], request.cell.base_sha)
+        try:
+            _fixture_path(worktree).write_text(json.dumps(fixture, indent=2))
+        except Exception:
+            await cleanup_eval_worktree(project_root, worktree)
+            raise
+        return worktree
+
+    def _fixture(self, request: CellRequest) -> dict:
+        """The cell's fixture, its plan production's own, reopened and owned by the fixture id."""
+        cell = request.cell
+        if cell.shape is not ShadowShape.IMPLEMENTER:
+            raise ShapeNotWired(cell.shape)
+        plan = self._production_plan(cell.task_id)
+        if plan is None:
+            raise ProductionPlanMissing(cell.task_id)
+        fixture = build_live_fixture(
+            request.task,
+            base_sha=cell.base_sha,
+            project_root=self._base_config.project_root,
+            plan=fresh_plan(plan),
+            verify_commands=self._verify_commands(cell.project_id),
+            shape=cell.shape,
+            cell_id=cell.cell_id,
+        )
+        # The workflow re-plans live from an initial plan owned by another task id.
+        return {**fixture, 'plan': {**fixture['plan'], 'task_id': fixture['id']}}
+
+    async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
+        result = await run_shadow_eval(
+            _fixture_path(worktree),
+            request.candidate,
+            self._base_config,
+            worktree_path=worktree,
+            usage_gate=self._usage_gate,
+            store=self._results,
+            timeout_override=SHADOW_CELL_CEILING_MINUTES,
+        )
+        return _run_outcome(result, self._results)
+
+    async def release(self, request: CellRequest, worktree: Path) -> None:
+        await cleanup_eval_worktree(self._base_config.project_root, worktree)
+        _fixture_path(worktree).unlink(missing_ok=True)

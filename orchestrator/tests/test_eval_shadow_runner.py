@@ -17,12 +17,6 @@ import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
 from _workflow_helpers import PLAN, AgentStub
-from orchestrator.evals.shadow_runner import (
-    ImplementerShadowRunner,
-    ProductionPlanMissing,
-    ShapeNotWired,
-    fresh_plan,
-)
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 from shared.usage_gate import UsageGate
 
@@ -30,6 +24,12 @@ from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import EvalResult, ResultStore
+from orchestrator.evals.shadow_runner import (
+    ImplementerShadowRunner,
+    ProductionPlanMissing,
+    ShapeNotWired,
+    fresh_plan,
+)
 from orchestrator.evals.snapshots import eval_worktree_root
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_eval import CellRequest, RunEnd
