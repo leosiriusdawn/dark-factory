@@ -3351,6 +3351,114 @@ class TestEndpointRoutedClaudeLeavesThePoolAlone:
         mock_sleep.assert_not_awaited()
 
 
+async def _frozen_pool_gate() -> UsageGate:
+    """A real two-account gate whose every account is capped two hours out."""
+    gate = make_gate(['a', 'b'], wait_for_reset=False)
+    resets_at = datetime.now(UTC) + timedelta(hours=2)
+    for _ in gate.account_names:
+        async with gate.invoke_slot(park=False) as slot:
+            slot.report(CapHit(resets_at=resets_at, reason="You've hit your weekly limit"))
+    assert gate.capped_account_names == ('a', 'b')
+    return gate
+
+
+class _ClaudePoolLeased(AssertionError):
+    """An invocation that spends no pool account asked the Claude pool for a lease."""
+
+
+def _lease_tripwire(gate: UsageGate):
+    """Fail the moment *gate* is asked for a lease, instead of parking on its frozen pool."""
+    return patch.object(
+        gate, 'before_invoke',
+        side_effect=_ClaudePoolLeased('a non-pool invocation asked the Claude pool for a lease'),
+    )
+
+
+_NON_POOL_ROUTES = [
+    pytest.param('codex', {}, id='codex'),
+    pytest.param('zcode', {}, id='zcode'),
+    pytest.param('mimo', {}, id='mimo'),
+    pytest.param(
+        'claude',
+        {'endpoint': ClaudeEndpoint(base_url='http://127.0.0.1:8317', auth_token='proxy-key')},
+        id='claude-endpoint',
+    ),
+]
+
+
+@pytest.mark.asyncio
+class TestNonPoolInvocationNeverWaitsOnTheClaudePool:
+    """Defect 5388-nonpool-claude-pool-wait: an invocation that spends no
+    leased account (codex, zcode, mimo, or claude sent to an explicit endpoint)
+    still took a Claude pool slot. So a frozen Claude pool parked it, and its
+    own backend's window reset was slept while that slot was held.
+
+    The pool here is really frozen and ``park_on_frozen_pool`` is left at its
+    default, so a call that reached the pool would park. The tripwire turns
+    that park into an immediate failure.
+    """
+
+    @pytest.mark.parametrize(('backend', 'route'), _NON_POOL_ROUTES)
+    async def test_dispatches_at_once_on_a_frozen_pool_without_a_lease(self, backend, route):
+        gate = await _frozen_pool_gate()
+        cli = scripted_invoke(make_result(output='complete'))
+        with (
+            _lease_tripwire(gate) as lease,
+            patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep,
+        ):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend=backend, prompt='hi', **route,
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == [None]
+        lease.assert_not_called()
+        mock_sleep.assert_not_awaited()
+        assert got.account_name not in gate.account_names
+        assert gate.capped_account_names == ('a', 'b')
+
+    async def test_backend_window_is_slept_holding_no_claude_slot(self):
+        gate = await _frozen_pool_gate()
+        now_local = datetime.now().astimezone()
+        reset_at = (now_local + timedelta(minutes=2)).replace(second=0, microsecond=0)
+        cli = scripted_invoke(
+            _backend_cap(_codex_usage_window_text(reset_at)),
+            make_result(output='complete'),
+        )
+        with (
+            _lease_tripwire(gate) as lease,
+            patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep,
+        ):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='codex', prompt='review this',
+            )
+
+        assert got.success is True
+        assert mock_sleep.await_count == 1
+        window = (reset_at - now_local).total_seconds()
+        assert abs(mock_sleep.await_args_list[0].args[0] - window) <= 5
+        assert [c['oauth_token'] for c in cli.calls] == [None, None]
+        assert cli.calls[1]['prompt'] == 'review this'
+        assert not cli.calls[1].get('resume_session_id')
+        lease.assert_not_called()
+
+    async def test_claude_pool_invocation_still_parks_then_raises(self):
+        """Regression guard: a pool invocation on the same frozen gate still
+        parks, and spending its patience raises with the pool's snapshot."""
+        gate = await _frozen_pool_gate()
+        cli = scripted_invoke(make_result(output='complete'))
+        with pytest.raises(AllAccountsCappedException) as exc_info:
+            await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude', prompt='hi',
+                cap_wait_sanity_secs=0.0,
+            )
+
+        assert cli.calls == []
+        frozen = exc_info.value.pool_frozen
+        assert frozen is not None
+        assert frozen.capped_account_names == ('a', 'b')
+
+
 # ===================================================================
 # TestVestigialParamsRemoved  (step-1 regression guard)
 # ===================================================================
