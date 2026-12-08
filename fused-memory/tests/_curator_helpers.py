@@ -284,6 +284,38 @@ def exhaustible_embedder() -> ExhaustibleEmbedder:
     return ExhaustibleEmbedder(make_config().embedder.dimensions)
 
 
+class KeyedEmbedder:
+    """A corpus embedder that embeds an input to the vector of the first keyword it contains.
+
+    Each direction is zero-padded to *dimensions*. An input naming no keyword
+    fails the test, and after :meth:`exhaust` each call raises as
+    :class:`ExhaustibleEmbedder`'s does.
+    """
+
+    def __init__(self, dimensions: int, directions: Mapping[str, Sequence[float]]) -> None:
+        self._vectors = {
+            keyword: [*direction, *([0.0] * (dimensions - len(direction)))]
+            for keyword, direction in directions.items()
+        }
+        self._exhausted = False
+
+    def exhaust(self) -> None:
+        self._exhausted = True
+
+    async def create(self, input_data: str) -> list[float]:
+        if self._exhausted:
+            raise make_insufficient_quota_error()
+        for keyword, vector in self._vectors.items():
+            if keyword in input_data:
+                return vector
+        raise AssertionError(f'KeyedEmbedder: no keyword of {list(self._vectors)} in {input_data!r}')
+
+
+def keyed_embedder(directions: Mapping[str, Sequence[float]]) -> KeyedEmbedder:
+    """A :class:`KeyedEmbedder` sized to :func:`make_config`'s embedder."""
+    return KeyedEmbedder(make_config().embedder.dimensions, directions)
+
+
 def in_memory_corpus_curator(
     embedder: CorpusEmbedder,
     config: FusedMemoryConfig | None = None,

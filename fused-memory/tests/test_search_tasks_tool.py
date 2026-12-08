@@ -16,12 +16,14 @@ from _curator_helpers import (
     ExhaustibleEmbedder,
     exhaustible_embedder,
     in_memory_corpus_curator,
+    keyed_embedder,
     make_config,
 )
 from mcp.server.fastmcp import FastMCP
+from qdrant_client import AsyncQdrantClient
 
 from fused_memory.middleware.curator_types import CandidateTask
-from fused_memory.middleware.task_curator import CorpusSearchError, TaskCurator
+from fused_memory.middleware.task_curator import CorpusSearchError, NoStoredVectorError, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
@@ -163,6 +165,115 @@ class TestSearchCorpus:
         curator = in_memory_corpus_curator(embedder)
         try:
             assert await curator.search_corpus('anything', 'p') == []
+        finally:
+            await curator.close()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Curator layer: TaskCurator.search_corpus_near_task
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+_NEAR_TASK_DIRECTIONS = {
+    'kwOrigin': [1.0, 0.0, 0.0],
+    'kwNearby': [0.9, 0.43589, 0.0],
+    'kwFaraway': [0.2, 0.0, 0.9798],
+    'kwExcluded': [0.95, 0.31225, 0.0],
+}
+_NEAR_TASK_PROJECT = 'p'
+
+
+@asynccontextmanager
+async def _near_task_corpus(
+    qdrant_client: AsyncQdrantClient | None = None,
+) -> AsyncIterator[tuple[TaskCurator, Any]]:
+    """A curator whose corpus holds origin N=1, near=2, far=3 and excluded x=4, and its embedder."""
+    embedder = keyed_embedder(_NEAR_TASK_DIRECTIONS)
+    curator = in_memory_corpus_curator(embedder, qdrant_client=qdrant_client)
+    try:
+        for task_id, keyword in (('1', 'kwOrigin'), ('2', 'kwNearby'), ('3', 'kwFaraway'), ('4', 'kwExcluded')):
+            await curator.record_task(task_id, CandidateTask(title=f'task {keyword}'), _NEAR_TASK_PROJECT)
+        yield curator, embedder
+    finally:
+        await curator.close()
+
+
+class TestSearchCorpusNearTask:
+    @pytest.mark.asyncio
+    async def test_neighbours_rank_by_the_stored_vector_and_leave_out_the_task_and_exclusions(self):
+        async with _near_task_corpus() as (curator, _):
+            hits = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.0, exclude_task_ids=['4'],
+            )
+            query_hits = await curator.search_corpus('task kwNearby', _NEAR_TASK_PROJECT, score_threshold=0.0)
+
+        assert [hit['task_id'] for hit in hits] == ['2', '3']
+        assert hits[0]['score'] > hits[1]['score']
+        assert {frozenset(hit) for hit in hits} == {frozenset(query_hits[0])}
+        assert hits[0]['title'] == 'task kwNearby'
+
+    @pytest.mark.asyncio
+    async def test_limit_and_score_threshold_are_honoured(self):
+        async with _near_task_corpus() as (curator, _):
+            above_threshold = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.5, exclude_task_ids=['4'],
+            )
+            limited = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=1, score_threshold=0.0,
+            )
+
+        assert [hit['task_id'] for hit in above_threshold] == ['2']
+        assert [hit['task_id'] for hit in limited] == ['4']
+
+    @pytest.mark.asyncio
+    async def test_no_embedding_call_is_made(self):
+        async with _near_task_corpus() as (curator, embedder):
+            before = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.0,
+            )
+            embedder.exhaust()
+            after = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.0,
+            )
+
+        assert [hit['task_id'] for hit in after] == [hit['task_id'] for hit in before] == ['4', '2', '3']
+
+    @pytest.mark.asyncio
+    async def test_a_task_never_recorded_has_no_stored_vector(self):
+        async with _near_task_corpus() as (curator, _):
+            with pytest.raises(NoStoredVectorError) as raised:
+                await curator.search_corpus_near_task(
+                    '99', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.0,
+                )
+
+        assert (raised.value.project_id, raised.value.task_id) == (_NEAR_TASK_PROJECT, '99')
+        assert raised.value.error_type == 'NoStoredVector'
+
+    @pytest.mark.asyncio
+    async def test_a_project_with_no_collection_has_no_stored_vector_and_gains_none(self):
+        client = AsyncQdrantClient(location=':memory:')
+        curator = in_memory_corpus_curator(keyed_embedder(_NEAR_TASK_DIRECTIONS), qdrant_client=client)
+        try:
+            with pytest.raises(NoStoredVectorError) as raised:
+                await curator.search_corpus_near_task('1', 'never_filed', limit=10, score_threshold=0.0)
+            collections = (await client.get_collections()).collections
+        finally:
+            await curator.close()
+
+        assert (raised.value.project_id, raised.value.task_id) == ('never_filed', '1')
+        assert collections == []
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_qdrant_raises_corpus_search_error(self):
+        config = make_config()
+        config.mem0.qdrant_url = 'http://127.0.0.1:9'
+        curator = TaskCurator(
+            config=config, taskmaster=None,
+            embedder=exhaustible_embedder(), qdrant_client=None,
+        )
+        try:
+            with pytest.raises(CorpusSearchError):
+                await curator.search_corpus_near_task('1', 'p', limit=10, score_threshold=0.0)
         finally:
             await curator.close()
 
