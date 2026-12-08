@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _injected_backends import injected_backends
 
 from fused_memory.reconciliation.recon_ledger import (
     ReconLedgerRecord,
@@ -79,7 +80,7 @@ async def merge_memory_service(mock_config, tmp_path, build_memory_service):
     svc = build_memory_service(
         mock_config, graphiti=MagicMock(), mem0=MagicMock(), recon_ledger=ledger,
     )
-    svc.graphiti.merge_entities = AsyncMock(return_value={
+    injected_backends(svc).graphiti.merge_entities = AsyncMock(return_value={
         'surviving_uuid': _SURVIVING_UUID,
         'surviving_name': 'SurvivingName',
         'deprecated_uuid': _DEPRECATED_UUID,
@@ -252,7 +253,7 @@ class TestMergeEntitiesInvalidationWiring:
 
         # The authoritative merge result is unchanged.
         assert result['surviving_uuid'] == _SURVIVING_UUID
-        svc.graphiti.merge_entities.assert_awaited_once_with(
+        injected_backends(svc).graphiti.merge_entities.assert_awaited_once_with(
             _DEPRECATED_UUID, _SURVIVING_UUID, group_id=_PROJECT_ID
         )
 
@@ -285,6 +286,6 @@ class TestMergeEntitiesInvalidationWiring:
 
         # Merge is authoritative — its result survives the hook failure.
         assert result['surviving_uuid'] == _SURVIVING_UUID
-        svc.graphiti.merge_entities.assert_awaited_once()
+        injected_backends(svc).graphiti.merge_entities.assert_awaited_once()
         # The hook WAS attempted (its failure was swallowed, not skipped).
         svc.recon_ledger.list_entity_standing_decisions.assert_awaited()

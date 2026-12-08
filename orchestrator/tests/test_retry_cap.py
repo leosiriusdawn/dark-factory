@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import _init_harness_state_for_test
+from _packaged_defaults import load_packaged_defaults
 from pydantic import ValidationError
+from shared.testing_elision import ends_in_elided, starts_with_elided
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -19,6 +21,7 @@ from orchestrator.scheduler import (
     Scheduler,
     is_transient_api_requeue,
 )
+from orchestrator.triage_text import PASSAGE_CHARS, SUMMARY_CHARS
 
 # --- Fixtures -----------------------------------------------------------------
 
@@ -83,6 +86,21 @@ class TestTransientRequeueCapConfig:
     def test_zero_raises_validation_error(self, tmp_path: Path):
         with pytest.raises(ValidationError):
             OrchestratorConfig(project_root=tmp_path, transient_requeue_cap=0)
+
+
+# --- Config: requeue_cap field ---------------------------------------------
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestRequeueCapConfig:
+    def test_default_is_10(self):
+        assert OrchestratorConfig().requeue_cap == 10
+
+    def test_field_default_agrees_with_packaged_defaults(self):
+        assert (
+            OrchestratorConfig.model_fields['requeue_cap'].default
+            == load_packaged_defaults()['requeue_cap']
+        )
 
 
 # --- is_transient_api_requeue predicate --------------------------------------
@@ -790,6 +808,169 @@ class TestCapExhaustNamesProviderOutage:
         assert '3 genuine/0 transient' in queue.submitted[0].summary
 
 
+def _words(length: int, tail: str = '') -> str:
+    text = 'the architect session ended before confirm_plan was called; '
+    body = (text * (length // len(text) + 1))[:length - len(tail)]
+    return body + tail
+
+
+def _line_after(text: str, label: str) -> str:
+    [line] = [ln for ln in text.splitlines() if ln.startswith(label)]
+    return line[len(label):]
+
+
+class TestRetryCapTriageText:
+    """The cap-exhaust summary, event, report and detail keep their text whole
+    within the triage-text caps, and mark a cut with the house marker."""
+
+    async def _trigger(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ) -> tuple[_StubEscalationQueue, MagicMock, Path | None]:
+        scheduler.set_task_status = AsyncMock()
+        event_store = MagicMock(spec=EventStore)
+        scheduler.event_store = event_store
+        queue = _StubEscalationQueue()
+        report_path = await scheduler.trigger_retry_cap_exhausted(
+            't1', run_id='run-abc', cost_usd=0.0, escalation_queue=queue,
+            reports_dir=tmp_path / 'reports',
+        )
+        return queue, event_store, report_path
+
+    @pytest.mark.asyncio
+    async def test_a_long_last_reason_appears_whole_in_the_summary(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        reason = _words(380)
+        for _ in range(3):
+            _record_one(scheduler, 't1', reason=reason)
+
+        queue, _, _ = await self._trigger(scheduler, tmp_path)
+
+        assert reason in queue.submitted[0].summary
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_last_reason_leaves_a_capped_marked_summary(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        reason = _words(2_000)
+        for _ in range(3):
+            _record_one(scheduler, 't1', reason=reason)
+
+        queue, _, _ = await self._trigger(scheduler, tmp_path)
+
+        summary = queue.submitted[0].summary
+        assert len(summary) <= SUMMARY_CHARS
+        assert ends_in_elided(summary, reason)
+
+    @pytest.mark.asyncio
+    async def test_the_event_carries_a_long_last_reason_whole(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        reason = _words(600)
+        for _ in range(3):
+            _record_one(scheduler, 't1', reason=reason)
+
+        _, event_store, _ = await self._trigger(scheduler, tmp_path)
+
+        [data] = [
+            call.kwargs['data'] for call in event_store.emit.call_args_list
+            if call.args and call.args[0] == EventType.retry_cap_exhausted
+        ]
+        assert data['last_reason'] == reason
+
+    @pytest.mark.asyncio
+    async def test_the_report_carries_a_long_block_detail_whole(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        detail = _words(3_000)
+        for i in range(3):
+            scheduler.record_requeue(
+                't1', phase='plan', reason=f'r{i}', detail=detail,
+                run_id='run-abc', cost_usd=0.0,
+            )
+
+        _, _, report_path = await self._trigger(scheduler, tmp_path)
+
+        assert report_path is not None
+        blocks = [
+            ln for ln in report_path.read_text().splitlines()
+            if ln.startswith('- **Block detail:** ')
+        ]
+        assert blocks == ['- **Block detail:** ' + detail] * 3
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_block_detail_ends_in_the_marker(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        detail = _words(PASSAGE_CHARS * 2)
+        for i in range(3):
+            scheduler.record_requeue(
+                't1', phase='plan', reason=f'r{i}', detail=detail,
+                run_id='run-abc', cost_usd=0.0,
+            )
+
+        _, _, report_path = await self._trigger(scheduler, tmp_path)
+
+        assert report_path is not None
+        blocks = [
+            ln for ln in report_path.read_text().splitlines()
+            if ln.startswith('- **Block detail:** ')
+        ]
+        assert len(blocks) == 3
+        assert all(ends_in_elided(ln, detail) for ln in blocks)
+
+    @pytest.mark.parametrize(
+        ('last_detail', 'whole'),
+        [
+            pytest.param('stderr tail: upstream overloaded', True, id='short'),
+            pytest.param(_words(PASSAGE_CHARS * 2, ' FINAL upstream overloaded'), False, id='oversized'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_the_last_provider_error_keeps_its_end(
+        self, scheduler: Scheduler, tmp_path: Path, last_detail: str, whole: bool,
+    ):
+        statuses = [529] * 7 + [503] * 3
+        for i, status in enumerate(statuses):
+            scheduler.record_requeue(
+                't1', phase='execute', reason=f'Execute requeued: session {i} ended',
+                detail=last_detail if i == len(statuses) - 1 else f'detail {i}',
+                run_id='run-abc', cost_usd=0.0, api_error_status=status,
+                requeue_cause=RequeueCause.PROVIDER_SERVER_ERROR,
+            )
+
+        queue, _, _ = await self._trigger(scheduler, tmp_path)
+
+        error = _line_after(queue.submitted[0].detail, 'Last provider error: ')
+        if whole:
+            assert error == last_detail
+        else:
+            assert len(error) <= PASSAGE_CHARS
+            assert starts_with_elided(error, ' '.join(last_detail.split()))
+            assert error.endswith(' FINAL upstream overloaded')
+
+    @pytest.mark.asyncio
+    async def test_a_multi_line_provider_error_stays_on_its_labelled_line(
+        self, scheduler: Scheduler, tmp_path: Path,
+    ):
+        last_detail = (
+            'iteration=1 api_error_status=529 policy=transient-requeue\n'
+            'stderr tail: upstream overloaded_error'
+        )
+        for i, status in enumerate([529] * 10):
+            scheduler.record_requeue(
+                't1', phase='execute', reason=f'Execute requeued: session {i} ended',
+                detail=last_detail, run_id='run-abc', cost_usd=0.0,
+                api_error_status=status, requeue_cause=RequeueCause.PROVIDER_SERVER_ERROR,
+            )
+
+        queue, _, _ = await self._trigger(scheduler, tmp_path)
+
+        error = _line_after(queue.submitted[0].detail, 'Last provider error: ')
+        assert 'api_error_status=529' in error
+        assert error.endswith('upstream overloaded_error')
+
+
 class TestRequeueCauseRecorded:
     """Task 6771: record_requeue keeps the structured requeue cause on the
     RequeueRecord, and the cap trip carries the LAST record's cause onto the
@@ -992,8 +1173,37 @@ class TestHarnessIntegration:
         assert call is not None
         assert call.args == ('t1',)
         assert call.kwargs['run_id'] == 'run-test'
+        assert call.kwargs['cap'] == config.requeue_cap
         # cumulative cost summed across all 3 attempts
         assert call.kwargs['cost_usd'] == pytest.approx(3 * (5.0 + 2.5))
+
+    @pytest.mark.usefixtures('code_default_config')
+    @pytest.mark.asyncio
+    async def test_shipped_default_cap_fires_at_its_value(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        from orchestrator.workflow import WorkflowOutcome
+
+        cfg = OrchestratorConfig(max_per_module=1, project_root=tmp_path)
+        cap = cfg.requeue_cap
+        harness = _make_harness(cfg)
+        trigger = AsyncMock()
+        monkeypatch.setattr(harness.scheduler, 'trigger_retry_cap_exhausted', trigger)
+
+        for _ in range(cap - 1):
+            requeued = await harness._apply_retry_cap(
+                't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            )
+            assert requeued is True
+        assert trigger.await_count == 0
+
+        requeued_at_cap = await harness._apply_retry_cap(
+            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+        )
+        assert requeued_at_cap is False
+        assert trigger.await_count == 1
+        assert trigger.await_args is not None
+        assert trigger.await_args.kwargs['cap'] == cap
 
     @pytest.mark.asyncio
     async def test_done_clears_counter(self, config: OrchestratorConfig):

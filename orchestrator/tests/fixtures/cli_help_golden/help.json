@@ -344,8 +344,51 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "flake-ledger-accept": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--ruling TEXT",
+        "The human won't-fix ruling this cites: who ruled, when, and the item, for example \"Leo 2026-11-28, item 731\".  [required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] TEST_ID"
+  },
   "gate-identity": {
     "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "merge-test-schedule": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "merge-test-schedule plan": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--tip TEXT",
+        "The commit to plan, as one request on its merge-base with main.  [required]"
+      ],
       [
         "--help",
         "Show this message and exit."
@@ -452,7 +495,7 @@
         "Show this message and exit."
       ]
     ],
-    "usage": "[OPTIONS]"
+    "usage": "[OPTIONS] [NODES]..."
   },
   "verify-cache enable": {
     "options": [
@@ -463,6 +506,27 @@
       [
         "--config PATH",
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "verify-cache record-run": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree recorded."
+      ],
+      [
+        "--log-dir PATH",
+        "Where each module's raw output and shards are written (default: <project_root>/.df-verify-cache-record)."
+      ],
+      [
+        "--registry PATH",
+        "The registry the recordings are written to (default: the registry of the tree's main checkout)."
       ],
       [
         "--help",

@@ -521,7 +521,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # different module and its own comment says outright "do not read 1260 as a
 # claim about what this class costs", so borrowing it would let a Row 7
 # re-measurement silently move this module's ceiling -- the identical hazard
-# shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 # cites when it declines to borrow HEAVY_BARRIER_TEST_TIMEOUT.  The two
 # scenes are sized by different arithmetic anyway: Row 7 is 234 spawns with
 # zero bounded waits, this is 169 spawns plus a 180s bounded-wait path.
@@ -531,7 +531,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1080 is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
 #   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule
-#     shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
+#     shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 #     states: a mark
 #     meant as a FLOOR must never fall below the ambient ini default, or it
 #     starts narrowing its own module.  Until 2026-09-17 these first two were
@@ -774,15 +774,18 @@ RESPONSIVE_WAIT_WALL_CAP = int(RESPONSIVE_WAIT_STRETCH * MERGE_RESULT_TIMEOUT)  
 # THIS process is scheduled normally but its child `git`/verify subprocesses
 # are starved, the stretch buys a gate barrier nothing at all (see the helper's
 # "Limitation" section), so is 15 still right?  Yes, on two grounds:
-#   1. No gate-barrier failure has ever been MEASURED.  All three archived
-#      failures were result-future waits (45s, 45s, 25s).  Raising a nominal
-#      that has not been observed to fail is a plain widening, which this repo
-#      forbids as a flake fix (plans/flake-ledger-prd.md:216-223).
+#   1. A bigger number fixes no measured failure.  The three archived failures
+#      were result-future waits (45s, 45s, 25s), not gate barriers.  The one
+#      measured gate-barrier failure (task 12518) was a wait on child-process
+#      work that the wall cap ended while the lane was healthy; a bigger cap
+#      only makes that rarer, a plain widening, which this repo forbids as a
+#      flake fix (plans/flake-ledger-prd.md §5.5).
 #   2. It is not tight.  Every barrier in the LateArrival suite resolves inside
 #      a test that completes in ~5s end to end, against a 15s nominal and a 30s
 #      ceiling.
-# If a gate-barrier flake is ever measured, the fix is to make child-process
-# progress observable to the accounting, not to grow this number.  Never-narrow.
+# When a gate barrier's progress is child-process work, the fix is to wait on
+# lane state with no clock (`_merge_lane_fakes.py::LaneRun.reaches`), not to
+# grow this number.  Never-narrow.
 MERGE_GATE_BARRIER_TIMEOUT = MERGE_RESULT_TIMEOUT // 3  # 15s
 
 # Default worker-task join of _merge_worker_drive.py::stop_merge_worker,
@@ -916,7 +919,9 @@ async def wait_responsive(
     and children alike, so the proxy does fire there.  Load-independence is
     therefore real for whole-host oversubscription and absent for starvation
     confined to child processes.  Closing the latter needs child-progress
-    observability, not a bigger number.
+    observability, not a bigger number.  Where the awaited progress is a
+    lane's own state, a wait that reads no clock closes it instead
+    (``_merge_lane_fakes.py::LaneRun.reaches``, task 12518).
 
     COUPLED OBLIGATION
     ------------------
@@ -1842,13 +1847,12 @@ THE THREE MEASUREMENTS (task 4389, on this branch):
    task 3551 hit does not reach these modules.
 2. NOTHING HAS EVER WRITTEN THROUGH THEM.  ``/tmp/non-existent-for-test``,
    ``/tmp/non-existent`` and ``/tmp/pr`` were all ABSENT from the machine's
-   ``/tmp`` despite a long history of suite runs.  Four ``config.project_root``
+   ``/tmp`` despite a long history of suite runs.  Three ``config.project_root``
    reads can ``mkdir(parents=True)``:
    ``workflow.py::TaskWorkflow._archive_then_cleanup_config_dir`` and
-   ``workflow.py::TaskWorkflow._invoke`` (transcript archive),
+   ``workflow.py::TaskWorkflow._invoke`` (transcript archive), and
    ``workflow.py::TaskWorkflow._run_scoped_verification_with_infra_retry``
-   (verify archive), and ``workflow.py::TaskWorkflow._maybe_file_chronic_flakes``
-   (chronic-flake ledger).  Their absence on disk is direct evidence those paths
+   (verify archive).  Their absence on disk is direct evidence those paths
    are never reached under these mocks.  There is no file leak to fix — and that
    claim is not left to age, it is TRIPWIRED by
    ``TestMockWorkflowProjectRootContract`` in test_steward_scaffolding_guards.py,

@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Literal, TypeVar
 
 from shared.asyncio_tasks import cancel_bounded
+from shared.quality_series.rows import CharterClass
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import (
     ActorClass,
@@ -42,6 +43,7 @@ from orchestrator.unblock_types import BlockClass
 from orchestrator.verify_categories import FailureCategory
 
 __all__ = [
+    "SHUTDOWN_DRAIN_CANCEL_REASON",
     "STATE_TO_STATUS",
     "BlockDisposition",
     "CancellationScope",
@@ -56,6 +58,7 @@ __all__ = [
     "StewardReescalatedL1",
     "StewardResolved",
     "StewardTerminalDecision",
+    "StewardWait",
     "TerminalReport",
     "WorkflowCancelled",
     "WorkflowOutcome",
@@ -90,6 +93,12 @@ class WorkflowOutcome(enum.Enum):
     CANCELLED = 'cancelled'
     MERGE_DEFERRED = 'merge-deferred'
     SOFT_CANCELLED = 'soft-cancelled'
+
+
+# The block_reason a hard-cancelled run carries when the harness's own
+# shutdown drain cancelled it; shared by the harness cancel-cause ladder and
+# the digest's spend classifier.
+SHUTDOWN_DRAIN_CANCEL_REASON = 'shutdown_drain'
 
 
 @dataclass(frozen=True)
@@ -164,6 +173,16 @@ class TerminalReport:
     # ``retry_cap_trip`` facts.  UNCLASSIFIED on every exit whose producer
     # stamps none.
     requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
+    # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block
+    # cause, carried to TaskReport by Harness._run_slot.
+    charter_class: CharterClass | None = None
+    # The merge commit this run landed on main (TaskWorkflow._merge_sha), None
+    # when it landed none; the harness hands it to ReviewCheckpoint.record_merge.
+    merge_sha: str | None = None
+    # True when run() ended because its task was hard-cancelled
+    # (``WorkflowCancelled('hard')``). The harness, which knows why it
+    # cancelled, maps it onto ``TaskReport.block_reason``.
+    hard_cancelled: bool = False
 
 
 class RequeueKind(enum.Enum):
@@ -1024,6 +1043,16 @@ StewardOutcome = (
     | StewardInterrupted
     | StewardBudgetExhausted
 )
+
+
+class StewardWait(enum.Enum):
+    """The contract of one ``TaskWorkflow._await_steward_completion`` call."""
+
+    ADJUDICATION = 'adjudication'
+    """``_mark_blocked`` waiting for the steward to adjudicate the record it just filed."""
+
+    DRAIN_GRACE = 'drain_grace'
+    """The post-merge success tail giving queued steward work a chance to finish."""
 
 
 @dataclass(frozen=True)

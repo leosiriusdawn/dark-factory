@@ -113,7 +113,10 @@ parity, operator-cleared only); **untracked PARK** (`slot_state == 'parked'`
 with `quarantine_class == null` — a cancel failed and its probe gave up;
 auto-recovers via `HostAllocator.reprobe_parked_slots` once the host probes
 clean); **leaked slot** (`slot_state == 'busy'` with no matching
-`occupancy.inflight_by_host` occupant); and **free and never asked for**
+`occupancy.inflight_by_host` occupant — but not while a `merging` entry lands
+outside its inline verify: a docs-lane landing holds `local` from its merge
+through its settle, post-advance gates included, and a coalesce train holds its
+slot through its CAS advance); and **free and never asked for**
 (`slot_state == 'free'`, `quarantined == false`). `unavailable_since`
 / `unavailable_secs` / `streak` / `reason` are populated whenever the host is
 RU-tracked, independent of quarantine, so a host accumulating failures below the
@@ -133,7 +136,10 @@ in the steady state.
 The `occupancy` block: `hosts_busy` is the count of **distinct busy hosts**, NOT
 the number of verifies in flight — read `inflight_total` for that.
 `inflight_by_host` is the authoritative lossless `{host: [task_id, ...]}` view
-(finalize head first, then `_inflight` order); `by_host` is the
+(finalize head first, then `_inflight` order, then any verify the merger runs
+inline, such as a coalesce train or a docs-lane landing, as one `verifying` row on
+the host it runs on; task 5245). `verify_in_progress` falls back to that inline
+verify when no in-flight entry is verifying. `by_host` is the
 retained-for-compatibility lossy `{host: task_id}` map, which keeps only the last
 occupant when two entries share a host. All four are **lease** occupancy, and a
 lease is never evidence that its host is reachable: a finished verify holds its
@@ -271,7 +277,10 @@ parameter, the γ2 auto-chain through `_GenerationChainContext`.
 | `ReverifyGateDecision` | merge_lane/reverify_gate_decision.py | The facts one gate decision was made on; `event_data()` is the `merge_reverify_gate` payload |
 | `emit_reverify_gate_decision()` | merge_lane/reverify_gate_decision.py | Writes a decision as a `merge_reverify_gate` event (no-op without a store) |
 | `HistoryLegRunner` | merge_lane/history_leg.py | A `VerifyRunner` that runs only the project's `merge_gate_history_test_command`; `run_post_merge_verify` selects it by `history_leg_command` (task 7248) |
-| `_check_post_merge_pyright()` | merge_lane/gates.py | Post-merge Decision-3: unscoped package-wide type-check against the advanced main SHA |
+| `_check_post_merge_pyright()` | merge_lane/gates.py | Post-merge Decision-3: unscoped package-wide type-check against the advanced main SHA; skipped when a passed merge verify's type gate covers the landing (task 10998) |
+| `PostLandingTypecheck` | merge_lane/typecheck_coverage.py | What a landing did about the post-landing type-check: `ran`, `skipped_tree_verified` or `skipped_vouched`; the done `merge_attempt` row's `post_landing_typecheck` key (task 10998) |
+| `TypecheckCoverage` | merge_lane/typecheck_coverage.py | A passed merge verify's type gate: the commit it was dispatched on and the tree its fail-closed unscoped type gate passed on; travels from the verify to `_finalize_advanced_merge` (task 10998) |
+| `post_landing_typecheck()` | merge_lane/typecheck_coverage.py | The pure decision: no coverage runs the check; the gate's tree skips it as tree verified; a landing below the gated commit whose own tree is the gate's skips it as vouched (task 10998) |
 | `_resolve_second_parent()` | merge_lane/gates.py | Second parent (`sha^2`) of a `--no-ff` merge commit, for equivalence-gate tip resolution |
 | `_commit_is_linear()` | merge_lane/gates.py | True iff a commit has ≤1 parent (task-1928 worktree-HEAD-fallback fail-safe gate) |
 | `_finalize_advanced_merge()` | merge_lane/gates.py | Post-advance success block: runs the equivalence + pyright gates, returns `MergeOutcome` |
@@ -462,7 +471,7 @@ API as one-statement delegators.
 |--------|----------|--------------|
 | `enqueue_merge_request()` / `register_and_enqueue_merge_request()` | merge_lane/intake.py | Enqueue a request and emit `merge_queued`; the workflow-path variant first registers the branch in the in-flight registry |
 | `coalesce_or_enqueue_merge_request()` | merge_lane/intake.py | De-dup gate for the `merge_request` MCP chokepoint, decomposed into named steps (registry fast path, C3 submit gate, disk scan, enqueue); façade-exported |
-| `MERGE_LANES` / `normalize_lane()` | merge_lane/intake.py | Lane pick order (high → normal) and lane-name normalization |
+| `MERGE_LANES` / `normalize_lane()` | merge_lane/intake.py | Lane pick order (high → docs → normal; `docs` is queue-assigned, task 10996) and lane-name normalization |
 | `_emit_merge_queued()` / `emit_merge_coalesced()` | merge_lane/intake.py | `merge_queued` / `merge_coalesced` event emitters |
 | `select_train_members()` / `line_ranges_stackable()` | merge_lane/train_selection.py | Select a mutually-stackable train subset, capped at `max_members` (moved from `workflow.py`) |
 | `MergeIntake` | merge_lane/intake_buffers.py | Sole writer of the lane buffers, the redispatch park and the `SuffixConflictTracker` |

@@ -10,14 +10,22 @@
 | Look up a specific entity | `get_entity` | name, project_id |
 | Review ingestion history | `get_episodes` | project_id, last_n |
 | Remove a memory | `delete_memory` | memory_id, store, project_id |
-| Remove an episode + its facts | `delete_episode` | episode_id, project_id |
+| Remove an episode node (its facts survive, citing it) | `delete_episode` | episode_id, project_id |
 | Check system health | `get_status` | project_id |
 
 ---
 
 ## Writing Good Memories
 
-### `add_memory` — preferred for discrete facts (0-3 LLM calls)
+### What to record
+
+Record what happened, with its date, and declare the task it is about in `entities`. Leave a task's status to the task store: status words go stale, and the store answers what is true now.
+
+Every reply of `add_memory`, `add_episode` and `update_memory` whose text names a task, or whose `entities` declares one, carries `task_facts`: each task's live status, title, unfinished dependencies and how it finished. Read it. When no task store is configured, `task_facts` says `unavailable` instead. The write is stored either way.
+
+### `add_memory` — preferred for discrete facts
+
+An entities_and_relations, temporal_facts or decisions_and_rationale write (or `dual_write=True`) runs Graphiti's full entity and edge extraction on its content, as `add_episode` does; only the Mem0-primary categories skip it (0-3 LLM calls).
 
 Use when you have a specific, distilled piece of knowledge. Always include `project_id` and `agent_id`.
 
@@ -48,7 +56,7 @@ add_memory(
 **Observations & Summaries** (→ Mem0):
 ```
 add_memory(
-  content="Session summary for Task 928: Implemented the context builder module, added unit tests. The ContextBuilder class produces structured briefings from memory + task state. Left TODO: integration test with live backends.",
+  content="Session summary for Task 928, 2026-11-20: Implemented the context builder module, added unit tests. The ContextBuilder class produces structured briefings from memory + task state. Left TODO: integration test with live backends.",
   project_id="dark_factory",
   category="observations_and_summaries",
   agent_id="claude-interactive",

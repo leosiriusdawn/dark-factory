@@ -16,6 +16,7 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import durable_queue_worker_tasks, mock_memory_backends, seed_queue_store
 from _fm_polling import poll_until, poll_until_stable
+from _injected_backends import injected_backends
 from _queued_write_fixtures import envelope, episode_write
 from shared.project_layout import escalation_queue_dir
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
@@ -38,7 +39,7 @@ async def _counts(service) -> dict[str, int]:
 
 @pytest_asyncio.fixture
 async def service(mock_config, build_memory_service):
-    svc = mock_memory_backends(build_memory_service(mock_config))
+    svc = build_memory_service(mock_config, **mock_memory_backends())
     yield svc
     await svc.close()
 
@@ -52,7 +53,7 @@ async def test_initialize_opens_the_queue_and_starts_no_worker(service, mock_con
     counts = await poll_until_stable(lambda: _counts(service), settle=0.3)
     assert counts == {'pending': 3}
     assert durable_queue_worker_tasks() == []
-    service.graphiti.add_episode.assert_not_awaited()
+    injected_backends(service).graphiti.add_episode.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -72,12 +73,12 @@ async def test_writes_before_start_wait_and_drain_at_start(service, mock_config)
     counts = await poll_until_stable(lambda: _counts(service), settle=0.3)
     assert counts == {'pending': 2}
     assert durable_queue_worker_tasks() == []
-    service.graphiti.add_episode.assert_not_awaited()
+    injected_backends(service).graphiti.add_episode.assert_not_awaited()
 
     await service.start()
 
     await poll_until(lambda: _all_completed(service, 2))
-    assert service.graphiti.add_episode.await_count == 2
+    assert injected_backends(service).graphiti.add_episode.await_count == 2
 
 
 async def _all_completed(service, rows: int) -> bool:
@@ -150,7 +151,7 @@ async def test_a_backlog_row_drained_at_start_stamps_the_journal(
     """Row 6: the journal is wired at construction, so start()'s drain is journaled."""
     journal = WriteJournal(tmp_path / 'journal')
     await journal.initialize()
-    svc = mock_memory_backends(build_memory_service(mock_config, write_journal=journal))
+    svc = build_memory_service(mock_config, write_journal=journal, **mock_memory_backends())
     try:
         await svc.initialize()
         await journal.log_write_op(write_op_id='W-backlog', operation='add_episode')
@@ -183,10 +184,10 @@ async def test_constructed_known_projects_reach_the_dead_letter_alarm(
 ):
     root = tmp_path / 'proj_x_root'
     root.mkdir()
-    svc = mock_memory_backends(
-        build_memory_service(mock_config, known_projects={'proj_x': str(root)}),
+    svc = build_memory_service(
+        mock_config, known_projects={'proj_x': str(root)}, **mock_memory_backends(),
     )
-    svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+    injected_backends(svc).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
     try:
         await svc.initialize()
         await svc.start()
@@ -221,7 +222,9 @@ async def test_an_injected_planned_registry_is_the_one_kept(
     mock_config, build_memory_service, opening,
 ):
     registry = _registry_double()
-    svc = mock_memory_backends(build_memory_service(mock_config, planned_registry=registry))
+    svc = build_memory_service(
+        mock_config, planned_registry=registry, **mock_memory_backends(),
+    )
     try:
         await getattr(svc, opening)()
 

@@ -79,6 +79,11 @@ from orchestrator.merge_lane.chain_policy import (
 )
 from orchestrator.merge_lane.chain_reservation import ChainReservations
 from orchestrator.merge_lane.coalesce_unwind import restore_pre_stack_tips
+from orchestrator.merge_lane.contained_entries import (
+    contained_entries,
+    entries_to_adopt,
+    stack_is_current,
+)
 from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
@@ -102,6 +107,13 @@ from orchestrator.merge_lane.dispatch_ports import (
 from orchestrator.merge_lane.disposition import (
     MergeFailureDisposition,
 )
+from orchestrator.merge_lane.docs_landing import (
+    DocsAbandoned,
+    DocsHeld,
+    DocsMerge,
+    DocsReturned,
+    land_docs_request,
+)
 from orchestrator.merge_lane.drift import _maybe_run_drift_check
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
@@ -123,6 +135,7 @@ from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
+    SUBMITTER_LANES,
     enqueue_merge_request,
     normalize_lane,
 )
@@ -130,11 +143,13 @@ from orchestrator.merge_lane.intake_buffers import (
     MERGE_WORKER_SHUTDOWN_REASON,
     IntakeLifecycle,
     MergeIntake,
+    RelaneRefused,
     answers_to,
     resolved_with_shutdown,
 )
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import patch_content_contained
+from orchestrator.merge_lane.lane_assignment import LaneAssignment
 from orchestrator.merge_lane.liveness import (
     _HEARTBEAT_POLL_S,
     _MERGE_AHEAD_BOUND,
@@ -187,7 +202,11 @@ from orchestrator.merge_lane.request_ledger import (
     RequestLedger,
     report_stuck_requests,
 )
-from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
+from orchestrator.merge_lane.reverify_gate_decision import (
+    DecidedGate,
+    GateClearance,
+    ReverifyDispatch,
+)
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
@@ -207,6 +226,7 @@ from orchestrator.merge_lane.tip_relation import (
     resolve_divergent,
 )
 from orchestrator.merge_lane.train_selection import select_train_members
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
@@ -232,6 +252,7 @@ from orchestrator.merge_lane.types import (
     MergeCancelRefusal,
     MergeCancelVerdict,
     MergedOk,
+    MergeLaneName,
     MergeOutcome,
     MergeReadyPredicate,
     MergeRequest,
@@ -246,16 +267,19 @@ from orchestrator.merge_lane.types import (
     SoloVerifyResult,
     SpecPermit,
     SpeculativeItem,
+    SubmitterLane,
     TerminalOutcomeRetention,
     TrainCallbackFactory,
     VerifyBaseDivergence,
     VerifyInFlight,
     VerifyInFlightKind,
+    VerifyWorktreeHandle,
+    chain_links_vouch,
     fell_to_main,
     item_merge_wt,
+    landing_typecheck_coverage,
     lease_activity,
     own_verify_passed,
-    tip_vouch_of,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -277,11 +301,13 @@ from orchestrator.merge_lane.verify_failure_outcome import (
 from orchestrator.merge_lane.vouching_verdict import (
     ORDINARY_LANDING,
     LandingAttribution,
+    Vouch,
     VouchingVerdict,
 )
 from orchestrator.merge_verify_facts import (
     ChainDepthReason,
 )
+from orchestrator.narrow_gate_class import GateMiss
 from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.scheduler import StaleEvidenceRejection
 from orchestrator.task_priority import TaskPriorityLookup
@@ -474,15 +500,22 @@ def is_auto_heal_eligible(
     return (category or '') in AUTO_HEAL_MECHANICAL_CATEGORIES
 
 
-def lane_for_task_metadata(metadata: dict | None) -> Literal['normal', 'high']:
-    """Return the merge lane to use based on task metadata.
+def lane_for_task_metadata(metadata: dict | None) -> SubmitterLane:
+    """Return the submitter lane named by ``metadata['merge_lane']``.
 
-    Reads ``metadata['merge_lane']`` and validates via :func:`normalize_lane`
-    (unknown/missing → 'normal').  Passing ``None`` or an empty dict returns
-    the default 'normal' lane.
+    Anything outside ``SUBMITTER_LANES`` (unknown, missing, ``None`` or an
+    empty dict) reads as 'normal'.  A queue-assigned lane such as 'docs' is
+    refused with a WARNING: intake classification is its only assigner.
     """
     value = (metadata or {}).get('merge_lane', '')
-    return normalize_lane(value or '')
+    if value in SUBMITTER_LANES:
+        return value
+    if value in MERGE_LANES:
+        logger.warning(
+            'merge_queue: metadata.merge_lane=%r refused: the queue assigns the '
+            '%s lane to docs-only requests; reading it as normal', value, value,
+        )
+    return 'normal'
 
 
 MAIN_HEALTH_AUTO_HEAL_MAX_ATTEMPTS: int = 1
@@ -543,6 +576,15 @@ def _is_speculation_race(stderr: str) -> bool:
     (the git porcelain phrase ``not something we can merge``).
     """
     return _SPECULATION_RACE_MARKER in stderr
+
+
+def _shutdown_outcome() -> MergeOutcome:
+    """A fresh copy of the outcome a request still live at shutdown is
+    resolved with, the one ``is_merge_worker_shutdown`` matches.
+
+    Built per call because MergeOutcome is mutable.
+    """
+    return MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)
 
 
 async def _ensure_verify_disk_space(
@@ -1342,8 +1384,8 @@ class _TrainMergeHost(Protocol):
         shutdown_defensive: bool = False,
     ) -> None: ...
 
-    # ── restart drain (task 5371) ─────────────────────────────────────────
-    def _note_verify_started(self, request_id: str, *, host: str | None = None) -> None: ...
+    # ── restart drain and snapshot (tasks 5371, 5245) ─────────────────────
+    def _held_verify_on(self, request_id: str, host: str) -> contextlib.AbstractContextManager[None]: ...
 
 
 async def reverify_member_solo(
@@ -1973,10 +2015,10 @@ async def build_chain(
     here count ADDITIONAL LINKS BEYOND ``head_merge_commit``, so the gate
     passes ``d - 1`` for both.
 
-    Building a chain still LANDS nothing here.  A green tip is adopted one
+    Building a chain still LANDS nothing here.  A green tip's links land one
     layer up, by :meth:`SpeculativeMergeWorker._land_chain_prefix` (task 3186,
     PRD δ) — the in-order CAS walk that reads ``links`` out of the
-    ``InflightEntry`` — and that walk is the ONLY place adoption exists.  A
+    ``InflightEntry`` — and that walk is the ONLY place links land.  A
     red or errored tip still requeues on both of
     :meth:`VerifyDispatcher.run_inflight_verify`'s remaining
     non-adopting arms.
@@ -2974,12 +3016,14 @@ class _TrainVerifyHost:
         local_factory: Callable[[], LocalRunner],
         lease: HostLease | None,
         task_id: str,
+        request_id: str,
     ) -> None:
         self._worker = worker
         self._allocator = allocator
         self._local_factory = local_factory
         self._lease = lease
         self._task_id = task_id
+        self._request_id = request_id
 
     @classmethod
     async def acquire(
@@ -2996,7 +3040,7 @@ class _TrainVerifyHost:
             lease = allocator.acquire_local(factory)
         else:
             lease = await allocator.acquire(factory, policy=req.config.verify_host_policy)
-        return cls(worker, allocator, factory, lease, req.task_id)
+        return cls(worker, allocator, factory, lease, req.task_id, req.request_id)
 
     @property
     def name(self) -> str:
@@ -3025,13 +3069,16 @@ class _TrainVerifyHost:
     ) -> MergeOutcome | None:
         """Run *verify* on this host as its own task.
 
-        Interrupted, the verify is aborted on its host and reaped through the
-        worker's teardown chokepoint while it is still live.
+        Every train verify, the CAS-retry re-verifies and the local fallback
+        included, restarts the drain's deadline clock and is reported on this
+        host while it runs. Interrupted, the verify is aborted on its host and
+        reaped through the worker's teardown chokepoint while it is still live.
         """
-        return await _run_verify_reaped(verify, reap=functools.partial(
-            self._worker._teardown_verify_task,
-            self._lease, task_id=self._task_id, cancel=None, shutdown_defensive=True,
-        ))
+        with self._worker._held_verify_on(self._request_id, self.name):
+            return await _run_verify_reaped(verify, reap=functools.partial(
+                self._worker._teardown_verify_task,
+                self._lease, task_id=self._task_id, cancel=None, shutdown_defensive=True,
+            ))
 
     async def release(self, *, aborted: bool) -> None:
         """Give the slot back.
@@ -3049,6 +3096,26 @@ class _TrainVerifyHost:
             await self._allocator.release(self._lease)
 
 
+def _worker_post_merge_verify(
+    worker: _TrainMergeHost,
+) -> Callable[..., Coroutine[Any, Any, MergeOutcome | None]]:
+    """``run_post_merge_verify`` on *worker*'s verify port, retry counters and escalation hooks."""
+    return functools.partial(
+        run_post_merge_verify,
+        timeouts=worker._post_merge_verify_timeouts,
+        enospc_retries=worker._post_merge_verify_enospc_retries,
+        max_timeouts=worker.MAX_POST_MERGE_VERIFY_TIMEOUTS,
+        max_enospc=worker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
+        max_narrowed=worker.MAX_POST_MERGE_VERIFY_NARROWED_RETRIES,
+        narrowed_retries=worker._post_merge_verify_narrowed_retries,
+        event_store=worker._event_store,
+        quarantine_divergent=worker._host_quarantine.quarantine_divergent,
+        halt_hook=worker.operator_halt,
+        escalation_queue=worker._escalation_queue,
+        verifier=worker._verifier,
+    )
+
+
 @contextlib.asynccontextmanager
 async def _leased_train_verify(
     worker: _TrainMergeHost, req: GroupMergeRequest, merge_wt: Path,
@@ -3063,26 +3130,10 @@ async def _leased_train_verify(
     exits: released plainly on a normal exit, cancelled and released on any
     exception.
     """
-    verify_once = functools.partial(
-        run_post_merge_verify,
-        timeouts=worker._post_merge_verify_timeouts,
-        enospc_retries=worker._post_merge_verify_enospc_retries,
-        max_timeouts=worker.MAX_POST_MERGE_VERIFY_TIMEOUTS,
-        max_enospc=worker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
-        max_narrowed=worker.MAX_POST_MERGE_VERIFY_NARROWED_RETRIES,
-        narrowed_retries=worker._post_merge_verify_narrowed_retries,
-        event_store=worker._event_store,
-        quarantine_divergent=worker._host_quarantine.quarantine_divergent,
-        halt_hook=worker.operator_halt,
-        escalation_queue=worker._escalation_queue,
-        verifier=worker._verifier,
-    )
+    verify_once = _worker_post_merge_verify(worker)
     host = await _TrainVerifyHost.acquire(worker, req, merge_wt)
 
     async def train_verify(*args: Any, **kwargs: Any) -> MergeOutcome | None:
-        # Every train verify, the CAS-retry re-verifies included, restarts
-        # the restart drain's deadline clock (task 5371).
-        worker._note_verify_started(req.request_id, host=host.name)
         runner = host.runner
         try:
             return await host.run_verify(verify_once(*args, runner=runner, **kwargs))
@@ -3094,7 +3145,6 @@ async def _leased_train_verify(
                 req.train_id, host.name, exc.kind, exc,
             )
             await host.fall_back_to_local(exc)
-            worker._note_verify_started(req.request_id, host=host.name)
             return await host.run_verify(verify_once(*args, runner=host.runner, **kwargs))
 
     try:
@@ -3544,6 +3594,104 @@ async def _do_train_merge(
         req.train_id, advanced_sha[:12], len(req.member_task_ids),
     )
     return outcome
+
+
+class _WorkerDocsLandingPorts:
+    """``docs_landing.py::DocsLandingPorts`` over *worker*, for one landing of *req* begun at *started_monotonic*."""
+
+    def __init__(self, worker: SpeculativeMergeWorker, req: MergeRequest, started_monotonic: float) -> None:
+        self._worker = worker
+        self._req = req
+        self._started = started_monotonic
+        self._allocator = worker._ensure_host_allocator(req.config)
+        self._branch_tip: str | None = None
+
+    async def lease_local_host(self) -> HostLease:
+        local = functools.partial(placeholder_local_runner, self._req.worktree, self._req, self._worker._verifier)
+        self._worker._docs_awaiting_host = self._req.request_id
+        try:
+            return await self._allocator.acquire_local_when_free(local)
+        finally:
+            self._worker._docs_awaiting_host = None
+
+    async def release_host(self, lease: HostLease) -> None:
+        await self._allocator.release(lease)
+
+    async def main_sha(self) -> str:
+        return await self._worker._git_ops.get_main_sha()
+
+    async def merge_onto(self, req: MergeRequest, main_sha: str) -> DocsMerge | Decided:
+        merged = await _screen_merged_item(self._worker, req, await classify_and_merge(
+            self._worker, req, main_sha, speculative=False, started_monotonic=self._started,
+        ), started_monotonic=self._started)
+        if isinstance(merged, Decided):
+            return merged
+        merge_commit = merged.merge_result.merge_commit
+        assert merge_commit is not None and merged.merge_wt is not None
+        self._branch_tip = merged.branch_tip
+        self._worker._register_owned_merge_worktree(merged.merge_wt)
+        return DocsMerge(merged.merge_wt, merge_commit.strip(), merged.merge_result.pre_merge_sha or main_sha)
+
+    async def verify(
+        self, req: MergeRequest, merge: DocsMerge, lease: HostLease, gate: DecidedGate,
+    ) -> MergeOutcome | None:
+        with self._worker._held_verify_on(req.request_id, lease.name):
+            red = await _worker_post_merge_verify(self._worker)(
+                self._worker._git_ops, req, merge.merge_wt, merge_sha=merge.merge_sha,
+                runner=None if lease.is_local else lease.runner, decided_gate=gate,
+            )
+        if red is not None:
+            self._worker._deregister_owned_merge_worktree(merge.merge_wt)
+        return red
+
+    async def advance(self, req: MergeRequest, merge: DocsMerge, expected_main: str) -> AdvanceOutcome:
+        return await _journal_landed_then_advance(
+            self._worker._landed_outbox, self._worker._git_ops,
+            task_id=req.task_id,
+            branch_tip_sha=self._branch_tip,
+            advanced_sha=merge.merge_sha,
+            merge_wt=merge.merge_wt,
+            request_id=req.request_id,
+            branch=req.branch.full_name,
+            max_attempts=req.config.max_advance_attempts,
+            expected_main=expected_main,
+            reverify_on_rebase=True,
+        )
+
+    async def settle(self, req: MergeRequest, merge: DocsMerge, advance: AdvanceOutcome) -> MergeOutcome:
+        worker = self._worker
+        await worker._cleanup_owned_merge_worktree(merge.merge_wt)
+        if advance.result != 'advanced':
+            return await _map_advance_failure(
+                worker._git_ops, advance.result,
+                task_id=req.task_id,
+                merge_commit_fallback=merge.merge_sha,
+                halt=worker.halt_for_wip,
+                unhalt=worker.unhalt_wip,
+                cas_retries=worker._cas_retries,
+                advanced_sha=advance.advanced_sha,
+            )
+        return await _finalize_advanced_merge(
+            worker._git_ops, req, worker._event_store,
+            merge_commit_fallback=merge.merge_sha,
+            base_sha=merge.base_sha,
+            started_monotonic=self._started,
+            cas_retries=worker._cas_retries,
+            timeouts=worker._post_merge_verify_timeouts,
+            enospc_retries=worker._post_merge_verify_enospc_retries,
+            log_label=' (docs lane)',
+            merged_branch_tip=self._branch_tip,
+            advanced_sha=advance.advanced_sha,
+        )
+
+    async def discard(self, merge: DocsMerge) -> None:
+        await self._worker._cleanup_owned_merge_worktree(merge.merge_wt)
+
+    def abandoned(self, req: MergeRequest) -> bool:
+        return self._worker._request_abandoned(req)
+
+    def halted(self) -> bool:
+        return self._worker._docs_landing_halted()
 
 
 class MergeMetrics:
@@ -4543,6 +4691,16 @@ def may_chain(*, speculative: bool, frontier_depth: int | None) -> bool:
 
 
 @dataclasses.dataclass(frozen=True)
+class _ClaimedVerify:
+    """A running verify an adoption claimed: its entry, its task, and the
+    lease that left the entry for the adoption to release (task 10995)."""
+
+    entry: InflightEntry
+    task: asyncio.Task
+    lease: HostLease | None
+
+
+@dataclasses.dataclass(frozen=True)
 class ProbePlacement:
     """Result of a firing variable-depth speculative verify probe (task 2359).
 
@@ -5084,9 +5242,10 @@ class SpeculativeMergeWorker:
         # each of a train's inline verifies starts: where the restart drain
         # measures a verify's deadline from.
         self._phase_started: dict[str, float] = {}
-        # The host each train's current inline verify runs on, beside its
-        # _phase_started stamp and retired with it.
-        self._train_verify_host: dict[str, str] = {}
+        # The host each held item's inline verify runs on (a train's, a docs
+        # landing's): written and retired only by _held_verify_on, so it names
+        # a host exactly while that verify runs.
+        self._held_verify_host: dict[str, str] = {}
         # Cross-workflow auto-heal attempt counter; shared via
         # self.merge_worker on TaskWorkflow instances.
         self.auto_heal_registry: MainHealthAutoHealRegistry = MainHealthAutoHealRegistry()
@@ -5125,10 +5284,8 @@ class SpeculativeMergeWorker:
         # self._lifecycle.current(rid) and the _finalizing_head_entry() /
         # _resolve_merging_requests() helpers below.
         # Lever C drift detective: land counter.  _drift_land_count increments
-        # on every 'done' land; the remote runners DriftDetector.check
-        # quarantines in _run_drift_check go to HostQuarantine's set below.
-        # Additive across submissions; the dedup'd L1 escalation in
-        # DriftDetector is the durable cross-restart protection.
+        # on every 'done' land; additive across submissions.  A confirmed
+        # drift divergence files a deduplicated escalation and benches no host.
         self._drift_land_count: int = 0
         # The lane's remote verify hosts out of the pool (tasks 1795, 3043,
         # 6565), and the sole lane-side writer of the shared quarantine set
@@ -5161,6 +5318,8 @@ class SpeculativeMergeWorker:
         # None until first _ensure_host_allocator(config) call — lazily built
         # because config arrives per-MergeRequest, not at __init__ time.
         self._host_allocator: HostAllocator | None = None
+        # The docs-lane request whose landing waits for the local verify host, shown as awaiting_host.
+        self._docs_awaiting_host: str | None = None
         # Tests supply verify hosts here; production builds them from config.
         self._remote_runners: tuple[VerifyRunner, ...] | None = (
             None if remote_runners is None else tuple(remote_runners)
@@ -5512,7 +5671,6 @@ class SpeculativeMergeWorker:
             self._note_verify_started(request_id)
         elif from_state in _RESTAMPED_STATES:
             self._phase_started.pop(request_id, None)
-            self._train_verify_host.pop(request_id, None)
         if live_obj is not None:
             self._live_items[request_id] = live_obj
 
@@ -5642,27 +5800,30 @@ class SpeculativeMergeWorker:
         test_merge_queue_lifecycle_registry.py's
         ``TestRequeueRecipeHasASingleChokepoint``, which fails if any
         ``_queue.put_nowait`` or ``on_requeued`` call site appears outside this
-        method. Its nine requeue sites are the head-failure cascade's downstream
+        method. Its eleven requeue sites are the head-failure cascade's downstream
         self-requeue, the operator-halt mid-verify abort, the dead-verify
         no-progress abort, the ``MergeVerifyLeaseContended`` defer, the
         pre-dispatch operator/admission halt in :meth:`VerifyDispatcher.dispatch`, the
-        admission-halted declared train in :meth:`_stand_down_train`
-        (the one MERGING -> QUEUED caller, task 5371), a gate-rebased head
+        admission-halted declared train in :meth:`_stand_down_train` (task 5371),
+        the docs-lane request a halt held in :meth:`_hold_docs_request` or that
+        was not docs-only in :meth:`_return_docs_request` (task 10996), those
+        three being the MERGING -> QUEUED callers, a gate-rebased head
         whose worktree could not be made in :meth:`_rebased_head_worktree`
         (the one GATE_REVERIFY -> QUEUED caller, task 8525), and — task 3185,
         PRD γ, narrowed by task 3186, PRD δ — the deep-tip verify's two
         NON-ADOPTING exits in :meth:`VerifyDispatcher.run_inflight_verify`: the tip-FAIL exit
         and (review fix 3) the chain-arm ``except Exception`` exit. Those last
-        two are the odd ones out in WHY they defer: the other five are all
+        two are the odd ones out in WHY they defer: the others are all
         "something went wrong, come back later", while these defer because the
         verdict is about the WRONG TREE. A tip verdict proves the cumulative
         tree, never any individual member's own subset tree — so a red tip
         names no culprit to blame (the fail arm) and an infra error is not a
         verdict about anyone at all (the error arm).
 
-        Every site but the train and the rebased head requeues a built item,
-        so it arrives through :meth:`_requeue_built_item`, which records that
-        item's merge commit dead first (task 8933); those two call here directly.
+        Every site but the train, the two docs-lane sites and the rebased head
+        requeues a built item, so it arrives through :meth:`_requeue_built_item`,
+        which records that item's merge commit dead first (task 8933); those four
+        call here directly.
 
         The tip-PASS exit used to be a third such caller and is NOT one any
         more: δ adopts there, because the cumulative tree that went green is a
@@ -6168,9 +6329,10 @@ class SpeculativeMergeWorker:
         cached allocator rather than re-using an empty one.
 
         :meth:`HostQuarantine.allocator_over` builds it over the lane's one
-        quarantine set, shared by reference, so HostAllocator-driven
-        (RunnerUnavailable) and DriftDetector-driven quarantines share one
-        source of truth.
+        quarantine set, shared by reference, so RunnerUnavailable benches and
+        land-time cross-check divergence quarantines share one source of
+        truth.  The drift check benches no host, and nothing persists the set
+        across a process restart.
 
         The remotes are the constructor's ``remote_runners`` when it was given
         them, and are built from *config* otherwise.
@@ -6239,8 +6401,8 @@ class SpeculativeMergeWorker:
                 requeue_from_verify=lambda item, slot: self._requeue_from_verify(item, slot),
                 bench_from_verify=lambda slot, exc: self._bench_from_verify(slot, exc),
                 bench_unavailable_runner=lambda name, exc: self.bench_unavailable_runner(name, exc),
-                adopt_head_on_tip_authority=lambda item, verdict: self._adopt_head_on_tip_authority(
-                    item, verdict,
+                adopt_contained_entries=lambda slot, vouch: self._adopt_contained_entries(
+                    slot, vouch,
                 ),
                 admission_halted=lambda: self.is_admission_halted,
                 requeue_built_item=lambda item: self._requeue_built_item(item),
@@ -6533,7 +6695,7 @@ class SpeculativeMergeWorker:
 
     def relane(
         self,
-        lane: Literal['normal', 'high'],
+        lane: MergeLaneName,
         *,
         request_id: str | None = None,
         task_id: str | None = None,
@@ -6557,8 +6719,10 @@ class SpeculativeMergeWorker:
         owner's: the intake re-buckets at the top of
         ``MergeIntake.pop_next_pickable``, and the merger is woken to reach
         it.  A request the merger has already taken is refused, since no lane
-        orders it any more and the frozen prefix is never reordered.  No
-        await: lookup and write are one atomic step on the loop.
+        orders it any more and the frozen prefix is never reordered.  A move
+        into the queue-assigned docs lane is refused (``'not_docs_only'``) for
+        a request the queue did not classify docs-only.  No await: lookup and
+        write are one atomic step on the loop.
         """
         if lane not in MERGE_LANES:
             raise ValueError(f'unknown merge lane {lane!r}; expected one of {list(MERGE_LANES)}')
@@ -6567,6 +6731,11 @@ class SpeculativeMergeWorker:
         found = self._intake.relane_waiting(lane, request_id, task_id)
         if found is None:
             return self._relane_refusal(lane, request_id, task_id)
+        if isinstance(found, RelaneRefused):
+            return RelaneOutcome(
+                relaned=False, lane=lane, request_id=found.request.request_id,
+                from_lane=found.request.lane, refusal=found.refusal,
+            )
         target, from_lane = found
         is_train = isinstance(target, GroupMergeRequest)
         via_train = target.train_id if is_train else None
@@ -6583,7 +6752,7 @@ class SpeculativeMergeWorker:
 
     def _relane_refusal(
         self,
-        lane: Literal['normal', 'high'],
+        lane: MergeLaneName,
         request_id: str | None,
         task_id: str | None,
     ) -> RelaneOutcome:
@@ -6633,7 +6802,7 @@ class SpeculativeMergeWorker:
         Passthroughs (verify_task=None: conflict/already_merged/skip) are NOT
         frozen — they carry no merge_commit and are not part of the verify
         frontier.  A head parked on its gate re-verify is, even one adopted
-        on tip authority, whose verify_task is None (task 6155).
+        on a containing verify's vouch, whose verify_task is None (task 6155).
 
         Pure/synchronous — mirrors MergeIntake.pop_next_pickable.
 
@@ -6759,7 +6928,8 @@ class SpeculativeMergeWorker:
         whose outcome is already decided (its result future is done) and one
         whose next dispatch must verify un-chained (task 10617). That is the
         twin invariant's second caveat: it holds item for item only while none
-        of these is live.
+        of these is live. The docs lane is never chained: a docs-lane request
+        lands alone on the main tip (task 10996), the twin invariant's third caveat.
 
         Returns the UNFROZEN suffix only (the lane buffers) — never
         frozen/in-flight items.  The frozen prefix is the immutable head that
@@ -6767,7 +6937,7 @@ class SpeculativeMergeWorker:
         """
         items: list[MergeRequest] = []
         for lane in MERGE_LANES:  # high → normal, FIFO within lane
-            if self.is_lane_halted(lane):
+            if lane == 'docs' or self.is_lane_halted(lane):
                 continue
             items.extend(
                 req for req in self._intake.buffered(lane)
@@ -6870,9 +7040,10 @@ class SpeculativeMergeWorker:
         )
 
     def _fresh_dequeue_offer(self, req: MergeRequest) -> LiveTip | None:
-        """The base offered to a fresh dequeue of *req*: none for a train,
-        which skips the speculative pipeline, else :func:`fresh_dequeue_offer`'s."""
-        if isinstance(req, GroupMergeRequest):
+        """The base offered to a fresh dequeue of *req*: none for a train or a
+        docs-lane request, which skip the speculative pipeline, else
+        :func:`fresh_dequeue_offer`'s."""
+        if isinstance(req, GroupMergeRequest) or req.lane == 'docs':
             return None
         return fresh_dequeue_offer(
             self._merger_build_awaiting_dispatch(), self._dead_base_commits,
@@ -8298,7 +8469,7 @@ class SpeculativeMergeWorker:
         hazard of cancelling a pending get().
 
         Returns None when all lane-buffer items have been returned and the
-        shutdown sentinel has been seen.
+        shutdown sentinel has been seen or stop() has been requested.
         """
         while True:
             # Buffer anything the persistent getter or the queue delivered.
@@ -8333,6 +8504,8 @@ class SpeculativeMergeWorker:
             # halt_admission arriving during the awaits above is never lost.
             if await self._dissolve_coalesce_trains_if_halted():
                 continue
+            if self._stop_requested.is_set():
+                return None
 
             # Nothing pickable — wait for EITHER a new arrival OR a lane resume;
             # the loop top harvests the arrival.
@@ -8529,19 +8702,25 @@ class SpeculativeMergeWorker:
         self._admission_halt_reason = None
         self._resume_signal.set()
 
-    def _note_verify_started(self, request_id: str, *, host: str | None = None) -> None:
+    def _note_verify_started(self, request_id: str) -> None:
         """Stamp now as the start of *request_id*'s current verify (task 5371).
 
-        Called on every entry into a ``_RESTAMPED_STATES`` state and before
-        each verify a train runs inline, so a deadline is always measured
-        from the verify actually running. A train names the *host* that
-        verify runs on.
+        Called on every entry into a ``_RESTAMPED_STATES`` state, and by
+        :meth:`_held_verify_on` before each verify the merger runs inline, so a
+        deadline is always measured from the verify actually running.
         """
         self._phase_started[request_id] = self._clock.now()
-        if host is None:
-            self._train_verify_host.pop(request_id, None)
-        else:
-            self._train_verify_host[request_id] = host
+
+    @contextlib.contextmanager
+    def _held_verify_on(self, request_id: str, host: str) -> Iterator[None]:
+        """Restart *request_id*'s drain deadline clock and report its inline
+        verify on *host* while it runs, and only then (tasks 5371, 5245)."""
+        self._note_verify_started(request_id)
+        self._held_verify_host[request_id] = host
+        try:
+            yield
+        finally:
+            self._held_verify_host.pop(request_id, None)
 
     def _verifies_in_flight(self, now: float) -> list[VerifyInFlight]:
         """Every merge verify a restart would kill now, on any host (task 5371).
@@ -8552,7 +8731,6 @@ class SpeculativeMergeWorker:
         (task 5245), and a dispatch that passed the admission gate just
         before a halt and has yet to start its verify.
         """
-        held = self._frozen_inflight_entries()
         found = [
             VerifyInFlight.for_request(
                 entry.item.request,
@@ -8563,21 +8741,39 @@ class SpeculativeMergeWorker:
                     entry.started_at if entry.started_at is not None else now,
                 ),
             )
-            for entry in held
+            for entry in self._frozen_inflight_entries()
         ]
-        held_ids = {entry.item.request.request_id for entry in held}
+        return found + [record for _, record in self._held_verifies(now)]
+
+    def _held_verifies(self, now: float) -> list[tuple[MergeRequest, VerifyInFlight]]:
+        """Each item held mid-merge or mid-dispatch that no frozen entry
+        represents, with its record.
+
+        A record names a host only while the item's inline verify runs on it.
+        The request rides beside its record, which carries no request_id.
+        """
+        frozen_ids = self.frozen_prefix()
+        found: list[tuple[MergeRequest, VerifyInFlight]] = []
         for rid, state in self._lifecycle.non_terminal_items().items():
-            if state not in _HELD_STATES or rid in held_ids:
+            if state not in _HELD_STATES or rid in frozen_ids:
                 continue
             request = _request_of(self._live_items[rid])
-            is_train = isinstance(request, GroupMergeRequest)
-            found.append(VerifyInFlight.for_request(
+            found.append((request, VerifyInFlight.for_request(
                 request,
-                host=self._train_verify_host.get(rid, LocalRunner.name) if is_train else None,
-                kind=VerifyInFlightKind.held(state.value, is_train=is_train),
+                host=self._held_verify_host.get(rid),
+                kind=VerifyInFlightKind.held(
+                    state.value, is_train=isinstance(request, GroupMergeRequest),
+                ),
                 started_ts=self._phase_started.get(rid, now),
-            ))
+            )))
         return found
+
+    def _held_verifies_on_hosts(self, now: float) -> list[tuple[MergeRequest, VerifyInFlight]]:
+        """The held verifies :meth:`snapshot` reports beside the in-flight entries (task 5245)."""
+        return [
+            (request, record) for request, record in self._held_verifies(now)
+            if record.host is not None
+        ]
 
     def cancel_request(self, request_id: str) -> MergeCancelVerdict:
         """Cancel the live request *request_id* for an operator, whoever awaits it.
@@ -8649,13 +8845,18 @@ class SpeculativeMergeWorker:
         return self._finalizing_head_entry({e.item.request.request_id for e in occupying}), occupying
 
     def _lease_rows(
-        self, fh_entry: InflightEntry | None, occupying: Sequence[InflightEntry],
+        self,
+        fh_entry: InflightEntry | None,
+        occupying: Sequence[InflightEntry],
+        held: Sequence[tuple[MergeRequest, VerifyInFlight]],
     ) -> list[LeaseRow]:
-        """One :class:`LeaseRow` per entry with a host: the finalize head, then *occupying*."""
-        return [
+        """One :class:`LeaseRow` per entry with a host -- the finalize head, then
+        *occupying* -- and then one per *held* inline verify."""
+        entry_rows = [
             row for entry in (fh_entry, *occupying)
             if entry is not None and (row := self._entry_row(entry)) is not None
         ]
+        return entry_rows + [self._held_row(request, record) for request, record in held]
 
     def _entry_row(self, entry: InflightEntry) -> LeaseRow | None:
         """*entry*'s held lease, or the host it released at its verdict (task 8526)."""
@@ -8677,12 +8878,24 @@ class SpeculativeMergeWorker:
             host_quarantined=self._host_quarantine.is_quarantined(host),
         )
 
+    def _held_row(self, request: MergeRequest, record: VerifyInFlight) -> LeaseRow:
+        """The row of a verify the merger runs inline on *record*'s host."""
+        assert record.host is not None, record
+        return LeaseRow(
+            host=record.host,
+            task_id=record.task_id,
+            request_id=request.request_id,
+            activity=LeaseActivity.VERIFYING,
+            host_quarantined=self._host_quarantine.is_quarantined(record.host),
+        )
+
     def _hosts_total(self) -> int:
         """Hosts the allocator manages; 1 before one is built."""
         return len(self._host_allocator.host_names) if self._host_allocator is not None else 1
 
     def _occupancy_block(self, rows: Sequence[LeaseRow]) -> dict:
-        """:meth:`snapshot`'s ``occupancy``, from :meth:`_lease_rows`.
+        """:meth:`snapshot`'s ``occupancy``, from :meth:`_lease_rows`: the
+        in-flight entries' hosts and the held items' inline verifies.
 
         by_host / inflight_by_host / hosts_busy are LEASE occupancy, so a row
         released at its verdict is left out; inflight_total counts every row,
@@ -8701,6 +8914,53 @@ class SpeculativeMergeWorker:
             'verifying_by_host': _verifying_by_host(rows),
         }
 
+    def _verify_in_progress(
+        self,
+        now: float,
+        fh_entry: InflightEntry | None,
+        occupying: Sequence[InflightEntry],
+        held: Sequence[tuple[MergeRequest, VerifyInFlight]],
+    ) -> dict | None:
+        """:meth:`snapshot`'s ``verify_in_progress``: the head entry while it is
+        verifying or in a post-verify gate phase, else the first *held* inline
+        verify (task 5245), else None."""
+        # Passthrough entries (immediate-outcome delivery, no real verify task)
+        # produce None here — no verify task is running.
+        # Includes 'phase' so consumers can distinguish verifying vs. gate_reverify
+        # vs. finalizing without misreading the presence of this field.
+        # Prefer the finalize-head entry when set — it is the true
+        # submission-order head (popped from _inflight); self._inflight[0]
+        # is the SECOND entry during the finalize window and would
+        # misreport the verifying head.
+        # Prefer the finalize-head entry only when its phase qualifies — a
+        # passthrough finalize entry would otherwise mask a
+        # genuinely-verifying _inflight[0].
+        head = (
+            fh_entry if fh_entry is not None and self._entry_phase(fh_entry) in _VERIFY_PHASES
+            else (occupying[0] if occupying else None)
+        )
+        if head is not None and self._entry_phase(head) in _VERIFY_PHASES:
+            return {
+                'task_id': head.item.request.task_id,
+                'phase': self._entry_phase(head),
+                # age_secs: total time since enqueued (queue wait + verify time).
+                'age_secs': max(0.0, now - head.item.request.enqueued_at),
+                # verify_age_secs: time since dispatch (includes host acquisition).
+                # This is NOT pure verify time — see started_at on InflightEntry.
+                'verify_age_secs': (
+                    max(0.0, now - head.started_at) if head.started_at is not None else None
+                ),
+            }
+        if not held:
+            return None
+        request, record = held[0]
+        return {
+            'task_id': record.task_id,
+            'phase': ItemLifecycleState.VERIFYING.value,
+            'age_secs': max(0.0, now - request.enqueued_at),
+            'verify_age_secs': max(0.0, now - record.started_ts),
+        }
+
     def snapshot(self) -> dict:
         """Return a synchronous read-only snapshot of the merge worker pipeline state.
 
@@ -8713,15 +8973,21 @@ class SpeculativeMergeWorker:
             head-of-line-first).
           head_of_line: task_id of the first entry, or None.
           verify_in_progress: {task_id, phase, age_secs, verify_age_secs} when the
-            deque head is actively verifying (phase in verifying/gate_reverify/finalizing),
-            else None.  Passthrough entries (no verify task) produce None.
+            deque head is actively verifying (phase in verifying/gate_reverify/finalizing);
+            otherwise the first verify the merger runs inline on a host (a
+            coalesce train, a docs landing; task 5245), phase 'verifying';
+            else None.  Passthrough entries (no verify task) produce None, and
+            so does an inline verify's landing: its advance and post-advance
+            gates have no 'finalizing' phase.
             verify_age_secs measures time since dispatch, which includes host-acquisition
-            latency — it is NOT pure verify time.
+            latency — it is NOT pure verify time.  For an inline verify it is
+            measured from the start of the current run, so it restarts on
+            each CAS-retry re-verify and on a fallback to local.
           occupancy: per-host in-flight breakdown —
             hosts_total: number of hosts the allocator manages (1 when no
               allocator has been built yet).
             hosts_busy: count of DISTINCT hosts holding at least one leased
-              in-flight entry.  This is NOT the number of verifies in flight —
+              occupant.  This is NOT the number of verifies in flight —
               two entries sharing a host count once.  Consumers wanting the
               in-flight count must read inflight_total (task 3275).
             by_host: {host: task_id}, retained at its historical shape for
@@ -8729,16 +8995,21 @@ class SpeculativeMergeWorker:
               keeps only the last.  inflight_by_host is the authoritative view.
             inflight_by_host: {host: [task_id, ...]} — lossless, every leased
               occupant present.  Ordered finalize head first, then _inflight
-              order, mirroring `entries`.
-            inflight_total: leased in-flight entries plus entries released
-              at their verdict and awaiting landing (task 8526).
+              order, then each verify the merger runs inline on that host
+              (task 5245).
+            inflight_total: leased occupants plus entries released at their
+              verdict and awaiting landing (task 8526).
             hosts_busy / by_host / inflight_by_host are LEASE occupancy: a
             lease is not evidence that its host is reachable or verifying
             (task 5290).  The activity view:
             leases: one {host, task_id, request_id, activity,
-              host_quarantined} row per such entry, finalize head first;
-              activity is a :class:`LeaseActivity` value, and a released
-              entry's host is the one its verdict came from.
+              host_quarantined} row per such occupant, in inflight_by_host
+              order; activity is a :class:`LeaseActivity` value, and a released
+              entry's host is the one its verdict came from.  An inline verify
+              is a 'verifying' row exactly while it runs; its landing
+              afterwards is no row, though a lease it still holds reads its
+              slot busy.  A train left unleased on local is a row on local
+              beside the slot's holder.
             verifying_by_host: {host: [task_id, ...]} for the leases whose
               activity is live and whose host is not quarantined.
           hosts: list of per-host state dicts (task 3275), one per host the
@@ -8763,7 +9034,13 @@ class SpeculativeMergeWorker:
               - divergence-quarantined : quarantine_class == 'divergence'
                                          (operator-cleared only)
               - leaked slot            : slot_state busy|parked with no matching
-                                         occupancy.inflight_by_host occupant
+                                         occupancy.inflight_by_host occupant.
+                                         Not a leak while a 'merging' entry
+                                         lands outside its inline verify: a
+                                         docs landing holds local from its
+                                         merge through its settle, post-advance
+                                         gates included, and a train holds its
+                                         slot through its CAS advance.
               - free, never asked for  : slot_state == 'free', quarantined False
           is_wip_halted: bool.
           halt_owner_esc_id: str or None.
@@ -8789,6 +9066,8 @@ class SpeculativeMergeWorker:
             (plans/merge-pool-batches-prd.md §6.1).
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
+          awaiting_host also marks a docs-lane request whose landing waits
+          for the local verify host (task 10996).
           A request still waiting for the merger whose outcome is already
           decided (its future resolved or cancelled) is never listed.
           (task 2435 kappa-b: 'remerging' collapsed into 'merging' now that
@@ -8932,7 +9211,7 @@ class SpeculativeMergeWorker:
             _obj = self._live_items[_rid]
             if isinstance(_obj, MergeRequest):
                 entries.append(_entry(
-                    _obj, _REGISTRY_STATE_TO_WIRE[_state],
+                    _obj, self._request_wire_state(_rid, _state),
                     worktree_path=None, position=len(entries),
                 ))
             elif isinstance(_obj, InflightEntry):
@@ -8955,11 +9234,10 @@ class SpeculativeMergeWorker:
         # the conservation COUNT via _inflight_speculative_count() and
         # deliberately does not touch entries; this closes the matching
         # observability gap). This restores entries/depth visibility ONLY —
-        # occupancy is deliberately left untouched: it derives solely from
-        # self._inflight (hosts with an actual lease), and a redispatch-parked
-        # item holds no host lease while it waits, so it must NOT be counted
-        # toward occupancy. Mirrors the registry-sourced section above (the
-        # 1b/3 replacement) — items surfaced there hold no host lease either.
+        # a redispatch-parked item holds no host lease while it waits, so it
+        # must NOT be counted toward occupancy. Occupancy derives from the
+        # in-flight entries and from section 1b's held items whose inline
+        # verify is running on a host (_held_verifies_on_hosts, task 5245).
         # the redispatch park is front-priority (drained by
         # the verifier loop's DISPATCH-FILL ahead of _verifier_queue), so its
         # entries are listed here, ahead of the awaiting_verify section below.
@@ -9010,45 +9288,14 @@ class SpeculativeMergeWorker:
         entries, _duplicate_rids = _first_copy_per_request(entries)
         self._duplicate_render_log.report(_duplicate_rids)
 
-        # verify_in_progress: non-None only when the deque head is actively
-        # verifying or in a post-verify gate phase.  Passthrough entries
-        # (immediate-outcome delivery, no real verify task) produce None
-        # here — no verify task is running.
-        # Includes 'phase' so consumers can distinguish verifying vs. gate_reverify
-        # vs. finalizing without misreading the presence of this field.
-        # Prefer the finalize-head entry when set — it is the true
-        # submission-order head (popped from _inflight); self._inflight[0]
-        # is the SECOND entry during the finalize window and would
-        # misreport the verifying head.
-        verify_in_progress = None
-        # Prefer the finalize-head entry only when its phase qualifies — a
-        # passthrough finalize entry would otherwise mask a
-        # genuinely-verifying _inflight[0].
-        _vip_head = (
-            _fh_entry if _fh_entry is not None and self._entry_phase(_fh_entry) in _VERIFY_PHASES
-            else (_occupying[0] if _occupying else None)
-        )
-        if _vip_head is not None and self._entry_phase(_vip_head) in _VERIFY_PHASES:
-            verify_in_progress = {
-                'task_id': _vip_head.item.request.task_id,
-                'phase': self._entry_phase(_vip_head),
-                # age_secs: total time since enqueued (queue wait + verify time).
-                'age_secs': max(0.0, now - _vip_head.item.request.enqueued_at),
-                # verify_age_secs: time since dispatch (includes host acquisition).
-                # This is NOT pure verify time — see started_at on InflightEntry.
-                'verify_age_secs': (
-                    max(0.0, now - _vip_head.started_at)
-                    if _vip_head.started_at is not None else None
-                ),
-            }
-
-        occupancy = self._occupancy_block(self._lease_rows(_fh_entry, _occupying))
+        _held = self._held_verifies_on_hosts(now)
+        occupancy = self._occupancy_block(self._lease_rows(_fh_entry, _occupying, _held))
 
         return {
             'entries': entries,
             'depth': len(entries),
             'head_of_line': entries[0]['task_id'] if entries else None,
-            'verify_in_progress': verify_in_progress,
+            'verify_in_progress': self._verify_in_progress(now, _fh_entry, _occupying, _held),
             'is_wip_halted': self.is_wip_halted,
             'halt_owner_esc_id': self.halt_owner_esc_id,
             'occupancy': occupancy,
@@ -9525,11 +9772,13 @@ class SpeculativeMergeWorker:
             'task_id': head['task_id'],
             'state': head['state'],
             'age_secs': head['age_secs'],
+            'lane': head['lane'],
         }
 
         occ = snap['occupancy']
         _occ_suffix = _occupancy_suffix(
-            self._lease_rows(*self._rendered_inflight()), hosts_total=occ['hosts_total'],
+            self._lease_rows(*self._rendered_inflight(), self._held_verifies_on_hosts(now)),
+            hosts_total=occ['hosts_total'],
         )
 
         # 3275: degradation segment, built from snap['hosts'] and deliberately
@@ -9685,7 +9934,7 @@ class SpeculativeMergeWorker:
             The newly-created ``asyncio.Task``.
         """
         if name == 'merger':
-            task: asyncio.Task = asyncio.create_task(self._merger_loop())  # type: ignore[type-arg]
+            task: asyncio.Task[None] = asyncio.create_task(self._run_merger_loop())
             self._merger_task = task
         elif name == 'verifier':
             task = asyncio.create_task(self._run_verifier_loop())  # type: ignore[type-arg]
@@ -9896,10 +10145,12 @@ class SpeculativeMergeWorker:
         tasks in-place (gather binds to fixed task objects and propagates the first
         exception — incompatible with in-process restart).
 
-        The outer-cancellation path (``except BaseException``) and heartbeat/reprobe
-        cleanup (``finally``) preserve the original semantics.  The ``finally`` also
-        cancels any still-live loop task on the terminal-halt path (so the healthy
-        sibling of a cap-exceeded loop does not leak).
+        The outer-cancellation path (``except BaseException``) cancels the loop
+        tasks.  The ``finally`` also cancels any still-live loop task on the
+        terminal-halt path (so the healthy sibling of a cap-exceeded loop does
+        not leak).  On either exit it then ends the verifies the loops left in
+        flight (:meth:`_end_inflight_verifies`), since no loop is left to own
+        them (task 12348), before the heartbeat/reprobe cleanup.
 
         Both arms' raw ``cancel()`` + ``gather()`` shutdown is safe against a
         ``_verifier_loop`` parked on its reused persistent getter as of task 4306:
@@ -9944,6 +10195,7 @@ class SpeculativeMergeWorker:
                 if t and not t.done():
                     t.cancel()
                     await asyncio.gather(t, return_exceptions=True)
+            await self._end_inflight_verifies()
             if self._heartbeat_task and not self._heartbeat_task.done():
                 self._heartbeat_task.cancel()
                 await asyncio.gather(self._heartbeat_task, return_exceptions=True)
@@ -9951,11 +10203,30 @@ class SpeculativeMergeWorker:
                 self._reprobe_task.cancel()
                 await asyncio.gather(self._reprobe_task, return_exceptions=True)
 
+    async def _end_inflight_verifies(self) -> None:
+        """End every in-flight entry's still-running verify, the way stop()'s
+        ``_inflight`` drain does (task 12348).
+
+        The verifier loop only polls these verifies, so cancelling the loop
+        leaves them running.  A restarted loop resumes them, which is why the
+        loop's own exit never ends them; once run() exits (cancel or terminal
+        halt) no loop is left.  The entries stay on ``_inflight`` with their
+        leases and permits: a later stop() still resolves, retires and
+        releases them, and skips their already-ended verifies.
+        """
+        for entry in list(self._inflight):
+            if entry.verify_task is not None and not entry.verify_task.done():
+                await self._teardown_verify_task(
+                    entry.lease, entry.verify_task, entry.item.request.task_id,
+                    cancel=VerifyCancel.of(VerifyCancelCause.SHUTDOWN, entry),
+                    shutdown_defensive=True,
+                )
+
     async def stop(self) -> None:
         """Graceful shutdown: drain queues and resolve all pending Futures."""
         self._running = False
         self._stop_requested.set()
-        shutdown = MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)
+        shutdown = _shutdown_outcome()
         # Release speculation-depth permits, all lane halts, and merge-ahead cap
         # so the merger doesn't hang waiting at any synchronisation point.
         # θ (task 2161): routed through each ledger's release_for_shutdown(),
@@ -10603,6 +10874,76 @@ class SpeculativeMergeWorker:
                 return f'recent_terminal_{rec["state"]}'
         return None
 
+    async def _land_docs_lane_request(self, req: MergeRequest, actual_main: str, started: float) -> None:
+        """Land docs-lane *req* through :func:`land_docs_request`, outside the speculative pipeline.
+
+        Under a halt it is requeued in the docs lane, before any git work or
+        when the landing is held. Once settled (landed, decided at the merge,
+        red or blocked), its outcome rides the verifier queue as a train's
+        does; a merge that is not docs-only sends it back to the normal lane.
+        """
+        self._speculation_controller.on_abort()
+        if self._docs_landing_halted():
+            self._hold_docs_request(req)
+            return
+        result = await land_docs_request(
+            _WorkerDocsLandingPorts(self, req, started), req, max_cas_retries=self.MAX_CAS_RETRIES,
+        )
+        if isinstance(result, DocsReturned):
+            self._return_docs_request(req, result.miss)
+        elif isinstance(result, DocsHeld):
+            self._hold_docs_request(req)
+        elif isinstance(result, DocsAbandoned):
+            self._drift_base.pop(req.request_id, None)
+            self._retire_item(req.request_id)
+        else:
+            decided = DecidedItem(
+                request=req, base_sha=actual_main, speculative=False,
+                immediate_outcome=result.outcome,
+                failure_diagnostic=result.outcome.failure_diagnostic,
+                started_monotonic=started,
+            )
+            await self._verifier_queue.put(decided)
+            self._note_transition(
+                req.request_id, ItemLifecycleState.MERGING,
+                ItemLifecycleState.AWAITING_VERIFY, live_obj=decided,
+            )
+
+    def _request_wire_state(self, request_id: str, state: ItemLifecycleState) -> str:
+        """The snapshot state of a request not yet merged: 'awaiting_host' while its docs landing waits for a host."""
+        if request_id == self._docs_awaiting_host:
+            return 'awaiting_host'
+        return _REGISTRY_STATE_TO_WIRE[state]
+
+    def _docs_landing_halted(self) -> bool:
+        """Whether a halt holds a docs landing: the operator halt or the restart drain's admission halt."""
+        return self.is_operator_halted or self.is_admission_halted
+
+    def _hold_docs_request(self, req: MergeRequest) -> None:
+        """Requeue docs-lane *req*, whose landing a halt held before main advanced, in the docs lane."""
+        logger.warning('Task %s: a halt held its docs-lane landing; requeued in the docs lane', req.task_id)
+        self._drift_base.pop(req.request_id, None)
+        self._requeue_request(req)
+
+    def _return_docs_request(self, req: MergeRequest, miss: GateMiss) -> None:
+        """Requeue docs-lane *req*, whose merge *miss* shows was not docs-only, in the normal lane at its age."""
+        assignment = req.lane_assignment or LaneAssignment(submitted='normal', docs_only=True)
+        req.lane = 'normal'
+        req.lane_assignment = dataclasses.replace(assignment, returned_from_docs=miss.reason)
+        logger.info(
+            'Task %s: docs-lane merge is not docs-only (%s, %s); returned to the normal lane',
+            req.task_id, miss.reason, miss.path,
+        )
+        if self._event_store is not None:
+            self._event_store.emit(
+                EventType.merge_docs_lane_returned, task_id=req.task_id, phase='merge', data={
+                    'request_id': req.request_id, 'branch': req.branch.bare_id,
+                    'reason': str(miss.reason), 'path': miss.path,
+                },
+            )
+        self._drift_base.pop(req.request_id, None)
+        self._requeue_request(req)
+
     async def _stand_down_train(self, req: GroupMergeRequest, main_sha: str) -> None:
         """Keep a dequeued train from starting its verify under an admission halt (task 5371).
 
@@ -11041,16 +11382,16 @@ class SpeculativeMergeWorker:
         # self._speculation_controller (constructed alongside
         # _speculation_slot in __init__).  See
         # merge_speculation_controller.py's module docstring for the full
-        # ownership-transfer lifecycle.  Only exited_via_sentinel remains a
+        # ownership-transfer lifecycle.  Only exited_for_shutdown remains a
         # loop-local: it governs finally-block sentinel forwarding, which is
         # orthogonal to permit/speculation state.
         #
-        # Set True when the loop exits cleanly via the None shutdown sentinel from
+        # Set True when the loop exits cleanly via a shutdown return from
         # _acquire_next_request().  Used in the finally to decide whether to forward
         # the sentinel to the verifier: on the crash path (exception while _running is
         # True) this is False, so the stray put(None) that would silently kill the
         # surviving verifier is suppressed.
-        exited_via_sentinel: bool = False
+        exited_for_shutdown: bool = False
 
         try:
             while self._running:
@@ -11115,8 +11456,8 @@ class SpeculativeMergeWorker:
                 if req is None:
                     req = await self._acquire_next_request()
                     if req is None:
-                        exited_via_sentinel = True
-                        break  # shutdown sentinel
+                        exited_for_shutdown = True
+                        break  # shutdown return
                     # ATTACH to the pending base or the offered base, else
                     # FALLBACK to main: see SpeculationController.on_dequeue.
                     attached = self._speculation_controller.on_dequeue(
@@ -11294,6 +11635,12 @@ class SpeculativeMergeWorker:
                             req.request_id, ItemLifecycleState.MERGING,
                             ItemLifecycleState.AWAITING_VERIFY, live_obj=_train_decided_item,
                         )
+                        continue
+
+                    # ── Docs lane: lands alone on the main tip (task 10996), so no
+                    # look-ahead ever stacks on its merge commit.
+                    if req.lane == 'docs':
+                        await self._land_docs_lane_request(req, actual_main, t0)
                         continue
 
                     # ── Step 0: loop-breaker short-circuit ────────────────────
@@ -11633,15 +11980,13 @@ class SpeculativeMergeWorker:
             # cannot use the per-iteration local the way the inner except
             # clauses do; _resolve_merging_requests scans _live_items
             # instead (same helper stop() uses).
-            self._resolve_merging_requests(
-                MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)
-            )
+            self._resolve_merging_requests(_shutdown_outcome())
             # Send shutdown sentinel ONLY when the merger is genuinely shutting down:
             # either (a) stop() set _running=False, or (b) the loop broke cleanly via
-            # the None shutdown sentinel from _acquire_next_request (exited_via_sentinel).
+            # a shutdown return from _acquire_next_request (exited_for_shutdown).
             #
             # On the crash path (unhandled exception with _running still True and
-            # exited_via_sentinel still False) the merger must NOT push a sentinel.  If
+            # exited_for_shutdown still False) the merger must NOT push a sentinel.  If
             # it did, the still-healthy verifier would consume it, drain _inflight, and
             # return cleanly — _on_loop_task_done would retire the verifier without
             # restarting it, silently killing the verifier on exactly the crash scenario
@@ -11651,14 +11996,14 @@ class SpeculativeMergeWorker:
             #
             # Guard semantics:
             #   • `not self._running` — covers the "stop() was called" case; stop() sets
-            #     _running=False (:6246) BEFORE draining and itself pushes the verifier
-            #     sentinel at :6364, so the re-drain loop there catches any late items.
-            #   • `exited_via_sentinel` — covers the "got None from the input queue"
-            #     case, which includes direct _merger_loop() test calls that put a None
+            #     _running=False BEFORE draining and itself pushes the verifier
+            #     sentinel (see `stop()`), so the re-drain loop there catches any late items.
+            #   • `exited_for_shutdown` — covers a shutdown return from _acquire_next_request,
+            #     which includes direct _merger_loop() test calls that put a None
             #     in the queue without going through stop().  In the real lifecycle both
             #     are True simultaneously (stop() sets _running=False first, THEN puts
             #     the None); here only one may be True, but either is sufficient.
-            if not self._running or exited_via_sentinel:
+            if not self._running or exited_for_shutdown:
                 await self._verifier_queue.put(None)
 
     def _holds_lookahead(self, item: RealMergeItem) -> bool:
@@ -11693,7 +12038,10 @@ class SpeculativeMergeWorker:
         while ended is None:
             self._harvest_pending_get()
             self._drain_queue_into_lanes()
-            arrival = None if self._shutdown_signaled else self._live_pending_get()
+            arrival = (
+                None if self._shutdown_signaled or self._stop_requested.is_set()
+                else self._live_pending_get()
+            )
             ended = await self._lookahead_hold.wait(
                 req.request_id, alive=verifier, wake=arrival,
             )
@@ -11873,18 +12221,61 @@ class SpeculativeMergeWorker:
         (task 6155), as stop() does, since no loop is left to resume it.  Any
         other exit leaves the gate running on the deque, for a restarted loop
         to resume.
+
+        A loop that ends after stop() was requested resolves whatever it left
+        in the redispatch park, which stop()'s own drains may already have
+        passed.
         """
         try:
             await self._verifier_loop()
         except BaseException as exc:
-            getter = self._pending_verifier_get
-            if getter is not None and not getter.done():
-                self._pending_verifier_get = None
-                getter.cancel()
-                await asyncio.gather(getter, return_exceptions=True)
+            self._pending_verifier_get, stale = self._detach_pending_getter(
+                self._pending_verifier_get,
+            )
+            await self._cancel_and_reap(stale)
             if isinstance(exc, asyncio.CancelledError):
                 await self._preempt_parked_gate_head()
             raise
+        if self._stop_requested.is_set():
+            await self._drain_redispatch_park_for_shutdown(_shutdown_outcome())
+
+    async def _run_merger_loop(self) -> None:
+        """The merger loop task: run :meth:`_merger_loop`, and on any exception
+        exit (CancelledError included) cancel and reap a still-PENDING
+        persistent getter on the request queue, as :meth:`_run_verifier_loop`
+        does for its own, so it cannot outlive the loop (task 12348)."""
+        try:
+            await self._merger_loop()
+        except BaseException:
+            self._pending_get, stale = self._detach_pending_getter(self._pending_get)
+            await self._cancel_and_reap(stale)
+            raise
+
+    @staticmethod
+    def _detach_pending_getter(
+        getter: asyncio.Task[Any] | None,
+    ) -> tuple[asyncio.Task[Any] | None, asyncio.Task[Any] | None]:
+        """Split an exiting loop's persistent getter into the one the worker
+        keeps and the one to reap.
+
+        A still-PENDING getter has taken no item, so cancelling it loses
+        nothing: it is handed back for reaping and the worker keeps None.  The
+        caller stores that None before it awaits the reap, so no other
+        coroutine meets a getter that is being cancelled.  A DONE getter
+        holds an item, so the worker keeps it for a restarted loop to harvest;
+        stop() resolves the item of the verifier's but not of the merger's.
+        """
+        if getter is None or getter.done():
+            return getter, None
+        return None, getter
+
+    @staticmethod
+    async def _cancel_and_reap(task: asyncio.Task[Any] | None) -> None:
+        """Cancel *task* and wait for it to end, consuming its outcome; a
+        no-op for None."""
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _preempt_parked_gate_head(self) -> None:
         """End a head parked on its gate re-verify with the shutdown outcome
@@ -11908,9 +12299,7 @@ class SpeculativeMergeWorker:
         head = self._inflight_popleft()
         req = head.item.request
         if not req.result.done():
-            req.result.set_result(
-                MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON),
-            )
+            req.result.set_result(_shutdown_outcome())
         self._retire_item(req.request_id)
         return head
 
@@ -12029,8 +12418,8 @@ class SpeculativeMergeWorker:
               finalized again to resume its CAS (task 6155), or to dispatch its
               rebased commit when the gate decided a full re-verify (task 8525).  If
               _inflight is empty, poll for a host while the redispatch park holds a
-              parked item and the queue is empty, else block on
-              _verifier_queue.get().
+              parked item and the queue is empty, else return once stop() is
+              requested, else block on _verifier_queue.get().
 
         NONE SENTINEL: when the queue yields None, drain the remaining _inflight
         entries (all background verify tasks complete) and return.
@@ -12462,6 +12851,9 @@ class SpeculativeMergeWorker:
                 and not self._stop_requested.is_set()
             ):
                 await self._await_host_for_parked_item()
+            elif self._stop_requested.is_set():
+                # stop() owns the queue now; its re-drain may have taken the sentinel.
+                return
             else:
                 # Nothing dispatched (no items in queue or no host yet free after
                 # putting item back).  Block on the next item from the queue.
@@ -12598,8 +12990,8 @@ class SpeculativeMergeWorker:
     async def _await_host_for_parked_item(self) -> None:
         """Poll until a host is free for the item parked in the redispatch park, the
         park is empty, the queue holds something (a None sentinel must still
-        reach the blocking get), or stop() has been called -- the caller then
-        takes the blocking get, which stop()'s sentinel ends.
+        reach the blocking get), or stop() has been called -- the loop then
+        exits.
 
         Nothing is in flight, so no verify completion will wake the loop.  The
         queue getter is deliberately left alone, and once the queue is
@@ -13260,8 +13652,10 @@ class SpeculativeMergeWorker:
         The sole caller of BOTH steps — :meth:`_abort_remote_verify` and
         ``verify_task.cancel()`` — enforced by
         test_merge_queue_concurrent_verify.py's
-        ``TestVerifyTeardownChokepoint``. Its NINE callers are the two
+        ``TestVerifyTeardownChokepoint``. Its TEN callers are the two
         ``stop()`` drain paths (finalizing head and ``_inflight``),
+        ``run()``'s exit through :meth:`_end_inflight_verifies` (task
+        12348),
         :meth:`_tear_down_inflight_entry` (the head-failure cascade, and the
         successors of a gate re-verify dispatch), the three ``VerifyDispatcher.run_inflight_verify`` abort triggers
         (sole-waiter abandon, operator halt, dead-verify no-progress),
@@ -13663,211 +14057,107 @@ class SpeculativeMergeWorker:
         self._intake.request_redispatch(_remerged, front=True)
         return False
 
-    def _head_inside_tip(self, tip: RealMergeItem) -> InflightEntry | None:
-        """The entry ahead of *tip* that *tip*'s tree contains, or None.
-
-        A non-speculative tip is built on main, so it is the head itself and
-        contains no entry ahead of it (``plans/merge-lane-policy-prd.md`` D5).
-        """
-        if not tip.speculative:
-            return None
+    def _entries_ahead_of(self, entry: InflightEntry) -> tuple[InflightEntry, ...]:
+        """The entries that land before *entry*, oldest first: the head popped
+        for finalize, then the deque up to *entry*; () when *entry* is not on
+        the deque."""
+        position = next((at for at, e in enumerate(self._inflight) if e is entry), None)
+        if position is None:
+            return ()
         head = self._finalizing_head_entry()
-        if head is None and self._inflight:
-            head = self._inflight[0]
-        if head is None or head.item.request.request_id == tip.request.request_id:
-            return None
-        return head
+        popped = () if head is None or head is entry else (head,)
+        return (*popped, *itertools.islice(self._inflight, position))
 
-    async def _adopt_head_on_tip_authority(
-        self, tip: RealMergeItem, verdict: VouchingVerdict,
-    ) -> InflightEntry | None:
-        """Claim the HEAD I0 for a green chain tip and tear its verify down
-        (task 3186, PRD δ; decision #3).  The head then lands on the tip's
-        *verdict*, which its landing names (task 7810).
+    async def _adopt_contained_entries(
+        self, slot: InflightEntrySlot | None, vouch: Vouch,
+    ) -> tuple[InflightEntry, ...]:
+        """Land every in-flight entry ahead that *slot*'s tested tree contains on
+        *vouch*, cancelling their verifies (PRD decision #3, task 10995).
 
-        WHY THE HEAD IS DELTA'S BUSINESS AT ALL.  A speculative tip was merged
-        onto the head's merge commit (the frozen-prefix tip), and its links
-        onto that, so the tree the verify just passed strictly CONTAINS the
-        head's tree.  A non-speculative tip IS the head (PRD D5): it lands on
-        its own tip authority through the unchanged CAS walk, and there is
-        nothing ahead of it to cancel (:meth:`_head_inside_tip`).  For a
-        speculative tip, two consequences, and both are decision #3:
-
-          * The head's own verdict is about a SUBSET the tip has better
-            evidence for.  Waiting for it buys nothing; OBEYING it when it is
-            red would fail an item the tip just proved good and strand the
-            whole prefix behind it (the "Head-fail + tip-pass" boundary row).
-          * The head must nonetheless land FIRST.  Every downstream
-            ``expected_main`` is chained off it — the speculative item CASes
-            against ``base_sha`` = the head's merge commit — so a walk that ran
-            ahead of the head would CAS-fail on its very first link.  Nothing
-            here arranges that: the ``_inflight`` deque already finalizes in
-            submission order, and the head was appended first.
-
-        WHERE THE HEAD IS.  Two topologies, and the common one is the first:
-
-          1. Still on the deque — ``self._inflight[0]``, while FINALIZE-HEAD
-             waits on its verify (``_await_head_verify_or_refill``).
-          2. ALREADY POPPED for finalize and parked on
-             ``await entry.verify_task`` (the shutdown-sentinel drain) —
-             invisible to the deque and reachable only through
-             :meth:`_finalizing_head_entry` (``snapshot()``'s
-             verify_in_progress comment records that ``_inflight[0]`` is the
-             SECOND entry during that window).  A δ that only read the deque
-             would silently skip the cancel there, leaving the finalize parked
-             on a verdict it no longer needs.
-
-        Either way :meth:`_head_inside_tip` excludes the TIP'S OWN entry: in
-        production it sits on ``_inflight`` behind the head, and reading it as
-        "the head" would have this coroutine cancel itself.
-
-        THE TEARDOWN IS THE SANCTIONED PAIR, in the head-failure cascade's
-        order: :meth:`_teardown_verify_task` (which owns the load-bearing
-        abort-BEFORE-cancel ordering — the verify coroutine's finally clears
-        ``_inflight_request_id`` on cancellation, and a cancel_verify() after
-        that is a silent no-op that orphans a remote verify-merge process),
-        then :meth:`_cancel_and_release_tracked`, then ``lease = None`` so no
-        later path double-releases.  Hand-rolling either step is refused by an
-        AST ratchet (``TestVerifyTeardownChokepoint``,
-        ``TestCancelAndReleaseChokepoint``).
-
-        LEASE CLEANLINESS — the PRD's "Lease released on head-cancel" row, and
-        DF-3071's precondition.  Two INDEPENDENT busy axes must go idle or
-        3071's admission guard reads ``_merge-verify`` BUSY and defers the
-        fleet: the kernel flock on ``<worktree_base>/_merge-verify.lock``, and
-        the fixed-key holder-pgid rendezvous that
-        ``reset_persistent_merge_worktree`` reads FAIL-CLOSED.  A LOCAL head
-        needs nothing extra — cancelling its task unwinds
-        ``GitOps.merge_verify_lease``'s finally (git_ops.py:3549-3554), which
-        clears the rendezvous AND releases the flock.  A REMOTE head goes
-        ssh -> ``orchestrator cancel-verify`` -> ``cancel_request`` -> SIGKILL,
-        which skips cli.py's own finally and would leak the rendezvous; δ
-        closes that at ``cli.py:cancel_verify`` (see verify_cancel.py's
-        stale-file note).  That clear is gated on IDENTITY, not on the cancel's
-        rc: the rendezvous key is FIXED and SHARED, so it routinely names some
-        OTHER live verify, and three of ``cancel_request``'s four return-0
-        paths never killed anything.  Clearing it blind would fail-OPEN the
-        very lease read this paragraph depends on — 3071 would then read
-        ``_merge-verify`` IDLE while a verify is live and redeploy over it,
-        which is worse than the deferral it was meant to avoid.
-
-        Returns the adopted entry, or ``None`` when there is no head to adopt
-        (single-slot round, head already finalized, passthrough head).
+        Only while main is the tree's root or a landed member of it; all or
+        nothing over the contained run (merge_lane/contained_entries.py).
+        Returns the adopted entries, oldest first.
         """
-        head = self._head_inside_tip(tip)
-        if head is None:
-            return None
-        if head.verify_task is None:
-            # A passthrough / pre-established-PASS entry has no verify to
-            # cancel and no verdict to decline — it is already decided, and
-            # decision #3 says nothing about it.
-            return None
+        entry = slot.entry if slot is not None else None
+        tree = entry.tree if entry is not None else None
+        if entry is None or tree is None or tree.members[0].own:
+            return ()
+        main_sha = await self._main_sha_or_empty('contained-entry adoption')
+        if not stack_is_current(tree, main_sha):
+            return ()
+        adopted = entries_to_adopt(contained_entries(tree, self._entries_ahead_of(entry)))
+        claimed = [
+            verify for ahead in adopted
+            if (verify := self._claim_for_vouch(ahead, vouch)) is not None
+        ]
+        if claimed:
+            await complete_despite_cancellation(self._cancel_adopted_verifies(claimed, vouch))
+        return adopted
 
-        tip_task_id = tip.request.task_id
-        head_task_id = head.item.request.task_id
-        if head.verify_task.done() and head.item.request.result.done():
-            # ── task 3186 (PRD δ), review fix #4: DELIVERED ≠ UNDECIDED ─────
-            # Decision #3 makes the tip authoritative for an UNDECIDED head.
-            # It is NOT a licence to RETRACT an outcome the workflow has
-            # already been handed.  Three terminal paths in
-            # `VerifyDispatcher.run_inflight_verify` resolve `req.result` with a
-            # `MergeOutcome('blocked')` and THEN return a non-sentinel result
-            # — the dead-verify busy-loop cap-out (:18106), the contended-lease
-            # terminal cap-out (:18330) and the generic `Verification error:`
-            # handler (:18528) — so without this guard a green tip adopts a
-            # head whose verdict is already out in the world.
-            #
-            # Both concrete harms, named so a later edit cannot re-widen this:
-            #   (i)  adoption skips `_finalize_inflight`'s fail arm via
-            #        `and not entry.chain_adopted`, so the PASS arm CASes main
-            #        forward from a worktree all three of those paths already
-            #        handed to `_dispose_verify_worktree()`; and
-            #   (ii) `_resolve_or_drop_abandoned` then SILENTLY DROPS the
-            #        resulting `'done'` onto the already-resolved future, so
-            #        the branch lands on main while the workflow is still told
-            #        BLOCKED — and can be escalated, re-dispatched or marked
-            #        failed for work that is already on main.
-            #
-            # The key is DELIVERY, not the verdict: the `else` arm below
-            # (verdict arrived, future NOT resolved) is the genuine
-            # "Head-fail + tip-pass" row and must still adopt-and-decline.
-            # `.result()` is not safe to call unguarded here: an ABANDONED
-            # request's future is CANCELLED, which is `done()` too — and that
-            # is still "decided", so it still declines.
-            _fut = head.item.request.result
-            _delivered = (
-                'cancelled' if _fut.cancelled()
-                else getattr(_fut.result(), 'status', '?')
-            )
-            logger.info(
-                'Task %s: deep tip passed — head task %s had ALREADY delivered '
-                '%s to its workflow; declining to adopt it (δ retracts no '
-                'delivered outcome) and leaving it on its ordinary fail path',
-                tip_task_id, head_task_id, _delivered,
-            )
+    def _claim_for_vouch(self, entry: InflightEntry, vouch: Vouch) -> _ClaimedVerify | None:
+        """Mark *entry* to land on *vouch*; the verify it still runs, now this adoption's to end.
+
+        Every claim precedes every teardown, with no await between: a finalize
+        parked on a cancelled verify reads the cancellation as adoption only
+        through ``vouch``.  The lease leaves the entry, so finalize, the
+        head-failure cascade and stop() never release it beside the adoption;
+        the task stays, so finalize waits until the verify is reaped.  The
+        worktree moves onto the entry and into a fresh handle, so the
+        cancelled verify cannot release what the entry lands from and a
+        head-failure cascade still can.
+        """
+        entry.vouch = vouch
+        task = entry.verify_task
+        if task is None or task.done():
             return None
+        held = entry.verify_wt.take() if entry.verify_wt is not None else None
+        if held is not None:
+            entry.merge_wt = held.merge_wt
+            entry.spec_warm = held.spec_warm
+            entry.verify_wt = VerifyWorktreeHandle(merge_wt=held.merge_wt, spec_warm=held.spec_warm)
+        lease, entry.lease = entry.lease, None
+        return _ClaimedVerify(entry, task, lease)
 
-        # Set BEFORE the teardown, and that ordering is load-bearing: in
-        # topology 2, or if the loop pops the head between the cancel and
-        # `verify_task = None` below, the cancel resumes a `_finalize_inflight`
-        # parked at `await entry.verify_task`, and this flag is the only thing
-        # that tells it the CancelledError it receives is δ's doing rather
-        # than a shutdown.  No await intervenes, so the window is not
-        # observable.
-        head.vouched_by = verdict
+    async def _cancel_adopted_verifies(
+        self, claimed: Sequence[_ClaimedVerify], vouch: Vouch,
+    ) -> None:
+        """End every claimed verify, the whole run even when the adopter is
+        cancelled meanwhile: nothing else holds their leases."""
+        for verify in claimed:
+            await self._cancel_adopted_verify(verify, vouch)
 
-        if not head.verify_task.done():
-            # ── tasks 3186 (PRD δ) and 11485: TAKE THE LIVE WORKTREE ──
-            # The cancel below leaves this entry with no `vr`, so `merge_wt`
-            # is the ONLY worktree `_finalize_inflight` will land from and
-            # release: publish the one the verify really holds, with its
-            # warmth (VerifyWorktreeHandle).  The take is the hand-off that
-            # stops the cancelled head's verify from releasing the lane it
-            # lands from.  Taken BEFORE the teardown, with no await between,
-            # for the same reason `vouched_by` is set first.
-            held = head.verify_wt.take() if head.verify_wt is not None else None
-            if held is not None:
-                head.merge_wt = held.merge_wt
-                head.spec_warm = held.spec_warm
-            logger.info(
-                'Task %s: deep tip passed — cancelling head task %s\'s '
-                'in-flight verify and landing it on the tip\'s authority '
-                '(the tip tree contains its own)',
-                tip_task_id, head_task_id,
-            )
-            await self._teardown_verify_task(
-                head.lease, head.verify_task, head_task_id,
-                cancel=VerifyCancel.of(VerifyCancelCause.TIP_ADOPTED, head),
-            )
-            await self._cancel_and_release_tracked(head.lease)
-            head.lease = None
-            # The compat shim `_finalize_inflight` already documents at its
-            # verify await: `verify_task=None` means PASS was pre-established.
-            # Setting it here is what makes topology 1 take the PASS arm with
-            # no exception at all; topology 2 already entered the await and is
-            # covered by the `chain_adopted` tolerance there instead.
-            head.verify_task = None
-        else:
-            # The verdict already arrived.  Nothing to tear down — but the flag
-            # above still declines it if it was RED, which is the whole of the
-            # "Head-fail + tip-pass" row.  Its lease/worktree stay on
-            # `_finalize_inflight`'s ordinary release path, untouched.
-            logger.info(
-                'Task %s: deep tip passed — head task %s had already returned '
-                'a verdict; adopting the tip\'s instead',
-                tip_task_id, head_task_id,
-            )
-        return head
+    async def _cancel_adopted_verify(self, claimed: _ClaimedVerify, vouch: Vouch) -> None:
+        """Tear an adopted entry's verify down through the sanctioned pair; the
+        abort-before-cancel ordering lives in :meth:`_teardown_verify_task`."""
+        entry = claimed.entry
+        logger.info(
+            'Task %s: verify of %s passed and contains it — cancelling its '
+            'in-flight verify; it lands on that verdict',
+            entry.item.request.task_id, vouch.verdict.request_id,
+        )
+        await self._teardown_verify_task(
+            claimed.lease, claimed.task, entry.item.request.task_id,
+            cancel=VerifyCancel.of(VerifyCancelCause.TIP_ADOPTED, entry),
+        )
+        if entry.verify_task is claimed.task:
+            entry.verify_task = None
+        await self._cancel_and_release_tracked(claimed.lease)
 
     async def _land_chain_prefix(
-        self, entry: InflightEntry, head_sha: str, verdict: VouchingVerdict | None,
+        self,
+        entry: InflightEntry,
+        head_sha: str,
+        verdict: VouchingVerdict | None,
+        *,
+        tip_coverage: TypecheckCoverage | None = None,
     ) -> None:
         """Land ``entry.chain.links`` on main, in order, by CAS (task 3186, PRD δ).
-        Each link lands on the green tip's *verdict* and names it (task 7810).
+        Each link lands on *verdict*, the green tip's or, for an adopted entry,
+        the adopting verify's, and names it (tasks 7810, 10995).
 
-        THE adoption site.  γ (task 3185) built the chain, verified its TIP and
-        recorded the verdict, but landed nothing; this is the walk that adopts a
-        green tip, and it runs only from :meth:`_finalize_inflight`'s PASS arm,
+        THE link-landing site.  γ (task 3185) built the chain, verified its TIP
+        and recorded the verdict, but landed nothing; this is the walk that lands
+        a green tip's links, and it runs only from :meth:`_finalize_inflight`'s PASS arm,
         only after chain item #1 is confirmed on main at *head_sha*.
 
         SOUNDNESS.  ``links`` is a CONTIGUOUS PREFIX in land order
@@ -14029,6 +14319,7 @@ class SpeculativeMergeWorker:
                     chain_ctx=None,
                     merged_branch_tip=branch_tip,
                     advanced_sha=adv_outcome.advanced_sha,
+                    typecheck_coverage=tip_coverage,
                 )
                 # Same ONE-per-landed-item unit as the head's stamp, and the same
                 # placement rule: before the resolve, because the resolve is what
@@ -14192,6 +14483,7 @@ class SpeculativeMergeWorker:
         spec_warm: bool,
         landed_sha: str,
         main_sha: str,
+        typecheck_coverage: TypecheckCoverage | None = None,
     ) -> None:
         """Finalize *item* as landed by its own verified commit, which a later landing carried onto main.
 
@@ -14221,6 +14513,7 @@ class SpeculativeMergeWorker:
             log_label=' (already on main)',
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=landed_sha,
+            typecheck_coverage=typecheck_coverage,
         )
         self._resolve_or_drop_abandoned(req, outcome)
         if outcome.status == 'done':
@@ -14421,23 +14714,23 @@ class SpeculativeMergeWorker:
                 try:
                     vr = await entry.verify_task
                 except asyncio.CancelledError:
-                    # ── task 3186 (PRD δ): THE ADOPTED HEAD'S TORN-DOWN VERIFY ──
-                    # When the tip goes green `_adopt_head_on_tip_authority`
-                    # cancels this very task; if the loop popped the head after
-                    # that cancel but before adoption nulled verify_task, or
-                    # the head was popped by the shutdown-sentinel drain, the
-                    # cancellation surfaces at this await.  `chain_adopted` is set immediately before that
-                    # cancel, with no await in between, and by nothing else —
-                    # so it is exactly the discriminator between "δ decided to
-                    # land this head on the tip's authority" and a genuine
+                    # ── tasks 3186, 10995: AN ADOPTED ENTRY'S TORN-DOWN VERIFY ──
+                    # When a containing verify goes green
+                    # `_adopt_contained_entries` cancels this very task; if the
+                    # loop popped the entry after that cancel but before
+                    # adoption nulled verify_task, or the shutdown-sentinel
+                    # drain popped it, the cancellation surfaces at this await.
+                    # `vouch` is set before that cancel and by nothing else —
+                    # so it is exactly the discriminator between "a containing
+                    # verify landed this entry on its verdict" and a genuine
                     # external cancellation, which still propagates untouched.
                     #
                     # `vr = None` puts the entry on the same footing as the
                     # verify_task=None compat shim documented above: PASS
                     # pre-established, `merge_wt` taken from the entry.  That
-                    # is the correct reading, not a fallback — the tip verdict
-                    # IS this item's verdict now.
-                    if not entry.chain_adopted:
+                    # is the correct reading, not a fallback — the adopting
+                    # verdict IS this item's verdict now.
+                    if not entry.lands_on_vouch:
                         raise
                     vr = None
 
@@ -14758,10 +15051,10 @@ class SpeculativeMergeWorker:
                 return await self._void_and_remerge(entry, item, _dead_link, vr, _void_main)
 
             # ── (a) FAIL / skip ──────────────────────────────────────────────
-            # `not entry.chain_adopted` is task 3186 (PRD δ), the
-            # "Head-fail + tip-pass" boundary row: this head's verify came back
-            # RED about a tree the green chain tip strictly CONTAINS, so the
-            # tip is the better evidence and this verdict is declined outright
+            # `not entry.lands_on_vouch` is tasks 3186 and 10995, the
+            # "Head-fail + tip-pass" boundary row: this entry's verify came back
+            # RED about a tree a green verify's tree CONTAINS, so that verify
+            # is the better evidence and this verdict is declined outright
             # — no `MergeOutcome('blocked')` is resolved for it and the prefix
             # behind it is not stranded.  Falls through to the PASS arm, which
             # keeps reading `vr` for `merge_wt` / `spec_warm` / `warm_results`
@@ -14769,17 +15062,17 @@ class SpeculativeMergeWorker:
             #
             # DEFENSE IN DEPTH (review fix #4): the decline is additionally
             # gated on the outcome NOT having been delivered yet.
-            # `_adopt_head_on_tip_authority` already refuses to set
-            # `chain_adopted` on a delivered head — this second gate is what
-            # keeps a FUTURE adopter from re-opening the same hole, because
-            # declining a delivered verdict does not un-deliver it: it merely
+            # `entries_to_adopt` refuses a run holding an entry delivered
+            # anything but a landing, but this entry's own verify can still
+            # deliver between the adopter's claim and the cancel its teardown
+            # sends.  Declining a delivered verdict does not un-deliver it: it merely
             # sends the entry to the PASS arm, which advances main from an
             # already-disposed worktree and then has its `'done'` silently
             # dropped onto the resolved future.
             _delivered = req.result.done()
             if (
                 vr is not None and vr.outcome is not None
-                and (not entry.chain_adopted or _delivered)
+                and (not entry.lands_on_vouch or _delivered)
             ):
                 fail_merge_wt = vr.merge_wt
                 await self._release_or_cleanup(fail_merge_wt, spec_warm=vr.spec_warm)
@@ -14850,11 +15143,11 @@ class SpeculativeMergeWorker:
 
             # ── PASS: CAS advance_main ───────────────────────────────────────
             # Reached when verify passed (vr.outcome is None) or verify_task=None.
-            # task 3186 (PRD δ): with no `vr` this reads the POST-verify path
-            # `_adopt_head_on_tip_authority` published onto the entry, not the
+            # tasks 3186, 10995: with no `vr` this reads the POST-verify path
+            # `_claim_for_vouch` published onto the entry, not the
             # dead pre-verify ephemeral it was constructed with (review fix #3).
             merge_wt = entry.merge_wt if vr is None else vr.merge_wt
-            if merge_wt is None and entry.chain_adopted:
+            if merge_wt is None and entry.lands_on_vouch:
                 # task 3186 (PRD δ) only: a DECLINED fail verdict (above) is
                 # the one way this arm can be reached with `vr.merge_wt` unset
                 # — the fail path is allowed to hand back None, the pass path
@@ -14906,8 +15199,9 @@ class SpeculativeMergeWorker:
                 item=item, sha=merge_commit, merge_wt=merge_wt,
                 spec_warm=_vr_spec_warm, warm_results=_warm_results,
                 verified_commit=merge_commit,
-                own_verify_passed=own_verify_passed(vr, chain_adopted=entry.chain_adopted),
-                chain_vouch=tip_vouch_of(vr),
+                own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
+                chain_vouch=chain_links_vouch(vr, entry.vouch),
+                typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
             ))
             return advanced
 
@@ -15100,6 +15394,7 @@ class SpeculativeMergeWorker:
             ),
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=advanced_sha,
+            typecheck_coverage=candidate.typecheck_coverage,
         )
         # ── task 3186 (PRD δ), task 7810: the deep verify's yield ──
         # Stamped BEFORE the resolve, because the resolve is what
@@ -15108,10 +15403,11 @@ class SpeculativeMergeWorker:
         # (never the chain size k, never a position) — the unit is
         # pinned by the committed consumer, see
         # MergeOutcome.landed_via_chain's docstring.  Chain item #1
-        # and a head adopted on a green tip both count: the adopted
-        # head's own verify was torn down or declined, so the tip's
-        # is the only verify it landed on.  An ordinary sequential
-        # landing keeps the field absent and falls out of the
+        # and an entry adopted on a green chain tip both count: the
+        # adopted entry's own verify was torn down or declined, so the
+        # tip's is the only verify it landed on.  An entry adopted on
+        # a non-chain verify (task 10995), like an ordinary sequential
+        # landing, keeps the field absent and falls out of the
         # canary's filter.
         outcome = outcome.attributed(attribution)
         self._resolve_or_drop_abandoned(req, outcome)
@@ -15173,6 +15469,7 @@ class SpeculativeMergeWorker:
         # precisely for this consumer (`types.py::InflightEntry`).
         await self._land_chain_prefix(
             entry, advanced_sha or merge_commit, candidate.chain_vouch,
+            tip_coverage=candidate.typecheck_coverage,
         )
 
     async def _land_rebased_or_park_gate(
@@ -15201,6 +15498,7 @@ class SpeculativeMergeWorker:
             await self._finalize_landed_by_successor(
                 item, candidate.merge_wt, spec_warm=candidate.spec_warm,
                 landed_sha=current_sha, main_sha=rebased_onto,
+                typecheck_coverage=candidate.typecheck_coverage,
             )
             return True
         # INV-3 (task 6273): the rebase superseded current_sha; it will never be on main.

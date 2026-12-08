@@ -66,6 +66,47 @@ target project's checkout (e.g. `/home/leo/src/dark-factory`). It's how
 fused-memory locates the right per-project task backend and write lock;
 pass the same value consistently for a given project across a session.
 
+### Filing into another project
+
+When a filing's origin project differs from the project it goes into, the
+`submit_task` MCP tool stamps it, ahead of the split between the two creation
+paths
+(`fused-memory/src/fused_memory/middleware/cross_project_provenance.py::with_cross_project_provenance`):
+
+- `metadata.filed_from_project` is set to the origin project's id.
+- The description is prefixed with one sentence naming both projects
+  (`fused-memory/src/fused_memory/middleware/cross_project_provenance.py::cross_project_line`)
+  and a blank line, so the filing never reads as the target project's own
+  work.
+
+The origin is the project of the in-flight reconciliation run named by
+`metadata._causation_id`
+(`fused-memory/src/fused_memory/reconciliation/harness.py::ReconciliationHarness.project_of_run`,
+which matches a cycle's run id or the run id its executing stage was
+handed). Failing that, it is the declared `metadata.filed_from_project`, so a
+run's project outranks a conflicting declaration. The target is the known
+project whose root is `project_root`, else the basename id of `project_root`
+(`fused-memory/src/fused_memory/models/scope.py::resolve_project_id`). Both
+are normalised. Nothing is stamped unless the origin is known and differs
+from the target.
+
+The §3.5 parent-edge rule reads the project a filing goes into differently:
+it takes the basename id alone, never the known project's id. Today every
+known project's declared id equals its basename id, so the two readings
+agree. For a project whose declared id differs, they can disagree about
+whether one filing is cross-project.
+
+A filing with no description text gets the metadata stamp only. A
+description that already opens with the sentence is not prefixed again.
+
+Only the `submit_task` MCP tool stamps. It is the sole in-process caller of
+`TaskInterceptor.submit_task`, so a direct in-process caller of the
+interceptor gets no stamp: such a caller must apply
+`with_cross_project_provenance` itself.
+
+A stamp naming another project also means the filing gets no follow-up
+parent edge (§3.5).
+
 ### `test_strategy` is closed — use `details`
 
 Decided, not deferred. The `tasks.test_strategy` column is Taskmaster
@@ -153,9 +194,13 @@ marked `done` on the strength of an unverified claim.
 | `deterministic-deploy` | `DeterministicRunner` cross-unit deploy completed | — |
 | `deterministic-deploy-scheduled` | `DeterministicRunner` self-restart scheduled via detached `systemd-run`; dependents wait until the restart is verified (see `docs/deterministic-runner.md` §2) | — |
 | `deterministic-deploy-unverified` | `DeterministicRunner` cross-unit deploy with no `before_done.target_unit`: the script exited 0 (or a human resolved its gate or failure); no unit was inspected or verified | — |
-| `deterministic-gate` | A pure deterministic gate (no `before_done`) resolved | `escalation_id` **required on write** — cites the resolving gate escalation, recorded verbatim (no cross-service lookup) |
+| `deterministic-gate` | A pure deterministic gate (no `before_done`) resolved | `escalation_id` **required on write** — cites the resolving gate escalation, recorded verbatim (no cross-service lookup); exempt from the phantom-done `metadata.files` check (`docs/deterministic-runner.md` §3) |
 | `deterministic-milestone` | A `kind='predicate'` milestone check exited `0` | — |
 | `operational-verified` | A `normal`-task no-code operational ask closed via a resolved escalation, not a merge | `escalation_id` **and** `note` required |
+
+A `found_on_main` close can also file a pure gate for the task's unexecuted
+host half: see §5, "Host-state mutation is deterministic work", "When nobody
+filed it".
 
 The per-kind contract has one home:
 `shared/src/shared/task_metadata.py::DoneProvenance`. It holds the kind
@@ -912,7 +957,7 @@ its mint journals a `task_created` event with `source:
 
 **The backfill.** Each fused-memory start runs the hold over every known
 project before the server serves
-(`fused-memory/src/fused_memory/server/main.py::backfill_followup_holds_at_startup`,
+(`fused-memory/src/fused_memory/server/background_loops.py::backfill_followup_holds_at_startup`,
 walking the primary root plus `DASHBOARD_KNOWN_PROJECT_ROOTS`). It holds
 every `pending` task the rule matches unless the task already depends on the
 holder or already carries a `followup_hold` record, so a promoted or released
@@ -1051,7 +1096,7 @@ trigger's write landed without it, whether the promotion failed or the
 server stopped in between (`followup_hold.py::repromote`). It runs at
 startup and then every `followup_hold.repromote_interval_seconds` (default
 900) over every known project
-(`fused-memory/src/fused_memory/server/main.py::start_followup_repromote_sweep`).
+(`fused-memory/src/fused_memory/server/background_loops.py::start_followup_repromote_sweep`).
 In a project with held tasks it promotes three kinds, each under that
 project's write lock and re-checked there:
 
@@ -1068,12 +1113,14 @@ The closure does not cross projects, so the sweep is also how the external
 dependencies of a task promoted by citation, combine or release get
 promoted. A combine or a release leaves nothing in the store to re-derive,
 so its escalation is its recovery. A project with no held task reads no
-other project's store. Each failure files the escalation above and names
-what failed:
+other project's store. Each failure files the escalation above in the
+queue of the project whose store or task failed, and names what failed:
 
 - if the project's own store cannot be read, its pass promotes nothing;
 - if another known project's store cannot be read, only the promotions its
-  tasks would drive are skipped, and the escalation names that root;
+  tasks would drive are skipped, and a project sweeping past it files
+  nothing. The escalation lands in that project's own queue, filed by its
+  own pass, which reads its store first, even when it holds no follow-up;
 - if one promotion fails, the escalation names its task (the waiting local
   dependent, or the held task), and the pass goes on.
 
@@ -1111,7 +1158,9 @@ predicate, `fused-memory/src/fused_memory/middleware/followup_hold.py::filed_as_
 
 **The rule.** An architect or implementer follow-up filer stamps
 `metadata.filed_from_project` with its own project id
-(`shared/src/shared/filing_origin.py::filed_from_project` reads it). The
+(`shared/src/shared/filing_origin.py::filed_from_project` reads it), and the
+`submit_task` boundary also stamps any filing whose origin project differs
+from the project it goes into (§1 "Filing into another project"). The
 review-suggestion router files unstamped, always into its own project. When
 `metadata.spawned_from` names a task of the project the filing goes into that
 is not `done` or `cancelled`, the follow-up is born with a plain local
@@ -1153,6 +1202,17 @@ It is a plain dependency row, so the riders verb recognises a rider's parent
 edge as its host edge (`plans/followup-riders-prd.md` decision 5). It is
 written only at creation: a candidate the curator combines into an existing
 task adds no edge to that task.
+
+**The reverse pointer.** At creation on either path, a follow-up's id is
+appended to its parent's `metadata.x_followups`, a list of task ids in filing
+order. It uses the edge's own predicate: a follow-up whose `spawned_from`
+names a task of the project it goes into. Unlike the edge, it is written for a
+`done` or `cancelled` parent too, so a finished task still leads to the work
+it spawned. It is not written for the follow-up holder, for a filing whose
+`filed_from_project` names another project, or for a candidate the curator
+combines into an existing task. It is best-effort: a failed write is logged
+at WARNING, naming both ids, and never fails the creation
+(`fused-memory/src/fused_memory/middleware/followup_parent.py::record_followup_on_parent`).
 
 ---
 
@@ -1225,14 +1285,27 @@ The conversion is not silent. On both the ticket and the `planning_mode`
 path the `submit_task` response carries `routing_notice` (`pure_gate_from`,
 `detail`, `hint`), and the stored task carries `metadata.pure_gate_from`
 naming the trigger: `execution_class=operational`, `execution_class=decision`,
-or `operational_ask_registry` (vocabulary:
-`shared/src/shared/pure_gate_provenance.py::PureGateTrigger`). The last is the
-curator's route for an untagged ask matching the operational-ask registry. The
-curator decides that after `submit_task` has returned, so that path gets the
-stamp and `resolve_ticket`'s `route_deterministic` reason, but no response
-notice. Only a submission whose routing the conversion actually rewrites is
+`operational_ask_registry`, `gitignored_deliverable` or `human_curator_gate`
+(vocabulary: `shared/src/shared/pure_gate_provenance.py::PureGateTrigger`).
+`operational_ask_registry` is the curator's route for an untagged ask matching
+the operational-ask registry. The curator decides that after `submit_task` has
+returned, so that path gets the stamp and `resolve_ticket`'s
+`route_deterministic` reason, but no response notice. `gitignored_deliverable`
+and `human_curator_gate` are an agent filer's conversions (§5, "Gitignored-only
+deliverables are flagged at submit"). Only a submission whose routing the conversion actually rewrites is
 marked: one that already declares the pure-gate shape, such as recon's
 consolidation gate, gets neither `routing_notice` nor `pure_gate_from`.
+
+**Human-only work is a `decision`, never a normal task.** A filing whose
+deliverable requires a human, such as an operator ruling or a curator
+adjudication sitting, is filed `execution_class='decision'`, plus
+`metadata.human_curator_gate=true` when a curation is the deliverable. It is
+never filed `task_kind='normal'`: a normal task dispatches an agent, which
+cannot deliver it (the incident: task 5547, esc-4811-3). Every agent filing
+site's prompt carries this rule
+(`orchestrator/src/orchestrator/agents/roles.py::submit_only_instructions`),
+and an agent filing that sends `human_curator_gate` on a normal task is
+converted anyway (§5).
 
 ---
 
@@ -1244,6 +1317,26 @@ entirely (no worktree, no branch, no agent, no diff) and route to the
 committed action, escalates born-at-L2 when required, and marks the task
 `done` once both are satisfied. Dispatch eligibility uses the same
 dependency gate as every other task (§3).
+
+**A branch never completes a deterministic task.** The runner, or a
+gate's own resolve, is the only path to `done`, so a `task/<id>` branch
+that lands on main under a deterministic task's id is not completion
+evidence. Three consumers of landing evidence skip it: the
+already-landed dispatch gate
+(`orchestrator/src/orchestrator/scheduler.py::Scheduler._consult_already_landed`),
+the stranded reconciler
+(`orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded`),
+which gives an unclaimed in-progress row the revert it would get with no
+branch, and the escalation moot judge
+(`orchestrator/src/orchestrator/escalation_moot.py::subject_state`). The
+reconciler and the moot sweep
+(`orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep._subject_state`)
+log a WARNING, because such a branch is usually a fix branch a sitting
+named after the gate. One consumer does not skip it yet: the merge lane's
+landed-row reconciler
+(`orchestrator/src/orchestrator/merge_lane/worker.py::reconcile_landed_row`,
+RC-2), which task 13053 covers. Name fix branches for the fix, never
+`task/<gate id>` (task 13052; the 11739 incident of 2026-12-06).
 
 `task_kind` is a first-class `submit_task` parameter (`'normal'` default |
 `'deterministic'`), persisted to `metadata.task_kind`.
@@ -1402,6 +1495,83 @@ rather than a `DeterministicRunner` action or a code merge.
 **Dep convention:** deterministic deploys and gates use **normal**
 dependencies — including cross-project `project_id:task_id` deps (§3.2).
 
+### Host-state mutation is deterministic work
+
+**The rule.** A step that writes host state outside the task worktree is
+never a step of a normal task. That covers installing or editing an
+INSTALLED systemd user unit, any write under `~/.config`, `/etc` or another
+`$HOME` path, and running an installer that copies onto the host. Every lane
+of a normal task runs in the OS sandbox, which grants only
+`orchestrator/src/orchestrator/agents/write_set.py::WriteSet.writable_paths`.
+Everything else, `$HOME` included, is read-only: the write fails with EACCES
+even where POSIX bits permit it, and `dangerouslyDisableSandbox` does not lift
+it. A deterministic task gets no worktree, branch or agent, because
+`orchestrator/src/orchestrator/harness.py::Harness._run_slot` routes it before
+any is created; `DeterministicRunner` then runs its committed `before_done`
+from `project_root`. Tasks 3642, 3713, 3763 and 4510 each planned such a write
+as a normal step, and each failed on it (esc-4510-3).
+
+**The scope boundary.** Editing a unit template that lives in the repo is
+ordinary normal work; only the copy onto the host is deterministic. Task 4510
+is the worked split: a repo-owned pin plus its tests as a normal task, with
+the deploy in deterministic siblings 4543 and 4544. Earlier precedent: tasks
+2584/2585 and 3617.
+
+**Filing the host half.** File it as a follow-up of the repo-half task, so
+§3.5's parent edge holds it until that task lands:
+
+- If the installer is already on main, file it `task_kind='deterministic'`
+  with `before_done` naming the installer.
+- If the repo half creates the installer, `before_done.script` cannot name it
+  yet: the script must already exist and be executable under `project_root`
+  at `submit_task` (above). File it with
+  `metadata.execution_class='operational'` instead, which §4 converts to a
+  deterministic pure gate.
+
+**When nobody filed it.** A `found_on_main` close bypasses the planning that
+asks for this split, so fused-memory files it at close time (task 4615). When
+any writer closes a task that is not `task_kind='deterministic'` with
+`done_provenance.kind='found_on_main'`, and its `metadata.files` names a
+host-install artifact (a systemd unit, a unit drop-in, or an `install-*.sh` /
+`install_*.sh` installer; the rule is
+`shared/src/shared/host_half.py::host_install_paths`), the done-write files a
+deterministic pure gate. The gate has `execution_class='operational'`,
+`spawned_from` and a dependency on the closed task, `files` naming the
+host-install paths, and a description that is its runbook. Nothing is filed
+when a deterministic task in the same tag already depends on the closed task
+or names it in `spawned_from`, at any status, so filing the host half yourself
+as above suppresses it. A filing failure, or a cancelled filing, logs
+`host_half_successor_failed:` and files one folded `host_half_successor_failed`
+escalation under the anchor `host-half-successor-failure` in the project's
+queue
+(`fused-memory/src/fused_memory/middleware/host_half_successor_escalation.py::file_host_half_successor_failure`),
+and never fails the close
+(`fused-memory/src/fused_memory/middleware/host_half_successor.py::file_host_half_successor`).
+Later failures fold into the open record, so use the audit sweep below for the
+full list.
+`reconciliation.file_host_half_successors: false` in fused-memory's config
+switches it off. The read-only sweep
+`fused-memory/scripts/audit_found_on_main_host_half.py --project-root <main checkout>`
+lists the closes still missing their host half in every tag, and exits 1 when
+it finds one.
+
+**Enforcement.** plan-tools flags such a step when it is authored. The
+`add_plan_step`, `add_prerequisite`, `replace_plan_step` and `confirm_plan`
+responses carry `host_config_paths` (`{paths: {<step id>: [<path>]}, note}`)
+for any `~/.config` or `/etc` path an entry names
+(`orchestrator/src/orchestrator/mcp/host_config_paths.py`). The flag is
+advisory: prose cannot tell a read from a write. Its sibling for another
+task's `.task-meta` is `foreign_task_meta` (§9, "Superseding another task's
+plan").
+
+**`systemd-run --user` is not a route.** A transient `systemd-run --user`
+unit runs under the user manager, outside the lane's sandbox, so it can
+complete such a write (measured in task 3713). Do not use it from a lane. It
+defeats the containment the sandbox exists to provide. It makes an unreviewed
+host change outside the merge, with no `done_provenance`. And
+`systemctl --user daemon-reload`/`restart` report success even when the write
+behind them failed. Use the deterministic route.
+
 ### Gitignored-only deliverables are flagged at submit
 
 A `task_kind='normal'` submission is flagged when **every** declared
@@ -1443,6 +1613,18 @@ it merges a `gitignored_deliverable_warning` key into the result and logs a
 accepted filings only. Setting
 `FUSED_GITIGNORED_DELIVERABLE_ENFORCE=1` makes it a hard reject
 (`ValidationError`) instead.
+
+**Agent filings are converted, not flagged.** A filing from an agent filer is
+converted instead of flagged or rejected, whatever the enforce switch says.
+An agent filer is one whose `metadata.source` is in
+`shared/src/shared/agent_filing_sources.py::AgentFilingSource`: the
+architect/implementer follow-up, steward triage and sweep-up, and deep-review
+and review-checkpoint sites. The filing becomes a pure gate stamped
+`pure_gate_from='gitignored_deliverable'`, and the `submit_task` response
+carries `routing_notice` (§4). An agent filing carrying `human_curator_gate`
+on a normal task is converted the same way, stamped `human_curator_gate`.
+Other callers keep the warn/enforce posture above
+(`fused-memory/src/fused_memory/middleware/agent_filing_routing_guard.py::route_agent_filing`).
 
 **Fix.** Most such tasks should be filed as `task_kind='deterministic'`:
 
@@ -1869,9 +2051,11 @@ effort/budget_usd/max_turns).
 
 **Role-name caveat:** keys must be the full dispatch role name from
 `orchestrator.agents.roles.ROLES` (e.g. `implementer`,
-`reviewer_comprehensive`), not a collapsed config key. `reviewer`,
-`triage`, and `module_tagger` are accepted by the shape guard
-(`KNOWN_ROLE_NAMES` is a superset covering both `ROLES` and
+`reviewer_comprehensive`), not a collapsed config key.
+`resettled_adjudicator` is also a pinnable full dispatch name, though it is
+outside `ROLES`. `reviewer`, `triage`, and `module_tagger` are accepted by
+the shape guard (`KNOWN_ROLE_NAMES` is a superset covering `ROLES`, the
+dispatch identities outside it such as `resettled_adjudicator`, and
 `ModelsConfig`'s collapsed keys) but are accepted-but-**inert** as
 override keys — the resolver's layer-1 reader keys strictly on the literal
 `role_name` it was invoked with, never the collapsed config key, so an
@@ -1882,7 +2066,8 @@ The full known-role set today (`shared.task_metadata.KNOWN_ROLE_NAMES`):
 
 ```
 architect, implementer, debugger, reviewer, reviewer_comprehensive,
-merger, steward, triage, module_tagger, deep_reviewer, judge, simple_task
+merger, steward, triage, module_tagger, deep_reviewer, judge, simple_task,
+resettled_adjudicator
 ```
 
 Of these, `reviewer`, `triage`, and `module_tagger` are the accepted-but-
@@ -1944,7 +2129,7 @@ pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at, premise_correction,
 main_health_signature, ptodo_fingerprints, superseded_by,
 cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
-filed_from_project
+filed_from_project, review_suggestions_not_filed
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 
@@ -2174,6 +2359,13 @@ request is drained from: `'normal'` (the default) or `'high'`. Every `'high'`
 request is picked ahead of every `'normal'` one; ordering within a lane is
 unaffected (oldest first). It is the only way a task can ask to be merged
 ahead of the queue.
+
+A third lane, `'docs'`, sits between them in the pick order, and only the queue
+assigns it: at intake, a docs-only request submitted to the normal lane is
+placed there (task 10996, `docs/narrow-merge-gate.md` §"The docs merge lane").
+So `metadata.merge_lane: docs` is refused: it is logged as a WARNING and read
+as `'normal'`, where intake classifies the request. The `merge_request` tool's
+`lane='docs'` argument is refused with code `queue_assigned_lane`.
 
 `merge_request` honours it: with no explicit `lane` argument the submitted
 request inherits `metadata.merge_lane`, under the precedence **`lane`
@@ -2989,6 +3181,34 @@ dispatch stands, and the correction block is still written. The composition and 
 `orchestrator/src/orchestrator/premise_correction.py`, the stamp rule in
 `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_architect_plan`
 (task 4560).
+
+### Declared files follow moved code
+
+When a landing on main moves top-level definitions out of a `.py` file, or
+deletes or renames it, every open task declaring that file has its
+`metadata.files` re-mapped with no human step, on the next tick of the
+ten-minute timer (`OPERATIONS.md` §12, "Declared-files remap"). The task's own
+title, description and details decide it: its `path::symbol` citations of the
+old file, plus bare names that only that file defines among the task's
+declared `.py` files (a plain lowercase word such as `run` never counts, so
+cite `path::symbol` when it matters). If every cited symbol moved, the old
+file is replaced by their new homes; if some stayed, the new homes are added
+after it; if none moved, or none is cited, the files are left unchanged. A
+deleted or renamed file is always replaced, by the cited symbols' new homes,
+or by every file its code went to when none is cited. Only the `files` key is
+written (`update_task` with `metadata_mode='merge'`), so the task's text and
+fingerprint are untouched and no `amendment_advisory` fires. A running or
+lock-holding task is skipped, and every re-map and skip is recorded in
+`data/orchestrator/declared_files_remap.jsonl` in the main checkout. A task
+skipped as running or lock-holding is not retried automatically: to re-map it
+later, re-run the `landing` of its `skipped` record as the range
+`<landing>~1..<landing>`. For a commit range by hand, such as landings from
+before the timer was armed, run this from the main checkout, adding
+`--dry-run` to preview:
+
+```bash
+uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --range BASE..HEAD
+```
 
 ### Superseding another task's plan
 

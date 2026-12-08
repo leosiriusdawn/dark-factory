@@ -1,19 +1,25 @@
 """Pin the FalkorDB plan shape of the Cypher graphiti issues.
 
-``spy_on_queries`` captures the Cypher a live driver issues, ``explain`` asks
-FalkorDB how it would plan one captured query, ``profile`` runs a captured
-query under GRAPH.PROFILE, ``non_leaf_scans`` reads the structured plan for
-scans that re-execute once per input row, ``scan_operators`` lists every scan
-the plan runs, and ``peak_records_produced`` reads the most records any
-operator of a profiled plan produced. ``match_pattern`` and
-``anchors_on_a_labelled_node`` are their static, connection-free counterparts:
-they read the Cypher text itself for the pattern FalkorDB plans its scans from.
+``spy_on_traffic`` captures the Cypher a live driver issues and the records
+each query returned (``spy_on_queries`` and ``spy_on_replies`` take one side
+of it), ``explain`` asks FalkorDB how it
+would plan one captured query, ``profile`` runs a captured query under
+GRAPH.PROFILE, ``non_leaf_scans`` reads the structured plan for scans that
+re-execute once per input row, ``scan_operators`` lists every scan the plan
+runs, and ``peak_records_produced`` reads the most records any operator of a
+profiled plan produced. ``match_pattern`` and ``anchors_on_a_labelled_node``
+are their static, connection-free counterparts: they read the Cypher text
+itself for the pattern FalkorDB plans its scans from.
+``projects_whole_property_map`` reads it for a ``properties(...)`` projection,
+which carries every stored embedding vector into the reply.
 """
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 from _query_recorder import IssuedQuery
@@ -22,17 +28,44 @@ from falkordb.execution_plan import ExecutionPlan, Operation
 from graphiti_core.driver.driver import GraphDriver
 
 
-def spy_on_queries(driver: GraphDriver) -> list[IssuedQuery]:
-    """Record every query *driver* issues while still executing it."""
-    issued: list[IssuedQuery] = []
+@dataclass(frozen=True)
+class DriverTraffic:
+    """What a spied driver sent and got back, one entry per query, in issue order."""
+
+    queries: list[IssuedQuery] = field(default_factory=list)
+    replies: list[list[dict[str, Any]]] = field(default_factory=list)
+
+
+def spy_on_traffic(driver: GraphDriver) -> DriverTraffic:
+    """Record every query *driver* issues, and the records it returned, while still executing it.
+
+    A query is recorded before it runs, so one that raises is still seen. Each
+    reply is copied as it arrives: graphiti's record parsers pop keys from the
+    records they are handed. graphiti's driver answers an index that already
+    exists with ``None``, recorded here as no records.
+    """
+    traffic = DriverTraffic()
     execute = driver.execute_query
 
     async def spy(cypher: str, **params: Any):
-        issued.append(IssuedQuery(cypher, params))
-        return await execute(cypher, **params)
+        traffic.queries.append(IssuedQuery(cypher, params))
+        result = await execute(cypher, **params)
+        records = [] if result is None else result[0]
+        traffic.replies.append(copy.deepcopy(list(records)))
+        return result
 
     driver.execute_query = spy  # pyright: ignore[reportAttributeAccessIssue]
-    return issued
+    return traffic
+
+
+def spy_on_queries(driver: GraphDriver) -> list[IssuedQuery]:
+    """Record every query *driver* issues while still executing it."""
+    return spy_on_traffic(driver).queries
+
+
+def spy_on_replies(driver: GraphDriver) -> list[list[dict[str, Any]]]:
+    """Record the records of every query *driver* issues while still executing it."""
+    return spy_on_traffic(driver).replies
 
 
 def _server_params(query: IssuedQuery) -> dict[str, Any]:
@@ -84,3 +117,8 @@ def match_pattern(cypher: str) -> str:
 def anchors_on_a_labelled_node(pattern: str) -> bool:
     """A labelled node such as ``(n:Entity)`` makes FalkorDB scan that label first."""
     return re.search(r'\(\s*\w*\s*:', pattern) is not None
+
+
+def projects_whole_property_map(cypher: str) -> bool:
+    """``properties(e)`` or ``properties(n)`` returns every stored property, embeddings included."""
+    return re.search(r'\bproperties\s*\(', cypher) is not None

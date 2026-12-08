@@ -20,11 +20,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 from legibility import account_pool
-from orchestrator.agents import landlock, sandbox, sandbox_dispatch
+from orchestrator.agents import sandbox_dispatch
 from shared.account_reserve import WorkKind
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
 from shared.cli_invoke import CAP_HIT_RESUME_PROMPT, build_claude_argv, resolve_claude_binary
+from shared.sandbox import bwrap, landlock
 from shared.testing import make_gate_mock
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_reserve import (
     PROTECTED,
     RELEASE_AT,
@@ -32,11 +34,10 @@ from shared.testing_reserve import (
     cap_all_but_reserve,
     reserve_gate,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import nightly_prepare as mod
 from sitting import prepare_sitting
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -634,7 +635,7 @@ def test_the_cli_runs_under_landlock_writing_only_the_run_grants(tmp_path, monke
 
 def test_without_landlock_the_run_is_refused_even_where_bwrap_is_available(tmp_path, monkeypatch, capsys, pool):
     monkeypatch.setattr(landlock, 'is_landlock_available', lambda: False)
-    monkeypatch.setattr(sandbox, 'is_bwrap_available', lambda: True)
+    monkeypatch.setattr(bwrap, 'is_bwrap_available', lambda: True)
     fake = _fake_claude(tmp_path)
 
     rc = _run(fake, pool, sandbox_backend='landlock')
@@ -689,7 +690,7 @@ def test_an_empty_pool_skips_the_night_without_launching_the_cli(tmp_path, capsy
 
 def test_the_entry_point_pins_landlock(tmp_path, monkeypatch, capsys, pool):
     monkeypatch.setattr(landlock, 'is_landlock_available', lambda: False)
-    monkeypatch.setattr(sandbox, 'is_bwrap_available', lambda: True)
+    monkeypatch.setattr(bwrap, 'is_bwrap_available', lambda: True)
     fake = _fake_claude(tmp_path)
 
     rc = mod.main(['--claude-bin', str(fake.bin)], gate=pool, root=tmp_path)

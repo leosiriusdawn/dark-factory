@@ -18,9 +18,9 @@ from pathlib import Path
 
 import pytest
 from laptop_battery_guard_fixtures import power_supply, write_shims
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 DEPLOY = Path(__file__).parent.parent / "deploy"
 GUARD_SRC = Path(__file__).parent.parent / "laptop_battery_guard.py"

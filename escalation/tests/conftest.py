@@ -45,12 +45,14 @@ if TYPE_CHECKING:
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
     arm_test_root_isolation,
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 _SRC = Path(__file__).parent.parent / 'src'
 if str(_SRC) not in sys.path:
@@ -162,6 +164,8 @@ def pytest_configure(config):
     """Refuse a --basetemp aimed inside a live task worktree (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
     arm_leaked_drain_process_guard(config)
     from shared import usage_gate
 
@@ -176,6 +180,15 @@ def _isolate_verify_host_roster(monkeypatch):
     spelled out because this conftest must collect without orchestrator installed.
     """
     monkeypatch.setenv('ORCH_VERIFY_HOSTS_FILE', '/nonexistent/df-verify-hosts.yaml')
+
+
+@pytest.fixture(autouse=True)
+def _isolate_orch_config(monkeypatch):
+    """Escalation tests build OrchestratorConfig from package defaults, as verify does, so the operator's yaml and its git-reading intake (the narrow merge gate's docs-lane pick) never reach them.
+
+    An absent path skips the project layer: orchestrator/tests/conftest.py::code_default_config.
+    """
+    monkeypatch.setenv('ORCH_CONFIG_PATH', '/nonexistent/df-orchestrator.yaml')
 
 
 # ---------------------------------------------------------------------------

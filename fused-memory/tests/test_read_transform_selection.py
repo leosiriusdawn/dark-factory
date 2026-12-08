@@ -3679,6 +3679,10 @@ class TestFetchProductionRankingsHoldsALease:
         monkeypatch.setattr(_FakeMemoryService, 'initialize_raises', initialize_raises)
         monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _fake_config(tmp_path / 'recon'))
         monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
+        # maintenance_stores builds the backends it injects; the fake config
+        # carries no queue budgets, and the fake service ignores them anyway.
+        monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
+        monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: types.SimpleNamespace())
         monkeypatch.setattr(bake, 'drop_collections', _drop_and_look)
         monkeypatch.setattr(bake, 'seed_arm', _seed)
         monkeypatch.setattr(bake, 'fetch_arm', _fetch)

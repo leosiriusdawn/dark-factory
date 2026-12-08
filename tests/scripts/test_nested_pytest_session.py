@@ -19,9 +19,8 @@ from nested_pytest_session import (
     arming_conftest,
     run_nested_pytest,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _PROBE_SETUP = (
     'import df_pytest_isolation\n'
@@ -70,6 +69,7 @@ def _output(result: subprocess.CompletedProcess[str]) -> str:
     return result.stdout + result.stderr
 
 
+@pytest.mark.large
 def test_an_armed_session_runs_against_its_own_copy_in_its_own_tree(tmp_path: Path) -> None:
     result = run_nested_pytest(
         tmp_path / 'armed',
@@ -83,6 +83,7 @@ def test_an_armed_session_runs_against_its_own_copy_in_its_own_tree(tmp_path: Pa
     assert '4 passed' in _output(result), _output(result)
 
 
+@pytest.mark.large
 def test_explicit_targets_replace_the_default_whole_tree_target(tmp_path: Path) -> None:
     result = run_nested_pytest(
         tmp_path / 'targeted',
@@ -104,7 +105,9 @@ def test_a_preexisting_root_is_refused(tmp_path: Path) -> None:
     assert list(root.iterdir()) == []
 
 
-@pytest.mark.parametrize('relpath', ['pytest.ini', 'df_pytest_isolation.py'])
+@pytest.mark.parametrize('relpath', [
+    'pytest.ini', 'df_pytest_isolation.py', 'df_pytest_cost_class.py', 'df_pytest_interception.py',
+])
 def test_a_source_may_not_replace_the_harness_own_files(
     tmp_path: Path, relpath: str,
 ) -> None:
@@ -116,6 +119,7 @@ def test_a_source_may_not_replace_the_harness_own_files(
     assert not root.exists()
 
 
+@pytest.mark.large
 def test_a_nested_session_leaves_the_hosts_default_temp_root_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

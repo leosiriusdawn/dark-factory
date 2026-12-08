@@ -12,6 +12,10 @@ escalation's *instruction* — that is task **3774** (§7).
 
 > **Amended 2026-10-19** by plans/offline-lane-red-path-prd.md (ε1, task 6864): §5.3's `call_site` vocabulary gains `offline_lane`; §5.9's `open_debt()` takes an optional debt context, and the de-flake task is built from the debt row and that context, with the cycle in every title; §8 and §8.4 gain optional per-test evidence on `FlakeSuppression`, kept in `flake_occurrence.detail` and on the wire; §8.1 and §8.3 now have one recorder body for every call site, with the storm alarm staying the merge gate's alone; and the gate-blind and systemic counters are reported per call site. That PRD's D6, §5.6 and §5.8 are the normative text.
 
+> **Amended 2026-12-06** by task 5854 (option B of esc-3794-4): reify's producer `tests/infra/run_all.sh::_ra_flaky_chronic_check` emits `WARNING: chronic flaky member <name> (flaky in <count> of last <M> recorded runs; N=<n>) -- ...` on STDERR, and never the `=== CHRONIC-FLAKY ... ===` form this PRD assumed (task 2358's premise; measured on reify main 7e64c534ff). `parse_chronic_flaky_markers` now parses that line, anchored at column 0, and reify stays unchanged as §7 requires. Verify merges stderr into `test_output` (`orchestrator/src/orchestrator/verify.py::_run_cmd`). Reify runs run_all.sh only when `DF_VERIFY_ROLE` is `merge` or `background` (reify `scripts/verify.sh`, task 5125), so a consumer reading only task-tier verify output, as `TaskWorkflow._maybe_file_chronic_flakes` does, never sees the line, and κ's `chronic_marker` producer must read merge-verify and/or background main-tip-sweep output.
+
+> **Amended 2026-12-06** by κ (task 3794): the chronic marker feed is live, from merge-verify output, and the 3-in-20 gate, the JSONL reader and the legacy filing path are deleted. The decisions sit where they apply: §5.10's κ paragraph, the note under §9's table (B14), and §11 Q2 and Q4.
+
 Goal, in Leo's words: *not to accept flaky tests, but to efficiently detect them, track them, limit
 the damage for as long as they exist, and de-flake them conclusively* — as a **mostly-unattended
 orchestrator subsystem** that escalates only on exceptional difficulty.
@@ -142,7 +146,7 @@ one discriminator with two call sites.
 | A registered periodic-sweep seam exists | `BackgroundService` registry, `harness.py:1955-2025` (`main-tip-sweep`, `stranded-reconcile`, `deterministic-recon-sweep`, …) |
 | Green-tier hot-reload for a config submodel | `_submodel_leaf_paths('chronic_flake', ChronicFlakeConfig)`, `config.py:4924` — the exact idiom to copy |
 | PSI sampling, not load average | `shared/src/shared/psi.py` — `read_psi_sample()` → `PsiSample`, fail-open `read_ok=False` |
-| `chronic_flake` has two unioned input paths, one storage-independent | `_merge_evidence_by_test`, `chronic_flake.py:371-397` — ledger reader **and** `parse_chronic_flaky_markers` (parses verify **stdout**) |
+| `chronic_flake` has two unioned input paths, one storage-independent | `_merge_evidence_by_test`, `chronic_flake.py:371-397` — ledger reader **and** `parse_chronic_flaky_markers` (parses verify output: reify's stderr WARNING line, merged into it; see the 2026-12-06 amendment) |
 | `.taskmaster/tasks/tasks.db` has **no** `created_at` | verified [INV]; and `planning_mode=True` bypasses the curator ticket store (`task_interceptor.py:2611`) — **so the ledger must own its own timestamps** |
 | The shared node-id mapper already knows "unconfirmable" | `_group_node_ids_by_subproject`, `verify.py:6956`, logs the literal word at `:7026` and returns `None` |
 
@@ -198,9 +202,14 @@ CREATE TABLE IF NOT EXISTS flake_debt (         -- ONE row per test; the set the
     open_count              INTEGER NOT NULL DEFAULT 1,
     prior_resolved_at       TEXT,               -- previous cycle — feeds the recurrence trigger
     prior_resolving_commit  TEXT,               -- cited verbatim in the regressed_after_resolution L2
-    last_occurrence_at      TEXT NOT NULL
+    last_occurrence_at      TEXT NOT NULL,
+    owner_assigned_at       TEXT                -- LEDGER-OWNED: when the current owner was claimed; NULL if unowned or claimed before this column existed
 );
 ```
+
+(Amended 2026-12-07, task 13188.) `owner_assigned_at` is the one column added past the original
+schema. It is appended last, and `orchestrator/src/orchestrator/flake_ledger.py::_open` adds it to an
+older ledger on its next open. A row whose owner was claimed before the column existed reads NULL.
 
 **Debt opens on first suppression.** Re-entry after a resolution **updates** the single row
 (`open_count += 1`, prior-cycle fields carried forward) rather than inserting a second — which is what
@@ -212,6 +221,8 @@ Non-negotiable and load-bearing: `.taskmaster/tasks/tasks.db` has **no `created_
 `planning_mode=True` bypasses the curator ticket store entirely (`task_interceptor.py:2611`) — so the
 task store cannot answer "how long has this debt been open?" for exactly the tasks this subsystem
 files. `opened_at` / `resolved_at` are ledger-owned or the age backstop has no clock.
+`owner_assigned_at` is ledger-owned for the same reason: the task store cannot say when an owner took
+the row, and the age backstop measures an owner's tenure from it (§5.9; amended 2026-12-07, task 13188).
 
 ### 5.5 Record the observation, not the remedy
 
@@ -240,7 +251,7 @@ classes, nothing else:
 | Class | Predicate | Why it exists |
 |---|---|---|
 | **1 — gate blind** | `unconfirmable` rate over a window exceeds threshold (with a minimum-observations floor) | The safety net itself is broken. This is exactly what went undetected: 6 unconfirmable lines sat at INFO for a month while the gate suppressed nothing, ever. |
-| **2 — non-convergence** | **(a) RECURRENCE, primary:** a test re-enters debt after a resolution. **(b) AGE, backstop:** debt open > T. | Fixing flakes is expected; *failing to fix them* is the pathology. |
+| **2 — non-convergence** | **(a) RECURRENCE, primary:** a test re-enters debt after a resolution. **(b) AGE, backstop:** debt open > T, measured as the current owner's tenure (§5.9, amended by task 13188). | Fixing flakes is expected; *failing to fix them* is the pathology. |
 | **3 — systemic** | suppression-rate spike across many **distinct** tests within a short window, correlated with `shared.psi` saturation | The host is sick, not the suite. Distinct-test count is the discriminator: one test suppressing repeatedly is class 2; six tests suppressing at once is class 3. **PSI, not load average.** |
 
 **Why recurrence is primary.** It makes resolution cheap and trusting — no expensive proof-of-fix gate
@@ -313,7 +324,66 @@ real fix prevents, so a fixed test's row stays open until task θ (3792) lands t
 sweep. (Amended 2026-11-24: the eager close landed separately as task 8409,
 `flake_debt_drain.py::DebtResolutionSweep`, hourly; 3792 keeps the health classes.) The agent's duty is the same either way: keep the test's pytest node-id byte-identical, since
 `flake_debt.test_id` is the primary key and a renamed, parametrized or re-classed test orphans the row
-and hides a recurrence.
+and hides a recurrence. (Amended 2026-12-04, task 12682 from esc-12570-1: any task can rename a test
+while its debt row is open, not only the owner; task 8031's commit 5113eb84ff renamed 12570's test. By
+decision the ledger neither detects nor carries such a rename. The orphaned row closes once its owner
+is `done`, because the close is keyed on the owner task, not on the id still collecting:
+`orchestrator/src/orchestrator/flake_debt_drain.py::DebtResolutionSweep` resolves every owned open row
+through `flake_ledger.py::resolve_debt`. A cancelled owner leaves it open for good, breaching the
+invariant above for that row (a won't-fix ruling can be recorded against it: the accepted exception,
+below): only `open_debt` replaces an owner, on a suppression of the same id, and
+a renamed-away id gets no more of them. So the owner of a renamed-away test finishes on the successor test,
+as 12570 did, rather than cancelling. A recurrence under the new id still opens a row and files a
+de-flake task for it, so the invariant holds for the new row. What is lost is cycle continuity: the new
+row starts at cycle 1, with no `regressed_after_resolution` report and no carried prior resolving
+commit. Revisit on §11 Q2's trigger: when a rename is observed to hide a recurrence. Nothing in the
+ledger observes that, so re-run the vanished-id census in task 12682's step-1 commit message when κ
+(3794) decides §11 Q2.)
+
+(Amended 2026-12-07, task 10470.) **A debt task fixed by its dependency.** When the architect of a
+ledger-owned debt task reports a commit a dependency landed, the orchestrator attributes that commit
+through the dependency: it must be reachable from the dependency's live `done_provenance.commit`, and
+touch the dependency's own declarations (its `metadata.files`, or a delivered check it made true)
+(`orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_reported_landing`). The
+patch-id landing check then judges it as it judges any reported commit. Only tasks the ledger owns
+(`orchestrator/src/orchestrator/flake_ledger.py::debt_test_of`) are offered their dependencies' landings
+(`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._ledger_dependency_landings`), because a
+wrong closure here does not stay silent: the test's next failure re-opens the SAME debt row
+(`open_count`+1), and the drain files the born-at-L2 `regressed_after_resolution`
+(`orchestrator/src/orchestrator/flake_debt_drain.py::_escalate_regressed_after_resolution`). The
+ledger still never writes task status: the done stamp is the orchestrator's.
+
+(Amended 2026-12-07, task 13113.) **The accepted exception.** A debt row whose owner a human cancelled
+under a won't-fix ruling stays open, and stays a breach of the invariant: the ledger closes a cycle only
+on a `done` owner. It is ACCEPTED once an operator records the ruling against that cycle and owner with
+`orchestrator flake-ledger-accept TEST_ID --ruling TEXT`, which writes one row to the
+`flake_debt_acceptance` table, keyed `(test_id, open_count, owner_task_id)`
+(`orchestrator/src/orchestrator/flake_debt_acceptance.py`, the one home). The verb refuses unless a
+live read finds the owner cancelled or gone. The acceptance holds only while the row is that open cycle
+with that owner and the owner still reads cancelled or gone
+(`orchestrator/src/orchestrator/flake_debt_acceptance.py::DebtAcceptance.holds_for`). While it holds,
+the class-2 age backstop skips the row (`orchestrator/src/orchestrator/flake_health.py::non_convergence_candidates`),
+and `orchestrator flake-ledger` shows the row ACCEPTED with its ruling and counts it as `accepted=`, not
+as `over_age=` or `owner_closed=`. A recurrence still replaces the owner through `open_debt`, so the
+acceptance stops covering the row and the row is a backstop candidate again. (Amended 2026-12-07,
+task 13174, Leo's ruling on esc-13142-2, option B.) The backstop files one record per cycle and owner
+(`orchestrator/src/orchestrator/flake_health.py::non_convergence_sentinel`, keyed on `test_id`,
+`open_count` and `owner_task_id`). A record filed for that cycle and owner, whether pending, resolved
+or dismissed, still covers it. (Amended 2026-12-07, task 13188, under the same option-B ruling: a
+stalled replacement owner should re-alarm inside a cycle that already alarmed.) The backstop measures
+the current owner's tenure, from `flake_debt.owner_assigned_at`
+(`orchestrator/src/orchestrator/flake_report.py::backstop_since`), or from `opened_at` for a row with
+no recorded assignment (unowned, or claimed before the column existed). So a replacement owner is
+reported only once it has itself held the row past the backstop age, naming it, even when the cycle
+alarmed before. That includes the ten rows accepted after their 2026-12-07 dismissals (task 13133).
+T's basis in §5.6, measured de-flake cycle time, is a per-owner duration. A record filed before
+the owner keying covers only the owner its evidence names
+(`orchestrator/src/orchestrator/flake_health.py::_pre_owner_cover`). That cover can be deleted once
+no open `flake_debt` row still has the test, cycle and owner of a record filed before task 13174. A cancelled owner with no
+acceptance, an acceptance of another cycle or owner, and an owner set back to live still alarm, under
+the same one-record-per-cycle-and-owner rule. A failed owner read honours no
+acceptance: the report renders the row as it would without one, and the sweep files no class-2 record
+in that pass. The coupling rule is unchanged: the verb writes the ledger only, never task state.
 
 ### 5.10 Chronic 3-in-20 is retired as a gate, repurposed as severity
 
@@ -324,11 +394,31 @@ stops deciding *whether to file* and becomes a **priority/severity input** on th
 
 `chronic_flake.py`'s two input paths are unioned at `_merge_evidence_by_test` (`chronic_flake.py:371`).
 Migration replaces **only** the JSONL reader with a ledger read and **keeps
-`parse_chronic_flaky_markers()`**, which parses verify **stdout** and is therefore storage-independent
+`parse_chronic_flaky_markers()`**, which parses verify output (reify's stderr WARNING line, merged into it; see the 2026-12-06 amendment) and is therefore storage-independent
 — that is reify's own authoritative "this is chronic" trigger and it keeps working untouched. A parsed
 marker becomes an **occurrence producer** (`call_site='chronic_marker'`, verdict
 `passes_in_isolation` — reify's serial-retry pass *is* an isolation pass), which gives reify a
 first-class feed into the ledger without dark-factory reading reify's JSONL at all.
+
+**Amended 2026-12-06 by κ (task 3794).** The marker producer reads MERGE-verify output:
+`orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify._record_observation`
+hands every dispatched attempt, superseded ones included, and the cross-check trust anchor's own local
+run to `orchestrator/src/orchestrator/chronic_flake.py::record_chronic_markers`. That records each
+WARNING line as one `chronic_marker` occurrence (verdict `passes_in_isolation`, runner `unattributed`)
+through `orchestrator/src/orchestrator/flake_recorder.py::record_call_site_observations`, the one
+recorder body, and every marker's test is debt-eligible. Background main-tip-sweep output is not read
+yet: ticket `tkt_0RXTV45FHEBJWF11VNJP4C7F0Y`. The JSONL reader is deleted, not replaced by a ledger
+read, so the paragraph above no longer holds on that point: nothing recomputes a chronic threshold.
+The 3-in-20 gate, the legacy filing path and its rate limit, and the task-tier hook
+`TaskWorkflow._maybe_file_chronic_flakes` are deleted with it. `chronic_marker` has no live signals: it
+emits no `merge_flake_suppressed` event and bumps no storm streak, because dark-factory's gate
+suppressed nothing. reify's own retry absorbed the red inside a green verify. Severity is likewise not
+an input on the debt row: it is reify's own count and window, carried as the occurrence row's evidence
+line and the de-flake task's evidence block. dark-factory recomputes no threshold, adds no debt column,
+and de-flake priority stays `medium`. The de-flake task is worded as reify's retry
+(`orchestrator/src/orchestrator/flake_ledger.py::_chronic_marker_task_text`, trigger
+`reported_chronic`), not as a merge-gate suppression. `chronic_flake.enabled` now defaults to `true`
+and is the feed's hot-reloadable kill switch.
 
 ---
 
@@ -354,7 +444,7 @@ first-class feed into the ledger without dark-factory reading reify's JSONL at a
 | **Task 3552** (in-progress) — the SIGPIPE bug whose flake produced both false criticals | this PRD consumes it as the live test case | `scripts/install-flag-marker-sweep-timer.sh:39` | 3552 | independent |
 | **Task 3597** — authored `_main_probe_failure_is_isolated_flake` | this PRD makes it reachable | `verify.py:7538` | **this PRD** | superseded-in-place by task β |
 | **Task 2358** — `chronic_flake.py` and `ChronicFlakeConfig` | this PRD migrates its storage and retires its gate role | `chronic_flake.py:371`, `config.py:2224` | **this PRD** | task κ |
-| **reify** `tests/infra/run_all.sh` (cross-project runtime) | produces `CHRONIC-FLAKY` markers | `parse_chronic_flaky_markers()` | reify | **unchanged** — deliberately kept as the storage-independent path |
+| **reify** `tests/infra/run_all.sh` (cross-project runtime) | produces the chronic-flaky `WARNING` line (stderr, merge/background tier) | `parse_chronic_flaky_markers()` | reify | **unchanged** — deliberately kept as the storage-independent path |
 
 **The 3774 seam, resolved explicitly.** 3774's own ANTI-SCOPE §2 already fences off
 `verify.py:6472-6480`, `_main_probe_failure_is_isolated_flake` (`verify.py:7538`), and
@@ -501,11 +591,28 @@ Task λ's observable signal is this table passing end-to-end.
 | B7 | Invariant holds at first suppression | test T suppressed, no prior debt | `flake_debt` row for T with `opened_at` set and `owner_task_id` naming a **non-terminal** task that `get_task` returns |
 | B8 | Invariant re-corroborates rather than trusting the row | debt row's `owner_task_id` names a now-**terminal** task | A fresh de-flake task is filed and the row re-pointed; no duplicate filed while one is genuinely open |
 | B9 | Recurrence fires at L2 | T resolved, then re-enters debt | `open_count == 2`; L2 escalation flagged `regressed_after_resolution` **citing `prior_resolving_commit`** |
-| B10 | Age backstop fires | debt open longer than `T = 3d` | Exactly one L2 per debt row per window (sentinel dedup); hot-reloading T re-evaluates without a restart |
+| B10 | Age backstop fires | debt open longer than `T = 3d` | Exactly one L2 per debt row per cycle and owner (sentinel dedup); hot-reloading T re-evaluates without a restart |
 | B11 | Systemic beats per-test | N distinct tests suppressed inside the window, PSI saturated | **One** class-3 escalation, not N class-2 ones |
 | B12 | Ledger failure never fails a merge | ledger DB unwritable | Verify/merge outcome byte-identical to a ledger-less run; the failure is logged loudly |
 | B13 | Wire skew is safe | dispatcher new, remote old (field absent) | `flake_suppression is None`; no suppression, no row, no crash |
-| B14 | Marker path feeds the ledger without JSONL | `CHRONIC-FLAKY` marker in verify stdout; **no** JSONL file present | Occurrence row with `call_site='chronic_marker'`; severity reflected in the report; **no** second de-flake task filed |
+| B14 | Marker path feeds the ledger without JSONL | reify chronic-flaky `WARNING` line in verify output; **no** JSONL file present | Occurrence row with `call_site='chronic_marker'`; severity reflected in the report; **no** second de-flake task filed |
+
+**The gate (task λ, 3795).** All 14 rows run end to end in
+`orchestrator/tests/test_flake_ledger_boundary_gate.py`, one class per row, each driving the
+production producer and reading the production consumer over real stores. The
+producer/consumer wiring is `orchestrator/tests/_flake_boundary_scene.py::FlakeBoundaryScene`.
+The gate pins two readings. B13's "field absent" is a wire payload with the `flake_suppression`
+key DELETED, not set to null (`FlakeBoundaryScene.old_remote_payload`). B3's storm streak is
+asserted through the storm L2 it files, never through
+`orchestrator/src/orchestrator/flake_recorder.py`'s module-level streak counter.
+
+**B14, as κ read it (task 3794, 2026-12-06).** "Severity reflected in the report" means the test's
+chain in `orchestrator flake-ledger` shows `chronic_marker=N`, because
+`orchestrator/src/orchestrator/flake_report.py::build_chains` counts per call site. "No second
+de-flake task" is §5.9's `open_debt()` invariant, reached through the due list and
+`orchestrator/src/orchestrator/flake_debt_drain.py::run_drain_pass`. `chronic_flake` has no dedup of
+its own. The row's test is
+`orchestrator/tests/test_merge_queue_flake_recorder.py::TestChronicMarkerFeedsTheLedger`.
 
 ---
 
@@ -526,7 +633,7 @@ widen a timeout as a fix** (§5.5).
 | **η** | Resolution + recurrence: `resolve_debt`, prior-cycle carry-forward, `regressed_after_resolution` L2 | `orchestrator` | A test that re-enters debt after resolution produces an L2 whose detail **cites the prior resolving commit** | ζ |
 | **θ** | Ledger-health sweep as a `BackgroundService` + `FlakeLedgerConfig` (green-tier) + the three classes | `orchestrator` | Each of the three classes files a distinct, deduped L2; `T` and the thresholds change under `reload_config` with `applied` (not `restart_required`) | η |
 | **ι** | `orchestrator flake-ledger` — read-only operator report | `orchestrator` | **Leaf.** The command prints open debt with owning task id + age, per-test recurrence chains, and the three health counters | α |
-| **κ** | Migrate `chronic_flake.py` off JSONL; retire 3-in-20 as a gate; markers become occurrence producers | `orchestrator` | With a `CHRONIC-FLAKY` marker in verify stdout and **no** JSONL file present, an occurrence appears in the report and **no** duplicate de-flake task is filed | ζ, **ι** |
+| **κ** | Migrate `chronic_flake.py` off JSONL; retire 3-in-20 as a gate; markers become occurrence producers | `orchestrator` | With a reify chronic-flaky `WARNING` line in verify output and **no** JSONL file present, an occurrence appears in the report and **no** duplicate de-flake task is filed | ζ, **ι** |
 | **λ** | Integration gate — the §9 boundary suite, both sides of the seam | `orchestrator` | **Leaf.** All 14 rows of §9 pass end-to-end | γ, δ, ε, η, θ, ι, κ |
 
 **Shape.** α+β are the foundation; γ, δ, ε are the three independent vertical slices that each fix one
@@ -557,16 +664,34 @@ flake_ledger:
 1. **`flake_occurrence` growth.** Unbounded, exactly like `events` (§4: nothing in `runs.db` is
    pruned). **Suggested resolution:** ship unbounded and consistent; revisit repo-wide when `events`
    retention is addressed, not as a bespoke policy for one table. Decide during θ if the row rate
-   surprises.
+   surprises. **Decided by θ (task 3792):** `flake_occurrence` ships unbounded, consistent with
+   `events`; retention is revisited repo-wide. The health sweep
+   (`orchestrator/src/orchestrator/flake_health.py::FlakeHealthSweep`) reads occurrences only inside
+   its windows and under the report's row cap, so the table's growth does not grow a pass.
 2. **`test_id` normalisation across producers.** A pytest node-id and a reify script-suite test name
    are both `test_id`s. **Suggested resolution:** store verbatim as observed; normalise only if the
-   recurrence trigger is observed to miss a chain. Decide during κ.
+   recurrence trigger is observed to miss a chain. Decide during κ. A renamed test is the limiting case
+   of this question; §5.9's 2026-12-04 amendment applies the same rule to it. **Decided by κ (task
+   3794): store verbatim.** A reify `run_all.sh` member name is stored as the `test_id` exactly as the
+   WARNING line gives it, and nothing is normalised. A reify member name and a dark-factory pytest
+   node-id never name the same test. The revisit trigger stands: normalise once the recurrence trigger
+   is observed to miss a chain. The vanished-id census that §5.9 asks for was re-run for this decision,
+   and its figures are in the message of κ's commit "docs(3794 step-10): flake-ledger PRD records κ's
+   chronic-marker decisions".
 3. **Exact gate-blind window/threshold.** The §10 defaults are first estimates with a
    minimum-observations floor. **Suggested resolution:** ship, then re-derive from real
-   `unconfirmable` counts after ~30 days, alongside T's own re-derivation (§5.6).
+   `unconfirmable` counts after ~30 days, alongside T's own re-derivation (§5.6). **Decided by θ
+   (task 3792):** the §10 defaults ship as written, minimum-observations floor included, in
+   `orchestrator/src/orchestrator/config.py::FlakeLedgerConfig`; every leaf is green-tier, and they
+   are re-derived after ~30 days live alongside T. The sweep that acts on them is
+   `orchestrator/src/orchestrator/flake_health.py::FlakeHealthSweep`.
 4. **Whether `ChronicFlakeConfig.ledger_relpath` is deleted or deprecated-in-place.** **Suggested
    resolution:** deprecate in place (leave the field, stop reading it) so no client project's config
-   fails validation on upgrade. Decide during κ.
+   fails validation on upgrade. Decide during κ. **Decided by κ (task 3794): deprecate in place, all
+   four retired leaves.** `threshold`, `window`, `rate_limit_days` and `ledger_relpath` stay on
+   `orchestrator/src/orchestrator/config.py::ChronicFlakeConfig` with their defaults. Each is marked
+   deprecated in its description and is read nowhere, so no config that declares one fails validation.
+   `enabled` is repurposed as the marker feed's kill switch (§5.10).
 
 ---
 

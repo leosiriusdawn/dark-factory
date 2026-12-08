@@ -1,5 +1,6 @@
 """Response and result models for the fused memory system."""
 
+import contextlib
 from collections.abc import Mapping, Sequence
 from enum import StrEnum
 from typing import Any, TypedDict
@@ -93,6 +94,22 @@ def mem0_hit_attribution(managed: Mapping[str, Any], custom: Mapping[str, Any]) 
         task_id=_stored_task_id(custom.get('task_id')),
         project_id=_non_empty_str(managed.get('user_id')),
     )
+
+
+def mem0_category(meta: Mapping[str, Any]) -> MemoryCategory | None:
+    """The MemoryCategory a raw Mem0 payload declares, or ``None``.
+
+    ``None`` for an absent key AND for an unrecognised value: a payload's
+    ``category`` is a plain string with no read-time schema enforcement, so an
+    unknown value degrades to "no category" rather than raising mid-search.
+    Shared by ``MemoryService._search_mem0`` and the topic-anchored pin so both
+    paths agree on what an unrecognised category means (INV-5).
+    """
+    if 'category' not in meta:
+        return None
+    with contextlib.suppress(ValueError):
+        return MemoryCategory(meta['category'])
+    return None
 
 
 def graphiti_hit_attribution(group_id: object) -> HitAttribution:

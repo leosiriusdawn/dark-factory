@@ -66,6 +66,8 @@ from orchestrator.workflow import (
 )
 from orchestrator.workflow_types import DryRunSpawn, PublishedStewardOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -472,6 +474,38 @@ class TestCompletionJudge:
         assert workflow.metrics.judge_early_exits == 1
         assert 'judge' in stub.calls
 
+    async def test_early_exit_log_entry_keeps_the_judges_whole_reasoning(
+        self, config, git_ops, task_assignment, monkeypatch
+    ):
+        reasoning = 'The diff implements step-1 and step-2 end to end, with tests. ' * 24
+        assert 1_200 < len(reasoning) < 2_000
+        judge_cfg = _config_with_judge(config, enabled=True)
+        stub = AgentStub(judge_verdicts=[{
+            'complete': True,
+            'reasoning': reasoning,
+            'uncovered_plan_steps': [],
+            'substantive_work': True,
+        }])
+        workflow, _ = _build_workflow(judge_cfg, git_ops, task_assignment, stub)
+
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+        monkeypatch.setattr(
+            'orchestrator.workflow.run_scoped_verification',
+            AsyncMock(return_value=VerifyResult(
+                passed=True, test_output='OK', lint_output='',
+                type_output='', summary='All checks passed',
+            )),
+        )
+
+        await workflow.run()
+
+        assert workflow.artifacts is not None
+        entries, _ = workflow.artifacts.read_iteration_log()
+        [early_exit] = [
+            e for e in entries if e.get('agent') == 'judge' and e.get('event') == 'early_exit'
+        ]
+        assert early_exit['summary'] == reasoning
+
     async def test_execute_iterations_rejects_judge_complete_when_substantive_work_false(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -711,6 +745,7 @@ class TestCompletionJudge:
 class TestVerifyDebugfixLoop:
     """Verification fails, debugger fixes, re-verify passes."""
 
+    @pytest.mark.large
     async def test_first_verify_fails_debugger_fixes(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -747,6 +782,7 @@ class TestVerifyDebugfixLoop:
         assert 'debugger' in stub.calls
         assert workflow.metrics.verify_attempts == 1
 
+    @pytest.mark.large
     async def test_debugger_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -805,6 +841,7 @@ class TestVerifyDebugfixLoop:
         arch_env = stub.env_overrides_by_role.get('architect') or {}
         assert 'REIFY_DEBUG_PORT' not in arch_env
 
+    @pytest.mark.large
     async def test_verify_exhaustion_blocks(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -874,6 +911,7 @@ def _fail_then_pass_verify():
 class TestFailedInvocationsAreRecorded:
     """Every unsuccessful invocation reaches workflow.metrics with the backend it ran on."""
 
+    @pytest.mark.large
     async def test_a_refused_debugger_is_recorded_on_the_backend_it_ran_on(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -1670,6 +1708,7 @@ def _make_resolve_then_dismiss_chained_steward(
 class TestTaskFailureEscalation:
     """Blocked tasks create escalation entries in the queue."""
 
+    @pytest.mark.large
     async def test_blocked_task_creates_escalation(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
@@ -1753,6 +1792,7 @@ class TestTaskFailureEscalation:
         assert 'Planning failed' in esc.summary
         assert queue.has_open_l1('42')
 
+    @pytest.mark.large
     async def test_no_escalation_without_queue(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -1781,6 +1821,7 @@ class TestTaskFailureEscalation:
         assert outcome == WorkflowOutcome.BLOCKED
         assert scheduler.statuses['42'][-1] == 'blocked'
 
+    @pytest.mark.large
     async def test_verify_exhausted_escalation_carries_cause_hint(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
@@ -1824,6 +1865,7 @@ class TestTaskFailureEscalation:
         assert 'error: --exclude' in esc.detail
         assert '## Failure Cause' in esc.detail
 
+    @pytest.mark.large
     async def test_verify_exhausted_escalation_carries_log_paths_and_tail(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
@@ -2542,13 +2584,10 @@ class TestWipRecoveryNoAdvance:
 
         monkeypatch.setattr(git_ops, 'advance_main', _fake_advance)
 
-        # Task 3537 (spec §7.9 / §8-E3): _handle_wip_recovery_no_advance no
-        # longer parks on _escalation_event — it files the halt-owning L1 and
-        # blocks immediately, so run() completes on its own.  The old
-        # poll-for-the-escalation-then-.set()-to-release block is gone; nothing
-        # would ever set that event now.  Awaited under a timeout so a
-        # regression back to the unbounded wait fails loudly instead of hanging.
-        outcome = (await asyncio.wait_for(workflow.run(), timeout=30)).outcome
+        # Awaited directly: run() absorbs a hard cancel as a CANCELLED report
+        # (workflow_types.py::CancellationScope), so a wall-clock bound misreports
+        # a slow host. A park on the L1 fails the pending assert or pytest-timeout.
+        outcome = (await workflow.run()).outcome
 
         # Merge did NOT land — must return BLOCKED, not DONE
         assert outcome == WorkflowOutcome.BLOCKED
@@ -2568,6 +2607,9 @@ class TestWipRecoveryNoAdvance:
         assert recovery_branch in (esc.summary + esc.detail)
         # Detail must explain merge did not advance (not the same as done_wip_recovery)
         assert 'did not advance' in esc.detail.lower() or 'merge did not' in esc.detail.lower()
+        assert esc.status == 'pending', (
+            f'run() must return without waiting for the L1 to resolve: got {esc.status!r}'
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -6049,10 +6091,10 @@ class TestMergePhaseEscalationGate:
         # shrunk: the wait is bounded by the DERIVED
         # ``timeouts.steward + steward_completion_timeout`` sum, so leaving
         # timeouts.steward at its stock 1800s would give this test a 2100s
-        # window (see test_workflow_escalated_steward_stall.py:91-118).  The
+        # window (see test_workflow_escalated_steward_stall.py::config).  The
         # steward below clears the L0 before the wait loop ever blocks, so the
-        # window is not expected to be ridden at all — this is the belt to the
-        # asyncio.wait_for braces below, not the mechanism under test.
+        # window is not expected to be ridden at all; shrinking it keeps a
+        # regression that does ride it short.  It is not the mechanism under test.
         config.steward_completion_timeout = 0.5
         config.timeouts.steward = 0.5
 
@@ -6091,9 +6133,7 @@ class TestMergePhaseEscalationGate:
             queue, task_assignment.task_id,
         )
 
-        # Guard: a regression to an unbounded merge-entry wait must fail
-        # loudly here rather than hang CI.
-        outcome = (await asyncio.wait_for(workflow.run(), 60)).outcome
+        outcome = (await workflow.run()).outcome
 
         # MERGE-phase gate must intercept before submitting to the queue, and
         # write the row before returning (spec S1 — no strand).
@@ -6307,6 +6347,7 @@ class TestBornAtL2GatesPostDebugger:
     after the debugger runs.
     """
 
+    @pytest.mark.large
     async def test_critical_l2_blocks_verify_debugfix_loop(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path,
     ):
@@ -6434,10 +6475,8 @@ class TestBornAtL2GatesMergeEntry:
         workflow._execute_verify_review_loop = _exec_and_escalate  # type: ignore[method-assign]
 
         # The stop-the-line short-circuit fires BEFORE _wait_for_resolution's
-        # wait loop, so no steward window is ridden; the guard makes a
-        # regression that DOES wait fail loudly instead of hanging CI on this
-        # module's stock (unshrunk) timeouts.steward.
-        outcome = (await asyncio.wait_for(workflow.run(), 60)).outcome
+        # wait loop, so no steward window is ridden.
+        outcome = (await workflow.run()).outcome
 
         # MERGE-phase gate must intercept before merge is attempted, and park
         # the row before returning (spec S1 — no strand).

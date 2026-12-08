@@ -5,7 +5,8 @@
 # path -> the number of UNCOVERED timing-dependence VIOLATIONS that file carries.
 # A covered site (under a valid @pytest.mark.timing or a virtual clock) is not
 # counted.  The count is an EXACT budget, enforced by the lint itself: above it
-# the overrun is reported, below it one slack violation names the lowered number.
+# the overrun is reported, below it one slack violation names the lowered number,
+# and a row whose file is gone is reported by the lint of the directory that held it.
 #
 # The baseline is opt-OUT: a NEW file with a timing-dependent test must fail the
 # gate, which an opt-in list could never do.
@@ -62,7 +63,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_file_mutex.py': 7,
     'orchestrator/tests/test_harness_cancel_workflow.py': 7,
     'orchestrator/tests/test_harness_verify_scope_reaper.py': 7,
-    'orchestrator/tests/test_landlock.py': 7,
     'orchestrator/tests/test_mark_blocked_outcome_scoping.py': 7,
     'orchestrator/tests/test_merge_lane_lookahead_hold.py': 7,
     'orchestrator/tests/test_reify_multi_account.py': 7,
@@ -72,7 +72,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_verify_run_cmd_reap.py': 7,
     'orchestrator/tests/test_info_l0_router_workflow.py': 6,
     'orchestrator/tests/test_merge_lane_fakes.py': 6,
-    'orchestrator/tests/test_merge_queue_dispatch_fill_redispatch.py': 6,
+    'orchestrator/tests/test_merge_queue_dispatch_fill_redispatch.py': 5,
     'orchestrator/tests/test_run_vllm_eval.py': 6,
     'orchestrator/tests/test_runner_matrix.py': 6,
     'orchestrator/tests/test_verify_admission_watch.py': 6,
@@ -121,7 +121,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_verify_merge_env_overrides.py': 3,
     'orchestrator/tests/test_verify_relocated_scope_reap.py': 3,
     'orchestrator/tests/test_workflow_cancellation.py': 3,
-    'orchestrator/tests/test_workflow_e2e.py': 3,
     'orchestrator/tests/test_workflow_halt_owner.py': 3,
     'orchestrator/tests/_shared_host_fixtures.py': 3,
     'orchestrator/tests/_verify_merge_cli_fixtures.py': 2,
@@ -191,7 +190,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_fleet_files.py': 1,
     'orchestrator/tests/test_forbid_live_mcp.py': 1,
     'orchestrator/tests/test_harness_config_reload.py': 1,
-    'orchestrator/tests/test_harness_force_release_wedged_slot.py': 1,
     'orchestrator/tests/test_harness_host_pool.py': 1,
     'orchestrator/tests/test_harness_merge_registry_wiring.py': 1,
     'orchestrator/tests/test_harness_offline_lane.py': 1,
@@ -234,7 +232,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_verify_chain_budget_on_loop_clock.py': 1,
     'orchestrator/tests/test_verify_env.py': 1,
     'orchestrator/tests/test_verify_host_skew_bench.py': 1,
-    'orchestrator/tests/test_verify_load_stamp.py': 1,
     'orchestrator/tests/test_verify_plan_integration.py': 1,
     'orchestrator/tests/test_verify_project_slice.py': 1,
     'orchestrator/tests/test_verify_scope_cpu_weight.py': 1,
@@ -329,7 +326,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_mem0_tombstone.py': 1,
     'fused-memory/tests/test_mem0_vector_store_client.py': 1,
     'fused-memory/tests/test_memory_eval_runner.py': 1,
-    'fused-memory/tests/test_memory_service_topic_anchored_recall.py': 1,
     'fused-memory/tests/test_normalize_topic_slugs.py': 1,
     'fused-memory/tests/test_operational_routing_guard.py': 1,
     'fused-memory/tests/test_operator_signal_handler.py': 1,
@@ -385,7 +381,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'shared/tests/test_claude_executable.py': 1,
     'shared/tests/test_cli_boundary.py': 1,
     'shared/tests/test_defect_enumerator.py': 1,
-    'shared/tests/test_deploy_clock_redirect.py': 1,
     'shared/tests/test_merge_subject.py': 1,
     'shared/tests/test_proc_group_leader_pidfd.py': 1,
     'shared/tests/test_proc_group_mount_ns.py': 1,

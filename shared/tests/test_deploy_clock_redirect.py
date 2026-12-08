@@ -34,9 +34,9 @@ falsification fails the run) -- that behaviour already has its own coverage in
 import json
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import df_pytest_isolation
 import pytest
@@ -45,9 +45,10 @@ from df_pytest_isolation import (
     deploy_clock_guard_roots,
 )
 
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_own_time import run_on_own_time
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -127,6 +128,11 @@ def test_every_protected_clock_env_var_is_redirected_away_from_the_live_checkout
 # teardown has provably finished, and `os.environ` in that same process is the
 # state a later spawner would see. Both observations are handed back as JSON
 # files rather than parsed out of stdout (heuristic 12).
+#
+# The nested session runs under a private basetemp beside its tree, never in
+# the temp root it inherits, whose exit-time sweep would otherwise run in the
+# driver on its own-time budget
+# (test_the_nested_session_leaves_the_temp_root_it_inherits_untouched).
 
 # Minimal ini so the nested run's rootdir is the tmp tree and NOT this repo:
 # without it pytest walks up looking for an inifile and would inherit this
@@ -135,6 +141,9 @@ _NESTED_INI = '[pytest]\n'
 
 _DURING_NAME = 'env-during-session.json'
 _AFTER_NAME = 'env-after-session.json'
+
+# The child's own time (wall time less time queued for a CPU), not wall time.
+_NESTED_SESSION_BUDGET_S = 50.0
 
 _NESTED_CONFTEST = '''\
 import sys
@@ -175,7 +184,9 @@ sys.path.insert(0, str(ROOT))
 
 from df_pytest_isolation import PROTECTED_DEPLOY_CLOCK_ENV_VARS
 
-code = pytest.main(['-q', '-p', 'no:cacheprovider', str(ROOT)])
+code = pytest.main(
+    ['-q', '-p', 'no:cacheprovider', f'--basetemp={{sys.argv[1]}}', str(ROOT)],
+)
 record = {{
     var: os.environ.get(var)
     for var in PROTECTED_DEPLOY_CLOCK_ENV_VARS.values()
@@ -185,10 +196,23 @@ sys.exit(int(code))
 '''
 
 
+def _nested_basetemp(root: Path) -> Path:
+    """The nested session's private basetemp: a sibling of its tree, outside the repo."""
+    return root.with_name(f'{root.name}.basetemp')
+
+
+class _NestedSession(NamedTuple):
+    during: dict[str, str | None]
+    after: dict[str, str | None]
+    basetemp: Path
+
+
 def _nested_session_env(
     tmp_path: Path, name: str, start_env: dict[str, str | None],
-) -> tuple[dict[str, str | None], dict[str, str | None]]:
+) -> _NestedSession:
     """Run a throwaway session under *start_env*; return its during/after env.
+
+    Also returns the private basetemp the session was handed.
 
     The copied ``df_pytest_isolation.py`` sits at the tmp tree's root, so the
     guard's ``Path(__file__).resolve().parent`` resolves THERE and the protected
@@ -215,18 +239,20 @@ def _nested_session_env(
         else:
             env[var] = value
 
-    result = subprocess.run(
-        [sys.executable, '_driver.py'],
-        cwd=root, env=env, capture_output=True, text=True, timeout=300,
+    basetemp = _nested_basetemp(root)
+    result = run_on_own_time(
+        [sys.executable, '_driver.py', str(basetemp)],
+        budget=_NESTED_SESSION_BUDGET_S, cwd=root, env=env,
     )
 
     assert result.returncode == 0, (
         'the nested session did not pass, so it proves nothing about the '
         f'restore.\nstdout={result.stdout!r}\nstderr={result.stderr!r}'
     )
-    return (
-        json.loads((root / _DURING_NAME).read_text()),
-        json.loads((root / _AFTER_NAME).read_text()),
+    return _NestedSession(
+        during=json.loads((root / _DURING_NAME).read_text()),
+        after=json.loads((root / _AFTER_NAME).read_text()),
+        basetemp=basetemp,
     )
 
 
@@ -240,7 +266,7 @@ def test_teardown_restores_an_absent_var_to_absent_not_to_empty(tmp_path: Path) 
     process believes it is redirected. That is the silently-green shape the
     whole deploy-clock defence is built to avoid.
     """
-    during, after = _nested_session_env(
+    during, after, _ = _nested_session_env(
         tmp_path, 'absent', dict.fromkeys(_PROTECTED_ENV_VARS, None),
     )
 
@@ -270,7 +296,7 @@ def test_teardown_restores_a_preset_var_to_its_exact_prior_value(tmp_path: Path)
         var: str(tmp_path / f'preset-{var}.json') for var in _PROTECTED_ENV_VARS
     }
 
-    during, after = _nested_session_env(tmp_path, 'preset', dict(presets))
+    during, after, _ = _nested_session_env(tmp_path, 'preset', dict(presets))
 
     for var, preset in presets.items():
         assert during[var] != preset, (
@@ -283,4 +309,35 @@ def test_teardown_restores_a_preset_var_to_its_exact_prior_value(tmp_path: Path)
             f'{after[var]!r} after it. Teardown must restore the exact prior '
             "value; leaving the session's tmp path behind aims the caller at a "
             'directory pytest is about to delete.'
+        )
+
+
+def test_the_nested_session_leaves_the_temp_root_it_inherits_untouched(
+    tmp_path: Path,
+) -> None:
+    """The nested session must resolve its basetemp privately, not in its inherited root."""
+    inherited = tmp_path / 'inherited-temp-root'
+    inherited.mkdir()
+
+    session = _nested_session_env(
+        tmp_path, 'private', {'PYTEST_DEBUG_TEMPROOT': str(inherited)},
+    )
+
+    assert sorted(str(p.relative_to(inherited)) for p in inherited.rglob('*')) == [], (
+        'the nested session created entries in the PYTEST_DEBUG_TEMPROOT it '
+        'inherited. A nested session that resolves its basetemp in that root '
+        "registers pytest's exit-time cleanup_numbered_dir over it. In a verify "
+        'or offline-lane leg, that root is shared by every nested session of the '
+        'suite, so the driver would delete their dead dirs on its own-time '
+        'budget after its test has passed.'
+    )
+    basetemp = session.basetemp.resolve()
+    for var in _PROTECTED_ENV_VARS:
+        value = session.during[var]
+        assert value is not None and Path(value).resolve().is_relative_to(basetemp), (
+            f'{var} was {value!r} inside the nested session, not under its '
+            f'private basetemp {basetemp}. This is what keeps the empty-root '
+            'assertion above from passing vacuously: a nested session that '
+            'resolved no basetemp at all would also leave the inherited root '
+            'empty.'
         )

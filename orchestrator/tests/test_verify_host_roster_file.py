@@ -151,6 +151,38 @@ class TestRunnersForProject:
         assert runner.enabled is True
 
 
+HOSTS_WITH_AND_WITHOUT_A_WATCHDOG_WINDOW = """\
+hosts:
+  slow-link:
+    ssh_host: verify-slow
+    df_checkout_path: /srv/slow/dark-factory
+    watchdog_heartbeat_timeout_secs: 600
+    projects:
+      p:
+        git_remote: verify-slow-p
+      q:
+        git_remote: verify-slow-q
+  plain:
+    ssh_host: verify-plain
+    df_checkout_path: /srv/plain/dark-factory
+    projects:
+      p:
+        git_remote: verify-plain-p
+"""
+
+
+class TestWatchdogHeartbeatTimeout:
+    def test_a_host_window_reaches_every_project_on_that_host_and_only_that_host(self, tmp_path: Path) -> None:
+        roster = load_roster(_write(tmp_path, HOSTS_WITH_AND_WITHOUT_A_WATCHDOG_WINDOW))
+
+        p_runners = {runner.name: runner for runner in roster.runners_for_project('p')}
+        (q_runner,) = roster.runners_for_project('q')
+
+        assert p_runners['slow-link'].watchdog_heartbeat_timeout_secs == 600.0
+        assert q_runner.watchdog_heartbeat_timeout_secs == 600.0
+        assert p_runners['plain'].watchdog_heartbeat_timeout_secs is None
+
+
 class TestHostSideKeys:
     def test_host_configs_maps_each_project_to_its_host_config(self, tmp_path: Path) -> None:
         assert _two_hosts(tmp_path).host_configs('box-a') == {
@@ -171,6 +203,39 @@ class TestHostSideKeys:
             roster.host('box-z')
         assert 'box-z' in str(raised.value)
         assert str(path) in str(raised.value)
+
+    def test_waived_maps_requirement_ids_to_their_reasons(self, tmp_path: Path) -> None:
+        roster = load_roster(_write(tmp_path, """\
+            hosts:
+              h:
+                ssh_host: s
+                df_checkout_path: /srv/df
+                waived:
+                  memory: "ruled 2026-11-28 (esc-1)"
+                  no_credentials: "operator's own laptop"
+                projects: {}
+            """))
+        assert roster.host('h').waived == {
+            'memory': 'ruled 2026-11-28 (esc-1)',
+            'no_credentials': "operator's own laptop",
+        }
+
+    def test_a_host_without_waived_waives_nothing(self, tmp_path: Path) -> None:
+        assert _two_hosts(tmp_path).host('box-a').waived == {}
+
+    def test_a_bad_waiver_reason_names_the_requirement_id(self, tmp_path: Path) -> None:
+        path = _write(tmp_path, """\
+            hosts:
+              h:
+                ssh_host: s
+                df_checkout_path: /d
+                waived: {memory: 'ruled', no_credentials: '  '}
+                projects: {}
+            """)
+        with pytest.raises(RosterFileError) as raised:
+            load_roster(path)
+        assert 'no_credentials' in str(raised.value)
+        assert "'memory'" not in str(raised.value)
 
 
 class TestYamlMergeKeys:
@@ -306,6 +371,26 @@ MALFORMED = {
             df_checkout_path: /d
             wrapper_env: {'BAD-NAME': '1'}
             projects: {}
+        """,
+    'waived_reason_empty': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: {memory: ''}, projects: {}}
+        """,
+    'waived_reason_blank': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: {memory: '   '}, projects: {}}
+        """,
+    'waived_reason_multiline': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: {memory: "first\\nsecond"}, projects: {}}
+        """,
+    'waived_reason_not_a_string': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: {memory: true}, projects: {}}
+        """,
+    'waived_not_a_mapping': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: [memory], projects: {}}
         """,
 }
 

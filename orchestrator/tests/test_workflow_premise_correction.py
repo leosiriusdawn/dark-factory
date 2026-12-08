@@ -30,7 +30,7 @@ from orchestrator.event_store import EventType
 from orchestrator.premise_correction import PREMISE_CORRECTION_METADATA_KEY
 from orchestrator.workflow import WorkflowOutcome
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _SKIP = 'revalidation_skipped_no_overlap'
 

@@ -26,7 +26,7 @@ from orchestrator.merge_halt_escalation import (
     build_merge_halt_escalation_text,
     submit_halt_owning_escalation,
 )
-from orchestrator.merge_lane import MergeOutcome, is_merge_worker_shutdown
+from orchestrator.merge_lane import MergeOutcome, QueuedBranch, is_merge_worker_shutdown
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
     SUCCESS_TRANSIENT_MERGE_STATUSES,
@@ -43,6 +43,8 @@ logger = logging.getLogger(__name__)
 __all__ = [
     'AGENT_ROLE',
     'LANDED_MERGE_STATUSES',
+    'EntryWaiters',
+    'InFlightEntries',
     'OutcomeTasks',
     'RecoveredMergeOwner',
     'RecoveredRequest',
@@ -69,7 +71,23 @@ class RecoveredRequest(Protocol):
     @property
     def request_id(self) -> str: ...
     @property
+    def branch(self) -> QueuedBranch: ...
+    @property
     def result(self) -> asyncio.Future[MergeOutcome]: ...
+
+
+class EntryWaiters(Protocol):
+    """Who waits on a request's in-flight entry; ``merge_lane/types.py::_InFlightEntry`` is one."""
+
+    def has_workflow_waiter(self) -> bool: ...
+
+
+class InFlightEntries(Protocol):
+    """Finds the in-flight entry a request owns; ``merge_lane/types.py::InFlightMergeRegistry`` is one."""
+
+    def primary_entry(
+        self, branch: str, future: asyncio.Future[MergeOutcome], /,
+    ) -> EntryWaiters | None: ...
 
 
 class OutcomeTasks(Protocol):
@@ -119,9 +137,11 @@ class RecoveredMergeOwner:
 
     - Landing: *reconcile_landing* drives the landed-outbox done-write and returns
       ``merge_lane/worker.py::reconcile_landed_row``'s disposition, or None with no row.
-    - Halt: files the halt-owning L1 and registers it with *merge_halt*; then blocks the task,
-      or reconciles the landing for ``done_wip_recovery``. A task a workflow holds is
-      left to it: an attached workflow's own handler files the halt-owning record.
+    - Halt: a workflow attached to the request, as read from the *in_flight* entry
+      captured at adopt, files the halt record itself, so the owner leaves it alone.
+      Otherwise the owner files the halt-owning L1 and registers it with *merge_halt*;
+      then blocks the task, or reconciles the landing for ``done_wip_recovery``, unless
+      a workflow holds the task, whose row is then left to it.
     - Transient (``superseded``): left to the stranded sweep.
     - Durable or unclassified failure: blocks the task and files one L1 under its block category.
     - Restored hold: the file hold *holds* restored for the task at start-up
@@ -139,6 +159,7 @@ class RecoveredMergeOwner:
     escalations: EscalationQueue | None
     reconcile_landing: Callable[[str], Awaitable[str | None]]
     merge_halt: MergeHaltControl | None
+    in_flight: InFlightEntries
     event_store: EventStore | None = None
     holds: RecoveredMergeHolds | None = None
     stopping: Callable[[], bool] = lambda: False
@@ -149,13 +170,14 @@ class RecoveredMergeOwner:
                 'Recovered merge request %s owns task %s until it finalizes',
                 request.request_id, request.task_id,
             )
-            request.result.add_done_callback(
-                functools.partial(self._on_finalized, request=request, schedule=schedule),
-            )
+            entry = self.in_flight.primary_entry(request.branch.bare_id, request.result)
+            request.result.add_done_callback(functools.partial(
+                self._on_finalized, request=request, entry=entry, schedule=schedule,
+            ))
 
     def _on_finalized(
         self, fut: asyncio.Future[MergeOutcome], *, request: RecoveredRequest,
-        schedule: ScheduleCoro,
+        entry: EntryWaiters | None, schedule: ScheduleCoro,
     ) -> None:
         try:
             if fut.cancelled():
@@ -166,8 +188,9 @@ class RecoveredMergeOwner:
                 fut.result() if exc is None
                 else MergeOutcome(status='error', reason=f'merge future raised: {exc!r}')
             )
+            workflow_attached = entry is not None and entry.has_workflow_waiter()
             schedule(
-                self.settle(request, outcome),
+                self.settle(request, outcome, workflow_attached=workflow_attached),
                 label=f'recovered-merge-outcome task {request.task_id}',
             )
         except Exception:
@@ -177,9 +200,12 @@ class RecoveredMergeOwner:
                 exc_info=True,
             )
 
-    async def settle(self, request: RecoveredRequest, outcome: MergeOutcome) -> Settled:
+    async def settle(
+        self, request: RecoveredRequest, outcome: MergeOutcome, *,
+        workflow_attached: bool = False,
+    ) -> Settled:
         try:
-            settled = await self._settle(request, outcome)
+            settled = await self._settle(request, outcome, workflow_attached=workflow_attached)
         except Exception:
             logger.warning(
                 'Recovered merge request %s for task %s: settling outcome %s raised',
@@ -211,14 +237,16 @@ class RecoveredMergeOwner:
             return False
         return self.tasks.is_actively_held(request.task_id)
 
-    async def _settle(self, request: RecoveredRequest, outcome: MergeOutcome) -> Settled:
+    async def _settle(
+        self, request: RecoveredRequest, outcome: MergeOutcome, *, workflow_attached: bool,
+    ) -> Settled:
         if is_merge_worker_shutdown(outcome):
             return Settled.WORKER_SHUTDOWN
         tid = request.task_id
+        if outcome.status in MERGE_HALT_STATUSES:
+            return await self._own_halt(request, outcome, workflow_attached=workflow_attached)
         if self._workflow_holds(request):
             return Settled.WORKFLOW_HELD
-        if outcome.status in MERGE_HALT_STATUSES:
-            return await self._own_halt(request, outcome)
         if outcome.status in LANDED_MERGE_STATUSES:
             return await self._reconcile_landing(tid)
         if outcome.status in SUCCESS_TRANSIENT_MERGE_STATUSES:
@@ -273,11 +301,17 @@ class RecoveredMergeOwner:
         )
         return Settled.LANDING_NOT_DONE
 
-    async def _own_halt(self, request: RecoveredRequest, outcome: MergeOutcome) -> Settled:
+    async def _own_halt(
+        self, request: RecoveredRequest, outcome: MergeOutcome, *, workflow_attached: bool,
+    ) -> Settled:
+        if workflow_attached:
+            return Settled.WORKFLOW_HELD
         tid = request.task_id
         self._file_halt_record(
             request, outcome, build_merge_halt_escalation_text(outcome.status, outcome, task_id=tid),
         )
+        if self._workflow_holds(request):
+            return Settled.HALTED
         if outcome.status == 'done_wip_recovery':
             await self._reconcile_landing(tid)
         else:
@@ -298,8 +332,6 @@ class RecoveredMergeOwner:
                 'with no escalation queue to file on — orphan halt; release it '
                 'with unhalt_merge_queue', tid, request.request_id, outcome.status,
             )
-            return
-        if self.escalations.has_open_l1(tid, category=text.category):
             return
         if self._halt_is_ownerless():
             esc = Escalation(

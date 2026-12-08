@@ -703,9 +703,19 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     names has been recovered from `data/escalations/archive/<date>/` and routed: appended to a
     `pending` owner task (line 5), or filed to the owner task of its class. The resolution names
     where each note went (Leo, 2026-10-22, on scoping_intake's esc-__stale_l0_strand_sweep__-6).
-11. Cancelling a task auto-filed by the completion-claim gate (`spawned_from: unverified-claim-<n>`)
-    whose flagged claim is TRUE, with `resolve_issue(action='abandon')` on its L2. Verify yourself
-    against the authority in the project the claim names: the cited task's status and
+11. Cancelling a task auto-filed by the completion-claim gate (`spawned_from: unverified-claim-<ref>`,
+    the claim's sha, `tkt_` id or, before task 12460, task id) whose flagged claim is TRUE, with
+    `resolve_issue(action='abandon')` on its L2. Since task 12460 the gate files only claims about a
+    commit or a ticket. Verify yourself against the authority the claim names. A commit may live in
+    any registered project's repository, not only the claim's named project (the gate's standard,
+    `fused-memory/src/fused_memory/services/completion_claim_gate.py::make_registry_commit_probe`).
+    The flag's `kind` sets the standard. An `applied_work` or `disposition` claim says the work
+    landed, so it is TRUE only when `git merge-base --is-ancestor <sha> main` accepts in the
+    repository holding the sha; a sha found only on an unmerged branch does not make it TRUE. A
+    `filing_dispatch` claim needs only existence, `git cat-file -e <sha>^{commit}`. A ticket is
+    checked by its row in the shared ticket registry (dark-factory's
+    `data/reconciliation/tickets.db`, read-only).
+    A record filed before task 12460 may name a task instead: check the cited task's status and
     `done_provenance`, and `git merge-base --is-ancestor <commit> main` in that project's repo. The
     task must have no dependents, no branch commits (`git rev-list --count main..task/<id>` is 0)
     and no pin. A FALSE claim needs corpus repair, so it still goes to Leo (Leo, 2026-10-29,
@@ -796,7 +806,11 @@ it, and the gate slug where one corresponds:
   restarts of fused-memory and the dashboard, which are allowed but reported after the fact with
   their root cause.
 - Irreversible or content-losing operations: entity merge or split, memory deletion, branch
-  deletion, cancelling a task with dependents (`irreversible_deletion`).
+  deletion, and a cancel that loses content: a `fold` or `moot` of a child whose branch has commits
+  (`git rev-list --count main..task/<id>` > 0), or whose declared files are absent from main with
+  no superseder re-creating them (`irreversible_deletion`). Any other cancel of a task with
+  children is not this class: it self-executes when the supersession carve-out below holds and its
+  disposition map is complete.
 - Bypasses: no-verify, skipping the merge queue, force lease release, widening an allowlist past a
   guard. **Except** direct-to-main docs-only commits, which are allowed; CLAUDE.md "Working in the
   main checkout" says when one may land.
@@ -822,13 +836,15 @@ it, and the gate slug where one corresponds:
   4. **The superseded task's branch has no commits**: `git rev-list --count main..task/<id>` is 0.
 
   Then, in order:
-  1. Repoint every task that depends on the superseded task onto the superseding task
-     (`remove_dependency`, then `add_dependency`), and confirm no dependents remain, so the cancel
-     never trips the irreversible-deletion class above.
-  2. Stamp `x_superseded_by: [<id>]` and an `x_ruling` naming the decision with its file:line,
-     using `metadata_mode='merge'`.
-  3. Cancel the task. When an L2 holds it, cancel it with `resolve_issue(action='abandon')`.
-  4. Close its streak alarm.
+  1. Stamp an `x_ruling` naming the decision with its file:line, using `metadata_mode='merge'`.
+  2. Invoke `/cancel-with-children <id>` through the Skill tool, naming the superseding task(s). It
+     runs `get_cancel_children`, decides each child by its table, and issues ONE
+     `set_task_status(<id>, 'cancelled', children=…, superseded_by=[<superseding id>])`, or, when an
+     L2 holds the task, `resolve_issue(action='abandon', children=…, superseded_by=…)`. The cancel
+     writes `superseded_by` itself, so stamp no `x_superseded_by`. A child the table cannot decide
+     (its last row), or one whose disposition is the content loss of the irreversible-deletion
+     class above, fails the carve-out: ask Leo.
+  3. Close its streak alarm.
 
   Exemplars: 603 (S7 decision 4), 856 (lane-harness decision 9) and 858 (D-S20-8), each ruled
   cancel by Leo, 2026-10-20..22. A deliverable that landed under another task's commit is not this
@@ -1731,6 +1747,12 @@ A sustained burst of truncation files its own `info` infra escalation (under the
 for the live fold rate or root-cause matching is over-folding unrelated clusters into one L2. If you
 see one, the named L2s are where to look.
 
+Orchestrator-filed text uses a different marker. A `summary`, `detail` or block reason that ends in
+`…[+N chars elided]` was clipped at a triage-text cap (`orchestrator/src/orchestrator/triage_text.py`),
+so it is the head of the cause, not all of it; a provider-error tail that *starts* with the marker
+kept the end instead. Read `detail`, or the report it cites, before deciding what the failure is,
+and do not treat two summaries as the same failure just because their kept heads match.
+
 ### Ruled-elsewhere check (answered-but-unrecorded)
 
 The most expensive queue failure measured to date is a pending L2 whose question has already been
@@ -1911,6 +1933,14 @@ of `scripts/sitting/preparation.py::to_json_payload`, where `item` is the `key` 
   an empty one.
 - Every option carries its `ramification`. Every item carries a recommendation with its evidence
   chain, or an explicit `no_lean` with its reason.
+- An option that rules a resolve records it as the option's `resolve`, `{"action":
+  <resume|restart|abandon|close_only>, "recut": <bool>}` (shape:
+  `scripts/sitting/preparation.py::to_json_payload`). "Restart and re-plan fresh from current main"
+  is `{"action": "restart", "recut": true}`. `record` refuses `recut` with any other action
+  (`escalation/src/escalation/models.py::recut_action_conflict`), refuses `park` (it leaves the
+  record open), and refuses a `resolve` on any item but an escalation, since a decision item acts
+  on no escalation. Never leave the action or `recut` only in the option's prose: apply reads the
+  field, not the words.
 - Put every escalation and task id you mention in `cites`, so the brief glosses it.
 - The item's briefing disposition decides whether it is recorded now, after investigation, or as a
   direct ask (see "Disposition before briefing (H1–H6)").
@@ -1965,6 +1995,9 @@ enter through `resolve-answers`, with `--source docket` or `--source terminal`.
    printed>`. It carries `resolution_class` and `ruled_by_human=True`
    (`scripts/sitting/payloads.py::resolve_issue_payload`): this is Leo's ruling, and the
    resolution text cites it. See "Classify and attribute every close" under "Resolving Escalations".
+   Its `action` and `recut` are the answered option's `resolve`, and `scripts/sitting/apply.py`
+   takes them from it. `--action N=ACTION` is only for an option that records none; it must match
+   one that does, or the apply is refused with nothing written.
 4. The `update_task` `x_ruling` payload. Say so when it discloses a value it supersedes.
 5. The pre-built close payload (`close-decision`, or `file-and-close-decision` for an L2 with no
    DecisionRecord), quoting the deciding evidence. `close-decision` requires `--project` and
@@ -2082,7 +2115,21 @@ resolution, and is never a flake.
 
 ### `scope_violation` (info or blocking)
 
-Agent discovered it needs to touch files beyond its assigned scope.
+**First, a cancel-children residue record is not a scope widening.** One is filed per cancelled
+parent whose children were never dispositioned: its `cancel_children` field lists them, and its
+`suggested_action` is `/cancel-with-children <parent> --late`. Invoke that skill with `--late`
+through the Skill tool, then close with `action='close_only'` the record that skill's Late mode
+step 4 names: the L2 that holds the residue record when one does, else the record itself. Never
+`resume` it and never `abandon` it: the parent is already cancelled.
+
+The L1 auto rotation promotes each residue record as its own 1-member L2: root_cause
+`cancel-children-residue:<parent>`, `task_id` the parent. An L2 carries no `cancel_children`
+of its own, so read every member with `get_escalation`, and run the late mode for the parent of
+EACH member that carries `cancel_children` before you close the L2. Its cascade closes every
+member, so a parent whose late run was skipped keeps its children undecided. Close the L2, not
+a member: closing a member alone leaves the L2 pending.
+
+Otherwise the agent discovered it needs to touch files beyond its assigned scope.
 
 Resolve with `action='resume'`, carrying the scope grant as `granted_files` — a single call, no task-metadata edit:
 ```
@@ -2259,7 +2306,9 @@ that still asks.
    §Arguments). The file holds the task's description verbatim, then one trailing line that only
    identifies the gate, in the spirit of the "Additive-context convention for spawned `/unblock`
    prompts": `(gate esc <escalation_id>, task <task_id>: on success resume this escalation with
-   resolve_issue(action='resume'); otherwise leave it pending at your escape row)`. The
+   resolve_issue(action='resume'); otherwise leave it pending at your escape row; name any fix
+   branch for the fix, never task/<task_id>, since a branch under the gate's id reads as the
+   gate's own work)`. The
    description carries no handle on its own gate (it is filed before the escalation exists), and
    two pre-authorised gates can be pending at once, so without that line the session would have
    to guess which one to resume. Set three variables explicitly on the spawn, since
@@ -2509,6 +2558,17 @@ The orchestrator no longer files a per-recovery info escalation; recovery is rec
 1. Tell the human with the record's details
 2. Leave the escalation pending
 3. Append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while this item is pending
+
+### `cold_build_fallback` (blocking, L1/L2)
+
+`orchestrator-cold-fallback` files one L1 per (project, site, reason) under the sentinel `task_id` `__cold_build_fallback__<site>__<reason>` when a verify that wanted a warm lane built cold. The build already ran, so nothing waits on the record. Leo's ruling (2026-11-23) is that each such fallback is investigated until its cause is owned. Repeats raise `dedupe_count` on the pending record.
+
+The L1 rotation investigates first. A record reaching you is one it could not dispose of. How to read it, and the investigation steps, are in [`skills/_shared/cold-build-fallback-investigation.md`](../_shared/cold-build-fallback-investigation.md).
+
+**Handling:**
+1. Tell the human with the record's site, reason, occurrence lines and the L1's evidence.
+2. Offer: (A) link or own the cause in an existing task; (B) file a fix task; (C) file a design-discussion gate (`execution_class="decision"`).
+3. Leave the escalation pending until the human picks one, and append `<esc-id>` to the wrapper-owned exclude-file (see "Starting the watcher" above) while it is pending.
 
 ### `recon_*` categories
 

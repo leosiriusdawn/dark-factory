@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid as uuid_mod
+from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -77,6 +79,10 @@ REPAIRABLE_RUN_STATUS_VALUES = frozenset(status.value for status in REPAIRABLE_R
 # Each refusal of the owner's compare-and-set is a distinct concurrent commit to
 # the same row, so exhausting this takes a sustained stream of repairs.
 _OWNER_WRITE_MAX_ATTEMPTS = 5
+
+# OR'd LIKE terms per ``find_runs_citing_any`` statement, far below SQLite's
+# bound-parameter limit, so a large cascade costs a few scans, never an error.
+_CITATION_SCAN_TERMS = 500
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS watermarks (
@@ -275,7 +281,7 @@ class ReconciliationJournal:
         return self._write_journal
 
     async def initialize(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self.data_dir.mkdir, parents=True, exist_ok=True)
         db_path = self.data_dir / 'reconciliation.db'
         conn = await self._connect(str(db_path))
         conn.row_factory = aiosqlite.Row
@@ -720,6 +726,43 @@ class ReconciliationJournal:
             (project_id, limit),
         )
         return [_row_to_run(row) for row in rows]
+
+    async def find_runs_citing_memory(self, memory_id: str) -> list[dict[str, Any]]:
+        """Every run whose ``stage_reports`` text contains ``memory_id``.
+
+        ``find_runs_citing_any`` for a single id; see there for the contract.
+        """
+        return await self.find_runs_citing_any([memory_id])
+
+    async def find_runs_citing_any(
+        self, memory_ids: Collection[str]
+    ) -> list[dict[str, Any]]:
+        """Every run whose ``stage_reports`` text contains any of ``memory_ids``.
+
+        A deliberate SUPERSET, matched case-insensitively and never
+        project-scoped or truncated: prose quoting an id matches too, so the
+        caller MUST narrow it with ``shared_citation_guard``. Each run appears
+        once. One full scan per ``_CITATION_SCAN_TERMS`` ids, holding the
+        connection lock throughout; the measured cost is in
+        ``docs/shared-citation-guard.md``.
+        """
+        ids = list(dict.fromkeys(memory_ids))
+        rows_by_run: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(ids), _CITATION_SCAN_TERMS):
+            chunk = ids[start:start + _CITATION_SCAN_TERMS]
+            rows = await self._require_access().read_all(
+                "SELECT id, project_id, status, stage_reports FROM runs WHERE "
+                + ' OR '.join(["stage_reports LIKE ? ESCAPE '\\'"] * len(chunk)),
+                tuple(_like_contains(memory_id) for memory_id in chunk),
+            )
+            for row in rows:
+                rows_by_run.setdefault(row['id'], {
+                    'id': row['id'],
+                    'project_id': row['project_id'],
+                    'status': row['status'],
+                    'stage_reports': row['stage_reports'],
+                })
+        return list(rows_by_run.values())
 
     async def is_run_active(self, project_id: str) -> bool:
         row = await self._require_access().read_one(
@@ -1203,6 +1246,12 @@ class ReconciliationJournal:
             'verdicts': verdicts,
             'phantom_verdicts': phantom_counts,
         }
+
+
+def _like_contains(needle: str) -> str:
+    """A ``LIKE ? ESCAPE '\\'`` pattern matching any text containing *needle*."""
+    escaped = needle.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    return f'%{escaped}%'
 
 
 def _parse_dt(val: str | None) -> datetime | None:

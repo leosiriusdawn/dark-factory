@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.services.memory_service import MemoryService
 
+from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL
 from shared.elision import elide_at_word
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
@@ -2480,8 +2481,8 @@ async def _sweep_entity_standing_decision_growth(
 
         # Sample the live edge count — a fetch failure leaves the row ACTIVE.
         try:
-            edges = await memory_service.graphiti.get_valid_edges_for_node(
-                row.entity_uuid, group_id=project_id
+            edges = await memory_service.valid_edges_for_node(
+                row.entity_uuid, project_id=project_id
             )
             live = len(edges)
         except Exception:
@@ -3897,7 +3898,8 @@ Reconcile task state against memory:
 1. For completed tasks: verify knowledge was captured. If sparse, search for related memories \
 to check context, then write appropriate memories.
 2. For tasks whose assumptions were invalidated by Stage 1 findings: modify, re-scope, or \
-cancel tasks (set_task_status('cancelled')). Update dependent tasks.
+cancel tasks as the system prompt's cancelling rules direct: `{GET_CANCEL_CHILDREN_TOOL}` first, \
+then one `set_task_status` carrying `children`.
 3. For AI-generated tasks: cross-reference against knowledge graph for factual consistency.
 4. Attach memory_hints to tasks that would benefit from knowledge context at execution time. \
 Use entity references + semantic queries, NOT inline content. Request the ADDITIVE merge by \
@@ -3938,6 +3940,7 @@ For cross-project routing see "Known Projects" above.
         """
         return await render_live_workflow_section(
             filtered.active_tasks, self.scope.project_root, claims_read_at=tree_read_at,
+            max_worktree_age_hours=self.config.live_workflow_max_worktree_age_hours,
         )
 
     async def _render_required_sections(
@@ -4669,11 +4672,11 @@ async def _run_briefing_known_gaps_script(project_root: ProjectRoot) -> list[dic
     - 2+: script error → log WARNING, return None
     """
     script_path = Path(project_root) / 'scripts' / 'refresh_briefing_known_gaps.py'
-    if not script_path.exists():
+    if not await asyncio.to_thread(script_path.exists):
         return None
 
     briefing_path = Path(project_root) / 'review' / 'briefing.yaml'
-    if not briefing_path.exists():
+    if not await asyncio.to_thread(briefing_path.exists):
         return None
 
     tasks_path = Path(project_root) / '.taskmaster' / 'tasks' / 'tasks.json'

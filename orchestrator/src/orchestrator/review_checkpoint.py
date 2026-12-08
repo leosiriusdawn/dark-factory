@@ -20,6 +20,7 @@ from shared.cli_invoke import (
     invoke_with_cap_retry,
 )
 
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import (
     DEEP_REVIEW_DEFECT_FILING,
@@ -29,6 +30,11 @@ from orchestrator.agents.roles import (
 from orchestrator.config import OrchestratorConfig
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.relocated_venv import retire_relocated_venvs
+from orchestrator.review_merge_window import (
+    MergeWindow,
+    read_merge_window,
+    render_review_scope,
+)
 from orchestrator.review_pre_test import (
     PreTestCommandResult,
     render_pre_test_section,
@@ -123,7 +129,6 @@ violations are always bugs. Pay special attention to `stability_concerns`.
 class ReviewReport:
     review_id: str
     mode: str  # 'focused' or 'full'
-    changed_modules: list[str]
     phase1: VerifyResult
     outcome: ReviewOutcome
     briefing_missing: bool
@@ -135,15 +140,16 @@ class ReviewReport:
     parse_failed: bool = False
     phase1_working_tree: Phase1WorkingTree | None = None
     pre_test: tuple[PreTestCommandResult, ...] = ()
+    scope: MergeWindow | None = None
 
     @property
     def ran(self) -> bool:
         return self.outcome is ReviewOutcome.RAN
 
 
-def _modules_of(merges: Sequence[tuple[str, ...]]) -> list[str]:
-    """The modules the merges touched, each once, in first-merged order."""
-    return list(dict.fromkeys(module for merge in merges for module in merge))
+def _landed(merges: Sequence[str | None]) -> tuple[str, ...]:
+    """The distinct merge commits among *merges*, in recorded order."""
+    return tuple(dict.fromkeys(sha for sha in merges if sha is not None))
 
 
 class ReviewCheckpoint:
@@ -177,8 +183,9 @@ class ReviewCheckpoint:
         self.event_store: EventStore | None = None
 
         self._merge_count = 0
-        # The modules of each merge no review that ran has covered, oldest first.
-        self._unreviewed_merges: list[tuple[str, ...]] = []
+        # The merge commit of each DONE no review that ran has covered, None
+        # for a DONE that landed none, oldest first.
+        self._unreviewed_merges: list[str | None] = []
         self._review_in_flight = False
         self._reports: list[ReviewReport] = []
 
@@ -189,14 +196,14 @@ class ReviewCheckpoint:
         self._last_full_review_time: float | None = None
         self._last_full_review_at_merge: int = 0
 
-    def record_merge(self, modules: list[str]) -> None:
-        """Record a successful task merge. Called by the harness after a DONE result."""
+    def record_merge(self, merge_sha: str | None) -> None:
+        """Record a task's DONE; *merge_sha* is the merge commit it landed on main, None when it landed none."""
         self._merge_count += 1
-        self._unreviewed_merges.append(tuple(modules))
+        self._unreviewed_merges.append(merge_sha)
         logger.debug(
-            'Review checkpoint: merge %d recorded, %d unreviewed merges over %d modules',
+            'Review checkpoint: DONE %d recorded, %d unreviewed, %d landed a merge',
             self._merge_count, len(self._unreviewed_merges),
-            len(_modules_of(self._unreviewed_merges)),
+            len(_landed(self._unreviewed_merges)),
         )
 
     def should_trigger(self) -> bool:
@@ -218,11 +225,10 @@ class ReviewCheckpoint:
             self._review_in_flight = False
 
     async def run_focused(self) -> ReviewReport:
-        """Run a focused review scoped to the modules of the merges unreviewed when it starts."""
+        """Run a focused review scoped to the merges unreviewed when it starts."""
         with self._sole_review():
             covered = len(self._unreviewed_merges)
-            modules = _modules_of(self._unreviewed_merges)
-            report = await self._run_review('focused', modules)
+            report = await self._run_review('focused', _landed(self._unreviewed_merges))
             if report.ran:
                 del self._unreviewed_merges[:covered]
         self._reports.append(report)
@@ -258,7 +264,7 @@ class ReviewCheckpoint:
         with self._sole_review():
             covered = len(self._unreviewed_merges)
             merges_at_start = self._merge_count
-            report = await self._run_review('full', [])
+            report = await self._run_review('full', ())
             if report.ran:
                 del self._unreviewed_merges[:covered]
                 # Record full-review trackers so should_run_full() re-closes the gate.
@@ -267,7 +273,7 @@ class ReviewCheckpoint:
         self._reports.append(report)
         return report
 
-    async def _run_review(self, mode: str, modules: list[str]) -> ReviewReport:
+    async def _run_review(self, mode: str, merges: Sequence[str]) -> ReviewReport:
         """Shared implementation for focused and full reviews."""
         # Guard: reject pytest tmp_path fixtures to prevent junk escalations
         project_str = str(self.config.project_root)
@@ -279,9 +285,19 @@ class ReviewCheckpoint:
         review_id = datetime.now(UTC).strftime('%Y%m%dT%H%M%S')
         start = self._clock()
 
+        scope = await read_merge_window(
+            self.config.project_root, self.config.git.main_branch, merges,
+        )
+        if merges and scope is None:
+            logger.warning(
+                'Review checkpoint [%s]: merge window of %d merge(s) unreadable; '
+                'reviewing at full scope',
+                review_id, len(merges),
+            )
         logger.info(
-            'Review checkpoint [%s] starting — mode=%s, modules=%s',
-            review_id, mode, modules or 'all',
+            'Review checkpoint [%s] starting — mode=%s, scope=%s',
+            review_id, mode,
+            'all' if scope is None else f'{scope.base[:12]}..{scope.tip[:12]}',
         )
 
         pre_test = await run_pre_test_commands(
@@ -298,7 +314,7 @@ class ReviewCheckpoint:
 
         # Phase 2+3: architectural coherence + triage (Opus agent)
         prompt = self._build_prompt(
-            mode, phase1, modules, briefing_content, review_id,
+            phase1, scope, briefing_content, review_id,
             working_tree=working_tree,
             pre_test=pre_test,
         )
@@ -317,8 +333,10 @@ class ReviewCheckpoint:
         # so no task_id/scheduler/in_memory_task is passed — no metadata.routing
         # mirror. backend stays the site's own config.backends.deep_reviewer read
         # (resolver-external, PRD boundary under harness-backend-reconnect-pi).
+        system_prompt = DEEP_REVIEWER.system_prompt
         decision = await resolve_and_record_route(
             role_name='deep_reviewer',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 DEEP_REVIEWER.default_model,
                 # Kept == EffortConfig.deep_reviewer's default, pinned by
@@ -337,7 +355,7 @@ class ReviewCheckpoint:
                 label=f'Review checkpoint [{review_id}]',
                 invoke_fn=invoke_agent,
                 prompt=prompt,
-                system_prompt=DEEP_REVIEWER.system_prompt,
+                system_prompt=system_prompt,
                 cwd=self.config.project_root,
                 model=decision.model,
                 max_turns=decision.max_turns,
@@ -345,6 +363,7 @@ class ReviewCheckpoint:
                 allowed_tools=DEEP_REVIEWER.allowed_tools or None,
                 disallowed_tools=DEEP_REVIEWER.disallowed_tools or None,
                 mcp_config=mcp_config,
+                strict_mcp_config=invocation_scope(self.config, DEEP_REVIEWER).strict_mcp_config,
                 effort=decision.effort,
                 backend=backend,
                 work_class=WorkClass(
@@ -368,7 +387,6 @@ class ReviewCheckpoint:
             return ReviewReport(
                 review_id=review_id,
                 mode=mode,
-                changed_modules=modules,
                 phase1=phase1,
                 outcome=ReviewOutcome.SKIPPED_CAPPED,
                 briefing_missing=briefing_missing,
@@ -379,6 +397,7 @@ class ReviewCheckpoint:
                 duration_ms=int((self._clock() - start) * 1000),
                 phase1_working_tree=working_tree,
                 pre_test=pre_test,
+                scope=scope,
             )
         completed_at = datetime.now(UTC).isoformat()
 
@@ -450,7 +469,6 @@ class ReviewCheckpoint:
         report = ReviewReport(
             review_id=review_id,
             mode=mode,
-            changed_modules=modules,
             phase1=phase1,
             outcome=ReviewOutcome.RAN,
             briefing_missing=briefing_missing,
@@ -462,6 +480,7 @@ class ReviewCheckpoint:
             parse_failed=parse_failed,
             phase1_working_tree=working_tree,
             pre_test=pre_test,
+            scope=scope,
         )
 
         self._save_report(report, result.output)
@@ -558,9 +577,8 @@ class ReviewCheckpoint:
 
     def _build_prompt(
         self,
-        mode: str,
         phase1: VerifyResult,
-        modules: list[str],
+        scope: MergeWindow | None,
         briefing_content: str | None,
         review_id: str,
         *,
@@ -587,24 +605,7 @@ class ReviewCheckpoint:
             defects=DEEP_REVIEW_DEFECT_FILING,
         )
 
-        scope_block = ''
-        if mode == 'focused' and modules:
-            mod_list = '\n'.join(f'- `{m}`' for m in modules)
-            scope_block = f"""\
-## Scope: Focused Review
-
-The following paths have been modified since the last review checkpoint.
-Focus your analysis on interactions **between** these areas and the rest of
-the codebase. Pay special attention to wiring at module boundaries.
-
-{mod_list}
-"""
-        else:
-            scope_block = """\
-## Scope: Full Review
-
-Review the entire codebase. Trace all critical paths end-to-end.
-"""
+        scope_block = render_review_scope(scope)
 
         phase1_block = f"""\
 ## Phase 1 Results (Mechanical Verification)
@@ -697,7 +698,7 @@ do NOT re-run these checks yourself.
             'mode': report.mode,
             'outcome': report.outcome.value,
             'briefing_missing': report.briefing_missing,
-            'changed_modules': report.changed_modules,
+            'scope': report.scope.to_dict() if report.scope is not None else None,
             'phase1_passed': report.phase1.passed,
             'phase1_summary': qualified_phase1_summary(
                 report.phase1, report.phase1_working_tree,

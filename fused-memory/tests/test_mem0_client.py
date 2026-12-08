@@ -28,6 +28,8 @@ from fused_memory.backends.mem0_client import Mem0Backend, is_missing_collection
 from fused_memory.config.schema import Mem0BackendConfig
 from fused_memory.models.scope import Scope
 
+pytestmark = pytest.mark.medium
+
 # Sentinel distinguishing "caller passed vector=None" (model a Qdrant point
 # that genuinely has no vector) from "caller passed nothing" (leave the
 # MagicMock attribute unset, so it auto-creates a truthy child mock).  A
@@ -1416,7 +1418,7 @@ class TestMem0BackendSemanticReadTimeouts:
 
     The direct-to-Qdrant reads and the payload writes hold the same contract:
     ``TestMem0BackendGetPointById``, ``TestMem0BackendScrollByMetadata``,
-    ``TestMem0BackendPayloadPrimitives.test_timeout_propagates``.
+    ``tests/test_mem0_payload_writes.py::test_timeout_propagates``.
     """
 
     @pytest.mark.asyncio
@@ -1659,112 +1661,6 @@ class TestMem0BackendAddSystemRecord:
         assert result == {'results': [{'id': 'sys-1'}]}, (
             f'add_system_record must return the raw mem0 result dict, got {result!r}'
         )
-
-
-class TestMem0BackendPayloadPrimitives:
-    """Payload-only writes that never re-embed (task 3088).
-
-    ``Mem0Backend.update`` goes through mem0's ``AsyncMemory.update``, which
-    re-embeds the content, rewrites ``updated_at`` and appends a mem0 history
-    row. For a purely-cosmetic metadata patch (e.g. tagging a survivor with
-    ``topic=``) all three are waste, so the metadata-only arms of
-    ``update_memory`` route straight to Qdrant's payload APIs instead. Named
-    1:1 after the Qdrant primitives they wrap so the decision doc's §5(b)
-    routing table reads directly against the code.
-    """
-
-    UUID = '77a3f6bc-0000-0000-0000-000000000000'
-
-    def _mocks(self, backend):
-        mock_client = AsyncMock()
-        mock_instance = MagicMock()
-        mock_instance.update = AsyncMock()
-        return mock_client, mock_instance
-
-    @pytest.mark.asyncio
-    async def test_set_payload_merges_via_qdrant(self, backend):
-        mock_client, mock_instance = self._mocks(backend)
-        get_instance = AsyncMock(return_value=mock_instance)
-
-        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=mock_client)), \
-                patch.object(backend, '_get_instance', get_instance):
-            await backend.set_payload(
-                self.UUID, {'topic': 'docs-prd-landing'}, Scope(project_id='dark_factory'),
-            )
-
-        assert mock_client.set_payload.await_count == 1
-        kwargs = mock_client.set_payload.call_args.kwargs
-        prefix = backend.config.mem0.collection_prefix
-        assert kwargs.get('collection_name') == f'{prefix}_dark_factory'
-        assert kwargs.get('payload') == {'topic': 'docs-prd-landing'}
-        assert kwargs.get('points') == [self.UUID], (
-            f'the point id must pass through unchanged, got {kwargs.get("points")!r}'
-        )
-        get_instance.assert_not_called()
-        mock_instance.update.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_delete_payload_removes_named_keys(self, backend):
-        mock_client, mock_instance = self._mocks(backend)
-        get_instance = AsyncMock(return_value=mock_instance)
-
-        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=mock_client)), \
-                patch.object(backend, '_get_instance', get_instance):
-            await backend.delete_payload(
-                self.UUID, ['topic', 'kind'], Scope(project_id='dark_factory'),
-            )
-
-        assert mock_client.delete_payload.await_count == 1
-        kwargs = mock_client.delete_payload.call_args.kwargs
-        prefix = backend.config.mem0.collection_prefix
-        assert kwargs.get('collection_name') == f'{prefix}_dark_factory'
-        assert kwargs.get('keys') == ['topic', 'kind']
-        assert kwargs.get('points') == [self.UUID]
-        get_instance.assert_not_called()
-        mock_instance.update.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_overwrite_payload_replaces_whole_payload(self, backend):
-        mock_client, mock_instance = self._mocks(backend)
-        get_instance = AsyncMock(return_value=mock_instance)
-        full = {'data': 'txt', 'created_at': 'c', 'topic': 'new'}
-
-        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=mock_client)), \
-                patch.object(backend, '_get_instance', get_instance):
-            await backend.overwrite_payload(
-                self.UUID, full, Scope(project_id='dark_factory'),
-            )
-
-        assert mock_client.overwrite_payload.await_count == 1
-        kwargs = mock_client.overwrite_payload.call_args.kwargs
-        prefix = backend.config.mem0.collection_prefix
-        assert kwargs.get('collection_name') == f'{prefix}_dark_factory'
-        assert kwargs.get('payload') == full
-        assert kwargs.get('points') == [self.UUID]
-        get_instance.assert_not_called()
-        mock_instance.update.assert_not_called()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('method', 'args'),
-        [
-            ('set_payload', ({'topic': 't'},)),
-            ('delete_payload', (['topic'],)),
-            ('overwrite_payload', ({'topic': 't'},)),
-        ],
-    )
-    async def test_timeout_propagates(self, backend, method, args):
-        """A write timeout must PROPAGATE, never be swallowed into a falsy return
-        — the house posture on this file, shared by every read and write on the
-        class (task 5265 brought search/get_all/get into line)."""
-        mock_client = AsyncMock()
-        setattr(mock_client, method, AsyncMock(side_effect=TimeoutError))
-
-        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=mock_client)), \
-                pytest.raises(TimeoutError):
-            await getattr(backend, method)(
-                self.UUID, *args, Scope(project_id='dark_factory'),
-            )
 
 
 class TestMem0ManagedMetadataKeys:
@@ -3603,3 +3499,83 @@ class TestAmbientBaseUrlPrecedenceIsReported:
         hits = [r for r in caplog.records if 'takes precedence' in r.message]
         # One for the llm block, one for the embedder block — not four.
         assert len(hits) == 2, [r.message for r in hits]
+
+
+class TestNearestPoints:
+    """nearest_points is the public ANN read: one query_points on the scope's collection."""
+
+    @staticmethod
+    def _client(points) -> AsyncMock:
+        from qdrant_client.http import models as qmodels
+
+        client = AsyncMock()
+        client.query_points = AsyncMock(return_value=qmodels.QueryResponse(points=points))
+        return client
+
+    @staticmethod
+    def _point(point_id: str, score: float):
+        from qdrant_client.http import models as qmodels
+
+        return qmodels.ScoredPoint(id=point_id, version=0, score=score)
+
+    @pytest.mark.asyncio
+    async def test_queries_the_scope_collection_without_payload(self, backend):
+        a, b = '00000000-0000-0000-0000-00000000000a', '00000000-0000-0000-0000-00000000000b'
+        client = self._client([self._point(a, 0.97), self._point(b, 0.91)])
+        scope = Scope(project_id='dark_factory')
+
+        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)):
+            hits = await backend.nearest_points(
+                scope, [0.1, 0.2], limit=6, score_threshold=0.9,
+            )
+
+        assert hits == [(a, 0.97), (b, 0.91)]
+        client.query_points.assert_awaited_once_with(
+            collection_name=scope.mem0_collection_name(backend.config.mem0.collection_prefix),
+            query=[0.1, 0.2],
+            limit=6,
+            score_threshold=0.9,
+            query_filter=None,
+            with_payload=False,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_category_becomes_one_payload_field_condition(self, backend):
+        from qdrant_client.http import models as qmodels
+
+        client = self._client([])
+
+        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)):
+            await backend.nearest_points(
+                Scope(project_id='dark_factory'), [0.1], limit=3,
+                category='procedural_knowledge',
+            )
+
+        kwargs = client.query_points.call_args.kwargs
+        assert kwargs['score_threshold'] is None
+        assert kwargs['query_filter'] == qmodels.Filter(must=[
+            qmodels.FieldCondition(
+                key='category', match=qmodels.MatchValue(value='procedural_knowledge'),
+            ),
+        ])
+
+    @pytest.mark.asyncio
+    async def test_an_absent_collection_reads_as_no_neighbours(self, backend):
+        client = AsyncMock()
+        client.query_points = AsyncMock(side_effect=missing_collection_404('fused_dark_factory'))
+
+        with patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)):
+            hits = await backend.nearest_points(Scope(project_id='dark_factory'), [0.1], limit=3)
+
+        assert hits == []
+
+    @pytest.mark.asyncio
+    async def test_any_other_failure_propagates(self, backend):
+        client = AsyncMock()
+        client.query_points = AsyncMock(side_effect=TimeoutError('too slow'))
+
+        with (
+            patch.object(backend, '_get_async_qdrant', AsyncMock(return_value=client)),
+            pytest.raises(TimeoutError),
+        ):
+            await backend.nearest_points(Scope(project_id='dark_factory'), [0.1], limit=3)

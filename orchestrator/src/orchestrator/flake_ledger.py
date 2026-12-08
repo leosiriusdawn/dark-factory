@@ -20,7 +20,9 @@ Three tables in the project's existing ``data/orchestrator/runs.db``:
 Living in the shared ``orchestrator`` package, on a DB every client project already
 has, is what hands this facility to all 8 projects with ZERO provisioning: the tables
 appear on first write via ``CREATE TABLE IF NOT EXISTS``, with no migration to sequence
-(§5.2).
+(§5.2).  The one schema change past the original §5.3 schema is a guarded additive
+column, ``flake_debt.owner_assigned_at`` (task 13188), which :func:`_open` adds to an
+older ledger.
 
 TWO BINDING CONTRACTS, both machine-checked:
 
@@ -45,28 +47,9 @@ pruned.  Do NOT add bespoke pruning for one table here; revisit repo-wide when `
 retention is addressed.  :func:`read_occurrences` therefore takes a ``limit`` — the read
 side is bounded even though the table is not.
 
-OWNERSHIP BOUNDARY vs ``chronic_flake.FilingLedger`` — a TRANSITIONAL overlap with a
-named owner, not a permanent second store.  ``chronic_flake.FilingLedger``
-(``data/orchestrator/chronic_flake_filings.json``, ``{test: last_filed_iso}``) is a
-per-test store of "when did we last auto-file a de-flake task for this test", backing
-the rate limit in ``maybe_file_chronic_flake_tasks``.  ``flake_debt`` covers
-substantially the same ground with a different clock and different dedup semantics, so
-during the overlap the boundary is:
-
-- ``FilingLedger`` answers *"may I file AGAIN yet?"* — a rate limit over the 3-in-20
-  chronic gate, keyed on a JSON file, still authoritative for that gate today.
-- ``flake_debt`` answers *"does this test currently OWE a de-flake task?"* — one row per
-  test with explicit open/resolve cycles and ``owner_task_id``.  It is the store the
-  §5.9 write-time invariant is enforced against.
-
-They converge in **task κ** (PRD §5.10, §10): κ migrates ``chronic_flake.py`` off JSONL
-onto this ledger, retires 3-in-20 from a filing GATE to a severity input — which is what
-makes ``FilingLedger``'s "may I file again yet?" question moot, since by then every
-suppressed test owes a task unconditionally — and turns ``CHRONIC-FLAKY`` markers into
-occurrence producers (``call_site='chronic_marker'``, which is why that member is already
-in :class:`FlakeCallSite`).  Boundary row B14 is κ's acceptance check: a marker with no
-JSONL present must produce an occurrence and **no second de-flake task**.  Until κ lands,
-do NOT wire a second filing path through this module — ζ owns the single filing seam.
+Task κ (3794, PRD §5.10) retired ``chronic_flake.FilingLedger`` and its separate filing
+path: reify's chronic-flaky WARNING lines are now ``chronic_marker`` occurrences, and this
+module's debt invariant is the one filing seam.
 """
 
 from __future__ import annotations
@@ -84,6 +67,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from shared.project_layout import runs_db
+from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 from shared.task_metadata import DoneProvenance, parse_metadata
 from shared.task_statuses import TERMINAL, owner_liveness
@@ -127,7 +111,8 @@ CREATE TABLE IF NOT EXISTS flake_debt (         -- ONE row per test; the set the
     open_count              INTEGER NOT NULL DEFAULT 1,
     prior_resolved_at       TEXT,               -- previous cycle — feeds the recurrence trigger
     prior_resolving_commit  TEXT,               -- cited verbatim in the regressed_after_resolution L2
-    last_occurrence_at      TEXT NOT NULL
+    last_occurrence_at      TEXT NOT NULL,
+    owner_assigned_at       TEXT                -- LEDGER-OWNED: when the current owner was claimed; NULL if unowned or claimed before this column existed
 );
 
 CREATE TABLE IF NOT EXISTS flake_debt_due (     -- the drain's work list: one row per (test, observation) owed an open_debt call
@@ -197,7 +182,7 @@ class FlakeCallSite(StrEnum):
 
     merge_gate = 'merge_gate'  # the pre-merge verify gate
     main_probe = 'main_probe'  # the periodic probe of main
-    chronic_marker = 'chronic_marker'  # a reify CHRONIC-FLAKY marker parsed from verify stdout
+    chronic_marker = 'chronic_marker'  # reify's chronic-flaky WARNING line, parsed from verify output
     offline_lane = 'offline_lane'  # the offline integration lane (plans/offline-lane-red-path-prd.md D6)
 
 
@@ -422,6 +407,7 @@ class DebtRow:
     prior_resolved_at: str | None
     prior_resolving_commit: str | None
     last_occurrence_at: str
+    owner_assigned_at: str | None = None
 
 
 def ledger_db_path(project_root: Path) -> Path:
@@ -487,6 +473,9 @@ def _open(db_path: Path) -> sqlite3.Connection:
     conn = _connect(db_path)
     try:
         conn.executescript(_SCHEMA)
+        if add_column_if_missing_sync(conn, 'flake_debt', 'owner_assigned_at', 'TEXT'):
+            conn.commit()
+            logger.info('flake_ledger: added flake_debt.owner_assigned_at to %s', db_path)
     except BaseException:
         conn.close()
         raise
@@ -1240,18 +1229,6 @@ def summarize_due(db_path: Path, *, stale_before: datetime) -> DueSummary | None
 # de-flake agent to already know.  Task 1836 widened a 10s timeout to 30s and thereby
 # MASKED a real SIGHUP bug for a day, until task 1841 found it; `esc-3650-2` was itself
 # a real production bug (SIGPIPE under `pipefail`, task 3552), not a bad test.
-#
-# DELIBERATE NON-DEDUP with `chronic_flake.py::_ROOT_CAUSE_INSTRUCTION`, which says the
-# same thing in remedy framing ('ROOT-CAUSE this...').  The two texts differ in FRAMING,
-# which is the entire point of §5.5: chronic_flake's presupposes a fix, and this one must
-# not.  Sharing one string would force one framing on both.  Importing `chronic_flake`
-# here would also break this module's import discipline: the dependency runs ledger ->
-# nothing-but-`shared`, and chronic_flake is the layer ABOVE, so the edge would point
-# backwards.  (It would NOT drag in `orchestrator.config`, as this comment previously
-# claimed: chronic_flake imports that only under `if TYPE_CHECKING`, and at runtime pulls
-# stdlib plus `shared.safe_io`/`shared.task_statuses` only -- measured, not assumed.  The
-# layering reason is real; the import-weight one was not.)
-# Task κ — which migrates chronic_flake onto this ledger — OWNS converging the two texts.
 NEVER_WIDEN_A_TIMEOUT = (
     'CONSTRAINT, binding: do NOT widen a timeout, lengthen a sleep, or add a retry as '
     'the remedy. That makes the observation rarer and harder to reproduce without '
@@ -1275,11 +1252,13 @@ RESPONSIBILITY_KEEP_NODE_ID_STABLE = (
 
 
 class DebtTrigger(StrEnum):
-    """What made a test debt-eligible on the offline lane (offline-lane PRD D6).  The
-    merge gate's value is a follow-up's to add."""
+    """What made a test debt-eligible: an offline-lane clear or recovery (offline-lane
+    PRD D6), or reify reporting the test chronic (§5.10).  The merge gate's value is a
+    follow-up's to add."""
 
     cleared = 'cleared'
     recovered = 'recovered'
+    reported_chronic = 'reported_chronic'
 
 
 @dataclass(frozen=True)
@@ -1409,6 +1388,13 @@ LANE_TEST_NOT_ON_MERGE_GATE = (
     'change lands.'
 )
 
+#: What a reify chronic-flaky WARNING line observed, worded as the observation (§5.5).
+CHRONIC_MARKER_OBSERVATION: Final = (
+    "reify's tests/infra/run_all.sh reported this test as a chronic flaky member: it "
+    "failed its pool run and passed run_all.sh's serial retry-once, and that retry "
+    'masked the red, so the verify carrying the report passed.'
+)
+
 #: How a de-flake task or a regression escalation states a field nobody recorded.
 NOT_RECORDED: Final = '(not recorded)'
 
@@ -1475,6 +1461,33 @@ def _lane_task_text(row: DebtRow, ctx: DebtContext) -> tuple[str, str]:
     return _deflake_title(row, f'{ctx.trigger.value} {on}'), description
 
 
+def _chronic_marker_task_text(row: DebtRow, ctx: DebtContext) -> tuple[str, str]:
+    """The title and description of a chronic-marker debt's de-flake task (§5.10)."""
+    evidence = _evidence_block(ctx.evidence)
+    description = (
+        f'{CHRONIC_MARKER_OBSERVATION}\n'
+        f'\n'
+        + _field_lines([
+            ('test', row.test_id),
+            ('project', row.project_id),
+            ('opened_at', row.opened_at),
+            ('open_count', row.open_count),
+            ('trigger', ctx.trigger.value),
+            ('heads', _joined(ctx.heads)),
+        ])
+        + (f'\n{evidence}' if evidence else '')
+        + f'\n'
+        f'{RESPONSIBILITY_FIX_ROOT_DEFECT}.\n'
+        f'{RESPONSIBILITY_KEEP_NODE_ID_STABLE}.\n'
+        f'\n'
+        f'{NEVER_WIDEN_A_TIMEOUT}\n'
+        f'\n'
+        f'Auto-filed by the flake ledger when the debt row was opened (PRD '
+        f'plans/flake-ledger-prd.md §5.9, §5.10).'
+    )
+    return _deflake_title(row, 'reported chronic by reify run_all.sh'), description
+
+
 def _merge_gate_task_text(row: DebtRow, ctx: DebtContext | None) -> tuple[str, str]:
     """The title and description of a merge-gate suppression's de-flake task, with an
     evidence block after the field block only when *ctx* carries evidence."""
@@ -1519,22 +1532,37 @@ _DEFLAKE_TASK_TEXT: Final[
     Mapping[FlakeCallSite, Callable[[DebtRow, DebtContext], tuple[str, str]]]
 ] = {
     FlakeCallSite.offline_lane: _lane_task_text,
+    FlakeCallSite.chronic_marker: _chronic_marker_task_text,
 }
+
+
+#: The de-flake owner's origin keys, read back by flake_health.py, and the debt's test
+#: key, read back by :func:`debt_test_of`.
+DEBT_TEST_KEY: Final = 'flake_debt_test'
+DEBT_CALL_SITE_KEY: Final = 'flake_debt_call_site'
+DEBT_TRIGGER_KEY: Final = 'flake_debt_trigger'
+DEBT_COMMAND_KEY: Final = 'flake_debt_command'
 
 
 def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         'spawn_context': 'flake_ledger_debt',
-        'flake_debt_test': row.test_id,
+        DEBT_TEST_KEY: row.test_id,
         'flake_debt_open_count': row.open_count,
         'flake_debt_opened_at': row.opened_at,
     }
     if ctx is not None:
-        metadata['flake_debt_call_site'] = ctx.call_site.value
-        metadata['flake_debt_trigger'] = ctx.trigger.value
+        metadata[DEBT_CALL_SITE_KEY] = ctx.call_site.value
+        metadata[DEBT_TRIGGER_KEY] = ctx.trigger.value
         if ctx.command is not None:
-            metadata['flake_debt_command'] = ctx.command
+            metadata[DEBT_COMMAND_KEY] = ctx.command
     return metadata
+
+
+def debt_test_of(metadata: Mapping[str, Any]) -> str | None:
+    """The pytest node id of the debt a ledger-filed task owns, or None for any other task."""
+    test_id = metadata.get(DEBT_TEST_KEY)
+    return test_id if isinstance(test_id, str) and test_id else None
 
 
 def build_deflake_task_arguments(row: DebtRow, context: DebtContext | None = None) -> dict:
@@ -1542,12 +1570,9 @@ def build_deflake_task_arguments(row: DebtRow, context: DebtContext | None = Non
 
     Pure and side-effect free: :func:`open_debt` files the result, this only shapes it.
 
-    Follows ``orchestrator/src/orchestrator/chronic_flake.py::build_chronic_flake_fix_task_arguments``'s
-    block shape (title / description / priority / metadata), RE-FRAMED per §5.5 so the
-    text records the OBSERVATION and never presupposes a remedy — see
-    :data:`NEVER_WIDEN_A_TIMEOUT` for why the instruction text is re-derived here rather
-    than shared with that module's ``_ROOT_CAUSE_INSTRUCTION``, and which task owns
-    converging them.
+    The block (title / description / priority / metadata) is framed per §5.5 so the text
+    records the OBSERVATION and never presupposes a remedy; :data:`NEVER_WIDEN_A_TIMEOUT`
+    carries the binding constraint.
 
     Two keys are load-bearing and easy to "clean up" wrongly:
 
@@ -1605,6 +1630,7 @@ def _to_debt_row(row: sqlite3.Row) -> DebtRow:
         prior_resolved_at=row['prior_resolved_at'],
         prior_resolving_commit=row['prior_resolving_commit'],
         last_occurrence_at=row['last_occurrence_at'],
+        owner_assigned_at=row['owner_assigned_at'],
     )
 
 
@@ -1703,7 +1729,7 @@ class FlakeLedgerTaskClient(Protocol):
 
 
 @dataclass(frozen=True)
-class _OwnerRead:
+class OwnerRead:
     """One SUCCESSFUL live ``get_task`` read of the owner *owner_task_id*.  *task* is
     ``None`` when the server answered that no such task exists: a corroborated absence.
 
@@ -1727,10 +1753,18 @@ class _OwnerClaimLost(RuntimeError):
 
 
 def _write_owner_task_id(
-    db_path: Path, test_id: str, owner_task_id: str, *, expected_owner: str | None,
+    db_path: Path,
+    test_id: str,
+    owner_task_id: str,
+    *,
+    expected_owner: str | None,
+    assigned_at: str,
 ) -> None:
-    """CLAIM *test_id*'s debt row for *owner_task_id*, conditionally on
+    """CLAIM *test_id*'s debt row for *owner_task_id* at *assigned_at*, conditionally on
     *expected_owner* still being what is on disk.
+
+    The claim instant lands in ``owner_assigned_at`` in the same statement as the owner,
+    so the two can never disagree: the age backstop measures the owner's tenure from it.
 
     Exists so :func:`_ensure_owner_task` never hand-rolls an UPDATE at a call site —
     contract 1 of the module docstring ("writes go only through this API") applies
@@ -1765,15 +1799,15 @@ def _write_owner_task_id(
     try:
         if expected_owner is None:
             cursor = conn.execute(
-                'UPDATE flake_debt SET owner_task_id = ? '
+                'UPDATE flake_debt SET owner_task_id = ?, owner_assigned_at = ? '
                 'WHERE test_id = ? AND owner_task_id IS NULL',
-                (owner_task_id, test_id),
+                (owner_task_id, assigned_at, test_id),
             )
         else:
             cursor = conn.execute(
-                'UPDATE flake_debt SET owner_task_id = ? '
+                'UPDATE flake_debt SET owner_task_id = ?, owner_assigned_at = ? '
                 'WHERE test_id = ? AND owner_task_id = ?',
-                (owner_task_id, test_id, expected_owner),
+                (owner_task_id, assigned_at, test_id, expected_owner),
             )
         conn.commit()
         if cursor.rowcount == 0:
@@ -1790,7 +1824,7 @@ def _write_owner_task_id(
 
 
 async def _owner_status(
-    task_client: FlakeLedgerTaskClient, owner_task_id: str, owner_read: _OwnerRead | None,
+    task_client: FlakeLedgerTaskClient, owner_task_id: str, owner_read: OwnerRead | None,
 ) -> tuple[str | None, Exception | None]:
     """*owner_task_id*'s LIVE status as a ``(status, error)`` pair, the status ``None``
     for a corroborated absence.
@@ -1869,10 +1903,14 @@ async def _ensure_owner_task(
     row: DebtRow,
     *,
     task_client: FlakeLedgerTaskClient | None,
-    owner_read: _OwnerRead | None = None,
+    stamp: str,
+    owner_read: OwnerRead | None = None,
     context: DebtContext | None = None,
 ) -> DebtRow:
     """Enforce §5.9's invariant for *row*, returning the row as it stands afterwards.
+
+    *stamp* is the :func:`open_debt` call's canonical instant, recorded as the claim time
+    of an owner filed here; a kept owner keeps its own.
 
     > Any test in the flaky ledger has a non-terminal de-flake task explicitly
     > responsible both for fixing the root defect and for removing the test from the
@@ -1945,11 +1983,9 @@ async def _ensure_owner_task(
         # INV-3: corroborate BEFORE acting.  The stored id is a snapshot; it is re-read
         # against live status on every suppression and never assumed still-open.
         #
-        # On a FAILED read the fail-safe direction is do-NOT-file.  This is the
-        # opposite of `chronic_flake._has_open_dedup_match`'s fail-open-towards-filing,
-        # deliberately: there a duplicate is bounded by `FilingLedger`'s multi-day
-        # per-test rate limit, here there is none, so a transient MCP outage during a
-        # suppression burst would file one duplicate PER SUPPRESSION.  An unreadable
+        # On a FAILED read the fail-safe direction is do-NOT-file: there is no rate
+        # limit here, so a transient MCP outage during a suppression burst would file
+        # one duplicate PER SUPPRESSION.  An unreadable
         # status is also simply not evidence that the owner went terminal, and INV-3
         # says corroborate before acting.  A missed filing is cheaply recoverable — the
         # next suppression of the same test retries, and θ's age backstop catches a row
@@ -2065,7 +2101,9 @@ async def _ensure_owner_task(
     # claimed the row in between.  See `_write_owner_task_id`.
     prior_owner = row.owner_task_id or None
     try:
-        _write_owner_task_id(db_path, row.test_id, new_id, expected_owner=prior_owner)
+        _write_owner_task_id(
+            db_path, row.test_id, new_id, expected_owner=prior_owner, assigned_at=stamp,
+        )
     except _OwnerClaimLost:
         # The task exists server-side and nothing will ever reference it, so the warning
         # NAMES it: that string is the only trace a human can search for.  Deliberately
@@ -2122,9 +2160,9 @@ async def _ensure_owner_task(
             row.test_id,
             project_id,
         )
-    # No re-read.  After a ROWCOUNT-CHECKED conditional UPDATE, `new_id` is exactly what
-    # is in that column on disk — so patching the one column this function owns is not a
-    # "local copy" of the row, it is the row.
+    # No re-read.  After a ROWCOUNT-CHECKED conditional UPDATE, `new_id` and `stamp` are
+    # exactly what is in those columns on disk — so patching the two columns this function
+    # owns is not a "local copy" of the row, it is the row.
     #
     # This used to `read_debt` and fall back to `replace(...)` only on a `None` return,
     # which was wrong in both directions: `read_debt` returns `None` for a DEGRADED READ
@@ -2135,7 +2173,7 @@ async def _ensure_owner_task(
     # eliminate one function away.  It also cost a THIRD connection on the owned path
     # (upsert, UPDATE, re-read), each paying the full five-pragma durability triad on
     # the merge path — the cost `TestOneConnectionPerCall` exists to bound.
-    return replace(row, owner_task_id=new_id)
+    return replace(row, owner_task_id=new_id, owner_assigned_at=stamp)
 # Stay well under SQLite's SQLITE_MAX_VARIABLE_NUMBER (999 on older builds, 32766 on
 # modern ones -- measured 32766 on SQLite 3.50.4 here) -- the test universe a report
 # covers is unbounded, so a single `IN (...)` over it is not safely bounded.  500 and the
@@ -2268,7 +2306,7 @@ class _CloseVerdict:
     :func:`open_debt` returns at once, with no upsert and no owner filing."""
 
     closed: bool
-    owner_read: _OwnerRead | None
+    owner_read: OwnerRead | None
     halt: DebtRow | None = None
 
 
@@ -2405,7 +2443,7 @@ async def open_debt(
         )
         return None
 
-    owner_read: _OwnerRead | None = None
+    owner_read: OwnerRead | None = None
     if task_client is not None:
         # Outside the upsert's guard, and safe there: the close never raises and its
         # read is bounded, so a failed or slow resolution costs only the resolution.
@@ -2422,7 +2460,7 @@ async def open_debt(
         conn = _open(db_path)
         try:
             # ONE statement, deliberately.  SQL evaluates every SET right-hand side against
-            # the PRE-UPDATE row, so all four CASE guards observe the OLD `resolved_at`
+            # the PRE-UPDATE row, so every CASE guard observes the OLD `resolved_at`
             # even though the same clause sets it to NULL — which is what lets a re-entry
             # (was resolved) and an ordinary repeat (still open) be distinguished without a
             # prior SELECT.  Verified empirically on SQLite 3.50.4: open_count=2,
@@ -2436,8 +2474,8 @@ async def open_debt(
             # wrote it, and it must survive the re-open verbatim for η's
             # regressed_after_resolution citation.
             #
-            # A re-entry DISCHARGES the resolved cycle's owner (`owner_task_id` -> NULL);
-            # a repeat keeps it.  Left on the re-opened row, the done owner would let a
+            # A re-entry DISCHARGES the resolved cycle's owner (`owner_task_id` and its
+            # claim instant `owner_assigned_at` -> NULL); a repeat keeps both.  Left on the re-opened row, the done owner would let a
             # concurrent lane's `resolve_debt` — a compare-and-set on exactly that owner —
             # close the new cycle it never worked on: a phantom cycle, open_count +2, and a
             # duplicate L2.  With the column NULL, ζ's fresh claim (`owner_task_id IS
@@ -2456,6 +2494,8 @@ async def open_debt(
                 '                        THEN resolved_at ELSE prior_resolved_at END, '
                 '    owner_task_id     = CASE WHEN resolved_at IS NOT NULL '
                 '                        THEN NULL ELSE owner_task_id END, '
+                '    owner_assigned_at = CASE WHEN resolved_at IS NOT NULL '
+                '                        THEN NULL ELSE owner_assigned_at END, '
                 '    resolved_at       = NULL',
                 (test_id, project_id, stamp, stamp),
             )
@@ -2496,7 +2536,7 @@ async def open_debt(
     try:
         return await _ensure_owner_task(
             db_path, project_id, debt_row,
-            task_client=task_client, owner_read=owner_read, context=context,
+            task_client=task_client, stamp=stamp, owner_read=owner_read, context=context,
         )
     except Exception:
         logger.warning(
@@ -2512,7 +2552,7 @@ async def open_debt(
 
 async def _read_owner(
     task_client: FlakeLedgerTaskClient, test_id: str, owner_task_id: str, *, budget_secs: float,
-) -> _OwnerRead | None:
+) -> OwnerRead | None:
     """*owner_task_id*'s task, read LIVE; ``None`` when the read FAILED, which is logged
     and is evidence of nothing.
 
@@ -2536,10 +2576,10 @@ async def _read_owner(
             exc_info=error,
         )
         return None
-    return _OwnerRead(owner_task_id, task)
+    return OwnerRead(owner_task_id, task)
 
 
-def _finished_task(owner: _OwnerRead, test_id: str) -> dict | None:
+def _finished_task(owner: OwnerRead, test_id: str) -> dict | None:
     """*owner*'s task if and only if it reads back ``done``, the one status that closes
     a cycle; ``None`` otherwise, the reason logged at the level it deserves."""
     if owner.task is None:
@@ -2671,11 +2711,43 @@ async def resolve_debt(
     that outlives it is a failed read.  Never raises (B12): a failure logs with
     ``exc_info`` and returns ``False``.
     """
+    attempt = await attempt_resolve_debt(
+        db_path, project_id, test_id, task_client=task_client, now=now,
+    )
+    return attempt.closed
+
+
+@dataclass(frozen=True)
+class ResolveAttempt:
+    """What one :func:`attempt_resolve_debt` call found.  *owner_read* is the live owner
+    read the decision was taken on, and ``None`` when no read succeeded: the read failed,
+    the ledger faulted, or the row held no open owned cycle.  So a cycle left open is
+    never mistaken for evidence about its owner."""
+
+    closed: bool
+    owner_read: OwnerRead | None
+
+
+async def attempt_resolve_debt(
+    db_path: Path,
+    project_id: str,
+    test_id: str,
+    *,
+    task_client: FlakeLedgerTaskClient,
+    now: datetime | None = None,
+) -> ResolveAttempt:
+    """:func:`resolve_debt`, also returning the owner read it acted on.
+
+    For a caller that must act on the owner as well (the health sweep,
+    ``orchestrator/src/orchestrator/flake_health.py``): it reads the owner once, here,
+    because a second read can fail where this one succeeded and make a done owner's
+    unclosed cycle look like a stuck one.  Never raises.
+    """
     close = await _resolve(
         db_path, project_id, test_id,
         task_client=task_client, now=now, read_budget_secs=_RESOLVE_BUDGET_SECS,
     )
-    return close.closed
+    return ResolveAttempt(close.closed, close.owner_read)
 
 
 async def _resolve(

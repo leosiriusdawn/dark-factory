@@ -48,7 +48,6 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import pytest_asyncio
 from _fm_helpers import load_script_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.reconciliation import cli_stage_runner
@@ -63,7 +62,7 @@ from fused_memory.reconciliation.standing_decision_constants import (
 from fused_memory.server.recon_report import ReconReportState
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 #: The migration under certification. ``scripts/`` is not a package, so it is
 #: loaded through the shared helper — the same module object
@@ -156,7 +155,7 @@ def make_memory_service(ledger) -> AsyncMock:
     """A mem0/graphiti façade with *ledger* mounted, resolving the one entity."""
     service = AsyncMock()
     service.recon_ledger = ledger
-    service.graphiti.get_valid_edges_for_node = AsyncMock(
+    service.valid_edges_for_node = AsyncMock(
         return_value=[{'uuid': f'edge-{n}'} for n in range(SEEDED_EDGE_COUNT)]
     )
     service.get_memory_by_id = AsyncMock(side_effect=_resolve_reify_record)

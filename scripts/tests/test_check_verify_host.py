@@ -5,21 +5,24 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from fake_verify_host_ssh import write_fake_ssh
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
+from verify_host_roster_waived import with_waived
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy'
 CHECKER = DEPLOY / 'check_verify_host.py'
 CONTRACT = DEPLOY / 'verify_host_contract.py'
 CLI_TIMEOUT = cli_timeout_from_env('CHECK_VERIFY_HOST_TEST_TIMEOUT')
-VERDICTS = {'ok', 'fail', 'warn'}
+VERDICTS = {'ok', 'fail', 'warn', 'waived'}
+DAEMON_PID_ENV = 'VERIFY_HOST_DAEMON_PID'
 
 
 class Host:
@@ -54,12 +57,11 @@ hosts:
             'VERIFY_HOST_WRAPPER_PATH': str(self.wrapper),
             'FAKE_SSH_LOG': str(tmp_path / 'ssh.log'),
         }
-        self._provision()
 
     def _git(self, *args: str) -> None:
         subprocess.run(['git', *args], check=True, capture_output=True, timeout=CLI_TIMEOUT)
 
-    def _provision(self) -> None:
+    def provision(self) -> None:
         rendered = self.tmp / 'rendered'
         proc = subprocess.run(
             [sys.executable, str(CONTRACT), 'render', 'box', '--roster', str(self.roster), '--out', str(rendered)],
@@ -80,23 +82,39 @@ hosts:
         shutil.copyfile(rendered / 'wrapper.sh', self.wrapper)
         self.wrapper.chmod(0o755)
 
+    def waive(self, reasons: dict[str, str]) -> None:
+        self.roster.write_text(with_waived(self.roster.read_text(), reasons))
+
+    def hold_an_agent_credential(self) -> None:
+        (self.tmp / '.claude').mkdir()
+        (self.tmp / '.claude' / '.credentials.json').write_text('{}')
+
     def check(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(CHECKER), *args], env={**self.env, **env},
             capture_output=True, text=True, timeout=CLI_TIMEOUT, check=False,
         )
 
-    def rows(self, **env: str) -> tuple[int, dict[str, dict[str, Any]]]:
+    def report(self, **env: str) -> tuple[int, dict[str, Any]]:
         proc = self.check('box', '--roster', str(self.roster), '--json', **env)
         assert 'Traceback' not in proc.stderr, proc.stderr
         report = json.loads(proc.stdout)
         assert report['host'] == 'box'
-        return proc.returncode, {row['requirement']: row for row in report['rows']}
+        return proc.returncode, report
+
+    def rows(self, **env: str) -> tuple[int, dict[str, dict[str, Any]]]:
+        returncode, report = self.report(**env)
+        return returncode, {row['requirement']: row for row in report['rows']}
 
 
 @pytest.fixture
-def host(tmp_path: Path) -> Host:
-    return Host(tmp_path)
+def host(tmp_path: Path) -> Iterator[Host]:
+    host = Host(tmp_path)
+    with stand_in_daemon(host.env) as pid:
+        host.env[DAEMON_PID_ENV] = str(pid)
+        host.provision()
+        yield host
+
 
 
 def _table_ids() -> list[str]:
@@ -112,7 +130,7 @@ def test_the_checkers_rows_are_the_contract_table(host: Host) -> None:
     rows = json.loads(proc.stdout)['rows']
     assert [row['requirement'] for row in rows] == _table_ids()
     for row in rows:
-        assert set(row) == {'requirement', 'verdict', 'observed', 'needed'}
+        assert set(row) == {'requirement', 'verdict', 'observed', 'needed', 'waiver_reason'}
         assert row['verdict'] in VERDICTS
 
 
@@ -131,11 +149,49 @@ def test_a_per_host_yaml_equal_to_the_render_is_ok_and_one_edited_byte_fails(hos
 
 
 def test_an_agent_credential_file_fails_the_check(host: Host) -> None:
-    (host.tmp / '.claude').mkdir()
-    (host.tmp / '.claude' / '.credentials.json').write_text('{}')
+    host.hold_an_agent_credential()
     returncode, rows = host.rows()
     assert rows['no_credentials']['verdict'] == 'fail'
     assert returncode == 1
+
+
+def test_waiving_every_failing_row_exits_0_and_reports_each_as_waived(host: Host) -> None:
+    host.hold_an_agent_credential()
+    returncode, before = host.rows()
+    failing = {row_id for row_id, row in before.items() if row['verdict'] == 'fail'}
+    assert 'no_credentials' in failing
+    assert returncode == 1
+    reasons = {row_id: f'ruled exception for {row_id}' for row_id in failing}
+    host.waive(reasons)
+    returncode, after = host.rows()
+    assert returncode == 0
+    for row_id, row in after.items():
+        if row_id in failing:
+            assert (row['verdict'], row['waiver_reason']) == ('waived', reasons[row_id]), row_id
+        else:
+            assert row['waiver_reason'] is None, row_id
+    assert after['no_credentials']['observed'] == before['no_credentials']['observed']
+    assert '.credentials.json' in after['no_credentials']['observed']
+
+
+def test_a_waiver_does_not_hide_an_unwaived_fail(host: Host) -> None:
+    host.hold_an_agent_credential()
+    host.waive({'per_host_yaml': 'waived while it passes'})
+    returncode, rows = host.rows()
+    assert returncode == 1
+    assert rows['no_credentials']['verdict'] == 'fail'
+    assert (rows['per_host_yaml']['verdict'], rows['per_host_yaml']['waiver_reason']) == ('ok', None)
+
+
+def test_the_text_table_shows_a_waived_rows_verdict_and_reason(host: Host) -> None:
+    host.hold_an_agent_credential()
+    reason = 'operator laptop, ruled 2026-11-28'
+    host.waive({'no_credentials': reason})
+    lines = host.check('box', '--roster', str(host.roster)).stdout.splitlines()
+    assert len(lines) == 1 + len(_table_ids())
+    (line,) = (line for line in lines[1:] if line.split()[0] == 'no_credentials')
+    assert line.split()[1] == 'waived'
+    assert reason in line
 
 
 def test_a_checkout_refusing_pushes_to_its_branch_fails(host: Host) -> None:
@@ -191,9 +247,45 @@ def test_no_way_to_locate_the_roster_exits_2_naming_the_variables(host: Host) ->
     assert 'ORCH_VERIFY_HOSTS_FILE' in proc.stderr
 
 
+def test_a_waiver_naming_no_requirement_exits_2(host: Host) -> None:
+    host.waive({'memry': 'typo'})
+    proc = host.check('box', '--roster', str(host.roster))
+    assert proc.returncode == 2
+    assert 'memry' in proc.stderr
+    assert 'Traceback' not in proc.stderr
+    assert proc.stdout == ''
+
+
 def test_a_malformed_roster_exits_2_rather_than_reporting_no_hosts(host: Host) -> None:
     host.roster.write_text('hosts: [unclosed\n')
     proc = host.check('box', '--roster', str(host.roster))
     assert proc.returncode == 2
     assert str(host.roster) in proc.stderr
+    assert proc.stdout == ''
+
+
+def test_the_reference_is_the_daemons_environment_not_the_calling_shells(host: Host) -> None:
+    shell_path = f'{fake_tool(host.tmp / "shell-bin", "node", "v26.14.0").parent}:{host.env["PATH"]}'
+    daemon_path = f'{fake_tool(host.tmp / "daemon-bin", "node", "v22.23.4").parent}:{host.env["PATH"]}'
+    with stand_in_daemon({**host.env, 'PATH': daemon_path}) as daemon_pid:
+        overrides = {'PATH': shell_path, DAEMON_PID_ENV: str(daemon_pid)}
+        _, report = host.report(**overrides)
+        table = host.check('box', '--roster', str(host.roster), **overrides).stdout
+    (toolchain,) = [row for row in report['rows'] if row['requirement'] == 'toolchain']
+    assert 'node v22.x' in toolchain['needed']
+    assert 'v26' not in toolchain['needed']
+    assert toolchain['verdict'] == 'fail'
+    assert 'node v26.14.0' in toolchain['observed'].split('; ')
+    (difference,) = [line for line in table.splitlines() if 'node_version' in line]
+    assert 'v22.23.4' in difference
+    assert 'v26.14.0' in difference
+    assert report['reference']['daemon']['node_version'] == 'v22.23.4'
+    assert report['reference']['shell']['node_version'] == 'v26.14.0'
+
+
+def test_an_unreadable_daemon_environment_exits_2_naming_the_knob(host: Host) -> None:
+    proc = host.check('box', '--roster', str(host.roster), **{DAEMON_PID_ENV: str(reaped_pid())})
+    assert proc.returncode == 2
+    assert DAEMON_PID_ENV in proc.stderr
+    assert 'Traceback' not in proc.stderr
     assert proc.stdout == ''

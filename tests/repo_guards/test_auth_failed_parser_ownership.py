@@ -13,12 +13,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from silent_fallthrough_scan import ParsedFile
 
 from shared import invocation_outcome
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 #: tests/repo_guards/test_auth_failed_parser_ownership.py -> parents[0]=tests/repo_guards,
 #: parents[1]=tests, parents[2]=repo root. Mirrors capability_manifest_corpus.REPO_ROOT;

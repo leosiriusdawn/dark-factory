@@ -12,6 +12,11 @@ resubmission again.
 The first process ends either killed or gracefully stopped. A graceful stop
 resolves every live request with the shutdown outcome, which is no verdict, so
 it leaves the marks exactly as a kill does.
+
+Every lane in these rows runs on real_paced_verify_clock(): the rows exercise
+no lane timer, so the lane's heartbeat and reprobe loops wait their production
+periods instead of racing the fake clock. The why is at
+`_merge_lane_fakes.py::real_paced_verify_clock`.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _merge_lane_fakes import TreeKeyedVerifier, healthy_verify_clock, make_lane
+from _merge_lane_fakes import TreeKeyedVerifier, make_lane, real_paced_verify_clock
 from _orch_helpers import MERGE_RESULT_TIMEOUT
 from test_merge_queue_deep_reservation import (
     _deep,
@@ -44,7 +49,7 @@ from test_merge_queue_deep_unchained_mark import (
 from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _MARKED = ('S', 'F1', 'F2', 'F3')
 
@@ -135,7 +140,7 @@ async def _first_process_ends_while_verifying_alone(
     """Run a lane until a marked member verifies alone, then *end* it."""
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
-        scene.git_ops, queue, verifier=verifier, clock=healthy_verify_clock(),
+        scene.git_ops, queue, verifier=verifier, clock=real_paced_verify_clock(),
         speculation_depth=2, remote_runners=[], event_store=scene.events,
     )
     run = asyncio.create_task(lane.run())
@@ -151,6 +156,7 @@ async def _run_process(scene: _Scene, requests: dict[str, MergeRequest]) -> None
     """Put *requests* in order on a fresh lane over *scene*; wait until each resolves."""
     async with _running(
         scene, verifier=TreeKeyedVerifier(_verdict), remotes=[], speculation_depth=2,
+        clock=real_paced_verify_clock(),
     ) as run:
         run.put(*requests.values())
         for name, request in requests.items():

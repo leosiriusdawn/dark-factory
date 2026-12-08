@@ -23,6 +23,8 @@ from _fm_helpers import (
     extract_params,
     make_rebuild_detail,
 )
+from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.graphiti_client import (
@@ -30,7 +32,6 @@ from fused_memory.backends.graphiti_client import (
     EdgeDict,
     GraphitiBackend,
     NodeNotFoundError,
-    _MultiTenantFalkorDriver,
 )
 from fused_memory.server.tools import create_mcp_server
 
@@ -44,19 +45,17 @@ class TestResolveEntityByName:
     @pytest.mark.asyncio
     async def test_returns_uuid_on_exact_name_match(self, mock_config, make_backend, make_graph_mock):
         """Returns the single UUID when exactly one entity matches the name."""
-        backend = make_backend(mock_config)
         rows = [['uuid-alice', 'Alice']]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.resolve_entity_by_name('Alice', group_id='test')
         assert result == 'uuid-alice'
 
     @pytest.mark.asyncio
     async def test_raises_node_not_found_when_no_match(self, mock_config, make_backend, make_graph_mock):
         """Raises NodeNotFoundError when no entity has the given name."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(NodeNotFoundError):
             await backend.resolve_entity_by_name('NonExistent', group_id='test')
 
@@ -74,10 +73,9 @@ class TestResolveEntityByName:
         test_write_time_identity.py::TestEnsureEntityNodeNoMerge::
         test_refusal_carries_structured_name_group_and_uuids.
         """
-        backend = make_backend(mock_config)
         rows = [['uuid-1', 'Alice'], ['uuid-2', 'Alice']]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(AmbiguousEntityError) as exc_info:
             await backend.resolve_entity_by_name('Alice', group_id='test')
         # Error message should include both UUIDs so callers can disambiguate
@@ -101,10 +99,9 @@ class TestResolveEntityByName:
     @pytest.mark.asyncio
     async def test_passes_name_as_cypher_parameter(self, mock_config, make_backend, make_graph_mock):
         """Passes the name as a Cypher parameter (not interpolated into query string)."""
-        backend = make_backend(mock_config)
         rows = [['uuid-alice', 'Alice']]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         entity_name = 'Alice'
         await backend.resolve_entity_by_name(entity_name, group_id='test')
         call_args = graph.ro_query.call_args
@@ -116,8 +113,9 @@ class TestResolveEntityByName:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """resolve_entity_by_name uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [['uuid-alice', 'Alice']], 'resolve_entity_by_name', 'Alice', group_id='test')
+        graph = make_graph_mock([['uuid-alice', 'Alice']])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(graph, backend.resolve_entity_by_name('Alice', group_id='test'))
 
 
 # ---------------------------------------------------------------------------
@@ -136,10 +134,9 @@ class TestGetNodesByExactName:
     @pytest.mark.asyncio
     async def test_returns_single_exact_match(self, mock_config, make_backend, make_graph_mock):
         """Single exact match returns a one-element list with full node data."""
-        backend = make_backend(mock_config)
         rows = [['u-115', 'Task 115', 'summary text', ['Entity']]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_nodes_by_exact_name('Task 115', group_id='test')
         assert result == [
             {'uuid': 'u-115', 'name': 'Task 115', 'summary': 'summary text', 'labels': ['Entity']}
@@ -148,9 +145,8 @@ class TestGetNodesByExactName:
     @pytest.mark.asyncio
     async def test_returns_empty_list_when_no_match(self, mock_config, make_backend, make_graph_mock):
         """No matching entity returns an empty list (does NOT raise)."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_nodes_by_exact_name('NonExistent', group_id='test')
         assert result == []
 
@@ -159,13 +155,12 @@ class TestGetNodesByExactName:
         self, mock_config, make_backend, make_graph_mock
     ):
         """Multiple entities sharing the same name all come back — no AmbiguousEntityError."""
-        backend = make_backend(mock_config)
         rows = [
             ['uuid-1', 'Alice', 'summary 1', ['Entity']],
             ['uuid-2', 'Alice', 'summary 2', ['Entity']],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_nodes_by_exact_name('Alice', group_id='test')
         assert len(result) == 2
         assert result[0] == {'uuid': 'uuid-1', 'name': 'Alice', 'summary': 'summary 1', 'labels': ['Entity']}
@@ -174,52 +169,45 @@ class TestGetNodesByExactName:
     @pytest.mark.asyncio
     async def test_null_summary_returns_none(self, mock_config, make_backend, make_graph_mock):
         """NULL summary column yields summary=None (not '') — matches get_entity's node shape."""
-        backend = make_backend(mock_config)
         rows = [['u-1', 'Alice', None, ['Entity']]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_nodes_by_exact_name('Alice', group_id='test')
         assert result[0]['summary'] is None
 
     @pytest.mark.asyncio
     async def test_null_labels_defaults_to_empty_list(self, mock_config, make_backend, make_graph_mock):
         """NULL labels(n) column defaults to []."""
-        backend = make_backend(mock_config)
         rows = [['u-1', 'Alice', 'summary', None]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_nodes_by_exact_name('Alice', group_id='test')
         assert result[0]['labels'] == []
 
     @pytest.mark.asyncio
     async def test_empty_labels_stays_empty_list(self, mock_config, make_backend, make_graph_mock):
         """Empty-list labels(n) column stays []."""
-        backend = make_backend(mock_config)
         rows = [['u-1', 'Alice', 'summary', []]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_nodes_by_exact_name('Alice', group_id='test')
         assert result[0]['labels'] == []
 
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """Uses ro_query (read-only path) — graph.query must never be called."""
-        backend = make_backend(mock_config)
-        graph = await assert_ro_query_only(
-            backend, make_graph_mock,
-            [['u-115', 'Task 115', 'summary', ['Entity']]],
-            'get_nodes_by_exact_name', 'Task 115', group_id='test',
-        )
+        graph = make_graph_mock([['u-115', 'Task 115', 'summary', ['Entity']]])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(graph, backend.get_nodes_by_exact_name('Task 115', group_id='test'))
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'MATCH (n:Entity {name: $name})' in cypher
 
     @pytest.mark.asyncio
     async def test_passes_name_as_cypher_parameter(self, mock_config, make_backend, make_graph_mock):
         """Passes the name as a Cypher parameter (not interpolated into the query string)."""
-        backend = make_backend(mock_config)
         rows = [['u-115', 'Task 115', 'summary', ['Entity']]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         entity_name = 'Task 115'
         await backend.get_nodes_by_exact_name(entity_name, group_id='test')
         call_args = graph.ro_query.call_args
@@ -246,13 +234,12 @@ class TestGetValidEdgesForNode:
     @pytest.mark.asyncio
     async def test_returns_valid_edges(self, mock_config, make_backend, make_graph_mock):
         """Returns list of dicts with uuid/fact/name keys for matching edges."""
-        backend = make_backend(mock_config)
         rows = [
             ['edge-1', 'Alice knows Bob', 'knows', None, None],
             ['edge-2', 'Alice works at Acme', 'works_at', None, None],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_valid_edges_for_node('node-uuid-1', group_id='test')
         assert len(result) == 2
         assert result[0]['uuid'] == 'edge-1'
@@ -265,9 +252,8 @@ class TestGetValidEdgesForNode:
     @pytest.mark.asyncio
     async def test_returns_empty_when_no_valid_edges(self, mock_config, make_backend, make_graph_mock):
         """Returns empty list when no valid edges remain."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_valid_edges_for_node('node-uuid-1', group_id='test')
         assert result == []
 
@@ -281,10 +267,9 @@ class TestGetValidEdgesForNode:
     @pytest.mark.asyncio
     async def test_null_fact_defaults_to_empty_string(self, mock_config, make_backend, make_graph_mock):
         """Rows with NULL fact field (row[1] is None) yield fact='' in result dict."""
-        backend = make_backend(mock_config)
         rows = [['edge-1', None, 'knows', None, None]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_valid_edges_for_node('node-uuid-1', group_id='test')
         assert len(result) == 1
         assert result[0]['fact'] == ''
@@ -292,10 +277,9 @@ class TestGetValidEdgesForNode:
     @pytest.mark.asyncio
     async def test_null_name_defaults_to_empty_string(self, mock_config, make_backend, make_graph_mock):
         """Rows with NULL name field (row[2] is None) yield name='' in result dict."""
-        backend = make_backend(mock_config)
         rows = [['edge-1', 'Alice knows Bob', None, None, None]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_valid_edges_for_node('node-uuid-1', group_id='test')
         assert len(result) == 1
         assert result[0]['name'] == ''
@@ -303,9 +287,8 @@ class TestGetValidEdgesForNode:
     @pytest.mark.asyncio
     async def test_passes_uuid_to_query(self, mock_config, make_backend, make_graph_mock):
         """Passes node UUID as parameter to the Cypher query."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         node_uuid = 'my-node-uuid'
         await backend.get_valid_edges_for_node(node_uuid, group_id='test')
         call_args = graph.ro_query.call_args
@@ -316,9 +299,8 @@ class TestGetValidEdgesForNode:
     @pytest.mark.asyncio
     async def test_filters_invalid_at_null(self, mock_config, make_backend, make_graph_mock):
         """Query uses WHERE e.invalid_at IS NULL to filter active edges only."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_valid_edges_for_node('node-uuid-1', group_id='test')
         call_args = graph.ro_query.call_args
         assert call_args is not None, "graph.ro_query was not called"
@@ -336,9 +318,8 @@ class TestGetValidEdgesForNode:
         restored-edge signature, so an ``expired_at`` clause would hide exactly
         the edges they restore (3,024 of 15,766 active edges when measured).
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_valid_edges_for_node('node-uuid-1', group_id='test')
         call_args = graph.ro_query.call_args
         assert call_args is not None, "graph.ro_query was not called"
@@ -354,8 +335,11 @@ class TestGetValidEdgesForNode:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """Uses ro_query (read-only) — graph.query must NOT be called."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [], 'get_valid_edges_for_node', 'node-uuid-1', group_id='test')
+        graph = make_graph_mock([])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(
+            graph, backend.get_valid_edges_for_node('node-uuid-1', group_id='test'),
+        )
 
     @pytest.mark.asyncio
     async def test_cypher_has_no_with_distinct_dedup_is_uuid_keyed(
@@ -371,9 +355,8 @@ class TestGetValidEdgesForNode:
         e.uuid, e.fact, e.name and get_valid_edges_for_node dedupes on e.uuid
         (which also collapses the undirected self-loop double-match).
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_valid_edges_for_node('node-uuid-1', group_id='test')
         call_args = graph.ro_query.call_args
         assert call_args is not None, "graph.ro_query was not called"
@@ -394,13 +377,12 @@ class TestGetValidEdgesForNode:
         double-match of a single edge. uuid-keyed dedup collapses them to one,
         equivalent to the prior WITH DISTINCT e element-identity dedup.
         """
-        backend = make_backend(mock_config)
         rows = [
             ['edge-1', 'same fact', 'rel', None, None],
             ['edge-1', 'same fact', 'rel', None, None],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_valid_edges_for_node('node-uuid-1', group_id='test')
         assert len(result) == 1
 
@@ -415,14 +397,13 @@ class TestGetAllValidEdges:
     @pytest.mark.asyncio
     async def test_groups_edges_by_entity_uuid(self, mock_config, make_backend, make_graph_mock):
         """Returns dict keyed by entity uuid; each value is a list of edge dicts."""
-        backend = make_backend(mock_config)
         rows = [
             ['node-1', 'e1', 'factA', 'edge1'],
             ['node-1', 'e2', 'factB', 'edge2'],
             ['node-2', 'e3', 'factC', 'edge3'],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert set(result.keys()) == {'node-1', 'node-2'}
         assert len(result['node-1']) == 2
@@ -444,9 +425,8 @@ class TestGetAllValidEdges:
         (n.uuid, e.uuid) pairs) and still collapses the undirected self-loop
         double-match (A->A yields the identical pair twice).
         """
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_all_valid_edges(group_id='test')
         # The read is paginated (task 4340), so `call_args` is only the LAST
         # call — read the SKIP/LIMIT page query explicitly instead.
@@ -467,18 +447,16 @@ class TestGetAllValidEdges:
     @pytest.mark.asyncio
     async def test_empty_graph_returns_empty_dict(self, mock_config, make_backend, make_graph_mock):
         """Returns empty dict when no valid edges exist."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert result == {}
 
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """Uses ro_query (read-only) — graph.query must NOT be called."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_all_valid_edges(group_id='test')
         # Paginated (task 4340): a census probe plus N pages, so "exactly one
         # query" no longer describes the shape. The load-bearing half of the
@@ -490,29 +468,26 @@ class TestGetAllValidEdges:
     @pytest.mark.asyncio
     async def test_null_fact_defaults_to_empty_string(self, mock_config, make_backend, make_graph_mock):
         """Row with None fact returns fact=''."""
-        backend = make_backend(mock_config)
         rows = [['node-1', 'e1', None, 'edge1']]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert result['node-1'][0]['fact'] == ''
 
     @pytest.mark.asyncio
     async def test_null_name_defaults_to_empty_string(self, mock_config, make_backend, make_graph_mock):
         """Row with None name returns name=''."""
-        backend = make_backend(mock_config)
         rows = [['node-1', 'e1', 'factA', None]]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert result['node-1'][0]['name'] == ''
 
     @pytest.mark.asyncio
     async def test_cypher_filters_invalid_at_is_null(self, mock_config, make_backend, make_graph_mock):
         """Cypher query includes 'invalid_at IS NULL' to exclude invalidated edges."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_all_valid_edges(group_id='test')
         call_args = graph.ro_query.call_args
         cypher = extract_cypher(call_args)
@@ -564,9 +539,8 @@ class TestGetAllValidEdges:
             async def query(self, cypher, params=None):  # pragma: no cover
                 raise AssertionError('read paths must use ro_query, never query')
 
-        backend = make_backend(mock_config)
         graph = _NoneResultGraph()
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert result == {}
         # The guard was really reached: a query was issued and its None
@@ -585,13 +559,12 @@ class TestGetAllValidEdges:
         preserving cross-endpoint double-attribution (a directed edge appears
         once under each of its two distinct endpoint uuids).
         """
-        backend = make_backend(mock_config)
         rows = [
             ['node-1', 'e1', 'factA', 'edge1'],
             ['node-1', 'e1', 'factA', 'edge1'],  # identical self-loop double-match
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_all_valid_edges(group_id='test')
         assert len(result['node-1']) == 1  # same (n.uuid, e.uuid) → collapsed
 
@@ -661,18 +634,16 @@ class TestUpdateNodeSummary:
     @pytest.mark.asyncio
     async def test_sets_summary_on_node(self, mock_config, make_backend, make_graph_mock):
         """Issues Cypher SET n.summary = $summary for the given Entity node UUID."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.update_node_summary('node-uuid-1', 'Alice knows Bob.\nAlice works at Acme.', group_id='test')
         graph.query.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_passes_uuid_and_summary_as_params(self, mock_config, make_backend, make_graph_mock):
         """Query receives uuid and summary as Cypher parameters."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         node_uuid = 'my-node-uuid'
         summary = 'Alice knows Bob.'
         await backend.update_node_summary(node_uuid, summary, group_id='test')
@@ -685,9 +656,8 @@ class TestUpdateNodeSummary:
     @pytest.mark.asyncio
     async def test_cypher_sets_summary_property(self, mock_config, make_backend, make_graph_mock):
         """Cypher query contains SET n.summary = $summary."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.update_node_summary('node-uuid-1', 'some summary', group_id='test')
         call_args = graph.query.call_args
         assert call_args is not None, "graph.query was not called"
@@ -814,7 +784,6 @@ class TestRefreshEntitySummary:
         restored fact — ``invalid_at`` cleared, ``expired_at`` kept — must be
         re-concatenated into the summary like any other active fact.
         """
-        backend = make_backend(mock_config)
         # The query's WHERE clause decides the population; the mock returns what
         # a FalkorDB honouring the Cypher pinned below would: the live edge and
         # the restored one.
@@ -822,7 +791,7 @@ class TestRefreshEntitySummary:
             ['e1', 'Task 99 depends on Task 98', 'DEPENDS_ON', None, None],
             ['e-restored', 'Task 99 depends on Task 97', 'DEPENDS_ON', None, None],
         ])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         backend.update_node_summary = AsyncMock()
 
         result = await backend.refresh_entity_summary(
@@ -853,7 +822,7 @@ class TestMemoryServiceRefreshEntitySummary:
     def service(self, build_memory_service, mock_config):
         """MemoryService with mocked backends (no real DB needed)."""
         svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        svc.graphiti.refresh_entity_summary = AsyncMock(
+        injected_backends(svc).graphiti.refresh_entity_summary = AsyncMock(
             return_value=make_rebuild_detail('node-1', 'Alice', old_summary='old', new_summary='Alice knows Bob', edge_count=1)
         )
         svc.durable_queue = MagicMock()
@@ -867,7 +836,7 @@ class TestMemoryServiceRefreshEntitySummary:
             entity_uuid='node-1',
             project_id='dark_factory',
         )
-        service.graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
+        injected_backends(service).graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
         assert result['uuid'] == 'node-1'
         assert result['edge_count'] == 1
 
@@ -903,13 +872,13 @@ class TestMemoryServiceRefreshEntitySummary:
     @pytest.mark.asyncio
     async def test_resolves_entity_name_to_uuid(self, service):
         """Resolves entity_name to UUID via graphiti.resolve_entity_by_name, then refreshes."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
         result = await service.refresh_entity_summary(
             entity_name='Alice',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_awaited_once_with('Alice', group_id='dark_factory')
-        service.graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_awaited_once_with('Alice', group_id='dark_factory')
+        injected_backends(service).graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
         assert result['uuid'] == 'node-1'
 
     @pytest.mark.asyncio
@@ -923,19 +892,19 @@ class TestMemoryServiceRefreshEntitySummary:
     @pytest.mark.asyncio
     async def test_prefers_uuid_when_both_provided(self, service):
         """Uses entity_uuid directly and skips resolve when both params are given."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='other-node')
         await service.refresh_entity_summary(
             entity_uuid='node-1',
             entity_name='Alice',
             project_id='dark_factory',
         )
-        service.graphiti.resolve_entity_by_name.assert_not_awaited()
-        service.graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
+        injected_backends(service).graphiti.resolve_entity_by_name.assert_not_awaited()
+        injected_backends(service).graphiti.refresh_entity_summary.assert_awaited_once_with('node-1', group_id='dark_factory')
 
     @pytest.mark.asyncio
     async def test_journal_includes_entity_name_when_used(self, service):
         """Journal params include entity_name when resolution path is taken."""
-        service.graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
+        injected_backends(service).graphiti.resolve_entity_by_name = AsyncMock(return_value='node-1')
         mock_journal = service.write_journal
         await service.refresh_entity_summary(
             entity_name='Alice',
@@ -1281,7 +1250,7 @@ class TestMemoryServiceRefreshEntitySummaryJournalFix:
         """When graphiti.refresh_entity_summary raises ValueError, the journal is
         still called (even on failure) and the ValueError propagates to the caller."""
         svc, mock_journal = service_with_journal
-        svc.graphiti.refresh_entity_summary = AsyncMock(
+        injected_backends(svc).graphiti.refresh_entity_summary = AsyncMock(
             side_effect=ValueError('node not found')
         )
 
@@ -1301,7 +1270,7 @@ class TestMemoryServiceRefreshEntitySummaryJournalFix:
         """When graphiti raises, journal is called with success=False and
         a non-empty error string containing the exception message."""
         svc, mock_journal = service_with_journal
-        svc.graphiti.refresh_entity_summary = AsyncMock(
+        injected_backends(svc).graphiti.refresh_entity_summary = AsyncMock(
             side_effect=ValueError('FalkorDB timeout')
         )
 
@@ -1364,7 +1333,7 @@ class TestEdgeDedupLiveFalkorDB:
     """Pin WITH DISTINCT e / WITH DISTINCT n, e result semantics against real FalkorDB."""
 
     @pytest.mark.asyncio
-    async def test_self_loop_edge_counted_once(self, mock_config, edge_dedup_live_graph):
+    async def test_self_loop_edge_counted_once(self, mock_config, make_backend, edge_dedup_live_graph):
         """An undirected self-loop A->A edge is counted once, not twice.
 
         get_valid_edges_for_node's undirected MATCH (n)-[e]-() traverses a
@@ -1378,8 +1347,7 @@ class TestEdgeDedupLiveFalkorDB:
             "CREATE (a)-[:RELATES_TO {uuid: 'edge-self', fact: 'A relates to A', name: 'self_rel'}]->(a)",
             {'uuid': 'node-self-loop'},
         )
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             result = await backend.get_valid_edges_for_node('node-self-loop', group_id=graph_name)
             assert len(result) == 1
@@ -1389,7 +1357,7 @@ class TestEdgeDedupLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_edges_sharing_a_uuid_collapse_under_uuid_keyed_dedup(
-        self, mock_config, edge_dedup_live_graph
+        self, mock_config, make_backend, edge_dedup_live_graph
     ):
         """Two edges sharing one uuid collapse per-endpoint under uuid-keyed dedup.
 
@@ -1422,8 +1390,7 @@ class TestEdgeDedupLiveFalkorDB:
             "CREATE (a)-[:RELATES_TO {uuid: $edge_uuid, fact: $fact, name: $name}]->(c)",
             {'a': 'node-a', 'c': 'node-c', 'edge_uuid': 'shared-uuid', 'fact': 'shared fact', 'name': 'shared_name'},
         )
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             edges_for_a = await backend.get_valid_edges_for_node('node-a', group_id=graph_name)
             assert len(edges_for_a) == 1
@@ -1452,7 +1419,7 @@ class TestActiveEdgePopulationLiveFalkorDB:
 
     @pytest.mark.asyncio
     async def test_single_and_bulk_reads_agree_on_the_active_population(
-        self, mock_config, edge_dedup_live_graph
+        self, mock_config, make_backend, edge_dedup_live_graph
     ):
         graph_name, graph = edge_dedup_live_graph
         await graph.query(
@@ -1471,8 +1438,7 @@ class TestActiveEdgePopulationLiveFalkorDB:
                 "name: 'DEPENDS_ON', invalid_at: $invalid_at, expired_at: $expired_at}]->(b)",
                 {'uuid': edge_uuid, 'invalid_at': invalid_at, 'expired_at': expired_at},
             )
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({graph_name: graph}))
         try:
             single = await backend.get_valid_edges_for_node('n-99', group_id=graph_name)
             bulk = await backend.get_all_valid_edges(group_id=graph_name)

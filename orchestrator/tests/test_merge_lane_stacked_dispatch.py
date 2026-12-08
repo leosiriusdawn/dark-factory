@@ -20,9 +20,11 @@ from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
+from _merge_deep_scene import _external_main_bump
 from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
     RecordingEscalations,
     VerifyScript,
     branch_merge_request,
@@ -50,7 +52,7 @@ from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.merge_lane.verify_base_detector import VERIFY_BASE_DIVERGENCE_SENTINEL
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
@@ -67,15 +69,30 @@ class _RecordingEvents(EventStore):
     def __init__(self, db_path: Path, run_id: str) -> None:
         super().__init__(db_path, run_id)
         self.rows: list[tuple[EventType, dict[str, Any]]] = []
+        self._awaited: dict[tuple[EventType, str | None], asyncio.Event] = {}
+
+    @staticmethod
+    def _row_task(fields: Mapping[str, Any]) -> str | None:
+        return fields.get('task_id')
 
     def emit(self, event_type: EventType, **fields: Any) -> int | None:
         self.rows.append((event_type, fields))
+        awaited = self._awaited.get((event_type, self._row_task(fields)))
+        if awaited is not None:
+            awaited.set()
         return super().emit(event_type, **fields)
+
+    def recorded(self, event_type: EventType, task_id: str) -> asyncio.Event:
+        """Set once a row of *event_type* for *task_id* is written; at once if one is."""
+        event = self._awaited.setdefault((event_type, task_id), asyncio.Event())
+        if self.of(event_type, task_id):
+            event.set()
+        return event
 
     def of(self, event_type: EventType, task_id: str) -> list[dict[str, Any]]:
         return [
             fields for kind, fields in self.rows
-            if kind is event_type and fields.get('task_id') == task_id
+            if kind is event_type and self._row_task(fields) == task_id
         ]
 
 
@@ -196,10 +213,6 @@ def _records_head(heads: dict[str, str], task_id: str, verdict: VerifyScript) ->
     return delegates_to(verify)
 
 
-async def _entered(event: asyncio.Event, label: str) -> None:
-    await wait_responsive(event.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label=label)
-
-
 @dataclasses.dataclass
 class _Run:
     """A running two-host lane; the remote holds each verify until ``release_a``."""
@@ -211,14 +224,18 @@ class _Run:
     remote: _ScriptedHeadHost
     release_a: asyncio.Event
     a_entered: asyncio.Event
+    lane_run: LaneRun
 
     def put(self, req: MergeRequest) -> None:
         self.queue.put_nowait(req)
 
+    async def reaches(self, barrier: asyncio.Event, label: str, *unresolved: MergeRequest) -> None:
+        await self.lane_run.reaches(barrier, label=label, unresolved=unresolved)
+
     async def head_verifying(self, head: MergeRequest) -> str:
         """Submit *head*, wait until the remote verifies it, and return its merge commit."""
         self.put(head)
-        await _entered(self.a_entered, f'{head.task_id} verifying on the remote')
+        await self.reaches(self.a_entered, f'{head.task_id} verifying on the remote', head)
         return self.remote.calls[0]
 
     def divergence_alarms(self) -> list[Any]:
@@ -235,9 +252,9 @@ class _Run:
     async def anchor_reason(self, task_id: str, release: asyncio.Event) -> object:
         """Release *task_id*'s held verify; the base decision its merge_verify row names."""
         release.set()
-        await until(
-            lambda: bool(self.scene.events.of(EventType.merge_verify, task_id)),
-            label=f"{task_id}'s merge_verify row",
+        await self.reaches(
+            self.scene.events.recorded(EventType.merge_verify, task_id),
+            f"{task_id}'s merge_verify row",
         )
         return self.scene.events.of(EventType.merge_verify, task_id)[-1]['data'].get('anchor_reason')
 
@@ -265,9 +282,9 @@ async def _running(
         speculation_depth=3, remote_runners=[remote],
         event_store=scene.events, escalation_queue=scene.escalations,
     )
-    async with running_lane(lane):
+    async with running_lane(lane) as lane_run:
         try:
-            yield _Run(scene, lane, queue, local, remote, release_a, a_entered)
+            yield _Run(scene, lane, queue, local, remote, release_a, a_entered, lane_run)
         finally:
             for gate in (release_a, *gates):
                 gate.set()
@@ -293,7 +310,7 @@ class TestAFollowerVoidedAtDispatchRestacksOnTheLiveHead:
         async with _running(scene, local, release_b, release_c) as run:
             a_commit = await run.head_verifying(a)
             run.put(b)
-            await _entered(b_entered, 'B verifying on local behind A')
+            await run.reaches(b_entered, 'B verifying on local behind A', a, b)
             run.put(c)
             await until(
                 lambda: lane_state(run.lane, c.request_id) in _BUILT_AWAITING_A_HOST,
@@ -301,7 +318,7 @@ class TestAFollowerVoidedAtDispatchRestacksOnTheLiveHead:
             )
 
             release_b.set()
-            await _entered(c_entered, "C's replacement verifying on local")
+            await run.reaches(c_entered, "C's replacement verifying on local", a, c)
 
             assert await _contains(scene.git_ops, local.worktree_of('C'), a_commit), (
                 "C's replacement was not built on A's live commit"
@@ -317,14 +334,17 @@ class TestAHeadFailureCascadeRestacksItsFollowersInOrder:
     """Task test 2: when the head fails, the cascade parks its dead-chained
     followers with their permits, so each re-anchors at its own dispatch, in
     order. F1 lands on main, and F2 stacks on F1's replacement instead of
-    being re-merged onto main in the cascade and again at its dispatch."""
+    being re-merged onto main in the cascade and again at its dispatch.
+
+    Main moves by a pure ref bump while A verifies, so F1's green, on a tree
+    whose root is no longer main, adopts nothing (task 10995) and A still
+    fails on its own verdict."""
 
     async def test_the_second_follower_holds_the_first_followers_replacement(
         self, tmp_path: Path,
     ) -> None:
         scene = _scene(tmp_path)
         a, f1, f2 = [await scene.request(name) for name in ('A', 'F1', 'F2')]
-        main_before = await rev_parse(scene.repo, 'main')
         f2_entered, release_f2 = asyncio.Event(), asyncio.Event()
         f2_again, release_f2_again = asyncio.Event(), asyncio.Event()
         f1_again, release_f1_again = asyncio.Event(), asyncio.Event()
@@ -338,18 +358,17 @@ class TestAHeadFailureCascadeRestacksItsFollowersInOrder:
             remote_after_head=[hangs_until(release_f1_again, entered=f1_again)],
         ) as run:
             await run.head_verifying(a)
+            main_before = await _external_main_bump(scene.repo)
+            f1_verdict = scene.events.recorded(EventType.merge_verify, 'F1')
             run.put(f1)
-            await until(
-                lambda: bool(scene.events.of(EventType.merge_verify, 'F1')),
-                label="F1's green verdict recorded behind A",
-            )
+            await run.reaches(f1_verdict, "F1's green verdict recorded behind A", a, f1)
             run.put(f2)
-            await _entered(f2_entered, 'F2 verifying on local, stacked on F1')
+            await run.reaches(f2_entered, 'F2 verifying on local, stacked on F1', a, f1, f2)
             merged_before = dict(scene.git_ops.merges)
 
             run.release_a.set()
-            await _entered(f1_again, "F1's replacement verifying on the remote")
-            await _entered(f2_again, "F2's replacement verifying on local")
+            await run.reaches(f1_again, "F1's replacement verifying on the remote", f1, f2)
+            await run.reaches(f2_again, "F2's replacement verifying on local", f1, f2)
 
             f1_replacement = run.remote.calls[1]
             assert await rev_parse(scene.repo, f'{f1_replacement}^1') == main_before, (
@@ -395,7 +414,7 @@ class TestAFreshRequestAfterADivertedConflictStacksOnTheLiveHead:
             assert c_outcome.status != 'done', c_outcome
 
             run.put(n)
-            await _entered(n_entered, 'N verifying on local')
+            await run.reaches(n_entered, 'N verifying on local', a, n)
 
             assert await _contains(scene.git_ops, local.worktree_of('N'), a_commit), (
                 "N was not built on A's live commit"
@@ -436,14 +455,12 @@ class TestAFreshRequestWalksBackPastARedNeighbour:
                 lambda: 'B' in heads and slot_states(run.lane).get('local') == 'free',
                 label="B's red verdict recorded and the local host freed",
             )
+            y_dequeued = scene.events.recorded(EventType.merge_dequeued, 'Y')
             run.put(y)
-            await until(
-                lambda: bool(scene.events.of(EventType.merge_dequeued, 'Y')),
-                label="Y dequeued onto the merger's pending base",
-            )
+            await run.reaches(y_dequeued, "Y dequeued onto the merger's pending base", a)
 
             run.put(n)
-            await _entered(n_entered, 'N verifying on local')
+            await run.reaches(n_entered, 'N verifying on local', a, n)
 
             n_tree = local.worktree_of('N')
             assert await _contains(scene.git_ops, n_tree, a_commit), "N was not built on A's live commit"

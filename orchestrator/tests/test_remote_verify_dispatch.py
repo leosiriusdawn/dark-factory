@@ -13,6 +13,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import os
 import shlex
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ from _gate_fixtures import (
     TEST_CODE_CHECKOUT,
     TEST_DEPLOYED_SHA,
     TEST_DF_REMOTE,
+    TEST_GATE_BIN,
     TEST_GATE_ROOT,
     RecordingEvents,
     Run,
@@ -39,10 +41,13 @@ from _gate_fixtures import (
     tag_refspec,
 )
 from _xdist_crash_fixtures import XDIST_IN_FLIGHT_NODEID, XDIST_SESSION_ABORTED_OUTPUT
+from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.task_verify_spec import TaskVerifySpec, task_spec_from_json, task_spec_to_json
 from orchestrator.verify import (
     SIGNAL_KILL_SUMMARY_MARKER,
@@ -63,6 +68,8 @@ from orchestrator.verify_runner import (
     result_to_json,
 )
 from orchestrator.verify_spec_shared import VerifyCommand
+
+pytestmark = pytest.mark.medium
 
 
 async def _executed_result(worktree: Path, test_command: str) -> VerifyResult:
@@ -194,6 +201,7 @@ def _remote_runner(
     id_factory: Callable[[], str] | None = None,
     main_branch: str | None = None,
     config_path: str | None = None,
+    watchdog_heartbeat_timeout_secs: float | None = None,
 ) -> RemoteRunner:
     return gated_remote_runner(
         name='laptop',
@@ -204,6 +212,7 @@ def _remote_runner(
         main_branch=main_branch,
         run=transport.run,
         id_factory=id_factory or (lambda: 'fixed-id'),
+        watchdog_heartbeat_timeout_secs=watchdog_heartbeat_timeout_secs,
     )
 
 
@@ -687,6 +696,260 @@ class TestNoVerdictArchive:
         assert excinfo.value.kind == 'no_verdict'
         assert 'archived at' not in str(excinfo.value)
         assert runner.dispatch_in_flight is False
+
+
+_CASE_TIMINGS = (
+    LegCaseTimings('orchestrator', None, CaseTimingTable(
+        floor_secs=45.48,
+        rows_below_floor=3,
+        cases=(JunitCase('tests.test_slow', 'test_long', 60.0, CaseOutcome.PASSED),),
+    )),
+    LegCaseTimings('tests/scripts', 'seg1', CaseTimingTable(
+        floor_secs=45.48,
+        rows_below_floor=7,
+        cases=(JunitCase('tests.scripts.test_x', 'test_hangs', 0.1, CaseOutcome.TIMED_OUT),),
+    )),
+)
+
+_TIMINGS_NAMES = {
+    'orchestrator.timings-*.json': _CASE_TIMINGS[0].table,
+    'tests_scripts.seg1.timings-*.json': _CASE_TIMINGS[1].table,
+}
+
+
+def _timed(result: VerifyResult) -> str:
+    return result_to_json(dataclasses.replace(result, case_timings=_CASE_TIMINGS))
+
+
+def _assert_timings_archived(task_dir: Path, attempt_id: int) -> set[Path]:
+    archived = set()
+    for tail, table in _TIMINGS_NAMES.items():
+        path = _one(task_dir, f'attempt-{attempt_id}.remote-laptop.{tail}')
+        assert CaseTimingTable.from_wire(json.loads(path.read_text())) == table
+        archived.add(path)
+    assert set(task_dir.glob('*.timings-*')) == archived
+    return archived
+
+
+def _stamp(path: Path) -> str:
+    return path.name.rsplit('-', 1)[1].removesuffix('.json')
+
+
+class TestRemoteCaseTimingsArchive:
+    """Every parsed remote verdict leaves its test legs' timings tables in the archive."""
+
+    @pytest.mark.asyncio
+    async def test_a_green_task_verify_archives_each_table_beside_its_pass_summary(
+        self, tmp_path: Path,
+    ):
+        transport = _FakeTransport(ssh_stdout=_timed(_green()))
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        timings = _assert_timings_archived(task_dir, attempt_id=4)
+        pass_summary = _one(task_dir, 'attempt-4.remote-laptop.pass-summary-*.json')
+        assert set(task_dir.iterdir()) == timings | {pass_summary}
+        assert result.archive_log_paths == [str(pass_summary)]
+        assert result.passed
+
+    @pytest.mark.asyncio
+    async def test_a_red_task_verify_archives_each_table_beside_its_streams(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=_timed(_red()), ssh_stderr='LAPTOP LOG')
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        timings = _assert_timings_archived(task_dir, attempt_id=4)
+        logs = {
+            _one(task_dir, 'attempt-4.remote-laptop.test-*.log'),
+            _one(task_dir, 'attempt-4.remote-laptop.type-*.log'),
+            _one(task_dir, 'attempt-4.remote-laptop.summary-*.json'),
+            _one(task_dir, 'attempt-4.remote-laptop-*.stderr.log'),
+        }
+        assert set(task_dir.iterdir()) == timings | logs
+        assert sorted(result.archive_log_paths) == sorted(str(path) for path in logs)
+
+    @pytest.mark.asyncio
+    async def test_a_merge_verify_archives_each_table_under_attempt_one(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=_timed(_green()))
+
+        await _remote_runner(transport).run_merge_verify(
+            'abc123', _merge_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        _assert_timings_archived(task_dir, attempt_id=1)
+        _one(task_dir, 'attempt-1.remote-laptop.pass-summary-*.json')
+        assert list(task_dir.glob('attempt-4.*')) == []
+
+    @pytest.mark.asyncio
+    async def test_a_no_verdict_archives_each_table_before_it_raises(self, tmp_path: Path):
+        worktree = tmp_path / 'worktree'
+        worktree.mkdir()
+        transport = _FakeTransport(
+            ssh_stdout=_timed(await _xdist_worker_death_result(worktree)), ssh_stderr='LAPTOP LOG',
+        )
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await _remote_runner(transport).run_task_verify(
+                _task_spec(), task_id='6667', archive_root=tmp_path / 'archive',
+            )
+
+        assert excinfo.value.kind == 'no_verdict'
+        task_dir = tmp_path / 'archive' / '6667'
+        _assert_timings_archived(task_dir, attempt_id=4)
+        _one(task_dir, 'attempt-4.remote-laptop.no-verdict-*.json')
+
+    @pytest.mark.asyncio
+    async def test_no_archive_root_writes_nothing(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=_timed(_green()))
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=None,
+        )
+
+        assert list(tmp_path.rglob('*')) == []
+        assert result.case_timings == _CASE_TIMINGS
+
+    @pytest.mark.asyncio
+    async def test_a_verdict_without_timings_archives_no_timings_file(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        assert list((tmp_path / '6667').glob('*.timings-*')) == []
+
+    @pytest.mark.asyncio
+    async def test_an_unwritable_archive_leaves_the_verdict_unchanged(self, tmp_path: Path):
+        archive_root = tmp_path / 'archive'
+        archive_root.write_text('a file, so no archive directory can be made under it')
+        transport = _FakeTransport(ssh_stdout=_timed(_red()), ssh_stderr='LAPTOP LOG')
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=archive_root,
+        )
+
+        assert result == dataclasses.replace(_red(), worktree_log_paths=[], archive_log_paths=[])
+        assert result.case_timings == _CASE_TIMINGS
+
+    @pytest.mark.asyncio
+    async def test_the_tables_are_stamped_no_later_than_the_pass_summary(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=_timed(_green()))
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        pass_summary = _one(task_dir, 'attempt-4.remote-laptop.pass-summary-*.json')
+        timings = _assert_timings_archived(task_dir, attempt_id=4)
+        assert max(_stamp(path) for path in timings) <= _stamp(pass_summary)
+
+
+    @pytest.mark.parametrize(
+        ('module_prefix', 'segment_label'), [('a.b', None), ('orchestrator', 'seg.1')],
+        ids=['dotted-module', 'dotted-segment'],
+    )
+    @pytest.mark.asyncio
+    async def test_a_leg_whose_name_component_holds_a_dot_is_not_archived_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, module_prefix: str, segment_label: str | None,
+    ):
+        dotted = LegCaseTimings(module_prefix, segment_label, _CASE_TIMINGS[0].table)
+        result = dataclasses.replace(_green(), case_timings=(*_CASE_TIMINGS, dotted))
+        transport = _FakeTransport(ssh_stdout=result_to_json(result))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify_runner'):
+            await _remote_runner(transport).run_task_verify(
+                _task_spec(), task_id='6667', archive_root=tmp_path,
+            )
+
+        _assert_timings_archived(tmp_path / '6667', attempt_id=4)
+        (warning,) = (record for record in caplog.records if 'timings' in record.getMessage())
+        assert repr(module_prefix if '.' in module_prefix else segment_label) in warning.getMessage()
+
+
+def test_a_runner_name_holding_a_dot_is_refused_at_construction():
+    with pytest.raises(ValueError, match="runner name 'leo-laptop.lan'"):
+        gated_remote_runner(name='leo-laptop.lan', ssh_host='laptop.local', git_remote='origin', cwd='/repo')
+
+
+_WATCHDOG_VARIABLE = 'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'
+
+_VERIFY_DISPATCHES: dict[str, Callable[[RemoteRunner], Awaitable[VerifyResult]]] = {
+    'verify-merge': lambda runner: runner.run_merge_verify('abc123', _merge_spec()),
+    'verify-task': lambda runner: runner.run_task_verify(_task_spec(), task_id='6667', archive_root=None),
+}
+
+
+async def _dispatched_verify_command(subcommand: str, watchdog_heartbeat_timeout_secs: float | None) -> str:
+    """The remote command one verify *subcommand* sends over ssh from a runner with that window."""
+    transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+    runner = _remote_runner(transport, watchdog_heartbeat_timeout_secs=watchdog_heartbeat_timeout_secs)
+    await _VERIFY_DISPATCHES[subcommand](runner)
+    [ssh_argv] = transport.ssh_calls()
+    return ssh_argv[-1]
+
+
+def _window_seen_by_the_hosts_orchestrator(remote_cmd: str, tmp_path: Path) -> str:
+    """What the process a host resolves as ``orchestrator`` reads as the watchdog window."""
+    bin_dir = tmp_path / 'bin'
+    bin_dir.mkdir()
+    stub = bin_dir / 'orchestrator'
+    stub.write_text(f'#!/bin/sh\nprintf %s "${{{_WATCHDOG_VARIABLE}-unset}}"\n')
+    stub.chmod(0o755)
+    completed = run_on_own_time(
+        ['bash', '-c', remote_cmd],
+        budget=30,
+        env={'PATH': f'{bin_dir}:' + os.environ['PATH']},
+    )
+    assert completed.returncode == 0, completed.stderr
+    return completed.stdout
+
+
+class TestWatchdogHeartbeatTimeoutDispatch:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', sorted(_VERIFY_DISPATCHES))
+    async def test_a_runner_window_rides_the_env_prefix_of_every_verify(self, subcommand):
+        words = shlex.split(await _dispatched_verify_command(subcommand, 90.0))
+
+        assert words[:5] == [
+            'env', f'ORCH_GATE_BIN={TEST_GATE_BIN}', f'{_WATCHDOG_VARIABLE}=90.0', 'orchestrator', subcommand,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('subcommand', sorted(_VERIFY_DISPATCHES))
+    async def test_a_runner_without_a_window_sends_none(self, subcommand):
+        remote_cmd = await _dispatched_verify_command(subcommand, None)
+
+        assert gate_argv(remote_cmd)[0] == subcommand
+        assert not any(word.startswith(f'{_WATCHDOG_VARIABLE}=') for word in shlex.split(remote_cmd))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('window', 'seen'), [(90.0, '90.0'), (None, 'unset')])
+    async def test_the_window_reaches_the_process_the_host_runs_as_orchestrator(self, window, seen, tmp_path):
+        remote_cmd = await _dispatched_verify_command('verify-merge', window)
+
+        assert _window_seen_by_the_hosts_orchestrator(remote_cmd, tmp_path) == seen
+
+    def test_a_window_narrower_than_two_beats_is_refused_at_construction(self):
+        with pytest.raises(ValueError, match="RemoteRunner 'laptop'"):
+            gated_remote_runner(
+                name='laptop', ssh_host='laptop.local', git_remote='origin', cwd='/repo',
+                watchdog_heartbeat_timeout_secs=5.0,
+            )
+
+    @pytest.mark.parametrize('window', [90.0, None])
+    def test_the_runner_exposes_its_window(self, window):
+        runner = _remote_runner(_FakeTransport(), watchdog_heartbeat_timeout_secs=window)
+
+        assert runner.watchdog_heartbeat_timeout_secs == window
 
 
 class TestExclusiveDispatchAcrossPaths:

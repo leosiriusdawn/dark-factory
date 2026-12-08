@@ -8,6 +8,12 @@ from starlette.testclient import TestClient
 
 from fused_memory.config.schema import ServerConfig
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.memory_service import StoreInventory
+
+_BOTH_STORES_ANSWER = StoreInventory(
+    graph_ids=('dark_factory',), graphiti_error=None,
+    mem0_projects=(('dark_factory', 'dark_factory_memories'),), mem0_error=None,
+)
 
 
 def _make_mock_service() -> AsyncMock:
@@ -24,6 +30,7 @@ def _make_mock_service() -> AsyncMock:
     # plain MagicMock so its attributes — including ``.model_dump()`` —
     # are sync mocks, not AsyncMock children.
     mock_service.add_memory.return_value = MagicMock()
+    mock_service.store_inventory = AsyncMock(return_value=_BOTH_STORES_ANSWER)
     return mock_service
 
 
@@ -58,6 +65,55 @@ def test_health_returns_200(health_app):
     assert body['status'] == 'ok'
     assert 'graphiti' in body
     assert 'mem0' in body
+
+
+def test_health_reads_one_store_inventory_with_a_five_second_budget():
+    """/health asks the service once which stores answer, each under 5 s."""
+    mock_service = _make_mock_service()
+    client = TestClient(create_mcp_server(mock_service).streamable_http_app())
+
+    resp = client.get('/health')
+
+    assert resp.status_code == 200
+    assert resp.json()['graphiti'] is True
+    assert resp.json()['mem0'] is True
+    mock_service.store_inventory.assert_awaited_once_with(timeout_seconds=5)
+
+
+@pytest.mark.parametrize(
+    ('inventory', 'failed_store', 'answering_store'),
+    [
+        (
+            StoreInventory(
+                graph_ids=None, graphiti_error='falkordb unreachable',
+                mem0_projects=(), mem0_error=None,
+            ),
+            'graphiti', 'mem0',
+        ),
+        (
+            StoreInventory(
+                graph_ids=(), graphiti_error=None,
+                mem0_projects=None, mem0_error='qdrant unreachable',
+            ),
+            'mem0', 'graphiti',
+        ),
+    ],
+)
+def test_health_is_503_naming_the_store_that_did_not_answer(
+    inventory, failed_store, answering_store,
+):
+    """One half of the inventory missing -> 503, that store False, the other True."""
+    mock_service = _make_mock_service()
+    mock_service.store_inventory = AsyncMock(return_value=inventory)
+    client = TestClient(create_mcp_server(mock_service).streamable_http_app())
+
+    resp = client.get('/health')
+
+    assert resp.status_code == 503
+    body = resp.json()
+    assert body['status'] == 'degraded'
+    assert body[failed_store] is False
+    assert body[answering_store] is True
 
 
 def test_health_post_not_allowed(health_app):
@@ -104,7 +160,7 @@ def test_alive_issues_zero_backing_store_calls():
     calls the stores but happens to be fast today regresses silently the moment
     the stores or the loop are loaded. So this asserts zero calls rather than a
     wall-clock bound. ``mock_calls`` records CHILD calls, so one equality
-    against [] covers graphiti.list_graphs, mem0.list_projects, and any future
+    against [] covers store_inventory and any future
     store touch without enumerating them.
 
     The /health contrast on the SAME app is the teeth of the assertion: without
@@ -162,9 +218,10 @@ def test_alive_answers_while_health_is_degraded():
     that used to read as a false "wedged" verdict and get fused-memory killed.
     """
     mock_service = _make_mock_service()
-    mock_service.graphiti.list_graphs = AsyncMock(
-        side_effect=ConnectionError('falkordb unreachable')
-    )
+    mock_service.store_inventory = AsyncMock(return_value=StoreInventory(
+        graph_ids=None, graphiti_error='falkordb unreachable',
+        mem0_projects=(), mem0_error=None,
+    ))
     app = create_mcp_server(mock_service).streamable_http_app()
     client = TestClient(app)
 

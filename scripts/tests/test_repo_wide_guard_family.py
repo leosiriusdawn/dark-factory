@@ -13,11 +13,11 @@ from pathlib import Path
 
 import pytest
 from shared.testing_repo_wide_tests import RepoWideFloors, RepoWideVerdict, judge_repo_wide_family
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group('test_repo_wide_guard_family'),
+    pytest.mark.medium,
 ]
 
 _TESTS_DIR = Path(__file__).resolve().parent
@@ -34,6 +34,11 @@ def _verdict() -> RepoWideVerdict:
 
 def test_every_repo_wide_test_module_is_a_guard_family_member() -> None:
     failure = _verdict().offender_failure
+    assert failure is None, failure
+
+
+def test_every_tree_walking_module_carries_a_registered_sweep_ceiling() -> None:
+    failure = _verdict().sweep_ceiling_failure
     assert failure is None, failure
 
 

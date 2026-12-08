@@ -1785,8 +1785,13 @@ def run_in_new_session_while_progressing(
 
     Callers pass ``shared/src/shared/testing_own_time.py::OwnTimeClock``, the
     child's own time, so time the child spends queued for a CPU on a loaded
-    host is never read as a stall. It is injected rather than imported because
-    of this module's stdlib-only import constraint (module docstring).
+    host is never read as a stall. A child that does its work in descendants,
+    such as a shell script, needs
+    ``shared/src/shared/testing_own_time.py::ProcessTreeOwnTimeClock``
+    instead: a parent waiting on a descendant queued for a CPU is not itself
+    queued, so ``OwnTimeClock`` counts that wait as the parent's own time. The
+    clock is injected rather than imported because of this module's
+    stdlib-only import constraint (module docstring).
 
     Raises ``TimeoutExpired`` (``timeout == stall_timeout``, partial output
     attached) on a stall; an exception from *progress* or *stall_clock* stops

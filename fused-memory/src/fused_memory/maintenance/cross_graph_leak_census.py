@@ -25,7 +25,7 @@ from fused_memory.backends.paged_read import (
     INCOMPLETE_SHORT_READ,
     census_count,
 )
-from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
+from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 from fused_memory.maintenance.graph_sweep import GraphFailure, read_each_graph, sweep_complete
 
 logger = logging.getLogger(__name__)
@@ -265,9 +265,9 @@ async def run_cross_graph_leak_census(
     The listing is ``GraphitiBackend.list_graphs``, which keeps its own filter
     of non-project graphs; supplying *graph_key* skips the listing entirely.
     """
-    async with maintenance_service(config_path, open_as=ServiceOpen.READS) as (_config, service):
-        keys = [graph_key] if graph_key is not None else await service.graphiti.list_graphs()
-        census = CrossGraphLeakCensus(graph_access=service.graphiti.graph_access)
+    async with maintenance_stores(config_path, open_as=ServiceOpen.READS) as stores:
+        keys = [graph_key] if graph_key is not None else await stores.graphiti.list_graphs()
+        census = CrossGraphLeakCensus(graph_access=stores.graphiti.graph_access)
         return await census.sweep(keys)
 
 

@@ -100,7 +100,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from _injected_backends import injected_backends
 
 from fused_memory.middleware import recon_write_policy
 from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -116,7 +116,7 @@ from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # Recon-stage agent_id used throughout this suite's interceptor/journal
 # scenarios — matches test_recon_write_policy.py's AGENT_ID so the
@@ -852,11 +852,11 @@ class TestDedupExemptPermission:
         point lands on every call, not just the first."""
         service = await self._drive_fresh_point_routing(mock_config, build_memory_service)
 
-        assert service.mem0.add_system_record.await_count == 2, (  # type: ignore[attr-defined]
+        assert injected_backends(service).mem0.add_system_record.await_count == 2, (
             'Expected mem0.add_system_record to be awaited once per call '
             '(fresh point every call, no caching/memoization across calls)'
         )
-        service.mem0.add.assert_not_called()  # type: ignore[attr-defined]
+        injected_backends(service).mem0.add.assert_not_called()
 
     # -- driving harness ------------------------------------------------------
 
@@ -882,8 +882,8 @@ class TestDedupExemptPermission:
         """A real MemoryService with mem0 mocked; call the real
         add_system_record producer TWICE as a recon-stage caller."""
         service = build_memory_service(mock_config, mem0=AsyncMock())
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
-        service.mem0.add = AsyncMock(return_value={'results': [{'id': 'dedup-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add = AsyncMock(return_value={'results': [{'id': 'dedup-1'}]})
 
         for _ in range(2):
             await service.add_system_record(

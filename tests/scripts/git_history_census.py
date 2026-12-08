@@ -94,7 +94,6 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_harness_plan_step_rederive.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_harness_warm_lane_wiring.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_info_l0_router_boundary.py': _SEEDS_ITS_OWN_REPO,
-    'orchestrator/tests/test_landlock.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_chain_unstack.py': 'GitOps over a tmp_path repo',
     'orchestrator/tests/test_merge_gate_already_on_main.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_merge_gates_descope_dispositions.py': (
@@ -132,6 +131,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_review_inputs.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_roles_already_done_commit_search.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_roles_ancestry_check.py': 'every call runs in a clone under tmp_path',
+    'orchestrator/tests/test_sandbox_enforcement_matrix.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_spawn_budget_guard.py': (
         'create_subprocess_exec is faked; the git argv is a recorded-call literal'
     ),
@@ -144,6 +144,7 @@ READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
     'orchestrator/tests/test_warm_lane_resume_foreign_head.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_e2e.py': _SEEDS_ITS_OWN_REPO,
     'orchestrator/tests/test_workflow_helpers.py': _SEEDS_ITS_OWN_REPO,
+    'orchestrator/tests/test_workflow_review_suggestion_deferral.py': _SEEDS_ITS_OWN_REPO,
     'scripts/tests/test_flip_reify_gate_exclude_heavy.py': (
         'every call runs in the fake reify repo under tmp_path'
     ),

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _graphiti_fake import FakeGraphitiClient
+from _injected_backends import injected_backends
 
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.enums import SourceStore
@@ -392,8 +393,8 @@ class TestSearchToolBackendReadTimeoutSurfacing:
         # Graphiti is never selected (stores=['mem0']), but stub it so a wiring
         # slip surfaces as a failed assertion rather than a real connection.
         service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=backend)
-        service.graphiti.search = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
         return service, patch.object(backend, '_get_instance', AsyncMock(return_value=instance))
 
     @pytest.mark.asyncio
@@ -497,7 +498,7 @@ class TestSearchToolGraphitiReadTimeoutSurfacing:
             graphiti=make_backend_over_fake_graphiti(mock_config, fake),
             mem0=MagicMock(),
         )
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
         return service
 
     @staticmethod

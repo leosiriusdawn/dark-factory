@@ -9,12 +9,18 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from _corroboration_specimens import MIGRATION_PREMISE_COMMENTARY, TASK_ID_FINDING_COMMENTARY
+from _episode_identity_fixtures import BACKEND_METHODS, quiet_graphiti
 from _fm_helpers import (
+    MockAddEpisodeResult,
+    MockEdge,
     _make_rate_limit_error,
     make_insufficient_quota_error,
     make_transient_rate_limit_error,
     wrap_like_graphiti,
 )
+from _graph_access_fake import FakeGraphAccess
+from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
 from _qdrant_responses import missing_collection_404
 from _queued_write_fixtures import (
@@ -38,7 +44,7 @@ from fused_memory.models.scope import Scope, resolve_project_id_for_root
 from fused_memory.services import memory_service
 from fused_memory.services.memory_service import (
     MemoryService,
-    ReferentRepairStats,
+    StoreInventory,
     _is_rate_limit_or_quota_error,
     _serialize_temporal,
     metadata_row_text,
@@ -52,7 +58,8 @@ from fused_memory.services.queued_writes import (
     QueuedMem0Fact,
 )
 from fused_memory.services.write_journal import Mem0IntentStatus
-from fused_memory.utils.referent_verification import ReferentStats
+
+pytestmark = pytest.mark.medium
 
 # A realistic stored Qdrant point payload: the mem0-owned keys mem0's own
 # _update_memory recomputes-or-restores, plus this record's CUSTOM provenance
@@ -108,57 +115,60 @@ def _mocked_service(config, build_memory_service, **collaborators) -> MemoryServ
 
     The ``service`` fixture's body, callable from a test body so a test can
     set the environment BEFORE the service is constructed.  *collaborators*
-    are forwarded to ``build_memory_service``.
+    are forwarded to ``build_memory_service``; a ``graphiti=`` or ``mem0=``
+    among them replaces that ``_mocked_backends()`` double.
     """
-    svc = build_memory_service(config, graphiti=MagicMock(), mem0=MagicMock(), **collaborators)
-    _configure_mocked_backends(svc)
+    svc = build_memory_service(config, **{**_mocked_backends(), **collaborators})
+    _configure_mocked_queue(svc)
     return svc
 
 
-def _configure_mocked_backends(svc) -> None:
-    """Give the MagicMock ``svc.graphiti`` / ``svc.mem0`` their async surfaces."""
+def _mocked_backends() -> dict[str, MagicMock]:
+    """MagicMock graphiti / mem0 doubles with their async surfaces, as constructor keywords."""
     from _fm_helpers import install_identity_mocks
 
-    svc.graphiti.search = AsyncMock(return_value=[])
-    svc.graphiti.search_nodes = AsyncMock(return_value=[])
-    svc.graphiti.retrieve_episodes = AsyncMock(return_value=[])
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti.remove_episode = AsyncMock()
-    svc.graphiti.remove_edge = AsyncMock()
-    svc.graphiti.update_edge = AsyncMock(
+    graphiti = MagicMock()
+    mem0 = MagicMock()
+    graphiti.search = AsyncMock(return_value=[])
+    graphiti.search_nodes = AsyncMock(return_value=[])
+    graphiti.retrieve_episodes = AsyncMock(return_value=[])
+    graphiti.add_episode = AsyncMock(return_value=None)
+    graphiti.remove_episode = AsyncMock()
+    graphiti.remove_edge = AsyncMock()
+    graphiti.update_edge = AsyncMock(
         return_value={'uuid': 'test-uuid', 'fact': 'updated', 'refreshed_nodes': []}
     )
-    svc.graphiti.get_edge_text = AsyncMock(return_value=('edge-name', 'updated'))
-    svc.graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
-    svc.graphiti._require_client = MagicMock()
-    svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-    svc.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-    svc.graphiti.get_node_names_by_uuids = AsyncMock(return_value={})
-    svc.graphiti.read_server_settings = AsyncMock(return_value=_MATCHING_SERVER_SETTINGS)
-    install_identity_mocks(svc.graphiti)
+    graphiti.get_edge_text = AsyncMock(return_value=('edge-name', 'updated'))
+    graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
+    graphiti._require_client = MagicMock()
+    graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+    graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+    graphiti.get_node_names_by_uuids = AsyncMock(return_value={})
+    graphiti.read_server_settings = AsyncMock(return_value=_MATCHING_SERVER_SETTINGS)
+    install_identity_mocks(graphiti)
 
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.get_all = AsyncMock(return_value={'results': []})
-    svc.mem0.delete = AsyncMock(return_value={'message': 'deleted'})
+    mem0.search = AsyncMock(return_value={'results': []})
+    mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    mem0.get_all = AsyncMock(return_value={'results': []})
+    mem0.delete = AsyncMock(return_value={'message': 'deleted'})
     # In-place update surface (task 3088). Without these the service's
     # update_memory path would reach bare non-awaitable MagicMocks and fail
     # with a confusing TypeError instead of a clean assertion.
-    svc.mem0.update = AsyncMock(return_value={'message': 'Memory updated successfully!'})
-    svc.mem0.set_payload = AsyncMock(return_value=True)
-    svc.mem0.delete_payload = AsyncMock(return_value=True)
-    svc.mem0.overwrite_payload = AsyncMock(return_value=True)
+    mem0.update = AsyncMock(return_value={'message': 'Memory updated successfully!'})
+    mem0.set_payload = AsyncMock(return_value=True)
+    mem0.delete_payload = AsyncMock(return_value=True)
+    mem0.overwrite_payload = AsyncMock(return_value=True)
     # Default read payload carries BOTH mem0-owned keys and custom provenance
     # keys, so the preservation assertions have something to preserve.
-    svc.mem0.get_point_by_id = AsyncMock(return_value=dict(DEFAULT_POINT_PAYLOAD))
+    mem0.get_point_by_id = AsyncMock(return_value=dict(DEFAULT_POINT_PAYLOAD))
     # REQUIRED SETUP, not decoration — do not delete.  TWO independent
     # consumers need this deterministic read surface, which is why the
     # defaults are shared:
     #
-    #  * leaf ε (task 3198) — `svc.mem0` is a bare MagicMock, so the
+    #  * leaf ε (task 3198) — `mem0` is a bare MagicMock, so the
     #    canonical-uniqueness re-check at
     #    `_apply_memory_metadata_validation` would hit
-    #    `await svc.mem0.count_by_metadata(...)` → `TypeError: object
+    #    `await mem0.count_by_metadata(...)` → `TypeError: object
     #    MagicMock can't be used in 'await' expression`, breaking
     #    already-green tests that merely write `canonical: True` (e.g.
     #    TestMemoryMetadataValidationAtSeam::test_valid_metadata_round_trips_to_the_backend).
@@ -171,9 +181,12 @@ def _configure_mocked_backends(svc) -> None:
     # (`metadata.parent_id` has zero footprint, so no existing record has
     # children).  `_mm_set_canonical_incumbent` and the child-gate tests
     # override them per-test.
-    svc.mem0.count_by_metadata = AsyncMock(return_value=0)
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    mem0.count_by_metadata = AsyncMock(return_value=0)
+    mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    return {'graphiti': graphiti, 'mem0': mem0}
 
+
+def _configure_mocked_queue(svc) -> None:
     # Mock durable queue, not yet started
     svc.durable_queue = MagicMock()
     svc.durable_queue.started = False
@@ -211,7 +224,7 @@ class TestAddMemory:
         assert result.category == MemoryCategory.entities_and_relations
         # Graphiti write goes through durable queue, not directly
         service.durable_queue.enqueue.assert_called_once()
-        service.graphiti.add_episode.assert_not_called()
+        injected_backends(service).graphiti.add_episode.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_mem0_primary_category(self, service):
@@ -223,7 +236,7 @@ class TestAddMemory:
         assert SourceStore.mem0 in result.stores_written
         assert result.category == MemoryCategory.preferences_and_norms
         # Mem0 is now a direct synchronous call — NOT enqueued
-        service.mem0.add.assert_called_once()
+        injected_backends(service).mem0.add.assert_called_once()
         service.durable_queue.enqueue.assert_not_called()
 
     @pytest.mark.asyncio
@@ -241,7 +254,7 @@ class TestAddMemory:
         assert service.durable_queue.enqueue.call_count == 1
         values = [value for value, _ in enqueued(service.durable_queue.enqueue)]
         assert [type(v) for v in values] == [QueuedGraphitiMemoryWrite]
-        service.mem0.add.assert_called_once()
+        injected_backends(service).mem0.add.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_dual_write_returns_mem0_memory_ids(self, service):
@@ -299,8 +312,8 @@ class TestAddMemory:
             session_id='s1',
         )
 
-        service.mem0.add.assert_called_once()
-        call_kwargs = service.mem0.add.call_args[1]
+        injected_backends(service).mem0.add.assert_called_once()
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['content'] == 'Always use type hints'
         scope: Scope = call_kwargs['scope']
         assert scope.project_id == 'test'
@@ -324,8 +337,8 @@ class TestAddMemory:
             metadata={'task_id': 2614, 'stage2_suppress': True},
         )
 
-        service.mem0.add.assert_called_once()
-        call_kwargs = service.mem0.add.call_args[1]
+        injected_backends(service).mem0.add.assert_called_once()
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['task_id'] == '2614'
         assert isinstance(call_kwargs['metadata']['task_id'], str)
 
@@ -339,7 +352,7 @@ class TestAddMemory:
             metadata={'task_id': '2614', 'stage2_suppress': True},
         )
 
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['task_id'] == '2614'
         assert isinstance(call_kwargs['metadata']['task_id'], str)
 
@@ -353,7 +366,7 @@ class TestAddMemory:
             metadata={'other_key': 'value'},
         )
 
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert 'task_id' not in call_kwargs['metadata']
         metadata = call_kwargs['metadata']
         assert metadata.get('category') == 'preferences_and_norms'
@@ -361,7 +374,7 @@ class TestAddMemory:
     @pytest.mark.asyncio
     async def test_mem0_direct_error_surfaced_in_response(self, service):
         """Mem0 direct-call errors must appear in the response message."""
-        service.mem0.add = AsyncMock(
+        injected_backends(service).mem0.add = AsyncMock(
             side_effect=RuntimeError('qdrant write failed')
         )
 
@@ -388,7 +401,7 @@ class TestAddMemory:
         mock_journal.resolve_mem0_intent = AsyncMock()
         service = service_with_journal(mock_journal)
 
-        service.mem0.add = AsyncMock(
+        injected_backends(service).mem0.add = AsyncMock(
             side_effect=ValueError('qdrant unreachable')
         )
 
@@ -461,7 +474,7 @@ class TestAddMemory:
         it is logged as a WARNING, and the response does not claim mem0 as
         written.
         """
-        service.mem0.add = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.add = AsyncMock(return_value={'results': []})
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
             result = await service.add_memory(
@@ -535,7 +548,7 @@ class TestAddMemory:
         silences the warning instead of it becoming a recurring,
         non-actionable log line for a legitimate infer-driven no-op."""
         monkeypatch.setattr(memory_service, '_MEM0_ADD_INFER_PINNED_FALSE', False)
-        service.mem0.add = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.add = AsyncMock(return_value={'results': []})
         mock_journal = service.write_journal
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
@@ -610,7 +623,7 @@ class TestAddMemory:
         """add_memory says mem0 was written — in the response, the journal and
         the message — only when Mem0 actually returned an id, and names every
         failure, a silent zero-id drop included."""
-        service.mem0.add = AsyncMock(**backend_mock_kwargs)
+        injected_backends(service).mem0.add = AsyncMock(**backend_mock_kwargs)
         mock_journal = service.write_journal
 
         result = await service.add_memory(
@@ -640,7 +653,7 @@ class TestAddMemory:
         """A landed Graphiti leg does not mask a zero-id Mem0 leg: the write
         claims graphiti alone, and the journal and the message both name the
         Mem0 drop."""
-        service.mem0.add = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.add = AsyncMock(return_value={'results': []})
         mock_journal = service.write_journal
 
         result = await service.add_memory(
@@ -687,7 +700,7 @@ class TestAddMemory:
     @pytest.mark.asyncio
     async def test_a_dual_write_whose_both_legs_fail_keeps_both_error_texts(self, service):
         service.durable_queue.enqueue = AsyncMock(side_effect=RuntimeError('queue down'))
-        service.mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
+        injected_backends(service).mem0.add = AsyncMock(side_effect=RuntimeError('qdrant down'))
 
         result = await service.add_memory(
             content='We decided to use PostgreSQL for its JSON support',
@@ -710,7 +723,7 @@ class TestAddSystemRecord:
     @pytest.mark.asyncio
     async def test_calls_dedup_exempt_backend_method_not_general_add(self, service):
         """Must go through mem0.add_system_record, never mem0.add."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         await service.add_system_record(
             content='cycle summary',
@@ -721,12 +734,12 @@ class TestAddSystemRecord:
             causation_id='c1',
         )
 
-        service.mem0.add_system_record.assert_awaited_once()
-        service.mem0.add.assert_not_called()
+        injected_backends(service).mem0.add_system_record.assert_awaited_once()
+        injected_backends(service).mem0.add.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_stamps_category_into_backend_metadata(self, service):
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         await service.add_system_record(
             content='cycle summary',
@@ -737,8 +750,8 @@ class TestAddSystemRecord:
             causation_id='c1',
         )
 
-        assert service.mem0.add_system_record.await_args is not None
-        call_kwargs = service.mem0.add_system_record.await_args.kwargs
+        assert injected_backends(service).mem0.add_system_record.await_args is not None
+        call_kwargs = injected_backends(service).mem0.add_system_record.await_args.kwargs
         assert call_kwargs['content'] == 'cycle summary'
         assert call_kwargs['metadata']['category'] == 'observations_and_summaries'
         # Caller-supplied metadata keys must survive alongside the stamped category.
@@ -750,7 +763,7 @@ class TestAddSystemRecord:
     @pytest.mark.asyncio
     async def test_returns_mem0_only_add_memory_response(self, service):
         """Response shape: memory_ids from mem0, stores_written=[mem0] only, category resolved."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         result = await service.add_system_record(
             content='cycle summary',
@@ -768,7 +781,7 @@ class TestAddSystemRecord:
     @pytest.mark.asyncio
     async def test_never_routes_to_graphiti(self, service):
         """No Graphiti enqueue, regardless of category — Mem0-only by design."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         await service.add_system_record(
             content='cycle summary',
@@ -786,7 +799,7 @@ class TestAddSystemRecord:
     @pytest.mark.asyncio
     async def test_recon_pool_inferred_for_cycle_summary(self, service):
         """A known stage must get the matching recon_pool auto-tagged (task 2077 parity)."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         await service.add_system_record(
             content='cycle summary',
@@ -797,14 +810,14 @@ class TestAddSystemRecord:
             causation_id='c1',
         )
 
-        assert service.mem0.add_system_record.await_args is not None
-        call_kwargs = service.mem0.add_system_record.await_args.kwargs
+        assert injected_backends(service).mem0.add_system_record.await_args is not None
+        call_kwargs = injected_backends(service).mem0.add_system_record.await_args.kwargs
         assert call_kwargs['metadata']['recon_pool'] == 'stage2_cycle_summary'
 
     @pytest.mark.asyncio
     async def test_run_id_backfilled_from_causation_id(self, service):
         """A dropped run_id must be backfilled from causation_id (task 2109 parity)."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         await service.add_system_record(
             content='cycle summary',
@@ -815,14 +828,14 @@ class TestAddSystemRecord:
             causation_id='c-xyz',
         )
 
-        assert service.mem0.add_system_record.await_args is not None
-        call_kwargs = service.mem0.add_system_record.await_args.kwargs
+        assert injected_backends(service).mem0.add_system_record.await_args is not None
+        call_kwargs = injected_backends(service).mem0.add_system_record.await_args.kwargs
         assert call_kwargs['metadata']['run_id'] == 'c-xyz'
 
     @pytest.mark.asyncio
     async def test_missing_stage_logs_warning(self, service, caplog):
         """A cycle_summary write with no resolvable stage must still warn (task 2094/2109 parity)."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
             await service.add_system_record(
@@ -850,7 +863,7 @@ class TestAddSystemRecord:
         infer=False (never inherited from the general add() pin), so it must be
         both logged as a WARNING and journaled as success=False — never a silent,
         unconditional success on the guaranteed-persistence system-write path."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': []})
         mock_journal = service.write_journal
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
@@ -884,7 +897,7 @@ class TestAddSystemRecord:
     @pytest.mark.asyncio
     async def test_nonempty_result_journals_success_no_warning(self, service, caplog):
         """The happy path (non-empty mem0 result) must journal success=True with no warning."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
         mock_journal = service.write_journal
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
@@ -942,7 +955,7 @@ class TestAddSystemRecord:
         stores_written and the journal's stores say mem0 only when Mem0
         actually returned an id, and every failure is named in the message
         itself (task 4045)."""
-        service.mem0.add_system_record = AsyncMock(**backend_mock_kwargs)
+        injected_backends(service).mem0.add_system_record = AsyncMock(**backend_mock_kwargs)
         mock_journal = service.write_journal
 
         result = await service.add_system_record(
@@ -973,7 +986,7 @@ class TestAddSystemRecord:
         (count_memories_by_metadata/get_memories_by_metadata), so a task_id-keyed
         system record must not silently miss its own gate just because it bypassed
         add_memory."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         await service.add_system_record(
             content='cycle summary',
@@ -984,15 +997,15 @@ class TestAddSystemRecord:
             causation_id='c1',
         )
 
-        assert service.mem0.add_system_record.await_args is not None
-        call_kwargs = service.mem0.add_system_record.await_args.kwargs
+        assert injected_backends(service).mem0.add_system_record.await_args is not None
+        call_kwargs = injected_backends(service).mem0.add_system_record.await_args.kwargs
         assert call_kwargs['metadata']['task_id'] == '2614'
         assert isinstance(call_kwargs['metadata']['task_id'], str)
 
     @pytest.mark.asyncio
     async def test_str_task_id_unaffected_add_system_record(self, service):
         """An already-string task_id passes through unchanged (task 2620 amendment)."""
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         await service.add_system_record(
             content='cycle summary',
@@ -1003,8 +1016,8 @@ class TestAddSystemRecord:
             causation_id='c1',
         )
 
-        assert service.mem0.add_system_record.await_args is not None
-        call_kwargs = service.mem0.add_system_record.await_args.kwargs
+        assert injected_backends(service).mem0.add_system_record.await_args is not None
+        call_kwargs = injected_backends(service).mem0.add_system_record.await_args.kwargs
         assert call_kwargs['metadata']['task_id'] == '2614'
         assert isinstance(call_kwargs['metadata']['task_id'], str)
 
@@ -1039,8 +1052,8 @@ class TestExecuteGraphitiWrite:
         [(value, _)] = enqueued(service.durable_queue.enqueue)
 
         await service._execute_graphiti_write(value)
-        service.graphiti.add_episode.assert_called_once()
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        injected_backends(service).graphiti.add_episode.assert_called_once()
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('uuid') is None
 
     @pytest.mark.asyncio
@@ -1054,21 +1067,80 @@ class TestExecuteGraphitiWrite:
             'source_description': '',
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
-        service.graphiti.add_episode.assert_called_once()
-        call_kwargs = service.graphiti.add_episode.call_args[1]
+        injected_backends(service).graphiti.add_episode.assert_called_once()
+        call_kwargs = injected_backends(service).graphiti.add_episode.call_args[1]
         assert call_kwargs.get('uuid') is None
+
+
+def _quiet_identity_backend(graphiti: MagicMock) -> None:
+    """Give *graphiti* quiet_graphiti's empty answer for every identity-pass backend method."""
+    quiet = quiet_graphiti()
+    for name in BACKEND_METHODS:
+        setattr(graphiti, name, getattr(quiet, name))
+
+
+class TestCorroborationCommentaryWritePath:
+    """A Graphiti write's minted corroboration commentary is removed inside the queued write."""
+
+    @pytest.mark.asyncio
+    async def test_a_decisions_and_rationale_memory_write_runs_the_commentary_pass(self, service):
+        await service.add_memory(
+            content=(
+                "Decompose of the referent PRD: the task_id '3105' corroborates the finding "
+                'recorded for task 5080; task 5081 records the decision to verify referents '
+                'at write time.'
+            ),
+            category='decisions_and_rationale',
+            project_id='test',
+        )
+        [(value, _)] = enqueued(service.durable_queue.enqueue)
+        _quiet_identity_backend(injected_backends(service).graphiti)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult(
+            edges=[
+                MockEdge(fact=TASK_ID_FINDING_COMMENTARY, uuid='e-corr', episodes=['ep-df'],
+                         source_node_uuid='n-3105', target_node_uuid='n-5080'),
+                MockEdge(fact='Task 5081 verifies referents at write time.',
+                         uuid='e-hold', episodes=['ep-df'],
+                         source_node_uuid='n-5081', target_node_uuid='n-ref'),
+            ],
+            episode=types.SimpleNamespace(uuid='ep-df'),
+        ))
+
+        await service._execute_graphiti_write(value)
+
+        injected_backends(service).graphiti.bulk_remove_edges.assert_awaited_once_with(['e-corr'], group_id='test')
+
+    @pytest.mark.asyncio
+    async def test_an_episode_write_runs_the_commentary_pass(self, service):
+        await service.add_episode(
+            content=f'Consolidation of the autopilot_video graph: {MIGRATION_PREMISE_COMMENTARY}',
+            project_id='test',
+        )
+        [(value, _)] = enqueued(service.durable_queue.enqueue)
+        _quiet_identity_backend(injected_backends(service).graphiti)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult(
+            edges=[
+                MockEdge(fact=MIGRATION_PREMISE_COMMENTARY, uuid='e-corr', episodes=['ep-av'],
+                         source_node_uuid='n-652', target_node_uuid='n-655'),
+            ],
+            episode=types.SimpleNamespace(uuid='ep-av'),
+        ))
+
+        await service._execute_graphiti_write(value)
+
+        injected_backends(service).graphiti.bulk_remove_edges.assert_awaited_once_with(['e-corr'], group_id='test')
 
 
 class TestDurableWriteDispatcher:
     @pytest.mark.asyncio
     async def test_routes_episode_write_to_graphiti(self, service):
         await service._execute_durable_write(episode_write())
-        service.graphiti.add_episode.assert_called_once()
+        injected_backends(service).graphiti.add_episode.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_routes_graphiti_memory_write_to_graphiti(self, service):
         await service._execute_durable_write(graphiti_memory_write())
-        service.graphiti.add_episode.assert_called_once()
+        injected_backends(service).graphiti.add_episode.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_routes_mem0_add(self, service):
@@ -1079,7 +1151,7 @@ class TestDurableWriteDispatcher:
                 metadata={'category': 'preferences_and_norms'},
             )
         )
-        service.mem0.add.assert_called_once()
+        injected_backends(service).mem0.add.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_routes_mem0_fact_to_classify_and_add(self, service):
@@ -1096,8 +1168,8 @@ class TestDurableWriteDispatcher:
 
         with pytest.raises(AssertionError, match='NotAQueuedWrite'):
             await service._execute_durable_write(NotAQueuedWrite())
-        service.graphiti.add_episode.assert_not_called()
-        service.mem0.add.assert_not_called()
+        injected_backends(service).graphiti.add_episode.assert_not_called()
+        injected_backends(service).mem0.add.assert_not_called()
 
 
 def _enqueued_facts(enqueue_mock: AsyncMock) -> list[QueuedMem0Fact]:
@@ -1148,6 +1220,35 @@ class TestDualWriteCallback:
         """None result → no enqueue."""
         await service._dual_write_callback(episode_write(), None)
         service.durable_queue.enqueue_batch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_corroboration_commentary_is_not_copied_into_mem0(self, service):
+        result = MockAddEpisodeResult(entity_edges=[
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY),
+            MockEdge(fact='Redis uses port 6379'),
+        ])
+
+        await service._dual_write_callback(episode_write(), result)
+
+        assert [fact.fact_text for fact in _enqueued_facts(service.durable_queue.enqueue_batch)] == [
+            'Redis uses port 6379',
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_commentary_only_result_enqueues_nothing_but_still_refreshes_its_endpoints(
+        self, service,
+    ):
+        injected_backends(service).graphiti.refresh_entity_summary = AsyncMock(return_value={})
+        result = MockAddEpisodeResult(entity_edges=[
+            MockEdge(fact=MIGRATION_PREMISE_COMMENTARY,
+                     uuid='e-corr', source_node_uuid='n-652', target_node_uuid='n-655'),
+        ])
+
+        await service._dual_write_callback(episode_write(), result)
+
+        service.durable_queue.enqueue_batch.assert_not_called()
+        refreshed = [call.args[0] for call in injected_backends(service).graphiti.refresh_entity_summary.await_args_list]
+        assert refreshed == ['n-652', 'n-655']
 
 
 class TestDualWriteCallbackTemporalContext:
@@ -1208,8 +1309,8 @@ class TestExecuteMem0ClassifyAndAddPlanningMetadata:
         await service._execute_mem0_classify_and_add(queued('mem0_classify_and_add', payload))
 
         # Unconditional assertion — classifier is forced to Mem0 so this must be called
-        service.mem0.add.assert_called_once()
-        call_kwargs = service.mem0.add.call_args[1]
+        injected_backends(service).mem0.add.assert_called_once()
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         metadata = call_kwargs.get('metadata', {})
         assert metadata.get('planned') is True, (
             f'Expected planned=True in metadata, got: {metadata}'
@@ -1236,8 +1337,8 @@ class TestExecuteMem0ClassifyAndAddPlanningMetadata:
         await service._execute_mem0_classify_and_add(queued('mem0_classify_and_add', payload))
 
         # Unconditional assertion — classifier is forced to Mem0 so this must be called
-        service.mem0.add.assert_called_once()
-        call_kwargs = service.mem0.add.call_args[1]
+        injected_backends(service).mem0.add.assert_called_once()
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         metadata = call_kwargs.get('metadata', {})
         assert 'planned' not in metadata, (
             f'Unexpected planned key in metadata: {metadata}'
@@ -1263,8 +1364,8 @@ class TestExecuteMem0ClassifyAndAddPlanningMetadata:
         }
         await service._execute_mem0_classify_and_add(queued('mem0_classify_and_add', payload))
 
-        service.mem0.add.assert_called_once()
-        call_kwargs = service.mem0.add.call_args[1]
+        injected_backends(service).mem0.add.assert_called_once()
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         metadata = call_kwargs.get('metadata', {})
         assert metadata.get('planned') is True
 
@@ -1272,7 +1373,7 @@ class TestExecuteMem0ClassifyAndAddPlanningMetadata:
 class TestReplayFromStore:
     @pytest.mark.asyncio
     async def test_replay_enqueues_mem0_memories(self, service):
-        service.mem0.get_all = AsyncMock(return_value={
+        injected_backends(service).mem0.get_all = AsyncMock(return_value={
             'results': [
                 {'memory': 'fact one', 'metadata': {'category': 'temporal_facts'}},
                 {'memory': 'fact two', 'metadata': {'category': 'entities_and_relations'}},
@@ -1304,12 +1405,12 @@ class TestSearch:
         )
         assert isinstance(results, list)
         # Only Mem0 should have been queried
-        service.graphiti.search.assert_not_called()
+        injected_backends(service).graphiti.search.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_search_category_filter(self, service):
         # Mock Mem0 returning a result with a category
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm1',
@@ -1342,14 +1443,14 @@ class TestSearch:
         from _fm_helpers import MockEdge
 
         # Mock Graphiti returning edges (category=None in MemoryResult)
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Auth service depends on Redis',
                 uuid='edge-uuid-1',
             ),
         ])
         # Mock Mem0 returning a result with matching category
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm1',
@@ -1379,13 +1480,13 @@ class TestSearch:
         Graphiti results (category=None) should be correctly excluded."""
         from _fm_helpers import MockEdge
 
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Auth service depends on Redis',
                 uuid='edge-uuid-1',
             ),
         ])
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm1',
@@ -1414,13 +1515,13 @@ class TestSearch:
         Graphiti results should have that category assigned (not left as None)."""
         from _fm_helpers import MockEdge
 
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Auth service depends on Redis',
                 uuid='edge-uuid-1',
             ),
         ])
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
 
         results = await service.search(
             query='Redis',
@@ -1438,7 +1539,7 @@ class TestSearch:
         from _fm_helpers import MockEdge
 
         dt_valid = datetime(2024, 3, 1, 10, 0, 0, tzinfo=UTC)
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Service A started',
                 uuid='edge-temporal-1',
@@ -1446,7 +1547,7 @@ class TestSearch:
                 invalid_at=None,
             ),
         ])
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
 
         results = await service.search(
             query='Service A',
@@ -1469,7 +1570,7 @@ class TestSearch:
         from _fm_helpers import MockEdge
 
         dt_invalid = datetime(2024, 9, 1, 10, 0, 0, tzinfo=UTC)
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Service B deprecated',
                 uuid='edge-temporal-2',
@@ -1477,7 +1578,7 @@ class TestSearch:
                 invalid_at=dt_invalid,
             ),
         ])
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
 
         results = await service.search(
             query='Service B',
@@ -1494,7 +1595,7 @@ class TestSearch:
         """A Graphiti hit with no temporal context still carries its edge's creation time."""
         from _fm_helpers import MockEdge
 
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Service C owns the ledger',
                 uuid='edge-created-1',
@@ -1503,7 +1604,7 @@ class TestSearch:
                 created_at=datetime(2026, 8, 22, 9, 30, 0, tzinfo=UTC),
             ),
         ])
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
 
         results = await service.search(
             query='Service C',
@@ -1522,7 +1623,7 @@ class TestSearch:
         """An offset-aware stamp is converted to its UTC instant; a naive one is read as UTC."""
         from _fm_helpers import MockEdge
 
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Service D runs in Karachi time',
                 uuid='edge-offset',
@@ -1534,7 +1635,7 @@ class TestSearch:
                 created_at=datetime(2026, 8, 22, 9, 30, 0),
             ),
         ])
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
 
         results = await service.search(
             query='Service',
@@ -1560,7 +1661,7 @@ class TestSearch:
         later_stored = later_instant.astimezone(timezone(timedelta(hours=-3)))
         assert earlier_stored.isoformat() > later_stored.isoformat()
 
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Service F was renamed',
                 uuid='edge-earlier',
@@ -1572,7 +1673,7 @@ class TestSearch:
                 created_at=later_stored,
             ),
         ])
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
 
         results = await service.search(
             query='Service F',
@@ -1615,7 +1716,7 @@ class TestSearch:
                 return {'results': [proc_memory]}
             return {'results': high_sim_obs}
 
-        service.mem0.search = AsyncMock(side_effect=mem0_side_effect)
+        injected_backends(service).mem0.search = AsyncMock(side_effect=mem0_side_effect)
 
         results = await service.search(
             query='how do I deploy',
@@ -1632,14 +1733,14 @@ class TestSearch:
     async def test_search_pushes_categories_to_mem0_backend(self, service):
         """categories kwarg must be forwarded from MemoryService.search → _search_mem0
         → Mem0Backend.search so the filter is applied server-side (task 1083)."""
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
         await service.search(
             query='x',
             project_id='test',
             categories=['preferences_and_norms'],
             stores=['mem0'],
         )
-        call_kwargs = service.mem0.search.call_args.kwargs
+        call_kwargs = injected_backends(service).mem0.search.call_args.kwargs
         assert 'categories' in call_kwargs, (
             '_search_mem0 did not forward categories kwarg to mem0.search'
         )
@@ -1667,14 +1768,14 @@ class TestDeleteMemory:
     async def test_delete_memory_graphiti_calls_remove_edge(self, service):
         """delete_memory(store='graphiti') should call remove_edge (not remove_episode)
         because search returns edge UUIDs."""
-        service.graphiti.remove_edge = AsyncMock()
+        injected_backends(service).graphiti.remove_edge = AsyncMock()
         await service.delete_memory(
             memory_id='00000000-0000-4000-8000-000000000003', store='graphiti', project_id='test'
         )
-        service.graphiti.remove_edge.assert_called_once_with(
+        injected_backends(service).graphiti.remove_edge.assert_called_once_with(
             '00000000-0000-4000-8000-000000000003', group_id='test'
         )
-        service.graphiti.remove_episode.assert_not_called()
+        injected_backends(service).graphiti.remove_episode.assert_not_called()
 
 
 class TestUpdateEdge:
@@ -1688,11 +1789,11 @@ class TestUpdateEdge:
 
     @pytest.mark.asyncio
     async def test_update_edge_calls_backend(self, service):
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
         await service.update_edge(edge_uuid='e-1', fact='new fact', project_id='proj')
-        service.graphiti.update_edge.assert_called_once_with(
+        injected_backends(service).graphiti.update_edge.assert_called_once_with(
             'e-1', 'new fact', group_id='proj', invalid_at=None,
             clear_invalid_at=False,
         )
@@ -1700,14 +1801,14 @@ class TestUpdateEdge:
     @pytest.mark.asyncio
     async def test_update_edge_invalid_at_only(self, service):
         from datetime import UTC, datetime
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
         )
         ts = datetime(2026, 4, 19, 12, 0, tzinfo=UTC)
         await service.update_edge(
             edge_uuid='e-1', project_id='proj', invalid_at=ts,
         )
-        service.graphiti.update_edge.assert_called_once_with(
+        injected_backends(service).graphiti.update_edge.assert_called_once_with(
             'e-1', None, group_id='proj', invalid_at=ts,
             clear_invalid_at=False,
         )
@@ -1721,7 +1822,7 @@ class TestUpdateEdge:
     async def test_update_edge_not_found_propagates(self, service):
         from graphiti_core.errors import EdgeNotFoundError
 
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             side_effect=EdgeNotFoundError('e-missing')
         )
         with pytest.raises(EdgeNotFoundError):
@@ -1731,7 +1832,7 @@ class TestUpdateEdge:
 
     @pytest.mark.asyncio
     async def test_update_edge_returns_refreshed_nodes(self, service):
-        service.graphiti.update_edge = AsyncMock(return_value={
+        injected_backends(service).graphiti.update_edge = AsyncMock(return_value={
             'uuid': 'e-1', 'fact': 'new', 'refreshed_nodes': ['n-src', 'n-tgt'],
         })
         result = await service.update_edge(
@@ -1774,7 +1875,7 @@ class TestUpdateMemoryExistenceCheck:
     @pytest.mark.parametrize('arm,kwargs', _UPDATE_MEMORY_ARMS, ids=[a for a, _ in _UPDATE_MEMORY_ARMS])
     async def test_missing_memory_id_is_structured_rejection(self, service, arm, kwargs):
         """A confirmed-absent point is MemoryNotFound in EVERY arm, never a success."""
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
 
         result = await service.update_memory(
             memory_id='missing-point-id', project_id='test', **kwargs,
@@ -1797,16 +1898,16 @@ class TestUpdateMemoryExistenceCheck:
         journal = _journal_mock()
         service = service_with_journal(journal)
 
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
 
         await service.update_memory(
             memory_id='missing-point-id', project_id='test', **kwargs,
         )
 
-        service.mem0.update.assert_not_called()
-        service.mem0.set_payload.assert_not_called()
-        service.mem0.delete_payload.assert_not_called()
-        service.mem0.overwrite_payload.assert_not_called()
+        injected_backends(service).mem0.update.assert_not_called()
+        injected_backends(service).mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_not_called()
         journal.log_write_op.assert_not_called()
         journal.log_backend_op.assert_not_called()
 
@@ -1823,31 +1924,31 @@ class TestUpdateMemoryExistenceCheck:
         journal = _journal_mock()
         service = service_with_journal(journal)
 
-        service.mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant read timed out'))
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant read timed out'))
 
         with pytest.raises(TimeoutError):
             await service.update_memory(
                 memory_id='some-point-id', project_id='test', **kwargs,
             )
 
-        service.mem0.update.assert_not_called()
-        service.mem0.set_payload.assert_not_called()
-        service.mem0.delete_payload.assert_not_called()
-        service.mem0.overwrite_payload.assert_not_called()
+        injected_backends(service).mem0.update.assert_not_called()
+        injected_backends(service).mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_not_called()
         journal.log_write_op.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_existence_check_reads_before_any_write(self, service):
         """The read leg runs first — one read against the right point id and scope."""
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
 
         await service.update_memory(
             memory_id='point-1', project_id='dark_factory',
             metadata_patch={'topic': 'x'},
         )
 
-        service.mem0.get_point_by_id.assert_called_once()
-        call_args = service.mem0.get_point_by_id.call_args
+        injected_backends(service).mem0.get_point_by_id.assert_called_once()
+        call_args = injected_backends(service).mem0.get_point_by_id.call_args
         assert call_args.args[0] == 'point-1'
         scope = call_args.args[1]
         assert isinstance(scope, Scope)
@@ -1865,8 +1966,8 @@ class TestUpdateMemoryContentArm:
     @staticmethod
     def _forwarded_metadata(service):
         """The ``metadata=`` kwarg the service forwarded to Mem0Backend.update."""
-        service.mem0.update.assert_awaited_once()
-        return service.mem0.update.await_args.kwargs['metadata']
+        injected_backends(service).mem0.update.assert_awaited_once()
+        return injected_backends(service).mem0.update.await_args.kwargs['metadata']
 
     @pytest.mark.asyncio
     async def test_envelope_echoes_same_point_id(self, service):
@@ -1939,13 +2040,13 @@ class TestUpdateMemoryContentArm:
             content='amended text', reason='test amend',
         )
 
-        service.mem0.update.assert_awaited_once()
-        call_args = service.mem0.update.await_args
+        injected_backends(service).mem0.update.assert_awaited_once()
+        call_args = injected_backends(service).mem0.update.await_args
         assert call_args.args[0] == 'point-1'
         assert call_args.args[1] == 'amended text'
-        service.mem0.set_payload.assert_not_called()
-        service.mem0.delete_payload.assert_not_called()
-        service.mem0.overwrite_payload.assert_not_called()
+        injected_backends(service).mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_one_journal_row_with_truncated_content(self, service_with_journal):
@@ -1984,7 +2085,7 @@ class TestUpdateMemoryContentArm:
         journal = _journal_mock()
         service = service_with_journal(journal)
 
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             return_value={**DEFAULT_POINT_PAYLOAD, 'data': 'y' * 500}
         )
 
@@ -2060,7 +2161,7 @@ class TestUpdateMemoryContentArm:
         measurement (~20 → ~19 false rejections/week) rests on.
         """
         service.config.memory_metadata.enforce = True
-        service.mem0.get_point_by_id = AsyncMock(return_value={
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value={
             **DEFAULT_POINT_PAYLOAD,
             'topic': 'eval_worktree_plan_tools_missing',
         })
@@ -2074,7 +2175,7 @@ class TestUpdateMemoryContentArm:
         assert result['status'] == 'updated'
         assert result['content_amended'] is True
         assert result['metadata_patched'] is False
-        service.mem0.update.assert_awaited_once()
+        injected_backends(service).mem0.update.assert_awaited_once()
         # Not merely "did not raise": a censused violation would still be a
         # re-validation of the corpus, inflating the very census stream the
         # flip decision is measured from.
@@ -2094,7 +2195,7 @@ class TestUpdateMemoryMetadataArm:
     @staticmethod
     def _assert_no_reembed(service):
         """The metadata-only arm must never route through mem0's Memory.update."""
-        service.mem0.update.assert_not_called()
+        injected_backends(service).mem0.update.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_patch_alone_is_one_set_payload(self, service):
@@ -2104,8 +2205,8 @@ class TestUpdateMemoryMetadataArm:
             metadata_patch={'topic': 'cgl-eta'},
         )
 
-        service.mem0.set_payload.assert_awaited_once()
-        call = service.mem0.set_payload.await_args
+        injected_backends(service).mem0.set_payload.assert_awaited_once()
+        call = injected_backends(service).mem0.set_payload.await_args
         assert call.args[0] == 'point-1'
         assert call.args[1] == {'topic': 'cgl-eta'}
         assert isinstance(call.args[2], Scope)
@@ -2113,8 +2214,8 @@ class TestUpdateMemoryMetadataArm:
         # server-side — the service must NOT hand-roll a full payload here.
         assert 'kind' not in call.args[1]
         assert 'src_project' not in call.args[1]
-        service.mem0.delete_payload.assert_not_called()
-        service.mem0.overwrite_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_not_called()
         self._assert_no_reembed(service)
         assert result['status'] == 'updated'
         assert result['id'] == 'point-1'
@@ -2129,12 +2230,12 @@ class TestUpdateMemoryMetadataArm:
             metadata_delete_keys=['topic'],
         )
 
-        service.mem0.delete_payload.assert_awaited_once()
-        call = service.mem0.delete_payload.await_args
+        injected_backends(service).mem0.delete_payload.assert_awaited_once()
+        call = injected_backends(service).mem0.delete_payload.await_args
         assert call.args[0] == 'point-1'
         assert call.args[1] == ['topic']
-        service.mem0.set_payload.assert_not_called()
-        service.mem0.overwrite_payload.assert_not_called()
+        injected_backends(service).mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_not_called()
         self._assert_no_reembed(service)
 
     @pytest.mark.asyncio
@@ -2151,12 +2252,12 @@ class TestUpdateMemoryMetadataArm:
             metadata_delete_keys=['src_project'],
         )
 
-        service.mem0.overwrite_payload.assert_awaited_once()
-        service.mem0.set_payload.assert_not_called()
-        service.mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_awaited_once()
+        injected_backends(service).mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
         self._assert_no_reembed(service)
 
-        payload = service.mem0.overwrite_payload.await_args.args[1]
+        payload = injected_backends(service).mem0.overwrite_payload.await_args.args[1]
         assert payload['topic'] == 'cgl-eta', 'the merge must be applied'
         assert 'src_project' not in payload, 'the deletion must be applied'
         assert payload['kind'] == 'canonical', 'untouched custom keys survive'
@@ -2177,12 +2278,12 @@ class TestUpdateMemoryMetadataArm:
             metadata_mode='replace',
         )
 
-        service.mem0.overwrite_payload.assert_awaited_once()
-        service.mem0.set_payload.assert_not_called()
-        service.mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_awaited_once()
+        injected_backends(service).mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
         self._assert_no_reembed(service)
 
-        payload = service.mem0.overwrite_payload.await_args.args[1]
+        payload = injected_backends(service).mem0.overwrite_payload.await_args.args[1]
         assert payload['topic'] == 'cgl-eta'
         # The rest of the custom subset is GONE — that is what replace means.
         assert 'kind' not in payload
@@ -2194,7 +2295,6 @@ class TestUpdateMemoryMetadataArm:
         assert payload['data'] == 'original content'
         assert payload['hash'] == 'abc123hash'
         assert payload['created_at'] == '2026-01-01T00:00:00+00:00'
-        assert payload['updated_at'] == '2026-01-02T00:00:00+00:00'
         assert payload['user_id'] == 'testproject'
 
     @pytest.mark.asyncio
@@ -2204,22 +2304,15 @@ class TestUpdateMemoryMetadataArm:
         {'metadata_patch': {'topic': 'x'}, 'metadata_delete_keys': ['kind']},
         {'metadata_patch': {'topic': 'x'}, 'metadata_mode': 'replace'},
     ], ids=['patch', 'delete', 'patch_delete', 'replace'])
-    async def test_no_reembed_and_updated_at_untouched(self, service, kwargs):
-        """A cosmetic tag must not perturb ranking or rewrite updated_at.
+    async def test_metadata_only_routes_never_reembed(self, service, kwargs):
+        """A metadata-only route never calls mem0.update: no re-embed, no history row.
 
-        Routing through mem0's Memory.update would re-embed the content, stamp
-        a fresh updated_at and append a history row — for a metadata edit that
-        changed no text at all.
+        The updated_at contract lives with the backend primitives:
+        tests/test_mem0_payload_writes.py.
         """
         await service.update_memory(memory_id='point-1', project_id='test', **kwargs)
 
         self._assert_no_reembed(service)
-        for mock in (service.mem0.overwrite_payload, service.mem0.set_payload):
-            if mock.await_args is not None:
-                payload = mock.await_args.args[1]
-                assert payload.get('updated_at', '2026-01-02T00:00:00+00:00') == (
-                    '2026-01-02T00:00:00+00:00'
-                ), 'updated_at must be byte-identical across a metadata-only edit'
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('kwargs', [
@@ -2307,8 +2400,8 @@ class TestFastPathPersistsSeamNormalizedValues:
             metadata_patch={'supersedes': self._SUPERSEDED},
         )
 
-        service.mem0.set_payload.assert_awaited_once()
-        payload = service.mem0.set_payload.await_args.args[1]
+        injected_backends(service).mem0.set_payload.assert_awaited_once()
+        payload = injected_backends(service).mem0.set_payload.await_args.args[1]
         assert payload['supersedes'] == [self._SUPERSEDED], (
             'the fast path must persist what the seam normalized, or the '
             'legacy scalar shape survives on this route alone'
@@ -2323,8 +2416,8 @@ class TestFastPathPersistsSeamNormalizedValues:
             metadata_mode='replace',
         )
 
-        service.mem0.overwrite_payload.assert_awaited_once()
-        payload = service.mem0.overwrite_payload.await_args.args[1]
+        injected_backends(service).mem0.overwrite_payload.assert_awaited_once()
+        payload = injected_backends(service).mem0.overwrite_payload.await_args.args[1]
         assert payload['supersedes'] == [self._SUPERSEDED]
 
     @pytest.mark.asyncio
@@ -2343,7 +2436,7 @@ class TestFastPathPersistsSeamNormalizedValues:
             metadata_patch={'topic': 'cgl-eta'},
         )
 
-        payload = service.mem0.set_payload.await_args.args[1]
+        payload = injected_backends(service).mem0.set_payload.await_args.args[1]
         assert payload == {'topic': 'cgl-eta'}
 
     @pytest.mark.asyncio
@@ -2361,8 +2454,8 @@ class TestFastPathPersistsSeamNormalizedValues:
             metadata_patch={'supersedes': self._SUPERSEDED},
         )
 
-        service.mem0.update.assert_awaited_once()
-        metadata = service.mem0.update.await_args.kwargs['metadata']
+        injected_backends(service).mem0.update.assert_awaited_once()
+        metadata = injected_backends(service).mem0.update.await_args.kwargs['metadata']
         assert metadata['supersedes'] == [self._SUPERSEDED]
 
     @pytest.mark.asyncio
@@ -2394,7 +2487,7 @@ class TestFastPathPersistsSeamNormalizedValues:
                 metadata_patch={'x_dropped': 'gone'},
             )
 
-        service.mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.set_payload.assert_not_called()
 
 
 class TestMetadataFastPathEquivalence:
@@ -2502,10 +2595,10 @@ class TestUpdateMemoryCombinedArms:
             content='amended text', reason='test amend', **kwargs,
         )
 
-        service.mem0.update.assert_awaited_once()
-        service.mem0.set_payload.assert_not_called()
-        service.mem0.delete_payload.assert_not_called()
-        service.mem0.overwrite_payload.assert_not_called()
+        injected_backends(service).mem0.update.assert_awaited_once()
+        injected_backends(service).mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_forwarded_metadata_reflects_merge_and_delete(self, service):
@@ -2517,7 +2610,7 @@ class TestUpdateMemoryCombinedArms:
             metadata_delete_keys=['src_project'],
         )
 
-        call = service.mem0.update.await_args
+        call = injected_backends(service).mem0.update.await_args
         assert call.args[1] == 'amended text'
         forwarded = call.kwargs['metadata']
         assert forwarded['topic'] == 'cgl-eta', 'the merge must be applied'
@@ -2537,7 +2630,7 @@ class TestUpdateMemoryCombinedArms:
             metadata_patch={'topic': 'cgl-eta'}, metadata_mode='replace',
         )
 
-        forwarded = service.mem0.update.await_args.kwargs['metadata']
+        forwarded = injected_backends(service).mem0.update.await_args.kwargs['metadata']
         assert forwarded == {
             'topic': 'cgl-eta',
             'category': 'observations_and_summaries',
@@ -2604,14 +2697,14 @@ class TestUpdateMemoryReplacePreservesCategory:
     @staticmethod
     def _metadata_only_replace(service):
         """The custom subset a metadata-only replace actually wrote."""
-        service.mem0.overwrite_payload.assert_awaited_once()
-        return service.mem0.overwrite_payload.await_args.args[1]
+        injected_backends(service).mem0.overwrite_payload.assert_awaited_once()
+        return injected_backends(service).mem0.overwrite_payload.await_args.args[1]
 
     @staticmethod
     def _combined_replace(service):
         """The custom subset a combined content+metadata replace forwarded."""
-        service.mem0.update.assert_awaited_once()
-        return service.mem0.update.await_args.kwargs['metadata']
+        injected_backends(service).mem0.update.assert_awaited_once()
+        return injected_backends(service).mem0.update.await_args.kwargs['metadata']
 
     async def _run(self, service, route, *, metadata_patch):
         """Drive one of the two replace routes and return what it wrote."""
@@ -2714,7 +2807,7 @@ class TestUpdateMemoryReplacePreservesCategory:
         onto a record whose real category nobody knows.
         """
         payload = {k: v for k, v in DEFAULT_POINT_PAYLOAD.items() if k != 'category'}
-        service.mem0.get_point_by_id = AsyncMock(return_value=payload)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=payload)
 
         written = await self._run(
             service, 'metadata_only', metadata_patch={'topic': 'cgl-eta'},
@@ -2836,7 +2929,7 @@ class TestUpdateMemoryStormCounter:
         assert result is not None
         assert result['status'] == 'updated'
         assert result['content_amended'] is True
-        assert service.mem0.update.await_count == threshold
+        assert injected_backends(service).mem0.update.await_count == threshold
         assert journal.log_write_op.await_count == threshold
 
     @pytest.mark.asyncio
@@ -2921,7 +3014,7 @@ class TestUpdateMemoryStormCounter:
         assert result['status'] == 'updated'
         assert result['id'] == 'point-1'
         assert result['content_amended'] is True
-        assert service.mem0.update.await_count == threshold
+        assert injected_backends(service).mem0.update.await_count == threshold
         service._mem0_update_storm_escalator.report_storm.assert_called_once()
         assert any(
             'storm escalation failed' in r.getMessage() for r in caplog.records
@@ -3097,25 +3190,25 @@ class TestUpdateEdgeVerification:
     @pytest.mark.asyncio
     async def test_update_edge_returns_verified_true_when_readback_matches(self, service):
         """When get_edge_text returns the same fact text, verified must be True."""
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
 
         result = await service.update_edge(
             edge_uuid='e-1', fact='new fact', project_id='test'
         )
 
         assert result['verified'] is True
-        service.graphiti.get_edge_text.assert_called_once_with('e-1', group_id='test')
+        injected_backends(service).graphiti.get_edge_text.assert_called_once_with('e-1', group_id='test')
 
     @pytest.mark.asyncio
     async def test_update_edge_returns_verified_false_when_readback_differs(self, service):
         """When get_edge_text returns a different fact text, verified must be False."""
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(
             return_value=('Edge', 'old stale fact')
         )
 
@@ -3133,10 +3226,10 @@ class TestUpdateEdgeVerification:
         """
         from graphiti_core.errors import EdgeNotFoundError
 
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(
             side_effect=EdgeNotFoundError('e-1')
         )
 
@@ -3158,10 +3251,10 @@ class TestUpdateEdgeVerification:
         """
         from datetime import UTC, datetime
 
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock()
+        injected_backends(service).graphiti.get_edge_text = AsyncMock()
 
         ts = datetime(2026, 5, 4, tzinfo=UTC)
         result = await service.update_edge(
@@ -3169,7 +3262,7 @@ class TestUpdateEdgeVerification:
         )
 
         assert result['verified'] is True
-        service.graphiti.get_edge_text.assert_not_called()
+        injected_backends(service).graphiti.get_edge_text.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_update_edge_with_empty_string_fact_runs_verification(self, service):
@@ -3179,16 +3272,16 @@ class TestUpdateEdgeVerification:
         to ``if fact:`` which would silently skip verification for empty-string
         facts and regress the invalid_at-only bypass.
         """
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': '', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', ''))
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', ''))
 
         result = await service.update_edge(
             edge_uuid='e-1', fact='', project_id='test'
         )
 
-        service.graphiti.get_edge_text.assert_called_once_with('e-1', group_id='test')
+        injected_backends(service).graphiti.get_edge_text.assert_called_once_with('e-1', group_id='test')
         assert result['verified'] is True
 
     @pytest.mark.asyncio
@@ -3199,10 +3292,10 @@ class TestUpdateEdgeVerification:
         journal_mock.log_backend_op = AsyncMock()
         service = service_with_journal(journal_mock)
 
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
 
         # --- matching readback: verified=True ---
         await service.update_edge(edge_uuid='e-1', fact='new fact', project_id='test')
@@ -3214,7 +3307,7 @@ class TestUpdateEdgeVerification:
 
         # --- mismatched readback: verified=False ---
         journal_mock.log_write_op.reset_mock()
-        service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale'))
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale'))
 
         await service.update_edge(edge_uuid='e-1', fact='new fact', project_id='test')
 
@@ -3230,13 +3323,13 @@ class TestSearchDeleteRoundtrip:
         from _fm_helpers import MockEdge
 
         edge_uuid = '00000000-0000-4000-8000-000000000042'
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Payment gateway depends on billing API',
                 uuid=edge_uuid,
             ),
         ])
-        service.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': []})
 
         # Step 1: Search
         results = await service.search(query='payment', project_id='test')
@@ -3256,9 +3349,9 @@ class TestSearchDeleteRoundtrip:
         assert result['store'] == 'graphiti'
 
         # Verify remove_edge was called with the correct edge UUID
-        service.graphiti.remove_edge.assert_called_once_with(edge_uuid, group_id='test')
+        injected_backends(service).graphiti.remove_edge.assert_called_once_with(edge_uuid, group_id='test')
         # Verify remove_episode was NOT called (edge != episode)
-        service.graphiti.remove_episode.assert_not_called()
+        injected_backends(service).graphiti.remove_episode.assert_not_called()
 
 
 class TestDeleteEpisode:
@@ -3267,8 +3360,37 @@ class TestDeleteEpisode:
         """Regression guard: delete_episode must continue to call remove_episode
         (not the new remove_edge), since episodes are EpisodicNodes."""
         await service.delete_episode(episode_id='ep-uuid-123', project_id='test')
-        service.graphiti.remove_episode.assert_called_once_with('ep-uuid-123', group_id='test')
-        service.graphiti.remove_edge.assert_not_called()
+        injected_backends(service).graphiti.remove_episode.assert_called_once_with('ep-uuid-123', group_id='test')
+        injected_backends(service).graphiti.remove_edge.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cascade', [True, False])
+    async def test_the_response_says_no_cascade_was_applied(self, service, cascade):
+        """No cascade is performed for either value (task 4876, #4779): the
+        Episodic node goes, and every edge extracted from it survives citing it."""
+        injected_backends(service).graphiti.remove_episode.return_value = None
+        result = await service.delete_episode(episode_id='ep-uuid-123', project_id='test', cascade=cascade)
+
+        assert result['cascade_requested'] is cascade
+        assert result['cascade_applied'] is False
+        assert 'cascade' not in result
+        assert injected_backends(service).graphiti.mock_calls == [('remove_episode', ('ep-uuid-123',), {'group_id': 'test'})]
+        injected_backends(service).graphiti.remove_episode.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cascade', [True, False])
+    async def test_the_journal_records_the_requested_cascade(self, service_with_journal, cascade):
+        journal = MagicMock()
+        journal.log_write_op = AsyncMock()
+        journal.log_backend_op = AsyncMock()
+        service = service_with_journal(journal)
+
+        await service.delete_episode(episode_id='ep-uuid-123', project_id='test', cascade=cascade)
+
+        journal.log_write_op.assert_awaited_once()
+        logged = journal.log_write_op.call_args.kwargs
+        assert logged['params'] == {'episode_id': 'ep-uuid-123', 'cascade': cascade}
+        assert logged['result_summary']['cascade_applied'] is False
 
 
 class TestClose:
@@ -3278,8 +3400,8 @@ class TestClose:
         _write_journal, and _event_buffer — not just the first two.
         """
         # Wire up mock close() on all sub-resources
-        service.graphiti.close = AsyncMock()
-        service.mem0.close = AsyncMock()
+        injected_backends(service).graphiti.close = AsyncMock()
+        injected_backends(service).mem0.close = AsyncMock()
 
         mock_journal = MagicMock()
         mock_journal.close = AsyncMock()
@@ -3292,15 +3414,15 @@ class TestClose:
         await service.close()
 
         service.durable_queue.close.assert_called_once()
-        service.graphiti.close.assert_called_once()
-        service.mem0.close.assert_called_once()
+        injected_backends(service).graphiti.close.assert_called_once()
+        injected_backends(service).mem0.close.assert_called_once()
         mock_journal.close.assert_called_once()
         mock_buffer.close.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_close_closes_router_and_classifier(self, service):
-        service.graphiti.close = AsyncMock()
-        service.mem0.close = AsyncMock()
+        injected_backends(service).graphiti.close = AsyncMock()
+        injected_backends(service).mem0.close = AsyncMock()
         service.router.close = AsyncMock()
         service.classifier.close = AsyncMock()
 
@@ -3317,8 +3439,8 @@ class TestClose:
         order: list[str] = []
         for label, resource in (
             ('durable_queue', service.durable_queue),
-            ('graphiti', service.graphiti),
-            ('mem0', service.mem0),
+            ('graphiti', injected_backends(service).graphiti),
+            ('mem0', injected_backends(service).mem0),
             ('write_journal', service._write_journal),
             ('event_buffer', service._event_buffer),
             ('planned_episode_registry', service.planned_episode_registry),
@@ -3359,8 +3481,8 @@ class TestCloseLogsExceptions:
     def _make_resource_mocks(self, service):
         """Wire all six resources with AsyncMock close() methods and return a
         name-to-mock mapping for assertion convenience."""
-        service.graphiti.close = AsyncMock()
-        service.mem0.close = AsyncMock()
+        injected_backends(service).graphiti.close = AsyncMock()
+        injected_backends(service).mem0.close = AsyncMock()
 
         mock_journal = MagicMock()
         mock_journal.close = AsyncMock()
@@ -3376,8 +3498,8 @@ class TestCloseLogsExceptions:
 
         return {
             'durable_queue': service.durable_queue,
-            'graphiti': service.graphiti,
-            'mem0': service.mem0,
+            'graphiti': injected_backends(service).graphiti,
+            'mem0': injected_backends(service).mem0,
             '_write_journal': service._write_journal,
             '_event_buffer': service._event_buffer,
             'planned_episode_registry': service.planned_episode_registry,
@@ -3478,8 +3600,8 @@ class TestCloseBoundsSlowSubclose:
         and return a name->mock mapping (mirrors
         TestCloseLogsExceptions._make_resource_mocks). The classifier and
         router SDK-pool releases are left real."""
-        service.graphiti.close = AsyncMock()
-        service.mem0.close = AsyncMock()
+        injected_backends(service).graphiti.close = AsyncMock()
+        injected_backends(service).mem0.close = AsyncMock()
 
         mock_journal = MagicMock()
         mock_journal.close = AsyncMock()
@@ -3495,8 +3617,8 @@ class TestCloseBoundsSlowSubclose:
 
         return {
             'durable_queue': service.durable_queue,
-            'graphiti': service.graphiti,
-            'mem0': service.mem0,
+            'graphiti': injected_backends(service).graphiti,
+            'mem0': injected_backends(service).mem0,
             '_write_journal': service._write_journal,
             '_event_buffer': service._event_buffer,
             'planned_episode_registry': service.planned_episode_registry,
@@ -3521,7 +3643,7 @@ class TestCloseBoundsSlowSubclose:
         async def _hang(*_args, **_kwargs):
             await asyncio.sleep(3600)
 
-        service.graphiti.close = AsyncMock(side_effect=_hang)
+        injected_backends(service).graphiti.close = AsyncMock(side_effect=_hang)
 
         # Bounded: despite graphiti hanging, close() completes far under 2.0s.
         # Fails today (unbounded await) — wait_for raises TimeoutError.
@@ -3549,7 +3671,7 @@ class TestCloseBoundsSlowSubclose:
         async def _hang(*_args, **_kwargs):
             await asyncio.sleep(3600)
 
-        service.mem0.close = AsyncMock(side_effect=_hang)
+        injected_backends(service).mem0.close = AsyncMock(side_effect=_hang)
 
         with caplog.at_level(
             logging.WARNING, logger='fused_memory.services.memory_service'
@@ -3591,8 +3713,8 @@ class TestCloseBoundsSlowSubclose:
 
         # Both network drivers hang. The two 0.2s caps apply sequentially
         # (~0.4s total), still far under the 2.0s bound.
-        service.graphiti.close = AsyncMock(side_effect=_hang)
-        service.mem0.close = AsyncMock(side_effect=_hang)
+        injected_backends(service).graphiti.close = AsyncMock(side_effect=_hang)
+        injected_backends(service).mem0.close = AsyncMock(side_effect=_hang)
 
         with caplog.at_level(
             logging.WARNING, logger='fused_memory.services.memory_service'
@@ -3660,12 +3782,11 @@ class TestGraphitiBackendRemoveEdge:
         EntityEdge.get_by_uuid then edge.delete."""
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
         # Provide a mock driver so _require_driver succeeds
         mock_driver = MagicMock()
         mock_cloned_driver = MagicMock()
         mock_driver.clone = MagicMock(return_value=mock_cloned_driver)
-        backend._driver = mock_driver
+        backend = GraphitiBackend.with_driver(mock_config, mock_driver, registered_graph_ids=())
         backend.client = MagicMock()
 
         mock_edge = AsyncMock()
@@ -3724,11 +3845,10 @@ class TestGraphitiBackendClose:
         """GraphitiBackend.close() must await close() on every cached cloned driver."""
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
-
         # Primary driver mock
-        backend._driver = MagicMock()
-        backend._driver.close = AsyncMock()
+        driver = MagicMock()
+        driver.close = AsyncMock()
+        backend = GraphitiBackend.with_driver(mock_config, driver, registered_graph_ids=())
 
         # Two cloned-driver mocks
         clone_a = MagicMock()
@@ -3747,11 +3867,10 @@ class TestGraphitiBackendClose:
         """GraphitiBackend.close() must clear _cloned_drivers after closing them."""
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
-
         # Primary driver mock
-        backend._driver = MagicMock()
-        backend._driver.close = AsyncMock()
+        driver = MagicMock()
+        driver.close = AsyncMock()
+        backend = GraphitiBackend.with_driver(mock_config, driver, registered_graph_ids=())
 
         # Two cloned-driver mocks
         clone_a = MagicMock()
@@ -3769,13 +3888,11 @@ class TestGraphitiBackendClose:
         """A failing clone.close() must not prevent other clones or the primary from closing."""
         from fused_memory.backends.graphiti_client import GraphitiBackend
 
-        backend = GraphitiBackend(mock_config)
-
-        # Primary driver mock — save close reference before close() nulls _driver
+        # Primary driver mock — save close reference before close() drops the driver
         primary_driver = MagicMock()
         primary_close = AsyncMock()
         primary_driver.close = primary_close
-        backend._driver = primary_driver
+        backend = GraphitiBackend.with_driver(mock_config, primary_driver, registered_graph_ids=())
 
         # clone_a raises, clone_b should still be closed
         clone_a = MagicMock()
@@ -3793,8 +3910,9 @@ class TestGraphitiBackendClose:
         primary_close.assert_awaited_once()
         # Dict cleared
         assert backend._cloned_drivers == {}
-        # Primary driver nulled out
-        assert backend._driver is None
+        # Primary driver dropped: the backend reads as uninitialized again
+        with pytest.raises(RuntimeError, match='not initialized'):
+            _ = backend.graph_access
 
 
 class TestGetEpisodes:
@@ -3813,7 +3931,7 @@ class TestGetEpisodes:
         mock_ep.created_at = None
         mock_ep.source = None
         mock_ep.group_id = 'test'
-        service.graphiti.retrieve_episodes = AsyncMock(return_value=[mock_ep])
+        injected_backends(service).graphiti.retrieve_episodes = AsyncMock(return_value=[mock_ep])
 
         episodes = await service.get_episodes(project_id='test')
 
@@ -3833,7 +3951,7 @@ class TestGetEpisodes:
         mock_ep.created_at = non_utc
         mock_ep.source = None
         mock_ep.group_id = 'test'
-        service.graphiti.retrieve_episodes = AsyncMock(return_value=[mock_ep])
+        injected_backends(service).graphiti.retrieve_episodes = AsyncMock(return_value=[mock_ep])
 
         episodes = await service.get_episodes(project_id='test')
 
@@ -3876,7 +3994,7 @@ class TestGetEpisodes:
         mock_ep2.source = None
         mock_ep2.group_id = 'test'
 
-        service.graphiti.retrieve_episodes = AsyncMock(return_value=[mock_ep1, mock_ep2])
+        injected_backends(service).graphiti.retrieve_episodes = AsyncMock(return_value=[mock_ep1, mock_ep2])
 
         episodes = await service.get_episodes(project_id='test')
 
@@ -3900,7 +4018,7 @@ class TestGetEpisodeContent:
 
     @pytest.mark.asyncio
     async def test_returns_episode_content_string(self, service):
-        service.graphiti.get_episode_by_uuid = AsyncMock(
+        injected_backends(service).graphiti.get_episode_by_uuid = AsyncMock(
             return_value=types.SimpleNamespace(
                 content='Merge-queue batch queued as df 1985-2002'
             )
@@ -3909,14 +4027,14 @@ class TestGetEpisodeContent:
         result = await service.get_episode_content('ep-x', 'proj')
 
         assert result == 'Merge-queue batch queued as df 1985-2002'
-        service.graphiti.get_episode_by_uuid.assert_awaited_once_with(
+        injected_backends(service).graphiti.get_episode_by_uuid.assert_awaited_once_with(
             'ep-x', group_id='proj'
         )
 
     @pytest.mark.asyncio
     async def test_missing_episode_returns_none(self, service):
         """When graphiti returns None (episode not found), return None rather than raising."""
-        service.graphiti.get_episode_by_uuid = AsyncMock(return_value=None)
+        injected_backends(service).graphiti.get_episode_by_uuid = AsyncMock(return_value=None)
 
         result = await service.get_episode_content('ep-missing', 'proj')
 
@@ -4018,8 +4136,8 @@ class TestGetEntity:
         mock_node = MockNode(name='Auth Service', uuid='node-uuid-1')
         mock_edge = MockEdge(fact='Auth service depends on Redis', uuid='edge-uuid-1')
 
-        service.graphiti.search_nodes = AsyncMock(return_value=[mock_node])
-        service.graphiti.search = AsyncMock(return_value=[mock_edge])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[mock_node])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[mock_edge])
 
         result = await service.get_entity('Auth Service', project_id='test')
 
@@ -4044,8 +4162,8 @@ class TestGetEntity:
         bare_node = types.SimpleNamespace(name='BareNode')
         bare_edge = types.SimpleNamespace()  # no attributes at all
 
-        service.graphiti.search_nodes = AsyncMock(return_value=[bare_node])
-        service.graphiti.search = AsyncMock(return_value=[bare_edge])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[bare_node])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[bare_edge])
 
         result = await service.get_entity('BareNode', project_id='test')
 
@@ -4064,8 +4182,8 @@ class TestGetEntity:
         bare_node = types.SimpleNamespace(name='BareNode')
         bare_node.labels = None  # attribute IS present, value is None
 
-        service.graphiti.search_nodes = AsyncMock(return_value=[bare_node])
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[bare_node])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         result = await service.get_entity('BareNode', project_id='test')
 
@@ -4077,8 +4195,8 @@ class TestGetEntity:
         node = types.SimpleNamespace(name='AuthService')
         node.labels = ['Service', 'Auth']
 
-        service.graphiti.search_nodes = AsyncMock(return_value=[node])
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[node])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         result = await service.get_entity('AuthService', project_id='test')
 
@@ -4111,8 +4229,8 @@ class TestGetEntity:
             await asyncio.wait_for(search_nodes_started.wait(), timeout=1.0)
             return []
 
-        service.graphiti.search_nodes = AsyncMock(side_effect=search_nodes_gate)
-        service.graphiti.search = AsyncMock(side_effect=search_gate)
+        injected_backends(service).graphiti.search_nodes = AsyncMock(side_effect=search_nodes_gate)
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=search_gate)
 
         # Concurrent execution allows both events to fire; sequential causes TimeoutError
         result = await service.get_entity('entity', project_id='test')
@@ -4130,16 +4248,16 @@ class TestGetEntity:
         With concurrent gather, search() settles (both coroutines run to
         completion before the exception is inspected).
         """
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             side_effect=RuntimeError('search_nodes failed')
         )
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         with pytest.raises(RuntimeError, match='search_nodes failed'):
             await service.get_entity('entity', project_id='test')
 
         # search() settles in the concurrent gather even though search_nodes failed
-        service.graphiti.search.assert_called_once()
+        injected_backends(service).graphiti.search.assert_called_once()
 
     # ------------------------------------------------------------------
     # search failure — search_nodes succeeds, search raises
@@ -4152,8 +4270,8 @@ class TestGetEntity:
         With concurrent gather, both coroutines run to completion before any exception
         is inspected — search_nodes() settles even though search() raises.
         """
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(
             side_effect=RuntimeError('search failed')
         )
 
@@ -4161,7 +4279,7 @@ class TestGetEntity:
             await service.get_entity('entity', project_id='test')
 
         # search_nodes() settles in the concurrent gather even though search() failed
-        service.graphiti.search_nodes.assert_called_once()
+        injected_backends(service).graphiti.search_nodes.assert_called_once()
 
     # ------------------------------------------------------------------
     # both calls fail — first exception is re-raised
@@ -4174,10 +4292,10 @@ class TestGetEntity:
         gather() returns results in positional order: search_nodes is index 0,
         search is index 1. The first exception found in that order is re-raised.
         """
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             side_effect=RuntimeError('search_nodes failed')
         )
-        service.graphiti.search = AsyncMock(
+        injected_backends(service).graphiti.search = AsyncMock(
             side_effect=RuntimeError('search failed')
         )
 
@@ -4185,7 +4303,7 @@ class TestGetEntity:
             await service.get_entity('entity', project_id='test')
 
         # gather(return_exceptions=True) settles both coroutines — search() was called
-        service.graphiti.search.assert_called_once()
+        injected_backends(service).graphiti.search.assert_called_once()
 
     # ------------------------------------------------------------------
     # both calls fail — both warnings emitted before re-raise
@@ -4198,10 +4316,10 @@ class TestGetEntity:
         The exception filter iterates all gather results and logs each Exception
         before raising the first one. Both failures must be visible in logs.
         """
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             side_effect=RuntimeError('search_nodes failed')
         )
-        service.graphiti.search = AsyncMock(
+        injected_backends(service).graphiti.search = AsyncMock(
             side_effect=RuntimeError('search failed')
         )
 
@@ -4229,10 +4347,10 @@ class TestGetEntity:
         'for n in nodes:' raises TypeError — silently converting cancellation into a
         confusing TypeError.
         """
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             side_effect=asyncio.CancelledError()
         )
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         with patch('fused_memory.services.memory_service.logger') as mock_logger, \
              pytest.raises(asyncio.CancelledError):
@@ -4254,8 +4372,8 @@ class TestGetEntity:
         Also asserts logger.warning.call_count == 0 — CancelledError must NOT
         be logged via the isinstance(r, Exception) guard.
         """
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(
             side_effect=asyncio.CancelledError()
         )
 
@@ -4285,10 +4403,10 @@ class TestGetEntity:
         and context_assembler.assemble where cancellation signals always take precedence over
         per-call application errors — structured concurrency semantics.
         """
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             side_effect=RuntimeError('boom')
         )
-        service.graphiti.search = AsyncMock(
+        injected_backends(service).graphiti.search = AsyncMock(
             side_effect=asyncio.CancelledError()
         )
 
@@ -4315,8 +4433,8 @@ class TestGetEntity:
             valid_at=dt_valid,
             invalid_at=None,
         )
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(return_value=[mock_edge])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[mock_edge])
 
         result = await service.get_entity('Service A', project_id='test')
 
@@ -4343,10 +4461,10 @@ class TestGetEntity:
         """
         from _fm_helpers import MockEdge, MockNode
 
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             return_value=[MockNode(name='Svc', uuid='n1')]
         )
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(fact='Svc valid fact', uuid='e-valid', invalid_at=None),
             MockEdge(
                 fact='Svc superseded fact',
@@ -4379,12 +4497,12 @@ class TestGetEntity:
         # Empty exact-name result forces the FUZZY fallback.  search_nodes and
         # search are awaited concurrently through gather_or_raise, so both must
         # be stubbed or the gather raises.
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             return_value=[MockNode(name='Svc', uuid='n1')]
         )
         retired = datetime(2024, 9, 1, 10, 0, 0, tzinfo=UTC)
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(fact='Svc valid fact', uuid='e-valid', invalid_at=None, expired_at=None),
             MockEdge(
                 fact='Svc superseded fact',
@@ -4416,45 +4534,45 @@ class TestGetEntity:
         """An exact-name hit is returned as-is; fuzzy search_nodes is skipped entirely."""
         from _fm_helpers import MockNode
 
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[{'uuid': 'u-115', 'name': 'Task 115', 'summary': 's', 'labels': []}]
         )
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             return_value=[MockNode(name='Task 95', uuid='u-95')]
         )
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         result = await service.get_entity('Task 115', project_id='test')
 
         assert len(result['nodes']) == 1
         assert result['nodes'][0]['name'] == 'Task 115'
         assert result['nodes'][0]['uuid'] == 'u-115'
-        service.graphiti.search_nodes.assert_not_awaited()
+        injected_backends(service).graphiti.search_nodes.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_no_exact_match_falls_back_to_fuzzy(self, service):
         """An empty exact-name result falls through to the existing fuzzy search_nodes path."""
         from _fm_helpers import MockNode
 
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(
             return_value=[MockNode(name='Approx', uuid='u-1')]
         )
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         result = await service.get_entity('Approx', project_id='test')
 
         assert result['nodes'][0]['name'] == 'Approx'
-        service.graphiti.search_nodes.assert_awaited_once()
+        injected_backends(service).graphiti.search_nodes.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_exact_match_multiple_returns_all(self, service):
         """Multiple exact-name matches are all returned (no ambiguity error)."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[
             {'uuid': 'u-1', 'name': 'Alice', 'summary': 's1', 'labels': []},
             {'uuid': 'u-2', 'name': 'Alice', 'summary': 's2', 'labels': []},
         ])
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         result = await service.get_entity('Alice', project_id='test')
 
@@ -4472,17 +4590,17 @@ class TestGetEntity:
         """
         from _fm_helpers import MockEdge
 
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[{'uuid': 'u-138', 'name': 'Task 138', 'summary': 's', 'labels': []}]
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(
             return_value=[
                 {'uuid': 'e-own', 'fact': 'Task 138 depends on Task 5', 'name': 'DEPENDS_ON'}
             ]
         )
         # Decoy: if the (buggy) semantic search were still consulted, this
         # unrelated edge would leak into the result.
-        service.graphiti.search = AsyncMock(
+        injected_backends(service).graphiti.search = AsyncMock(
             return_value=[MockEdge(fact='Task 68 depends on Task 12', uuid='e-wrong-68')]
         )
 
@@ -4492,8 +4610,8 @@ class TestGetEntity:
         assert result['edges'][0]['uuid'] == 'e-own'
         assert result['edges'][0]['fact'] == 'Task 138 depends on Task 5'
         assert all(e['uuid'] != 'e-wrong-68' for e in result['edges'])
-        service.graphiti.get_valid_edges_for_node.assert_awaited_once_with('u-138', group_id='test')
-        service.graphiti.search.assert_not_awaited()
+        injected_backends(service).graphiti.get_valid_edges_for_node.assert_awaited_once_with('u-138', group_id='test')
+        injected_backends(service).graphiti.search.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_exact_match_edges_union_across_duplicate_nodes(self, service):
@@ -4501,7 +4619,7 @@ class TestGetEntity:
         edges are fetched for EVERY resolved uuid and unioned, deduped by edge
         uuid, so `edges` stays consistent with the full `nodes` array.
         """
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[
             {'uuid': 'u-1', 'name': 'Alice', 'summary': 's1', 'labels': []},
             {'uuid': 'u-2', 'name': 'Alice', 'summary': 's2', 'labels': []},
         ])
@@ -4520,14 +4638,14 @@ class TestGetEntity:
         def fake_edges(node_uuid, *, group_id):
             return edges_by_uuid[node_uuid]
 
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=fake_edges)
+        injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(side_effect=fake_edges)
 
         result = await service.get_entity('Alice', project_id='test')
 
         assert [e['uuid'] for e in result['edges']] == ['e-a', 'e-shared', 'e-b']
-        service.graphiti.get_valid_edges_for_node.assert_any_await('u-1', group_id='test')
-        service.graphiti.get_valid_edges_for_node.assert_any_await('u-2', group_id='test')
-        assert service.graphiti.get_valid_edges_for_node.await_count == 2
+        injected_backends(service).graphiti.get_valid_edges_for_node.assert_any_await('u-1', group_id='test')
+        injected_backends(service).graphiti.get_valid_edges_for_node.assert_any_await('u-2', group_id='test')
+        assert injected_backends(service).graphiti.get_valid_edges_for_node.await_count == 2
 
     # ------------------------------------------------------------------
     # exact-match edge fetch failure — mirrors the fuzzy fallback's two-tier
@@ -4542,7 +4660,7 @@ class TestGetEntity:
         discipline the fuzzy fallback already has (see
         test_both_failures_raises_first_exception / test_both_failures_emits_two_warnings).
         """
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[
             {'uuid': 'u-1', 'name': 'Alice', 'summary': 's1', 'labels': []},
             {'uuid': 'u-2', 'name': 'Alice', 'summary': 's2', 'labels': []},
         ])
@@ -4552,7 +4670,7 @@ class TestGetEntity:
                 raise RuntimeError('u-1 failed')
             return [{'uuid': 'e-b', 'fact': 'B', 'name': 'z'}]
 
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=fake_edges)
+        injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(side_effect=fake_edges)
 
         with patch('fused_memory.services.memory_service.logger') as mock_logger, \
              pytest.raises(RuntimeError, match='u-1 failed'):
@@ -4560,7 +4678,7 @@ class TestGetEntity:
 
         # Both coroutines settled under gather(return_exceptions=True) even
         # though one raised — no orphaned background task for 'u-2'.
-        assert service.graphiti.get_valid_edges_for_node.await_count == 2
+        assert injected_backends(service).graphiti.get_valid_edges_for_node.await_count == 2
         assert mock_logger.warning.call_count == 1
 
     @pytest.mark.asyncio
@@ -4570,10 +4688,10 @@ class TestGetEntity:
         same structured-concurrency precedence as the fuzzy fallback's
         test_cancelled_error_propagates.
         """
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[{'uuid': 'u-138', 'name': 'Task 138', 'summary': 's', 'labels': []}]
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(
             side_effect=asyncio.CancelledError()
         )
 
@@ -4586,10 +4704,10 @@ class TestGetEntity:
     @pytest.mark.asyncio
     async def test_exact_match_labels_default_empty(self, service):
         """An exact node dict with no/None labels yields labels == [] in the result."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[{'uuid': 'u-115', 'name': 'Task 115', 'summary': 's', 'labels': None}]
         )
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         result = await service.get_entity('Task 115', project_id='test')
 
@@ -4602,14 +4720,14 @@ class TestGetEntity:
     @pytest.mark.asyncio
     async def test_edge_limit_threads_to_num_results_fuzzy_path(self, service):
         """edge_limit is forwarded as num_results to graphiti.search on the fuzzy-fallback path."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         await service.get_entity('entity', project_id='test', edge_limit=25)
 
-        service.graphiti.search.assert_awaited_once()
-        assert service.graphiti.search.call_args.kwargs['num_results'] == 25
+        injected_backends(service).graphiti.search.assert_awaited_once()
+        assert injected_backends(service).graphiti.search.call_args.kwargs['num_results'] == 25
 
     @pytest.mark.asyncio
     async def test_edge_limit_does_not_reach_search_on_exact_path(self, service):
@@ -4619,28 +4737,28 @@ class TestGetEntity:
         Regression guard: an exact hit must not fall back to the semantic edge search
         that could return edges belonging to unrelated nodes.
         """
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[{'uuid': 'u-115', 'name': 'Task 115', 'summary': 's', 'labels': []}]
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         await service.get_entity('Task 115', project_id='test', edge_limit=25)
 
-        service.graphiti.search.assert_not_awaited()
-        service.graphiti.get_valid_edges_for_node.assert_awaited_once_with('u-115', group_id='test')
+        injected_backends(service).graphiti.search.assert_not_awaited()
+        injected_backends(service).graphiti.get_valid_edges_for_node.assert_awaited_once_with('u-115', group_id='test')
 
     @pytest.mark.asyncio
     async def test_edge_limit_defaults_to_ten(self, service):
         """Without an explicit edge_limit, num_results stays at 10 (regression guard)."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         await service.get_entity('entity', project_id='test')
 
-        service.graphiti.search.assert_awaited_once()
-        assert service.graphiti.search.call_args.kwargs['num_results'] == 10
+        injected_backends(service).graphiti.search.assert_awaited_once()
+        assert injected_backends(service).graphiti.search.call_args.kwargs['num_results'] == 10
 
     # ------------------------------------------------------------------
     # exact-match-with-edges happy path through the restructured try/except
@@ -4657,10 +4775,10 @@ class TestGetEntity:
         """An exact-name hit whose edge fetch succeeds still returns real
         nodes/edges through the try/except-wrapped exact-match branch, with
         no 'degraded' or 'failed_stores' keys on the clean path."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[{'uuid': 'u-115', 'name': 'Task 115', 'summary': 's', 'labels': []}]
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': 'e-1', 'fact': 'Task 115 depends on Task 5', 'name': 'DEPENDS_ON'}]
         )
 
@@ -4686,8 +4804,8 @@ class TestGetEntity:
     async def test_degraded_fallback_on_fuzzy_search_quota_error(self, service):
         """A quota/rate-limit error from graphiti.search (fuzzy fallback) degrades
         instead of raising: returns the degraded superset dict, no exception."""
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
 
         result = await service.get_entity('entity', project_id='test')
 
@@ -4706,8 +4824,8 @@ class TestGetEntity:
         real openai.RateLimitError or a duck-typed status_code==429, leaving
         this third classification branch of _is_rate_limit_or_quota_error
         untested through get_entity itself (task 2448 review)."""
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(
             side_effect=Exception('insufficient_quota: no credits')
         )
 
@@ -4728,8 +4846,8 @@ class TestGetEntity:
         class FakeQuotaError(Exception):
             status_code = 429
 
-        service.graphiti.search_nodes = AsyncMock(side_effect=FakeQuotaError('rate limited'))
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(side_effect=FakeQuotaError('rate limited'))
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         result = await service.get_entity('entity', project_id='test')
 
@@ -4744,7 +4862,7 @@ class TestGetEntity:
     async def test_degraded_fallback_on_exact_match_quota_error(self, service):
         """A quota/rate-limit error from get_nodes_by_exact_name (exact-match path)
         also degrades instead of raising."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
             side_effect=_make_rate_limit_error()
         )
 
@@ -4766,10 +4884,10 @@ class TestGetEntity:
         lookup itself (test_degraded_fallback_on_exact_match_quota_error
         above): that one fails before any uuid is resolved, this one fails
         during the subsequent concurrent edge fetch."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[{'uuid': 'u-115', 'name': 'Task 115', 'summary': 's', 'labels': []}]
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        injected_backends(service).graphiti.get_valid_edges_for_node = AsyncMock(
             side_effect=_make_rate_limit_error()
         )
 
@@ -4786,8 +4904,8 @@ class TestGetEntity:
     async def test_non_quota_error_still_propagates(self, service):
         """A non-quota RuntimeError from the fuzzy fallback still propagates unchanged —
         the degraded fallback is narrowly scoped to quota/rate-limit errors only."""
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(side_effect=RuntimeError('boom'))
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('boom'))
 
         with pytest.raises(RuntimeError, match='boom'):
             await service.get_entity('entity', project_id='test')
@@ -4796,8 +4914,8 @@ class TestGetEntity:
     async def test_cancelled_error_still_propagates_not_degraded(self, service):
         """asyncio.CancelledError must still propagate unchanged — cancellation is
         never treated as a degraded-fallback condition."""
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        service.graphiti.search = AsyncMock(side_effect=asyncio.CancelledError())
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=asyncio.CancelledError())
 
         with pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
@@ -4895,1434 +5013,6 @@ class TestSerializeTemporal:
 
 
 # ---------------------------------------------------------------------------
-# Tests for _dedup_episode_edges  (steps 1, 3, 5, 6, 7)
-# ---------------------------------------------------------------------------
-
-class TestDedupEpisodeEdges:
-    """Unit tests for MemoryService._dedup_episode_edges.
-
-    step-1: 3 edges sharing same (source_node_uuid, target_node_uuid, fact)
-            → 2 duplicates removed via bulk_remove_edges, returns count=2
-
-    step-3: all edges distinct → returns 0, bulk_remove_edges NOT called
-
-    step-5: None result / empty edges list → returns 0, no backend calls
-
-    step-6: normalization (case + whitespace) → 'Auth depends on Redis' and
-            '  auth  depends  on  redis  ' treated as duplicates
-
-    step-7: same fact but different source/target pairs → NOT duplicates
-    """
-
-    @pytest.mark.asyncio
-    async def test_three_duplicate_edges_removes_two(self, service):
-        """step-1: 3 edges with same (source, target, fact) → 2 removed."""
-        from unittest.mock import AsyncMock
-
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
-
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=2)
-
-        edges = [
-            MockEdge(
-                fact='Auth depends on Redis',
-                uuid='uuid-1',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-B',
-            ),
-            MockEdge(
-                fact='Auth depends on Redis',
-                uuid='uuid-2',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-B',
-            ),
-            MockEdge(
-                fact='Auth depends on Redis',
-                uuid='uuid-3',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-B',
-            ),
-        ]
-        result = MockAddEpisodeResult(edges=edges)
-        # Clear the entity_edges mirror so we test the 'edges' path directly
-        result.entity_edges = []
-
-        removed = await service._dedup_episode_edges(result, group_id='test')
-
-        assert removed == 2
-        service.graphiti.bulk_remove_edges.assert_called_once()
-        deleted_uuids = service.graphiti.bulk_remove_edges.call_args[0][0]
-        assert sorted(deleted_uuids) == ['uuid-2', 'uuid-3']
-
-    @pytest.mark.asyncio
-    async def test_no_duplicates_returns_zero_no_backend_call(self, service):
-        """step-3: all edges distinct → 0 removed, bulk_remove_edges NOT called."""
-        from unittest.mock import AsyncMock
-
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
-
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-
-        edges = [
-            MockEdge(
-                fact='Auth depends on Redis',
-                uuid='uuid-1',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-B',
-            ),
-            MockEdge(
-                fact='Redis stores sessions',
-                uuid='uuid-2',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-B',
-            ),
-            MockEdge(
-                fact='Auth depends on Redis',
-                uuid='uuid-3',
-                source_node_uuid='src-C',   # different source — different relationship
-                target_node_uuid='tgt-B',
-            ),
-        ]
-        result = MockAddEpisodeResult(edges=edges)
-        result.entity_edges = []
-
-        removed = await service._dedup_episode_edges(result, group_id='test')
-
-        assert removed == 0
-        service.graphiti.bulk_remove_edges.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_none_result_returns_zero(self, service):
-        """step-5a: None result → 0, no backend calls."""
-        from unittest.mock import AsyncMock
-
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-
-        removed = await service._dedup_episode_edges(None, group_id='test')
-
-        assert removed == 0
-        service.graphiti.bulk_remove_edges.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_empty_edges_list_returns_zero(self, service):
-        """step-5b: result with empty edges list → 0, no backend calls."""
-        from unittest.mock import AsyncMock
-
-        from _fm_helpers import MockAddEpisodeResult
-
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-
-        result = MockAddEpisodeResult(edges=[])
-        result.entity_edges = []
-
-        removed = await service._dedup_episode_edges(result, group_id='test')
-
-        assert removed == 0
-        service.graphiti.bulk_remove_edges.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_normalization_treats_case_whitespace_variants_as_duplicate(self, service):
-        """step-6: case + whitespace normalization catches near-duplicate facts."""
-        from unittest.mock import AsyncMock
-
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
-
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=1)
-
-        edges = [
-            MockEdge(
-                fact='Auth depends on Redis',
-                uuid='uuid-1',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-B',
-            ),
-            MockEdge(
-                fact='  auth  depends  on  redis  ',
-                uuid='uuid-2',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-B',
-            ),
-        ]
-        result = MockAddEpisodeResult(edges=edges)
-        result.entity_edges = []
-
-        removed = await service._dedup_episode_edges(result, group_id='test')
-
-        assert removed == 1
-        service.graphiti.bulk_remove_edges.assert_called_once()
-        deleted_uuids = service.graphiti.bulk_remove_edges.call_args[0][0]
-        assert deleted_uuids == ['uuid-2']
-
-    @pytest.mark.asyncio
-    async def test_same_fact_different_node_pairs_not_duplicates(self, service):
-        """step-7: same fact text but different source/target pairs → distinct edges."""
-        from unittest.mock import AsyncMock
-
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
-
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-
-        edges = [
-            MockEdge(
-                fact='depends on Redis',
-                uuid='uuid-1',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-B',
-            ),
-            MockEdge(
-                fact='depends on Redis',
-                uuid='uuid-2',
-                source_node_uuid='src-C',   # different source
-                target_node_uuid='tgt-B',
-            ),
-            MockEdge(
-                fact='depends on Redis',
-                uuid='uuid-3',
-                source_node_uuid='src-A',
-                target_node_uuid='tgt-D',   # different target
-            ),
-        ]
-        result = MockAddEpisodeResult(edges=edges)
-        result.entity_edges = []
-
-        removed = await service._dedup_episode_edges(result, group_id='test')
-
-        assert removed == 0
-        service.graphiti.bulk_remove_edges.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# task 2073 step-3: MemoryService._dedup_episode_nodes
-# ---------------------------------------------------------------------------
-
-class TestDedupEpisodeNodes:
-    """Unit tests for MemoryService._dedup_episode_nodes — the post-write
-    node-identity sweep that routes each distinct touched entity name
-    through α's (task 2198) write-time-identity chokepoint
-    ``_resolve_or_create_entity``, instead of driving
-    find_duplicate_entity_nodes/merge_entities directly (task 2202 / W6-β,
-    step-1/2).
-
-    core behavior — awaits _resolve_or_create_entity once per distinct
-    touched name, de-dupes repeated names to a single call, no-ops on
-    None/empty result, skips nodes with empty/missing name, counts only
-    names that resolved to a non-None uuid.
-
-    best-effort resilience — a _resolve_or_create_entity failure for one
-    name does not propagate and does not stop subsequent names from being
-    processed.
-
-    B2 — a stateful fake demonstrates cross-episode convergence: two
-    episodes that each mint a node named 'Foo' collapse to one survivor
-    once _dedup_episode_nodes runs for each, and a further sweep on the
-    already-converged state is idempotent.
-    """
-
-    @pytest.mark.asyncio
-    async def test_resolves_each_distinct_name_once(self, service):
-        """Repeated node names collapse to ONE _resolve_or_create_entity
-        call per distinct name; each call resolving to a non-None uuid
-        counts, so the total equals the number of distinct names."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        service.graphiti._resolve_or_create_entity = AsyncMock(
-            side_effect=['uuid-a', 'uuid-b'],
-        )
-
-        result = MockAddEpisodeResult(nodes=[
-            MockNode(name='ServiceA'),
-            MockNode(name='ServiceA'),
-            MockNode(name='ServiceB'),
-        ])
-
-        resolved = await service._dedup_episode_nodes(result, group_id='test')
-
-        assert resolved == 2
-        assert service.graphiti._resolve_or_create_entity.await_count == 2
-        calls = service.graphiti._resolve_or_create_entity.call_args_list
-        assert calls[0][0] == ('ServiceA',)
-        assert calls[0][1] == {'group_id': 'test'}
-        assert calls[1][0] == ('ServiceB',)
-        assert calls[1][1] == {'group_id': 'test'}
-
-    @pytest.mark.asyncio
-    async def test_none_result_returns_zero(self, service):
-        """None result -> 0, no backend calls."""
-        service.graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
-
-        resolved = await service._dedup_episode_nodes(None, group_id='test')
-
-        assert resolved == 0
-        service.graphiti._resolve_or_create_entity.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_empty_nodes_returns_zero(self, service):
-        """Empty result.nodes -> 0, no backend calls."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        service.graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
-
-        result = MockAddEpisodeResult(nodes=[])
-        resolved = await service._dedup_episode_nodes(result, group_id='test')
-
-        assert resolved == 0
-        service.graphiti._resolve_or_create_entity.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_skips_nodes_with_empty_or_missing_name(self, service):
-        """Nodes with falsy or entirely absent 'name' are excluded from lookup."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        service.graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
-
-        result = MockAddEpisodeResult(nodes=[
-            MockNode(name=''),
-            MockNode(name=None),  # type: ignore[arg-type]  # deliberately invalid: exercises falsy-name skip
-            types.SimpleNamespace(),  # type: ignore[arg-type]  # no .name attribute at all
-        ])
-        resolved = await service._dedup_episode_nodes(result, group_id='test')
-
-        assert resolved == 0
-        service.graphiti._resolve_or_create_entity.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_none_resolve_result_not_counted(self, service):
-        """A name that resolves to None (0 exact-name matches — a
-        documented no-op per α's contract) is not counted as resolved."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        service.graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='Ghost')])
-        resolved = await service._dedup_episode_nodes(result, group_id='test')
-
-        assert resolved == 0
-        service.graphiti._resolve_or_create_entity.assert_awaited_once_with(
-            'Ghost', group_id='test',
-        )
-
-    # best-effort resilience
-
-    @pytest.mark.asyncio
-    async def test_resolve_failure_is_swallowed_and_next_name_still_attempted(
-        self, service, caplog,
-    ):
-        """A _resolve_or_create_entity failure for one name is swallowed;
-        the next name is still attempted; only successful resolves count."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        async def fake_resolve(name, *, group_id):
-            if name == 'ServiceA':
-                raise RuntimeError('transient write timeout')
-            return 'uuid-b'
-
-        service.graphiti._resolve_or_create_entity = AsyncMock(side_effect=fake_resolve)
-
-        result = MockAddEpisodeResult(nodes=[
-            MockNode(name='ServiceA'),
-            MockNode(name='ServiceB'),
-        ])
-
-        with caplog.at_level(logging.ERROR, logger='fused_memory.services.memory_service'):
-            resolved = await service._dedup_episode_nodes(result, group_id='test')
-
-        assert resolved == 1, 'Only ServiceB should count as resolved'
-        assert service.graphiti._resolve_or_create_entity.await_count == 2, (
-            'ServiceB must still be attempted after ServiceA raises'
-        )
-        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
-        assert error_records, 'Expected an exception/error log for the failed resolve'
-
-    @pytest.mark.asyncio
-    async def test_b2_cross_episode_duplicate_name_collapses_to_one_node(self, service):
-        """B2: two episodes that each mint a node named 'Foo' converge to a
-        single survivor once _dedup_episode_nodes runs for each; a further
-        sweep on the already-converged state changes nothing (idempotent)."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        # Tiny in-memory name -> [uuid, ...] store simulating α's exact-name
-        # collapse: resolving always returns uuids[0] (the survivor) and,
-        # when more than one uuid is registered, collapses the list down to
-        # just the survivor — mirroring graphiti_client.py's survivor-first
-        # merge outcome without re-implementing it here.
-        store: dict[str, list[str]] = {}
-        next_uuid = [0]
-
-        def mint(name: str) -> None:
-            next_uuid[0] += 1
-            store.setdefault(name, []).append(f'n{next_uuid[0]}')
-
-        async def fake_resolve(name, *, group_id):
-            uuids = store.get(name, [])
-            if not uuids:
-                return None
-            survivor = uuids[0]
-            store[name] = [survivor]
-            return survivor
-
-        service.graphiti._resolve_or_create_entity = AsyncMock(side_effect=fake_resolve)
-        # find_duplicate_entity_nodes/merge_entities must NOT be driven by
-        # the new _dedup_episode_nodes; left as harmless no-op mocks so a
-        # regression to the old code path fails loudly via the store
-        # assertions below rather than an unrelated crash.
-        service.graphiti.find_duplicate_entity_nodes = AsyncMock(return_value=[])
-        service.graphiti.merge_entities = AsyncMock(return_value={})
-
-        # Episode A mints the first 'Foo' node, then the sweep runs.
-        mint('Foo')
-        resolved_a = await service._dedup_episode_nodes(
-            MockAddEpisodeResult(nodes=[MockNode(name='Foo')]), group_id='test',
-        )
-        assert resolved_a == 1
-        survivor = store['Foo'][0]
-        assert store['Foo'] == [survivor]
-
-        # Episode B mints a SECOND 'Foo' node (graphiti_core's hybrid-search
-        # miss) — two nodes now share the name, until B's sweep collapses them.
-        mint('Foo')
-        assert len(store['Foo']) == 2, 'both nodes must exist before the sweep collapses them'
-
-        resolved_b = await service._dedup_episode_nodes(
-            MockAddEpisodeResult(nodes=[MockNode(name='Foo')]), group_id='test',
-        )
-
-        assert store['Foo'] == [survivor], 'duplicate Foo nodes must collapse to the one survivor'
-        assert resolved_b == 1
-
-        # Idempotency: a further sweep on the already-converged state
-        # resolves the same survivor again and mutates nothing further.
-        resolved_c = await service._dedup_episode_nodes(
-            MockAddEpisodeResult(nodes=[MockNode(name='Foo')]), group_id='test',
-        )
-        assert store['Foo'] == [survivor]
-        assert resolved_c == 1
-
-
-# ---------------------------------------------------------------------------
-# task 2110 step-5: MemoryService._normalize_task_node_names
-# ---------------------------------------------------------------------------
-
-# The fixture family every family-keyed test below is built on: three spellings
-# of task 605, in the survivor-first order the backend's substring probe returns
-# them (highest provenance_rank, then oldest, then uuid — where provenance_rank
-# is edge_count + mentions_count, task 4986).
-#
-# The richest node is the LOWERCASE one, not the canonically-named one. That
-# inversion is deliberate and is the tracked motivating case: it is exactly
-# where the uniform family[0] survivor rule differs from the old
-# "a canonically-named node wins regardless of provenance" policy, and it is
-# why the rewrite moves 2 edges instead of 13.
-#
-# The mentions values are chosen so 'u-lower' still survives: task 4986 changed
-# what RANKS a survivor, and re-deciding this tracked case while doing so would
-# have silently retired the very scenario these tests exist to hold.
-_FAMILY_605 = [
-    {'uuid': 'u-lower', 'name': 'task 605', 'created_at': 100,
-     'edge_count': 13, 'mentions_count': 2, 'provenance_rank': 15},
-    {'uuid': 'u-canon', 'name': 'Task 605', 'created_at': 50,
-     'edge_count': 2, 'mentions_count': 1, 'provenance_rank': 3},
-    {'uuid': 'u-plural', 'name': 'tasks 605', 'created_at': 150,
-     'edge_count': 1, 'mentions_count': 0, 'provenance_rank': 1},
-]
-
-
-def _install_family_probe(service, rows_by_substring):
-    """Stand the backend's family probe over *rows_by_substring* and neutralize
-    both mutating calls, so each test asserts on the calls the pass MADE rather
-    than on a simulated graph.
-
-    Keyed by substring because that is the pass's only read: one
-    ``find_entity_nodes_by_name_substring(number, group_id=...)`` per distinct
-    task number the episode touched.
-    """
-    async def fake_probe(substring, *, group_id):
-        return list(rows_by_substring.get(substring, []))
-
-    service.graphiti.find_entity_nodes_by_name_substring = AsyncMock(side_effect=fake_probe)
-    service.graphiti.rename_entity_node = AsyncMock(return_value={})
-    service.graphiti.merge_entities = AsyncMock(return_value={})
-
-
-class TestNormalizeTaskNodeNames:
-    """Unit tests for MemoryService._normalize_task_node_names — the post-write
-    hook that collapses every spelling of one task's node onto the canonical
-    'Task N' form (task 2110; rewritten family-keyed by task 5264).
-
-    The pass is keyed on the FAMILY the episode touched, not on the spelling
-    that happened to arrive. Arrival-keying had two structural blind spots: an
-    already-canonical arrival returned before a single backend call, so an
-    episode touching a fragmented task could not heal it at all; and even on
-    the bad-name path only two exact names were ever probed, so a third
-    spelling in the same family was never looked at and a 3-way split collapsed
-    to 2 at best. One group-scoped substring probe on the task's verbatim
-    digits replaces both.
-
-    Survivor policy is now ONE rule: the family's first member under the
-    backend's survivor-first ordering survives, every other member is merged
-    into it, and it is renamed onto the canonical name last. The old "a
-    canonically-named node wins regardless of provenance" special case is gone
-    — it existed to avoid recreating the exact-name duplicate
-    _dedup_episode_nodes resolves, and what rules that duplicate out now is the
-    merge-before-rename ORDER rather than family-keying on its own.
-    """
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('arriving_name', ['Task 605', 'task 605', 'tasks 605'])
-    async def test_outcome_is_identical_whichever_spelling_arrived(
-        self, service, arriving_name,
-    ):
-        """THE acceptance assertion: the repair no longer depends on which
-        spelling graphiti_core's extraction happened to mint.
-
-        Under arrival-keying these three episodes produced three different
-        outcomes — the canonical arrival did nothing at all, and each bad
-        arrival saw only itself plus the canonical name. Here all three produce
-        the same one rename and the same two merges, collapsing the family to a
-        single canonical node.
-        """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {'605': _FAMILY_605})
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name=arriving_name)])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 3  # one rename + two merges
-        service.graphiti.find_entity_nodes_by_name_substring.assert_awaited_once_with(
-            '605', group_id='test',
-        )
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
-            'u-lower', 'Task 605', group_id='test',
-        )
-        assert [
-            (c.args, c.kwargs) for c in service.graphiti.merge_entities.await_args_list
-        ] == [
-            (('u-canon', 'u-lower'), {'group_id': 'test'}),
-            (('u-plural', 'u-lower'), {'group_id': 'test'}),
-        ]
-
-    @pytest.mark.asyncio
-    async def test_the_family_is_merged_before_the_survivor_is_renamed(self, service):
-        """The order is the guarantee, and it is only observable as an order.
-
-        _FAMILY_605 holds both a high-edge non-canonical survivor and an
-        already-canonically-named member, so renaming the survivor FIRST would
-        leave two nodes named 'Task 605' until the merge landed. The pass is
-        best-effort by design — a merge failing in that window would leave the
-        exact-name pair behind, and _dedup_episode_nodes has already run by
-        then (see the call-order tests below), so nothing later in the chain
-        collapses it and the pair survives until some future episode mentions
-        the task again.
-
-        Both calls are recorded on one parent mock because each mock knows only
-        its own await list; the interleaving is exactly what is under test.
-        """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {'605': _FAMILY_605})
-        recorder = MagicMock()
-        recorder.attach_mock(service.graphiti.merge_entities, 'merge')
-        recorder.attach_mock(service.graphiti.rename_entity_node, 'rename')
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='task 605')])
-        await service._normalize_task_node_names(result, group_id='test')
-
-        assert [name for name, _, _ in recorder.mock_calls] == [
-            'merge', 'merge', 'rename',
-        ]
-
-    @pytest.mark.asyncio
-    async def test_a_failed_merge_leaves_no_exact_name_duplicate_behind(self, service):
-        """The failure this ordering exists for, exercised end to end.
-
-        The merge of the canonically-named member raises, so the family stays
-        split — that much is unavoidable on a best-effort path. What must NOT
-        happen is the survivor arriving at 'Task 605' alongside the member that
-        already carries that name: the graph would then hold an exact-name pair
-        with no later pass in this chain to resolve it.
-        """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {'605': _FAMILY_605})
-        service.graphiti.merge_entities = AsyncMock(
-            side_effect=RuntimeError('write timeout'),
-        )
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='task 605')])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 0
-        service.graphiti.rename_entity_node.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_an_already_canonical_arrival_now_probes_and_collapses(self, service):
-        """The direct inversion of the deleted test_already_canonical_name_is_noop.
-
-        That test asserted ``find_duplicate_entity_nodes.assert_not_awaited()``
-        for an arriving 'Task 605' — it ENCODED the bug rather than guarding
-        against it. ``canonical == name`` returned before a single backend
-        call, which is why an episode about a fragmented task was structurally
-        unable to heal that task. Probing on the canonical spelling is not
-        incidental extra cost; it is the fix.
-        """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {'605': _FAMILY_605})
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='Task 605')])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        service.graphiti.find_entity_nodes_by_name_substring.assert_awaited_once_with(
-            '605', group_id='test',
-        )
-        assert count == 3
-        assert service.graphiti.merge_entities.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_a_lone_canonical_node_costs_one_probe_and_no_writes(self, service):
-        """A family already down to one canonically-named node is the common
-        case, and it must stay cheap: the probe still runs (that is the only
-        way to know the family is whole), and nothing is written."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {'700': [
-            {'uuid': 'u-solo', 'name': 'Task 700', 'created_at': 10,
-             'edge_count': 4, 'mentions_count': 0, 'provenance_rank': 4},
-        ]})
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='Task 700')])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 0
-        service.graphiti.find_entity_nodes_by_name_substring.assert_awaited_once_with(
-            '700', group_id='test',
-        )
-        service.graphiti.rename_entity_node.assert_not_awaited()
-        service.graphiti.merge_entities.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_a_lone_non_canonical_node_is_still_renamed(self, service):
-        """The other half of the skip condition: a one-member family is left
-        alone only when its single member is ALREADY canonically named. A lone
-        'task 800' is a real repair — nothing to merge, but a name to fix."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {'800': [
-            {'uuid': 'u-solo', 'name': 'task 800', 'created_at': 10,
-             'edge_count': 4, 'mentions_count': 0, 'provenance_rank': 4},
-        ]})
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='task 800')])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 1
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
-            'u-solo', 'Task 800', group_id='test',
-        )
-        service.graphiti.merge_entities.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_a_non_task_name_is_never_probed(self, service):
-        """'Alice' names no family, so it costs nothing — the pass must not
-        turn every entity an episode touches into a backend query."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {})
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='Alice')])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 0
-        service.graphiti.find_entity_nodes_by_name_substring.assert_not_awaited()
-        service.graphiti.rename_entity_node.assert_not_awaited()
-        service.graphiti.merge_entities.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_a_project_qualified_candidate_is_never_folded_into_the_family(
-        self, service,
-    ):
-        """'reify:605' is exactly what a CONTAINS '605' probe hands back, and
-        merging it would have this hook commit the cross-project
-        misattribution utils/cross_project_refs.py exists to DETECT — the
-        normalization hook causing the very bug the split hook repairs."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        foreign = {'uuid': 'u-foreign', 'name': 'reify:605', 'created_at': 20,
-             'edge_count': 7, 'mentions_count': 0, 'provenance_rank': 7}
-        _install_family_probe(service, {'605': [_FAMILY_605[0], foreign, *_FAMILY_605[1:]]})
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='task 605')])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 3
-        merged = [c.args[0] for c in service.graphiti.merge_entities.await_args_list]
-        assert 'u-foreign' not in merged
-        assert merged == ['u-canon', 'u-plural']
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
-            'u-lower', 'Task 605', group_id='test',
-        )
-
-    @pytest.mark.asyncio
-    async def test_unrelated_substring_matches_are_filtered_out_and_never_touched(
-        self, service,
-    ):
-        """The probe is a deliberately dumb PREFILTER; precision comes from
-        canonicalize_task_node_name afterwards.
-
-        'Task 6051' leads the candidate list with 99 edges, so if the pass
-        picked its survivor from the raw rows it would rename the WRONG node.
-        Family grouping is what keeps survivor selection scoped to the family.
-        """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {'605': [
-            {'uuid': 'u-6051', 'name': 'Task 6051', 'created_at': 5,
-             'edge_count': 99, 'mentions_count': 0, 'provenance_rank': 99},
-            _FAMILY_605[0],
-            _FAMILY_605[1],
-            {'uuid': 'u-notes', 'name': 'release 605 notes', 'created_at': 7,
-             'edge_count': 2, 'mentions_count': 0, 'provenance_rank': 2},
-            _FAMILY_605[2],
-            {'uuid': 'u-1605', 'name': 'Task 1605', 'created_at': 9,
-             'edge_count': 1, 'mentions_count': 0, 'provenance_rank': 1},
-        ]})
-
-        result = MockAddEpisodeResult(nodes=[MockNode(name='tasks 605')])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 3
-        service.graphiti.rename_entity_node.assert_awaited_once_with(
-            'u-lower', 'Task 605', group_id='test',
-        )
-        touched = {c.args[0] for c in service.graphiti.merge_entities.await_args_list}
-        assert touched == {'u-canon', 'u-plural'}
-
-    @pytest.mark.asyncio
-    async def test_one_probe_per_task_number_however_many_spellings_arrived(self, service):
-        """De-duplication is on the family's Referent, not on the raw spelling,
-        so probe count is proportional to tasks touched rather than to
-        spellings extraction produced."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {'605': _FAMILY_605})
-
-        result = MockAddEpisodeResult(nodes=[
-            MockNode(name='Task 605'),
-            MockNode(name='task 605'),
-            MockNode(name='tasks 605'),
-        ])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 3
-        service.graphiti.find_entity_nodes_by_name_substring.assert_awaited_once_with(
-            '605', group_id='test',
-        )
-
-    @pytest.mark.asyncio
-    async def test_none_result_returns_zero_without_probing(self, service):
-        _install_family_probe(service, {'605': _FAMILY_605})
-
-        count = await service._normalize_task_node_names(None, group_id='test')
-
-        assert count == 0
-        service.graphiti.find_entity_nodes_by_name_substring.assert_not_awaited()
-        service.graphiti.rename_entity_node.assert_not_awaited()
-        service.graphiti.merge_entities.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_empty_nodes_returns_zero_without_probing(self, service):
-        from _fm_helpers import MockAddEpisodeResult
-
-        _install_family_probe(service, {'605': _FAMILY_605})
-
-        result = MockAddEpisodeResult(nodes=[])
-        count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 0
-        service.graphiti.find_entity_nodes_by_name_substring.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_a_failure_on_one_family_still_leaves_the_next_one_processed(
-        self, service, caplog,
-    ):
-        """Best-effort, unchanged by the rewrite: this runs AFTER the episode is
-        already committed, so a transient backend error must neither propagate
-        into an successful write nor abandon the families behind it.
-
-        The failing call is the 605 family's RENAME, which merge-before-rename
-        makes the last one — so that family's merges have already landed and
-        are counted. What it is left in is the benign half-repaired state the
-        ordering buys: one collapsed node still spelled 'task 605', with no
-        second node holding the canonical name."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
-
-        _install_family_probe(service, {
-            '605': _FAMILY_605,
-            '700': [
-                {'uuid': 'u-700-lower', 'name': 'task 700', 'created_at': 10,
-             'edge_count': 5, 'mentions_count': 0, 'provenance_rank': 5},
-                {'uuid': 'u-700-canon', 'name': 'Task 700', 'created_at': 20,
-             'edge_count': 1, 'mentions_count': 0, 'provenance_rank': 1},
-            ],
-        })
-
-        async def fake_rename(node_uuid, new_name, *, group_id):
-            if node_uuid == 'u-lower':
-                raise RuntimeError('transient write timeout')
-            return {}
-
-        service.graphiti.rename_entity_node = AsyncMock(side_effect=fake_rename)
-
-        result = MockAddEpisodeResult(nodes=[
-            MockNode(name='task 605'),
-            MockNode(name='task 700'),
-        ])
-
-        with caplog.at_level(logging.ERROR, logger='fused_memory.services.memory_service'):
-            count = await service._normalize_task_node_names(result, group_id='test')
-
-        assert count == 4, "605's two merges landed before its rename failed, plus 700's pair"
-        service.graphiti.rename_entity_node.assert_any_await(
-            'u-700-lower', 'Task 700', group_id='test',
-        )
-        service.graphiti.merge_entities.assert_any_await(
-            'u-700-canon', 'u-700-lower', group_id='test',
-        )
-        service.graphiti.merge_entities.assert_any_await(
-            'u-canon', 'u-lower', group_id='test',
-        )  # 605's canonical member was absorbed before the rename was attempted,
-        # so the failure cannot leave two nodes sharing the canonical name.
-        assert [r for r in caplog.records if r.levelno >= logging.ERROR], (
-            'Expected an exception log for the failed family'
-        )
-
-
-# ---------------------------------------------------------------------------
-# Tests for _reconcile_episode_identity  (task 2202 / W6-β, step 3)
-# ---------------------------------------------------------------------------
-
-def _episode_result(episode):
-    """An add_episode result carrying *episode* verbatim, however malformed.
-
-    Built here rather than by extending `_fm_helpers.MockAddEpisodeResult`
-    because the shapes under test are precisely the ones a dataclass field
-    cannot express — an attribute that is ABSENT, not merely None.
-    """
-    from types import SimpleNamespace
-    return SimpleNamespace(entity_edges=[], edges=[], nodes=[], episode=episode)
-
-
-def _episode_result_uuid(uuid):
-    """An add_episode result whose episode carries *uuid*, however malformed."""
-    from types import SimpleNamespace
-    return _episode_result(SimpleNamespace(uuid=uuid))
-
-
-class TestReconcileEpisodeIdentity:
-    """Unit tests for MemoryService._reconcile_episode_identity — the single
-    orchestration point (task 2202 / W6-β) that folds the five post-write
-    sweeps (_dedup_episode_edges, _restore_superseded_dependency_edges,
-    _restore_falsely_superseded_sibling_edges, _dedup_episode_nodes,
-    _normalize_task_node_names) into one call, run under α's (task 2198)
-    per-group identity lock. Preserves the pre-existing chain order —
-    dependency-restore before sibling-restore, per the ordering comment at
-    the _execute_graphiti_write call site — and aggregates each sub-pass's
-    int return into a ReconcileStats.
-    """
-
-    @pytest.mark.asyncio
-    async def test_invokes_five_sub_passes_once_each_in_order(self, service):
-        """All five sub-passes are awaited exactly once, each with
-        (result, group_id='test'), in the preserved chain order, and their
-        int returns land in the matching ReconcileStats field."""
-        from unittest.mock import Mock
-
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-
-        service._dedup_episode_edges = AsyncMock(return_value=1)
-        service._restore_superseded_dependency_edges = AsyncMock(return_value=2)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=3)
-        service._dedup_episode_nodes = AsyncMock(return_value=4)
-        service._normalize_task_node_names = AsyncMock(return_value=5)
-        service._verify_episode_referents = AsyncMock(return_value=ReferentStats())
-        service._repair_episode_referents = AsyncMock(return_value=ReferentRepairStats())
-
-        manager = Mock()
-        manager.attach_mock(service._dedup_episode_edges, '_dedup_episode_edges')
-        manager.attach_mock(
-            service._restore_superseded_dependency_edges, '_restore_superseded_dependency_edges'
-        )
-        manager.attach_mock(
-            service._restore_falsely_superseded_sibling_edges,
-            '_restore_falsely_superseded_sibling_edges',
-        )
-        manager.attach_mock(service._dedup_episode_nodes, '_dedup_episode_nodes')
-        manager.attach_mock(service._normalize_task_node_names, '_normalize_task_node_names')
-        manager.attach_mock(service._verify_episode_referents, '_verify_episode_referents')
-        manager.attach_mock(service._repair_episode_referents, '_repair_episode_referents')
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        service._dedup_episode_edges.assert_awaited_once_with(mock_result, group_id='test')
-        service._restore_superseded_dependency_edges.assert_awaited_once_with(
-            mock_result, group_id='test'
-        )
-        service._restore_falsely_superseded_sibling_edges.assert_awaited_once_with(
-            mock_result, group_id='test'
-        )
-        service._dedup_episode_nodes.assert_awaited_once_with(mock_result, group_id='test')
-        service._normalize_task_node_names.assert_awaited_once_with(mock_result, group_id='test')
-
-        expected_order = [
-            '_dedup_episode_edges',
-            '_restore_superseded_dependency_edges',
-            '_restore_falsely_superseded_sibling_edges',
-            '_dedup_episode_nodes',
-            '_normalize_task_node_names',
-            # Task 3671 (PRD leaf zeta) — LAST, and asserted rather than merely
-            # tolerated: the `if c[0] in expected_order` filter below would let
-            # an unlisted seventh pass slip in unpinned, and running last is
-            # load-bearing (zeta keys on the canonical 'Task N' names
-            # _normalize_task_node_names produces, and any repair it enables
-            # must describe post-normalization topology).
-            '_verify_episode_referents',
-            # Task 3672 (PRD leaf eta) — EIGHTH and LAST, strictly after zeta
-            # because it CONSUMES zeta's findings, and therefore also after
-            # _normalize_task_node_names. Load-bearing in the same direction
-            # zeta's placement is, and more so: eta MINTS nodes and REPOINTS
-            # edges, so anything it creates must describe post-normalization
-            # topology or it would mint exactly the duplicate-name pair
-            # _normalize_task_node_names exists to collapse.
-            '_repair_episode_referents',
-        ]
-        call_order = [c[0] for c in manager.mock_calls if c[0] in expected_order]
-        assert call_order == expected_order, (
-            f'sub-passes must run in the preserved chain order, got {call_order!r}'
-        )
-
-        assert stats.edges_deduped == 1
-        assert stats.dependency_edges_restored == 2
-        assert stats.sibling_edges_restored == 3
-        assert stats.nodes_resolved == 4
-        assert stats.task_names_normalized == 5
-
-    @pytest.mark.asyncio
-    async def test_returns_reconcile_stats_instance_with_no_errors_on_success(self, service):
-        """The aggregated return value is a ReconcileStats instance (typed
-        field access, not a bare dict/tuple) with an empty errors list when
-        every sub-pass succeeds."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        from fused_memory.services.memory_service import ReconcileStats
-
-        mock_result = MockAddEpisodeResult()
-
-        service._dedup_episode_edges = AsyncMock(return_value=0)
-        service._restore_superseded_dependency_edges = AsyncMock(return_value=0)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=0)
-        service._dedup_episode_nodes = AsyncMock(return_value=0)
-        service._normalize_task_node_names = AsyncMock(return_value=0)
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        assert isinstance(stats, ReconcileStats)
-        assert stats.errors == []
-
-    # ------------------------------------------------------------------
-    # Task 3671 / PRD leaf zeta: the verification sub-pass wiring
-    # ------------------------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_the_declared_referent_set_is_forwarded_to_the_verification_pass(
-        self, service,
-    ):
-        """The set leaf epsilon decoded off the queue payload reaches zeta
-        verbatim — it is the only thing zeta has to test membership against."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        from fused_memory.utils.canonical_labels import Referent
-
-        mock_result = MockAddEpisodeResult()
-        service._verify_episode_referents = AsyncMock(return_value=ReferentStats())
-
-        await service._reconcile_episode_identity(
-            mock_result, group_id='test', referents=(Referent(number='3127'),),
-        )
-
-        service._verify_episode_referents.assert_awaited_once_with(
-            mock_result, group_id='test', referents=(Referent(number='3127'),),
-            content='', referent_source='derived', ambiguous=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_referents_defaults_to_empty_so_every_existing_caller_is_unchanged(
-        self, service,
-    ):
-        """zeta still RUNS (and no-ops internally on the empty set) — the
-        default is what keeps every pre-existing call site and test working."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-        service._verify_episode_referents = AsyncMock(return_value=ReferentStats())
-
-        await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        service._verify_episode_referents.assert_awaited_once_with(
-            mock_result, group_id='test', referents=(),
-            content='', referent_source='derived', ambiguous=None,
-        )
-
-    @pytest.mark.asyncio
-    async def test_the_referent_stats_are_carried_on_the_aggregate(self, service):
-        """Leaf eta reads the findings off this field, in-process, inside the
-        same identity-lock critical section — so the pass-through must be
-        observable, not merely counted."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        from fused_memory.utils.canonical_labels import Referent
-        from fused_memory.utils.referent_verification import ReferentFinding
-
-        populated = ReferentStats(edges_scanned=2, endpoints_checked=3)
-        populated.findings.append(ReferentFinding(
-            edge_uuid='e1', which_end='source', check='set-membership',
-            old_endpoint_uuid='n-3129', old_endpoint_name='Task 3129',
-            endpoint_referent=Referent(number='3129'),
-            referent_set=('Task 3127',),
-            group_id='test', project_id='test',
-        ))
-        mock_result = MockAddEpisodeResult()
-        service._dedup_episode_edges = AsyncMock(return_value=1)
-        service._verify_episode_referents = AsyncMock(return_value=populated)
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        assert stats.referent_stats is populated
-        assert stats.referent_stats.set_membership_findings == 1
-        assert stats.edges_deduped == 1, 'the six int fields are unaffected'
-
-    @pytest.mark.asyncio
-    async def test_a_failing_verification_pass_degrades_to_a_typed_default(
-        self, service,
-    ):
-        """The best-effort guard is ONE guard, not two: zeta is the first
-        sub-pass returning a dataclass rather than an int, and its failure must
-        leave a ReferentStats behind — a `0` there would blow up every consumer
-        on exactly the error path the guard exists to survive."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-        service._dedup_episode_edges = AsyncMock(return_value=1)
-        service._restore_superseded_dependency_edges = AsyncMock(return_value=2)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=3)
-        service._dedup_episode_nodes = AsyncMock(return_value=4)
-        service._normalize_task_node_names = AsyncMock(return_value=5)
-        service._verify_episode_referents = AsyncMock(
-            side_effect=RuntimeError('falkor down'),
-        )
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        assert '_verify_episode_referents' in stats.errors
-        assert stats.referent_stats == ReferentStats()
-        assert stats.edges_deduped == 1
-        assert stats.task_names_normalized == 5
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit])
-    async def test_the_verification_pass_never_swallows_cancellation(
-        self, service, exc_type,
-    ):
-        """The generalized guard keeps the swallow/propagate rule identical for
-        the object-returning pass — mirroring the contract test above."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-        service._verify_episode_referents = AsyncMock(side_effect=exc_type('interrupted'))
-
-        with pytest.raises(exc_type):
-            await service._reconcile_episode_identity(mock_result, group_id='test')
-
-    # ---- leaf ETA: the repair pass (task 3672) ------------------------------
-
-    @pytest.mark.asyncio
-    async def test_the_repair_pass_is_fed_zetas_own_stats_object(self, service):
-        """The EXACT object, not a reconstruction: eta acts on zeta's findings
-        in-process, inside the same identity-lock critical section, and any
-        copy in between is a second answer that can disagree with the one the
-        write actually used."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-        populated = ReferentStats(edges_scanned=2, endpoints_checked=3)
-        service._verify_episode_referents = AsyncMock(return_value=populated)
-        service._repair_episode_referents = AsyncMock(return_value=ReferentRepairStats())
-
-        await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        service._repair_episode_referents.assert_awaited_once_with(
-            populated, group_id='test', episode_uuid='',
-        )
-        (args, _kwargs), = service._repair_episode_referents.await_args_list
-        assert args[0] is populated
-
-    @pytest.mark.asyncio
-    async def test_the_repair_pass_is_told_which_episode_is_in_flight(self, service):
-        """eta needs THIS episode's uuid to answer "was this node minted by
-        this very write?" — the question the emptied-node cleanup's guard
-        claims to ask and, until it had this datum, could not.
-
-        `_reconcile_episode_identity` already receives `result` and forwards it
-        verbatim to the other seven sub-passes, so the identifier is present at
-        the call site; the eighth just has to be handed it.
-        """
-        mock_result = _episode_result_uuid('ep-live-1')
-        populated = ReferentStats(edges_scanned=2, endpoints_checked=3)
-        service._verify_episode_referents = AsyncMock(return_value=populated)
-        service._repair_episode_referents = AsyncMock(return_value=ReferentRepairStats())
-
-        await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        service._repair_episode_referents.assert_awaited_once_with(
-            populated, group_id='test', episode_uuid='ep-live-1',
-        )
-        (args, _kwargs), = service._repair_episode_referents.await_args_list
-        assert args[0] is populated, (
-            'the exact-object identity pin must survive the new argument'
-        )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        'make_result, label',
-        [
-            (lambda: None, 'result is None'),
-            (lambda: object(), 'result has no .episode at all'),
-            (lambda: _episode_result(None), 'episode is None'),
-            (lambda: _episode_result(object()), 'episode has no .uuid'),
-            (lambda: _episode_result_uuid(''), 'uuid is empty'),
-            (lambda: _episode_result_uuid(None), 'uuid is None'),
-            (lambda: _episode_result_uuid(12345), 'uuid is a non-str'),
-            (lambda: _episode_result_uuid(MagicMock()), 'uuid is an auto-mock'),
-        ],
-    )
-    async def test_a_malformed_result_degrades_to_the_fail_closed_empty_uuid(
-        self, service, make_result, label,
-    ):
-        """READING an identifier must never be able to lose the repair.
-
-        This sub-pass runs AFTER the episode write is already durable, and
-        `_run_pass` exists precisely so a sub-pass failure never fails that
-        committed write. The other seven sub-passes already treat `result` as
-        duck-typed, so an AttributeError raised while merely reading
-        `result.episode.uuid` would forfeit the repair for a reason wholly
-        unrelated to repairing.
-
-        `''` does not mean "no exclusion is needed" — it means "we could not
-        establish which episode this is, so exclude nothing and refuse more
-        deletions". The fail-closed direction, matching
-        `ReferentFinding.resolvable` defaulting to False.
-        """
-        service._verify_episode_referents = AsyncMock(return_value=ReferentStats())
-        service._repair_episode_referents = AsyncMock(return_value=ReferentRepairStats())
-
-        stats = await service._reconcile_episode_identity(
-            make_result(), group_id='test',
-        )
-
-        (_args, kwargs), = service._repair_episode_referents.await_args_list
-        assert kwargs['episode_uuid'] == '', label
-        assert '_repair_episode_referents' not in stats.errors, (
-            f'{label}: reading the episode uuid must not raise'
-        )
-
-    def test_the_extraction_helper_never_raises(self):
-        """Pinned directly on the helper too, not only through the chain, so a
-        future caller cannot reintroduce the raise by using it elsewhere."""
-        from types import SimpleNamespace
-
-        from fused_memory.services.memory_service import _episode_uuid_of
-
-        class _Exploding:
-            @property
-            def episode(self):
-                raise RuntimeError('boom')
-
-        assert _episode_uuid_of(_Exploding()) == ''
-        assert _episode_uuid_of(None) == ''
-        assert _episode_uuid_of(SimpleNamespace(episode=SimpleNamespace(uuid='ep-1'))) == 'ep-1'
-
-    @pytest.mark.asyncio
-    async def test_the_repair_stats_are_carried_on_the_aggregate(self, service):
-        """INV-2: the structured record of what was repaired must be
-        observable on the return value, not merely logged."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        from fused_memory.services.memory_service import ReferentRepair
-
-        mock_result = MockAddEpisodeResult()
-        repaired = ReferentRepairStats()
-        repaired.repairs.append(ReferentRepair(
-            edge_uuid='e1', which_end='source', outcome='repaired',
-            old_endpoint_uuid='n-3129', new_endpoint_uuid='n-3127',
-            check='set-membership', moved=True,
-        ))
-        service._verify_episode_referents = AsyncMock(return_value=ReferentStats())
-        service._repair_episode_referents = AsyncMock(return_value=repaired)
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        assert stats.repair_stats is repaired
-        assert stats.repair_stats.repaired == 1
-
-    @pytest.mark.asyncio
-    async def test_a_failing_repair_pass_degrades_to_a_typed_default(self, service):
-        """The repair pass WRITES, so its failure is the one most likely to be
-        real — and it still must not fail an episode write that has ALREADY
-        committed. Same one guard, same typed-default discipline as zeta."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-        service._dedup_episode_edges = AsyncMock(return_value=1)
-        service._normalize_task_node_names = AsyncMock(return_value=5)
-        service._verify_episode_referents = AsyncMock(return_value=ReferentStats())
-        service._repair_episode_referents = AsyncMock(
-            side_effect=RuntimeError('falkor down'),
-        )
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        assert '_repair_episode_referents' in stats.errors
-        assert stats.repair_stats == ReferentRepairStats()
-        assert stats.edges_deduped == 1
-        assert stats.task_names_normalized == 5
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit])
-    async def test_the_repair_pass_never_swallows_cancellation(self, service, exc_type):
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-        service._verify_episode_referents = AsyncMock(return_value=ReferentStats())
-        service._repair_episode_referents = AsyncMock(side_effect=exc_type('interrupted'))
-
-        with pytest.raises(exc_type):
-            await service._reconcile_episode_identity(mock_result, group_id='test')
-
-    @pytest.mark.asyncio
-    async def test_the_repair_pass_costs_nothing_on_the_clean_path(self, service):
-        """The ~99.8% case: zeta found nothing, so eta must issue ZERO backend
-        calls. This runs inside the per-group identity lock, where every
-        avoidable round-trip is contention every other writer pays for."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-        service._verify_episode_referents = AsyncMock(return_value=ReferentStats())
-        for name in ('ensure_entity_node', 'reassign_edge', 'refresh_entity_summary',
-                     'get_valid_edges_for_node', 'delete_entity'):
-            setattr(service.graphiti, name, AsyncMock())
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        assert stats.repair_stats == ReferentRepairStats()
-        for name in ('ensure_entity_node', 'reassign_edge', 'refresh_entity_summary',
-                     'get_valid_edges_for_node', 'delete_entity'):
-            getattr(service.graphiti, name).assert_not_awaited()
-
-    # best-effort per-sub-pass guard
-
-    @pytest.mark.asyncio
-    async def test_generic_exception_in_one_sub_pass_is_swallowed_and_others_still_run(
-        self, service,
-    ):
-        """A generic Exception raised by one sub-pass (_dedup_episode_nodes)
-        does not propagate: the remaining sub-passes still run, the failed
-        sub-pass's label lands in ReconcileStats.errors, and the other
-        counts still reflect the sub-passes that succeeded."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-
-        service._dedup_episode_edges = AsyncMock(return_value=1)
-        service._restore_superseded_dependency_edges = AsyncMock(return_value=2)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=3)
-        service._dedup_episode_nodes = AsyncMock(side_effect=RuntimeError('lock contention'))
-        service._normalize_task_node_names = AsyncMock(return_value=5)
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        service._normalize_task_node_names.assert_awaited_once_with(
-            mock_result, group_id='test'
-        )
-        assert stats.edges_deduped == 1
-        assert stats.dependency_edges_restored == 2
-        assert stats.sibling_edges_restored == 3
-        assert stats.nodes_resolved == 0, 'the failed sub-pass must leave its count at the default'
-        assert stats.task_names_normalized == 5, 'sub-passes after the failure must still run'
-        assert '_dedup_episode_nodes' in stats.errors
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit])
-    async def test_cancelled_keyboard_interrupt_system_exit_propagate(
-        self, service, exc_type,
-    ):
-        """CancelledError/KeyboardInterrupt/SystemExit raised by a sub-pass
-        DO propagate out of _reconcile_episode_identity (never swallowed),
-        and a later sub-pass never runs."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-
-        service._dedup_episode_edges = AsyncMock(return_value=1)
-        service._restore_superseded_dependency_edges = AsyncMock(return_value=2)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=3)
-        service._dedup_episode_nodes = AsyncMock(side_effect=exc_type('interrupted'))
-        service._normalize_task_node_names = AsyncMock(return_value=5)
-
-        with pytest.raises(exc_type):
-            await service._reconcile_episode_identity(mock_result, group_id='test')
-
-        service._normalize_task_node_names.assert_not_awaited()
-
-    # ------------------------------------------------------------------
-    # Task 2319 step-7: _invalidate_stale_superseded_ttl_edges wiring
-    # ------------------------------------------------------------------
-
-    def test_reconcile_stats_stale_ttl_edges_invalidated_defaults_to_zero(self):
-        """ReconcileStats.stale_ttl_edges_invalidated defaults to 0."""
-        from fused_memory.services.memory_service import ReconcileStats
-
-        assert ReconcileStats().stale_ttl_edges_invalidated == 0
-
-    @pytest.mark.asyncio
-    async def test_invokes_invalidate_stale_ttl_edges_sub_pass(self, service):
-        """The sixth sub-pass, _invalidate_stale_superseded_ttl_edges, is
-        awaited exactly once with (result, group_id='proj'), its count lands
-        in ReconcileStats.stale_ttl_edges_invalidated, and it runs after
-        _restore_falsely_superseded_sibling_edges and before
-        _dedup_episode_nodes (grouping the edge-temporal passes together)."""
-        from unittest.mock import Mock
-
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-
-        service._dedup_episode_edges = AsyncMock(return_value=0)
-        service._restore_superseded_dependency_edges = AsyncMock(return_value=0)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=0)
-        service._invalidate_stale_superseded_ttl_edges = AsyncMock(return_value=2)
-        service._dedup_episode_nodes = AsyncMock(return_value=0)
-        service._normalize_task_node_names = AsyncMock(return_value=0)
-
-        manager = Mock()
-        manager.attach_mock(
-            service._restore_falsely_superseded_sibling_edges,
-            '_restore_falsely_superseded_sibling_edges',
-        )
-        manager.attach_mock(
-            service._invalidate_stale_superseded_ttl_edges,
-            '_invalidate_stale_superseded_ttl_edges',
-        )
-        manager.attach_mock(service._dedup_episode_nodes, '_dedup_episode_nodes')
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='proj')
-
-        service._invalidate_stale_superseded_ttl_edges.assert_awaited_once_with(
-            mock_result, group_id='proj'
-        )
-        assert stats.stale_ttl_edges_invalidated == 2
-
-        expected_order = [
-            '_restore_falsely_superseded_sibling_edges',
-            '_invalidate_stale_superseded_ttl_edges',
-            '_dedup_episode_nodes',
-        ]
-        call_order = [c[0] for c in manager.mock_calls if c[0] in expected_order]
-        assert call_order == expected_order, (
-            'new sub-pass must run after sibling-restore and before node-dedup, '
-            f'got {call_order!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_invalidate_stale_ttl_edges_failure_is_best_effort(self, service):
-        """A generic Exception raised by _invalidate_stale_superseded_ttl_edges
-        does not propagate: the count stays at the ReconcileStats default (0),
-        its label lands in stats.errors, and the other sub-passes (including
-        those after it in the chain) are unaffected — mirroring the existing
-        per-sub-pass best-effort guard test."""
-        from _fm_helpers import MockAddEpisodeResult
-
-        mock_result = MockAddEpisodeResult()
-
-        service._dedup_episode_edges = AsyncMock(return_value=1)
-        service._restore_superseded_dependency_edges = AsyncMock(return_value=2)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=3)
-        service._invalidate_stale_superseded_ttl_edges = AsyncMock(
-            side_effect=RuntimeError('lock contention')
-        )
-        service._dedup_episode_nodes = AsyncMock(return_value=4)
-        service._normalize_task_node_names = AsyncMock(return_value=5)
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='proj')
-
-        service._dedup_episode_nodes.assert_awaited_once_with(mock_result, group_id='proj')
-        assert stats.stale_ttl_edges_invalidated == 0, (
-            'the failed sub-pass must leave its count at the default'
-        )
-        assert '_invalidate_stale_superseded_ttl_edges' in stats.errors
-        assert stats.edges_deduped == 1
-        assert stats.dependency_edges_restored == 2
-        assert stats.sibling_edges_restored == 3
-        assert stats.nodes_resolved == 4, 'sub-passes after the failure must still run'
-        assert stats.task_names_normalized == 5
-
-    @pytest.mark.asyncio
-    async def test_invalidate_stale_ttl_edges_query_failure_is_best_effort(self, service):
-        """A generic Exception raised by graphiti.get_valid_edges_for_node
-        itself — the live-graph re-query _invalidate_stale_superseded_ttl_edges
-        performs and does NOT wrap in a per-call try/except (only the
-        per-edge update_edge call is individually guarded) — is not
-        swallowed inside the hook. It propagates out of
-        _invalidate_stale_superseded_ttl_edges and is caught by
-        _reconcile_episode_identity's outer best-effort _run_pass guard: the
-        count stays at the ReconcileStats default (0), the label lands in
-        stats.errors, and the already-committed episode write is not
-        failed."""
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-        mock_result = MockAddEpisodeResult(edges=[fresh_new])
-
-        service._dedup_episode_edges = AsyncMock(return_value=1)
-        service._restore_superseded_dependency_edges = AsyncMock(return_value=2)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=3)
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
-            side_effect=RuntimeError('backend timeout')
-        )
-        service._dedup_episode_nodes = AsyncMock(return_value=4)
-        service._normalize_task_node_names = AsyncMock(return_value=5)
-
-        stats = await service._reconcile_episode_identity(mock_result, group_id='proj')
-
-        assert stats.stale_ttl_edges_invalidated == 0, (
-            'the failed sub-pass must leave its count at the default'
-        )
-        assert '_invalidate_stale_superseded_ttl_edges' in stats.errors
-        service.graphiti.update_edge.assert_not_called()
-        assert stats.edges_deduped == 1
-        assert stats.dependency_edges_restored == 2
-        assert stats.sibling_edges_restored == 3
-        assert stats.nodes_resolved == 4, 'sub-passes after the failure must still run'
-        assert stats.task_names_normalized == 5
-
-
-# ---------------------------------------------------------------------------
 # Tests for _execute_graphiti_write integration with dedup  (steps 8, 10)
 # ---------------------------------------------------------------------------
 
@@ -6354,8 +5044,8 @@ class TestExecuteGraphitiWriteWithDedup:
         mock_result = MockAddEpisodeResult(edges=dup_edges)
         mock_result.entity_edges = []
 
-        service.graphiti.add_episode = AsyncMock(return_value=mock_result)
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=1)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=mock_result)
+        injected_backends(service).graphiti.bulk_remove_edges = AsyncMock(return_value=1)
 
         payload = {
             'name': 'ep_test',
@@ -6367,8 +5057,8 @@ class TestExecuteGraphitiWriteWithDedup:
         await service._execute_graphiti_write(queued('add_episode', payload))
 
         # dedup must have removed the second edge
-        service.graphiti.bulk_remove_edges.assert_called_once()
-        deleted_uuids = service.graphiti.bulk_remove_edges.call_args[0][0]
+        injected_backends(service).graphiti.bulk_remove_edges.assert_called_once()
+        deleted_uuids = injected_backends(service).graphiti.bulk_remove_edges.call_args[0][0]
         assert deleted_uuids == ['u2']
 
     @pytest.mark.asyncio
@@ -6376,8 +5066,8 @@ class TestExecuteGraphitiWriteWithDedup:
         """step-10: add_episode returns None → _execute_graphiti_write does not crash."""
         from unittest.mock import AsyncMock
 
-        service.graphiti.add_episode = AsyncMock(return_value=None)
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=None)
+        injected_backends(service).graphiti.bulk_remove_edges = AsyncMock(return_value=0)
 
         payload = {
             'name': 'ep_test',
@@ -6390,7 +5080,7 @@ class TestExecuteGraphitiWriteWithDedup:
 
         # Should return None without crashing
         assert result is None
-        service.graphiti.bulk_remove_edges.assert_not_called()
+        injected_backends(service).graphiti.bulk_remove_edges.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_execute_graphiti_write_calls_restore_hook_for_invalidated_dep_edges(self, service):
@@ -6414,9 +5104,9 @@ class TestExecuteGraphitiWriteWithDedup:
         mock_result = MockAddEpisodeResult(edges=[dep_edge])
         mock_result.entity_edges = []
 
-        service.graphiti.add_episode = AsyncMock(return_value=mock_result)
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=mock_result)
+        injected_backends(service).graphiti.bulk_remove_edges = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'dep-edge-1', 'fact': 'Task 562 depends on Task 557',
                           'refreshed_nodes': []}
         )
@@ -6431,7 +5121,7 @@ class TestExecuteGraphitiWriteWithDedup:
         await service._execute_graphiti_write(queued('add_episode', payload))
 
         # The restore hook must have cleared the false invalidation
-        service.graphiti.update_edge.assert_called_once_with(
+        injected_backends(service).graphiti.update_edge.assert_called_once_with(
             'dep-edge-1', group_id='test', clear_invalid_at=True
         )
 
@@ -6446,9 +5136,9 @@ class TestExecuteGraphitiWriteWithDedup:
 
         mock_result = MockAddEpisodeResult(nodes=[MockNode(name='Reify')])
 
-        service.graphiti.add_episode = AsyncMock(return_value=mock_result)
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-        service._dedup_episode_nodes = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=mock_result)
+        injected_backends(service).graphiti.bulk_remove_edges = AsyncMock(return_value=0)
+        injected_backends(service).graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
 
         payload = {
             'name': 'ep_test',
@@ -6459,8 +5149,9 @@ class TestExecuteGraphitiWriteWithDedup:
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
 
-        service._dedup_episode_nodes.assert_awaited_once()
-        assert service._dedup_episode_nodes.call_args == ((mock_result,), {'group_id': 'test'})
+        injected_backends(service).graphiti._resolve_or_create_entity.assert_awaited_once_with(
+            'Reify', group_id='test',
+        )
 
     @pytest.mark.asyncio
     async def test_execute_graphiti_write_calls_normalize_task_node_names(self, service):
@@ -6473,10 +5164,9 @@ class TestExecuteGraphitiWriteWithDedup:
 
         mock_result = MockAddEpisodeResult(nodes=[MockNode(name='task 132')])
 
-        service.graphiti.add_episode = AsyncMock(return_value=mock_result)
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-        service._dedup_episode_nodes = AsyncMock(return_value=0)
-        service._normalize_task_node_names = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=mock_result)
+        injected_backends(service).graphiti.bulk_remove_edges = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.find_entity_nodes_by_name_substring = AsyncMock(return_value=[])
 
         payload = {
             'name': 'ep_test',
@@ -6487,8 +5177,9 @@ class TestExecuteGraphitiWriteWithDedup:
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
 
-        service._normalize_task_node_names.assert_awaited_once()
-        assert service._normalize_task_node_names.call_args == ((mock_result,), {'group_id': 'test'})
+        injected_backends(service).graphiti.find_entity_nodes_by_name_substring.assert_awaited_once_with(
+            '132', group_id='test',
+        )
 
     @pytest.mark.asyncio
     async def test_normalize_task_node_names_runs_after_node_dedup(self, service):
@@ -6503,14 +5194,16 @@ class TestExecuteGraphitiWriteWithDedup:
 
         mock_result = MockAddEpisodeResult(nodes=[MockNode(name='task 132')])
 
-        service.graphiti.add_episode = AsyncMock(return_value=mock_result)
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-        service._dedup_episode_nodes = AsyncMock(return_value=0)
-        service._normalize_task_node_names = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=mock_result)
+        injected_backends(service).graphiti.bulk_remove_edges = AsyncMock(return_value=0)
+        injected_backends(service).graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
+        injected_backends(service).graphiti.find_entity_nodes_by_name_substring = AsyncMock(return_value=[])
 
         manager = Mock()
-        manager.attach_mock(service._dedup_episode_nodes, '_dedup_episode_nodes')
-        manager.attach_mock(service._normalize_task_node_names, '_normalize_task_node_names')
+        manager.attach_mock(injected_backends(service).graphiti._resolve_or_create_entity, '_dedup_episode_nodes')
+        manager.attach_mock(
+            injected_backends(service).graphiti.find_entity_nodes_by_name_substring, '_normalize_task_node_names',
+        )
 
         payload = {
             'name': 'ep_test',
@@ -6539,12 +5232,14 @@ class TestExecuteGraphitiWriteWithDedup:
 
         from _fm_helpers import MockAddEpisodeResult, MockEdge
 
-        mock_result = MockAddEpisodeResult(edges=[MockEdge(fact='sibling fact', uuid='sib1')])
+        mock_result = MockAddEpisodeResult(edges=[MockEdge(
+            fact='sibling fact', uuid='sib1', invalid_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )])
         mock_result.entity_edges = []
 
-        service.graphiti.add_episode = AsyncMock(return_value=mock_result)
-        service.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-        service._restore_falsely_superseded_sibling_edges = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=mock_result)
+        injected_backends(service).graphiti.bulk_remove_edges = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.update_edge = AsyncMock(return_value=None)
 
         payload = {
             'name': 'ep_test',
@@ -6555,22 +5250,21 @@ class TestExecuteGraphitiWriteWithDedup:
         }
         await service._execute_graphiti_write(queued('add_episode', payload))
 
-        service._restore_falsely_superseded_sibling_edges.assert_awaited_once()
-        assert service._restore_falsely_superseded_sibling_edges.call_args == (
-            (mock_result,), {'group_id': 'test'},
+        injected_backends(service).graphiti.update_edge.assert_awaited_once_with(
+            'sib1', group_id='test', clear_invalid_at=True,
         )
 
 
 # ---------------------------------------------------------------------------
 # Tests for the write-time identity gate (task 2202 step-5/6): the identity
-# lock wraps add_episode + _reconcile_episode_identity as one critical
+# lock wraps add_episode + the identity reconciler's run() as one critical
 # section in _execute_graphiti_write.
 # ---------------------------------------------------------------------------
 
 class TestWriteTimeIdentityGate:
     """_execute_graphiti_write holds α's per-group identity lock
-    (GraphitiBackend._identity_lock_for) across add_episode AND the new
-    _reconcile_episode_identity, making entity identity a write-time
+    (GraphitiBackend._identity_lock_for) across add_episode AND the
+    identity reconciler's run(), making entity identity a write-time
     guarantee (task 2202 / W6-β) instead of a best-effort post-hoc sweep.
 
     Boundary signals per the W6 PRD:
@@ -6588,46 +5282,42 @@ class TestWriteTimeIdentityGate:
     """
 
     @pytest.mark.asyncio
-    async def test_lock_held_across_add_episode_and_reconcile_then_released(self, service):
+    async def test_lock_held_across_add_episode_and_reconcile_then_released(
+        self, service, monkeypatch,
+    ):
         """The SAME Lock object is held (locked() is True) both while
-        add_episode runs and while _reconcile_episode_identity runs, and is
+        add_episode runs and while service.identity.run runs, and is
         released (locked() is False) once _execute_graphiti_write returns.
-        _reconcile_episode_identity is awaited with the add_episode result.
-
-        RED: today _execute_graphiti_write acquires no lock and never calls
-        _reconcile_episode_identity (it calls the five sweeps directly), so
-        the lock is never held and the reconcile awaited-with assertion
-        also fails.
+        run() is awaited with the add_episode result.
         """
         from _fm_helpers import MockAddEpisodeResult
 
-        from fused_memory.services.memory_service import ReconcileStats
+        from fused_memory.services.episode_identity import ReconcileStats
 
         mock_result = MockAddEpisodeResult()
-        lock = service.graphiti._identity_lock_for('test')
+        lock = injected_backends(service).graphiti._identity_lock_for('test')
         observed_locked: dict[str, bool] = {}
         observed_same_lock: dict[str, bool] = {}
 
         async def fake_add_episode(*args, **kwargs):
             observed_locked['add_episode'] = lock.locked()
             observed_same_lock['add_episode'] = (
-                service.graphiti._identity_lock_for('test') is lock
+                injected_backends(service).graphiti._identity_lock_for('test') is lock
             )
             return mock_result
 
-        async def fake_reconcile(result, *, group_id, referents=(),
-                                 content='', referent_source='derived',
-                                 ambiguous=None):
+        async def fake_reconcile(result, *, group_id, referents,
+                                 ambiguous, content, referent_source):
             observed_locked['reconcile'] = lock.locked()
             observed_same_lock['reconcile'] = (
-                service.graphiti._identity_lock_for(group_id) is lock
+                injected_backends(service).graphiti._identity_lock_for(group_id) is lock
             )
             assert result is mock_result
             assert group_id == 'test'
             return ReconcileStats()
 
-        service.graphiti.add_episode = AsyncMock(side_effect=fake_add_episode)
-        service._reconcile_episode_identity = AsyncMock(side_effect=fake_reconcile)
+        injected_backends(service).graphiti.add_episode = AsyncMock(side_effect=fake_add_episode)
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(side_effect=fake_reconcile))
 
         payload = {
             'name': 'ep_test',
@@ -6640,12 +5330,12 @@ class TestWriteTimeIdentityGate:
 
         assert observed_locked.get('add_episode') is True, 'lock must be held during add_episode'
         assert observed_locked.get('reconcile') is True, (
-            'lock must be held during _reconcile_episode_identity'
+            'lock must be held during the identity reconcile'
         )
         assert observed_same_lock.get('add_episode') is True
         assert observed_same_lock.get('reconcile') is True
         assert lock.locked() is False, 'lock must be released after _execute_graphiti_write returns'
-        service._reconcile_episode_identity.assert_awaited_once_with(
+        service.identity.run.assert_awaited_once_with(
             mock_result, group_id='test', referents=(),
             # zeta reads the producer's ambiguity set off the wire (`None` here:
             # this payload carries no 'referents' blob at all, the legacy shape),
@@ -6657,7 +5347,7 @@ class TestWriteTimeIdentityGate:
         )
 
     @pytest.mark.asyncio
-    async def test_concurrent_same_group_writes_serialize_b1(self, service):
+    async def test_concurrent_same_group_writes_serialize_b1(self, service, monkeypatch):
         """B1: two concurrent _execute_graphiti_write calls for the SAME
         group_id='test' do not interleave their add_episode+reconcile
         critical sections, and neither raises. Scoped to one group_id only
@@ -6669,7 +5359,7 @@ class TestWriteTimeIdentityGate:
         """
         from _fm_helpers import MockAddEpisodeResult
 
-        from fused_memory.services.memory_service import ReconcileStats
+        from fused_memory.services.episode_identity import ReconcileStats
 
         active = 0
         max_active = 0
@@ -6688,14 +5378,13 @@ class TestWriteTimeIdentityGate:
             await _bump()
             return MockAddEpisodeResult()
 
-        async def fake_reconcile(result, *, group_id, referents=(),
-                                 content='', referent_source='derived',
-                                 ambiguous=None):
+        async def fake_reconcile(result, *, group_id, referents,
+                                 ambiguous, content, referent_source):
             await _bump()
             return ReconcileStats()
 
-        service.graphiti.add_episode = AsyncMock(side_effect=fake_add_episode)
-        service._reconcile_episode_identity = AsyncMock(side_effect=fake_reconcile)
+        injected_backends(service).graphiti.add_episode = AsyncMock(side_effect=fake_add_episode)
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(side_effect=fake_reconcile))
 
         def make_payload(name):
             return {
@@ -6727,8 +5416,8 @@ class TestWriteTimeIdentityGate:
         Not RED today: _execute_mem0_write never touched the Graphiti
         identity lock even before this task, so this is a non-regression
         guard for the invariant, pinned alongside (a)/(b) above."""
-        lock = service.graphiti._identity_lock_for('test')
-        service.graphiti._identity_lock_for.reset_mock()
+        lock = injected_backends(service).graphiti._identity_lock_for('test')
+        injected_backends(service).graphiti._identity_lock_for.reset_mock()
 
         await lock.acquire()
         try:
@@ -6743,7 +5432,7 @@ class TestWriteTimeIdentityGate:
             lock.release()
 
         assert result == {'results': [{'id': 'mem0-1'}]}
-        service.graphiti._identity_lock_for.assert_not_called()
+        injected_backends(service).graphiti._identity_lock_for.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -6795,7 +5484,7 @@ class TestRefreshEntitySummariesFromResult:
         """Refreshes each unique non-empty edge endpoint uuid exactly once."""
         from _fm_helpers import MockAddEpisodeResult, MockEdge
 
-        service.graphiti.refresh_entity_summary = AsyncMock(return_value={})
+        injected_backends(service).graphiti.refresh_entity_summary = AsyncMock(return_value={})
 
         result = MockAddEpisodeResult(edges=[
             MockEdge(fact='a', source_node_uuid='n1', target_node_uuid='n2'),
@@ -6805,15 +5494,15 @@ class TestRefreshEntitySummariesFromResult:
 
         await service._refresh_entity_summaries_from_result(result, group_id='proj')
 
-        assert service.graphiti.refresh_entity_summary.await_count == 3, (
+        assert injected_backends(service).graphiti.refresh_entity_summary.await_count == 3, (
             'Expected exactly 3 refresh calls (n1, n2, n3 — n2 deduped, empty uuids skipped), '
-            f'got {service.graphiti.refresh_entity_summary.await_count}'
+            f'got {injected_backends(service).graphiti.refresh_entity_summary.await_count}'
         )
         called_uuids = {
-            call.args[0] for call in service.graphiti.refresh_entity_summary.call_args_list
+            call.args[0] for call in injected_backends(service).graphiti.refresh_entity_summary.call_args_list
         }
         assert called_uuids == {'n1', 'n2', 'n3'}
-        for call in service.graphiti.refresh_entity_summary.call_args_list:
+        for call in injected_backends(service).graphiti.refresh_entity_summary.call_args_list:
             assert call.kwargs['group_id'] == 'proj'
 
     @pytest.mark.asyncio
@@ -6826,7 +5515,7 @@ class TestRefreshEntitySummariesFromResult:
                 raise RuntimeError('boom')
             return {}
 
-        service.graphiti.refresh_entity_summary = AsyncMock(side_effect=_raise_for_n1)
+        injected_backends(service).graphiti.refresh_entity_summary = AsyncMock(side_effect=_raise_for_n1)
 
         result = MockAddEpisodeResult(edges=[
             MockEdge(fact='a', source_node_uuid='n1', target_node_uuid='n2'),
@@ -6837,12 +5526,12 @@ class TestRefreshEntitySummariesFromResult:
             # Must NOT raise despite n1's refresh failing
             await service._refresh_entity_summaries_from_result(result, group_id='proj')
 
-        assert service.graphiti.refresh_entity_summary.await_count >= 3, (
+        assert injected_backends(service).graphiti.refresh_entity_summary.await_count >= 3, (
             'Expected refresh to be attempted for n1 (fails), n2, and n3 (both succeed), '
-            f'got {service.graphiti.refresh_entity_summary.await_count} attempts'
+            f'got {injected_backends(service).graphiti.refresh_entity_summary.await_count} attempts'
         )
         called_uuids = {
-            call.args[0] for call in service.graphiti.refresh_entity_summary.call_args_list
+            call.args[0] for call in injected_backends(service).graphiti.refresh_entity_summary.call_args_list
         }
         assert {'n1', 'n2', 'n3'} <= called_uuids
 
@@ -6865,7 +5554,7 @@ class TestDualWriteCallbackRefreshesSummaries:
         existing Mem0 batch-enqueue side effect is preserved."""
         from _fm_helpers import MockAddEpisodeResult, MockEdge
 
-        service.graphiti.refresh_entity_summary = AsyncMock(return_value={})
+        injected_backends(service).graphiti.refresh_entity_summary = AsyncMock(return_value={})
 
         result = MockAddEpisodeResult(edges=[
             MockEdge(
@@ -6880,15 +5569,15 @@ class TestDualWriteCallbackRefreshesSummaries:
 
         service.durable_queue.enqueue_batch.assert_called_once()
 
-        assert service.graphiti.refresh_entity_summary.await_count == 2, (
+        assert injected_backends(service).graphiti.refresh_entity_summary.await_count == 2, (
             'Expected refresh for both edge endpoints (auth, redis), got '
-            f'{service.graphiti.refresh_entity_summary.await_count}'
+            f'{injected_backends(service).graphiti.refresh_entity_summary.await_count}'
         )
         called_uuids = {
-            call.args[0] for call in service.graphiti.refresh_entity_summary.call_args_list
+            call.args[0] for call in injected_backends(service).graphiti.refresh_entity_summary.call_args_list
         }
         assert called_uuids == {'auth', 'redis'}
-        for call in service.graphiti.refresh_entity_summary.call_args_list:
+        for call in injected_backends(service).graphiti.refresh_entity_summary.call_args_list:
             assert call.kwargs['group_id'] == 'test'
 
 
@@ -6903,7 +5592,7 @@ class TestRefreshSummariesCallback:
         """Refreshes both edge endpoints and never touches the Mem0 queue."""
         from _fm_helpers import MockAddEpisodeResult, MockEdge
 
-        service.graphiti.refresh_entity_summary = AsyncMock(return_value={})
+        injected_backends(service).graphiti.refresh_entity_summary = AsyncMock(return_value={})
 
         result = MockAddEpisodeResult(edges=[
             MockEdge(fact='x', source_node_uuid='e1', target_node_uuid='e2'),
@@ -6913,29 +5602,29 @@ class TestRefreshSummariesCallback:
             result,
         )
 
-        assert service.graphiti.refresh_entity_summary.await_count == 2, (
+        assert injected_backends(service).graphiti.refresh_entity_summary.await_count == 2, (
             'Expected refresh for both edge endpoints (e1, e2), got '
-            f'{service.graphiti.refresh_entity_summary.await_count}'
+            f'{injected_backends(service).graphiti.refresh_entity_summary.await_count}'
         )
         called_uuids = {
-            call.args[0] for call in service.graphiti.refresh_entity_summary.call_args_list
+            call.args[0] for call in injected_backends(service).graphiti.refresh_entity_summary.call_args_list
         }
         assert called_uuids == {'e1', 'e2'}
-        for call in service.graphiti.refresh_entity_summary.call_args_list:
+        for call in injected_backends(service).graphiti.refresh_entity_summary.call_args_list:
             assert call.kwargs['group_id'] == 'proj'
         service.durable_queue.enqueue_batch.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_none_result_is_noop(self, service):
         """None result → no refresh attempts, no raise."""
-        service.graphiti.refresh_entity_summary = AsyncMock(return_value={})
+        injected_backends(service).graphiti.refresh_entity_summary = AsyncMock(return_value={})
 
         await service._refresh_summaries_callback(
             graphiti_memory_write(envelope=envelope(project_id='proj', group_id='proj')),
             None,
         )
 
-        service.graphiti.refresh_entity_summary.assert_not_called()
+        injected_backends(service).graphiti.refresh_entity_summary.assert_not_called()
         service.durable_queue.enqueue_batch.assert_not_called()
 
 
@@ -6970,7 +5659,7 @@ class TestReplayFromStoreRefreshWiring:
 
     @pytest.mark.asyncio
     async def test_replay_batch_items_carry_refresh_callback_type(self, service):
-        service.mem0.get_all = AsyncMock(return_value={
+        injected_backends(service).mem0.get_all = AsyncMock(return_value={
             'results': [
                 {'memory': 'Auth depends on Redis', 'metadata': {'category': 'entities_and_relations'}},
             ]
@@ -7007,7 +5696,7 @@ class TestExecuteGraphitiWritePlanningRegistration:
         mock_registry = MagicMock()
         mock_registry.register = AsyncMock()
         service.planned_episode_registry = mock_registry
-        service.graphiti.add_episode = AsyncMock(
+        injected_backends(service).graphiti.add_episode = AsyncMock(
             return_value=MockAddEpisodeResult(episode=SimpleNamespace(uuid='real-uuid'))
         )
 
@@ -7129,7 +5818,7 @@ class TestSearchGraphitiFiltering:
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={ep1, ep2}
         )
-        service_with_registry.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service_with_registry).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='PRD: CostStore extends AgentResult',
                 uuid='edge-planned-1',
@@ -7158,7 +5847,7 @@ class TestSearchGraphitiFiltering:
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={ep_planned}
         )
-        service_with_registry.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service_with_registry).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Fact confirmed in both plan and reality',
                 uuid='edge-mixed-1',
@@ -7185,7 +5874,7 @@ class TestSearchGraphitiFiltering:
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={'plan-ep-1'}
         )
-        service_with_registry.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service_with_registry).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Fact with no provenance',
                 uuid='edge-no-ep-1',
@@ -7210,7 +5899,7 @@ class TestSearchGraphitiFiltering:
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={'plan-ep-1'}
         )
-        service_with_registry.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service_with_registry).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Implemented fact',
                 uuid='edge-real-1',
@@ -7231,7 +5920,7 @@ class TestSearchGraphitiFiltering:
         from fused_memory.models.scope import Scope
 
         service.planned_episode_registry = None
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(fact='Some fact', uuid='edge-1', episodes=['ep-1']),
         ])
 
@@ -7266,7 +5955,7 @@ class TestSearchGraphitiIncludePlanned:
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={ep1, ep2}
         )
-        service_with_registry.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service_with_registry).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='PRD: CostStore extends AgentResult',
                 uuid='edge-planned-1',
@@ -7296,7 +5985,7 @@ class TestSearchGraphitiIncludePlanned:
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={ep1}
         )
-        service_with_registry.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service_with_registry).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='PRD: planned fact',
                 uuid='edge-planned-2',
@@ -7330,7 +6019,7 @@ class TestSearchGraphitiIncludePlanned:
         service_with_registry.planned_episode_registry.get_planned_uuids = AsyncMock(
             return_value={ep1}
         )
-        service_with_registry.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service_with_registry).graphiti.search = AsyncMock(return_value=[
             MockEdge(fact='Real fact', uuid='edge-real', episodes=['real-ep']),
             MockEdge(fact='PRD: planned fact', uuid='edge-planned', episodes=[ep1]),
         ])
@@ -7359,7 +6048,7 @@ class TestSearchMem0Filtering:
         """Result with metadata.planned=True is excluded from default search."""
         from fused_memory.models.scope import Scope
 
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm-planned-1',
@@ -7382,7 +6071,7 @@ class TestSearchMem0Filtering:
         """Result with metadata.planned=True is included when include_planned=True."""
         from fused_memory.models.scope import Scope
 
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm-planned-2',
@@ -7405,7 +6094,7 @@ class TestSearchMem0Filtering:
         """Result without planned metadata is NOT excluded."""
         from fused_memory.models.scope import Scope
 
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm-real-1',
@@ -7437,7 +6126,7 @@ class TestSearchMem0RrfFields:
         from fused_memory.models.scope import Scope
         from fused_memory.services.memory_service import RRF_K
 
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm-1', 'memory': 'Postgres for persistence', 'score': 0.79,
@@ -7479,7 +6168,7 @@ class TestSearchMem0RrfFields:
         """category/planned and other backend keys coexist with the two new keys."""
         from fused_memory.models.scope import Scope
 
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm-p', 'memory': 'PRD: planned thing', 'score': 0.88,
@@ -7516,7 +6205,7 @@ class TestSearchMem0RrfFields:
 
         meta_1 = {'category': 'observations_and_summaries'}
         meta_2 = {'category': 'observations_and_summaries'}
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {'id': 'm-a', 'memory': 'A', 'score': 0.9, 'metadata': meta_1},
                 {'id': 'm-b', 'memory': 'B', 'score': 0.8, 'metadata': meta_2},
@@ -7544,7 +6233,7 @@ class TestSearchMem0RrfFields:
         from fused_memory.models.scope import Scope
         from fused_memory.services.memory_service import RRF_K
 
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {'id': 'm-noscore', 'memory': 'No score field', 'metadata': {}},
             ]
@@ -7567,7 +6256,7 @@ class TestSearchMem0CreatedAt:
         """When mem0.search returns a result with top-level created_at, MemoryResult.created_at is set."""
         from fused_memory.models.scope import Scope
 
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm1',
@@ -7592,7 +6281,7 @@ class TestSearchMem0CreatedAt:
         """When mem0.search returns a result without created_at, MemoryResult.created_at is None."""
         from fused_memory.models.scope import Scope
 
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': 'm2',
@@ -7711,7 +6400,7 @@ class TestSearchGraphitiInvalidatedFiltering:
         from fused_memory.models.scope import Scope
 
         dt_invalid = datetime(2024, 9, 1, 10, 0, 0, tzinfo=UTC)
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Service B deprecated',
                 uuid='edge-invalidated-1',
@@ -7736,7 +6425,7 @@ class TestSearchGraphitiInvalidatedFiltering:
         from fused_memory.models.scope import Scope
 
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Service A is healthy',
                 uuid='edge-valid-1',
@@ -7763,7 +6452,7 @@ class TestSearchGraphitiInvalidatedFiltering:
 
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         dt_invalid = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(fact='Current fact A', uuid='edge-valid-a', valid_at=dt_valid, invalid_at=None),
             MockEdge(fact='Superseded fact B', uuid='edge-invalid-b', valid_at=dt_valid, invalid_at=dt_invalid),
             MockEdge(fact='Current fact C', uuid='edge-valid-c', valid_at=dt_valid, invalid_at=None),
@@ -7788,13 +6477,13 @@ class TestSearchGraphitiInvalidatedFiltering:
         """_search_graphiti calls graphiti.search with num_results=int(limit*1.5)+1."""
         from fused_memory.models.scope import Scope
 
-        service.graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
 
         scope = Scope(project_id='test')
         await service._search_graphiti('query', scope, limit=10)
 
-        service.graphiti.search.assert_called_once()
-        call_kwargs = service.graphiti.search.call_args
+        injected_backends(service).graphiti.search.assert_called_once()
+        call_kwargs = injected_backends(service).graphiti.search.call_args
         actual_num_results = call_kwargs.kwargs.get('num_results', call_kwargs.args[2] if len(call_kwargs.args) > 2 else None)
         expected_num_results = int(10 * 1.5) + 1  # = 16
         assert actual_num_results == expected_num_results, (
@@ -7816,7 +6505,7 @@ class TestSearchGraphitiInvalidatedFiltering:
             MockEdge(fact=f'Fact {n}', uuid=f'edge-valid-{n}', valid_at=dt_valid, invalid_at=None)
             for n in range(15)
         ]
-        service.graphiti.search = AsyncMock(return_value=edges)
+        injected_backends(service).graphiti.search = AsyncMock(return_value=edges)
 
         scope = Scope(project_id='test')
         results = await service._search_graphiti('fact', scope, limit=10)
@@ -7848,7 +6537,7 @@ class TestSearchGraphitiInvalidatedFiltering:
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         dt_invalid = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
 
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(fact='Fact at pos 0', uuid='pos-0', valid_at=dt_valid, invalid_at=None),        # survivor -> rank 1
             MockEdge(fact='Superseded at pos 1', uuid='pos-1', valid_at=dt_valid, invalid_at=dt_invalid),  # filtered
             MockEdge(fact='Fact at pos 2', uuid='pos-2', valid_at=dt_valid, invalid_at=None),        # survivor -> rank 2
@@ -7912,7 +6601,7 @@ class TestSearchGraphitiInvalidatedFiltering:
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
         dt_retired = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
 
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Current fact',
                 uuid='edge-active',
@@ -7986,14 +6675,14 @@ class TestSearchRrfMerge:
         from _fm_helpers import MockEdge
 
         dt_valid = datetime(2024, 1, 1, 0, 0, 0, tzinfo=UTC)
-        service.graphiti.search = AsyncMock(return_value=[
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact=f'Graphiti fact {n}', uuid=f'g-{n}',
                 valid_at=dt_valid, invalid_at=None,
             )
             for n in range(1, graphiti_edges + 1)
         ])
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {
                     'id': f'm-{n}',
@@ -8132,7 +6821,7 @@ class TestSearchRrfMerge:
         """Regression guard: per-store error absorption is unchanged by the new sort."""
         service.router.route = AsyncMock(return_value=self._route(SourceStore.graphiti))
         self._seed_both_stores(service)
-        service.graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('falkor down'))
 
         merged = await service.search('anything', project_id='test', limit=5)
 
@@ -8149,8 +6838,8 @@ class TestGetStatusScoping:
     @pytest.mark.asyncio
     async def test_get_status_with_project_id_passes_group_id_to_queue(self, service):
         """get_status(project_id='dark_factory') passes group_id='dark_factory'."""
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.list_graphs = AsyncMock(return_value=[])
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
 
         await service.get_status(project_id='dark_factory')
 
@@ -8159,8 +6848,8 @@ class TestGetStatusScoping:
     @pytest.mark.asyncio
     async def test_get_status_without_project_id_passes_no_group_filter(self, service):
         """get_status() with no project_id passes group_id=None (unscoped)."""
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.list_graphs = AsyncMock(return_value=[])
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
 
         await service.get_status()
 
@@ -8173,8 +6862,8 @@ class TestGetStatusScoping:
     @pytest.mark.asyncio
     async def test_get_status_returns_queue_section_unchanged_shape(self, service):
         """The queue section returned by get_status equals get_stats mock output."""
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.list_graphs = AsyncMock(return_value=[])
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
 
         fixed_stats = {'counts': {'pending': 2, 'dead': 1}, 'oldest_pending_age_seconds': 5.0}
         service.durable_queue.get_stats = AsyncMock(return_value=fixed_stats)
@@ -8192,8 +6881,8 @@ class TestGetStatusPlanRoute:
 
     @pytest.mark.asyncio
     async def test_a_queue_that_cannot_be_counted_costs_only_the_parked_count(self, service):
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.list_graphs = AsyncMock(return_value=[])
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
         service.durable_queue.get_stats = AsyncMock(side_effect=RuntimeError('queue db is locked'))
         capped_since = datetime(2026, 11, 24, 12, tzinfo=UTC)
         service.plan_route.state = MagicMock(return_value=PlanRouteSnapshot(
@@ -8216,12 +6905,12 @@ class TestGetStatusSurfacesFalkorServerSettings:
 
     @pytest.mark.asyncio
     async def test_a_reset_timeout_is_visible_in_get_status(self, service):
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.list_graphs = AsyncMock(return_value=[])
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
         reset = FalkorServerSettings(
             expected_graph_timeout_ms=30000, graph_timeout_ms=1000, appendonly='no',
         )
-        service.graphiti.read_server_settings = AsyncMock(return_value=reset)
+        injected_backends(service).graphiti.read_server_settings = AsyncMock(return_value=reset)
 
         result = await service.get_status()
 
@@ -8230,8 +6919,8 @@ class TestGetStatusSurfacesFalkorServerSettings:
 
     @pytest.mark.asyncio
     async def test_server_settings_are_reported_even_when_graph_listing_fails(self, service):
-        service.graphiti.list_graphs = AsyncMock(side_effect=ConnectionError('down'))
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.list_graphs = AsyncMock(side_effect=ConnectionError('down'))
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
 
         result = await service.get_status()
 
@@ -8270,8 +6959,8 @@ class TestGetStatusSurfacesDeadByOperation:
         await queue.initialize()
         await queue.start()
         service.durable_queue = queue
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.list_graphs = AsyncMock(return_value=[])
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
 
         try:
             await queue.enqueue(
@@ -8296,1372 +6985,6 @@ class TestGetStatusSurfacesDeadByOperation:
             )
         finally:
             await queue.close()
-
-
-# ---------------------------------------------------------------------------
-# Step 9: TRACK B.2 restore hook RED tests
-# ---------------------------------------------------------------------------
-
-class TestRestoreSupersededDependencyEdges:
-    """_restore_superseded_dependency_edges must clear false dependency invalidations."""
-
-    def _make_mock_edge(self, *, uuid, fact, invalid_at=None):
-        edge = MagicMock()
-        edge.uuid = uuid
-        edge.fact = fact
-        edge.invalid_at = invalid_at
-        return edge
-
-    @pytest.mark.asyncio
-    async def test_restores_only_invalidated_dependency_edges(self, service):
-        """Only edges that are (a) invalidated AND (b) dependency facts are restored."""
-        from datetime import UTC, datetime
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        edge_a = self._make_mock_edge(
-            uuid='a', fact='Task 562 depends on Task 557', invalid_at=ts,
-        )
-        edge_b = self._make_mock_edge(
-            uuid='b', fact='Task 562 reached status done', invalid_at=ts,
-        )
-        edge_c = self._make_mock_edge(
-            uuid='c', fact='Task 563 depends on Task 558', invalid_at=None,
-        )
-
-        result = MagicMock()
-        result.edges = [edge_a, edge_b, edge_c]
-
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'a', 'fact': 'Task 562 depends on Task 557', 'refreshed_nodes': []}
-        )
-
-        count = await service._restore_superseded_dependency_edges(result, group_id='proj')
-        assert count == 1, f'Expected 1 restored edge, got {count}'
-        service.graphiti.update_edge.assert_called_once_with(
-            'a', group_id='proj', clear_invalid_at=True
-        )
-
-    @pytest.mark.asyncio
-    async def test_returns_zero_for_none_result(self, service):
-        """Returns 0 and makes no calls when result is None."""
-        service.graphiti.update_edge = AsyncMock()
-        count = await service._restore_superseded_dependency_edges(None, group_id='proj')
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_returns_zero_for_empty_edges(self, service):
-        """Returns 0 and makes no calls when result.edges is empty."""
-        result = MagicMock()
-        result.edges = []
-        service.graphiti.update_edge = AsyncMock()
-        count = await service._restore_superseded_dependency_edges(result, group_id='proj')
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# Task 2111 step-1: _restore_falsely_superseded_sibling_edges RED tests
-# ---------------------------------------------------------------------------
-
-class TestRestoreFalselySupersededSiblingEdges:
-    """_restore_falsely_superseded_sibling_edges must clear invalid_at for any
-    invalidated edge whose (source, target) node-pair is NOT restated by a
-    surviving valid edge in the same add_episode result — and must leave
-    same-node-pair invalidations (possible legitimate contradictions) alone.
-    """
-
-    @pytest.mark.asyncio
-    async def test_restores_invalidated_edges_on_different_node_pairs(self, service):
-        """Repro: a new valid edge on (E1,E2) plus two invalidated sibling
-        edges on DIFFERENT node-pairs (E1,X) and (E2,Y) are both restored."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        new_valid = MockEdge(
-            fact='E1 relates to E2 somehow', uuid='new1',
-            source_node_uuid='E1', target_node_uuid='E2', invalid_at=None,
-        )
-        sibling_1 = MockEdge(
-            fact='E1 is part of the stdlib-M8.2 project', uuid='sib1',
-            source_node_uuid='E1', target_node_uuid='X', invalid_at=ts,
-        )
-        sibling_2 = MockEdge(
-            fact='E2 maps each geometry function to its geometry-arg positions',
-            uuid='sib2', source_node_uuid='E2', target_node_uuid='Y', invalid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [new_valid, sibling_1, sibling_2]
-
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'x', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._restore_falsely_superseded_sibling_edges(result, group_id='proj')
-
-        assert count == 2, f'Expected both siblings restored, got {count}'
-        restored_uuids = {c.args[0] for c in service.graphiti.update_edge.await_args_list}
-        assert restored_uuids == {'sib1', 'sib2'}
-        for c in service.graphiti.update_edge.await_args_list:
-            assert c.kwargs == {'group_id': 'proj', 'clear_invalid_at': True}
-
-    @pytest.mark.asyncio
-    async def test_does_not_restore_same_node_pair_invalidation(self, service):
-        """An invalidated edge whose node-pair IS restated by a surviving valid
-        edge is left untouched — it may be a legitimate contradiction the LLM
-        correctly resolved, and is left to the LLM's judgment."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        new_valid = MockEdge(
-            fact='E1 now relates differently to E2', uuid='new1',
-            source_node_uuid='E1', target_node_uuid='E2', invalid_at=None,
-        )
-        old_same_pair = MockEdge(
-            fact='E1 used to relate to E2', uuid='old1',
-            source_node_uuid='E1', target_node_uuid='E2', invalid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [new_valid, old_same_pair]
-
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._restore_falsely_superseded_sibling_edges(result, group_id='proj')
-
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_valid_edges_never_passed_to_update_edge(self, service):
-        """Edges that are already valid (invalid_at is None) are never
-        candidates for restoration, regardless of their node-pair."""
-        from _fm_helpers import MockEdge
-
-        valid_1 = MockEdge(
-            fact='valid fact 1', uuid='v1',
-            source_node_uuid='E1', target_node_uuid='E2', invalid_at=None,
-        )
-        valid_2 = MockEdge(
-            fact='valid fact 2', uuid='v2',
-            source_node_uuid='E3', target_node_uuid='E4', invalid_at=None,
-        )
-
-        result = MagicMock()
-        result.edges = [valid_1, valid_2]
-
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._restore_falsely_superseded_sibling_edges(result, group_id='proj')
-
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_returns_zero_for_none_result(self, service):
-        """Returns 0 and makes no calls when result is None."""
-        service.graphiti.update_edge = AsyncMock()
-        count = await service._restore_falsely_superseded_sibling_edges(None, group_id='proj')
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_returns_zero_for_empty_edges(self, service):
-        """Returns 0 and makes no calls when result.edges is empty."""
-        result = MagicMock()
-        result.edges = []
-        service.graphiti.update_edge = AsyncMock()
-        count = await service._restore_falsely_superseded_sibling_edges(result, group_id='proj')
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_honors_entity_edges_fallback_when_edges_empty(self, service):
-        """result.entity_edges is used when result.edges is absent/empty."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        new_valid = MockEdge(
-            fact='E1 relates to E2', uuid='new1',
-            source_node_uuid='E1', target_node_uuid='E2', invalid_at=None,
-        )
-        sibling = MockEdge(
-            fact='E1 is part of the stdlib-M8.2 project', uuid='sib1',
-            source_node_uuid='E1', target_node_uuid='X', invalid_at=ts,
-        )
-
-        result = MockAddEpisodeResult.__new__(MockAddEpisodeResult)
-        result.edges = []
-        result.entity_edges = [new_valid, sibling]
-
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'sib1', 'fact': 'sibling', 'refreshed_nodes': []}
-        )
-
-        count = await service._restore_falsely_superseded_sibling_edges(result, group_id='proj')
-
-        assert count == 1
-        service.graphiti.update_edge.assert_called_once_with(
-            'sib1', group_id='proj', clear_invalid_at=True
-        )
-
-    @pytest.mark.asyncio
-    async def test_does_not_restore_dependency_fact_edges(self, service):
-        """An invalidated dependency-fact edge is exclusively
-        _restore_superseded_dependency_edges's domain (it restores every
-        invalidated dependency edge unconditionally, regardless of
-        node-pair). This hook must not also restore it — even when its
-        node-pair is unrestated — or the two hooks would double-call
-        update_edge for the same edge."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        dep_edge = MockEdge(
-            fact='Task 562 depends on Task 557', uuid='dep-edge-1',
-            source_node_uuid='s1', target_node_uuid='t1', invalid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [dep_edge]
-
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._restore_falsely_superseded_sibling_edges(result, group_id='proj')
-
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# Task 2319 step-3: _invalidate_stale_superseded_ttl_edges hook RED tests
-# ---------------------------------------------------------------------------
-
-class TestInvalidateStaleSupersededTtlEdges:
-    """_invalidate_stale_superseded_ttl_edges is the mirror-image
-    (under-invalidation direction) counterpart of
-    _restore_falsely_superseded_sibling_edges (task 2111). When the current
-    episode writes a fresh, valid priority-override/TTL fact for an entity,
-    any OTHER currently-valid priority-override/TTL edge on that entity is a
-    stale, same-subject single-valued-scalar contradiction that Graphiti's
-    upstream LLM edge-resolver failed to invalidate. Unlike the sibling hook
-    (which scans only result.edges, since graphiti touches the edges it
-    falsely invalidates), this hook must re-query live graph state: the
-    pre-existing stale edge was NOT touched by this episode, so it is
-    generally absent from result.edges.
-    """
-
-    @pytest.mark.asyncio
-    async def test_invalidates_stale_ttl_edge_after_fresh_write(self, service):
-        """CORE repro: Task 2265's TTL is rewritten 10800 -> 86400. The fresh
-        edge is valid (invalid_at=None) in result.edges; the pre-existing
-        stale 10800 edge was never touched by this episode, so it is only
-        discoverable via a live get_valid_edges_for_node query on the
-        touched node."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task2265':
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-10800',
-                     'fact': 'Task 2265 has priority override TTL of 10800 seconds',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'stale-10800', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 1
-        queried_uuids = {
-            c.args[0] for c in service.graphiti.get_valid_edges_for_node.await_args_list
-        }
-        assert 'Task2265' in queried_uuids, (
-            f'expected the touched node to be queried, got {queried_uuids!r}'
-        )
-        service.graphiti.update_edge.assert_awaited_once_with(
-            'stale-10800', group_id='proj', invalid_at=ts,
-        )
-        invalidated_uuids = {c.args[0] for c in service.graphiti.update_edge.await_args_list}
-        assert 'fresh-86400' not in invalidated_uuids
-
-    @pytest.mark.asyncio
-    async def test_invalidates_multiple_stale_ttl_edges(self, service):
-        """Two pre-existing stale TTL edges (mirroring incident edges
-        b00b805f/70ec54b4) are BOTH invalidated."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task2265':
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-A',
-                     'fact': 'Task 2265 has priority override TTL of 10800 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-B',
-                     'fact': "Task 2265's priority-override TTL was updated to 3600 seconds",
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'x', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 2
-        invalidated_uuids = {c.args[0] for c in service.graphiti.update_edge.await_args_list}
-        assert invalidated_uuids == {'stale-A', 'stale-B'}
-
-    @pytest.mark.asyncio
-    async def test_leaves_non_ttl_override_edge_untouched(self, service):
-        """A non-TTL override edge (e.g. boost_tier) on the same node is a
-        distinct, legitimately-coexisting predicate — it must never be
-        invalidated alongside the TTL fact."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task2265':
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                    {'uuid': 'boost-1',
-                     'fact': 'Task 2265 priority override boost_tier set to high',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_no_fresh_ttl_edge_is_scoped_noop(self, service):
-        """When this episode did not write a fresh priority-override/TTL
-        fact, the hook must not query the graph at all — a cheap, surgical
-        no-op that never scans unrelated writes."""
-        from _fm_helpers import MockEdge
-
-        unrelated = MockEdge(
-            fact='Task 2265 reached status done', uuid='status-1',
-            source_node_uuid='Task2265', target_node_uuid='done', invalid_at=None,
-        )
-
-        result = MagicMock()
-        result.edges = [unrelated]
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock()
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 0
-        service.graphiti.get_valid_edges_for_node.assert_not_called()
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_returns_zero_for_none_result(self, service):
-        """Returns 0 and makes no calls when result is None."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock()
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._invalidate_stale_superseded_ttl_edges(None, group_id='proj')
-
-        assert count == 0
-        service.graphiti.get_valid_edges_for_node.assert_not_called()
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_returns_zero_for_empty_edges(self, service):
-        """Returns 0 and makes no calls when result.edges is empty."""
-        result = MagicMock()
-        result.edges = []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock()
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 0
-        service.graphiti.get_valid_edges_for_node.assert_not_called()
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_honors_entity_edges_fallback_when_edges_empty(self, service):
-        """result.entity_edges is used when result.edges is absent/empty."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MockAddEpisodeResult.__new__(MockAddEpisodeResult)
-        result.edges = []
-        result.entity_edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task2265':
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-10800',
-                     'fact': 'Task 2265 has priority override TTL of 10800 seconds',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'stale-10800', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 1
-        service.graphiti.update_edge.assert_awaited_once_with(
-            'stale-10800', group_id='proj', invalid_at=ts,
-        )
-
-    @pytest.mark.asyncio
-    async def test_idempotent_when_only_fresh_edge_survives(self, service):
-        """A re-run after invalidation finds only the single fresh valid
-        edge on the touched node, and no-ops."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task2265':
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_only_subject_source_node_is_queried_never_target(self, service):
-        """SUBJECT-SCOPED: the hook queries ONLY the subject/source node of a
-        fresh priority-override/TTL edge, never the object/target node. The
-        target of a TTL fact is a generic shared value/concept node ('TTL')
-        and an undirected query on it would leak into other subjects' edges
-        (see test_does_not_invalidate_other_subject_ttl_edge)."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task2265':
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-10800',
-                     'fact': 'Task 2265 has priority override TTL of 10800 seconds',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'stale-10800', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        # Only the subject/source node was queried — the target 'TTL' node was
-        # NOT (undirected query on it would leak across subjects).
-        queried_uuids = {
-            c.args[0] for c in service.graphiti.get_valid_edges_for_node.await_args_list
-        }
-        assert queried_uuids == {'Task2265'}, (
-            f'expected only the subject node to be queried, got {queried_uuids!r}'
-        )
-        assert count == 1
-        service.graphiti.update_edge.assert_awaited_once_with(
-            'stale-10800', group_id='proj', invalid_at=ts,
-        )
-
-    @pytest.mark.asyncio
-    async def test_does_not_invalidate_other_subject_ttl_edge(self, service):
-        """CROSS-ENTITY GUARD: a valid priority-override/TTL edge belonging to
-        a DIFFERENT subject must never be invalidated, even though it shares
-        the generic 'TTL' target node with the fresh edge. Because the hook
-        queries only the subject/source node (Task2265), the other subject's
-        edge (returned only by the shared 'TTL' target) is never seen. The
-        genuine same-subject stale edge is still invalidated.
-
-        This test FAILS against the prior both-endpoints implementation (which
-        queried 'TTL' and invalidated the other subject's edge) and PASSES
-        against the subject-scoped fix."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task2265':
-                # Subject query: the fresh edge + the genuine same-subject stale edge.
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-10800',
-                     'fact': 'Task 2265 has priority override TTL of 10800 seconds',
-                     'name': ''},
-                ]
-            if node_uuid == 'TTL':
-                # Undirected query on the SHARED target node also surfaces a
-                # DIFFERENT subject's valid, current TTL edge. The old
-                # both-endpoints impl would query this and destroy it.
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                    {'uuid': 'other-task-ttl',
-                     'fact': 'Task 999 has priority override TTL of 3600 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-10800',
-                     'fact': 'Task 2265 has priority override TTL of 10800 seconds',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'stale-10800', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        invalidated_uuids = {c.args[0] for c in service.graphiti.update_edge.await_args_list}
-        # The other subject's valid edge is NEVER invalidated (no cross-entity leak).
-        assert 'other-task-ttl' not in invalidated_uuids, (
-            'cross-entity over-invalidation: a different subject has had its '
-            f'valid TTL edge invalidated; invalidated={invalidated_uuids!r}'
-        )
-        # The genuine same-subject stale edge IS still invalidated.
-        assert invalidated_uuids == {'stale-10800'}
-        assert count == 1
-
-    @pytest.mark.asyncio
-    async def test_dedups_edge_reachable_from_two_subject_nodes(self, service):
-        """A stale edge spanning TWO distinct subject nodes that this episode
-        both wrote fresh facts for is returned by each subject's undirected
-        query, but invalidated only ONCE via the processed-uuid dedup."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_a = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-a',
-            source_node_uuid='NodeA', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-        fresh_b = MockEdge(
-            fact='Task 2266 priority override TTL updated to 86400 seconds',
-            uuid='fresh-b',
-            source_node_uuid='NodeB', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_a, fresh_b]
-
-        # A stale edge whose endpoints are BOTH queried subject nodes — an
-        # undirected per-node query returns it under either endpoint.
-        shared_stale = {
-            'uuid': 'stale-shared',
-            'fact': 'Task 2265 has priority override TTL of 10800 seconds',
-            'name': '',
-        }
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid in ('NodeA', 'NodeB'):
-                return [dict(shared_stale)]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'stale-shared', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert service.graphiti.get_valid_edges_for_node.await_count == 2
-        assert count == 1
-        service.graphiti.update_edge.assert_awaited_once_with(
-            'stale-shared', group_id='proj', invalid_at=ts,
-        )
-
-    @pytest.mark.asyncio
-    async def test_per_subject_supersession_stamp(self, service):
-        """Two DIFFERENT subjects get fresh TTL facts in the SAME episode at
-        DIFFERENT valid_at times (Subject A at t1, Subject B at t2 > t1).
-        Each subject's stale edge must be stamped with THAT subject's own
-        valid_at, not a global max across every subject touched by the
-        episode — else Subject A's stale edge would be stamped invalid_at=t2
-        instead of t1, leaving a t1..t2 window where both A's fresh edge
-        (valid from t1) and A's stale edge (valid until t2) are
-        simultaneously live — reopening the same-subject overlap this hook
-        exists to close."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        t1 = datetime(2026, 1, 1, tzinfo=UTC)
-        t2 = datetime(2026, 6, 1, tzinfo=UTC)
-        assert t1 < t2
-
-        fresh_a = MockEdge(
-            fact='Task A priority override TTL updated to 86400 seconds',
-            uuid='fresh-a',
-            source_node_uuid='TaskA', target_node_uuid='TTL',
-            invalid_at=None, valid_at=t1,
-        )
-        fresh_b = MockEdge(
-            fact='Task B priority override TTL updated to 86400 seconds',
-            uuid='fresh-b',
-            source_node_uuid='TaskB', target_node_uuid='TTL',
-            invalid_at=None, valid_at=t2,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_a, fresh_b]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'TaskA':
-                return [
-                    {'uuid': 'fresh-a', 'fact': fresh_a.fact, 'name': ''},
-                    {'uuid': 'stale-a',
-                     'fact': 'Task A has priority override TTL of 10800 seconds',
-                     'name': ''},
-                ]
-            if node_uuid == 'TaskB':
-                return [
-                    {'uuid': 'fresh-b', 'fact': fresh_b.fact, 'name': ''},
-                    {'uuid': 'stale-b',
-                     'fact': 'Task B has priority override TTL of 3600 seconds',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'x', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 2
-        stamps_by_uuid = {
-            c.args[0]: c.kwargs['invalid_at']
-            for c in service.graphiti.update_edge.await_args_list
-        }
-        assert stamps_by_uuid == {'stale-a': t1, 'stale-b': t2}, (
-            "each subject's stale edge must be stamped with THAT subject's "
-            f'own valid_at, not a global max across subjects; got {stamps_by_uuid!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_best_effort_continues_after_update_edge_failure(self, service):
-        """A transient update_edge failure for one stale edge must not stop
-        processing of the next stale edge, and must not raise — the episode
-        write has already committed."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 2265 priority override TTL updated to 86400 seconds',
-            uuid='fresh-86400',
-            source_node_uuid='Task2265', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task2265':
-                return [
-                    {'uuid': 'fresh-86400',
-                     'fact': 'Task 2265 priority override TTL updated to 86400 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-A',
-                     'fact': 'Task 2265 has priority override TTL of 10800 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-B',
-                     'fact': "Task 2265's priority-override TTL was updated to 3600 seconds",
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            side_effect=[
-                Exception('boom'),
-                {'uuid': 'stale-B', 'fact': 'y', 'refreshed_nodes': []},
-            ]
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 1
-        assert service.graphiti.update_edge.await_count == 2
-
-    # -- Task 2351: reserve_now-shaped priority-override facts ------------
-
-    @pytest.mark.asyncio
-    async def test_invalidates_stale_reserve_now_edge_after_fresh_write(self, service):
-        """Same-subject repro for the reserve_now scalar (task 2351): a
-        fresh reserve_now=false write leaves a pre-existing stale
-        reserve_now=true edge on the SAME subject un-invalidated by
-        Graphiti's upstream resolver; the guard must invalidate it."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 3001 priority override reserve_now set to false',
-            uuid='fresh-reserve-false',
-            source_node_uuid='Task3001', target_node_uuid='reserve_now',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task3001':
-                return [
-                    {'uuid': 'fresh-reserve-false',
-                     'fact': 'Task 3001 priority override reserve_now set to false',
-                     'name': ''},
-                    {'uuid': 'stale-reserve-true',
-                     'fact': 'Task 3001 has priority override reserve_now enabled',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'stale-reserve-true', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 1
-        service.graphiti.update_edge.assert_awaited_once_with(
-            'stale-reserve-true', group_id='proj', invalid_at=ts,
-        )
-
-    @pytest.mark.asyncio
-    async def test_does_not_invalidate_other_subject_reserve_now_edge(self, service):
-        """CROSS-ENTITY GUARD for reserve_now: a valid priority-override
-        reserve_now edge belonging to a DIFFERENT subject must never be
-        invalidated, even though it shares the generic 'reserve_now' target
-        node with the fresh edge. Because the hook queries only the
-        subject/source node (Task3001), the other subject's edge (reachable
-        only via the shared target node) is never seen."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 3001 priority override reserve_now set to false',
-            uuid='fresh-reserve-false',
-            source_node_uuid='Task3001', target_node_uuid='reserve_now',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task3001':
-                return [
-                    {'uuid': 'fresh-reserve-false',
-                     'fact': 'Task 3001 priority override reserve_now set to false',
-                     'name': ''},
-                    {'uuid': 'stale-reserve-true',
-                     'fact': 'Task 3001 has priority override reserve_now enabled',
-                     'name': ''},
-                ]
-            if node_uuid == 'reserve_now':
-                # Undirected query on the SHARED target node also surfaces a
-                # DIFFERENT subject's valid, current reserve_now edge.
-                return [
-                    {'uuid': 'fresh-reserve-false',
-                     'fact': 'Task 3001 priority override reserve_now set to false',
-                     'name': ''},
-                    {'uuid': 'other-task-reserve-now',
-                     'fact': 'Task 3002 has priority override reserve_now enabled',
-                     'name': ''},
-                    {'uuid': 'stale-reserve-true',
-                     'fact': 'Task 3001 has priority override reserve_now enabled',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'stale-reserve-true', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        invalidated_uuids = {c.args[0] for c in service.graphiti.update_edge.await_args_list}
-        assert 'other-task-reserve-now' not in invalidated_uuids, (
-            'cross-entity over-invalidation: a different subject has had its '
-            f'valid reserve_now edge invalidated; invalidated={invalidated_uuids!r}'
-        )
-        assert invalidated_uuids == {'stale-reserve-true'}
-        assert count == 1
-
-    @pytest.mark.asyncio
-    async def test_leaves_non_reserve_now_override_edge_untouched(self, service):
-        """A non-reserve_now override edge (e.g. boost_tier) on the same
-        subject is a distinct, legitimately-coexisting predicate — it must
-        never be invalidated alongside a fresh reserve_now fact."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 3001 priority override reserve_now set to false',
-            uuid='fresh-reserve-false',
-            source_node_uuid='Task3001', target_node_uuid='reserve_now',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task3001':
-                return [
-                    {'uuid': 'fresh-reserve-false',
-                     'fact': 'Task 3001 priority override reserve_now set to false',
-                     'name': ''},
-                    {'uuid': 'boost-1',
-                     'fact': 'Task 3001 priority override boost_tier set to high',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 0
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_fresh_reserve_now_does_not_invalidate_valid_ttl_edge(self, service):
-        """CROSS-PREDICATE GUARD (esc-2351-1): a fresh reserve_now write on a
-        subject that ALSO has a still-valid priority-override TTL edge must
-        NOT invalidate that TTL edge. TTL and reserve_now are distinct,
-        legitimately-coexisting single-valued scalars; a reserve_now write
-        does not contradict a TTL value. The union scalar matcher would have
-        collapsed them and wrongly invalidated the valid TTL edge."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 3001 priority override reserve_now set to false',
-            uuid='fresh-reserve-false',
-            source_node_uuid='Task3001', target_node_uuid='reserve_now',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task3001':
-                return [
-                    {'uuid': 'fresh-reserve-false',
-                     'fact': 'Task 3001 priority override reserve_now set to false',
-                     'name': ''},
-                    # A DISTINCT, still-valid TTL scalar on the same subject.
-                    {'uuid': 'valid-ttl-edge',
-                     'fact': 'Task 3001 priority override TTL of 600 seconds',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 0, (
-            'cross-predicate over-invalidation: a fresh reserve_now write '
-            'invalidated a still-valid TTL override edge on the same subject'
-        )
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_fresh_ttl_does_not_invalidate_valid_reserve_now_edge(self, service):
-        """Symmetric CROSS-PREDICATE GUARD (esc-2351-1): a fresh TTL write on a
-        subject that ALSO has a still-valid reserve_now edge must NOT
-        invalidate that reserve_now edge."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_new = MockEdge(
-            fact='Task 3001 priority override TTL of 600 seconds',
-            uuid='fresh-ttl-edge',
-            source_node_uuid='Task3001', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_new]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task3001':
-                return [
-                    {'uuid': 'fresh-ttl-edge',
-                     'fact': 'Task 3001 priority override TTL of 600 seconds',
-                     'name': ''},
-                    # A DISTINCT, still-valid reserve_now scalar on the same subject.
-                    {'uuid': 'valid-reserve-now-edge',
-                     'fact': 'Task 3001 has priority override reserve_now enabled',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock()
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        assert count == 0, (
-            'cross-predicate over-invalidation: a fresh TTL write invalidated '
-            'a still-valid reserve_now override edge on the same subject'
-        )
-        service.graphiti.update_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_fresh_ttl_and_reserve_now_each_supersede_own_predicate(self, service):
-        """When an episode writes BOTH a fresh TTL and a fresh reserve_now
-        fact for the same subject, each fresh scalar supersedes only its own
-        stale same-predicate edge — the stale TTL and stale reserve_now edges
-        are BOTH invalidated, but neither fresh edge reaches across predicates."""
-        from datetime import UTC, datetime
-
-        from _fm_helpers import MockEdge
-
-        ts = datetime(2026, 1, 1, tzinfo=UTC)
-
-        fresh_ttl = MockEdge(
-            fact='Task 3001 priority override TTL of 600 seconds',
-            uuid='fresh-ttl-edge',
-            source_node_uuid='Task3001', target_node_uuid='TTL',
-            invalid_at=None, valid_at=ts,
-        )
-        fresh_reserve = MockEdge(
-            fact='Task 3001 priority override reserve_now set to false',
-            uuid='fresh-reserve-false',
-            source_node_uuid='Task3001', target_node_uuid='reserve_now',
-            invalid_at=None, valid_at=ts,
-        )
-
-        result = MagicMock()
-        result.edges = [fresh_ttl, fresh_reserve]
-
-        def _valid_edges(node_uuid, *, group_id):
-            if node_uuid == 'Task3001':
-                return [
-                    {'uuid': 'fresh-ttl-edge',
-                     'fact': 'Task 3001 priority override TTL of 600 seconds',
-                     'name': ''},
-                    {'uuid': 'fresh-reserve-false',
-                     'fact': 'Task 3001 priority override reserve_now set to false',
-                     'name': ''},
-                    {'uuid': 'stale-ttl-edge',
-                     'fact': 'Task 3001 priority override TTL of 30 seconds',
-                     'name': ''},
-                    {'uuid': 'stale-reserve-true',
-                     'fact': 'Task 3001 has priority override reserve_now enabled',
-                     'name': ''},
-                ]
-            return []
-
-        service.graphiti.get_valid_edges_for_node = AsyncMock(side_effect=_valid_edges)
-        service.graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'x', 'fact': 'y', 'refreshed_nodes': []}
-        )
-
-        count = await service._invalidate_stale_superseded_ttl_edges(result, group_id='proj')
-
-        invalidated_uuids = {c.args[0] for c in service.graphiti.update_edge.await_args_list}
-        assert invalidated_uuids == {'stale-ttl-edge', 'stale-reserve-true'}
-        assert count == 2
-
-
-# ---------------------------------------------------------------------------
-# Step 7: TRACK B.2 _is_dependency_fact helper RED tests
-# ---------------------------------------------------------------------------
-
-class TestIsDependencyFact:
-    """Module-level _is_dependency_fact helper matches 'depends on' regardless of case/spacing."""
-
-    def test_canonical_dependency_fact(self):
-        from fused_memory.services.memory_service import _is_dependency_fact
-        assert _is_dependency_fact('Task 562 depends on Task 557') is True
-
-    def test_depends_on_case_insensitive(self):
-        from fused_memory.services.memory_service import _is_dependency_fact
-        assert _is_dependency_fact('X  Depends On  Y') is True
-
-    def test_lowercase_depends_on(self):
-        from fused_memory.services.memory_service import _is_dependency_fact
-        assert _is_dependency_fact('module a depends on module b') is True
-
-    def test_non_dependency_status_fact(self):
-        from fused_memory.services.memory_service import _is_dependency_fact
-        assert _is_dependency_fact('Task 562 reached status done') is False
-
-    def test_non_dependency_owns_fact(self):
-        from fused_memory.services.memory_service import _is_dependency_fact
-        assert _is_dependency_fact('Task 562 owns module X') is False
-
-    def test_empty_string(self):
-        from fused_memory.services.memory_service import _is_dependency_fact
-        assert _is_dependency_fact('') is False
-
-    def test_none_value(self):
-        from fused_memory.services.memory_service import _is_dependency_fact
-        assert _is_dependency_fact(None) is False  # type: ignore[arg-type]
-
-
-# ---------------------------------------------------------------------------
-# Task 2319 step-1: _is_priority_override_ttl_fact helper RED tests
-# ---------------------------------------------------------------------------
-
-class TestIsPriorityOverrideTtlFact:
-    """Module-level _is_priority_override_ttl_fact helper: True only when a
-    fact expresses BOTH a priority-override phrase AND a TTL token — mirrors
-    _is_dependency_fact's shape (compiled regex + falsy-guarded bool helper).
-    Requiring both tokens keeps distinct override sub-attributes (e.g.
-    boost_tier, pinned) from being wrongly collapsed into the same
-    single-valued TTL predicate.
-    """
-
-    def test_canonical_priority_override_ttl_fact(self):
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact(
-            'Task 2265 has priority override TTL of 10800 seconds'
-        ) is True
-
-    def test_hyphenated_priority_override_ttl_fact(self):
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact(
-            "Task 2265's priority-override TTL was updated to 86400 seconds"
-        ) is True
-
-    def test_multi_space_separator_priority_override_ttl_fact(self):
-        """LLM-generated free text may insert extra whitespace (e.g. a
-        double space) between 'priority' and 'override' — the separator
-        must not require exactly one hyphen or one ASCII space, else the
-        stale edge would silently survive undetected."""
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact(
-            'Task 2265 has priority  override TTL of 10800 seconds'
-        ) is True
-
-    def test_case_insensitive(self):
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact(
-            'TASK 2265 PRIORITY OVERRIDE ttl OF 10800 SECONDS'
-        ) is True
-
-    def test_priority_override_without_ttl_is_false(self):
-        """A boost_tier/pinned override sub-attribute (no TTL token) is a
-        distinct, legitimately-coexisting predicate — must not collapse."""
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact(
-            'Task 2265 priority override boost_tier set to high'
-        ) is False
-
-    def test_bare_ttl_without_priority_override_is_false(self):
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact('idempotency TTL is 600 seconds') is False
-
-    def test_dependency_fact_is_false(self):
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact('Task 562 depends on Task 557') is False
-
-    def test_unrelated_fact_is_false(self):
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact('Task 562 reached status done') is False
-
-    def test_empty_string(self):
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact('') is False
-
-    def test_none_value(self):
-        from fused_memory.services.memory_service import _is_priority_override_ttl_fact
-        assert _is_priority_override_ttl_fact(None) is False  # type: ignore[arg-type]
-
-
-# ---------------------------------------------------------------------------
-# Task 2351: _is_priority_override_reserve_now_fact helper tests (follow-up
-# to task 2319 / esc-2319-8, sibling of TestIsPriorityOverrideTtlFact)
-# ---------------------------------------------------------------------------
-
-class TestIsPriorityOverrideReserveNowFact:
-    """Module-level _is_priority_override_reserve_now_fact helper: True only
-    when a fact expresses BOTH a priority-override phrase AND a reserve_now
-    token — mirrors _is_priority_override_ttl_fact's shape/rationale for the
-    reserve_now boolean scalar."""
-
-    def test_canonical_priority_override_reserve_now_fact(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact(
-            'Task 3001 has priority override reserve_now enabled'
-        ) is True
-
-    def test_hyphenated_priority_override_reserve_now_fact(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact(
-            "Task 3001's priority-override reserve-now was set to true"
-        ) is True
-
-    def test_spaced_reserve_now_fact(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact(
-            'Task 3001 priority override reserve now set to false'
-        ) is True
-
-    def test_case_insensitive(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact(
-            'TASK 3001 PRIORITY OVERRIDE RESERVE_NOW SET TO TRUE'
-        ) is True
-
-    def test_priority_override_without_reserve_now_is_false(self):
-        """A TTL/boost_tier override sub-attribute (no reserve_now token) is
-        a distinct, legitimately-coexisting predicate — must not collapse."""
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact(
-            'Task 3001 priority override boost_tier set to high'
-        ) is False
-
-    def test_bare_reserve_now_without_priority_override_is_false(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact(
-            'reserve_now is set to true'
-        ) is False
-
-    def test_dependency_fact_is_false(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact('Task 562 depends on Task 557') is False
-
-    def test_unrelated_fact_is_false(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact('Task 562 reached status done') is False
-
-    def test_empty_string(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact('') is False
-
-    def test_none_value(self):
-        from fused_memory.services.memory_service import (
-            _is_priority_override_reserve_now_fact,
-        )
-        assert _is_priority_override_reserve_now_fact(None) is False  # type: ignore[arg-type]
-
-
-class TestIsPriorityOverrideScalarFact:
-    """Module-level _is_priority_override_scalar_fact combinator: True when
-    either the TTL or reserve_now sibling matcher matches (task 2351)."""
-
-    def test_ttl_fact_matches(self):
-        from fused_memory.services.memory_service import _is_priority_override_scalar_fact
-        assert _is_priority_override_scalar_fact(
-            'Task 2265 has priority override TTL of 10800 seconds'
-        ) is True
-
-    def test_reserve_now_fact_matches(self):
-        from fused_memory.services.memory_service import _is_priority_override_scalar_fact
-        assert _is_priority_override_scalar_fact(
-            'Task 3001 has priority override reserve_now enabled'
-        ) is True
-
-    def test_other_override_sub_attribute_is_false(self):
-        from fused_memory.services.memory_service import _is_priority_override_scalar_fact
-        assert _is_priority_override_scalar_fact(
-            'Task 3001 priority override boost_tier set to high'
-        ) is False
-
-    def test_unrelated_fact_is_false(self):
-        from fused_memory.services.memory_service import _is_priority_override_scalar_fact
-        assert _is_priority_override_scalar_fact('Task 562 reached status done') is False
-
-    def test_none_value(self):
-        from fused_memory.services.memory_service import _is_priority_override_scalar_fact
-        assert _is_priority_override_scalar_fact(None) is False  # type: ignore[arg-type]
 
 
 class TestReconPoolAutoTag:
@@ -9968,7 +7291,7 @@ class TestReconPoolAutoTagInjection:
                 'run_id': 'r1',
             },
         )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['recon_pool'] == 'stage1_cycle_summary'
 
     @pytest.mark.asyncio
@@ -9983,7 +7306,7 @@ class TestReconPoolAutoTagInjection:
                 'run_id': 'r1',
             },
         )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['recon_pool'] == 'stage2_cycle_summary'
 
     @pytest.mark.asyncio
@@ -9995,7 +7318,7 @@ class TestReconPoolAutoTagInjection:
             project_id='test',
             metadata={'kind': 'note'},
         )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert 'recon_pool' not in call_kwargs['metadata']
 
     @pytest.mark.asyncio
@@ -10006,7 +7329,7 @@ class TestReconPoolAutoTagInjection:
             category='observations_and_summaries',
             project_id='test',
         )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert 'recon_pool' not in call_kwargs['metadata']
 
     @pytest.mark.asyncio
@@ -10022,7 +7345,7 @@ class TestReconPoolAutoTagInjection:
                 'recon_pool': 'WRONG',
             },
         )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['recon_pool'] == 'stage1_cycle_summary'
 
     @pytest.mark.asyncio
@@ -10038,7 +7361,7 @@ class TestReconPoolAutoTagInjection:
                 'recon_pool': 'caller_val',
             },
         )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['recon_pool'] == 'caller_val'
 
 
@@ -10192,7 +7515,7 @@ class TestNonCycleSummaryReconPoolStrip:
             agent_id='recon-stage-memory_consolidator',
             metadata={'kind': 'note', 'recon_pool': recon_pool},
         )
-        return service.mem0.add.call_args[1]['metadata']
+        return injected_backends(service).mem0.add.call_args[1]['metadata']
 
     @pytest.mark.asyncio
     async def test_add_memory_strips_pool_recon_pool_from_non_cycle_summary_kind(self, service):
@@ -10213,7 +7536,7 @@ class TestNonCycleSummaryReconPoolStrip:
                 'run_id': 'r1',
             },
         )
-        backend_meta = service.mem0.add.call_args[1]['metadata']
+        backend_meta = injected_backends(service).mem0.add.call_args[1]['metadata']
         assert 'recon_pool' not in backend_meta
         assert backend_meta['stage'] == 'task_knowledge_sync'
         assert backend_meta['run_id'] == 'r1'
@@ -10249,7 +7572,7 @@ class TestNonCycleSummaryReconPoolStrip:
     async def test_add_system_record_strips_recon_pool_from_non_cycle_summary(
         self, service, caplog,
     ):
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
         with caplog.at_level(logging.WARNING, logger=self._LOGGER):
             await service.add_system_record(
@@ -10261,8 +7584,8 @@ class TestNonCycleSummaryReconPoolStrip:
                 causation_id='c1',
             )
 
-        assert service.mem0.add_system_record.await_args is not None
-        backend_meta = service.mem0.add_system_record.await_args.kwargs['metadata']
+        assert injected_backends(service).mem0.add_system_record.await_args is not None
+        backend_meta = injected_backends(service).mem0.add_system_record.await_args.kwargs['metadata']
         assert 'recon_pool' not in backend_meta
         warning_records = self._scoped_warnings(caplog)
         assert len(warning_records) == 1
@@ -10287,7 +7610,7 @@ class TestNonCycleSummaryReconPoolStrip:
                 },
             )
 
-        backend_meta = service.mem0.add.call_args[1]['metadata']
+        backend_meta = injected_backends(service).mem0.add.call_args[1]['metadata']
         assert backend_meta['recon_pool'] == 'stage1_cycle_summary'
         assert self._scoped_warnings(caplog) == []
 
@@ -10326,7 +7649,7 @@ class TestCycleSummaryRunIdGuard:
                 causation_id='run-x',
             )
 
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['run_id'] == 'run-x'
         warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert warning_records == [], (
@@ -10351,7 +7674,7 @@ class TestCycleSummaryRunIdGuard:
                 causation_id='run-x',
             )
 
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['run_id'] == 'run-x'
         warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert warning_records == [], (
@@ -10404,7 +7727,7 @@ class TestCycleSummaryRunIdBackfillInjection:
                     '_causation_id': 'run-a',
                 },
             )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['run_id'] == 'run-a'
         warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert warning_records == [], (
@@ -10425,7 +7748,7 @@ class TestCycleSummaryRunIdBackfillInjection:
                 metadata={'kind': 'cycle_summary', 'stage': 'memory_consolidator'},
                 causation_id='run-b',
             )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['run_id'] == 'run-b'
         warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert warning_records == [], (
@@ -10447,7 +7770,7 @@ class TestCycleSummaryRunIdBackfillInjection:
                 },
                 causation_id='run-c',
             )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['run_id'] == 'run-c'
         warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert warning_records == [], (
@@ -10466,7 +7789,7 @@ class TestCycleSummaryRunIdBackfillInjection:
                 project_id='test',
                 metadata={'kind': 'cycle_summary', 'stage': 'memory_consolidator'},
             )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         run_id = call_kwargs['metadata'].get('run_id')
         assert not (isinstance(run_id, str) and run_id.strip()), (
             f'Expected no valid run_id when no causation source is available, '
@@ -10491,7 +7814,7 @@ class TestCycleSummaryRunIdBackfillInjection:
                 project_id='test',
                 metadata={'kind': 'cycle_summary', '_causation_id': 'run-z'},
             )
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['run_id'] == 'run-z'
         warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warning_records) == 1, (
@@ -10559,7 +7882,7 @@ class TestCycleSummaryRunIdBackfillToolsBoundary:
                 causation_id=causation_id,
             )
 
-        call_kwargs = service.mem0.add.call_args[1]
+        call_kwargs = injected_backends(service).mem0.add.call_args[1]
         assert call_kwargs['metadata']['run_id'] == causation_id, (
             'Documents the known gap: a causation_id synthesized by '
             '_extract_causation (no real relationship to any reconciliation '
@@ -10582,11 +7905,11 @@ class TestUpdateEdgeClearInvalidAt:
     @pytest.mark.asyncio
     async def test_clear_invalid_at_forwards_to_backend(self, service):
         """service.update_edge(clear_invalid_at=True) calls backend with clear_invalid_at=True."""
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
         )
         await service.update_edge(edge_uuid='e-1', project_id='proj', clear_invalid_at=True)
-        service.graphiti.update_edge.assert_called_once_with(
+        injected_backends(service).graphiti.update_edge.assert_called_once_with(
             'e-1', None, group_id='proj', invalid_at=None, clear_invalid_at=True,
         )
 
@@ -10598,29 +7921,29 @@ class TestUpdateEdgeClearInvalidAt:
         contract: the no-fact branch used to hardcode verified=True even
         though the clear itself was never confirmed to have persisted.
         """
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(return_value=('edge', 'fact'))
-        service.graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('edge', 'fact'))
+        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
         result = await service.update_edge(
             edge_uuid='e-1', project_id='proj', clear_invalid_at=True
         )
         assert result.get('verified') is True, (
             'clear-only update must be verified=True when invalid_at readback is None'
         )
-        service.graphiti.get_edge_invalid_at.assert_awaited_once_with(
+        injected_backends(service).graphiti.get_edge_invalid_at.assert_awaited_once_with(
             'e-1', group_id='proj'
         )
-        service.graphiti.get_edge_text.assert_not_awaited()
+        injected_backends(service).graphiti.get_edge_text.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_clear_only_verified_false_when_still_invalid(self, service):
         """get_edge_invalid_at returning a non-None value means the clear did not persist."""
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_invalid_at = AsyncMock(
+        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(
             return_value='2026-01-01T00:00:00+00:00'
         )
         result = await service.update_edge(
@@ -10633,11 +7956,11 @@ class TestUpdateEdgeClearInvalidAt:
     @pytest.mark.asyncio
     async def test_fact_plus_clear_verified_false_when_not_cleared(self, service):
         """fact readback matches but invalid_at readback is non-None → verified False (AND)."""
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
-        service.graphiti.get_edge_invalid_at = AsyncMock(
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
+        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(
             return_value='2026-01-01T00:00:00+00:00'
         )
         result = await service.update_edge(
@@ -10651,11 +7974,11 @@ class TestUpdateEdgeClearInvalidAt:
     @pytest.mark.asyncio
     async def test_fact_plus_clear_verified_true_when_both_ok(self, service):
         """fact readback matches AND invalid_at readback is None → verified True."""
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
-        service.graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
+        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
         result = await service.update_edge(
             edge_uuid='e-1', fact='new fact', project_id='proj', clear_invalid_at=True
         )
@@ -10668,11 +7991,11 @@ class TestUpdateEdgeClearInvalidAt:
         Exercises the AND logic from the 'fact fails' side: a successful
         clear must not paper over a failed fact-text verification.
         """
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale fact'))
-        service.graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale fact'))
+        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
         result = await service.update_edge(
             edge_uuid='e-1', fact='new fact', project_id='proj', clear_invalid_at=True
         )
@@ -10689,11 +8012,11 @@ class TestUpdateEdgeClearInvalidAt:
         result['verification_error'] outright, discarding the fact-mismatch
         diagnostic set by the block above it.
         """
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
         )
-        service.graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale fact'))
-        service.graphiti.get_edge_invalid_at = AsyncMock(side_effect=RuntimeError('boom'))
+        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale fact'))
+        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(side_effect=RuntimeError('boom'))
         result = await service.update_edge(
             edge_uuid='e-1', fact='new fact', project_id='proj', clear_invalid_at=True
         )
@@ -10707,7 +8030,7 @@ class TestUpdateEdgeClearInvalidAt:
     @pytest.mark.asyncio
     async def test_clear_invalid_at_alone_does_not_raise(self, service):
         """Guard must allow clear_invalid_at=True even when fact and invalid_at are None."""
-        service.graphiti.update_edge = AsyncMock(
+        injected_backends(service).graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'f', 'refreshed_nodes': []}
         )
         # Should NOT raise ValueError
@@ -10757,9 +8080,8 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         self, mock_config, make_backend, make_graph_mock
     ):
         """A [[None]] row (invalid_at IS NULL) must return None."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([[None]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_edge_invalid_at('edge-uuid-1', group_id='test')
         assert result is None
 
@@ -10768,10 +8090,9 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         self, mock_config, make_backend, make_graph_mock
     ):
         """A row carrying a stored invalid_at must be returned verbatim (no parsing)."""
-        backend = make_backend(mock_config)
         ts = '2026-06-01T00:00:00+00:00'
         graph = make_graph_mock([[ts]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.get_edge_invalid_at('edge-uuid-1', group_id='test')
         assert result == ts
 
@@ -10780,9 +8101,8 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         self, mock_config, make_backend, make_graph_mock
     ):
         """get_edge_invalid_at is a read — it must use ro_query and never call graph.query."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([[None]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_edge_invalid_at('edge-uuid-1', group_id='test')
         graph.ro_query.assert_awaited_once()
         graph.query.assert_not_awaited()
@@ -10794,9 +8114,8 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         """The Cypher matches RELATES_TO and returns e.invalid_at; uuid is passed as a param."""
         from _fm_helpers import extract_cypher, extract_params
 
-        backend = make_backend(mock_config)
         graph = make_graph_mock([[None]])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_edge_invalid_at('specific-edge-uuid', group_id='test')
         cypher = extract_cypher(graph.ro_query.call_args)
         params = extract_params(graph.ro_query.call_args)
@@ -10811,9 +8130,8 @@ class TestGraphitiBackendGetEdgeInvalidAt:
         """An empty result_set (no matching edge) must raise EdgeNotFoundError."""
         from graphiti_core.errors import EdgeNotFoundError
 
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(EdgeNotFoundError):
             await backend.get_edge_invalid_at('missing-edge-uuid', group_id='test')
 
@@ -10835,7 +8153,7 @@ class TestScanMemoryContent:
     async def test_delegates_to_scan_payload_text_with_scope(self, mock_config, build_memory_service):
         from fused_memory.models.scope import Scope
         svc = build_memory_service(mock_config, mem0=MagicMock())
-        svc.mem0.scan_payload_text = AsyncMock(
+        injected_backends(svc).mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 3, 'truncated': False}
         )
 
@@ -10847,8 +8165,8 @@ class TestScanMemoryContent:
             limit=500,
         )
 
-        svc.mem0.scan_payload_text.assert_awaited_once()
-        call = svc.mem0.scan_payload_text.call_args
+        injected_backends(svc).mem0.scan_payload_text.assert_awaited_once()
+        call = injected_backends(svc).mem0.scan_payload_text.call_args
         scope = call.kwargs.get('scope') or call.args[0]
         assert isinstance(scope, Scope)
         assert scope.project_id == 'dark_factory'
@@ -10866,7 +8184,7 @@ class TestScanMemoryContent:
             'truncated': False,
         }
         svc = build_memory_service(mock_config, mem0=MagicMock())
-        svc.mem0.scan_payload_text = AsyncMock(return_value=expected)
+        injected_backends(svc).mem0.scan_payload_text = AsyncMock(return_value=expected)
 
         assert await svc.scan_memory_content(project_id='dark_factory') == expected
 
@@ -10875,20 +8193,20 @@ class TestScanMemoryContent:
         """This is deterministic detection, not similarity ranking. Falling back
         to search would silently drop matches off the bottom of a top-N cut."""
         svc = build_memory_service(mock_config, mem0=MagicMock())
-        svc.mem0.scan_payload_text = AsyncMock(
+        injected_backends(svc).mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 0, 'truncated': False}
         )
-        svc.mem0.search = AsyncMock(return_value={'results': []})
+        injected_backends(svc).mem0.search = AsyncMock(return_value={'results': []})
 
         await svc.scan_memory_content(project_id='dark_factory')
 
-        svc.mem0.search.assert_not_called()
-        svc.mem0.scroll_by_metadata.assert_not_called()
+        injected_backends(svc).mem0.search.assert_not_called()
+        injected_backends(svc).mem0.scroll_by_metadata.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_does_not_mutate_the_callers_collections(self, mock_config, build_memory_service):
         svc = build_memory_service(mock_config, mem0=MagicMock())
-        svc.mem0.scan_payload_text = AsyncMock(
+        injected_backends(svc).mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 0, 'truncated': False}
         )
         needles = [self._CLOSE_CONTENT]
@@ -10900,27 +8218,27 @@ class TestScanMemoryContent:
 
         assert needles == [self._CLOSE_CONTENT]
         assert filters == {'category': 'procedural_knowledge'}
-        assert svc.mem0.scan_payload_text.call_args.kwargs['needles'] is not needles
-        assert svc.mem0.scan_payload_text.call_args.kwargs['filters'] is not filters
+        assert injected_backends(svc).mem0.scan_payload_text.call_args.kwargs['needles'] is not needles
+        assert injected_backends(svc).mem0.scan_payload_text.call_args.kwargs['filters'] is not filters
 
     @pytest.mark.asyncio
     async def test_none_needles_and_filters_pass_through_as_none(self, mock_config, build_memory_service):
         """Defaulting belongs to the backend, which reads the shared sentinels —
         the service must not invent a second default list."""
         svc = build_memory_service(mock_config, mem0=MagicMock())
-        svc.mem0.scan_payload_text = AsyncMock(
+        injected_backends(svc).mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 0, 'truncated': False}
         )
 
         await svc.scan_memory_content(project_id='dark_factory')
 
-        assert svc.mem0.scan_payload_text.call_args.kwargs['needles'] is None
-        assert svc.mem0.scan_payload_text.call_args.kwargs['filters'] is None
+        assert injected_backends(svc).mem0.scan_payload_text.call_args.kwargs['needles'] is None
+        assert injected_backends(svc).mem0.scan_payload_text.call_args.kwargs['filters'] is None
 
     @pytest.mark.asyncio
     async def test_timeout_propagates(self, mock_config, build_memory_service):
         svc = build_memory_service(mock_config, mem0=MagicMock())
-        svc.mem0.scan_payload_text = AsyncMock(side_effect=TimeoutError('too slow'))
+        injected_backends(svc).mem0.scan_payload_text = AsyncMock(side_effect=TimeoutError('too slow'))
 
         with pytest.raises(TimeoutError):
             await svc.scan_memory_content(project_id='dark_factory')
@@ -10938,14 +8256,14 @@ class TestScanMemoryContent:
         exists to eliminate.
         """
         svc = build_memory_service(mock_config, mem0=MagicMock())
-        svc.mem0.scan_payload_text = AsyncMock(
+        injected_backends(svc).mem0.scan_payload_text = AsyncMock(
             return_value={'matches': [], 'scanned': 0, 'truncated': False}
         )
         filters = {'task_id': 3083}
 
         await svc.scan_memory_content(project_id='dark_factory', filters=filters)
 
-        assert svc.mem0.scan_payload_text.call_args.kwargs['filters'] == {'task_id': '3083'}
+        assert injected_backends(svc).mem0.scan_payload_text.call_args.kwargs['filters'] == {'task_id': '3083'}
         # The normalization happens on the COPY, never the caller's dict.
         assert filters == {'task_id': 3083}
 
@@ -10964,7 +8282,7 @@ class TestGetMemoriesByMetadata:
                 'metadata': {'recon_pool': 'stage2_cycle_summary'},
             }
         ]
-        svc.mem0.scroll_by_metadata = AsyncMock(return_value=expected)
+        injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=expected)
 
         result = await svc.get_memories_by_metadata(
             project_id='dark_factory',
@@ -11190,7 +8508,7 @@ class TestMetadataReadsOnAbsentCollection:
         client = AsyncMock()
         client.scroll = AsyncMock(side_effect=exc)
         client.count = AsyncMock(side_effect=exc)
-        with patch.object(svc.mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
+        with patch.object(injected_backends(svc).mem0, '_get_async_qdrant', AsyncMock(return_value=client)):
             return await getattr(svc, read)(project_id=cls._PROJECT, filters=cls._FILTERS)
 
     @pytest.mark.asyncio
@@ -11231,8 +8549,8 @@ class TestGetStatusUptime:
     async def test_started_at_present_and_utc(self, service):
         """get_status() returns a top-level 'started_at' UTC ISO-format string."""
         from datetime import timedelta
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.list_graphs = AsyncMock(return_value=[])
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
 
         result = await service.get_status()
 
@@ -11253,8 +8571,11 @@ class TestGetStatusUptime:
         """get_status() returns 'uptime_seconds' as a non-decreasing int."""
         # Override the monotonic baseline so we control the delta precisely
         service._start_monotonic = 1000.0
-        service.graphiti.list_graphs = AsyncMock(return_value=[])
-        service.mem0.list_projects = AsyncMock(return_value=[])
+        # The store listing yields to the event loop, whose scheduler also reads
+        # time.monotonic; an empty inventory keeps the patched clock for uptime alone.
+        service.store_inventory = AsyncMock(return_value=StoreInventory(
+            graph_ids=(), graphiti_error=None, mem0_projects=(), mem0_error=None,
+        ))
 
         with patch('fused_memory.services.memory_service.time.monotonic',
                    side_effect=[1005.4, 1010.9]):
@@ -11297,7 +8618,7 @@ class TestSearchResultsDegradeMarker:
     @pytest.mark.asyncio
     async def test_store_raise_sets_degraded_true(self, service):
         """When mem0.search raises, results.degraded is True and 'mem0' in results.failed_stores."""
-        service.mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
+        injected_backends(service).mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
 
         results = await service.search(
             query='x', project_id='test', stores=['mem0']
@@ -11353,7 +8674,7 @@ class TestSearchJournalSuccessFlagOnDegrade:
         mock_journal.log_write_op = AsyncMock()
         service = service_with_journal(mock_journal)
 
-        service.mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
+        injected_backends(service).mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
 
         await service.search(
             query='x', project_id='test', stores=['mem0'],
@@ -11443,16 +8764,16 @@ class TestStoreFailureDiagnosticsHelper:
         """
         from fused_memory.services.memory_service import SearchResults
 
-        service.graphiti.search = AsyncMock(side_effect=RuntimeError('cypher boom'))
-        service.mem0.search = AsyncMock(return_value={
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('cypher boom'))
+        injected_backends(service).mem0.search = AsyncMock(return_value={
             'results': [
                 {'id': 'mem0-1', 'memory': 'some surviving fact', 'score': 0.8, 'metadata': {}},
             ],
         })
-        service.graphiti.list_graphs = AsyncMock(return_value=['reify'])
-        service.graphiti.node_count = AsyncMock(return_value=1)
-        service.mem0.list_projects = AsyncMock(return_value=[])
-        service.mem0.count = AsyncMock(return_value=0)
+        injected_backends(service).graphiti.list_graphs = AsyncMock(return_value=['reify'])
+        injected_backends(service).graphiti.node_count = AsyncMock(return_value=1)
+        injected_backends(service).mem0.list_projects = AsyncMock(return_value=[])
+        injected_backends(service).mem0.count = AsyncMock(return_value=0)
 
         res = await service.search(
             query='duplicate orchestrator Graphiti entity nodes', project_id='reify',
@@ -11492,7 +8813,7 @@ class TestStoreFailureDiagnosticsHelper:
 
         RED: _store_failure_diagnostics does not yet emit rate_limit_or_quota.
         """
-        service.graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
 
         res = await service.search(query='q', project_id='reify')
 
@@ -11525,7 +8846,7 @@ class TestStoreFailureDiagnosticsHelper:
         """Both are rate_limit_or_quota, but only exhausted credits name a
         billing source: it needs a human to pay, a 429 clears by itself
         (task 10922)."""
-        service.graphiti.search = AsyncMock(side_effect=make_error())
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=make_error())
 
         res = await service.search(query='q', project_id='reify')
 
@@ -11552,7 +8873,7 @@ class TestStoreFailureDiagnosticsHelper:
             await asyncio.sleep(5)
             return []
 
-        service.graphiti.search = AsyncMock(side_effect=_slow_graphiti_search)
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=_slow_graphiti_search)
 
         res = await service.search(query='slow shape', project_id='reify')
 
@@ -11579,7 +8900,7 @@ class TestStoreFailureDiagnosticsHelper:
         RED: the current warning's extra only has {'store', 'error'} (no
         error_type/query_len).
         """
-        service.graphiti.search = AsyncMock(side_effect=RuntimeError('cypher boom'))
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=RuntimeError('cypher boom'))
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
             await service.search(query='qshape', project_id='reify')
@@ -11612,8 +8933,8 @@ class TestStoreFailureDiagnosticsHelper:
             await asyncio.sleep(5)
             return []
 
-        service.graphiti.search = AsyncMock(side_effect=_slow_graphiti_search)
-        service.mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
+        injected_backends(service).graphiti.search = AsyncMock(side_effect=_slow_graphiti_search)
+        injected_backends(service).mem0.search = AsyncMock(side_effect=RuntimeError('mem0 boom'))
 
         res = await service.search(
             query='mixed shape', project_id='reify', stores=['graphiti', 'mem0'],
@@ -11690,7 +9011,7 @@ class TestGetMemoryMem0Fingerprint:
     @pytest.mark.asyncio
     async def test_reads_every_field_from_the_level_mem0_puts_it_at(self, service):
         """The fingerprint is fully populated — no field is structurally None."""
-        service.mem0.get = AsyncMock(return_value=self._mem0_record())
+        injected_backends(service).mem0.get = AsyncMock(return_value=self._mem0_record())
 
         result = await service.get_memory(self._UUID, 'mem0', 'dark_factory')
 
@@ -11715,7 +9036,7 @@ class TestGetMemoryMem0Fingerprint:
         ``rec['metadata']`` — the ``or {}`` is load-bearing, not defensive
         decoration.
         """
-        service.mem0.get = AsyncMock(return_value=self._mem0_record(metadata=None))
+        injected_backends(service).mem0.get = AsyncMock(return_value=self._mem0_record(metadata=None))
 
         result = await service.get_memory(self._UUID, 'mem0', 'dark_factory')
 
@@ -11734,7 +9055,7 @@ class TestGetMemoryMem0Fingerprint:
         """
         record = self._mem0_record()
         del record['agent_id']
-        service.mem0.get = AsyncMock(return_value=record)
+        injected_backends(service).mem0.get = AsyncMock(return_value=record)
 
         result = await service.get_memory(self._UUID, 'mem0', 'dark_factory')
 
@@ -11754,7 +9075,7 @@ class TestGetMemoryMem0Fingerprint:
         the only one this fingerprint touches — availability is not a reason to
         widen a downstream contract.
         """
-        service.mem0.get = AsyncMock(return_value=self._mem0_record())
+        injected_backends(service).mem0.get = AsyncMock(return_value=self._mem0_record())
 
         result = await service.get_memory(self._UUID, 'mem0', 'dark_factory')
 
@@ -11785,7 +9106,7 @@ class TestGetMemoryTimeoutNotCoercedToNotFound:
         from fused_memory.services.memory_service import MemoryNotFoundError
 
         uuid = '77a3f6bc-0000-0000-0000-000000000000'
-        service.mem0.get = AsyncMock(
+        injected_backends(service).mem0.get = AsyncMock(
             side_effect=TimeoutError('Mem0 get timed out after 5.0s')
         )
 
@@ -11816,7 +9137,7 @@ class TestReplayFromStoreTimeoutIsNotAZero:
 
     @pytest.mark.asyncio
     async def test_get_all_timeout_propagates_rather_than_returning_zero(self, service):
-        service.mem0.get_all = AsyncMock(
+        injected_backends(service).mem0.get_all = AsyncMock(
             side_effect=TimeoutError('Mem0 get_all timed out after 5.0s')
         )
 
@@ -11842,7 +9163,7 @@ class TestGetMemoryById:
         and get_point_by_id is called once with (memory_id, Scope(project_id=...))."""
         uuid = '77a3f6bc-0000-0000-0000-000000000000'
         payload = {'data': 'the content', 'category': 'observations_and_summaries', 'agent_id': 'x'}
-        service.mem0.get_point_by_id = AsyncMock(return_value=payload)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=payload)
 
         result = await service.get_memory_by_id(project_id='dark_factory', memory_id=uuid)
 
@@ -11850,8 +9171,8 @@ class TestGetMemoryById:
         # metadata must be the exact raw payload (nothing stripped/hidden)
         assert result['metadata'] is payload
 
-        service.mem0.get_point_by_id.assert_called_once()
-        call_args = service.mem0.get_point_by_id.call_args
+        injected_backends(service).mem0.get_point_by_id.assert_called_once()
+        call_args = injected_backends(service).mem0.get_point_by_id.call_args
         assert call_args.args[0] == uuid, f'expected memory_id positional, got {call_args!r}'
         scope = call_args.args[1]
         assert isinstance(scope, Scope)
@@ -11861,7 +9182,7 @@ class TestGetMemoryById:
     async def test_content_fallback_to_memory_key(self, service):
         """When the payload has no 'data' key, content falls back to 'memory'."""
         payload = {'memory': 'm', 'category': 'observations_and_summaries'}
-        service.mem0.get_point_by_id = AsyncMock(return_value=payload)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=payload)
 
         result = await service.get_memory_by_id(project_id='dark_factory', memory_id='u')
 
@@ -11874,7 +9195,7 @@ class TestGetMemoryById:
         """With neither 'data' nor 'memory', content falls back to the third and
         last key in the canonical ``fused_memory/utils/mem0_content_keys.py::MEM0_CONTENT_KEYS`` order ('content')."""
         payload = {'content': 'c', 'category': 'observations_and_summaries'}
-        service.mem0.get_point_by_id = AsyncMock(return_value=payload)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=payload)
 
         result = await service.get_memory_by_id(project_id='dark_factory', memory_id='u')
 
@@ -11892,7 +9213,7 @@ class TestGetMemoryById:
         not treat empty content as absence (that's what None / found:False is for).
         """
         payload = {'category': 'observations_and_summaries', 'agent_id': 'y'}
-        service.mem0.get_point_by_id = AsyncMock(return_value=payload)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=payload)
 
         result = await service.get_memory_by_id(project_id='dark_factory', memory_id='u')
 
@@ -11904,7 +9225,7 @@ class TestGetMemoryById:
     @pytest.mark.asyncio
     async def test_not_found_returns_none(self, service):
         """get_point_by_id → None (genuine miss) propagates as a None service result."""
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
 
         result = await service.get_memory_by_id(project_id='dark_factory', memory_id='missing')
 
@@ -11914,7 +9235,7 @@ class TestGetMemoryById:
     async def test_timeout_propagates(self, service):
         """A backend TimeoutError propagates (NOT swallowed into None) so the MCP
         boundary can surface it as an error rather than a genuine not-found."""
-        service.mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant retrieve timed out'))
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant retrieve timed out'))
 
         with pytest.raises(TimeoutError):
             await service.get_memory_by_id(project_id='dark_factory', memory_id='u')
@@ -12007,7 +9328,7 @@ class TestInPlaceTagAcceptanceSignal:
     MEMORY_ID = '9f2c1d40-0000-0000-0000-0000000000ac'
 
     @pytest.fixture
-    def tagged_service(self, service):
+    def tagged_service(self, mock_config, build_memory_service):
         """A real MemoryService whose mem0 backend is a stateful fake, holding
         one UNTAGGED record (no `topic` key)."""
         store = _FakePointStore(self.MEMORY_ID, {
@@ -12019,14 +9340,13 @@ class TestInPlaceTagAcceptanceSignal:
             'kind': 'observation',
             'src_project': 'dark_factory',
         })
-        service.mem0 = store
-        return service
+        return _mocked_service(mock_config, build_memory_service, mem0=store)
 
     @pytest.mark.asyncio
     async def test_one_tag_call_makes_the_record_deterministically_findable(
         self, tagged_service,
     ):
-        store = tagged_service.mem0
+        store = injected_backends(tagged_service).mem0
 
         # Not findable before — the premise, so a passing assertion below cannot
         # be an artefact of a fake that matches everything.
@@ -12253,10 +9573,10 @@ class TestGetMem0DeletionTombstone:
             return_value=_tombstone_row('{"deleter": "stage1_cycle_summary_trim"}')
         )
 
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
         assert await service.get_memory_by_id(project_id='dark_factory', memory_id='mem-victim') is None
 
-        service.mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant timed out'))
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(side_effect=TimeoutError('qdrant timed out'))
         with pytest.raises(TimeoutError):
             await service.get_memory_by_id(project_id='dark_factory', memory_id='mem-victim')
 
@@ -12284,8 +9604,8 @@ def _mm_set_canonical_incumbent(svc, incumbent_id, *, topic='some-topic', count=
     """
     record = {'id': incumbent_id, 'created_at': '2026-01-01T00:00:00Z',
               'metadata': {'topic': topic, 'canonical': True}}
-    svc.mem0.count_by_metadata = AsyncMock(return_value=count)
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[record])
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=count)
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=[record])
     return record
 
 
@@ -12375,14 +9695,14 @@ async def _mm_write(svc, entry_point, *, metadata, category='observations_and_su
         # and never reach the seam at all, one staging a ``TimeoutError`` would
         # die in the read leg, and every ``get_point_by_id.assert_awaited_once``
         # would be counting the existence check rather than the parent lookup.
-        staged = svc.mem0.get_point_by_id
+        staged = injected_backends(svc).mem0.get_point_by_id
 
         async def _routed(point_id, scope, *args, **kwargs):
             if point_id == _MM_UPDATE_POINT_ID:
                 return dict(_MM_UPDATE_PRE_IMAGE)
             return await staged(point_id, scope, *args, **kwargs)
 
-        svc.mem0.get_point_by_id = _routed
+        injected_backends(svc).mem0.get_point_by_id = _routed
         try:
             return await svc.update_memory(
                 memory_id=_MM_UPDATE_POINT_ID,
@@ -12392,8 +9712,8 @@ async def _mm_write(svc, entry_point, *, metadata, category='observations_and_su
                 causation_id='c1',
             )
         finally:
-            svc.mem0.get_point_by_id = staged
-    svc.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+            injected_backends(svc).mem0.get_point_by_id = staged
+    injected_backends(svc).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
     return await svc.add_system_record(
         content='some content',
         project_id=project_id,
@@ -12412,9 +9732,9 @@ def _mm_backend_mock(svc, entry_point):
     is what ``_mm_write`` above drives.
     """
     return {
-        'add_memory': svc.mem0.add,
-        'update_memory': svc.mem0.set_payload,
-        'add_system_record': svc.mem0.add_system_record,
+        'add_memory': injected_backends(svc).mem0.add,
+        'update_memory': injected_backends(svc).mem0.set_payload,
+        'add_system_record': injected_backends(svc).mem0.add_system_record,
     }[entry_point]
 
 
@@ -12658,7 +9978,7 @@ class TestMemoryMetadataValidationAtSeam:
             category='entities_and_relations',
             metadata={'topic': 'bad_slug'},
         )
-        service.mem0.add.assert_not_called()
+        injected_backends(service).mem0.add.assert_not_called()
         assert 'invalid_topic_slug' in _mm_census_codes(caplog)
 
     @pytest.mark.asyncio
@@ -12833,7 +10153,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
 
     @staticmethod
     def _stage(service, payload):
-        service.mem0.get_point_by_id = AsyncMock(return_value=dict(payload))
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=dict(payload))
 
     @pytest.mark.asyncio
     async def test_patching_an_unrelated_key_is_not_judged_on_the_pre_image(
@@ -12855,7 +10175,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
             metadata_patch={'x_note': 'hi'},
         )
 
-        service.mem0.set_payload.assert_awaited_once()
+        injected_backends(service).mem0.set_payload.assert_awaited_once()
         # Empty, not merely "no invalid_topic_slug": re-censusing a
         # pre-existing violation on every patch would inflate the census
         # stream the flip is measured from, and would trip false unknown-key
@@ -12877,10 +10197,10 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
             )
 
         assert 'invalid_topic_slug' in {v.code for v in excinfo.value.violations}
-        service.mem0.set_payload.assert_not_called()
-        service.mem0.overwrite_payload.assert_not_called()
-        service.mem0.delete_payload.assert_not_called()
-        service.mem0.update.assert_not_called()
+        injected_backends(service).mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.overwrite_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.update.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_violation_that_emerges_from_the_combination_is_rejected(
@@ -12908,7 +10228,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
             )
 
         assert 'canonical_without_topic' in {v.code for v in excinfo.value.violations}
-        service.mem0.delete_payload.assert_not_called()
+        injected_backends(service).mem0.delete_payload.assert_not_called()
 
     @staticmethod
     def _stage_with_parent(service, pre_image, lookups):
@@ -12924,7 +10244,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
             lookups.append(point_id)
             return dict(pre_image) if point_id == 'point-1' else None
 
-        service.mem0.get_point_by_id = _routed
+        injected_backends(service).mem0.get_point_by_id = _routed
 
     @pytest.mark.asyncio
     async def test_a_dead_pre_existing_parent_is_not_this_writes_problem(
@@ -12954,7 +10274,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
             metadata_patch={'x_note': 'hi'},
         )
 
-        service.mem0.set_payload.assert_awaited_once()
+        injected_backends(service).mem0.set_payload.assert_awaited_once()
         assert _mm_census_codes(caplog) == []
         # Exactly ONE read — the existence check. The parent was never probed,
         # which is also ε's contracted zero-extra-round-trips property holding
@@ -12986,7 +10306,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
 
         assert 'dead_parent_id' in {v.code for v in excinfo.value.violations}
         assert lookups == [self._POINT, other_parent]
-        service.mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.set_payload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_combined_content_and_patch_rejection_writes_nothing(
@@ -13016,7 +10336,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
             )
 
         assert 'invalid_topic_slug' in {v.code for v in excinfo.value.violations}
-        service.mem0.update.assert_not_called()
+        injected_backends(service).mem0.update.assert_not_called()
         journal.log_mem0_intent.assert_not_called()
         journal.log_write_op.assert_not_called()
 
@@ -13120,8 +10440,8 @@ class TestCanonicalUniquenessAtSeam:
 
         expected_filters = {'topic': self._TOPIC, 'canonical': True}
 
-        service.mem0.count_by_metadata.assert_awaited_once()
-        call = service.mem0.count_by_metadata.await_args
+        injected_backends(service).mem0.count_by_metadata.assert_awaited_once()
+        call = injected_backends(service).mem0.count_by_metadata.await_args
         filters = call.kwargs.get('filters', call.args[1] if len(call.args) > 1 else None)
         assert filters == expected_filters
         scope = call.kwargs.get('scope', call.args[0] if call.args else None)
@@ -13133,8 +10453,8 @@ class TestCanonicalUniquenessAtSeam:
         # one that dropped the limit would scroll the 1000-row default on
         # the failing path — both stay green against the stub, which
         # returns the same record no matter what it is asked for.
-        service.mem0.scroll_by_metadata.assert_awaited_once()
-        scroll = service.mem0.scroll_by_metadata.await_args
+        injected_backends(service).mem0.scroll_by_metadata.assert_awaited_once()
+        scroll = injected_backends(service).mem0.scroll_by_metadata.await_args
         scroll_filters = scroll.kwargs.get(
             'filters', scroll.args[1] if len(scroll.args) > 1 else None
         )
@@ -13242,7 +10562,7 @@ class TestCanonicalUniquenessAtSeam:
 
         await _mm_write(service, entry_point, metadata=dict(metadata))
 
-        service.mem0.count_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.count_by_metadata.assert_not_awaited()
         if expected_code is not None:
             assert expected_code in _mm_census_codes(caplog)
 
@@ -13263,7 +10583,7 @@ class TestCanonicalUniquenessAtSeam:
 
         service.config.memory_metadata.enforce = True
         _mm_set_canonical_incumbent(service, self._INCUMBENT, topic=self._TOPIC)
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
         with pytest.raises(CanonicalUniquenessViolation) as excinfo:
             await _mm_write(
@@ -13294,7 +10614,7 @@ class TestCanonicalUniquenessAtSeam:
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         assert service.config.memory_metadata.enforce is False, 'warn is the shipped default'
         _mm_set_canonical_incumbent(service, self._INCUMBENT, topic=self._TOPIC)
-        getattr(service.mem0, f'{failing_probe}_by_metadata').side_effect = TimeoutError(
+        getattr(injected_backends(service).mem0, f'{failing_probe}_by_metadata').side_effect = TimeoutError(
             'qdrant read timed out'
         )
 
@@ -13331,7 +10651,7 @@ class TestCanonicalUniquenessAtSeam:
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         service.config.memory_metadata.enforce = True
         _mm_set_canonical_incumbent(service, self._INCUMBENT, topic=self._TOPIC)
-        getattr(service.mem0, f'{failing_probe}_by_metadata').side_effect = TimeoutError(
+        getattr(injected_backends(service).mem0, f'{failing_probe}_by_metadata').side_effect = TimeoutError(
             'qdrant read timed out'
         )
 
@@ -13377,7 +10697,7 @@ class TestCanonicalUniquenessAtSeam:
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         service.config.memory_metadata.enforce = False
         # No Mem0 twin: exactly the state a Graphiti-only canonical leaves.
-        service.mem0.count_by_metadata = AsyncMock(return_value=0)
+        injected_backends(service).mem0.count_by_metadata = AsyncMock(return_value=0)
 
         await _mm_write(
             service, 'add_memory',
@@ -13390,7 +10710,7 @@ class TestCanonicalUniquenessAtSeam:
         assert 'canonical_on_non_mem0_write' in codes
         # ...so the uniqueness probe is never issued. No second census line
         # either: reporting the one defect twice would render it as two.
-        service.mem0.count_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.count_by_metadata.assert_not_awaited()
         assert 'canonical_uniqueness_violation' not in codes
 
     @pytest.mark.asyncio
@@ -13425,7 +10745,7 @@ class TestCanonicalUniquenessAtSeam:
                 dual_write=True,
             )
         # The probe RAN — this write really does reach Mem0.
-        service.mem0.count_by_metadata.assert_awaited_once()
+        injected_backends(service).mem0.count_by_metadata.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_no_probe_and_no_new_code_on_a_graphiti_only_ordinary_write(
@@ -13448,7 +10768,7 @@ class TestCanonicalUniquenessAtSeam:
             category='decisions_and_rationale',
         )
 
-        service.mem0.count_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.count_by_metadata.assert_not_awaited()
         assert 'canonical_on_non_mem0_write' not in _mm_census_codes(caplog)
 
 
@@ -13554,7 +10874,7 @@ class TestCanonicalRoutingAtSeam:
         # AsyncMocks awaited in production, and the task-525 house convention
         # (enforced by test_check_asyncmock_assertion_style) forbids mixing
         # the two styles within one function.
-        service.mem0.add.assert_not_awaited()
+        injected_backends(service).mem0.add.assert_not_awaited()
         service.durable_queue.enqueue.assert_not_awaited()
         journal.log_mem0_intent.assert_not_awaited()
 
@@ -13629,7 +10949,7 @@ class TestCanonicalRoutingAtSeam:
                 metadata={'topic': self._TOPIC, 'canonical': True},
                 category=self._GRAPHITI_PRIMARY,
             )
-        service.mem0.count_by_metadata.assert_awaited_once()
+        injected_backends(service).mem0.count_by_metadata.assert_awaited_once()
 
 
 class TestCanonicalClaimChangeOnTheUpdatePath:
@@ -13660,15 +10980,15 @@ class TestCanonicalClaimChangeOnTheUpdatePath:
 
     @staticmethod
     def _stage(service, custom):
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             return_value={**DEFAULT_POINT_PAYLOAD, **custom}
         )
 
     @staticmethod
     def _assert_no_probe(service):
         """Neither half of the two-round-trip probe may have been spent."""
-        service.mem0.count_by_metadata.assert_not_called()
-        service.mem0.scroll_by_metadata.assert_not_called()
+        injected_backends(service).mem0.count_by_metadata.assert_not_called()
+        injected_backends(service).mem0.scroll_by_metadata.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_reasserting_a_held_claim_issues_no_probe(self, service):
@@ -13686,7 +11006,7 @@ class TestCanonicalClaimChangeOnTheUpdatePath:
             metadata_patch={'canonical': True},
         )
 
-        service.mem0.set_payload.assert_awaited_once()
+        injected_backends(service).mem0.set_payload.assert_awaited_once()
         self._assert_no_probe(service)
 
     @pytest.mark.asyncio
@@ -13707,7 +11027,7 @@ class TestCanonicalClaimChangeOnTheUpdatePath:
             metadata_patch={'x_note': 'hi'},
         )
 
-        service.mem0.set_payload.assert_awaited_once()
+        injected_backends(service).mem0.set_payload.assert_awaited_once()
         self._assert_no_probe(service)
 
     @pytest.mark.asyncio
@@ -13734,7 +11054,7 @@ class TestCanonicalClaimChangeOnTheUpdatePath:
             )
 
         assert excinfo.value.incumbent_id == self._INCUMBENT
-        service.mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.set_payload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_moving_the_claim_probes_the_new_topic(self, service):
@@ -13753,8 +11073,8 @@ class TestCanonicalClaimChangeOnTheUpdatePath:
             metadata_patch={'topic': 'other-topic'},
         )
 
-        service.mem0.count_by_metadata.assert_awaited_once()
-        call = service.mem0.count_by_metadata.await_args
+        injected_backends(service).mem0.count_by_metadata.assert_awaited_once()
+        call = injected_backends(service).mem0.count_by_metadata.await_args
         filters = call.kwargs.get('filters', call.args[1] if len(call.args) > 1 else None)
         assert filters == {'topic': 'other-topic', 'canonical': True}
 
@@ -13783,8 +11103,8 @@ class TestCanonicalClaimChangeOnTheUpdatePath:
             )
 
         assert excinfo.value.incumbent_id == self._INCUMBENT
-        service.mem0.count_by_metadata.assert_awaited_once()
-        service.mem0.set_payload.assert_not_called()
+        injected_backends(service).mem0.count_by_metadata.assert_awaited_once()
+        injected_backends(service).mem0.set_payload.assert_not_called()
 
 
 class TestParentIdLivenessAtSeam:
@@ -13810,7 +11130,7 @@ class TestParentIdLivenessAtSeam:
         is what makes "same-project" true. A parent living in another
         project's collection must not satisfy this check.
         """
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             return_value=dict(DEFAULT_POINT_PAYLOAD)
         )
 
@@ -13821,8 +11141,8 @@ class TestParentIdLivenessAtSeam:
         )
 
         _mm_backend_mock(service, entry_point).assert_awaited_once()
-        service.mem0.get_point_by_id.assert_awaited_once()
-        args, _ = service.mem0.get_point_by_id.call_args
+        injected_backends(service).mem0.get_point_by_id.assert_awaited_once()
+        args, _ = injected_backends(service).mem0.get_point_by_id.call_args
         assert args[0] == _MM_UUID
         assert args[1].project_id == 'dark_factory'
 
@@ -13834,7 +11154,7 @@ class TestParentIdLivenessAtSeam:
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
         journal = service.write_journal
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
         service.config.memory_metadata.enforce = True
 
         with pytest.raises(MemoryMetadataValidationError) as excinfo:
@@ -13855,7 +11175,7 @@ class TestParentIdLivenessAtSeam:
         later `enforce` flip informed rather than blind."""
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
         assert service.config.memory_metadata.enforce is False
-        service.mem0.get_point_by_id = AsyncMock(return_value=None)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value=None)
 
         await _mm_write(service, entry_point, metadata={'parent_id': _MM_UUID})
 
@@ -13871,14 +11191,14 @@ class TestParentIdLivenessAtSeam:
         measured it at zero corpus footprint), so a lookup on every write
         would be pure overhead on the hot path.
         """
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             return_value=dict(DEFAULT_POINT_PAYLOAD)
         )
 
         await _mm_write(service, entry_point, metadata={'topic': 'a-good-slug'})
 
         _mm_backend_mock(service, entry_point).assert_awaited_once()
-        service.mem0.get_point_by_id.assert_not_awaited()
+        injected_backends(service).mem0.get_point_by_id.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
@@ -13892,13 +11212,13 @@ class TestParentIdLivenessAtSeam:
         the wrong rule.
         """
         caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             return_value=dict(DEFAULT_POINT_PAYLOAD)
         )
 
         await _mm_write(service, entry_point, metadata={'parent_id': 'not-a-uuid'})
 
-        service.mem0.get_point_by_id.assert_not_awaited()
+        injected_backends(service).mem0.get_point_by_id.assert_not_awaited()
         codes = _mm_census_codes(caplog)
         assert 'invalid_parent_id_shape' in codes
         assert 'dead_parent_id' not in codes
@@ -13921,7 +11241,7 @@ class TestParentIdLivenessAtSeam:
         """
         caplog.set_level(logging.WARNING)
         assert service.config.memory_metadata.enforce is False
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             side_effect=TimeoutError('qdrant read timeout')
         )
 
@@ -13944,7 +11264,7 @@ class TestParentIdLivenessAtSeam:
         `parent_id_liveness_unavailable` has nothing to correlate against.
         """
         caplog.set_level(logging.WARNING, logger='fused_memory.services.memory_service')
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             side_effect=TimeoutError('qdrant read timeout')
         )
 
@@ -13966,7 +11286,7 @@ class TestParentIdLivenessAtSeam:
         """
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             side_effect=TimeoutError('qdrant read timeout')
         )
         service.config.memory_metadata.enforce = True
@@ -13989,7 +11309,7 @@ class TestParentIdLivenessAtSeam:
         should retry, when the actual state is "this write was rejected"."""
         from fused_memory.memory_metadata import MemoryMetadataValidationError
 
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             side_effect=TimeoutError('qdrant read timeout')
         )
         service.config.memory_metadata.enforce = True
@@ -14010,7 +11330,7 @@ class TestParentIdLivenessAtSeam:
         whatever the raw exception did.
         """
         caplog.set_level(logging.WARNING)
-        service.mem0.get_point_by_id = AsyncMock(
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
             side_effect=RuntimeError('qdrant transport blew up')
         )
 
@@ -14050,10 +11370,10 @@ def _dm_children(svc, child_ids, *, count=None):
     count/scroll DISAGREEMENT (a bounded scroll, or a concurrent write
     between the two reads).
     """
-    svc.mem0.count_by_metadata = AsyncMock(
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(
         return_value=len(child_ids) if count is None else count
     )
-    svc.mem0.scroll_by_metadata = AsyncMock(
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(
         return_value=[{'id': cid, 'metadata': {}} for cid in child_ids]
     )
 
@@ -14067,7 +11387,7 @@ def _dm_event_buffer(svc):
 
 def _dm_deleted_ids(svc):
     """Ids passed to the mem0 backend delete, in call order."""
-    return [call.args[0] for call in svc.mem0.delete.call_args_list]
+    return [call.args[0] for call in injected_backends(svc).mem0.delete.call_args_list]
 
 
 class TestDeleteMemoryChildRefusal:
@@ -14115,7 +11435,7 @@ class TestDeleteMemoryChildRefusal:
                 memory_id=_DM_PARENT, store='mem0', project_id='test'
             )
 
-        service.mem0.delete.assert_not_awaited()
+        injected_backends(service).mem0.delete.assert_not_awaited()
         journal.log_write_op.assert_not_awaited()
         buffer.push.assert_not_awaited()
 
@@ -14131,7 +11451,7 @@ class TestDeleteMemoryChildRefusal:
                 memory_id=_DM_PARENT, store='mem0', project_id='dark_factory'
             )
 
-        scope, filters = service.mem0.count_by_metadata.call_args.args[:2]
+        scope, filters = injected_backends(service).mem0.count_by_metadata.call_args.args[:2]
         assert filters == {'parent_id': _DM_PARENT}
         assert scope.project_id == 'dark_factory'
 
@@ -14145,8 +11465,8 @@ class TestDeleteMemoryChildRefusal:
         """
         journal = service.write_journal
         buffer = _dm_event_buffer(service)
-        service.mem0.count_by_metadata = AsyncMock(return_value=0)
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        injected_backends(service).mem0.count_by_metadata = AsyncMock(return_value=0)
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
         result = await service.delete_memory(
             memory_id=_DM_PARENT, store='mem0', project_id='test'
@@ -14156,8 +11476,8 @@ class TestDeleteMemoryChildRefusal:
         assert _dm_deleted_ids(service) == [_DM_PARENT]
         journal.log_write_op.assert_awaited_once()
         buffer.push.assert_awaited_once()
-        service.mem0.count_by_metadata.assert_awaited_once()
-        service.mem0.scroll_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.count_by_metadata.assert_awaited_once()
+        injected_backends(service).mem0.scroll_by_metadata.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_graphiti_delete_pays_no_child_lookup(self, service):
@@ -14166,14 +11486,14 @@ class TestDeleteMemoryChildRefusal:
         Charging the graphiti arm a Qdrant count for a relationship that
         cannot exist there would be pure overhead.
         """
-        service.mem0.count_by_metadata = AsyncMock(return_value=0)
+        injected_backends(service).mem0.count_by_metadata = AsyncMock(return_value=0)
 
         await service.delete_memory(
             memory_id=_dm_uuid('ed9e'), store='graphiti', project_id='test'
         )
 
-        service.mem0.count_by_metadata.assert_not_awaited()
-        service.mem0.scroll_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.count_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.scroll_by_metadata.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_count_is_re_read_live_on_every_delete(self, service):
@@ -14184,20 +11504,20 @@ class TestDeleteMemoryChildRefusal:
         """
         from fused_memory.memory_metadata import ParentHasChildrenError
 
-        service.mem0.count_by_metadata = AsyncMock(return_value=0)
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        injected_backends(service).mem0.count_by_metadata = AsyncMock(return_value=0)
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
         await service.delete_memory(
             memory_id=_DM_PARENT, store='mem0', project_id='test'
         )
-        assert service.mem0.count_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.count_by_metadata.await_count == 1
 
         _dm_children(service, [_DM_CHILD_A])
         with pytest.raises(ParentHasChildrenError):
             await service.delete_memory(
                 memory_id=_DM_PARENT, store='mem0', project_id='test'
             )
-        assert service.mem0.count_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.count_by_metadata.await_count == 1
 
     @pytest.mark.asyncio
     async def test_scroll_shortfall_still_refuses_and_marks_truncated(self, service):
@@ -14219,7 +11539,7 @@ class TestDeleteMemoryChildRefusal:
 
         assert excinfo.value.truncated is True
         assert 'at least' in str(excinfo.value)
-        service.mem0.delete.assert_not_awaited()
+        injected_backends(service).mem0.delete.assert_not_awaited()
 
 
 
@@ -14256,9 +11576,9 @@ class _DMGraph:
         return {'message': 'deleted'}
 
     def install(self, svc):
-        svc.mem0.count_by_metadata = AsyncMock(side_effect=self.count)
-        svc.mem0.scroll_by_metadata = AsyncMock(side_effect=self.scroll)
-        svc.mem0.delete = AsyncMock(side_effect=self.delete)
+        injected_backends(svc).mem0.count_by_metadata = AsyncMock(side_effect=self.count)
+        injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(side_effect=self.scroll)
+        injected_backends(svc).mem0.delete = AsyncMock(side_effect=self.delete)
         return self
 
 
@@ -14390,7 +11710,7 @@ class TestDeleteMemoryCascade:
                 return None
             return dict(DEFAULT_POINT_PAYLOAD)
 
-        service.mem0.get_point_by_id = AsyncMock(side_effect=read_point)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(side_effect=read_point)
 
         result = await service.delete_memory(
             memory_id=_DM_PARENT, store='mem0', project_id='test', cascade=True
@@ -14478,7 +11798,7 @@ class TestDeleteMemoryCascade:
                 return {'message': 'deleted'}  # ...but the record survives
             return await graph.delete(memory_id, scope)
 
-        service.mem0.delete = AsyncMock(side_effect=delete_that_silently_does_not_take)
+        injected_backends(service).mem0.delete = AsyncMock(side_effect=delete_that_silently_does_not_take)
 
         with pytest.raises(ParentHasChildrenError) as excinfo:
             await service.delete_memory(
@@ -14497,7 +11817,7 @@ class TestDeleteMemoryCascade:
         )
 
         assert graph.deleted == [_DM_PARENT]
-        service.mem0.scroll_by_metadata.assert_not_awaited()
+        injected_backends(service).mem0.scroll_by_metadata.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_cascade_on_a_graphiti_delete_is_refused(self, service):
@@ -14519,7 +11839,7 @@ class TestDeleteMemoryCascade:
                 cascade=True,
             )
 
-        service.graphiti.remove_edge.assert_not_awaited()
+        injected_backends(service).graphiti.remove_edge.assert_not_awaited()
         journal.log_write_op.assert_not_awaited()
         buffer.push.assert_not_awaited()
 
@@ -14605,7 +11925,7 @@ class TestListDescendantIds:
 
         await service.list_descendant_ids(_DM_PARENT, project_id='test')
 
-        service.mem0.delete.assert_not_awaited()
+        injected_backends(service).mem0.delete.assert_not_awaited()
         assert graph.deleted == []
         journal.log_write_op.assert_not_awaited()
         buffer.push.assert_not_awaited()
@@ -14756,7 +12076,7 @@ class TestListChildIds:
 
         await service.list_child_ids(_DM_PARENT, project_id='test')
 
-        service.mem0.delete.assert_not_awaited()
+        injected_backends(service).mem0.delete.assert_not_awaited()
         journal.log_write_op.assert_not_awaited()
         buffer.push.assert_not_awaited()
 
@@ -14835,7 +12155,7 @@ class TestDeadLetterAlarmWiring:
         doing it — a silent misfile is strictly worse than a logged refusal,
         because it also destroys the evidence the alarm ever fired.
         """
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         emitted = []
         monkeypatch.setattr(
@@ -14846,7 +12166,7 @@ class TestDeadLetterAlarmWiring:
 
         event = DeadLetterEvent(
             item_id=3, group_id='orphan', operation='add_episode', attempts=5,
-            error='RuntimeError: boom', write_op_id='W1',
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id='W1',
             value=episode_write(content='x'), raw_payload='{"content": "x"}',
             post_execute=False,
         )
@@ -14865,7 +12185,7 @@ class TestDeadLetterAlarmWiring:
         """`EscalationQueue.submit` is blocking file I/O and this hook runs on
         the event loop inside the queue worker, so the emit must go through
         `asyncio.to_thread` — the same discipline as `_record_entity_mint`."""
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         calls = []
         monkeypatch.setattr(
@@ -14885,7 +12205,7 @@ class TestDeadLetterAlarmWiring:
 
         event = DeadLetterEvent(
             item_id=3, group_id='proj1', operation='add_episode', attempts=5,
-            error='RuntimeError: boom', write_op_id='W1',
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id='W1',
             value=episode_write(content='lost content', correlation_id='corr-1'),
             raw_payload='{"content": "lost content"}', post_execute=False,
         )
@@ -14901,6 +12221,8 @@ class TestDeadLetterAlarmWiring:
         assert kwargs['attempts'] == 5
         assert kwargs['write_op_id'] == 'W1'
         assert kwargs['post_execute'] is False
+        assert kwargs['error_class'] == 'RuntimeError'
+        assert kwargs['error'] == 'RuntimeError: boom'
         assert kwargs['content_preview'] == 'lost content'
         assert kwargs['caller_reference'] == 'corr-1'
         assert dead_letter_escalator.emit_dead_letter_escalation in threads, (
@@ -14912,7 +12234,7 @@ class TestDeadLetterAlarmWiring:
         self, service_with_projects, monkeypatch, caplog,
     ):
         """Belt to the escalator's own never-raise braces."""
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         def _explode(*_a, **_kw):
             raise OSError('escalation queue is on fire')
@@ -14924,7 +12246,7 @@ class TestDeadLetterAlarmWiring:
 
         event = DeadLetterEvent(
             item_id=3, group_id='proj1', operation='add_episode', attempts=5,
-            error='RuntimeError: boom', write_op_id=None,
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id=None,
             value=None, raw_payload='', post_execute=False,
         )
         with caplog.at_level(logging.ERROR, logger=memory_service.__name__):
@@ -14936,7 +12258,7 @@ class TestDeadLetterAlarmWiring:
     async def test_a_missing_payload_still_files(self, service_with_projects, monkeypatch):
         """`value` is None when the queue row would not decode; the alarm is
         needed MORE in that case, not less, and the preview is the raw row text."""
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         calls = []
         monkeypatch.setattr(
@@ -14948,7 +12270,7 @@ class TestDeadLetterAlarmWiring:
         event = DeadLetterEvent(
             item_id=3, group_id='mem0_proj1',
             operation='mem0_classify_and_add', attempts=5,
-            error='RuntimeError: boom', write_op_id=None,
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id=None,
             value=None, raw_payload='not json {', post_execute=False,
         )
         await service._report_queue_dead_letter(event)
@@ -14960,7 +12282,7 @@ class TestDeadLetterAlarmWiring:
 
     @pytest.mark.asyncio
     async def test_a_mem0_fact_previews_its_fact_text(self, service_with_projects, monkeypatch):
-        from fused_memory.services.durable_queue import DeadLetterEvent
+        from fused_memory.services.durable_queue import DeadLetterEvent, WriteFailure
 
         calls = []
         monkeypatch.setattr(
@@ -14972,7 +12294,7 @@ class TestDeadLetterAlarmWiring:
         event = DeadLetterEvent(
             item_id=3, group_id='mem0_proj1',
             operation='mem0_classify_and_add', attempts=5,
-            error='RuntimeError: boom', write_op_id=None,
+            failure=WriteFailure(error_class='RuntimeError', message='boom'), write_op_id=None,
             value=mem0_fact(fact_text='Redis uses port 6379'),
             raw_payload='{}', post_execute=False,
         )
@@ -15059,7 +12381,7 @@ class TestReferentScanNarrowsWithTheProjectRegistry:
     @pytest.mark.asyncio
     async def test_replay_narrows_with_a_populated_registry(self, service_with_projects):
         service = service_with_projects(self.REGISTRY)
-        service.mem0.get_all = AsyncMock(return_value={
+        injected_backends(service).mem0.get_all = AsyncMock(return_value={
             'results': [{'memory': self.JUNK_BODY, 'metadata': {'category': 'temporal_facts'}}]
         })
         await service.replay_from_store(source_project_id='test')
@@ -15068,7 +12390,7 @@ class TestReferentScanNarrowsWithTheProjectRegistry:
     @pytest.mark.asyncio
     async def test_replay_stays_permissive_with_an_empty_registry(self, service_with_projects):
         service = service_with_projects({})
-        service.mem0.get_all = AsyncMock(return_value={
+        injected_backends(service).mem0.get_all = AsyncMock(return_value={
             'results': [{'memory': self.JUNK_BODY, 'metadata': {'category': 'temporal_facts'}}]
         })
         await service.replay_from_store(source_project_id='test')
@@ -15077,7 +12399,7 @@ class TestReferentScanNarrowsWithTheProjectRegistry:
     @pytest.mark.asyncio
     async def test_replay_preserves_a_genuine_in_registry_foreign_ref(self, service_with_projects):
         service = service_with_projects(self.REGISTRY)
-        service.mem0.get_all = AsyncMock(return_value={
+        injected_backends(service).mem0.get_all = AsyncMock(return_value={
             'results': [{'memory': self.GENUINE_BODY, 'metadata': {'category': 'temporal_facts'}}]
         })
         await service.replay_from_store(source_project_id='test')
@@ -15106,8 +12428,8 @@ class TestConstructionLogsTheProjectRegistry:
     def _fields(record: logging.LogRecord) -> dict:
         """The structured payload, not a prose sentence an operator must parse.
 
-        Mirrors the sibling `logger.info` in `_verify_episode_referents`'
-        unregistered-qualifier arm: a message template plus ONE dict argument.
+        Mirrors the sibling `logger.info` in the identity reconciler's referent
+        verification, on its unregistered-qualifier arm: a message template plus ONE dict argument.
         """
         assert record.args, f'no structured argument on the construction record: {record!r}'
         fields = record.args[0] if isinstance(record.args, tuple) else record.args

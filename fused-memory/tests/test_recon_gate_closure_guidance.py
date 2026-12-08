@@ -34,7 +34,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId
@@ -52,7 +51,7 @@ from fused_memory.reconciliation.prompts.stage2 import (
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # The orchestrator's escalation queue — a DIFFERENT store from the
 # reconciliation one that recon stages are wired to.  Declared here so the
@@ -71,8 +70,7 @@ def _make_consolidator(recon_report_port: int = 8003) -> MemoryConsolidator:
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
 
     return MemoryConsolidator(

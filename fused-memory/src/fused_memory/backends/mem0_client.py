@@ -4,12 +4,14 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from mem0 import AsyncMemory
 from mem0.embeddings.openai import OpenAIEmbedding
 from qdrant_client import QdrantClient
 
+from fused_memory.backends.retiring_client import RetiringClient
 from fused_memory.backends.sdk_request_timeout import bounded_attempts
 from fused_memory.backends.timeout_budget import await_within, socket_timeout_outlasting
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
@@ -177,6 +179,11 @@ MEM0_MANAGED_METADATA_KEYS = frozenset({
 })
 
 
+def _updated_at_stamp() -> dict[str, str]:
+    """The ``updated_at`` value mem0's ``AsyncMemory._update_memory`` writes."""
+    return {'updated_at': datetime.now(UTC).isoformat()}
+
+
 # Payload keys FUSED-MEMORY owns, which a caller-supplied metadata delta must
 # not be able to destroy by omission. Distinct from the mem0-owned set above:
 # mem0 recomputes-or-restores its own keys, so losing one of those is
@@ -292,7 +299,7 @@ class Mem0Backend:
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
         self._write_timeout: float = config.queue.backend_write_timeout_seconds
         self._async_qdrant_client = None  # Lazy async client for count/list ops
-        self._vector_store_client: QdrantClient | None = None
+        self._vector_store_client: RetiringClient[QdrantClient] | None = None
 
     def _build_config_dict(self, collection_name: str) -> dict[str, Any]:
         """Build a Mem0 config dict from the unified config."""
@@ -406,18 +413,15 @@ class Mem0Backend:
         return await asyncio.shield(creation)
 
     async def _create_instance(self, scope: Scope) -> AsyncMemory:
-        """Build and cache *scope*'s instance; start afresh if :meth:`close` closed its client meanwhile.
-
-        mem0 swallows a failed payload-index create, so an instance built on a
-        client closed mid-build is returned as if whole and would fail every call.
-        """
+        """Build and cache *scope*'s instance; :meth:`close` retires its client, closed once this build lets go, and a build on a retired client is discarded and started afresh."""
         collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
         config_dict = self._build_config_dict(collection_name)
         await self._ensure_collection(collection_name)
-        client = self._get_vector_store_client()
-        config_dict['vector_store']['config']['client'] = client
-        instance = await self._timed_write(asyncio.to_thread(AsyncMemory.from_config, config_dict), 'create_instance')
-        if client is not self._vector_store_client:
+        shared = self._shared_vector_store_client()
+        with shared.held() as client:
+            config_dict['vector_store']['config']['client'] = client
+            instance = await self._timed_write(asyncio.to_thread(AsyncMemory.from_config, config_dict), 'create_instance')
+        if shared.retired:
             return await self._create_instance(scope)
         _bound_embedder_attempts(instance, self.config.embedder.request_attempts)
         self._instances[scope.project_id] = instance
@@ -704,10 +708,11 @@ class Mem0Backend:
 
         Straight to Qdrant's ``set_payload`` — a genuine storage-layer partial
         merge, so pre-existing keys not named in *payload* survive and no
-        read-modify-write is needed to compute the result. Deliberately bypasses
-        mem0's ``AsyncMemory.update`` (see :meth:`update`), which would re-embed
-        the content, rewrite ``updated_at`` and append a mem0 history row for
-        what may be a purely cosmetic tag.
+        read-modify-write is needed to compute the result. The write advances
+        ``updated_at`` as mem0's update does, but deliberately bypasses mem0's
+        ``AsyncMemory.update`` (see :meth:`update`), which would re-embed the
+        content and append a mem0 history row for what may be a purely
+        cosmetic tag.
 
         A write timeout PROPAGATES (raises ``TimeoutError``) rather than being
         swallowed into a falsy return — the posture of every read and write on
@@ -724,7 +729,7 @@ class Mem0Backend:
         await self._timed_write(
             client.set_payload(
                 collection_name=collection_name,
-                payload=payload,
+                payload={**payload, **_updated_at_stamp()},
                 points=[memory_id],
             ),
             'set_payload',
@@ -738,17 +743,28 @@ class Mem0Backend:
     ) -> None:
         """Remove exactly *keys* from a point's stored payload. No re-embed.
 
-        Straight to Qdrant's ``delete_payload``; keys not named are untouched.
-        Same bypass rationale, same propagating-timeout posture and the same
+        One Qdrant batch: a server-side ``delete_payload`` of *keys* (keys not
+        named are untouched) and the ``updated_at`` stamp. Same bypass
+        rationale, same propagating-timeout posture and the same
         unknown-point-id caveat as :meth:`set_payload`.
         """
+        from qdrant_client.http import models as qmodels
+
         collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
         client = await self._get_async_qdrant()
         await self._timed_write(
-            client.delete_payload(
+            client.batch_update_points(
                 collection_name=collection_name,
-                keys=keys,
-                points=[memory_id],
+                update_operations=[
+                    qmodels.DeletePayloadOperation(
+                        delete_payload=qmodels.DeletePayload(keys=keys, points=[memory_id]),
+                    ),
+                    qmodels.SetPayloadOperation(
+                        set_payload=qmodels.SetPayload(
+                            payload=_updated_at_stamp(), points=[memory_id],
+                        ),
+                    ),
+                ],
             ),
             'delete_payload',
         )
@@ -765,7 +781,8 @@ class Mem0Backend:
         this is NOT a merge: every key absent from *payload* is destroyed. In
         particular the mem0-owned keys (``_MEM0_MANAGED_METADATA_KEYS``) must be
         read back and re-attached by the caller, or the point becomes unreadable
-        by mem0's own ``get``/``search``.
+        by mem0's own ``get``/``search``. The one exception is ``updated_at``:
+        this write stamps it, superseding whatever value the caller re-attached.
 
         Same bypass rationale, same propagating-timeout posture and the same
         unknown-point-id caveat as :meth:`set_payload`.
@@ -775,7 +792,7 @@ class Mem0Backend:
         await self._timed_write(
             client.overwrite_payload(
                 collection_name=collection_name,
-                payload=payload,
+                payload={**payload, **_updated_at_stamp()},
                 points=[memory_id],
             ),
             'overwrite_payload',
@@ -789,14 +806,14 @@ class Mem0Backend:
             'delete',
         )
 
-    def _get_vector_store_client(self) -> QdrantClient:
+    def _shared_vector_store_client(self) -> RetiringClient[QdrantClient]:
         """Get or create the sync Qdrant client every mem0 instance's vector store shares."""
         if self._vector_store_client is None:
-            self._vector_store_client = build_vector_store_client(
+            self._vector_store_client = RetiringClient(build_vector_store_client(
                 self.config.mem0.qdrant_url,
                 read_budget_s=self._read_timeout,
                 write_budget_s=self._write_timeout,
-            )
+            ))
         return self._vector_store_client
 
     async def _get_async_qdrant(self):
@@ -1763,13 +1780,54 @@ class Mem0Backend:
         )
         return {str(point.id): float(point.score) for point in response.points}
 
+    async def nearest_points(
+        self,
+        scope: Scope,
+        vector: Sequence[float],
+        *,
+        limit: int,
+        score_threshold: float | None = None,
+        category: str | None = None,
+    ) -> list[tuple[str, float]]:
+        """The *limit* points nearest *vector* in *scope*'s collection, as ``(id, score)``.
+
+        The public ANN read for operator scripts, which never reach the Qdrant
+        client themselves. *category*, when given, keeps the neighbours to
+        records carrying that payload category; *score_threshold* drops
+        points scoring below it. Best match first, as Qdrant ranks them. An
+        unprovisioned collection reads as no neighbours.
+        """
+        from qdrant_client.http import models as qmodels
+
+        query_filter = None if category is None else qmodels.Filter(must=[
+            qmodels.FieldCondition(key='category', match=qmodels.MatchValue(value=category)),
+        ])
+        collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
+        client = await self._get_async_qdrant()
+        response = await self._timed_collection_read(
+            client.query_points(
+                collection_name=collection_name,
+                query=list(vector),
+                limit=limit,
+                score_threshold=score_threshold,
+                query_filter=query_filter,
+                with_payload=False,
+            ),
+            'nearest_points',
+            collection_name,
+            if_absent=qmodels.QueryResponse(points=[]),
+        )
+        return [(str(point.id), float(point.score)) for point in response.points]
+
     async def close(self) -> None:
-        """Drop the cached AsyncMemory instances and close the two Qdrant clients this backend owns."""
+        """Drop the cached AsyncMemory instances and release the two Qdrant clients this backend owns.
+
+        The vector-store client is retired, closing once no build still holds it.
+        """
         import contextlib
         self._instances.clear()
         if self._vector_store_client is not None:
-            with contextlib.suppress(Exception):
-                self._vector_store_client.close()
+            self._vector_store_client.retire()
             self._vector_store_client = None
         if self._async_qdrant_client is not None:
             with contextlib.suppress(Exception):

@@ -25,6 +25,7 @@ from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
 from orchestrator.verify_cancel import (
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
     WATCHDOG_KILL_GRACE_SECS,
     WatchdogTrigger,
@@ -307,12 +308,16 @@ def main(verbose: bool):
 def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str | None,
         force_dirty_start: bool, retag_modules: bool, until_idle: bool):
     """Run the orchestrator against a PRD, or execute existing tasks if no PRD given."""
-    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+    from orchestrator.deployed_sha import (
+        RUN_STARTUP_MODULE,
+        capture_deployed_sha,
+        resolve_code_checkout,
+    )
 
     # Task 6565 (D1): importing the harness loads the whole verify wire path, so
     # bracketing this one import records which commit the process runs.
     deployed_sha = capture_deployed_sha(
-        resolve_code_checkout(), lambda: importlib.import_module('orchestrator.harness'),
+        resolve_code_checkout(), lambda: importlib.import_module(RUN_STARTUP_MODULE),
     )
     from orchestrator.harness import Harness
 
@@ -443,7 +448,11 @@ def flake_ledger_cmd(config: OrchestratorConfig):
     """
     # Named flake_ledger_cmd so the function does not shadow the flake_ledger module.
     from orchestrator.flake_ledger import ledger_db_path
-    from orchestrator.flake_report import build_report, corroborate_owners, render_report
+    from orchestrator.flake_report import (
+        build_configured_report,
+        corroborate_owners,
+        render_report,
+    )
 
     # Built only when there are owners to read, so an absent ledger never builds one.
     async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
@@ -453,9 +462,45 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
         return await client.get_statuses(ids)
 
-    report = build_report(ledger_db_path(Path(config.project_root)))
+    report = build_configured_report(ledger_db_path(Path(config.project_root)), config.flake_ledger)
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))
+
+
+@main.command('flake-ledger-accept')
+@pass_config()
+@click.argument('test_id')
+@click.option(
+    '--ruling', required=True,
+    help='The human won\'t-fix ruling this cites: who ruled, when, and the item, '
+         'for example "Leo 2026-11-28, item 731".',
+)
+def flake_ledger_accept_cmd(config: OrchestratorConfig, test_id: str, ruling: str):
+    """Record a won't-fix acceptance for TEST_ID's open debt row.
+
+    Refused unless the row's owner reads cancelled or gone, read live from
+    fused-memory. While the acceptance holds, the age backstop skips the row and
+    `orchestrator flake-ledger` shows it ACCEPTED. This writes the ledger only,
+    never task status.
+    """
+    from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+    from orchestrator.flake_debt_acceptance import AcceptRefused, accept_debt
+    from orchestrator.flake_ledger import ledger_db_path
+    from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
+    from orchestrator.scheduler import Scheduler
+
+    client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
+    outcome = asyncio.run(accept_debt(
+        ledger_db_path(Path(config.project_root)), test_id, ruling=ruling, task_client=client,
+        owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
+    ))
+    if isinstance(outcome, AcceptRefused):
+        click.echo(f'flake-ledger-accept: {outcome.refusal}: {outcome.detail}', err=True)
+        sys.exit(1)
+    click.echo(
+        f'accepted {outcome.test_id} cycle {outcome.open_count} owner {outcome.owner_task_id} '
+        f'as won\'t-fix: {outcome.ruling}'
+    )
 
 
 @main.group('verify-cache')
@@ -494,16 +539,49 @@ def verify_cache_status_cmd(config: OrchestratorConfig):
 @click.option('--log-dir', type=click.Path(path_type=Path), default=None,
               help='Where each module\'s raw output is written '
                    '(default: <project_root>/.df-verify-cache-audit).')
-def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None):
-    """Run every module's test leg uncached, printing failures as <module>::<node id>.
+@click.argument('nodes', nargs=-1)
+def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None, nodes: tuple[str, ...]):
+    """Run every module's test, lint and type legs uncached, printing failures as <module>::<node id>.
 
+    A red lint or type leg names no test and prints as <module>::__leg__.py::<leg>.
     The offline lane's verify-cache-audit command (plans/verify-result-cache-prd.md § Audit).
+    Given NODES, as it prints them, it runs only those tests, each in its module's serial
+    confirm form, and each named lint or type leg whole, as the lane's narrowed confirm does.
     """
     from orchestrator.verify_cache.audit_run import DEFAULT_LOG_DIR, drop_runner_only_env, run_audit
 
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
-    sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR)))
+    sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR, nodes)))
+
+
+@verify_cache_group.command('record-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree recorded.')
+@click.option('--log-dir', type=click.Path(path_type=Path), default=None,
+              help='Where each module\'s raw output and shards are written '
+                   '(default: <project_root>/.df-verify-cache-record).')
+@click.option('--registry', 'registry_path', type=click.Path(path_type=Path), default=None,
+              help='The registry the recordings are written to '
+                   '(default: the registry of the tree\'s main checkout).')
+def verify_cache_record_run_cmd(config: OrchestratorConfig, log_dir: Path | None, registry_path: Path | None):
+    """Run every module's test leg with per-test recording on, and record each green module's tests.
+
+    The offline lane's verify-cache-record command (plans/verify-result-cache-prd.md A3).
+    """
+    from shared.project_layout import CheckoutRootError, main_checkout_of
+
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.record_run import DEFAULT_LOG_DIR, run_record
+    from orchestrator.verify_cache.registry import Registry, registry_db_path
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    if registry_path is None:
+        try:
+            registry_path = registry_db_path(main_checkout_of(tree))
+        except CheckoutRootError as exc:
+            raise click.ClickException(f'cannot find the main checkout of {tree}: {exc}') from exc
+    sys.exit(asyncio.run(run_record(tree, config, log_dir or tree / DEFAULT_LOG_DIR, Registry(registry_path))))
 
 
 @verify_cache_group.command('enable')
@@ -555,6 +633,27 @@ def verify_cache_enable_cmd(reason: str, config: OrchestratorConfig):
         sys.exit(1)
     for escalation_id in resolved:
         click.echo(f'resolved kill-switch blocker {escalation_id}')
+
+
+@main.group('merge-test-schedule')
+def merge_test_schedule_group():
+    """The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md)."""
+
+
+@merge_test_schedule_group.command('plan')
+@pass_config()
+@click.option('--tip', required=True, help='The commit to plan, as one request on its merge-base with main.')
+def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
+    """Print what the schedule would run on --tip, and why, as a record-only dispatch would plan it.
+
+    READ ONLY: it will NOT create the schedule store.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.merge_test_schedule.plan_command import plan_report
+
+    for line in plan_report(config, tip, datetime.now(UTC)):
+        click.echo(line)
 
 
 @main.command('probe-models')
@@ -927,9 +1026,7 @@ def _run_remote_verify(
     watchdog_fired: threading.Event | None = None
     watchdog_thread: threading.Thread | None = None
     if request_id is not None:
-        heartbeat_timeout = _env_float(
-            'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS', WATCHDOG_HEARTBEAT_TIMEOUT_SECS
-        )
+        heartbeat_timeout = _env_float(WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS)
         grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
         watchdog_fired = threading.Event()
 

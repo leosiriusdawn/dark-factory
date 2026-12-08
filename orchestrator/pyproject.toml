@@ -242,7 +242,7 @@ faulthandler_timeout = 240
 # point covers merge-verify AND a bare local ``pytest`` with no risk of the two
 # spellings drifting apart. COUPLED to the lane entry — see the marker note
 # below and test_warm_lane_bash_bucket_placement.py.
-addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not warm_lane_bash'"
+addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not warm_lane_bash and not large and not host'"
 # Every marker APPLIED under orchestrator/tests/ must appear in this list, or
 # be registered via `config.addinivalue_line('markers', ...)` in
 # tests/conftest.py (e.g. real_psi_reader) — pinned by
@@ -269,6 +269,10 @@ markers = [
     "defect(ref): this test reproduces the declared defect <ref>; the binding is read statically by shared/src/shared/defect_enumerator.py (plans/defect-tests-prd.md decision 8). Not deselected by default.",
     "criterion(id): this test evidences acceptance criterion <id> (plans/client-feed-prd.md §7.7). Not deselected by default.",
     "timing(reason): a deadline, grace period or timeout is the behaviour under test, named by reason=; the timing-dependence lint (fused-memory/scripts/_timing_dependence.py) accepts a real sleep, an elapsed-vs-literal assert or a literal wait deadline only under it. Not deselected by default.",
+    "medium: test cost class medium; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "large: test cost class large; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "whole_tree_guard: enrols a module in the whole-tree guard family that task-role verify runs on every production diff in its leg; definition: shared/src/shared/whole_tree_guard_family.py",
+    "host: test cost class host; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
 ]
 
 [dependency-groups]
@@ -297,14 +301,12 @@ dev = [
     # becoming a timeout landmine. 7.0.1's cost grows roughly cubically
     # in file size (2,800 lines = 0.31s; 21,550 lines = 247s), so the whole
     # 22-path cluster costs ~330s+ at 7.0.1 against 9.52s at 6.2.0, unloaded.
-    # Under verify load multiply that by the tree-scan family's measured ~4.8x
-    # inflation (the MEASURED history at
-    # shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT),
-    # which puts 7.x past the ceiling. The ratchet carries
-    # @pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT); exceeding it fails the
-    # ratchet test, and only once complexipy's Rust call returns, because
-    # signal cannot interrupt it sooner (see
-    # shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT).
+    # Under verify load multiply that by the tree-scan sweeps' measured ~4.8x
+    # inflation (orchestrator/tests/test_whole_tree_scan_timeout_guard.py's
+    # module docstring), which puts 7.x past the ceiling. The ratchet carries the sweep ceiling,
+    # shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT;
+    # exceeding it fails the ratchet test, and only once complexipy's Rust call
+    # returns, because signal cannot interrupt it sooner.
     # Do not relax to >=6 or drop the <7 ceiling without re-measuring.
     "complexipy>=6.2,<7",
     # lizard — per-function cyclomatic complexity for Cargo projects, read by

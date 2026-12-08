@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_budget_census_fixture import (
     FULL_SUITE,
     STAMP_US,
@@ -20,7 +19,7 @@ from verify_budget_census_fixture import (
     write_worktree_record,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 class TestTheSelectorReadsTheCommandsArray:

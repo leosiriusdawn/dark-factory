@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _fm_helpers import FakeMemoryLookup, build_journal_with_closed_run
+from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record, raw_record
 
 from fused_memory.models.reconciliation import RunStatus, StageReport
@@ -863,7 +864,7 @@ class TestRepairSelfSwapGate:
     async def test_replacement_equal_to_victim_is_refused_before_any_io(
         self, tmp_path, spelling, reason, justification
     ):
-        """Case-insensitively equal, because that is what ``_is_citation_of`` matches.
+        """Case-insensitively equal, because that is what ``is_citation_of`` matches.
 
         Neither backend normalises UUID case on read-back, so an
         upper-cased replacement is the SAME citation and would be re-appended
@@ -1636,7 +1637,7 @@ class TestRepairDropOnlyAndIdempotency:
 class TestRepairCitationMatching:
     """Which stored entries the victim/replacement ids actually match.
 
-    Both discriminators inside ``_is_citation_of`` are load-bearing and both
+    Both discriminators inside ``is_citation_of`` are load-bearing and both
     were previously unpinned: deleting either left the whole suite green.
     """
 
@@ -1646,7 +1647,7 @@ class TestRepairCitationMatching:
 
         The dangerous shape, not the parameter gate: ``store='mem0'`` is a legal
         argument, so the earlier ``store != SUPPORTED_STORE`` check does not
-        fire — only ``_is_citation_of``'s per-entry store discriminator stands
+        fire — only ``is_citation_of``'s per-entry store discriminator stands
         between a mem0 repair and DELETING a valid graph citation that happens
         to share the id. (A supersession can leave the same UUID dangling in
         mem0 while the graph edge is untouched, so this is not a contrived
@@ -1899,7 +1900,7 @@ class TestFingerprintExtractionConvergence:
         from unittest.mock import MagicMock
 
         service = build_memory_service(mock_config, mem0=MagicMock())
-        service.mem0.get = AsyncMock(return_value=self._mem0_record())
+        injected_backends(service).mem0.get = AsyncMock(return_value=self._mem0_record())
 
         from_get_memory = await service.get_memory(self._UUID, 'mem0', 'dark_factory')
         from_raw = citation_repair._fingerprint_from_record(self._raw_record())

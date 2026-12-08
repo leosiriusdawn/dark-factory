@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _injected_backends import injected_backends
 
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import ClassificationResult
@@ -37,10 +38,10 @@ SUPPRESSION_METADATA = {
 @pytest.fixture
 def service(mock_config, build_memory_service):
     svc = build_memory_service(mock_config, mem0=MagicMock())
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
-    svc.mem0.count_by_metadata = AsyncMock(return_value=0)
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=0)
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=[])
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
     svc.classifier.classify = AsyncMock(return_value=ClassificationResult(
@@ -50,13 +51,13 @@ def service(mock_config, build_memory_service):
 
 
 def _persisted_add_metadata(svc: Any) -> dict:
-    svc.mem0.add.assert_awaited_once()
-    return svc.mem0.add.await_args.kwargs['metadata']
+    injected_backends(svc).mem0.add.assert_awaited_once()
+    return injected_backends(svc).mem0.add.await_args.kwargs['metadata']
 
 
 def _persisted_system_record_metadata(svc: Any) -> dict:
-    svc.mem0.add_system_record.assert_awaited_once()
-    return svc.mem0.add_system_record.await_args.kwargs['metadata']
+    injected_backends(svc).mem0.add_system_record.assert_awaited_once()
+    return injected_backends(svc).mem0.add_system_record.await_args.kwargs['metadata']
 
 
 class TestRecordKindKeysAtSeam:
@@ -128,7 +129,7 @@ class TestFlagTypeFieldAtSeam:
                 },
             )
 
-        service.mem0.add.assert_not_awaited()
+        injected_backends(service).mem0.add.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_system_record_gets_the_same_normalization(self, service):
@@ -157,7 +158,7 @@ class TestReconStageRefusalBackstop:
                 metadata=dict(SUPPRESSION_METADATA),
             )
 
-        service.mem0.add.assert_not_awaited()
+        injected_backends(service).mem0.add.assert_not_awaited()
         if category is None:
             service.classifier.classify.assert_not_awaited()
 
@@ -172,7 +173,7 @@ class TestReconStageRefusalBackstop:
                 metadata=dict(SUPPRESSION_METADATA),
             )
 
-        service.mem0.add_system_record.assert_not_awaited()
+        injected_backends(service).mem0.add_system_record.assert_not_awaited()
 
 
 @pytest_asyncio.fixture

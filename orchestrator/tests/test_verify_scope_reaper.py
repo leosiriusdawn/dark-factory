@@ -10,8 +10,10 @@ sweep that stops only THIS project's leftover verify scopes:
               scoped run whose tag that rule would not accept.
   step-5/6  — ``verify.reap_leftover_verify_scopes``: a TAG-SCOPED
               ``systemctl --user list-units`` enumeration + defensive
-              re-filter + per-unit ``_kill_cgroup_scope`` reap, fully
-              fail-soft.
+              re-filter + per-unit ``_kill_cgroup_scope`` reap, returning
+              a report whose failed enumeration is never mistaken for an
+              empty one (task 12038). Driven through the PATH shims
+              ``_fake_systemctl`` and ``_fake_systemd_run``.
 
 The tag scoping is the cross-project-safety guarantee: all
 ``orchestrator-*.service`` units share ONE per-user ``systemctl --user``
@@ -20,16 +22,25 @@ project's LIVE in-flight verify scope. Embedding a per-project tag confines
 each orchestrator's sweep to its own leftovers.
 """
 import logging
+import os
 import re
 import shutil
 from pathlib import Path
 
 import pytest
+from _fake_systemctl import fake_systemctl as fake_systemctl
+from _fake_systemctl import recorded_calls
+from _fake_systemd_run import fake_systemd_run as fake_systemd_run
+from shared.proc_group import pid_running
 from shared.verify_scope_tag import parse_verify_scope_unit, scope_tag_for
 
 from orchestrator import verify
 
+pytestmark = pytest.mark.medium
+
 UNREACHED_COMMAND_TIMEOUT_SECS = 120
+TIMED_OUT_CHILD_SLEEP_SECS = 30
+SYSTEMCTL_TIMEOUT_UNDER_TEST_SECS = 2.0
 
 
 class TestVerifyScopeName:
@@ -104,197 +115,262 @@ class TestRunCmdRefusesAScopeItCannotName:
 
 class TestReapLeftoverVerifyScopes:
     """``verify.reap_leftover_verify_scopes`` enumerates + reaps ONLY this
-    project's leftover verify scopes, fully fail-soft."""
-
-    @staticmethod
-    def _install_fake_exec(monkeypatch, listing: str) -> list[list[str]]:
-        """Patch ``create_subprocess_exec`` to capture argv and feed *listing*
-        to the ``list-units`` enumeration; also stub ``shutil.which`` truthy so
-        the systemctl-availability gate passes. Returns the captured-argv list.
-        """
-        captured: list[list[str]] = []
-
-        class _FakeProc:
-            def __init__(self, stdout: bytes) -> None:
-                self._stdout = stdout
-
-            async def communicate(self):
-                return (self._stdout, b'')
-
-            async def wait(self):
-                return 0
-
-        async def fake_exec(*args, **kwargs):
-            captured.append(list(args))
-            if 'list-units' in args:
-                return _FakeProc(listing.encode())
-            return _FakeProc(b'')
-
-        monkeypatch.setattr(
-            'orchestrator.verify.asyncio.create_subprocess_exec', fake_exec,
-        )
-        monkeypatch.setattr(
-            'orchestrator.verify.shutil.which', lambda name: f'/usr/bin/{name}',
-        )
-        return captured
+    project's leftover verify scopes, and reports a failed enumeration as a
+    typed outcome rather than as "nothing to reap"."""
 
     @pytest.mark.asyncio
     async def test_enumeration_is_tag_scoped_and_reaps_matching_units(
-        self, tmp_path: Path, monkeypatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fake_systemctl: Path, fake_systemd_run: Path,
     ) -> None:
-        """(a) enumeration glob is TAG-SCOPED (cross-project safety); (b) each
-        matching unit gets kill+stop; (c) a sibling-tagged unit is defensively
-        dropped; (d) returns the reaped names."""
         tag = scope_tag_for(tmp_path)
         unit_a = f'df-verify-{tag}-aaa111aaa111.scope'
         unit_b = f'df-verify-{tag}-bbb222bbb222.scope'
-        # A DIFFERENTLY-tagged unit systemctl might over-return — must be dropped.
         sibling = 'df-verify-siblingproj-99887766-ccc333ccc333.scope'
-        listing = (
-            f'{unit_a} loaded active running Verify A\n'
-            f'{unit_b} loaded active running Verify B\n'
-            f'{sibling} loaded active running Sibling verify\n'
-        )
-        captured = self._install_fake_exec(monkeypatch, listing)
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units)
+    echo '{unit_a} loaded active running Verify A'
+    echo '{unit_b} loaded active running Verify B'
+    echo '{sibling} loaded active running Sibling verify'
+    exit 0;;
+  is-active) echo inactive; exit 3;;
+esac
+""")
 
-        reaped = await verify.reap_leftover_verify_scopes(tmp_path)
+        report = await verify.reap_leftover_verify_scopes(tmp_path)
 
-        # (a) TAG-SCOPED enumeration, NOT a bare df-verify-*.scope glob.
-        enum_calls = [a for a in captured if 'list-units' in a]
-        assert len(enum_calls) == 1, captured
-        enum = enum_calls[0]
-        assert enum[:2] == ['systemctl', '--user'], enum
-        assert '--all' in enum and '--no-legend' in enum, enum
-        assert f'df-verify-{tag}-*.scope' in enum, enum
-        assert 'df-verify-*.scope' not in enum, (
-            f'enumeration must be tag-scoped, not a bare glob; got {enum}'
-        )
-        # (b) each matching unit got kill + stop (via _kill_cgroup_scope).
+        assert report.reaped == (unit_a, unit_b), report
+        assert report.enumeration_failure is None, report
+        calls = recorded_calls(fake_systemctl)
+        enum_calls = [c for c in calls if c[1] == 'list-units']
+        assert enum_calls == [[
+            '--user', 'list-units', '--all', '--plain', '--no-legend',
+            f'df-verify-{tag}-*.scope',
+        ]], calls
         for unit in (unit_a, unit_b):
-            assert [
-                'systemctl', '--user', 'kill', '--signal=SIGKILL', unit,
-            ] in captured, unit
-            assert ['systemctl', '--user', 'stop', unit] in captured, unit
-        # (c) the sibling-tagged unit is defensively dropped — NEVER touched.
-        assert sibling not in reaped
-        assert not any(sibling in argv for argv in captured), (
-            f'sibling unit must never be passed to a kill/stop call; got {captured}'
-        )
-        # (d) returns the reaped names.
-        assert reaped == [unit_a, unit_b], reaped
+            assert ['--user', 'kill', '--signal=SIGKILL', unit] in calls, unit
+            assert ['--user', 'stop', unit] in calls, unit
+        assert not any(sibling in c for c in calls), calls
 
     @pytest.mark.asyncio
     async def test_sweep_is_keyed_by_the_shared_tag(
-        self, tmp_path: Path, monkeypatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fake_systemctl: Path, fake_systemd_run: Path,
     ) -> None:
         """The enumeration glob is the shared rule's tag for the root, so the
         sweep and the load recorder key the same project the same way, even for
         a basename the slug has to sanitise."""
         root = tmp_path / 'My_Solar Challenge'
         root.mkdir()
-        captured = self._install_fake_exec(monkeypatch, '')
+        _script_systemctl(tmp_path, monkeypatch, 'case "$2" in list-units) exit 0;; esac\n')
 
         await verify.reap_leftover_verify_scopes(root)
 
-        enum = next(a for a in captured if 'list-units' in a)
+        enum = next(c for c in recorded_calls(fake_systemctl) if c[1] == 'list-units')
         assert enum[-1] == f'df-verify-{scope_tag_for(root)}-*.scope', enum
 
     @pytest.mark.asyncio
     async def test_surviving_scope_is_not_reported_and_is_warned(
-        self, tmp_path: Path, monkeypatch, caplog,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
     ) -> None:
-        """A scope still ACTIVE after the reap attempt is CONFIRMED not gone:
-        it is NOT returned as reaped and is surfaced loudly at WARNING, rather
-        than being silently over-reported as reaped (a best-effort
-        ``_kill_cgroup_scope`` can leave a genuinely un-killable scope alive)."""
+        """A scope still ACTIVE after the reap attempt is not reported reaped
+        and is surfaced at WARNING: a best-effort ``_kill_cgroup_scope`` can
+        leave a genuinely un-killable scope alive."""
         tag = scope_tag_for(tmp_path)
         dead = f'df-verify-{tag}-dead000dead0.scope'
         alive = f'df-verify-{tag}-alive0alive0.scope'
-        listing = (
-            f'{dead} loaded active running Verify dead\n'
-            f'{alive} loaded active running Verify alive\n'
-        )
-
-        class _FakeProc:
-            def __init__(self, stdout: bytes) -> None:
-                self._stdout = stdout
-
-            async def communicate(self):
-                return (self._stdout, b'')
-
-            async def wait(self):
-                return 0
-
-        async def fake_exec(*args, **kwargs):
-            if 'list-units' in args:
-                return _FakeProc(listing.encode())
-            if 'is-active' in args:
-                # `alive` stays active (the reap did not take); `dead` is gone.
-                return _FakeProc(b'active\n' if args[-1] == alive else b'inactive\n')
-            return _FakeProc(b'')  # kill / stop
-
-        monkeypatch.setattr(
-            'orchestrator.verify.asyncio.create_subprocess_exec', fake_exec,
-        )
-        monkeypatch.setattr(
-            'orchestrator.verify.shutil.which', lambda name: f'/usr/bin/{name}',
-        )
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units)
+    echo '{dead} loaded active running Verify dead'
+    echo '{alive} loaded active running Verify alive'
+    exit 0;;
+  is-active)
+    if [ "$3" = '{alive}' ]; then echo active; exit 0; fi
+    echo inactive; exit 3;;
+esac
+""")
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
-            reaped = await verify.reap_leftover_verify_scopes(tmp_path)
+            report = await verify.reap_leftover_verify_scopes(tmp_path)
 
-        # Only the CONFIRMED-gone scope is reported reaped.
-        assert reaped == [dead], reaped
-        assert alive not in reaped
-        # The survivor is surfaced loudly; the reaped one is not warned about.
-        warnings = [
-            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
-        ]
-        assert any(alive in m for m in warnings), (
-            f'expected a WARNING naming the surviving scope {alive!r}; got {warnings}'
-        )
-        assert all(dead not in m for m in warnings), (
-            f'a confirmed-reaped scope must not be warned about; got {warnings}'
-        )
+        assert report.reaped == (dead,), report
+        assert report.survivors == (alive,), report
+        warnings = _warnings(caplog)
+        assert any(alive in m for m in warnings), warnings
+        assert all(dead not in m for m in warnings), warnings
+
+    @pytest.mark.asyncio
+    async def test_enumeration_failure_is_reported_not_treated_as_no_leftovers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        tag = scope_tag_for(tmp_path)
+        _script_systemctl(tmp_path, monkeypatch, """
+case "$2" in
+  list-units)
+    echo 'Failed to connect to bus: Resource temporarily unavailable' >&2
+    exit 1;;
+esac
+""")
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path)
+
+        assert report.reaped == (), report
+        failure = report.enumeration_failure
+        assert failure is not None, report
+        assert failure.returncode == 1, failure
+        assert 'Failed to connect to bus' in failure.stderr, failure
+        assert [c[1] for c in recorded_calls(fake_systemctl)] == ['list-units']
+        assert any(
+            tag in m and 'Failed to connect to bus' in m for m in _warnings(caplog)
+        ), _warnings(caplog)
+
+    @pytest.mark.asyncio
+    async def test_spawn_failure_is_reported_not_raised(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture, fake_systemd_run: Path,
+    ) -> None:
+        badctl = tmp_path / 'badctl'
+        badctl.mkdir()
+        systemctl = badctl / 'systemctl'
+        systemctl.write_text('#!/nonexistent/interpreter\n')
+        systemctl.chmod(0o755)
+        fake_systemd_run_bin = os.environ['PATH'].split(os.pathsep)[0]
+        # PATH holds nothing else: on ENOENT the spawn's PATH search moves on
+        # to the next entry, which would reach the host's real systemctl.
+        monkeypatch.setenv('PATH', f'{badctl}{os.pathsep}{fake_systemd_run_bin}')
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path)
+
+        failure = report.enumeration_failure
+        assert failure is not None, report
+        assert failure.returncode is None, failure
+        assert failure.error is not None and 'FileNotFoundError' in failure.error, failure
+        assert _warnings(caplog), 'a failed spawn must be warned about'
+
+    @pytest.mark.asyncio
+    async def test_clean_empty_listing_is_no_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        _script_systemctl(tmp_path, monkeypatch, 'case "$2" in list-units) exit 0;; esac\n')
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path)
+
+        assert report == verify.VerifyScopeReapReport()
+        assert _warnings(caplog) == []
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_systemctl_absent(
-        self, tmp_path: Path, monkeypatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Fail-soft: no systemctl -> [] and no enumeration attempted."""
-        called = False
+        empty = tmp_path / 'empty'
+        empty.mkdir()
+        monkeypatch.setenv('PATH', str(empty))
 
-        async def fake_exec(*args, **kwargs):
-            nonlocal called
-            called = True
-            raise AssertionError('must not enumerate when systemctl is absent')
+        report = await verify.reap_leftover_verify_scopes(tmp_path)
 
-        monkeypatch.setattr('orchestrator.verify.shutil.which', lambda name: None)
-        monkeypatch.setattr(
-            'orchestrator.verify.asyncio.create_subprocess_exec', fake_exec,
-        )
-
-        reaped = await verify.reap_leftover_verify_scopes(tmp_path)
-
-        assert reaped == []
-        assert not called
+        assert report == verify.VerifyScopeReapReport()
 
     @pytest.mark.asyncio
-    async def test_fail_soft_when_subprocess_raises(
-        self, tmp_path: Path, monkeypatch,
+    async def test_run_systemctl_user_timeout_is_an_outcome_and_kills_the_child(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fake_systemctl: Path,
     ) -> None:
-        """Fail-soft: a raising subprocess yields [] and never propagates."""
+        pid_file = tmp_path / 'fake.pid'
+        _script_systemctl(tmp_path, monkeypatch, f"echo $$ > '{pid_file}'\n")
+        monkeypatch.setenv('FAKE_SYSTEMCTL_SLEEP_SECS', str(TIMED_OUT_CHILD_SLEEP_SECS))
 
-        async def fake_exec(*args, **kwargs):
-            raise OSError('systemctl boom')
-
-        monkeypatch.setattr(
-            'orchestrator.verify.shutil.which', lambda name: f'/usr/bin/{name}',
-        )
-        monkeypatch.setattr(
-            'orchestrator.verify.asyncio.create_subprocess_exec', fake_exec,
+        outcome = await verify.run_systemctl_user(
+            'list-units', timeout_secs=SYSTEMCTL_TIMEOUT_UNDER_TEST_SECS,
         )
 
-        reaped = await verify.reap_leftover_verify_scopes(tmp_path)
+        assert outcome.returncode is None, outcome
+        assert outcome.error is not None and 'timed out' in outcome.error, outcome
+        assert not outcome.ok
+        assert not pid_running(int(pid_file.read_text())), 'the timed-out child must be killed'
 
-        assert reaped == []
+    @pytest.mark.parametrize(
+        ('token', 'rc', 'stderr', 'bucket'),
+        [
+            ('inactive', 3, '', 'reaped'),
+            ('inactive', 4, 'Unit df-verify-x.scope could not be found.', 'reaped'),
+            ('failed', 3, '', 'reaped'),
+            ('active', 0, '', 'survivors'),
+            ('deactivating', 3, '', 'survivors'),
+            ('', 1, 'Failed to connect to bus', 'unconfirmed'),
+            ('banana', 0, '', 'unconfirmed'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_is_active_token_decides_the_bucket(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fake_systemctl: Path, fake_systemd_run: Path,
+        token: str, rc: int, stderr: str, bucket: str,
+    ) -> None:
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        print_token = f"echo '{token}'" if token else ':'
+        print_stderr = f"echo '{stderr}' >&2" if stderr else ':'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  is-active) {print_token}; {print_stderr}; exit {rc};;
+esac
+""")
+
+        report = await verify.reap_leftover_verify_scopes(tmp_path)
+
+        buckets = {
+            'reaped': report.reaped,
+            'survivors': report.survivors,
+            'unconfirmed': report.unconfirmed,
+        }
+        assert buckets == {
+            name: (unit,) if name == bucket else () for name in buckets
+        }, report
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_scope_is_warned_with_the_probe_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  is-active) echo 'Failed to connect to bus' >&2; exit 1;;
+esac
+""")
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path)
+
+        assert unit not in report.reaped, report
+        assert any(
+            unit in m and 'Failed to connect to bus' in m for m in _warnings(caplog)
+        ), _warnings(caplog)
+
+
+def _script_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
+    """Make the fake ``systemctl`` source *body* on each call (``$2`` is the
+    subcommand, ``$3`` its first argument)."""
+    script = tmp_path / 'systemctl-script.sh'
+    script.write_text(body)
+    monkeypatch.setenv('FAKE_SYSTEMCTL_SCRIPT', str(script))
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelno >= logging.WARNING and r.name == 'orchestrator.verify'
+    ]

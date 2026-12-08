@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+from _drift_probes import UncalledProbe
 from _gate_fixtures import RecordingEvents, is_tag_listing, is_tag_push, without_push_ssh_config
 from _task_verify_fixtures import task_verify_spec
 from click.testing import CliRunner
@@ -81,6 +82,8 @@ from orchestrator.verify_runner import (
     result_to_json,
 )
 
+pytestmark = pytest.mark.medium
+
 FAKE_FINGERPRINT = 'a' * 64
 
 # ---------------------------------------------------------------------------
@@ -97,7 +100,7 @@ def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     change re-pins only this vector.
     """
     assert wire_fingerprint(wire_classes()) == (
-        'bebad03902819866a9f0dfa7ecd43ca852b51264b6098aaf5fa4fd6752e7e79b'
+        'a1956be8326e0767c87a3694ac91deb81ec221624916ba6c49e3fef4cea45b03'
     )
 
 
@@ -1567,7 +1570,7 @@ async def test_inv2_a_drift_check_reports_the_unusable_remote_and_stays_inconclu
         on_unavailable=lambda name, exc: benched.append(f'{name}:{exc.kind}'),
     )
 
-    result = await DriftDetector(pool).check('mergesha', _spec())
+    result = await DriftDetector(pool).check('mergesha', _spec(), probe=UncalledProbe())
 
     assert result.verdict == DriftVerdict.INCONCLUSIVE
     assert benched == ['laptop:gate']

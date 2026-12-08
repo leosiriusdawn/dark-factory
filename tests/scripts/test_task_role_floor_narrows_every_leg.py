@@ -30,11 +30,14 @@ from orchestrator.verify_plan import (
     module_of,
     planned_run_leg,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT, is_whole_tree_guard_module
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.whole_tree_guard_family import is_whole_tree_guard_module
 
 pytestmark = [
+    pytest.mark.whole_tree_guard,
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group('test_task_role_floor_narrows_every_leg'),
+    pytest.mark.medium,
 ]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]

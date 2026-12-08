@@ -20,12 +20,18 @@ import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import extract_cypher, extract_params
+from _fm_helpers import extract_cypher, extract_params, identity_lock_held_by_another_task
 from _graph_access_fake import FakeGraphAccess, HangingRawGraph, with_backend_budgets
 from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_properties
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graph_access import GraphHandle
-from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.backends.graphiti_client import (
+    IdentityLockBusy,
+    IdentityLockReentry,
+    NodeNotFoundError,
+)
+from fused_memory.backends.relates_to_schema import CROSS_GRAPH_REASSERTED_PROPERTIES
 from fused_memory.maintenance import cross_graph_move
 from fused_memory.maintenance.cross_graph_move import (
     CreateResult,
@@ -37,6 +43,7 @@ from fused_memory.maintenance.cross_graph_move import (
     classify_unique_wrong_edges,
     create_moved_episode,
     create_moved_node,
+    cross_graph_embedding_reassert,
     delete_source_episode,
     delete_source_node,
     format_vecf32_literal,
@@ -166,6 +173,21 @@ class TestEmbeddingSetClause:
         assert clause.startswith(',')
         assert 'r.fact_embedding' in clause
         assert EXPECTED_VECF32_LITERAL_FIXTURE in clause
+
+
+class TestCrossGraphEmbeddingReassert:
+    """A cross-graph copy writes back exactly what the schema's cross-graph map strips."""
+
+    def test_it_reasserts_every_property_the_cross_graph_map_strips(self):
+        clause = cross_graph_embedding_reassert(COMPACT_VECTOR_REPLY_FIXTURE)
+
+        assert clause == ''.join(
+            f', r.{reasserted} = {EXPECTED_VECF32_LITERAL_FIXTURE}'
+            for reasserted in CROSS_GRAPH_REASSERTED_PROPERTIES
+        )
+
+    def test_an_edge_without_an_embedding_reasserts_nothing(self):
+        assert cross_graph_embedding_reassert(None) == ''
 
 
 # ---------------------------------------------------------------------------
@@ -334,9 +356,8 @@ NODE_ROW_FIXTURE = [
 ]
 
 
-def _route_graphs(mapping: dict) -> MagicMock:
-    """MagicMock side_effect routing backend._driver._get_graph(name) -> mapping[name]."""
-    return MagicMock(side_effect=lambda name: mapping[name])
+def _backend_over(make_backend, config, graphs: dict):
+    return make_backend(config, graph_access=FakeGraphAccess(graphs))
 
 
 def _s5_source_reads(*edges: EdgeFixture, mentions: list | None = None) -> AsyncMock:
@@ -367,7 +388,6 @@ class TestMoveEntityAcrossGraphsNodeCore:
         """Reads the node from source (props via ro_query, embedding via the raw
         transport) and CREATEs it in target with a byte-exact vecf32 literal.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         # ro_query is called three times: (1) node scalar props, (2) this
         # node's RELATES_TO edges (step-7/8), (3) its Episodic MENTIONS links
@@ -375,7 +395,7 @@ class TestMoveEntityAcrossGraphsNodeCore:
         # the CREATE/embedding-read assertions below are unaffected.
         source_mock.ro_query = _s5_source_reads()
         target_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -451,11 +471,10 @@ class TestMoveEntityAcrossGraphsEdges:
     async def test_recreates_relates_to_edge_with_byte_exact_fact_embedding(
         self, mock_config, make_backend, make_graph_mock, monkeypatch,
     ):
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = _s5_source_reads(EDGE_FIXTURE)
         target_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -509,7 +528,6 @@ class TestMoveEntityAcrossGraphsEdges:
         must NOT be counted in edges_moved -- and the drop must be visible
         via edges_skipped, from the return value alone.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = _s5_source_reads(EDGE_FIXTURE)
         target_mock = make_graph_mock()
@@ -520,7 +538,7 @@ class TestMoveEntityAcrossGraphsEdges:
             MagicMock(),
             MagicMock(relationships_created=0),
         ])
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -545,11 +563,10 @@ class TestMoveEntityAcrossGraphsEdges:
         other property/param is preserved, edges_moved still counts it, and
         the call does NOT raise.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = _s5_source_reads(EDGE_FIXTURE)
         target_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -605,11 +622,10 @@ class TestMoveEntityAcrossGraphsMentions:
     async def test_recreates_mentions_link_for_episode(
         self, mock_config, make_backend, make_graph_mock, monkeypatch,
     ):
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = _s5_source_reads(mentions=[MENTION_ROW_FIXTURE])
         target_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -651,7 +667,6 @@ class TestMoveEntityAcrossGraphsMentions:
         mentions_moved must not count it, and mentions_skipped must expose
         the drop.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = _s5_source_reads(mentions=[MENTION_ROW_FIXTURE])
         target_mock = make_graph_mock()
@@ -662,7 +677,7 @@ class TestMoveEntityAcrossGraphsMentions:
             MagicMock(),
             MagicMock(relationships_created=0),
         ])
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -696,7 +711,6 @@ class TestMoveEntityAcrossGraphsOrdering:
         mock's own internal call order, which wouldn't distinguish "source
         deleted before target finished creating" from the reverse.
         """
-        backend = make_backend(mock_config)
         call_order: list[tuple[str, str, dict]] = []
 
         source_mock = make_graph_mock()
@@ -716,7 +730,7 @@ class TestMoveEntityAcrossGraphsOrdering:
 
         target_mock.query = AsyncMock(side_effect=_record_target_query)
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -762,7 +776,6 @@ class TestMoveEntityAcrossGraphsIdempotency:
         target) must run before any write -- there must be zero mutating
         calls on either graph.
         """
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
@@ -772,7 +785,7 @@ class TestMoveEntityAcrossGraphsIdempotency:
             return_value=MagicMock(result_set=[[NODE_UUID_FIXTURE]])
         )
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -823,7 +836,6 @@ class TestMoveEntityAcrossGraphsForeignDuplicateGuard:
         raise ForeignDuplicateSuspectedError before any read of edges/
         mentions or any mutation on either graph.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[NODE_ROW_FIXTURE]))
 
@@ -837,7 +849,7 @@ class TestMoveEntityAcrossGraphsForeignDuplicateGuard:
             )
         )
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -868,7 +880,6 @@ class TestMoveEntityAcrossGraphsForeignDuplicateGuard:
         without raising: the node CREATE is skipped (already there), and
         the source DETACH DELETE still runs.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = _s5_source_reads()
 
@@ -880,7 +891,7 @@ class TestMoveEntityAcrossGraphsForeignDuplicateGuard:
             )
         )
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -920,11 +931,10 @@ class TestMoveEntityAcrossGraphsRewriteGroupId:
         (both of which store a group_id) carry the SAME rewritten value --
         never the source's original group_id.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = _s5_source_reads(EDGE_FIXTURE, mentions=[MENTION_ROW_FIXTURE])
         target_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -960,11 +970,10 @@ class TestMoveEntityAcrossGraphsRewriteGroupId:
         original group_id property is preserved unchanged on the recreated
         node/edge/mention.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = _s5_source_reads(EDGE_FIXTURE, mentions=[MENTION_ROW_FIXTURE])
         target_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1069,7 +1078,6 @@ class TestMergeForeignDuplicate:
         matching len(unique(wrong)); the shared edge is counted once, not
         duplicated.
         """
-        backend = make_backend(mock_config)
         call_order: list[tuple[str, str, dict]] = []
 
         wrong_mock = make_graph_mock()
@@ -1112,7 +1120,7 @@ class TestMergeForeignDuplicate:
 
         home_mock.query = AsyncMock(side_effect=_record_home_query)
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -1172,7 +1180,6 @@ class TestMergeForeignDuplicate:
         copy is still DETACH-DELETEd LAST (create-before-delete preserved),
         and the call does NOT raise.
         """
-        backend = make_backend(mock_config)
         call_order: list[tuple[str, str, dict]] = []
 
         wrong_mock = make_graph_mock()
@@ -1210,7 +1217,7 @@ class TestMergeForeignDuplicate:
 
         home_mock.query = AsyncMock(side_effect=_record_home_query)
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -1264,7 +1271,6 @@ class TestMergeForeignDuplicate:
         assertion fails against the current arithmetic impl (which yields
         3) and passes only for a genuine re-read impl.
         """
-        backend = make_backend(mock_config)
 
         wrong_mock = make_graph_mock()
         wrong_mock.ro_query = AsyncMock(
@@ -1288,7 +1294,7 @@ class TestMergeForeignDuplicate:
         )
         home_mock.query = AsyncMock(return_value=MagicMock())
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -1346,13 +1352,12 @@ class TestCreateMovedNode:
         node in target with the byte-exact vecf32 literal and rewrite_group_id
         applied to n.group_id.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[NODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
         # unconditional target-presence probe: node absent from target.
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1400,12 +1405,11 @@ class TestCreateMovedNode:
         while every other property/param is preserved, and the call does
         NOT raise.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[NODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1440,12 +1444,11 @@ class TestCreateMovedNode:
         recreate, and source.query is never awaited at all -- no DETACH
         DELETE happens here (that's Phase C's delete_source_node).
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[NODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1475,7 +1478,6 @@ class TestCreateMovedNode:
         mutation on either graph, and the raw embedding transport is never
         reached.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
         target_mock = make_graph_mock()
@@ -1484,7 +1486,7 @@ class TestCreateMovedNode:
                 result_set=[[NODE_UUID_FIXTURE, 'Alice', '2026-01-01T00:00:00+00:00']]
             )
         )
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1515,7 +1517,6 @@ class TestCreateMovedNode:
         territory), not a partially-completed move. Raises
         ForeignDuplicateSuspectedError before any mutation on either graph.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[NODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
@@ -1524,7 +1525,7 @@ class TestCreateMovedNode:
                 result_set=[[NODE_UUID_FIXTURE, 'Bob', '2020-06-01T00:00:00+00:00']]
             )
         )
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1548,12 +1549,11 @@ class TestCreateMovedNode:
         """Absent from BOTH source and target -- genuinely not found, raises
         NodeNotFoundError.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1587,14 +1587,14 @@ class TestDeleteSourceNode:
     async def test_issues_single_detach_delete_against_source_only(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        """Issues exactly one DETACH DELETE against _graph_for(source_graph)
-        with the uuid param, and touches NO other graph. Only source_graph is
-        registered in the routing map, so a call resolving any other graph
-        (e.g. target_graph) raises KeyError instead of silently succeeding.
+        """Issues exactly one DETACH DELETE against the source graph resolved
+        through graph_access, with the uuid param, and touches NO other graph.
+        Only source_graph is wired in the provider, so a call resolving any
+        other graph (e.g. target_graph) raises KeyError instead of silently
+        succeeding.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({SOURCE_GRAPH_FIXTURE: source_mock})
+        backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
 
         await delete_source_node(backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE)
 
@@ -1614,10 +1614,9 @@ class TestDeleteSourceNode:
         raise, even when the underlying MATCH...DETACH DELETE matches
         nothing (simulated here via a zero-nodes-deleted stat).
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.query = AsyncMock(return_value=MagicMock(nodes_deleted=0))
-        backend._driver._get_graph = _route_graphs({SOURCE_GRAPH_FIXTURE: source_mock})
+        backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
 
         # Must not raise.
         await delete_source_node(backend, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE)
@@ -1663,13 +1662,12 @@ class TestCreateMovedEpisode:
         episode in target with every property copied verbatim (entity_edges
         included) except group_id, which is rewritten.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[EPISODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
         # unconditional target-presence probe: episode absent from target.
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1715,12 +1713,11 @@ class TestCreateMovedEpisode:
     ):
         """rewrite_group_id=None (default) carries the source episode's own
         group_id unchanged."""
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[EPISODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1739,12 +1736,11 @@ class TestCreateMovedEpisode:
         """Episodes carry no embedding: _read_compact_vector is never
         called, and the CREATE Cypher never mentions name_embedding/vecf32.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[EPISODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1766,12 +1762,11 @@ class TestCreateMovedEpisode:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """The CREATE Cypher targets :Episodic, never :Entity."""
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[EPISODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1794,14 +1789,13 @@ class TestCreateMovedEpisode:
         mutation on either graph, and the raw embedding transport is never
         reached.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(
             return_value=MagicMock(result_set=[[MOVED_EPISODE_UUID_FIXTURE]])
         )
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1830,12 +1824,11 @@ class TestCreateMovedEpisode:
         """Absent from BOTH source and target -- genuinely not found, raises
         NodeNotFoundError.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1856,12 +1849,11 @@ class TestCreateMovedEpisode:
         recreate, and source.query is never awaited at all -- no DETACH
         DELETE happens here (that's Phase C's delete_source_episode).
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[EPISODE_ROW_FIXTURE]))
         target_mock = make_graph_mock()
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -1896,14 +1888,14 @@ class TestDeleteSourceEpisode:
     async def test_issues_single_detach_delete_against_source_only(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        """Issues exactly one DETACH DELETE against _graph_for(source_graph)
-        with the uuid param, and touches NO other graph. Only source_graph is
-        registered in the routing map, so a call resolving any other graph
-        (e.g. target_graph) raises KeyError instead of silently succeeding.
+        """Issues exactly one DETACH DELETE against the source graph resolved
+        through graph_access, with the uuid param, and touches NO other graph.
+        Only source_graph is wired in the provider, so a call resolving any
+        other graph (e.g. target_graph) raises KeyError instead of silently
+        succeeding.
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({SOURCE_GRAPH_FIXTURE: source_mock})
+        backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
 
         await delete_source_episode(backend, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE)
 
@@ -1924,10 +1916,9 @@ class TestDeleteSourceEpisode:
         raise, even when the underlying MATCH...DETACH DELETE matches
         nothing (simulated here via a zero-nodes-deleted stat).
         """
-        backend = make_backend(mock_config)
         source_mock = make_graph_mock()
         source_mock.query = AsyncMock(return_value=MagicMock(nodes_deleted=0))
-        backend._driver._get_graph = _route_graphs({SOURCE_GRAPH_FIXTURE: source_mock})
+        backend = _backend_over(make_backend, mock_config, {SOURCE_GRAPH_FIXTURE: source_mock})
 
         # Must not raise.
         await delete_source_episode(backend, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE)
@@ -1997,7 +1988,6 @@ class TestRecreateSubgraphRelationships:
         via create_moved_node in Phase A). Also recreates the incident
         MENTIONS link, and issues NO DETACH DELETE anywhere.
         """
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
 
@@ -2019,7 +2009,7 @@ class TestRecreateSubgraphRelationships:
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
         target_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -2094,7 +2084,6 @@ class TestRecreateSubgraphRelationships:
         both resolved targets, a reason) -- never silently lost, and no
         CREATE is issued against either graph.
         """
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
 
@@ -2107,7 +2096,7 @@ class TestRecreateSubgraphRelationships:
 
         t1_mock = make_graph_mock()
         t2_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: t1_mock,
             SECOND_TARGET_GRAPH_FIXTURE: t2_mock,
@@ -2153,7 +2142,6 @@ class TestRecreateSubgraphRelationships:
         the old move_entity_across_graphs' edges_skipped would have (visible
         only as a count, with no record of WHY).
         """
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
 
@@ -2168,7 +2156,7 @@ class TestRecreateSubgraphRelationships:
         # presence-probe fallback for the non-migrating endpoint (B): absent
         # from T.
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -2206,7 +2194,6 @@ class TestRecreateSubgraphRelationships:
         literal) while every other property/param is preserved, edges_
         recreated still counts it, and the call does NOT raise.
         """
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
 
@@ -2231,7 +2218,7 @@ class TestRecreateSubgraphRelationships:
         target_mock.ro_query = AsyncMock(side_effect=_target_ro_query)
         target_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -2277,7 +2264,6 @@ class TestRecreateSubgraphRelationships:
         of the wrong copy happens in this phase -- that's delete_source_node
         (Phase C), run only after Phase B completes for the whole batch.
         """
-        backend = make_backend(mock_config)
 
         wrong_mock = make_graph_mock()
 
@@ -2300,7 +2286,7 @@ class TestRecreateSubgraphRelationships:
         )
         home_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -2348,7 +2334,6 @@ class TestRecreateSubgraphRelationships:
         home copy, omitting the fact_embedding property entirely (no vecf32
         literal), counted in edges_recreated, and the call does NOT raise.
         """
-        backend = make_backend(mock_config)
 
         wrong_mock = make_graph_mock()
 
@@ -2370,7 +2355,7 @@ class TestRecreateSubgraphRelationships:
         )
         home_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -2419,7 +2404,6 @@ class TestRecreateSubgraphRelationships:
         Episodic uuids in first-seen order, so two links from two different
         episodes read as 2 / two uuids.
         """
-        backend = make_backend(mock_config)
 
         wrong_mock = make_graph_mock()
 
@@ -2443,7 +2427,7 @@ class TestRecreateSubgraphRelationships:
         )
         home_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -2489,7 +2473,6 @@ class TestRecreateSubgraphRelationships:
         census reports a clean zero -- 0 and an empty list, never an omitted
         key -- while the edge fold still recreates the unique wrong edge.
         """
-        backend = make_backend(mock_config)
 
         wrong_mock = make_graph_mock()
 
@@ -2508,7 +2491,7 @@ class TestRecreateSubgraphRelationships:
         )
         home_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -2541,7 +2524,6 @@ class TestRecreateSubgraphRelationships:
         association the flat uuid list cannot express: exactly one warning
         per spec, each naming only its OWN spec's entity and episodes.
         """
-        backend = make_backend(mock_config)
 
         second_node_uuid = 'node-merge-second-2222'
         shared_episode = 'episode-mentions-both-1111'
@@ -2578,7 +2560,7 @@ class TestRecreateSubgraphRelationships:
         home_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[]))
         home_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -2641,7 +2623,6 @@ class TestRecreateSubgraphRelationships:
         abort the whole Phase-B batch MID-MUTATION and block every spec's
         Phase C.
         """
-        backend = make_backend(mock_config)
 
         wrong_mock = make_graph_mock()
 
@@ -2663,7 +2644,7 @@ class TestRecreateSubgraphRelationships:
         )
         home_mock.query = AsyncMock(return_value=MagicMock(relationships_created=1))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             WRONG_GRAPH_FIXTURE: wrong_mock,
             HOME_GRAPH_FIXTURE: home_mock,
         })
@@ -2695,7 +2676,6 @@ class TestRecreateSubgraphRelationships:
         --compact embedding transport is never even read for this edge, and
         the skip is a genuine no-op -- NOT counted as a loss in either
         edges_recreated or edges_skipped (task 2415 step-19/20)."""
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
 
@@ -2712,7 +2692,7 @@ class TestRecreateSubgraphRelationships:
         # Phase B.
         target_mock.ro_query = AsyncMock(return_value=MagicMock(result_set=[[EDGE_UUID_FIXTURE]]))
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -2753,7 +2733,6 @@ class TestRecreateSubgraphRelationships:
         CREATE is issued and the skip is a genuine no-op -- NOT counted as a
         loss in either mentions_recreated or mentions_skipped (task 2415
         step-25/26)."""
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
 
@@ -2776,7 +2755,7 @@ class TestRecreateSubgraphRelationships:
 
         target_mock.ro_query = AsyncMock(side_effect=_target_ro_query)
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -2820,7 +2799,6 @@ class TestRecreateSubgraphRelationships:
         (see test_gather_read_failure_still_propagates_with_partial_result
         below).
         """
-        backend = make_backend(mock_config)
 
         # A second, fully INDEPENDENT MOVE spec/edge -- not a co-moving
         # shared edge -- so the first edge's failure is unrelated to the
@@ -2880,7 +2858,7 @@ class TestRecreateSubgraphRelationships:
 
         target_mock.query = AsyncMock(side_effect=_target_query)
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -2923,7 +2901,6 @@ class TestRecreateSubgraphRelationships:
         entity's uuid) and the batch still returns normally instead of
         raising.
         """
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
 
@@ -2942,7 +2919,7 @@ class TestRecreateSubgraphRelationships:
             side_effect=RuntimeError('simulated transient FalkorDB mentions error'),
         )
 
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -2981,7 +2958,6 @@ class TestRecreateSubgraphRelationships:
         still tell a total-outage batch apart from a batch with only a
         handful of per-item blocks.
         """
-        backend = make_backend(mock_config)
 
         source_mock = make_graph_mock()
         source_mock.ro_query = AsyncMock(
@@ -2989,7 +2965,7 @@ class TestRecreateSubgraphRelationships:
         )
 
         target_mock = make_graph_mock()
-        backend._driver._get_graph = _route_graphs({
+        backend = _backend_over(make_backend, mock_config, {
             SOURCE_GRAPH_FIXTURE: source_mock,
             TARGET_GRAPH_FIXTURE: target_mock,
         })
@@ -3085,3 +3061,261 @@ class TestCrossGraphMoveIsBudgeted:
             await asyncio.wait_for(call(backend), timeout=5.0)
 
         assert str(raised.value) == f'Graphiti {op} timed out after {budget}s'
+
+
+# ---------------------------------------------------------------------------
+# task 9194: every public mutator holds the identity lock of each graph it touches
+# ---------------------------------------------------------------------------
+
+_HANG_GUARD_S = 5
+
+_THREE_GRAPH_SPECS = [
+    _move_spec('n1', 'g_a', 'g_b'),
+    _merge_spec('n2', 'g_b', 'g_a'),
+    _move_spec('n3', 'g_a', 'g_c'),
+]
+
+_PATH_SHAPED_GRAPH = '-home-leo-src-dark-factory'
+
+_LOCKED_MUTATORS = [
+    pytest.param(
+        lambda g: create_moved_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
+        (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE), id='create_moved_node',
+    ),
+    pytest.param(
+        lambda g: move_entity_across_graphs(
+            g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+        ),
+        (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE), id='move_entity_across_graphs',
+    ),
+    pytest.param(
+        lambda g: create_moved_episode(
+            g, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE,
+        ),
+        (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE), id='create_moved_episode',
+    ),
+    pytest.param(
+        lambda g: merge_foreign_duplicate(g, NODE_UUID_FIXTURE, WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE),
+        (WRONG_GRAPH_FIXTURE, HOME_GRAPH_FIXTURE), id='merge_foreign_duplicate',
+    ),
+    pytest.param(
+        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
+        (SOURCE_GRAPH_FIXTURE,), id='delete_source_node',
+    ),
+    pytest.param(
+        lambda g: delete_source_episode(g, MOVED_EPISODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE),
+        (SOURCE_GRAPH_FIXTURE,), id='delete_source_episode',
+    ),
+    pytest.param(
+        lambda g: recreate_subgraph_relationships(g, _THREE_GRAPH_SPECS),
+        ('g_a', 'g_b', 'g_c'), id='recreate_subgraph_relationships',
+    ),
+]
+
+
+def _untouched_graph() -> MagicMock:
+    raw = MagicMock()
+    raw.query = AsyncMock()
+    raw.ro_query = AsyncMock()
+    raw.execute_command = AsyncMock()
+    return raw
+
+
+def _every_lock_test_graph() -> dict:
+    names = (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE, 'g_a', 'g_b', 'g_c')
+    return {name: _untouched_graph() for name in names}
+
+
+_PATH_SHAPED_SOURCE_MUTATORS = [
+    pytest.param(
+        lambda g: create_moved_node(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='create_moved_node',
+    ),
+    pytest.param(
+        lambda g: move_entity_across_graphs(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='move_entity_across_graphs',
+    ),
+    pytest.param(
+        lambda g: create_moved_episode(
+            g, MOVED_EPISODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory',
+        ),
+        id='create_moved_episode',
+    ),
+    pytest.param(
+        lambda g: merge_foreign_duplicate(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='merge_foreign_duplicate',
+    ),
+    pytest.param(
+        lambda g: recreate_subgraph_relationships(g, [
+            _move_spec('n1', 'g_a', 'dark_factory'),
+            _move_spec('n2', _PATH_SHAPED_GRAPH, 'dark_factory'),
+        ]),
+        id='recreate_subgraph_relationships',
+    ),
+]
+
+_PATH_SHAPED_SOURCE_DELETES = [
+    pytest.param(
+        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH),
+        id='delete_source_node',
+    ),
+    pytest.param(
+        lambda g: delete_source_episode(g, MOVED_EPISODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH),
+        id='delete_source_episode',
+    ),
+]
+
+
+class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
+    """C6 / row 14: each public mutator holds GraphitiBackend.identity_locks over
+    every graph it touches, bounded by identity_lock.acquire_timeout_seconds.
+
+    Runs on the virtual clock, so a bounded wait never expires under host load.
+    """
+
+    @virtual_clock_test
+    @pytest.mark.parametrize(('call', 'touched'), _LOCKED_MUTATORS)
+    async def test_a_busy_graph_refuses_before_any_graph_is_touched(
+        self, mock_config, make_backend, call, touched,
+    ):
+        graphs = _every_lock_test_graph()
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.acquire_timeout_seconds = 0.01
+        last = sorted(touched)[-1]
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, last):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    await call(backend)
+
+        assert exc_info.value.group_id == last
+        for raw in graphs.values():
+            raw.query.assert_not_awaited()
+            raw.ro_query.assert_not_awaited()
+
+    @virtual_clock_test
+    @pytest.mark.parametrize(('call', 'touched'), _LOCKED_MUTATORS)
+    async def test_re_entry_under_a_touched_graphs_hold_raises(
+        self, mock_config, make_backend, call, touched,
+    ):
+        backend = _backend_over(make_backend, mock_config, _every_lock_test_graph())
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock(touched[0], timeout=None):
+                with pytest.raises(IdentityLockReentry):
+                    await call(backend)
+
+    @virtual_clock_test
+    async def test_two_spellings_of_one_graph_take_its_lock_once(self, mock_config, make_backend):
+        held_during_reads: list[bool] = []
+
+        async def empty_read(*_args):
+            held_during_reads.append(backend.identity_lock_held('know_live'))
+            return MagicMock(result_set=[])
+
+        graphs = {'know-live': _untouched_graph(), 'know_live': _untouched_graph()}
+        for raw in graphs.values():
+            raw.ro_query = AsyncMock(side_effect=empty_read)
+        backend = _backend_over(make_backend, mock_config, graphs)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            with pytest.raises(NodeNotFoundError):
+                await create_moved_node(backend, NODE_UUID_FIXTURE, 'know-live', 'know_live')
+
+        assert held_during_reads and all(held_during_reads)
+
+    @virtual_clock_test
+    async def test_opposite_order_moves_serialize_without_interleaving(
+        self, mock_config, make_backend,
+    ):
+        reaches: list[str] = []
+
+        async def already_moved(cypher, *_params):
+            task = asyncio.current_task()
+            reaches.append(task.get_name() if task else '?')
+            await asyncio.sleep(0)
+            if 'n.summary' in cypher:
+                return MagicMock(result_set=[])
+            return MagicMock(result_set=[[NODE_UUID_FIXTURE, 'Alice', '2026-01-01T00:00:00+00:00']])
+
+        graphs = {'g_a': _untouched_graph(), 'g_b': _untouched_graph()}
+        for raw in graphs.values():
+            raw.ro_query = AsyncMock(side_effect=already_moved)
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.acquire_timeout_seconds = 30
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'g_a'):
+                p = asyncio.create_task(
+                    create_moved_node(backend, NODE_UUID_FIXTURE, 'g_a', 'g_b'), name='P',
+                )
+                q = asyncio.create_task(
+                    create_moved_node(backend, NODE_UUID_FIXTURE, 'g_b', 'g_a'), name='Q',
+                )
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                assert reaches == []
+                async with backend.identity_lock('g_b', timeout=0.01):
+                    pass
+            results = await asyncio.gather(p, q)
+
+        assert all(isinstance(r, CreateResult) for r in results)
+        assert reaches == ['P', 'P', 'Q', 'Q']
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('call', _PATH_SHAPED_SOURCE_MUTATORS)
+    async def test_a_path_shaped_graph_leaves_the_canonical_graphs_lock_in_force(
+        self, mock_config, make_backend, call,
+    ):
+        graphs = {name: _untouched_graph() for name in (_PATH_SHAPED_GRAPH, 'dark_factory', 'g_a')}
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.acquire_timeout_seconds = 0.01
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'dark_factory'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    await call(backend)
+
+        assert exc_info.value.group_id == 'dark_factory'
+        for raw in graphs.values():
+            raw.query.assert_not_awaited()
+            raw.ro_query.assert_not_awaited()
+
+    @virtual_clock_test
+    async def test_a_move_out_of_a_path_shaped_graph_holds_its_canonical_target(
+        self, mock_config, make_backend,
+    ):
+        held_during_reads: list[bool] = []
+
+        async def already_moved(cypher, *_params):
+            held_during_reads.append(backend.identity_lock_held('dark_factory'))
+            if 'n.summary' in cypher:
+                return MagicMock(result_set=[])
+            return MagicMock(result_set=[[NODE_UUID_FIXTURE, 'Alice', '2026-01-01T00:00:00+00:00']])
+
+        graphs = {_PATH_SHAPED_GRAPH: _untouched_graph(), 'dark_factory': _untouched_graph()}
+        for raw in graphs.values():
+            raw.ro_query = AsyncMock(side_effect=already_moved)
+        backend = _backend_over(make_backend, mock_config, graphs)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            result = await create_moved_node(
+                backend, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory',
+            )
+
+        assert isinstance(result, CreateResult)
+        assert held_during_reads and all(held_during_reads)
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('call', _PATH_SHAPED_SOURCE_DELETES)
+    async def test_a_delete_from_a_path_shaped_graph_completes(
+        self, mock_config, make_backend, call,
+    ):
+        source = _untouched_graph()
+        backend = _backend_over(make_backend, mock_config, {_PATH_SHAPED_GRAPH: source})
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            await call(backend)
+
+        source.query.assert_awaited_once()
+        assert 'DETACH DELETE' in extract_cypher(source.query.call_args)

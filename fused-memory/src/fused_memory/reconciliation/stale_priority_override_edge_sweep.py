@@ -89,7 +89,7 @@ logger = logging.getLogger(__name__)
 # words, so LLM-generated free text with double spaces/newlines still
 # matches). A fact without this phrase is not a priority-override edge this
 # sweep concerns itself with at all. Source of truth for the phrase grammar:
-# services/memory_service.py::_PRIORITY_OVERRIDE_TTL_FACT_RE (the write-time
+# services/episode_identity.py::_PRIORITY_OVERRIDE_TTL_FACT_RE (the write-time
 # guard anchors on the identical "priority[-\s]+override" phrase).
 _PRIORITY_OVERRIDE_GATE_RE: re.Pattern[str] = re.compile(
     r'\bpriority[-\s]+override\b',
@@ -138,7 +138,7 @@ def extract_priority_override_task_id(fact: str) -> int | None:
 # Requires BOTH a "priority[-\s]+override" phrase AND a "TTL" token, in either
 # order (re.I | re.S so the two tokens may be separated by newlines and the
 # phrase's own separator tolerates double spaces / newlines). Parallel matcher
-# to — source of truth — services/memory_service.py::_PRIORITY_OVERRIDE_TTL_FACT_RE
+# to — source of truth — services/episode_identity.py::_PRIORITY_OVERRIDE_TTL_FACT_RE
 # (the write-time under-invalidation guard). Kept as a module-local mirror
 # rather than cross-importing the private service helper into reconciliation,
 # so the TTL-fact grammar stays consistent with the write-time guard without a
@@ -266,6 +266,16 @@ def _canonical_project_root(project_root: str) -> str:
         return str(Path(project_root).resolve())
 
 
+def _locate_existing_overrides_db(project_root: str) -> tuple[str, Path] | None:
+    """Return the canonical *project_root* and its ``scheduler_overrides.db``
+    path, or ``None`` when that DB does not exist yet."""
+    canonical_root = _canonical_project_root(project_root)
+    db_path = _overrides_db_path(canonical_root)
+    if not db_path.exists():
+        return None
+    return canonical_root, db_path
+
+
 async def read_live_override_state(project_root: str) -> dict[str, dict]:
     """Read live scheduler-override state from ``scheduler_overrides.db``.
 
@@ -293,10 +303,10 @@ async def read_live_override_state(project_root: str) -> dict[str, dict]:
     the caller (``sweep_stale_priority_override_edges``) treats that
     best-effort — aborting the cycle no-op, self-healing next cycle.
     """
-    project_root = _canonical_project_root(project_root)
-    db_path = _overrides_db_path(project_root)
-    if not db_path.exists():
+    located = await asyncio.to_thread(_locate_existing_overrides_db, project_root)
+    if located is None:
         return {}
+    project_root, db_path = located
 
     db = await connect_daemon(str(db_path))
     try:
@@ -372,7 +382,7 @@ async def sweep_stale_priority_override_edges(
     """Enumerate valid priority-override edges and invalidate the stale ones.
 
     Enumerates ALL currently-valid Graphiti edges for *project_id* via
-    ``memory_service.graphiti.enumerate_all_valid_edges`` (a deterministic bulk
+    ``memory_service.enumerate_valid_edges`` (a deterministic bulk
     query — never the LLM's semantic search), lexically extracts each edge's
     single subject task_id, reads LIVE override state via *read_live*, and
     invalidates (``memory_service.update_edge(..., invalid_at=...)``) every
@@ -380,8 +390,8 @@ async def sweep_stale_priority_override_edges(
     edge's live ``ttl_until`` has elapsed.
 
     Args:
-        memory_service: Object exposing ``.graphiti.enumerate_all_valid_edges``
-            and ``.update_edge``.
+        memory_service: Object exposing ``.enumerate_valid_edges`` and
+            ``.update_edge``.
         project_id: Graphiti group_id to enumerate and invalidate within.
         project_root: Project root whose ``scheduler_overrides.db`` supplies
             live override state.
@@ -457,8 +467,8 @@ async def sweep_stale_priority_override_edges(
     # are never swallowed. A STRUCTURAL incompleteness lands in that same
     # handler by design — see the policy call below. (task 4386)
     try:
-        grouped, paged = await memory_service.graphiti.enumerate_all_valid_edges(
-            group_id=project_id,
+        grouped, paged = await memory_service.enumerate_valid_edges(
+            project_id=project_id,
         )
         # Recorded BEFORE the policy is applied, and the ordering is
         # load-bearing: apply_incompleteness_policy RAISES on a structural
@@ -476,7 +486,7 @@ async def sweep_stale_priority_override_edges(
         # through this sweep's injected ``log`` — and the sweep proceeds.
         apply_incompleteness_policy(
             paged,
-            method='enumerate_all_valid_edges',
+            method='enumerate_valid_edges',
             group_id=project_id,
             returned_count=len(grouped),
             noun='entities',
@@ -487,7 +497,7 @@ async def sweep_stale_priority_override_edges(
         raise
     except Exception:
         log.exception(
-            'stale_priority_override_edge_sweep: enumerate_all_valid_edges failed '
+            'stale_priority_override_edge_sweep: enumerate_valid_edges failed '
             'for group_id=%s',
             project_id,
         )

@@ -37,6 +37,8 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     TaskKnowledgeSync,
 )
 
+pytestmark = pytest.mark.medium
+
 ESCALATION_URL = 'http://127.0.0.1:8103/mcp'
 PROJECT_ID = 'dark_factory'
 PER_TASK_ESCALATION_READS = (
@@ -119,7 +121,7 @@ async def spawn(
     journal = AsyncMock()
     journal.data_dir = tmp_path
     memory = AsyncMock()
-    memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     taskmaster = AsyncMock()

@@ -5,10 +5,15 @@ REQUIREMENTS is the one table of what a remote verify host must provide:
 check_verify_host.py evaluates every row and provision_verify_host.sh runs one
 step per row id. The renders a host installs (its per-project YAML, its
 orchestrator wrapper) are built here from the private verify-host roster.
+render takes host.env's REF_* values from the workstation facts observed under
+the orchestrator daemon's environment (verify_host_reference.py), printing to
+stderr any fact the calling shell sees differently. --without-reference leaves
+REF_* out of host.env and reads no daemon environment, for a caller (such as
+provision_verify_host.sh --sync-config) that installs only the per-host YAML.
 
 Usage:
   verify_host_contract.py requirements [--titles]
-  verify_host_contract.py render HOST [--roster FILE] --out DIR
+  verify_host_contract.py render HOST [--roster FILE] --out DIR [--without-reference]
 """
 
 import argparse
@@ -28,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _checkout as _checkout
 import verify_host_observe
+import verify_host_reference
 import yaml
 from orchestrator.config import GitConfig, VerifyRunnerConfig
 from orchestrator.verify_cancel import SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL
@@ -64,7 +70,8 @@ GENERATED_HEADER = (
 _TEMPLATE_TOKEN = re.compile(r'@@[A-Z_]+@@')
 _UNSAFE_IN_DOUBLE_QUOTES = re.compile(r'["$`\\]')
 
-VerdictValue = Literal['ok', 'fail', 'warn']
+FindingValue = Literal['ok', 'fail', 'warn']
+VerdictValue = Literal[FindingValue, 'waived']
 
 
 class ContractError(ValueError):
@@ -76,6 +83,14 @@ class Verdict:
     verdict: VerdictValue
     observed: str
     needed: str
+    waiver_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.verdict == 'waived') != (self.waiver_reason is not None):
+            raise ValueError(
+                f'verdict {self.verdict!r} with waiver_reason {self.waiver_reason!r}: '
+                "a reason belongs to a 'waived' verdict and to no other"
+            )
 
 
 @dataclass(frozen=True)
@@ -98,6 +113,7 @@ class HostSpec:
     gate_checkouts_path: str
     wrapper_path: str
     wrapper_env: Mapping[str, str]
+    waived: Mapping[str, str]
     projects: tuple[ProjectSpec, ...]
 
     @classmethod
@@ -105,6 +121,7 @@ class HostSpec:
         host = roster.host(host_name)
         if not host.projects:
             raise ContractError(f'host {host_name!r}: names no project, so nothing would verify there')
+        _require_known_waivers(host_name, host.waived)
         gate_roots = {_gate_root(roster, host_name, project_id) for project_id in host.projects}
         _require_double_quote_safe(host_name, 'df_checkout_path', host.df_checkout_path)
         _require_double_quote_safe(host_name, 'wrapper path', wrapper_path)
@@ -117,6 +134,7 @@ class HostSpec:
             gate_checkouts_path=gate_root,
             wrapper_path=wrapper_path,
             wrapper_env=dict(host.wrapper_env),
+            waived=dict(host.waived),
             projects=tuple(
                 _project_spec(host_name, project_id, project.config_path, project.host_config,
                               project.disk_footprint_gib)
@@ -131,6 +149,15 @@ def _gate_root(roster: Roster, host_name: str, project_id: str) -> str:
         return VerifyRunnerConfig.model_validate(asdict(runner)).gate_paths().root
     except ValueError as exc:
         raise ContractError(f'host {host_name!r} project {project_id!r}: {exc}') from exc
+
+
+def _require_known_waivers(host_name: str, waived: Mapping[str, str]) -> None:
+    known = [row.id for row in REQUIREMENTS]
+    unknown = sorted(set(waived) - set(known))
+    if unknown:
+        raise ContractError(
+            f'host {host_name!r}: waived names no requirement: {unknown} (requirement ids: {", ".join(known)})'
+        )
 
 
 def _require_double_quote_safe(host_name: str, what: str, value: str) -> None:
@@ -192,7 +219,17 @@ def render_wrapper(spec: HostSpec) -> str:
     return template
 
 
-def render_host_env(spec: HostSpec, reference: EnvironmentFacts, ssh_bin: str) -> str:
+def _reference_scalars(reference: EnvironmentFacts) -> dict[str, str]:
+    return {
+        'REF_TIME_ZONE': reference.time_zone or '',
+        'REF_LOCALE': reference.locale or '',
+        'REF_UV_VERSION': reference.uv_version or '',
+        'REF_NODE_VERSION': reference.node_version or '',
+    }
+
+
+def render_host_env(spec: HostSpec, reference: EnvironmentFacts | None, ssh_bin: str) -> str:
+    """host.env; with no *reference* it carries no REF_* values."""
     scalars = {
         'HOST_NAME': spec.name,
         'SSH_HOST': spec.ssh_host,
@@ -203,10 +240,8 @@ def render_host_env(spec: HostSpec, reference: EnvironmentFacts, ssh_bin: str) -
         'TOOL_PATH_PRELUDE': REMOTE_TOOL_PATH_PRELUDE,
         'REQUIRED_OS_ID': REQUIRED_OS[0],
         'REQUIRED_OS_VERSION_ID': REQUIRED_OS[1],
-        'REF_TIME_ZONE': reference.time_zone or '',
-        'REF_LOCALE': reference.locale or '',
-        'REF_UV_VERSION': reference.uv_version or '',
-        'REF_NODE_VERSION': reference.node_version or '',
+        'MIN_KERNEL': '.'.join(map(str, MIN_KERNEL)),
+        **(_reference_scalars(reference) if reference is not None else {}),
     }
     arrays = {
         'SSH_OPTS': DISPATCHER_SSH_OPTS,
@@ -238,12 +273,19 @@ class Observation:
 
 @dataclass(frozen=True)
 class Finding:
-    verdict: VerdictValue
+    verdict: FindingValue
     observed: str
 
 
+@dataclass(frozen=True)
+class Unobserved:
+    """A row whose facts were never seen: it fails, and no waiver covers it."""
+
+    reason: str
+
+
 NeedStatement = Callable[[EnvironmentFacts, HostSpec], str]
-Judge = Callable[[Observation, EnvironmentFacts, HostSpec], Finding]
+Judge = Callable[[Observation, EnvironmentFacts, HostSpec], Finding | Unobserved]
 HostJudge = Callable[[HostFacts, EnvironmentFacts, HostSpec], Finding]
 
 
@@ -256,17 +298,25 @@ class Requirement:
 
     def evaluate(self, observation: Observation, reference: EnvironmentFacts, spec: HostSpec) -> Verdict:
         finding = self.judge(observation, reference, spec)
-        return Verdict(finding.verdict, finding.observed, self.needed(reference, spec))
+        needed = self.needed(reference, spec)
+        if isinstance(finding, Unobserved):
+            return Verdict('fail', f'not observed: {finding.reason}', needed)
+        reason = spec.waived.get(self.id) if finding.verdict == 'fail' else None
+        verdict: VerdictValue = 'waived' if reason is not None else finding.verdict
+        return Verdict(verdict, finding.observed, needed, reason)
 
 
 REQUIRED_OS = ('ubuntu', '24.04')
 MIN_LANDLOCK_ABI = 2
+# 6.9 brought PIDFD_SIGNAL_PROCESS_GROUP and 6.13 multigrain file timestamps; tests on an older kernel skip or race.
+MIN_KERNEL = (6, 13)
 UPDATE_INSTEAD = 'updateInstead'
 GIB_IN_KIB = 1024 * 1024
 REQUIRED_TOOLS: Mapping[str, Callable[[HostFacts], str | None]] = {
     'git': lambda host: host.git_version,
     'bash': lambda host: host.bash_version,
     'flock': lambda host: host.flock_version,
+    'sqlite3': lambda host: host.sqlite3_version,
     'npm': lambda host: host.npm_version,
 }
 _SCOPE_CAP_SETTING = '.'.join(MEMORY_MAX_GIB_KEYS)
@@ -283,11 +333,13 @@ def _judged(problems: Sequence[str], ok_observed: str, warnings: Sequence[str] =
 
 
 def _on_host_facts(judge: HostJudge) -> Judge:
-    """Run *judge* on the host's facts, or fail the row when the host went unobserved."""
+    """Run *judge* on the host's facts, or report the row Unobserved when the host went unobserved."""
 
-    def judge_observation(observation: Observation, reference: EnvironmentFacts, spec: HostSpec) -> Finding:
+    def judge_observation(
+        observation: Observation, reference: EnvironmentFacts, spec: HostSpec,
+    ) -> Finding | Unobserved:
         if observation.host is None:
-            return Finding('fail', f'not observed: {observation.unobserved_reason}')
+            return Unobserved(observation.unobserved_reason)
         return judge(observation.host, reference, spec)
 
     return judge_observation
@@ -381,7 +433,10 @@ def _systemd(host: HostFacts, reference: EnvironmentFacts, spec: HostSpec) -> Fi
 
 
 def _kernel_needed(reference: EnvironmentFacts, spec: HostSpec) -> str:
-    return f'Landlock ABI {MIN_LANDLOCK_ABI} or higher; /var/tmp writable'
+    return (
+        f'Landlock ABI {MIN_LANDLOCK_ABI} or higher; /var/tmp writable; '
+        f'kernel {".".join(map(str, MIN_KERNEL))} or newer'
+    )
 
 
 def _kernel(host: HostFacts, reference: EnvironmentFacts, spec: HostSpec) -> Finding:
@@ -390,7 +445,14 @@ def _kernel(host: HostFacts, reference: EnvironmentFacts, spec: HostSpec) -> Fin
         problems.append(f'Landlock ABI {host.landlock_abi}' if host.landlock_abi >= 0 else 'no Landlock')
     if not host.var_tmp_writable:
         problems.append('/var/tmp not writable')
-    return _judged(problems, f'Landlock ABI {host.landlock_abi}; /var/tmp writable')
+    if _kernel_version(host.kernel_release) < MIN_KERNEL:
+        problems.append(f'kernel {host.kernel_release}')
+    return _judged(problems, f'Landlock ABI {host.landlock_abi}; /var/tmp writable; kernel {host.kernel_release}')
+
+
+def _kernel_version(release: str) -> tuple[int, ...]:
+    numbers = re.match(r'(\d+)\.(\d+)', release)
+    return (int(numbers[1]), int(numbers[2])) if numbers else (0, 0)
 
 
 def _scope_max_gib(host_config: Mapping[str, Any]) -> int | None:
@@ -531,7 +593,7 @@ REQUIREMENTS = (
 )
 
 
-def renders(spec: HostSpec, reference: EnvironmentFacts, ssh_bin: str) -> dict[str, str]:
+def renders(spec: HostSpec, reference: EnvironmentFacts | None, ssh_bin: str) -> dict[str, str]:
     """Every file `render` writes, by name, built before any is written."""
     files = {f'{project.project_id}.yaml': render_host_config(project.host_config) for project in spec.projects}
     files['wrapper.sh'] = render_wrapper(spec)
@@ -548,6 +610,8 @@ def _parser() -> argparse.ArgumentParser:
     render.add_argument('host')
     render.add_argument('--roster', type=Path, help='roster file (default: the ORCH_VERIFY_HOSTS_FILE resolution)')
     render.add_argument('--out', type=Path, required=True)
+    render.add_argument('--without-reference', action='store_true',
+                        help="leave host.env's REF_* values out and read no daemon environment")
     return parser
 
 
@@ -561,10 +625,16 @@ def main(argv: list[str] | None = None) -> int:
             load_roster(args.roster or roster_file_path(os.environ)), args.host,
             os.environ.get(WRAPPER_PATH_ENV, DEFAULT_WRAPPER_PATH),
         )
-        files = renders(spec, verify_host_observe.observe_environment(), os.environ.get(SSH_BIN_ENV, DEFAULT_SSH_BIN))
-    except (ContractError, RosterFileError) as exc:
+        reference = None if args.without_reference else verify_host_reference.observe_reference(
+            verify_host_reference.read_daemon_environment(os.environ), os.environ,
+        )
+        daemon_facts = reference.daemon if reference is not None else None
+        files = renders(spec, daemon_facts, os.environ.get(SSH_BIN_ENV, DEFAULT_SSH_BIN))
+    except (ContractError, RosterFileError, verify_host_reference.DaemonEnvironmentUnread) as exc:
         print(f'verify_host_contract: {exc}', file=sys.stderr)
         return 1
+    for line in verify_host_reference.difference_lines(reference) if reference is not None else ():
+        print(line, file=sys.stderr)
     args.out.mkdir(parents=True, exist_ok=True)
     for name, text in files.items():
         (args.out / name).write_text(text)
