@@ -17,7 +17,7 @@ import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 
 import pytest
@@ -626,7 +626,7 @@ async def _remove(directory: Path, arm: Callable[[], None]) -> None:
 )
 @pytest.mark.asyncio
 async def test_each_channel_filesystem_op_runs_off_the_event_loop(
-    tmp_path: Path, event: str, leg: Callable[[Path, Callable[[], None]], Awaitable[None]],
+    tmp_path: Path, event: str, leg: Callable[[Path, Callable[[], None]], Coroutine[None, None, None]],
 ) -> None:
     loop_thread = threading.get_ident()
     armed: list[AuditStall] = []
