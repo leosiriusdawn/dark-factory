@@ -71,9 +71,12 @@ if TYPE_CHECKING:
 class FakeMcp:
     """Minimal McpLifecycle stand-in."""
 
+    def __init__(self, url: str = 'http://localhost:9999') -> None:
+        self._url = url
+
     @property
     def url(self) -> str:
-        return 'http://localhost:9999'
+        return self._url
 
     def mcp_config_json(self, escalation_url: str | None = None) -> dict:
         return {'mcpServers': {}}
