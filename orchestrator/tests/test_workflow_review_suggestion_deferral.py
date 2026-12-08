@@ -45,6 +45,7 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 pytestmark = pytest.mark.medium
 
 BRANCH = 'task/42'
+_RECOVERY_DEFECT = 'explore:20261204T055413:1'
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -502,7 +503,8 @@ class TestMergeAndFinaliseFlushesTheQueue:
         assert outcome is WorkflowOutcome.DONE
         merge.finalise.assert_awaited_once()
 
-    async def test_a_failing_flush_files_the_queue_for_steward_triage_and_keeps_it(
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_failing_flush_files_the_queue_for_steward_triage_and_clears_it(
         self, tmp_path,
     ):
         merge = _MergeScene(tmp_path, None)
@@ -519,10 +521,30 @@ class TestMergeAndFinaliseFlushesTheQueue:
         [filed] = [e for e in queue.get_by_task('42') if e.category == 'review_suggestions']
         assert (filed.severity, filed.status) == ('info', 'pending')
         assert review_issue('alpha')['description'] in filed.detail
+        assert _queue(merge.wf) == []
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_failing_flush_with_no_escalation_queue_keeps_the_queue(
+        self, tmp_path, caplog,
+    ):
+        merge = _MergeScene(tmp_path, None)
+        merge.flush.side_effect = RuntimeError('curator down')
+        merge.wf.escalation_queue = None
+        queued = DeferredSuggestion(review_issue('alpha'), 'H').to_record()
+        assert merge.wf.artifacts is not None
+        merge.wf.artifacts.append_deferred_suggestions([queued])
+
+        with caplog.at_level('WARNING', logger='orchestrator.workflow'):
+            outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.DONE
         assert _queue(merge.wf) == [queued]
+        assert any(
+            r.levelname == 'WARNING' and 'stays on disk' in r.getMessage()
+            and 'recovery' in r.getMessage()
+            for r in caplog.records
+        )
 
-
-_RECOVERY_DEFECT = 'explore:20261204T055413:1'
 
 
 class _RecoveryScene:
