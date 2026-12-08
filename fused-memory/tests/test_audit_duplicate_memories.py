@@ -5186,7 +5186,7 @@ class TestLivenessSnapshotSubjectTaskIds:
         ) == {'94'}
 
     def test_int_task_id_is_coerced_to_str(self):
-        """The project-wide convention `_normalize_task_id_metadata` enforces."""
+        """The project-wide convention `memory_metadata_policy.py::normalize_task_id_metadata` enforces."""
         assert liveness_snapshot_subject_task_ids(
             _memory('m', 'no task refs here', metadata={'task_id': 94}),
         ) == {'94'}

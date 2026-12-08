@@ -77,7 +77,7 @@ def is_newer_than_watermark(raw_ts: str | None, watermark: datetime) -> bool:
     Comparing these values as STRINGS is wrong: ``str(datetime)`` renders
     with a space separator (``'2026-08-20 12:00:00+00:00'``) while
     ``created_at`` values produced by
-    ``services/memory_service.py::_created_at_to_utc_iso`` use ``T``
+    ``services/store_records.py::created_at_to_utc_iso`` use ``T``
     (``'2026-08-20T01:52:27+00:00'``) — a lexical ``>`` then short-circuits
     at the separator and degenerates to date-granularity (task 4574).
 

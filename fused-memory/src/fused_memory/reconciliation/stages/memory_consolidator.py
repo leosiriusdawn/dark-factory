@@ -1008,14 +1008,14 @@ class MemoryConsolidator(BaseStage):
             # WHY an instant comparison and not `str(watermark...) > str(...)`:
             # str(datetime) renders with a space separator
             # ('2026-08-20 12:00:00+00:00'), while e['created_at'] here comes
-            # from services/memory_service.py::_created_at_to_utc_iso as
+            # from services/store_records.py::created_at_to_utc_iso as
             # ISO-8601 with a 'T' separator ('2026-08-20T01:52:27+00:00'). A
             # lexical `>` between the two short-circuits at index 10 ('T'
             # 0x54 > ' ' 0x20) and degenerates to date-granularity, so any
             # episode from the watermark's own calendar day compares as
             # "newer" regardless of its actual time (task 4574). Task 2055
             # fixed retrieve_episodes' ordering and its follow-up 2079 added
-            # _created_at_to_utc_iso to normalize the producer side, but left
+            # store_records.py::created_at_to_utc_iso to normalize the producer side, but left
             # this consumer comparing strings — do not reintroduce that.
             new_episodes = self._filter_records_newer_than_watermark(
                 episodes,
@@ -1052,7 +1052,7 @@ class MemoryConsolidator(BaseStage):
             # Same str(watermark) lexical-compare defect as the episode filter
             # above (task 4574) — Mem0 created_at/updated_at values are also
             # ISO-with-'T' and, unlike episodes, are not normalized by
-            # _created_at_to_utc_iso, so they can carry non-UTC offsets too.
+            # store_records.py::created_at_to_utc_iso, so they can carry non-UTC offsets too.
             # Keep the `or` (not `if/else`) so an empty-string created_at
             # still falls through to updated_at, matching prior behavior.
             new_memories = self._filter_records_newer_than_watermark(

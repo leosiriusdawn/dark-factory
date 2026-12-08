@@ -1400,7 +1400,7 @@ class TestMem0BackendSemanticReadTimeouts:
     Three near-identical copies of this test could drift apart without
     noticing; one parametrized copy cannot,
     which matters because the MESSAGE is a contract and not decoration: it is
-    what reaches ``MemoryService._store_failure_diagnostics['error']``, and
+    what reaches ``services/store_records.py::store_failure_diagnostics['error']``, and
     ``asyncio.wait_for``'s own ``TimeoutError`` stringifies EMPTY, so a bare
     re-raise would propagate the fault while discarding the one detail that
     attributes it.
@@ -1443,7 +1443,7 @@ class TestMem0BackendSemanticReadTimeouts:
         message = str(excinfo.value)
         assert 'timed out' in message, (
             f'the raised TimeoutError must name the read timeout so the text survives '
-            f"into _store_failure_diagnostics['error']; got {message!r}"
+            f"into store_records.py::store_failure_diagnostics['error']; got {message!r}"
         )
         assert method in message, (
             f'the raised TimeoutError must name WHICH read timed out, or an operator '

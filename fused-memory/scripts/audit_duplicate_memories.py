@@ -675,7 +675,7 @@ def liveness_snapshot_subject_task_ids(record: dict) -> set[str]:
     costs a reviewer one glance, never data.
 
     Every id is coerced to ``str`` and blanks are dropped — the project-wide
-    convention ``memory_service._normalize_task_id_metadata`` enforces at every
+    convention ``memory_metadata_policy.normalize_task_id_metadata`` enforces at every
     write boundary, so an int ``94`` and the string ``'94'`` are one subject
     rather than two. A ``related_task_ids`` that is not a collection degrades
     without raising: a scalar contributes itself, anything else contributes

@@ -442,7 +442,7 @@ class TestVocabularyRejectionIsNeverSwallowed:
     a rejection — never as a `{'status': 'updated'}` success envelope.
 
     Task 3523 routes `update_memory`'s metadata patch through
-    `_apply_memory_metadata_validation`, so this tool grew a second rejection
+    `memory_metadata_policy.py::apply_memory_metadata_validation`, so this tool grew a second rejection
     CLASS the caller can see: alongside the `ValidationError` envelopes every
     other class here pins (argument shape, decided before dispatch), a
     well-formed argument set can now be turned away by the seam AFTER dispatch.

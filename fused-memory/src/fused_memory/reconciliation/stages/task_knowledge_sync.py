@@ -906,7 +906,7 @@ _FLAG_FOR_STAGE2_ENUM_FILTERS: dict = {'flag_for_stage2': True}
 # the string 'true'. The GC filter above is type-EXACT (boolean True only),
 # because Qdrant payload filters are type-sensitive. Nothing at the
 # add_memory write boundary normalizes this key's type (it is an LLM
-# tool-call argument, and only ``_normalize_task_id_metadata`` runs
+# tool-call argument, and only ``memory_metadata_policy.py::normalize_task_id_metadata`` runs
 # server-side) — so a producer writing the string 'true' instead of the
 # boolean is not structurally prevented. Such a marker would be rendered
 # and consumed normally by _query_stage2_flags but INVISIBLE to the GC

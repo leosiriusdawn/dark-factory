@@ -64,7 +64,7 @@ CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE: str = _CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE
 
 # metadata.kind identifying a cycle_summary record. Written by
 # write_cycle_summary's mirror below, keyed on by
-# services.memory_service._apply_cycle_summary_metadata_tagging, and now also
+# services.memory_metadata_policy.apply_cycle_summary_metadata_tagging, and now also
 # the enumeration constraint for enforce_summary_pool_cap (task 3041).
 # Single-sourced in recon_pool_map for the same reason as the record_types
 # above — mem0_tombstone.is_protected_mirror_record needs the same literal.
@@ -118,7 +118,7 @@ async def _warn_on_untrimmable_pool_residue(
 
     New ``add_memory``/``add_system_record`` writes can no longer produce
     that shape: since task 3239
-    ``services/memory_service.py::_apply_cycle_summary_metadata_tagging``
+    ``services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging``
     strips ``recon_pool`` from any write whose ``kind`` is not
     ``cycle_summary``. The residue this backstop reports is what remains —
     records written before task 3239, and ``update_memory`` patches, which do
@@ -618,7 +618,7 @@ async def write_cycle_summary(
                 agent_id=f'recon-stage-{stage}',
                 category='observations_and_summaries',
                 # record_type: see recon_pool_map.py::CYCLE_SUMMARY_RECORD_TYPE_NARRATIVE.
-                # services/memory_service.py::_apply_cycle_summary_metadata_tagging
+                # services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging
                 # strips nothing from a kind='cycle_summary' write, so
                 # record_type survives through to storage unchanged.
                 metadata={

@@ -514,7 +514,7 @@ async def apply_retain_arm(
     # it).
     #
     # Task 3523 is the live seam here: `update_memory` does not run
-    # `_apply_memory_metadata_validation`, so this slug is not
+    # `memory_metadata_policy.py::apply_memory_metadata_validation`, so this slug is not
     # re-validated at the patch seam. It is validated at op entry
     # instead, which bounds the hole for this caller without closing it.
     #
