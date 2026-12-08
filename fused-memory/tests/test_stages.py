@@ -78,6 +78,11 @@ from fused_memory.reconciliation.consolidation_auto_executor import (
 )
 from fused_memory.reconciliation.consolidation_auto_switches import AutoMode
 from fused_memory.reconciliation.live_workflow_section import NO_PER_TASK_SIGNAL_TOKEN
+from fused_memory.reconciliation.policies.briefing_refresh import (
+    queue_briefing_refresh_tasks,
+    run_briefing_known_gaps_script,
+    run_briefing_refresh,
+)
 from fused_memory.reconciliation.preservation_specimen_guard import (
     CANDIDATE_TASK_IDS_STAT,
     PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
@@ -109,12 +114,10 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     _git_show_name_only,
     _needs_hint_attention,
     _render_done_provenance_section,
-    _run_briefing_known_gaps_script,
     _select_proactive_sample,
     _suppress_same_run_human_operator_dups,
     _sweep_stale_mem0_flag_for_stage2_markers,
     _sweep_stale_mem0_flag_markers,
-    queue_briefing_refresh_tasks,
     retire_flag_markers_for_terminal_task,
     select_tasks_needing_hint_attention,
 )
@@ -161,6 +164,7 @@ def _scope(project_id: str, project_root: str) -> ProjectScope:
 
 _TKS_LOGGER = 'fused_memory.reconciliation.stages.task_knowledge_sync'
 _REPORT_FORMAT_LOGGER = 'fused_memory.reconciliation.stage_report_format'
+_BRIEFING_LOGGER = 'fused_memory.reconciliation.policies.briefing_refresh'
 
 
 class TestMockTypesConstant:
@@ -5247,7 +5251,8 @@ class TestStage2HandoffShortfallWarning:
 
 
 class TestBriefingKnownGapsRefresh:
-    """Tests for _run_briefing_known_gaps_script and queue_briefing_refresh_tasks helpers."""
+    """Tests for policies/briefing_refresh.py: the known-gaps script runner,
+    queue_briefing_refresh_tasks and the run_briefing_refresh hook."""
 
     @pytest.fixture
     def mock_deps(self, tmp_path):
@@ -5265,7 +5270,7 @@ class TestBriefingKnownGapsRefresh:
         return Watermark(project_id='reify')
 
     # ------------------------------------------------------------------ #
-    # _run_briefing_known_gaps_script                                       #
+    # run_briefing_known_gaps_script                                        #
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
@@ -5273,7 +5278,7 @@ class TestBriefingKnownGapsRefresh:
         """No scripts/refresh_briefing_known_gaps.py → returns None without subprocess."""
         # tmp_path has neither the script nor the briefing file
         with patch('asyncio.create_subprocess_exec') as mock_subproc:
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         mock_subproc.assert_not_called()
@@ -5288,7 +5293,7 @@ class TestBriefingKnownGapsRefresh:
         # review/briefing.yaml intentionally absent
 
         with patch('asyncio.create_subprocess_exec') as mock_subproc:
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         mock_subproc.assert_not_called()
@@ -5314,7 +5319,7 @@ class TestBriefingKnownGapsRefresh:
         mock_proc.communicate = AsyncMock(return_value=(stdout_bytes, b''))
 
         with patch('asyncio.create_subprocess_exec', return_value=mock_proc) as mock_exec:
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result == mismatch_data
 
@@ -5349,15 +5354,15 @@ class TestBriefingKnownGapsRefresh:
 
         with patch('asyncio.create_subprocess_exec', return_value=mock_proc), caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         # The warning must use the canonical message key and carry the exit code in extra.
@@ -5461,52 +5466,33 @@ class TestBriefingKnownGapsRefresh:
         assert '1751' not in result['skipped']
 
     # ------------------------------------------------------------------ #
-    # TaskKnowledgeSync.run() integration                                   #
+    # run_briefing_refresh — the Stage-2-head hook                         #
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
-    async def test_run_invokes_briefing_refresh_hook_before_super_run(self, mock_deps, tmp_path):
-        """run() calls _maybe_queue_briefing_refresh_tasks then super().run()."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, str(tmp_path))
-
+    async def test_refresh_queues_one_task_per_gap_source_mismatch(self, tmp_path):
+        """Each mismatch the gap source reports becomes one canonical refresh task."""
         mismatch = {'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        mock_deps['taskmaster'].add_task.return_value = {'id': '9001', 'message': 'created'}
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        taskmaster.add_task.return_value = {'id': '9001', 'message': 'created'}
+        gap_source = AsyncMock(return_value=[mismatch])
 
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync._run_briefing_known_gaps_script',
-                new=AsyncMock(return_value=[mismatch]),
-            ),
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                new=AsyncMock(return_value=StageResult(
-                    success=True, report={'summary': 'ok'},
-                )),
-            ),
-        ):
-            report = await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='test-run-1086',
-            )
+        await run_briefing_refresh(
+            taskmaster,
+            _scope('reify', str(tmp_path)),
+            filtered_task_tree=None,
+            run_id='test-run-1086',
+            briefing_gap_source=gap_source,
+        )
 
-        # The hook should have called add_task once
-        mock_deps['taskmaster'].add_task.assert_called_once()
-        call_kwargs = mock_deps['taskmaster'].add_task.call_args[1]
+        gap_source.assert_awaited_once_with(ProjectRoot(str(tmp_path)))
+        taskmaster.add_task.assert_called_once()
+        call_kwargs = taskmaster.add_task.call_args[1]
         assert call_kwargs['title'] == 'Refresh briefing: remove task 1751 from known_gaps'
 
-        # And the run should have completed with a StageReport
-        assert report is not None
-
     @pytest.mark.asyncio
-    async def test_run_success_log_uses_non_reserved_logrecord_keys(
-        self, mock_deps, tmp_path, caplog,
-    ):
+    async def test_success_log_uses_non_reserved_logrecord_keys(self, tmp_path, caplog):
         """Success-path INFO log must not collide with reserved LogRecord attrs.
 
         Regression: 'created' is a reserved LogRecord attribute (timestamp);
@@ -5517,42 +5503,23 @@ class TestBriefingKnownGapsRefresh:
         that the success path emits the INFO record cleanly and that no
         'briefing_refresh_hook_failed' WARNING is produced.
         """
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, str(tmp_path))
-
         mismatch = {'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        mock_deps['taskmaster'].add_task.return_value = {'id': '9001', 'message': 'created'}
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        taskmaster.add_task.return_value = {'id': '9001', 'message': 'created'}
 
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync._run_briefing_known_gaps_script',
-                new=AsyncMock(return_value=[mismatch]),
-            ),
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                new=AsyncMock(return_value=StageResult(
-                    success=True, report={'summary': 'ok'},
-                )),
-            ),
-            caplog.at_level(
-                logging.INFO,
-                logger=_TKS_LOGGER,
-            ),
-        ):
-            await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
+        with caplog.at_level(logging.INFO, logger=_BRIEFING_LOGGER):
+            await run_briefing_refresh(
+                taskmaster,
+                _scope('reify', str(tmp_path)),
+                filtered_task_tree=None,
                 run_id='test-run-1086-log',
+                briefing_gap_source=AsyncMock(return_value=[mismatch]),
             )
 
-        target_logger = 'fused_memory.reconciliation.stages.task_knowledge_sync'
         info_records = [
             r for r in caplog.records
-            if r.name == target_logger
+            if r.name == _BRIEFING_LOGGER
             and r.levelno == logging.INFO
             and 'briefing_refresh_tasks_queued' in r.getMessage()
         ]
@@ -5567,7 +5534,7 @@ class TestBriefingKnownGapsRefresh:
         # And no false-positive failure WARNING should have fired.
         failure_warnings = [
             r for r in caplog.records
-            if r.name == target_logger
+            if r.name == _BRIEFING_LOGGER
             and r.levelno == logging.WARNING
             and 'briefing_refresh_hook_failed' in r.getMessage()
         ]
@@ -5576,54 +5543,48 @@ class TestBriefingKnownGapsRefresh:
         )
 
     @pytest.mark.asyncio
-    async def test_run_dedupes_when_invoked_twice_with_same_mismatch(self, mock_deps, tmp_path):
-        """Calling run() twice: second call skips add_task because first created pending task."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, str(tmp_path))
-
+    async def test_second_refresh_skips_a_gap_already_pending(self, tmp_path):
+        """Refreshing twice: the second call files nothing once the first task is pending."""
         mismatch = {'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}
         canonical_title = 'Refresh briefing: remove task 1751 from known_gaps'
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        taskmaster.add_task.return_value = {'id': '9001', 'message': 'created'}
+        scope = _scope('reify', str(tmp_path))
+        gap_source = AsyncMock(return_value=[mismatch])
 
-        # First call: no existing tasks
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        mock_deps['taskmaster'].add_task.return_value = {'id': '9001', 'message': 'created'}
+        await run_briefing_refresh(
+            taskmaster, scope, filtered_task_tree=None, run_id='test-run-1',
+            briefing_gap_source=gap_source,
+        )
+        taskmaster.add_task.assert_called_once()
 
-        fake_cli_result = StageResult(success=True, report={'summary': 'ok'})
+        taskmaster.get_tasks.return_value = {
+            'tasks': [{'id': '9001', 'status': 'pending', 'title': canonical_title}]
+        }
+        taskmaster.add_task.reset_mock()
 
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync._run_briefing_known_gaps_script',
-                new=AsyncMock(return_value=[mismatch]),
-            ),
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                new=AsyncMock(return_value=fake_cli_result),
-            ),
-        ):
-            await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='test-run-1',
-            )
+        await run_briefing_refresh(
+            taskmaster, scope, filtered_task_tree=None, run_id='test-run-2',
+            briefing_gap_source=gap_source,
+        )
 
-            # Now update get_tasks to include the just-created task as pending
-            mock_deps['taskmaster'].get_tasks.return_value = {
-                'tasks': [{'id': '9001', 'status': 'pending', 'title': canonical_title}]
-            }
-            mock_deps['taskmaster'].add_task.reset_mock()
+        taskmaster.add_task.assert_not_called()
 
-            await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='test-run-2',
-            )
+    @pytest.mark.asyncio
+    async def test_a_project_off_the_allowlist_never_awaits_the_gap_source(self, tmp_path):
+        """The hook is reify-only: any other project returns before the gap source runs."""
+        gap_source = AsyncMock(return_value=[])
 
-        # Second invocation must not call add_task again
-        mock_deps['taskmaster'].add_task.assert_not_called()
+        await run_briefing_refresh(
+            AsyncMock(),
+            _scope('dark_factory', str(tmp_path)),
+            filtered_task_tree=None,
+            run_id='test-run-off-allowlist',
+            briefing_gap_source=gap_source,
+        )
+
+        gap_source.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_an_unavailable_injected_tree_does_not_suppress_the_dedup_fetch(
@@ -5661,7 +5622,7 @@ class TestBriefingKnownGapsRefresh:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=StageResult(success=True, report={'summary': 'ok'})),
             ),
-            caplog.at_level(logging.INFO, logger=_TKS_LOGGER),
+            caplog.at_level(logging.INFO, logger=_BRIEFING_LOGGER),
         ):
             await stage.run(
                 events=[],
@@ -5672,54 +5633,33 @@ class TestBriefingKnownGapsRefresh:
 
         queued_records = [
             r for r in caplog.records
-            if r.name == _TKS_LOGGER and r.getMessage() == 'briefing_refresh_tasks_queued'
+            if r.name == _BRIEFING_LOGGER and r.getMessage() == 'briefing_refresh_tasks_queued'
         ]
         assert [getattr(r, 'skipped_ids', None) for r in queued_records] == [['1751']]
         mock_deps['taskmaster'].add_task.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_run_swallows_helper_failure(self, mock_deps, tmp_path, caplog):
-        """If _run_briefing_known_gaps_script raises, run() still completes and logs WARNING."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, str(tmp_path))
-
-        fake_cli_result = StageResult(success=True, report={'summary': 'ok'})
-
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync._run_briefing_known_gaps_script',
-                new=AsyncMock(side_effect=RuntimeError('boom')),
-            ),
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                new=AsyncMock(return_value=fake_cli_result),
-            ),
-            caplog.at_level(
-                logging.WARNING,
-                logger=_TKS_LOGGER,
-            ),
-        ):
-            report = await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
+    async def test_a_raising_gap_source_is_logged_not_raised(self, tmp_path, caplog):
+        """A gap source that raises leaves the hook returning normally, with one WARNING."""
+        with caplog.at_level(logging.WARNING, logger=_BRIEFING_LOGGER):
+            await run_briefing_refresh(
+                AsyncMock(),
+                _scope('reify', str(tmp_path)),
+                filtered_task_tree=None,
                 run_id='test-run-swallow',
+                briefing_gap_source=AsyncMock(side_effect=RuntimeError('boom')),
             )
-
-        assert report is not None
 
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
             and 'briefing_refresh_hook_failed' in r.getMessage()
         ]
         assert len(warning_records) == 1
 
     # ------------------------------------------------------------------ #
-    # _run_briefing_known_gaps_script — timeout path                        #
+    # run_briefing_known_gaps_script — timeout path                         #
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
@@ -5737,29 +5677,29 @@ class TestBriefingKnownGapsRefresh:
         mock_proc.communicate = AsyncMock(return_value=(b'', b''))
 
         with patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync.asyncio.create_subprocess_exec',
+            'asyncio.create_subprocess_exec',
             return_value=mock_proc,
         ), patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync.asyncio.wait_for',
+            'asyncio.wait_for',
             side_effect=TimeoutError,
         ), caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         mock_proc.kill.assert_called_once()
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         assert 'briefing_known_gaps_script_timeout' in warning_records[0].getMessage()
 
     # ------------------------------------------------------------------ #
-    # _run_briefing_known_gaps_script — bad JSON path                       #
+    # run_briefing_known_gaps_script — bad JSON path                        #
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
@@ -5777,19 +5717,19 @@ class TestBriefingKnownGapsRefresh:
         mock_proc.communicate = AsyncMock(return_value=(b'not valid json {', b''))
 
         with patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync.asyncio.create_subprocess_exec',
+            'asyncio.create_subprocess_exec',
             return_value=mock_proc,
         ), caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         assert 'briefing_known_gaps_script_bad_json' in warning_records[0].getMessage()
@@ -5811,7 +5751,7 @@ class TestBriefingKnownGapsRefresh:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
             result = await queue_briefing_refresh_tasks(taskmaster, ProjectRoot('/tmp/p'), mismatches)
 
@@ -5821,7 +5761,7 @@ class TestBriefingKnownGapsRefresh:
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         assert 'briefing_refresh_add_task_failed' in warning_records[0].getMessage()
@@ -5855,7 +5795,7 @@ class TestBriefingKnownGapsRefresh:
 
         with caplog.at_level(
             logging.INFO,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
             result = await queue_briefing_refresh_tasks(taskmaster, ProjectRoot('/tmp/p'), mismatches)
 
@@ -5869,7 +5809,7 @@ class TestBriefingKnownGapsRefresh:
 
         our_records = [
             r for r in caplog.records
-            if r.name == _TKS_LOGGER
+            if r.name == _BRIEFING_LOGGER
         ]
         failed_warnings = [
             r for r in our_records
@@ -5930,7 +5870,7 @@ class TestBriefingKnownGapsRefresh:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
             result = await queue_briefing_refresh_tasks(taskmaster, ProjectRoot('/tmp/p'), mismatches)
 
@@ -5944,7 +5884,7 @@ class TestBriefingKnownGapsRefresh:
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         assert 'briefing_refresh_add_task_unexpected_shape' in warning_records[0].getMessage()
@@ -5979,7 +5919,7 @@ class TestBriefingKnownGapsRefresh:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
             result = await queue_briefing_refresh_tasks(taskmaster, ProjectRoot('/tmp/p'), mismatches)
 
@@ -14897,32 +14837,29 @@ class TestRenderLiveWorkflowSectionPendingPureGate:
         )
 
 
-class TestMaybeQueueBriefingRefreshTasksNoTaskmasterNoOp:
-    """TaskKnowledgeSync._maybe_queue_briefing_refresh_tasks retains its
-    taskmaster-None no-op (task 2150 step-3/4): the falsy-``project_root``
-    half of its guard is dead code under a required ProjectScope and is
-    deleted in step-4, but the taskmaster-None half survives (a stage
-    legitimately runs without a task backend) — this pins that surviving
-    behavior so the deletion has a characterization test to break if it
-    regresses.
+class TestBriefingRefreshNoTaskmasterNoOp:
+    """run_briefing_refresh retains its taskmaster-None no-op (task 2150
+    step-3/4): the falsy-``project_root`` half of its guard is dead code under
+    a required ProjectScope and was deleted, but the taskmaster-None half
+    survives (a stage legitimately runs without a task backend) — this pins
+    that surviving behavior so the deletion has a characterization test to
+    break if it regresses.
     """
 
-    @pytest.fixture
-    def mock_deps(self):
-        return _mock_stage_deps()
-
     @pytest.mark.asyncio
-    async def test_no_taskmaster_no_ops_without_invoking_briefing_script(self, mock_deps):
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.taskmaster = None
+    async def test_no_taskmaster_never_awaits_the_gap_source(self):
+        # 'reify' is on the allowlist, so only the taskmaster guard can stop it.
+        gap_source = AsyncMock(return_value=[])
 
-        with patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync'
-            '._run_briefing_known_gaps_script',
-        ) as mock_script:
-            await stage._maybe_queue_briefing_refresh_tasks(run_id='r1')
+        await run_briefing_refresh(
+            None,
+            _scope('reify', '/tmp/reify'),
+            filtered_task_tree=None,
+            run_id='r1',
+            briefing_gap_source=gap_source,
+        )
 
-        mock_script.assert_not_called()
+        gap_source.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

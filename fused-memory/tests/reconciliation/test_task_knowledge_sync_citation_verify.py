@@ -112,9 +112,6 @@ async def _run_stage2(deps: dict, flagged: list[dict[str, Any]]):
             new=AsyncMock(return_value=_stage_result(flagged)),
         ),
         patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-        patch.object(
-            stage, '_maybe_queue_briefing_refresh_tasks', new=AsyncMock(return_value=None)
-        ),
         patch.object(stage, '_apply_post_flight_guards', new=AsyncMock(return_value=None)),
         patch.object(
             stage, '_run_entity_standing_decision_growth_sweep', new=AsyncMock(return_value=None)
@@ -369,9 +366,6 @@ async def _run_stage2_with_rrs(deps: dict, state, cited: tuple[str, ...]):
             new=AsyncMock(side_effect=_fake_cli),
         ),
         patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-        patch.object(
-            stage, '_maybe_queue_briefing_refresh_tasks', new=AsyncMock(return_value=None)
-        ),
         patch.object(stage, '_apply_post_flight_guards', new=AsyncMock(return_value=None)),
         patch.object(
             stage, '_run_entity_standing_decision_growth_sweep', new=AsyncMock(return_value=None)
