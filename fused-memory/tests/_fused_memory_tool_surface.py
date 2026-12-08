@@ -51,6 +51,7 @@ REVIEWED_FUSED_MEMORY_STAGE_SAFE = frozenset(
         'get_status_counts',
         'get_external_statuses',
         'get_task',
+        'get_task_facts',
         'list_tickets',
         'search_tasks',
         'find_tasks_by_metadata',
