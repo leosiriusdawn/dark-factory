@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from shared.account_reserve import WorkClassSource
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
+    from shared.invocation_outcome import InvocationOutcome
     from shared.usage_gate import PoolFrozen, UsageGate
     from shared.vllm_bridge import VllmBridge
 else:
@@ -101,6 +102,33 @@ def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bo
     return invoke_kwargs.get('endpoint') is None and AGENT_ENDPOINT_VARS.isdisjoint(
         invoke_kwargs.get('env_overrides') or {},
     )
+
+
+@dataclass(frozen=True)
+class _UnleasedSlot:
+    """The slot an invocation that spends no pool account runs in.
+
+    It leases nothing and presents no token, so the pool has nothing to learn
+    from it: no verdict settles a pool account, and no failure is a pool
+    account's cap. *account_name* names the backend's own credential.
+    """
+
+    account_name: str
+    token: None = None
+    lease: None = None
+
+    @classmethod
+    def for_backend(cls, backend: str) -> contextlib.nullcontext[_UnleasedSlot]:
+        return contextlib.nullcontext(cls(account_name=f'{backend}-own-credential'))
+
+    def confirm(self, cost_usd: float = 0.0) -> None:
+        pass
+
+    def report(self, outcome: InvocationOutcome) -> None:
+        pass
+
+    def detect_cap_hit(self, stderr: str, output: str, backend: str = 'claude') -> bool:
+        return False
 
 
 # Bounded retry budget for a pre-turn CLI rejection (task 3143 / esc-3118-1):
@@ -159,7 +187,7 @@ _WATCHDOG_WORKING_POLL_SECS = 60.0
 # the working-regime poll is 60s, so a poll-relative yardstick would mask a 5s
 # read that already indicates a badly saturated executor.
 _WATCHDOG_SLOW_READ_WARN_SECS = 1.0
-_DEFAULT_CAP_WAIT_SANITY_SECS = 14 * 86400  # 14 days: outer sanity bound for patient cap waits
+DEFAULT_CAP_WAIT_SANITY_SECS = 14 * 86400  # 14 days: outer sanity bound for patient cap waits
 _CAP_WAIT_LOG_INTERVAL_SECS = 600.0  # emit at most one cap_wait log per ~10 min
 
 CAP_HIT_RESUME_PROMPT = (
@@ -2523,7 +2551,7 @@ async def invoke_with_cap_retry(
     task_id: str = '',
     project_id: str = '',
     role: str = '',
-    cap_wait_sanity_secs: float | None = _DEFAULT_CAP_WAIT_SANITY_SECS,
+    cap_wait_sanity_secs: float | None = DEFAULT_CAP_WAIT_SANITY_SECS,
     max_cap_retries: int | None = None,
     rebuild_prompt: PromptBuilder | None = None,
     resume_delivers_prompt: bool = False,
@@ -2574,7 +2602,7 @@ async def invoke_with_cap_retry(
     measured from call start.  It bounds the cap-retry loop and, through the
     time left on it, the gate's park on a pool with no admissible account.
     Once it is spent ``AllAccountsCappedException`` is raised so the caller
-    can escalate.  Defaults to 14 days (``_DEFAULT_CAP_WAIT_SANITY_SECS``).
+    can escalate.  Defaults to 14 days (``DEFAULT_CAP_WAIT_SANITY_SECS``).
     Pass ``None`` to wait indefinitely.  A caller that must not wait that
     long passes its own bound, and names and justifies it beside the call.
     A caller-side ``asyncio.wait_for`` is no substitute, because it cannot
@@ -2597,6 +2625,11 @@ async def invoke_with_cap_retry(
     to park and lets ``PoolFrozen`` propagate unconverted, for a caller that
     must defer rather than wait and must tell a cap from rejected
     credentials, which will not clear at a reset (task 6042).
+
+    An invocation that spends no pool account (``_spends_leased_account``)
+    takes no pool slot: it never parks on, leases from or waits behind the
+    pool, and is dispatched with ``oauth_token=None``. Its own backend's cap
+    window is still waited out within *cap_wait_sanity_secs*.
 
     *work_class* is the caller's class for the allowance reserve
     (plans/allowance-reserve-by-account-prd.md §6.1): a ``WorkClass`` or a
@@ -2962,7 +2995,9 @@ async def invoke_with_cap_retry(
                                 park=park_on_frozen_pool,
                                 max_wait_secs=park_allowance,
                                 **slot_kwargs,
-                            ),
+                            )
+                            if spends_leased_account
+                            else _UnleasedSlot.for_backend(backend),
                         )
                     except PoolFrozen as frozen:
                         if not park_on_frozen_pool:

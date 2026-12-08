@@ -281,7 +281,7 @@ def build_eval_env() -> dict[str, str]:
     THE ROSTER. Evals have NO dedicated account. They draw on the same
     shared fleet pool as every other invocation and tolerate cap/429
     events via ``invoke_with_cap_retry``'s shared default cap-wait patience
-    (``shared/src/shared/cli_invoke.py::_DEFAULT_CAP_WAIT_SANITY_SECS``)
+    (``shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS``)
     plus session ``--resume`` (see ``orchestrator.evals.runner``), rather
     than via a private reserve. Account A is reserved for INTERACTIVE use only —
     Leo's own sessions exhaust its weekly cap most weeks, so it never

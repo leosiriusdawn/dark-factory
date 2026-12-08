@@ -6130,7 +6130,7 @@ class TestCuratorCapWaitSanityBound:
         """(a) _CURATOR_CAP_WAIT_SANITY_SECS is importable, >0, <14d, <=600s."""
         from fused_memory.middleware.task_curator import _CURATOR_CAP_WAIT_SANITY_SECS
 
-        _FOURTEEN_DAYS_SECS = 14 * 86400  # shared._DEFAULT_CAP_WAIT_SANITY_SECS value
+        _FOURTEEN_DAYS_SECS = 14 * 86400  # shared.DEFAULT_CAP_WAIT_SANITY_SECS value
         assert _CURATOR_CAP_WAIT_SANITY_SECS > 0
         assert _CURATOR_CAP_WAIT_SANITY_SECS < _FOURTEEN_DAYS_SECS  # < 14 days
         assert _CURATOR_CAP_WAIT_SANITY_SECS <= 600.0  # minutes, not days
