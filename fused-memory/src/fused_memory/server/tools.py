@@ -57,7 +57,11 @@ from fused_memory.backends.task_projection import (
 )
 from fused_memory.backends.task_rows_sql import window_count_error
 from fused_memory.config.reload import apply_reload
-from fused_memory.config.schema import DEFAULT_CONFIG_PATH, FusedMemoryConfig
+from fused_memory.config.schema import (
+    DEFAULT_CONFIG_PATH,
+    FusedMemoryConfig,
+    ProceduralTopicCluster,
+)
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
 from fused_memory.mcp_tools.scheduler_state import (
@@ -224,11 +228,14 @@ from fused_memory.server.markup_tripwire import (
 )
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
 from fused_memory.server.near_duplicate_guard import (
+    LiveGate,
     build_near_duplicate_block,
     build_topic_cluster_block,
+    confirm_live_gate,
     cosine_of,
     find_matching_topic_cluster,
     find_near_duplicate_memory,
+    gate_task_ref,
     resolve_near_dup_guard_enabled,
     resolve_near_dup_threshold,
     resolve_retired_derived_topic_ids,
@@ -2209,6 +2216,15 @@ def create_mcp_server(
             )
         return None
 
+    async def _live_topic_gate(cluster: ProceduralTopicCluster) -> LiveGate | None:
+        """The cluster's gate iff the live registry reports it open; one read, only for a gated cluster."""
+        gate = cluster.gate
+        if gate is None:
+            return None
+        ref = gate_task_ref(gate)
+        facts = (await read_task_facts([ref], reader=_task_facts_reader, known_projects=_kp))[ref]
+        return confirm_live_gate(cluster.topic_id, gate, facts, project_root=_kp.get(gate.project_id))
+
     async def _claim_ticket_rows(claims: list[Any]) -> dict[str, Any]:
         """Registry row per ticket claim, keyed by ticket id.
 
@@ -3689,8 +3705,8 @@ def create_mcp_server(
         the content matches a
         known-contradictory topic cluster
         (error_type=ProceduralKnowledgeKnownTopicClusterWriteRejected) — do NOT
-        add another entry; consolidate/update the existing entries for that
-        topic, or add context to the human gate task named in the block's hint;
+        add another entry; follow the block's hint. The block carries a
+        structured, project-qualified `gate` only while that gate task is open;
         and (2) a cosine near-duplicate guard when the content matches an
         existing entry at high similarity
         (error_type=ProceduralKnowledgeNearDuplicateWriteRejected). For either,
@@ -4173,13 +4189,15 @@ def create_mcp_server(
                 topic_match = find_matching_topic_cluster(content, topic_clusters)
                 if topic_match is not None:
                     matched_cluster, matched_phrases = topic_match
+                    live_gate = await _live_topic_gate(matched_cluster)
                     return await record_rejected_write(
                         write_journal,
                         submitted,
                         RejectingGate.TOPIC_CLUSTER,
                         {
                             **build_topic_cluster_block(
-                                agent_id, content, matched_cluster, matched_phrases
+                                agent_id, content, matched_cluster, matched_phrases,
+                                live_gate=live_gate,
                             ),
                             'category': category,
                         },
