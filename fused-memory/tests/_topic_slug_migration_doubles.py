@@ -19,8 +19,8 @@ class StoresDouble:
     ``normalize_topic_slugs`` reads, so a reach for any other one fails loudly.
     """
 
-    service: object
-    mem0: object
+    service: MagicMock
+    mem0: MagicMock
 
 
 def without_backends(service: MagicMock) -> MagicMock:
