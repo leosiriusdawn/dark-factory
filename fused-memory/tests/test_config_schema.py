@@ -2812,9 +2812,8 @@ class TestProceduralTopicGuardClustersDefault:
     """
 
     # The surviving seed, in seed order. `npx-pyright-eacces-agent-sandbox`
-    # (task 3862) was registered prospectively ahead of its still-blocked
-    # human gate 3417, on the same precedent as the two architect clusters
-    # and ruff-format.
+    # (task 3862) was registered prospectively, on the same precedent as the
+    # two architect clusters and ruff-format.
     EXPECTED = (
         'pytest-xdist-serial-override',
         'architect-report-task-already-done-main-reachability',
@@ -2885,6 +2884,37 @@ class TestProceduralTopicGuardClustersDefault:
                     f'occurrence -- it would score two distinct hits and defeat '
                     f'min_phrase_hits'
                 )
+
+    UNQUALIFIED_TASK_ID = re.compile(r'(?i)(?<![\w:])(?:task|gate)\s+#?\d+')
+
+    def test_no_seeded_hint_names_an_unqualified_task_id(self):
+        """A bare task id resolves against whichever project the reader is in, and dark-factory 2973 is not reify 2973.
+
+        So a gate must be the structured, liveness-checked ``gate`` field, and
+        any other task mention must read 'project_id:N'. This is the hermetic
+        half of "no seeded hint cites a terminal gate"; add_memory's
+        render-time liveness check is the live half.
+        """
+        for cluster in ReconciliationConfig().procedural_knowledge_topic_guard_clusters:
+            found = self.UNQUALIFIED_TASK_ID.search(cluster.hint)
+            assert found is None, (
+                f'{cluster.topic_id}: hint names an unqualified task id {found.group(0)!r}'
+            )
+
+    @pytest.mark.parametrize('topic_id', EXPECTED)
+    def test_every_seeded_cluster_renders_a_reachable_action(self, topic_id):
+        """The RENDERED block, never the module default, offers the override and the escalation.
+
+        Asserting on ``_TOPIC_CLUSTER_DEFAULT_HINT`` would pass vacuously:
+        every seeded cluster sets its own hint, which replaces the default.
+        """
+        cluster = _seeded_cluster(topic_id)
+        content = ' | '.join(cluster.phrases)
+        match = find_matching_topic_cluster(content, [cluster])
+        assert match is not None, f'{topic_id} must match its own phrases'
+        block = build_topic_cluster_block('claude-task-1-implementer', content, *match)
+        assert 'allow_near_duplicate' in block['hint']
+        assert 'escalate_blocker' in block['hint']
 
 
 class TestTopicClusterAutoseedEnabledLeaf:
@@ -3083,10 +3113,10 @@ class TestPytestXdistSerialOverrideCluster:
 
 class TestReportTaskAlreadyDoneMainReachabilityCluster:
     """Topic-guard cluster for the architect report_task_already_done /
-    main-reachable-commit family (gate task 3011, still open -- its 12-entry
-    cluster awaits a consolidation ruling). Registered prospectively so the
-    cluster stops growing while 3011 is parked; see the guard's other
-    known-contradictory seeds (plan-tools, venv-shadowing) above.
+    main-reachable-commit family. Its 12-entry corpus was adjudicated into
+    three subcase canonicals, which the hint names. Registered prospectively
+    so the cluster stops growing; see the guard's other known-contradictory
+    seeds (plan-tools, venv-shadowing) above.
     """
 
     TOPIC_ID = 'architect-report-task-already-done-main-reachability'
@@ -3100,7 +3130,13 @@ class TestReportTaskAlreadyDoneMainReachabilityCluster:
             '_handle_already_done_report',
         ]
         assert cluster.min_phrase_hits == 2
-        assert '3011' in cluster.hint
+        assert cluster.gate is None
+        for canonical in (
+            '7a9b4757-3cb8-40a1-a7bc-dc349d0ddccd',
+            '74542b31-8ad5-40e9-830f-798328572d8a',
+            '8c7b99dc-1c11-4428-a6fb-afbf1f4c890a',
+        ):
+            assert canonical in cluster.hint
 
     def test_matches_representative_near_duplicate_note(self):
         cluster = _seeded_cluster(self.TOPIC_ID)
@@ -3117,7 +3153,7 @@ class TestReportTaskAlreadyDoneMainReachabilityCluster:
         cluster = _seeded_cluster(self.TOPIC_ID)
         # Only 'merge-base --is-ancestor' occurs here (1 distinct hit) -- a
         # plain git-ancestry-check note unrelated to report_task_already_done
-        # must NOT reach min_phrase_hits and mis-route to gate 3011.
+        # must NOT reach min_phrase_hits and be blocked as this topic.
         assert find_matching_topic_cluster(MERGE_BASE_NEGATIVE_CONTROL_NOTE, [cluster]) is None
 
     def test_handler_name_alone_qualifies_the_cluster(self):
@@ -3145,7 +3181,7 @@ class TestReportTaskAlreadyDoneMainReachabilityCluster:
 
 class TestArchitectPlanRevalidationRequeueLockCluster:
     """Topic-guard cluster for the architect plan-revalidation after
-    requeue/lock family (gate task 2973, already adjudicated). Phrases are
+    requeue/lock family (already adjudicated). Phrases are
     drawn verbatim from the resulting canonical Mem0 entries 6a96a020
     (subcase plan_json_gitignore_wipe) and 974b0adb (subcase
     lost_plan_reconstruction).
@@ -3164,7 +3200,16 @@ class TestArchitectPlanRevalidationRequeueLockCluster:
             'lane reseed',
         ]
         assert cluster.min_phrase_hits == 2
-        assert '2973' in cluster.hint
+        assert cluster.gate is None
+        assert '6a96a020-6193-4a7e-82a6-4f27bcf5378e' in cluster.hint
+        assert '974b0adb-ed54-44bd-aa12-aeaeae8b3ea6' in cluster.hint
+
+    def test_hint_routes_the_reseed_sub_case_to_its_entry(self):
+        """A restated reseed note is a SKIP against its own entry; only a new finding overrides."""
+        hint = _seeded_cluster(self.TOPIC_ID).hint
+        assert 'reseed' in hint
+        assert '469817b9-0f8f-41f8-8f13-ac00ecdfc2fb' in hint
+        assert 'allow_near_duplicate' in hint
 
     def test_matches_representative_near_duplicate_note(self):
         cluster = _seeded_cluster(self.TOPIC_ID)
@@ -3181,7 +3226,7 @@ class TestArchitectPlanRevalidationRequeueLockCluster:
         cluster = _seeded_cluster(self.TOPIC_ID)
         # A generic plan-tools note (not about revalidation-after-requeue)
         # only hits '.task/plan.json' (1 distinct hit) -- must NOT reach
-        # min_phrase_hits and mis-route to gate 2973.
+        # min_phrase_hits and be blocked as this topic.
         unrelated_note = (
             'Use create_plan and add_plan_step to build the plan; the '
             'plan-tools state persists in .task/plan.json.'
@@ -3218,7 +3263,7 @@ class TestArchitectPlanRevalidationRequeueLockCluster:
         the warm-lane / session-resume / transcript-archival subsystems, so
         seeding it beside 'lane reseed' would have let an ordinary note about
         lane recycling reach min_phrase_hits with no plan mentioned at all --
-        and routed it to gate 2973, whose hint is about lost plans. The
+        and blocked it under this cluster, whose hint is about lost plans. The
         sub-case is anchored on '.task/plan.json' instead; this pins that the
         lane path is NOT a phrase.
         """
@@ -3334,8 +3379,8 @@ class TestStraddlingThreeClustersRegression:
 
 class TestRuffFormatNotAnEnforcedGateCluster:
     """Topic-guard cluster for the "`ruff format` is not an enforced gate;
-    only `ruff check` / pyright gate commits" family (gate task 3342, still
-    blocked -- its ~14-entry cluster awaits a consolidation ruling).
+    only `ruff check` / pyright gate commits" family. Its ~14-entry corpus
+    was consolidated into a canonical entry and CONTRIBUTING.md section 3.
 
     Unlike every earlier seed, this cluster's corpus spans BOTH
     ``procedural_knowledge`` (11 entries) and ``preferences_and_norms`` (3
@@ -3361,7 +3406,8 @@ class TestRuffFormatNotAnEnforcedGateCluster:
             'not format-clean',
         ]
         assert cluster.min_phrase_hits == 2
-        assert '3342' in cluster.hint
+        assert cluster.gate is None
+        assert 'a1792a9a-b15e-4c27-b905-77a739267000' in cluster.hint
 
     def test_matches_representative_near_duplicate_note(self):
         note = (
@@ -3493,7 +3539,7 @@ class TestRuffFormatNotAnEnforcedGateCluster:
     def test_does_not_match_unrelated_lint_or_format_notes(self, note):
         # Each note reaches at most 1 distinct hit -- below min_phrase_hits --
         # so an ordinary lint, hook or format observation must NOT be
-        # soft-blocked and mis-routed to gate 3342.
+        # soft-blocked.
         assert find_matching_topic_cluster(note, [self._cluster()]) is None
 
     @pytest.mark.parametrize(
@@ -3517,7 +3563,7 @@ class TestRuffFormatNotAnEnforcedGateCluster:
         seed's schema.py comment knowingly accepts. The 'ruff format' +
         'ruff check' anchor pair reaches min_phrase_hits=2 on its own, so an
         ordinary note that merely NAMES both tools -- saying nothing about
-        gates -- is soft-blocked and routed to gate 3342.
+        gates -- is soft-blocked.
 
         It is accepted rather than tuned away because both alternatives are
         worse. Dropping 'ruff check' would stop the cluster matching the
@@ -3564,8 +3610,8 @@ class TestRuffFormatNotAnEnforcedGateCluster:
 
 class TestNpxPyrightEaccesAgentSandboxCluster:
     """Topic-guard cluster for the "`npx pyright` fails with npm EACCES on
-    /home/leo/.npm/_cacache" family (gate task 3417, still blocked behind
-    3524 -- its 21-entry cluster awaits a consolidation ruling).
+    /home/leo/.npm/_cacache" family. Its 21-entry corpus was consolidated
+    into one canonical entry, which the hint names.
 
     Unlike the earlier seeds, this cluster is internally CONTRADICTORY rather
     than merely redundant: some members assert root-owned npm-cache files and
@@ -3581,17 +3627,17 @@ class TestNpxPyrightEaccesAgentSandboxCluster:
     def _cluster(cls):
         return _seeded_cluster(cls.TOPIC_ID)
 
-    def test_cluster_present_and_routes_to_gate_3417(self):
+    def test_cluster_present_and_hint_contract(self):
         """The registration + hint contract.
 
         The hint has to carry four things a routed writer needs, because the
         block is SOFT and the hint is genuinely the only thing they read --
         ``build_topic_cluster_block`` puts the cluster's ``hint`` in the
-        response and adds no generic remediation text of its own: the gate
-        task to add context to (3417), an explicit warning about the `sudo
-        chown` remedy several members prescribe -- so a writer cannot
-        re-derive the harmful fix from the same symptom -- the task that
-        owns the real fix (3162), and the cross-project escape hatch.
+        response and adds no generic remediation text of its own: the
+        canonical entry, an explicit warning about the `sudo chown` remedy
+        several members prescribe -- so a writer cannot re-derive the harmful
+        fix from the same symptom -- the task that owns the real fix
+        (dark_factory:3162), and the cross-project escape hatch.
 
         That last one is pinned because of accepted residual (3): this guard
         is not project-scoped, so it also blocks other projects' npm-EACCES
@@ -3621,9 +3667,11 @@ class TestNpxPyrightEaccesAgentSandboxCluster:
         cluster = self._cluster()
         assert cluster.min_phrase_hits == 2
         assert cluster.sufficient_phrases == []
-        assert '3417' in cluster.hint
+        assert cluster.gate is None
+        assert 'edebfc8e-03c4-41f7-815d-aa5527b26b17' in cluster.hint
         assert 'sudo chown' in cluster.hint
-        assert '3162' in cluster.hint
+        assert 'dark_factory:3162' in cluster.hint
+        assert 'f9c9ea2a-d8d2-43ab-a267-9f6740d290fe' in cluster.hint
         assert 'allow_near_duplicate' in cluster.hint
 
     def test_cluster_present_with_expected_phrases(self):
@@ -3800,7 +3848,7 @@ class TestNpxPyrightEaccesAgentSandboxCluster:
         'root-owned' and the verbatim npm string 'cache folder contains
         root-owned files' were both rejected as phrases. Measured -- adding
         either raises this note to 2 hits, soft-blocking a generic
-        toolchain-cache EACCES observation and mis-routing it to gate 3417.
+        toolchain-cache EACCES observation under this cluster.
         Pinning it here means a future tuner who re-adds those phrases gets a
         red test rather than a silent widening.
 
@@ -3832,9 +3880,8 @@ class TestNpxPyrightEaccesAgentSandboxCluster:
         No phrase can separate them: the discriminating vocabulary ('--offline',
         'network fetch') appears only in the EXCLUDED entry, so keying on it
         would invert the guard. And the cost is small -- the block is SOFT,
-        overridable with metadata={'allow_near_duplicate': True}, and it routes
-        the writer to 3417, whose description documents this very exclusion.
-        So a writer lands on the right reading rather than a lost write.
+        overridable with metadata={'allow_near_duplicate': True}, so a
+        distinct finding is not a lost write.
 
         Pinned so the boundary is executable: a future tuner narrowing the
         phrase list can tell 'intended residual' from 'regression'.
@@ -3918,7 +3965,7 @@ class TestNpxPyrightEaccesAgentSandboxCluster:
         test above. The cost is bounded meanwhile: the block is SOFT, and the
         hint now tells a non-dark-factory writer this is a known false
         positive, to re-submit with allow_near_duplicate, and that their case
-        belongs to task 3162 rather than gate 3417.
+        belongs to dark_factory:3162 rather than to this cluster.
         """
         result = find_matching_topic_cluster(note, [self._cluster()])
         assert result is not None, (
@@ -3940,10 +3987,9 @@ class TestNpxPyrightEaccesAgentSandboxCluster:
         The pre-commit hook pins pyright-python at 1.1.408 while the verify
         lane's unpinned `npx pyright` resolved 1.1.411 (member 604ed99f).
 
-        So a writer recording that correction SHOULD be routed to 3417 rather
-        than opening a 22nd standalone entry -- which is exactly what the soft
-        block does. Pinned so it is not mistaken for a false positive and
-        tuned away.
+        So a writer recording that correction SHOULD be stopped at this
+        cluster's block rather than opening a 22nd standalone entry. Pinned so
+        it is not mistaken for a false positive and tuned away.
         """
         note = (
             'Version note: /home/leo/src/dark-factory/.venv/bin/pyright is pinned '
