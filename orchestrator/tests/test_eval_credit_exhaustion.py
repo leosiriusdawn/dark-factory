@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import pytest
-from orchestrator.evals.credit_exhaustion import exhaustion_classifier, plan_exhausted
 
+from orchestrator.evals.credit_exhaustion import exhaustion_classifier, plan_exhausted
 from orchestrator.evals.credits import CreditPlan
 from orchestrator.evals.metrics import ProviderRefusalRecord
 
