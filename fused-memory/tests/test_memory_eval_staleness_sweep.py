@@ -33,6 +33,9 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
+from _maintenance_stores_over import stores_over_doubles
+
+from fused_memory.maintenance._utils import MaintenanceStores
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'memory_eval_staleness_sweep.py'
 
@@ -2502,17 +2505,13 @@ for _name in _MEM0_WRITES:
     setattr(_Mem0Facet, _name, _tripwire(_name))
 
 
-def _stores_for(double, config: Any = None) -> Any:
-    """The MaintenanceStores a run over the _StoreDouble *double* holds. It reads no graph."""
-    from unittest.mock import AsyncMock, MagicMock
+def _stores_for(double, config: Any = None) -> MaintenanceStores:
+    """The stores a run over the _StoreDouble *double* holds. They read no graph."""
+    from unittest.mock import MagicMock
 
-    from fused_memory.maintenance._utils import MaintenanceStores
-    from fused_memory.services.write_journal import WriteJournal
-
-    return MaintenanceStores(
-        config=config, service=double.service, graphiti=MagicMock(spec=[]),
-        mem0=double.mem0, write_journal=AsyncMock(spec=WriteJournal),
-    )
+    return stores_over_doubles(
+        config=config, service=double.service, graphiti=MagicMock(spec=[]), mem0=double.mem0,
+    ).stores
 
 
 def _seeded_double(*, search_results=None) -> _StoreDouble:

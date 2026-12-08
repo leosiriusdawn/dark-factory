@@ -19,7 +19,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
+from _maintenance_stores_over import stores_over_doubles
 
+from fused_memory.maintenance._utils import MaintenanceStores
 from fused_memory.models.enums import MEM0_PRIMARY, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.reconciliation.prompts import (
@@ -72,21 +74,17 @@ class _Store:
         return self._by_id.get((project_id, memory_id))
 
 
-def _stores_over(service, mem0) -> Any:
-    """A MaintenanceStores pairing *service* with *mem0*; it reads no config or graph."""
-    from fused_memory.maintenance._utils import MaintenanceStores
-    from fused_memory.services.write_journal import WriteJournal
-
-    return MaintenanceStores(
-        config=MagicMock(spec=[]), service=service, graphiti=MagicMock(spec=[]),
-        mem0=mem0, write_journal=AsyncMock(spec=WriteJournal),
-    )
+def _stores_over(service, mem0) -> MaintenanceStores:
+    """Stores pairing *service* with *mem0*; they read no config or graph."""
+    return stores_over_doubles(
+        config=MagicMock(spec=[]), service=service, graphiti=MagicMock(spec=[]), mem0=mem0,
+    ).stores
 
 
 def _population_stores(
     scrolled: dict[tuple[str, str], list[dict]] | None = None,
     by_id: dict[tuple[str, str], dict] | None = None,
-) -> Any:
+) -> MaintenanceStores:
     """The stores the population read takes: *scrolled* rows on the Mem0
     double, *by_id* behind the service double."""
     return _stores_over(_Store(by_id=by_id), _Mem0(scrolled or {}))
@@ -100,7 +98,7 @@ def _stored(memory_id: str, **metadata: Any) -> dict:
     return {'id': memory_id, 'content': f'content of {memory_id}', 'metadata': metadata}
 
 
-def _enumerate(stores: Any, projects=('dark_factory', 'reify')):
+def _enumerate(stores: MaintenanceStores, projects=('dark_factory', 'reify')):
     import asyncio
 
     return asyncio.run(_mod().enumerate_population(
@@ -108,7 +106,7 @@ def _enumerate(stores: Any, projects=('dark_factory', 'reify')):
     ))
 
 
-def _one_project_store(rows: list[tuple[str, str | None, dict]]) -> Any:
+def _one_project_store(rows: list[tuple[str, str | None, dict]]) -> MaintenanceStores:
     """``procedural_knowledge`` rows in dark_factory, each live with *metadata*."""
     return _population_stores(
         scrolled={('dark_factory', 'procedural_knowledge'): [
@@ -128,9 +126,9 @@ def _ids(writes: list[dict]) -> list[str]:
 
 class TestEnumeration:
     def test_every_project_scrolls_every_mem0_primary_category(self) -> None:
-        store = _population_stores()
-        _enumerate(store)
-        assert store.mem0.calls == [
+        mem0 = _Mem0({})
+        _enumerate(_stores_over(_Store(), mem0))
+        assert mem0.calls == [
             (project, {'category': category})
             for project in ('dark_factory', 'reify')
             for category in CATEGORIES
@@ -617,7 +615,8 @@ class TestTheCommandLine:
     ) -> None:
         from fused_memory.maintenance._utils import ServiceOpen
 
-        stores = _population_stores()
+        mem0 = _Mem0({})
+        stores = _stores_over(_Store(), mem0)
         opened: list[Any] = []
 
         @contextlib.asynccontextmanager
@@ -630,4 +629,4 @@ class TestTheCommandLine:
 
         assert _mod().main(['--out-root', str(tmp_path), '--projects', 'reify']) == 0
         assert opened == [ServiceOpen.READS]
-        assert stores.mem0.calls == [('reify', {'category': category}) for category in CATEGORIES]
+        assert mem0.calls == [('reify', {'category': category}) for category in CATEGORIES]

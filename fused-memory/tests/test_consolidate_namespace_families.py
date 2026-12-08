@@ -16,6 +16,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 import pytest
 from _fm_helpers import load_script_module
 from _graph_access_fake import FakeGraphAccess
+from _maintenance_stores_over import stores_over_doubles
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -27,7 +28,6 @@ from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.maintenance._utils import MaintenanceStores
 from fused_memory.maintenance.cross_graph_move import SubgraphEdgeResult
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'consolidate_namespace_families.py'
@@ -2062,11 +2062,13 @@ def _make_run_qdrant_mock(
 
 class RunWiring(NamedTuple):
     """What run() is handed: the stores, and the raw-client opener with the
-    configs it was entered with."""
+    configs it was entered with; beside them, the journal double the stores
+    were built over."""
 
-    stores: Any
+    stores: MaintenanceStores
     open_qdrant: Any
     opened: list
+    write_journal: Any
 
 
 def _make_run_wiring(
@@ -2075,16 +2077,15 @@ def _make_run_wiring(
     *,
     budget_exhausted: set[str] | None = None,
 ) -> RunWiring:
-    """The MaintenanceStores and raw-client opener run() consumes.
+    """The stores and raw-client opener run() consumes.
 
     ``stores.graphiti`` is *graphiti*; ``stores.mem0`` is the Mem0Backend
     double whose ``scroll_collection_pages`` ``merge_collection`` drains to
     migrate a collection (task 3225 -- the paging lives in the backend). The
-    service double carries no backend attribute, and the write journal is a
-    WriteJournal double. The opener yields *qdrant_client*, the raw transport
-    of the upsert/delete/count paths. The collection-merge PREFLIGHT is no
-    drain at all: it reads the raw client's count(), so a collection is
-    drained exactly ONCE per --apply pass.
+    service double carries no backend attribute. The opener yields
+    *qdrant_client*, the raw transport of the upsert/delete/count paths. The
+    collection-merge PREFLIGHT is no drain at all: it reads the raw client's
+    count(), so a collection is drained exactly ONCE per --apply pass.
 
     *budget_exhausted* names collections whose paging generator raises
     ``ScrollPageBudgetExhausted`` after yielding everything it has, modelling
@@ -2105,9 +2106,8 @@ def _make_run_wiring(
 
     mem0 = MagicMock()
     mem0.scroll_collection_pages = _scroll_collection_pages
-    stores = MaintenanceStores(
-        config=MagicMock(), service=MagicMock(spec=MemoryService), graphiti=graphiti,
-        mem0=mem0, write_journal=AsyncMock(spec=WriteJournal),
+    doubles = stores_over_doubles(
+        service=MagicMock(spec=MemoryService), graphiti=graphiti, mem0=mem0,
     )
     opened: list = []
 
@@ -2116,12 +2116,12 @@ def _make_run_wiring(
         opened.append(config)
         yield qdrant_client
 
-    return RunWiring(stores, open_qdrant, opened)
+    return RunWiring(doubles.stores, open_qdrant, opened, doubles.write_journal)
 
 
-def _journal_rows(stores, operation: str) -> list[dict]:
+def _journal_rows(write_journal, operation: str) -> list[dict]:
     return [
-        call.kwargs for call in stores.write_journal.log_write_op.await_args_list
+        call.kwargs for call in write_journal.log_write_op.await_args_list
         if call.kwargs['operation'] == operation
     ]
 
@@ -3111,7 +3111,7 @@ class TestRunOpensTheRawClientAndJournalsItsRawWrites:
         assert any(graph.ro_query.await_count for graph in wired.graphs.values()), (
             "the graph reads go through the stores' graph backend"
         )
-        wiring.stores.write_journal.log_write_op.assert_not_awaited()
+        wiring.write_journal.log_write_op.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_each_merged_collection_journals_one_success_row(
@@ -3125,7 +3125,7 @@ class TestRunOpensTheRawClientAndJournalsItsRawWrites:
         )
 
         assert wiring.opened == [wiring.stores.config], 'one raw client per run'
-        rows = _journal_rows(wiring.stores, _COLLECTION_MERGE_OPERATION)
+        rows = _journal_rows(wiring.write_journal, _COLLECTION_MERGE_OPERATION)
         assert [row['params'] for row in rows] == [
             {'source': source, 'target': target}
             for source, target in _mod.COLLECTION_MERGES.items()
@@ -3152,7 +3152,7 @@ class TestRunOpensTheRawClientAndJournalsItsRawWrites:
         )
 
         (row,) = [
-            row for row in _journal_rows(wiring.stores, _COLLECTION_MERGE_OPERATION)
+            row for row in _journal_rows(wiring.write_journal, _COLLECTION_MERGE_OPERATION)
             if row['params']['source'] == 'fused_dark-factory'
         ]
         assert (row['success'], row['error']) == (False, 'enumeration_incomplete')
@@ -3172,7 +3172,7 @@ class TestRunOpensTheRawClientAndJournalsItsRawWrites:
         )
 
         (row,) = [
-            row for row in _journal_rows(wiring.stores, _COLLECTION_MERGE_OPERATION)
+            row for row in _journal_rows(wiring.write_journal, _COLLECTION_MERGE_OPERATION)
             if row['params']['source'] == 'fused_dark-factory'
         ]
         assert (row['success'], row['error']) == (False, 'delete_failed')
@@ -3193,7 +3193,7 @@ class TestRunOpensTheRawClientAndJournalsItsRawWrites:
 
         sources = [
             row['params']['source']
-            for row in _journal_rows(wiring.stores, _COLLECTION_MERGE_OPERATION)
+            for row in _journal_rows(wiring.write_journal, _COLLECTION_MERGE_OPERATION)
         ]
         assert 'fused_dark-factory' not in sources
         assert sources, 'positive control: the uncapped collections are still journaled'
@@ -3216,7 +3216,7 @@ class TestRunOpensTheRawClientAndJournalsItsRawWrites:
 
         rows = {
             row['params']['collection']: row
-            for row in _journal_rows(wiring.stores, _EMPTY_COLLECTION_DELETE_OPERATION)
+            for row in _journal_rows(wiring.write_journal, _EMPTY_COLLECTION_DELETE_OPERATION)
         }
         assert list(rows) == list(_mod.EMPTY_COLLECTION_CLEANUP)
         assert (rows['fused_knowlive']['success'], rows['fused_knowlive']['error']) == (
@@ -3246,7 +3246,7 @@ class TestRunOpensTheRawClientAndJournalsItsRawWrites:
 
         rows = {
             row['params']['key']: row
-            for row in _journal_rows(wiring.stores, _JUNK_KEY_DELETE_OPERATION)
+            for row in _journal_rows(wiring.write_journal, _JUNK_KEY_DELETE_OPERATION)
         }
         assert list(rows) == [*_mod.JUNK_KEYS, *_mod.GRAPH_FAMILY_ALIASES]
         assert rows['test-project']['params'] == {'key': 'test-project', 'node_count': 0}
