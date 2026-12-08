@@ -21,12 +21,12 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from _tree_pass_workers import (
     TreePassWorkerError,
-    partition_by_size,
+    partition_by_cost,
     run_across_workers,
     tree_pass_already_built,
     tree_pass_for,
 )
-from _tree_scan import TreeAnalysis, TreePass, python_files
+from _tree_scan import TreeAnalysis, TreePass, list_files, python_files
 
 import orchestrator
 
@@ -167,32 +167,68 @@ def test_the_default_pass_shares_its_files_across_up_to_sixteen_workers(
     assert len(set(facts.values())) == min(16, len(os.sched_getaffinity(0)))
 
 
-class TestPartitionBySize:
+def _listing_analysis(name: str, *paths: Path) -> TreeAnalysis[None]:
+    return TreeAnalysis(name, lambda: paths, lambda _module: None)
+
+
+def _names(shares: tuple[frozenset[Path], ...]) -> set[frozenset[str]]:
+    return {frozenset(path.name for path in share) for share in shares}
+
+
+class TestPartitionByCost:
     @pytest.mark.parametrize('count', [1, 2, 3, 6, 9])
-    def test_every_path_lands_in_exactly_one_non_empty_share(self, tmp_path: Path, count: int) -> None:
+    def test_every_listed_path_lands_in_exactly_one_non_empty_share(
+        self, tmp_path: Path, count: int,
+    ) -> None:
         root = _tree(tmp_path, {f'm{index}.py': 'x' * (index * 37 % 11) for index in range(6)})
         paths = python_files(root)
+        analyses = (
+            _listing_analysis('all', *paths),
+            _listing_analysis('evens', *paths[::2]),
+            _listing_analysis('first-two', *paths[:2]),
+        )
 
-        shares = partition_by_size(paths, count)
+        shares = partition_by_cost(list_files(analyses), count)
 
         assert len(shares) == min(count, len(paths))
         assert all(shares)
         assert sorted(path for share in shares for path in share) == sorted(paths)
-        assert partition_by_size(reversed(paths), count) == shares
+        assert partition_by_cost(list_files(reversed(analyses)), count) == shares
 
-    def test_the_largest_files_are_spread_before_the_small_ones_fill_in(self, tmp_path: Path) -> None:
-        root = _tree(tmp_path, {'big.py': 'x' * 900, 'mid.py': 'x' * 500, 'a.py': 'x' * 200,
+    def test_a_file_costs_its_size_times_the_number_of_analyses_listing_it(
+        self, tmp_path: Path,
+    ) -> None:
+        root = _tree(tmp_path, {'x.py': 'x' * 300, 'y.py': 'x' * 500, 'a.py': 'x' * 200,
                                 'b.py': 'x' * 200, 'c.py': 'x' * 100})
+        x, y, a, b, c = (root / name for name in ('x.py', 'y.py', 'a.py', 'b.py', 'c.py'))
+        listing = list_files((
+            _listing_analysis('everything', x, y, a, b, c),
+            _listing_analysis('x-again', x),
+            _listing_analysis('x-once-more', x),
+        ))
 
-        shares = partition_by_size(python_files(root), 2)
+        shares = partition_by_cost(listing, 2)
 
-        assert {frozenset(path.name for path in share) for share in shares} == {
-            frozenset({'big.py', 'c.py'}), frozenset({'mid.py', 'a.py', 'b.py'}),
-        }
+        assert _names(shares) == {frozenset({'x.py', 'c.py'}), frozenset({'y.py', 'a.py', 'b.py'})}
+
+    def test_a_listed_path_that_does_not_exist_costs_nothing_and_still_lands_in_one_share(
+        self, tmp_path: Path,
+    ) -> None:
+        root = _tree(tmp_path, {'big.py': 'x' * 300, 'small.py': 'x' * 100})
+        big, small, missing = root / 'big.py', root / 'small.py', root / 'missing.py'
+        listing = list_files((
+            _listing_analysis('present', big, small, missing),
+            _listing_analysis('missing-again', missing),
+            _listing_analysis('missing-once-more', missing),
+        ))
+
+        shares = partition_by_cost(listing, 2)
+
+        assert _names(shares) == {frozenset({'big.py'}), frozenset({'small.py', 'missing.py'})}
 
     def test_no_shares_is_refused(self) -> None:
         with pytest.raises(ValueError, match='at least one share'):
-            partition_by_size([], 0)
+            partition_by_cost(list_files(()), 0)
 
 
 _DYING_GUARD = '''
