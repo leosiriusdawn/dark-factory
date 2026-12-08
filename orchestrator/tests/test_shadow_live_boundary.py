@@ -30,6 +30,7 @@ import pytest
 import pytest_asyncio
 from _briefing_helpers import MEMORY_TRANSPORT
 from _eval_config_lookup import named_eval_config
+from _merge_intake_fixtures import build_intake, fresh_request, settled
 from _shadow_live_rig import (
     CANDIDATES,
     HELD_STATES,
@@ -58,7 +59,6 @@ from _shadow_live_rig import (
 from _workflow_helpers import _derive_meta_root_like_production
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult, AllAccountsCappedException
 from shared.cost_store import CostStore
-from test_merge_lane_finalized_sink import build_intake, fresh_request, settled
 from test_merge_lane_intake_buffers import RecordingLifecycle
 
 from orchestrator import shadow_eval

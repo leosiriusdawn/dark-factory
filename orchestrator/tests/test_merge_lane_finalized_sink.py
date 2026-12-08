@@ -14,33 +14,25 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import README_SEED, seed_repo
+from _merge_intake_fixtures import INTAKE_GIT, build_intake, fresh_request, settled
 from _merge_lane_fakes import branch_merge_request, lane_scene_config, make_lane, merge_through_lane
 from test_merge_lane_intake_buffers import RecordingLifecycle
 
-from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.halt import HaltState
-from orchestrator.merge_lane.intake import MERGE_LANES, enqueue_merge_request
-from orchestrator.merge_lane.intake_buffers import MergeIntake
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.types import (
     ItemLifecycleState,
     MergeOutcome,
     MergeRequest,
-    QueuedBranch,
 )
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
-_GIT = GitConfig(
-    main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
-    push_after_advance=False,
-)
 MERGE_SHA = 'a' * 40
 PAYLOAD_KEYS = {
     'task_id', 'request_id', 'branch', 'state', 'merge_sha', 'snapshot_tip',
@@ -73,51 +65,6 @@ class RecordingJournal:
 
     def remove(self, request_id: str) -> None:
         self.removed.append(request_id)
-
-
-def build_intake(
-    tmp_path: Path, lifecycle: RecordingLifecycle, *,
-    finalized_sink: Any = None, merge_store: Any = None,
-) -> MergeIntake:
-    git_ops = GitOps(_GIT, tmp_path)
-    sink_kwarg = {} if finalized_sink is None else {'finalized_sink': finalized_sink}
-    return MergeIntake(
-        queue=asyncio.Queue(),
-        lanes=MERGE_LANES,
-        lifecycle=lifecycle.port(),
-        halt=HaltState(MERGE_LANES, on_resume=lambda: None),
-        admission_halted=lambda: False,
-        merge_store=merge_store,
-        event_store=EventStore(db_path=tmp_path / 'intake.db', run_id='finalized-sink'),
-        escalation_queue=None,
-        git_ops=lambda: git_ops,
-        frozen_requests=lambda: (),
-        frozen_prefix_tip=lambda sha: sha,
-        retire_item=lifecycle.retire,
-        assert_merger_owns=lambda structure: None,
-        is_reserved=lambda request_id: False,
-        **sink_kwarg,
-    )
-
-
-def fresh_request(root: Path, task_id: str) -> MergeRequest:
-    return MergeRequest(
-        task_id=task_id,
-        branch=QueuedBranch.parse(task_id, _GIT.branch_prefix),
-        worktree=root,
-        pre_rebased=False,
-        task_files=None,
-        module_configs=[],
-        config=OrchestratorConfig(project_root=root),
-        result=asyncio.get_running_loop().create_future(),
-        snapshot_tip='b' * 40,
-    )
-
-
-async def settled() -> None:
-    """Let the loop run the done-callbacks a settled future scheduled."""
-    for _ in range(3):
-        await asyncio.sleep(0)
 
 
 async def test_a_landed_request_reaches_the_sink_once_with_the_events_payload(tmp_path):
@@ -207,8 +154,8 @@ async def test_an_intake_without_a_sink_settles_as_before(tmp_path):
 
 async def test_the_worker_routes_a_landing_to_its_shadow_coordinator(tmp_path):
     repo = seed_repo(tmp_path / 'repo', README_SEED)
-    config = lane_scene_config(repo, _GIT, merge_verify_min_free_disk_bytes=0)
-    git_ops = GitOps(_GIT, repo)
+    config = lane_scene_config(repo, INTAKE_GIT, merge_verify_min_free_disk_bytes=0)
+    git_ops = GitOps(INTAKE_GIT, repo)
     request = await branch_merge_request(git_ops, config, '201', filename='shadow.txt')
     sink = RecordingSink()
     queue: asyncio.Queue[Any] = asyncio.Queue()
