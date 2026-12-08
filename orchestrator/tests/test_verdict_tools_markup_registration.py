@@ -710,7 +710,6 @@ class TestUnrepairableResidueIsPreserved:
 #: having nothing left to check.
 _ROLE_TOOL = {
     'judge': 'submit_completion_verdict',
-    'triage': 'submit_triage',
     'merger': 'submit_merge_disposition',
     REVIEWER_ROLE: 'submit_review_verdict',
 }
