@@ -159,6 +159,11 @@ def _make_esc(
 # ---------------------------------------------------------------------------
 
 
+def _stub_recon_sources_a_and_b(h: Harness) -> None:
+    h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
+    h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
+
+
 def _real_queue_harness(
     tmp_path: Path,
     *,
@@ -185,8 +190,7 @@ def _real_queue_harness(
     h._escalation_queue = EscalationQueue(tmp_path / 'esc')
     h.event_store = EventStore(tmp_path / 'runs.db', 'run-test')
     h._recon_unit_inspector = None
-    h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-    h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
+    _stub_recon_sources_a_and_b(h)
     return h
 
 
@@ -417,8 +421,7 @@ async def _premise_harness(
     queue.set_resolve_callback(h._on_escalation_resolved)
     h._escalation_queue = queue
     h.event_store = EventStore(tmp_path / 'runs.db', 'run-test')
-    h._recover_stranded_deterministic_task = AsyncMock()  # type: ignore[method-assign]
-    h._revalidate_open_deterministic_escalation = AsyncMock()  # type: ignore[method-assign]
+    _stub_recon_sources_a_and_b(h)
     return h
 
 
