@@ -2091,6 +2091,7 @@
     "orchestrator/tests/_reverify_gate_fixtures.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_screen_fixtures.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_seed_script_stubs.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/_shadow_live_rig.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_spec_lane_scene.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_stacked_repo.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_task_workflow_scene.py": {"patch_targets": [], "private_reads": 1},
