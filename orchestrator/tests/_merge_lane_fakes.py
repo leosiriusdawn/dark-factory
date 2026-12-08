@@ -24,7 +24,8 @@ that owns its worker never falls back to a production adapter by omission;
 ``running_lane`` runs such a lane for the body of a block and
 ``merge_through_lane`` until it resolves one request; the ``LaneRun`` that
 ``running_lane`` yields waits, with no clock, for a barrier the lane must
-reach (``LaneRun.reaches``); ``drive_merge`` plays
+reach (``LaneRun.reaches``) or, given ``timeout=None``, for the outcome of a
+request (``LaneRun.outcome``); ``drive_merge`` plays
 the merger for a caller that enqueues onto a queue
 nothing is draining. ``main_health_probe_spawned`` reads off a red
 ``MergeOutcome`` whether it left a detached main-health probe running, and
@@ -994,12 +995,14 @@ class LaneRun:
     task: asyncio.Task[None]
 
     async def outcome(
-        self, request: PendingRequest, *, timeout: float = 120.0,
+        self, request: PendingRequest, *, timeout: float | None = 120.0,
     ) -> MergeOutcome:
         """The outcome the lane resolves *request* with.
 
         Watches the ``run()`` task while waiting, so a lane that stops first
-        fails at once instead of surfacing as a timeout.
+        fails at once instead of surfacing as a timeout. With ``timeout=None``
+        it reads no clock, and a lane that stays alive without resolving
+        *request* is a real hang, left to the per-test timeout.
         """
         done, _ = await asyncio.wait(
             {self.task, request.result}, timeout=timeout,
