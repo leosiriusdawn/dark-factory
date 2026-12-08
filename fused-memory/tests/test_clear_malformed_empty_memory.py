@@ -5,10 +5,11 @@ sys.path pollution -- mirrors the pattern in test_consolidate_namespace_families
 """
 from __future__ import annotations
 
-import asyncio
 import sys
 import types
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -20,6 +21,11 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 
+from fused_memory.backends.mem0_client import Mem0Backend
+from fused_memory.maintenance._utils import MaintenanceStores
+from fused_memory.models.scope import Scope
+from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'clear_malformed_empty_memory.py'
@@ -32,29 +38,52 @@ _mod = load_script_module(SCRIPT_PATH, mod_name='clear_malformed_empty_memory')
 # Helpers
 # ===========================================================================
 
-def _make_qdrant_mock(records: list | None = None) -> AsyncMock:
-    """AsyncMock stand-in for an AsyncQdrantClient exposing retrieve/delete --
-    the raw transport clear_malformed_empty_memory reaches via
-    memory.mem0._get_async_qdrant()."""
+_MALFORMED = {'data': '', 'category': None, 'agent_id': None}
+_HEALTHY = {
+    'data': 'Task 1470 wired /audit into /review Phase-2 Architectural Coherence.',
+    'category': 'observations_and_summaries',
+    'agent_id': 'claude-task-1470-implementer',
+}
+_COLLECTION = 'fused_dark_factory'
+_POINT_DELETE_OPERATION = 'clear_malformed_empty_memory_point_delete'
+
+
+def _make_qdrant_mock(*, delete_error: Exception | None = None) -> AsyncMock:
+    """AsyncMock stand-in for the raw AsyncQdrantClient ``open_qdrant_client``
+    yields: the transport of the point delete, and of nothing else."""
     client = AsyncMock()
-    client.retrieve = AsyncMock(return_value=records if records is not None else [])
-    client.delete = AsyncMock(return_value=None)
+    client.delete = AsyncMock(return_value=None, side_effect=delete_error)
     return client
 
 
-def _make_record(payload: dict | None = None) -> MagicMock:
-    """Build a Qdrant-retrieve-shaped record stand-in (payload only --
-    id/vector are irrelevant to this script)."""
-    record = MagicMock()
-    record.payload = payload if payload is not None else {}
-    return record
+def _stores_over(payload: dict | None) -> Any:
+    """One run's MaintenanceStores. Its Mem0 double's ``get_point_by_id``
+    returns *payload* (None is an absent record); the service double has no
+    backend attribute, and the write journal is a WriteJournal double. Typed
+    Any so the doubles' assert_* API type-checks."""
+    config = MagicMock()
+    config.mem0.collection_prefix = 'fused'
+    mem0 = MagicMock(spec=Mem0Backend)
+    mem0.get_point_by_id = AsyncMock(return_value=payload)
+    return MaintenanceStores(
+        config=config, service=MagicMock(spec=MemoryService), graphiti=MagicMock(),
+        mem0=mem0, write_journal=AsyncMock(spec=WriteJournal),
+    )
+
+
+def _args(memory_id: str = 'id1', *, apply: bool, project_id: str = 'dark_factory'):
+    return types.SimpleNamespace(memory_id=memory_id, project_id=project_id, apply=apply)
+
+
+def _journal_rows(stores) -> list[dict]:
+    return [call.kwargs for call in stores.write_journal.log_write_op.await_args_list]
 
 
 _neutralise = neutralise_fixture(
     _mod,
-    note="""``run(..., apply=True)`` runs the preflight before it retrieves (task
-    4127). This suite is deliberately MOCK-unit (an AsyncMock Qdrant client,
-    MagicMock points, no live Qdrant). ``TestRunApplyStoreMutationPreflight``
+    note="""``run(..., apply=True)`` runs the preflight before it reads (task
+    4127). This suite is deliberately MOCK-unit (a Mem0 double, an AsyncMock
+    Qdrant client, no live Qdrant). ``TestRunApplyStoreMutationPreflight``
     re-rigs this per test -- to refuse, to record, or to pass -- so the guard's
     own behaviour is still pinned explicitly rather than assumed away.""",
 )
@@ -147,48 +176,6 @@ class TestClassifyPayload:
         """An empty (but present) payload dict is 'malformed', distinct
         from a None (absent) record."""
         assert _mod.classify_payload({}) == 'malformed'
-
-
-# ===========================================================================
-# Tests: retrieve_payload
-# ===========================================================================
-
-class TestRetrievePayload:
-    """Tests for async retrieve_payload(client, collection, memory_id) -> dict | None."""
-
-    @pytest.mark.asyncio
-    async def test_calls_retrieve_with_expected_args(self):
-        """retrieve is awaited with collection_name/ids/with_payload=True/
-        with_vectors=False."""
-        client = _make_qdrant_mock([_make_record({'data': 'hello'})])
-
-        await _mod.retrieve_payload(client, 'fused_dark_factory', '028edb1f-299c-4755-9432-f5a9fde97677')
-
-        client.retrieve.assert_awaited_once_with(
-            collection_name='fused_dark_factory',
-            ids=['028edb1f-299c-4755-9432-f5a9fde97677'],
-            with_payload=True,
-            with_vectors=False,
-        )
-
-    @pytest.mark.asyncio
-    async def test_returns_payload_dict_when_record_present(self):
-        """Returns the first returned record's payload as a dict."""
-        client = _make_qdrant_mock([_make_record({'data': 'hello', 'category': None, 'agent_id': None})])
-
-        result = await _mod.retrieve_payload(client, 'fused_dark_factory', 'some-id')
-
-        assert result == {'data': 'hello', 'category': None, 'agent_id': None}
-
-    @pytest.mark.asyncio
-    async def test_returns_none_when_retrieve_returns_empty_list(self):
-        """An empty retrieve result (record not found / already deleted)
-        returns None, not an empty dict."""
-        client = _make_qdrant_mock([])
-
-        result = await _mod.retrieve_payload(client, 'fused_dark_factory', 'absent-id')
-
-        assert result is None
 
 
 # ===========================================================================
@@ -313,35 +300,65 @@ class TestResolveExitCode:
 # ===========================================================================
 
 class TestRun:
-    """Tests for async run(args, qdrant_client, collection_name) -> dict."""
+    """Tests for async run(args, stores, qdrant_client) -> dict.
+
+    The payload is read through the stores' Mem0 backend; the raw client is
+    only the point delete's transport."""
+
+    @pytest.mark.asyncio
+    async def test_the_payload_is_read_through_the_stores_mem0_backend(self):
+        stores = _stores_over(_MALFORMED)
+        client = _make_qdrant_mock()
+
+        await _mod.run(_args('028edb1f', apply=False, project_id='reify'), stores, client)
+
+        stores.mem0.get_point_by_id.assert_awaited_once_with(
+            '028edb1f', Scope(project_id='reify'),
+        )
+        assert client.mock_calls == [], 'a read never touches the raw client'
+
+    @pytest.mark.asyncio
+    async def test_the_collection_is_the_scopes_under_the_configured_prefix(self):
+        stores = _stores_over(_MALFORMED)
+        stores.config.mem0.collection_prefix = 'legacy'
+
+        report = await _mod.run(
+            _args(apply=False, project_id='reify'), stores, _make_qdrant_mock(),
+        )
+
+        assert report['collection'] == 'legacy_reify'
 
     @pytest.mark.asyncio
     async def test_dry_run_malformed_no_delete(self):
         """(a) apply=False + malformed: report reflects the classification,
         dry_run True, deleted False, and delete is never awaited."""
-        payload = {'data': '', 'category': None, 'agent_id': None}
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=False)
+        stores = _stores_over(_MALFORMED)
+        client = _make_qdrant_mock()
 
-        report = await _mod.run(args, client, 'fused_dark_factory')
+        report = await _mod.run(_args(apply=False), stores, client)
 
         assert report['classification'] == 'malformed'
         assert report['dry_run'] is True
         assert report['deleted'] is False
+        assert report['payload'] == _MALFORMED
         client.delete.assert_not_awaited()
         assert _mod.resolve_exit_code(report) == 0
 
     @pytest.mark.asyncio
     async def test_apply_malformed_deletes(self):
-        """(b) apply=True + malformed: delete is awaited once, report
-        reflects deleted=True, exit code 0."""
-        payload = {'data': '', 'category': None, 'agent_id': None}
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=True)
+        """(b) apply=True + malformed: delete is awaited once on the scope's
+        collection, report reflects deleted=True, exit code 0."""
+        from qdrant_client.http import models as qmodels
 
-        report = await _mod.run(args, client, 'fused_dark_factory')
+        stores = _stores_over(_MALFORMED)
+        client = _make_qdrant_mock()
 
-        client.delete.assert_awaited_once()
+        report = await _mod.run(_args(apply=True), stores, client)
+
+        client.delete.assert_awaited_once_with(
+            collection_name=_COLLECTION,
+            points_selector=qmodels.PointIdsList(points=['id1']),
+        )
         assert report['deleted'] is True
         assert report['classification'] == 'malformed'
         assert _mod.resolve_exit_code(report) == 0
@@ -351,16 +368,11 @@ class TestRun:
         """(c) apply=True + healthy: delete is NEVER awaited (fail-safe),
         classification 'healthy', exit code 1 (loud refusal), and a WARNING
         is logged."""
-        payload = {
-            'data': 'Task 1470 wired /audit into /review Phase-2 Architectural Coherence.',
-            'category': 'observations_and_summaries',
-            'agent_id': 'claude-task-1470-implementer',
-        }
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=True)
+        stores = _stores_over(_HEALTHY)
+        client = _make_qdrant_mock()
 
         with caplog.at_level('WARNING'):
-            report = await _mod.run(args, client, 'fused_dark_factory')
+            report = await _mod.run(_args(apply=True), stores, client)
 
         client.delete.assert_not_awaited()
         assert report['classification'] == 'healthy'
@@ -372,35 +384,85 @@ class TestRun:
 
     @pytest.mark.asyncio
     async def test_apply_absent_idempotent_success(self):
-        """(d) apply=True + absent (retrieve -> []): no delete attempted,
-        classification 'absent', exit code 0 (idempotent success)."""
-        client = _make_qdrant_mock([])
-        args = types.SimpleNamespace(memory_id='already-gone', apply=True)
+        """(d) apply=True + absent (get_point_by_id -> None): no delete
+        attempted, classification 'absent', exit code 0 (idempotent success)."""
+        stores = _stores_over(None)
+        client = _make_qdrant_mock()
 
-        report = await _mod.run(args, client, 'fused_dark_factory')
+        report = await _mod.run(_args('already-gone', apply=True), stores, client)
 
         client.delete.assert_not_awaited()
         assert report['classification'] == 'absent'
         assert report['deleted'] is False
+        assert report['payload'] is None
         assert _mod.resolve_exit_code(report) == 0
 
     @pytest.mark.asyncio
     async def test_dry_run_healthy_no_delete(self):
         """(e) apply=False + healthy: no delete attempted, exit code 0."""
-        payload = {
-            'data': 'Task 1470 wired /audit into /review Phase-2 Architectural Coherence.',
-            'category': 'observations_and_summaries',
-            'agent_id': 'claude-task-1470-implementer',
-        }
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=False)
+        stores = _stores_over(_HEALTHY)
+        client = _make_qdrant_mock()
 
-        report = await _mod.run(args, client, 'fused_dark_factory')
+        report = await _mod.run(_args(apply=False), stores, client)
 
         client.delete.assert_not_awaited()
         assert report['classification'] == 'healthy'
         assert report['deleted'] is False
         assert _mod.resolve_exit_code(report) == 0
+
+
+# ===========================================================================
+# Tests: the raw point delete is journaled (task 9208, S26-5: B)
+# ===========================================================================
+
+class TestRunJournalsThePointDelete:
+    """The point delete is a raw Qdrant write with no MemoryService
+    counterpart, so an applied delete leaves exactly one write_ops row."""
+
+    @pytest.mark.asyncio
+    async def test_an_applied_delete_journals_one_success_row(self):
+        stores = _stores_over(_MALFORMED)
+
+        await _mod.run(_args('028edb1f', apply=True), stores, _make_qdrant_mock())
+
+        rows = _journal_rows(stores)
+        assert [
+            (row['operation'], row['params'], row['success'], row['source'], row['project_id'])
+            for row in rows
+        ] == [(
+            _POINT_DELETE_OPERATION, {'memory_id': '028edb1f', 'collection': _COLLECTION},
+            True, 'maintenance', 'dark_factory',
+        )]
+
+    @pytest.mark.asyncio
+    async def test_a_raising_delete_journals_one_failure_row_and_propagates(self):
+        stores = _stores_over(_MALFORMED)
+        client = _make_qdrant_mock(delete_error=ConnectionError('qdrant unreachable'))
+
+        with pytest.raises(ConnectionError, match='qdrant unreachable'):
+            await _mod.run(_args(apply=True), stores, client)
+
+        rows = _journal_rows(stores)
+        assert [(row['operation'], row['success']) for row in rows] == [
+            (_POINT_DELETE_OPERATION, False),
+        ]
+        assert 'qdrant unreachable' in rows[0]['error']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'payload, apply',
+        [(_HEALTHY, True), (None, True), (_MALFORMED, False), (_HEALTHY, False)],
+        ids=['healthy-apply', 'absent-apply', 'malformed-dry-run', 'healthy-dry-run'],
+    )
+    async def test_a_run_that_deletes_nothing_journals_nothing(self, payload, apply):
+        """Positive control: test_an_applied_delete_journals_one_success_row."""
+        stores = _stores_over(payload)
+        client = _make_qdrant_mock()
+
+        await _mod.run(_args(apply=apply), stores, client)
+
+        assert _journal_rows(stores) == []
+        assert client.mock_calls == [], 'the raw client is never touched'
 
 
 # ===========================================================================
@@ -469,32 +531,32 @@ class TestRunApplyStoreMutationPreflight:
     ):
         """The whole point: refuse to start rather than half-complete."""
         deny(_mod, monkeypatch)
-        payload = {'data': '', 'category': None, 'agent_id': None}
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=True)
+        stores = _stores_over(_MALFORMED)
+        client = _make_qdrant_mock()
 
         with pytest.raises(
             StoreMutationUnavailable, match=SENTINEL
         ):
-            await _mod.run(args, client, 'fused_dark_factory')
+            await _mod.run(_args(apply=True), stores, client)
 
         client.delete.assert_not_awaited()
+        assert _journal_rows(stores) == []
 
     @pytest.mark.asyncio
     async def test_the_guard_sits_before_the_read_not_before_the_delete(
         self, monkeypatch
     ):
-        """It aborts without even retrieving -- one probe per run, and no
+        """It aborts without even reading -- one probe per run, and no
         round-trip to a store it was never going to be allowed to mutate."""
         deny(_mod, monkeypatch)
-        payload = {'data': '', 'category': None, 'agent_id': None}
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=True)
+        stores = _stores_over(_MALFORMED)
+        client = _make_qdrant_mock()
 
         with pytest.raises(StoreMutationUnavailable):
-            await _mod.run(args, client, 'fused_dark_factory')
+            await _mod.run(_args(apply=True), stores, client)
 
-        client.retrieve.assert_not_awaited()
+        stores.mem0.get_point_by_id.assert_not_awaited()
+        client.delete.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_never_gated_on_write_capability(self, monkeypatch):
@@ -504,33 +566,31 @@ class TestRunApplyStoreMutationPreflight:
         anywhere. That report IS the investigation (module docstring).
         """
         deny(_mod, monkeypatch)
-        payload = {'data': '', 'category': None, 'agent_id': None}
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=False)
+        stores = _stores_over(_MALFORMED)
+        client = _make_qdrant_mock()
 
-        report = await _mod.run(args, client, 'fused_dark_factory')
+        report = await _mod.run(_args(apply=False), stores, client)
 
         assert report['classification'] == 'malformed'
         assert report['dry_run'] is True
         assert report['deleted'] is False
-        client.retrieve.assert_awaited_once()
+        stores.mem0.get_point_by_id.assert_awaited_once()
         client.delete.assert_not_awaited()
         assert _mod.resolve_exit_code(report) == 0
 
     @pytest.mark.asyncio
     async def test_apply_is_unchanged_when_the_preflight_passes(self):
         """Happy path: a writable environment deletes exactly as before."""
-        payload = {'data': '', 'category': None, 'agent_id': None}
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=True)
+        stores = _stores_over(_MALFORMED)
+        client = _make_qdrant_mock()
 
-        report = await _mod.run(args, client, 'fused_dark_factory')
+        report = await _mod.run(_args(apply=True), stores, client)
 
         client.delete.assert_awaited_once()
         assert report['classification'] == 'malformed'
         assert report['dry_run'] is False
         assert report['deleted'] is True
-        assert report['payload'] == payload
+        assert report['payload'] == _MALFORMED
         assert _mod.resolve_exit_code(report) == 0
 
     @pytest.mark.asyncio
@@ -541,18 +601,15 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        payload = {'data': '', 'category': None, 'agent_id': None}
-        client = _make_qdrant_mock([_make_record(payload)])
-        args = types.SimpleNamespace(memory_id='id1', apply=True)
 
-        await _mod.run(args, client, 'fused_dark_factory')
+        await _mod.run(_args(apply=True), _stores_over(_MALFORMED), _make_qdrant_mock())
 
         assert len(calls) == 1, 'probed ONCE per run, not once per record'
         assert 'clear_malformed_empty_memory' in calls[0]['operation']
         assert '--apply' in calls[0]['operation']
 
     def test_the_refusal_is_loud_and_reaches_mains_fatal_abort_path(
-        self, monkeypatch, caplog
+        self, monkeypatch, caplog, make_fake_maintenance_stores,
     ):
         """Pinned surfacing: the exception PROPAGATES out of ``run``, so
         ``main``'s blanket ``except Exception`` (the fatal arm) catches it and
@@ -561,25 +618,17 @@ class TestRunApplyStoreMutationPreflight:
         -- together with the guard site's own fail-closed diagnosis, which is
         all that distinguishes this exit 2 from a crashed cleanup in a journal.
 
-        Sync, not async: ``main`` calls ``asyncio.run`` itself. Replace
-        ``asyncio.run`` so ``_run_live`` never constructs a real MemoryService
-        (``TestMainFatalErrorHandling``'s idiom).
+        Sync, not async: ``main`` calls ``asyncio.run`` itself. Its two
+        openers are patched on their home module, so no live store is built.
         """
         deny(_mod, monkeypatch)
-        payload = {'data': '', 'category': None, 'agent_id': None}
-        client = _make_qdrant_mock([_make_record(payload)])
+        stores, client, _ = _patch_main_openers(
+            monkeypatch, make_fake_maintenance_stores, _MALFORMED,
+        )
         monkeypatch.setattr(
             sys, 'argv',
             ['clear_malformed_empty_memory.py', '--memory-id', 'id1', '--apply'],
         )
-        args = types.SimpleNamespace(memory_id='id1', apply=True)
-        real_asyncio_run = asyncio.run
-
-        def _drive(coro, *_a, **_kw):
-            coro.close()  # never construct the live MemoryService
-            return real_asyncio_run(_mod.run(args, client, 'fused_dark_factory'))
-
-        monkeypatch.setattr(_mod.asyncio, 'run', _drive)
 
         with caplog.at_level('ERROR'):
             exit_code = _mod.main()
@@ -594,7 +643,66 @@ class TestRunApplyStoreMutationPreflight:
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
         client.delete.assert_not_awaited()
-        client.retrieve.assert_not_awaited()
+        stores.mem0.get_point_by_id.assert_not_awaited()
+
+
+# ===========================================================================
+# Tests: main() opens the stores and the raw client, and runs on them
+# ===========================================================================
+
+def _patch_main_openers(monkeypatch, make_fake_maintenance_stores, payload: dict | None):
+    """Patch main's two openers on their home module, and the config it builds.
+
+    Returns ``(stores, client, opened)``: the stores the patched
+    ``maintenance_stores`` yields, the raw client the patched
+    ``open_qdrant_client`` yields, and the configs that opener was entered with.
+    """
+    from fused_memory.config import schema as _schema
+
+    template = _stores_over(payload)
+    fake_stores = make_fake_maintenance_stores(
+        template.config, template.service, mem0=template.mem0,
+    )
+    client = _make_qdrant_mock()
+    opened: list[Any] = []
+
+    @asynccontextmanager
+    async def fake_open_qdrant_client(config):
+        opened.append(config)
+        yield client
+
+    monkeypatch.setattr(_schema, 'FusedMemoryConfig', lambda: template.config)
+    monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake_stores)
+    monkeypatch.setattr(
+        'fused_memory.maintenance._utils.open_qdrant_client', fake_open_qdrant_client,
+    )
+    return fake_stores.stores, client, opened
+
+
+class TestMainWiring:
+    def test_an_applied_run_deletes_through_the_opened_client_and_journals_it(
+        self, monkeypatch, capsys, make_fake_maintenance_stores,
+    ):
+        stores, client, opened = _patch_main_openers(
+            monkeypatch, make_fake_maintenance_stores, _MALFORMED,
+        )
+        monkeypatch.setattr(
+            sys, 'argv',
+            ['clear_malformed_empty_memory.py', '--memory-id', 'id1', '--apply'],
+        )
+
+        exit_code = _mod.main()
+
+        assert exit_code == 0
+        assert opened == [stores.config], 'the raw client is opened over the run config'
+        stores.mem0.get_point_by_id.assert_awaited_once_with(
+            'id1', Scope(project_id='dark_factory'),
+        )
+        client.delete.assert_awaited_once()
+        assert [row['operation'] for row in _journal_rows(stores)] == [
+            _POINT_DELETE_OPERATION,
+        ]
+        capsys.readouterr()
 
 
 # ===========================================================================
