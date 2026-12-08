@@ -200,7 +200,13 @@ class TestOperatorSuppressionPath:
             flag_types=['task_memory_mismatch'],
         )
 
-        assert await ledger.is_suppressed('dark_factory', '6107', 'task_memory_mismatch') is True
+        gated = await flag_dedup.filter_suppressed(
+            service,
+            'dark_factory',
+            [{'task_id': 6107, 'flag_type': 'task_memory_mismatch'}],
+            run_id='run-1',
+        )
+        assert gated.kept_flags == []
         persisted = _persisted_add_metadata(service)
         assert persisted['kind'] == STAGE1_FLAG_SUPPRESSION_KIND
         assert persisted['task_id'] == '6107'

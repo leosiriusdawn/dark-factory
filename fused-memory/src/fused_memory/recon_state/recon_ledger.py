@@ -551,24 +551,6 @@ class ReconLedgerStore:
         """Return the active ``stage1_flag_suppression`` rows for a project."""
         return await self.list_by_kind(project_id, 'stage1_flag_suppression', 'active')
 
-    async def is_suppressed(self, project_id: str, task_id: str, flag_type: str) -> bool:
-        """Return True if ``task_id``/``flag_type`` is actively suppressed.
-
-        ``flag_type = ''`` on a suppression row is a blanket/union suppression
-        covering every flag_type for that task — matched here via
-        ``flag_type IN (?, '')``.
-        """
-        row = await self._require_access().read_one(
-            """
-            SELECT 1 FROM recon_ledger
-            WHERE project_id = ? AND record_kind = 'stage1_flag_suppression' AND state = 'active'
-              AND task_id = ? AND flag_type IN (?, '')
-            LIMIT 1
-            """,
-            (project_id, task_id, flag_type),
-        )
-        return row is not None
-
     async def marker_task_ids(self, project_id: str) -> set[str]:
         """Return the distinct non-empty ``task_id`` values across
         :data:`MARKER_KINDS` rows for *project_id*.

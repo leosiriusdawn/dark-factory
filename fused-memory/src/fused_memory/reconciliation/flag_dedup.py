@@ -172,18 +172,24 @@ Suppression (task-1186, task-1966; ledger-backed as of task 2227)
 per-flag marker loop.  ``filter_suppressed`` reads
 ``memory_service.recon_ledger.list_suppressions(project_id)`` — one
 indexed ``(project_id, record_kind, state)`` ledger query, no Mem0 search
-— and drops flags matched by an active ``stage1_flag_suppression`` row. A
-row with ``flag_type == ''`` is a WILDCARD (blanket-suppresses every
-flag_type for its task_id); a row with a non-empty ``flag_type`` is
-SCOPED to that pair AND any flag_type FAMILY VARIANT of it (task 2503) —
-see ``canonical_flag_type_family``.  Family matching is word-order
-insensitive, an ACCEPTED RISK reviewed and documented at both
+— and drops flags matched by an active ``stage1_flag_suppression`` row.
+Both the row's and the flag's ``task_id`` are read with
+``flag_identity.parse_flag_subject``, so either may be composite
+(``'3105,4223'``), and a row matches a flag when it shares ANY component
+with it (task 9733).  A row with ``flag_type == ''`` is a WILDCARD
+(blanket-suppresses every flag_type for its components); a row with a
+non-empty ``flag_type`` is SCOPED to that flag_type AND any FAMILY VARIANT
+of it (task 2503) — see ``canonical_flag_type_family``.  Family matching is
+word-order insensitive, an ACCEPTED RISK reviewed and documented at both
 ``canonical_flag_type_family``'s and ``filter_suppressed``'s docstrings
-(the latter's row-scan logs a WARNING, at most once per (project_id,
+(``filter_suppressed`` logs a WARNING, at most once per (project_id,
 task_id, family) for the process lifetime, on an observed family collision
-as a partial audit mitigation).  When both a wildcard and a scoped row
-exist for the same task_id, the wildcard wins (union semantics — a blanket
-suppression cannot be narrowed by a more specific record).
+as a partial audit mitigation).  A drop that leaves a flag component
+covered by no matching row is PARTIAL: each matching row records it in its
+payload's ``partial_hits`` (newest ``MAX_PARTIAL_HITS``) and
+``partial_hit_count``, and ``filter_suppressed`` returns the count as
+``SuppressionFilterOutcome.partial_drops``, published by Stage 1 as
+``stage1_flag_suppression_partial_drops``.
 A SECOND, independent suppression path runs inside the per-flag loop: the
 cross-project fix-task gate (task 4381 / esc-3841-1), which drops a
 CARRIED-FORWARD finding once a live, non-cancelled fix task for it exists in
@@ -209,8 +215,9 @@ flag_type.  Suppression rows never expire (``expires_at=None``) — they are
 operator-managed and persist until explicitly cleared.  Before upserting,
 ``write_suppression_record`` also runs a PRE-WRITE COVERAGE CHECK
 (task 2503): it skips both the ledger upsert(s) and the Mem0 mirror for any
-requested flag_type already covered by an existing wildcard row, or by an
-existing scoped row whose flag_type family matches — the fix for the
+requested flag_type that ``filter_suppressed``'s own rule already covers for
+EVERY component of the requested task_id, by wildcard rows or by scoped
+rows whose flag_type family matches — the fix for the
 Mem0-mirror-never-upserts companion-record sprawl (mem0 c3a1bdfd on task
 544) — and additionally dedups the requested flag_types AGAINST EACH OTHER
 by family within the same call, so one call cannot mint its own
@@ -311,9 +318,12 @@ Public API
 Flag identity (signatures, the content fingerprint, marker-key validation and
 flag_type families) lives in :mod:`fused_memory.reconciliation.flag_identity`.
 
-- ``filter_suppressed(memory_service, project_id, flags)`` — async, one
-  indexed ``recon_ledger`` query; drops suppressed flags (by exact match or
-  flag_type family match, task 2503) before signature dedup.
+- ``filter_suppressed(memory_service, project_id, flags, *, run_id)`` — async,
+  one indexed ``recon_ledger`` query; drops flags sharing any task_id
+  component with a wildcard or flag_type-family-matching row (task 2503,
+  task 9733) before signature dedup, records partial drops as
+  ``partial_hits`` on the matching rows, and returns a
+  ``SuppressionFilterOutcome(kept_flags, partial_drops)``.
 - ``dedup_flags(memory_service, project_id, run_id, flags)`` — async, calls
   ``filter_suppressed`` first, then UPSERTs a ``stage1_flag_marker`` ledger
   row per (task_id, flag_type) signature; best-effort (exceptions are
@@ -322,8 +332,9 @@ flag_type families) lives in :mod:`fused_memory.reconciliation.flag_identity`.
 - ``write_suppression_record(memory_service, *, project_id, task_id,
   flag_types=None, causation_id=None)`` — async, upserts
   ``stage1_flag_suppression`` ledger row(s) for *task_id*.  Runs a pre-write
-  coverage check first (task 2503): a requested flag_type already covered by
-  an existing wildcard/family-matching row is skipped for BOTH the ledger
+  coverage check first (task 2503): a requested flag_type whose every
+  task_id component is already covered by wildcard/family-matching rows
+  (the same rule ``filter_suppressed`` applies) is skipped for BOTH the ledger
   upsert and the Mem0 mirror; fails open (writes normally) on a ledger read
   failure or absent ledger.
 - ``acknowledge_flag_marker(memory_service, *, project_id, run_id, task_id,

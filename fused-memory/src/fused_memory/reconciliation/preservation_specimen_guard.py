@@ -48,15 +48,12 @@ routinely comma-joined — task 3105 has been flagged as ``'3105,5080'`` and
 ``'3105,4223'``, among others — so every candidate id is DECOMPOSED before
 corroboration and the counters key on a corroborated COMPONENT, not on the
 raw string.  Decomposition is what lets the guard SEE a specimen inside a
-composite at all, and the sibling shows the gap it avoids:
-``flag_dedup.filter_suppressed._keep`` looks its flag's task_id up
-VERBATIM while only the suppression ROW side is decomposed (see
-``_decompose_suppression_task_id``'s docstring, which scopes itself to that
-side), so a suppression row for ``'3105'`` still does not match a finding
-carrying ``'3105,4223'``.  Inheriting that gap would leave this guard blind
-to the specimen inside every composite that names it.  This guard and
-``flag_dedup._flag_candidate_task_ids`` both decompose a flag's own task_id
-through the one shared parser, ``flag_identity.parse_flag_subject``.
+composite at all; a guard that looked the raw string up would stay blind to
+the specimen inside every composite that names it.  This guard,
+``flag_dedup._flag_candidate_task_ids`` and ``flag_dedup.filter_suppressed``
+(which drops a flag when any component is suppressed, task 9733) all
+decompose a flag's own task_id through the one shared parser,
+``flag_identity.parse_flag_subject``.
 
 Seeing a specimen is not licence to drop the finding.  A composite is dropped
 only when EVERY component corroborates: ``'3105,4223'`` claims something about

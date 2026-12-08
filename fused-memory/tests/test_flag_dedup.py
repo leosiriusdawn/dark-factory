@@ -1930,8 +1930,8 @@ class TestWriteSuppressionRecord:
     @pytest.mark.asyncio
     async def test_blanket_call_upserts_one_wildcard_row(self, ledger_memory_service):
         """task_id-only call upserts exactly one row: task_id='42', flag_type='',
-        state='active', expires_at=None — readable via list_suppressions /
-        is_suppressed."""
+        state='active', expires_at=None — readable via list_suppressions and
+        enforced by filter_suppressed for every flag_type."""
         from fused_memory.reconciliation.flag_dedup import write_suppression_record
 
         await write_suppression_record(ledger_memory_service, project_id='p', task_id=42)
@@ -1944,10 +1944,12 @@ class TestWriteSuppressionRecord:
         assert row.state == 'active'
         assert row.expires_at is None
 
-        assert (
-            await ledger_memory_service.recon_ledger.is_suppressed('p', '42', 'anything')
-            is True
+        from fused_memory.reconciliation.flag_dedup import filter_suppressed
+
+        outcome = await filter_suppressed(
+            ledger_memory_service, 'p', [{'task_id': 42, 'flag_type': 'anything'}], run_id='run-1'
         )
+        assert outcome.kept_flags == []
 
     @pytest.mark.asyncio
     async def test_flag_types_upserts_one_row_per_flag_type(self, ledger_memory_service):
@@ -1963,8 +1965,14 @@ class TestWriteSuppressionRecord:
         assert {row.flag_type for row in rows} == {'a', 'b'}
         assert all(row.task_id == '7' for row in rows)
 
-        assert await ledger_memory_service.recon_ledger.is_suppressed('p', '7', 'a') is True
-        assert await ledger_memory_service.recon_ledger.is_suppressed('p', '7', 'c') is False
+        from fused_memory.reconciliation.flag_dedup import filter_suppressed
+
+        flag_a = {'task_id': 7, 'flag_type': 'a'}
+        flag_c = {'task_id': 7, 'flag_type': 'c'}
+        outcome = await filter_suppressed(
+            ledger_memory_service, 'p', [flag_a, flag_c], run_id='run-1'
+        )
+        assert outcome.kept_flags == [flag_c]
 
     @pytest.mark.asyncio
     async def test_repeated_identical_call_is_idempotent(self, ledger_memory_service):
