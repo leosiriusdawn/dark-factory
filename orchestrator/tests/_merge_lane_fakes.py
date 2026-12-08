@@ -24,8 +24,9 @@ that owns its worker never falls back to a production adapter by omission;
 ``running_lane`` runs such a lane for the body of a block and
 ``merge_through_lane`` until it resolves one request; the ``LaneRun`` that
 ``running_lane`` yields waits, with no clock, for a barrier the lane must
-reach (``LaneRun.reaches``) or, given ``timeout=None``, for the outcome of a
-request (``LaneRun.outcome``); ``drive_merge`` plays
+reach (``LaneRun.reaches``) or, given ``timeout=None``, for the outcome of
+a request (``LaneRun.outcome``), and, re-checking with no deadline, until a
+condition on lane state holds (``LaneRun.until``); ``drive_merge`` plays
 the merger for a caller that enqueues onto a queue
 nothing is draining. ``main_health_probe_spawned`` reads off a red
 ``MergeOutcome`` whether it left a detached main-health probe running, and
@@ -988,6 +989,10 @@ def _resolution(future: asyncio.Future[Any]) -> object:
     return future.result() if error is None else error
 
 
+# How often ``LaneRun.until`` re-checks its condition; nothing gives up on it.
+_CONDITION_RECHECK_SECS = 0.05
+
+
 @dataclasses.dataclass(frozen=True)
 class LaneRun:
     """A lane's ``run()`` task, as ``running_lane`` yields it."""
@@ -1035,14 +1040,41 @@ class LaneRun:
             )
             if waiting.done() or barrier.is_set():
                 return
-            self._raise_if_stopped(LaneStoppedBeforeBarrier(label))
-            resolved = next(request for request in watched if request.result.done())
-            raise RequestResolvedBeforeBarrier(
-                label, resolved.task_id, _resolution(resolved.result),
-            )
+            self._raise_if_unreachable(label, watched)
         finally:
             waiting.cancel()
             await asyncio.wait({waiting})
+
+    async def until(
+        self,
+        condition: Callable[[], bool],
+        *,
+        label: str,
+        unresolved: Iterable[PendingRequest] = (),
+    ) -> None:
+        """Return once *condition* holds, reading no deadline.
+
+        Re-checks every ``_CONDITION_RECHECK_SECS``, and at once when the
+        lane's ``run()`` ends or a request in *unresolved* is resolved; like
+        ``reaches``, it fails at once if either happens while the condition is
+        false. It is for lane state no Event marks, a state the lane holds
+        until the test moves it on. A lane that stays alive without the
+        condition ever holding is a real hang, left to the per-test timeout.
+        """
+        watched = tuple(unresolved)
+        while not condition():
+            self._raise_if_unreachable(label, watched)
+            await asyncio.wait(
+                {self.task, *(request.result for request in watched)},
+                timeout=_CONDITION_RECHECK_SECS, return_when=asyncio.FIRST_COMPLETED,
+            )
+
+    def _raise_if_unreachable(self, label: str, watched: tuple[PendingRequest, ...]) -> None:
+        """Raise if the lane stopped or a request in *watched* was resolved; else return."""
+        self._raise_if_stopped(LaneStoppedBeforeBarrier(label))
+        resolved = next((request for request in watched if request.result.done()), None)
+        if resolved is not None:
+            raise RequestResolvedBeforeBarrier(label, resolved.task_id, _resolution(resolved.result))
 
     def _raise_if_stopped(self, stopped: AssertionError) -> None:
         """Once ``run()`` has ended, raise its own exception, or else *stopped*."""
