@@ -40,10 +40,8 @@ from fused_memory.reconciliation.live_workflow_section import (
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.landed_on_main import LandingEvidence, LandingVerdict
 from fused_memory.services.live_workflow_detector import ClaimantLabel
-from reconciliation.stage_fixtures import (
-    make_configured_task_knowledge_sync_stage,
-    mock_stage_deps,
-)
+from reconciliation.stage_builders import mock_stage_deps
+from reconciliation.stage_fixtures import make_configured_task_knowledge_sync_stage
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 

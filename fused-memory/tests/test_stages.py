@@ -33,8 +33,8 @@ from _tool_surface_classification import assert_tool_surface_classified
 from df_pytest_child_env import workspace_child_env
 from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
+from reconciliation.stage_builders import mock_stage_deps as _mock_stage_deps
 from reconciliation.stage_fixtures import make_configured_task_knowledge_sync_stage
-from reconciliation.stage_fixtures import mock_stage_deps as _mock_stage_deps
 from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL

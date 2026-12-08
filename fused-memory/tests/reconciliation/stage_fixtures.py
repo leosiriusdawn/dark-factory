@@ -8,32 +8,11 @@ for not being a conftest fixture.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
-
-from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-__all__ = ['make_configured_task_knowledge_sync_stage', 'mock_stage_deps']
-
-
-def mock_stage_deps() -> dict:
-    """Keyword deps for constructing any stage subclass in a unit test.
-
-    The plain default case: bare mocks, no ``tmp_path`` root, and the
-    ``test_project`` / ``/tmp/test`` scope, so a change to BaseStage's
-    constructor lands in one place. A suite that needs stubbed
-    ``memory_service`` returns, a ``tmp_path`` ``explore_codebase_root`` or a
-    non-default scope builds its own dict rather than bending this one.
-    """
-    return {
-        'memory_service': AsyncMock(),
-        'taskmaster': AsyncMock(),
-        'journal': AsyncMock(),
-        'config': ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test'),
-        'scope': ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
-    }
+__all__ = ['make_configured_task_knowledge_sync_stage']
 
 
 def make_configured_task_knowledge_sync_stage(
