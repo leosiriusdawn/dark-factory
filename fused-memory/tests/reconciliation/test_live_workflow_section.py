@@ -40,7 +40,7 @@ from fused_memory.reconciliation.live_workflow_section import (
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.landed_on_main import LandingEvidence, LandingVerdict
 from fused_memory.services.live_workflow_detector import ClaimantLabel
-from reconciliation.stage_builders import mock_stage_deps
+from reconciliation.stage_builders import assemble, mock_stage_deps
 from reconciliation.stage_fixtures import make_configured_task_knowledge_sync_stage
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -427,7 +427,7 @@ class TestLiveWorkflowSectionIsHonest:
         )
         stage.filtered_task_tree = _tree([_unclaimed(3254)])
 
-        payload = await stage.assemble_payload([], Watermark(project_id='dark_factory'), [])
+        payload = await assemble(stage, [], Watermark(project_id='dark_factory'), [])
 
         _assert_rows_are_honest(_section_of(payload))
 
@@ -440,7 +440,8 @@ class TestLiveWorkflowSectionIsHonest:
         stage = make_consolidator(project_root=str(repo))
         stage.filtered_task_tree = _tree([_unclaimed(3254)])
 
-        payload = await stage.assemble_payload(
+        payload = await assemble(
+            stage,
             events=[], watermark=Watermark(project_id='dark_factory'), prior_reports=[],
         )
 
@@ -529,7 +530,7 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
         stage.filtered_task_tree = _tree([task])
         stage.filtered_task_tree_fetched_at = read_at
 
-        payload = await stage.assemble_payload([], Watermark(project_id='dark_factory'), [])
+        payload = await assemble(stage, [], Watermark(project_id='dark_factory'), [])
 
         assert LIVE_WORKFLOW_SECTION_HEADER in payload, (
             'the only row was dropped: its heartbeat was aged at render time, not at the tree read'
@@ -550,7 +551,8 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
         )
         stage.filtered_task_tree_fetched_at = read_at
 
-        payload = await stage.assemble_payload(
+        payload = await assemble(
+            stage,
             events=[], watermark=Watermark(project_id='dark_factory'), prior_reports=[],
         )
 
@@ -582,7 +584,8 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
         stage.filtered_task_tree_fetched_at = read_instant
 
         with caplog.at_level(logging.WARNING):
-            payload = await stage.assemble_payload(
+            payload = await assemble(
+                stage,
                 events=[], watermark=Watermark(project_id='dark_factory'), prior_reports=[],
             )
 
@@ -690,11 +693,12 @@ class TestTheWorktreeAgeThresholdIsConfigurable:
 
     @staticmethod
     async def _stage2_payload(stage) -> str:
-        return await stage.assemble_payload([], Watermark(project_id='dark_factory'), [])
+        return await assemble(stage, [], Watermark(project_id='dark_factory'), [])
 
     @staticmethod
     async def _stage1_payload(stage) -> str:
-        return await stage.assemble_payload(
+        return await assemble(
+            stage,
             events=[], watermark=Watermark(project_id='dark_factory'), prior_reports=[],
         )
 
@@ -703,13 +707,13 @@ class TestTheWorktreeAgeThresholdIsConfigurable:
     async def test_the_stage_reads_the_threshold_live(self, repo: Path, stage_name: str) -> None:
         task = self._stale_deferred(repo, now=datetime.now(UTC))
         build = self._stage1 if stage_name == 'stage1' else self._stage2
-        assemble = self._stage1_payload if stage_name == 'stage1' else self._stage2_payload
+        payload_for = self._stage1_payload if stage_name == 'stage1' else self._stage2_payload
         row_prefix = f'- task/{self._TASK_ID}:'
 
-        default_payload = await assemble(build(repo, task))
+        default_payload = await payload_for(build(repo, task))
         stage = build(repo, task)
         stage.config.live_workflow_max_worktree_age_hours = None
-        disabled_payload = await assemble(stage)
+        disabled_payload = await payload_for(stage)
 
         assert row_prefix not in default_payload, 'the 168 h default drops the stale registration'
         assert row_prefix in disabled_payload, (
@@ -774,7 +778,8 @@ class TestAStaleWorktreeReadsAsStale:
         stage = make_consolidator(project_root=str(repo))
         stage.filtered_task_tree = _tree([_unclaimed(self._TASK_ID)])
 
-        payload = await stage.assemble_payload(
+        payload = await assemble(
+            stage,
             events=[], watermark=Watermark(project_id='dark_factory'), prior_reports=[],
         )
 

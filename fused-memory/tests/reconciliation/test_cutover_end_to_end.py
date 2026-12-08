@@ -12,6 +12,7 @@ from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import STAGE_REPORT_SCHEMA, StageResult
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.server.recon_report import ReconReportState
+from reconciliation.stage_builders import run_stage
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -281,7 +282,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage1_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assert isinstance(report.items_flagged, list)
         assert len(report.items_flagged) == 1, (
@@ -310,7 +311,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage2_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assert len(report.items_flagged) == 2
 
@@ -337,7 +338,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage3_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assert len(report.items_flagged) == 1
         item = report.items_flagged[0]
@@ -366,7 +367,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage1_agent(state),
         ):
-            await stage.run([], watermark, [], run_id=_RUN_ID)
+            await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assembled = state.get_assembled_report(_RUN_ID, StageId.memory_consolidator.value)
         assert assembled is not None
@@ -386,7 +387,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage3_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         import json
         serialized = json.dumps(report.items_flagged)
@@ -405,7 +406,7 @@ class TestCutoverEndToEnd:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             side_effect=_stage1_agent(state),
         ):
-            report = await stage.run([], watermark, [], run_id=_RUN_ID)
+            report = await run_stage(stage, [], watermark, [], run_id=_RUN_ID)
 
         assert report.started_at is not None
         assert report.completed_at is not None

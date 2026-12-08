@@ -32,6 +32,7 @@ from fused_memory.reconciliation.flag_identity import (
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.stages.base import BaseStage
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -353,7 +354,8 @@ class TestConsolidatorAcknowledgesByMarkerIdentity:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id=self.PROJECT_ID),
                 prior_reports=[],

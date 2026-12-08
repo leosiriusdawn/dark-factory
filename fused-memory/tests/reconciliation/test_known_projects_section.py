@@ -20,6 +20,7 @@ from fused_memory.reconciliation.known_projects_section import (
     render_known_projects_section,
 )
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from reconciliation.stage_builders import assemble
 
 THREE_PROJECTS = {
     'reify': '/home/leo/src/reify',
@@ -85,7 +86,7 @@ class TestStage3PayloadRendersKnownProjects:
             scope=_scope('reify', '/home/leo/src/reify'),
             known_projects=known_projects,
         )
-        return await stage.assemble_payload([], Watermark(project_id='reify'), [])
+        return await assemble(stage, [], Watermark(project_id='reify'), [])
 
     @pytest.mark.asyncio
     async def test_payload_embeds_the_known_projects_section_when_multiple_projects_registered(

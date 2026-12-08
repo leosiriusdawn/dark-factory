@@ -26,6 +26,7 @@ from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
+from reconciliation.stage_builders import run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -90,7 +91,8 @@ async def test_stage2_run_for_formerly_snapshotting_project_writes_no_snapshot()
         'fused_memory.reconciliation.stages.base.run_stage_via_cli',
         new=AsyncMock(return_value=_successful_cli_result()),
     ):
-        report = await stage.run(
+        report = await run_stage(
+            stage,
             events=[], watermark=Watermark(project_id=PROJECT_ID),
             prior_reports=[], run_id='run-retired',
         )

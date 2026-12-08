@@ -34,6 +34,7 @@ from fused_memory.reconciliation.stages import memory_consolidator as memory_con
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage
 
 
 def _tree() -> FilteredTaskTree:
@@ -88,7 +89,8 @@ def stage(tmp_path, ledger, wiring, monkeypatch):
 
 async def _run(stage, run_id='run-wiring') -> StageReport:
     with patch.object(BaseStage, 'run', new=AsyncMock(return_value=_base_report())):
-        return await stage.run(
+        return await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='test_project'),
             prior_reports=[],

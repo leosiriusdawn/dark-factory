@@ -36,6 +36,7 @@ from fused_memory.reconciliation.episode_window import (
 from fused_memory.reconciliation.stage1_payload_format import is_newer_than_watermark
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation.stage_builders import assemble, run_stage
 
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
@@ -89,7 +90,7 @@ class TestEpisodeFreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -114,7 +115,7 @@ class TestEpisodeFreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (1)' in result, (
             f'Expected header (1); got result:\n{result!r}'
@@ -136,7 +137,7 @@ class TestEpisodeFreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -169,7 +170,7 @@ class TestMem0FreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_memory_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Mem0 Memories Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -196,7 +197,7 @@ class TestMem0FreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_memory_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Mem0 Memories Since Last Reconciliation (1)' in result, (
             f'Expected header (1); got result:\n{result!r}'
@@ -222,7 +223,7 @@ class TestMem0FreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_memory_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Mem0 Memories Since Last Reconciliation (1)' in result, (
             f'Expected header (1); got result:\n{result!r}'
@@ -248,7 +249,7 @@ class TestMem0FreshnessCursor:
         )
         watermark = Watermark(project_id='test_project', last_memory_timestamp=WATERMARK_TS)
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Mem0 Memories Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -397,7 +398,7 @@ class TestUndatableFreshnessRecords:
             last_memory_timestamp=WATERMARK_TS,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -431,7 +432,8 @@ class TestUndatableFreshnessRecords:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -460,7 +462,8 @@ class TestUndatableFreshnessRecords:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
@@ -483,13 +486,13 @@ class TestUndatableFreshnessRecords:
         stage.memory.get_episodes = AsyncMock(
             return_value=[{'uuid': 'ep-garbage', 'created_at': 'not-a-timestamp', 'content': 'x'}]
         )
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
         assert stage._undatable_freshness_records == 1
 
         stage.memory.get_episodes = AsyncMock(
             return_value=[{'uuid': 'ep-newer', 'created_at': '2026-08-21T03:00:00+00:00', 'content': 'y'}]
         )
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
         assert stage._undatable_freshness_records == 0, (
             f'Expected counter to reset per call, not accumulate; '
             f'got {stage._undatable_freshness_records}'
@@ -519,7 +522,7 @@ class TestUndatableFreshnessRecords:
             last_memory_timestamp=WATERMARK_TS,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '### New Episodes Since Last Reconciliation (0)' in result, (
             f'Expected header (0); got result:\n{result!r}'
@@ -577,11 +580,12 @@ class TestUndatableFreshnessRecords:
             # Mirrors BaseStage.run's real ordering — call assemble_payload
             # before returning a report — without spinning up the actual
             # CLI subprocess.
-            await stage.assemble_payload(events, watermark, prior_reports)
+            await assemble(stage, events, watermark, prior_reports)
             return base_report
 
         with patch.object(BaseStage, 'run', new=AsyncMock(side_effect=_fake_base_run)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=watermark,
                 prior_reports=[],
@@ -622,7 +626,7 @@ class TestWatermarkCutoffDisclosure:
             last_memory_timestamp=memory_ts,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert episode_ts.isoformat() in result, (
             f'Expected episode cutoff {episode_ts.isoformat()!r} disclosed in payload; '
@@ -654,7 +658,7 @@ class TestWatermarkCutoffDisclosure:
         stage = _make_consolidator()
         watermark = Watermark(project_id='test_project')
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         section = result.split('### Previous Reconciliation', 1)[1].split('## Your Task', 1)[0]
         assert 'First run' in section, f'Expected first-run short-circuit; got:\n{section!r}'
@@ -680,7 +684,7 @@ class TestWatermarkCutoffDisclosure:
             last_memory_timestamp=memory_ts,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         section = result.split('### Previous Reconciliation', 1)[1].split('## Your Task', 1)[0]
         assert 'None' not in section, (
@@ -717,7 +721,7 @@ class TestAssembledPathOmitsFreshnessCutoffs:
             last_memory_timestamp=memory_ts,
         )
 
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert 'Episode freshness cutoff' not in result, (
             f'Assembled path does no freshness filtering and must not show the '
@@ -742,7 +746,7 @@ class TestAssembledPathOmitsFreshnessCutoffs:
         stage.assembled_payload = AssembledPayload(events=[], context_items={})
         watermark = Watermark(project_id='test_project')
 
-        await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert stage._undatable_freshness_records == 0, (
             f'Expected the assembled path to reset the undatable counter to 0, '
@@ -774,7 +778,7 @@ class TestUnfinishedGraphitiWriteSample:
     @staticmethod
     async def _run(stage: MemoryConsolidator) -> StageReport:
         async def _fake_base_run(events, watermark, prior_reports, run_id, model=None, resume_session_id=None):
-            await stage.assemble_payload(events, watermark, prior_reports)
+            await assemble(stage, events, watermark, prior_reports)
             return StageReport(
                 stage=StageId.memory_consolidator,
                 started_at=datetime.now(UTC),
@@ -784,7 +788,8 @@ class TestUnfinishedGraphitiWriteSample:
             )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(side_effect=_fake_base_run)):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project', last_episode_timestamp=WATERMARK_TS),
                 prior_reports=[],

@@ -17,6 +17,7 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.reconciliation.stages.base import BaseStage
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
+from reconciliation.stage_builders import assemble, run_stage
 
 _SNAPSHOT_LINE = '1505 done / 148 cancelled / 1653 total'
 _BENIGN_LINE_A = 'Entity summary line A'
@@ -64,7 +65,7 @@ class TestAssemblePayloadSnapshotStripping:
         )
 
         watermark = Watermark(project_id='test_project')
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert _SNAPSHOT_LINE not in result, (
             f'Snapshot line must be stripped from assembled payload; got result:\n{result!r}'
@@ -108,7 +109,7 @@ class TestAssemblePayloadSnapshotStripping:
         )
 
         watermark = Watermark(project_id='test_project')
-        result = await stage.assemble_payload(events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
         assert '3355 done' not in result, (
             f'Snapshot line must be stripped from assembled context; got result:\n{result!r}'
@@ -137,7 +138,8 @@ class TestAssembledPayloadDisclosesTheTokenBudgetClip:
         stage = make_consolidator()
         stage.assembled_payload = AssembledPayload(events=[], events_remaining=7, token_budget=65_000)
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=Watermark(project_id='test_project'), prior_reports=[],
         )
 
@@ -154,7 +156,8 @@ class TestAssembledPayloadDisclosesTheTokenBudgetClip:
         stage = make_consolidator()
         stage.assembled_payload = AssembledPayload(events=[], events_remaining=0, token_budget=65_000)
 
-        result = await stage.assemble_payload(
+        result = await assemble(
+            stage,
             events=[], watermark=Watermark(project_id='test_project'), prior_reports=[],
         )
 
@@ -186,7 +189,8 @@ def _memories(*contents: str, created_at: tuple[str, ...] = ()) -> dict:
 
 
 async def _time_windowed_payload(stage, watermark: Watermark | None = None) -> str:
-    return await stage.assemble_payload(
+    return await assemble(
+        stage,
         events=[], watermark=watermark or Watermark(project_id='test_project'), prior_reports=[],
     )
 
@@ -327,7 +331,8 @@ class TestRunSurfacesSnapshotStrippedStat:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],

@@ -42,6 +42,7 @@ from fused_memory.services.overreach_shadow import (
 )
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
+from reconciliation.stage_builders import assemble
 
 MODULE_LOGGER = 'fused_memory.reconciliation.overreach_flags'
 PROJECT, OTHER = 'proj', 'other'
@@ -273,7 +274,8 @@ def _stage(flags: OverreachFlagPage | None) -> MemoryConsolidator:
 
 
 async def _payload(stage: MemoryConsolidator) -> str:
-    return await stage.assemble_payload(
+    return await assemble(
+        stage,
         events=[], watermark=Watermark(project_id='test_project'), prior_reports=[],
     )
 

@@ -30,6 +30,7 @@ from reconciliation.harness_fixtures import (
     stub_stage_runs,
 )
 from reconciliation.legacy_drains import drain_unattributed
+from reconciliation.stage_builders import assemble, run_stage
 from shared.config_dir import TaskConfigDir
 from shared.project_layout import escalation_queue_dir
 from shared.scheduler_state import SchedulerStateSnapshot
@@ -741,7 +742,7 @@ async def test_mock_stage_run_before_return_callback(journal, event_buffer, mock
     from fused_memory.models.reconciliation import Watermark
 
     watermark = Watermark(project_id='test-project')
-    await stage.run([], watermark, [], 'test-run-id')
+    await run_stage(stage, [], watermark, [], run_id='test-run-id')
 
     assert len(callback_args) == 1, (
         f'Expected before_return callback to be called once, got {len(callback_args)}'
@@ -3361,7 +3362,7 @@ async def test_normal_payload_includes_prior_s3_findings(mock_memory_service):
     stage.prior_s3_findings = [_make_s3_findings()[0]]
 
     watermark = Watermark(project_id='test-project')
-    payload = await stage.assemble_payload([], watermark, [])
+    payload = await assemble(stage, [], watermark, [])
 
     assert 'Prior Stage 3 Findings' in payload
     assert 'Stale edge' in payload
@@ -4779,7 +4780,8 @@ async def test_make_stages_hands_the_cost_store_to_every_stage(
                 side_effect=capture_run_stage_via_cli,
             ),
         ):
-            await stage.run(
+            await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id='test-project'),
                 prior_reports=[],
@@ -7734,7 +7736,7 @@ async def _stage2_payload_after_full_cycle(
         return _empty_stage_report(self.stage_id)
 
     async def assemble_then_report(self, events, watermark, prior_reports, run_id, **_kw):
-        payloads[self.stage_id] = await self.assemble_payload(events, watermark, prior_reports)
+        payloads[self.stage_id] = await assemble(self, events, watermark, prior_reports)
         return _empty_stage_report(self.stage_id)
 
     monkeypatch.setattr(MemoryConsolidator, 'run', canned_run)
@@ -12504,7 +12506,7 @@ async def test_stage3_payload_for_reify_emits_reify_root(
     async def capture_and_return(
         events, watermark, prior_reports, run_id, model=None, _s=stage2
     ):
-        payload = await _s.assemble_payload(events, watermark, prior_reports)
+        payload = await assemble(_s, events, watermark, prior_reports)
         captured_payload.append(payload)
         return StageReport(
             stage=_s.stage_id,

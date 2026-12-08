@@ -36,6 +36,7 @@ from fused_memory.reconciliation.dangling_citation import (
 )
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from reconciliation.stage_builders import run_stage
 
 PROJECT = 'test_project'
 PRIOR_RUN = '06a4466d-cdc0-49ac-8e99-e6723be39392'
@@ -180,7 +181,7 @@ async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]) -> StageReport:
     with ExitStack() as patches:
         for manager in stack:
             patches.enter_context(manager)
-        return await stage.run([], Watermark(project_id=PROJECT), [], run_id=CURRENT_RUN)
+        return await run_stage(stage, [], Watermark(project_id=PROJECT), [], run_id=CURRENT_RUN)
 
 
 def _dangling_records(report: StageReport) -> list[DanglingCitation]:

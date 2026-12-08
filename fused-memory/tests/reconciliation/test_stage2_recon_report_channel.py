@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from reconciliation.stage_builders import assemble
 
 
 def _scope(project_id: str, project_root: str) -> ProjectScope:
@@ -378,7 +379,7 @@ class TestAssemblePayloadReconReportChannel:
         stage._recon_report_state = _FakeReconReportState(findings=[finding])
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel: suppressed, nothing here
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report])
 
         assert '452' in payload
         assert 'live_workflow_recurrence_counter_needed' in payload
@@ -402,7 +403,7 @@ class TestAssemblePayloadReconReportChannel:
         stage._recon_report_state = _FakeReconReportState(findings=[finding])
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel suppressed
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report])
 
         assert 'standing_decision_id' in payload
         assert 'ENT-UUID:structural_size_conflation' in payload
@@ -430,7 +431,7 @@ class TestAssemblePayloadReconReportChannel:
         )
         stage1_report = self._stage1_report(items_flagged=[])  # Mem0 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report])
 
         assert 'the live replacement claim about task 452' in payload
         assert 'the retired claim about task 452' not in payload, (
@@ -456,7 +457,7 @@ class TestAssemblePayloadReconReportChannel:
             },
         ])
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report])
 
         assert payload.count('live_workflow_recurrence_counter_needed') == 1
         assert stage._recon_report_systemic_polled == 0
@@ -492,7 +493,7 @@ class TestAssemblePayloadReconReportChannel:
         stage._recon_report_state = _FakeReconReportState(findings=[finding])
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report])
 
         assert payload.count('live_workflow_recurrence_counter_needed') == 1
         assert stage._recon_report_systemic_polled == 0
@@ -532,7 +533,7 @@ class TestAssemblePayloadReconReportChannel:
         stage._recon_report_state = _FakeReconReportState(findings=[finding])
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report])
 
         assert payload.count(text) == 1
         assert stage._recon_report_systemic_polled == 0
@@ -570,7 +571,7 @@ class TestAssemblePayloadReconReportChannel:
         stage._recon_report_state = _FakeReconReportState(findings=[finding])
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report])
 
         assert payload.count(text) == 1
         assert stage._recon_report_systemic_polled == 0
@@ -606,7 +607,7 @@ class TestAssemblePayloadReconReportChannel:
         stage._recon_report_state = _FakeReconReportState(findings=[finding])
         stage1_report = self._stage1_report(items_flagged=[])  # Stage 1 channel empty
 
-        payload = await stage.assemble_payload([], watermark, [stage1_report])
+        payload = await assemble(stage, [], watermark, [stage1_report])
 
         assert 'live workflow recurrence counter needed for task 452' in payload
         assert stage._recon_report_systemic_polled == 1

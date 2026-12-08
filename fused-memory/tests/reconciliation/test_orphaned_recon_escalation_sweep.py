@@ -58,6 +58,7 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
 )
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation.stage_builders import run_stage
 
 GATE_BACKLOG = 'reconciliation_stale_gate_backlog'
 HUMAN_OPERATOR = 'reconciliation_stale_human_operator'
@@ -1539,7 +1540,8 @@ async def _run_stage(stage, *, base_flags=None, dedup_mock=None):
             new=dedup_mock,
         ),
     ):
-        report = await stage.run(
+        report = await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='dark_factory'),
             prior_reports=[],

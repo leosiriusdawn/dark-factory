@@ -27,6 +27,7 @@ from fused_memory.models.reconciliation import (
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -116,7 +117,8 @@ async def _run(
             new=dedup_mock,
         ),
     ):
-        return await stage.run(
+        return await run_stage(
+            stage,
             events=events,
             watermark=Watermark(project_id='test_project'),
             prior_reports=[],

@@ -84,6 +84,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from mcp.server.fastmcp import FastMCP
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
+from reconciliation.stage_builders import run_stage
 
 from fused_memory.config.schema import (
     ConsolidationAutoConfig,
@@ -251,7 +252,8 @@ class World:
             patch.object(BaseStage, 'run', new=llm_turn),
             patch.object(memory_consolidator_module, 'run_auto_consolidation', new=executor),
         ):
-            report = await self.stage.run(
+            report = await run_stage(
+                self.stage,
                 events=[],
                 watermark=Watermark(project_id=self.project_id),
                 prior_reports=[],

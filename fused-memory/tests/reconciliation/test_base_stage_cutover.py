@@ -24,6 +24,7 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import make_harness, open_journal
+from reconciliation.stage_builders import run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -180,7 +181,7 @@ class TestReconStateLifecycle:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=fake_result),
         ):
-            await stage.run([], watermark, [], run_id='run-001')
+            await run_stage(stage, [], watermark, [], run_id='run-001')
 
         # start_report must be called before the CLI (first in log)
         assert call_log[0] == 'start_report', 'start_report must be called before CLI'
@@ -200,7 +201,7 @@ class TestReconStateLifecycle:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            await stage.run([], watermark, [], run_id='run-abc')
+            await run_stage(stage, [], watermark, [], run_id='run-abc')
 
         start_call = next(c for c in state.calls if c[0] == 'start_report')
         assert start_call[1] == 'run-abc'  # run_id
@@ -232,7 +233,7 @@ class TestReconStateLifecycle:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=dummy_result),
         ):
-            report = await stage.run([], watermark, [], run_id='run-xyz')
+            report = await run_stage(stage, [], watermark, [], run_id='run-xyz')
 
         assert report.items_flagged == assembled['flagged_items']
         assert report.stats == assembled['stats']
@@ -254,7 +255,7 @@ class TestReconStateFallbackToEmpty:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-none')
+            report = await run_stage(stage, [], watermark, [], run_id='run-none')
 
         assert report.items_flagged == [], 'items_flagged must be empty on None assembled'
         # stats carries ONLY the citation-verification counters, all zero: the
@@ -289,7 +290,7 @@ class TestReconStateFallbackToEmpty:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-ts')
+            report = await run_stage(stage, [], watermark, [], run_id='run-ts')
 
         assert report.started_at is not None
         assert report.completed_at is not None
@@ -305,7 +306,8 @@ class TestAgentOutcomeStamped:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=stage_result),
         ):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 [], Watermark(project_id='test_project'), [], run_id='run-outcome',
             )
 
@@ -338,7 +340,8 @@ class TestAgentOutcomeStamped:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 [], Watermark(project_id='test_project'), [], run_id='run-not-launched',
             )
 
@@ -478,7 +481,7 @@ class TestStartReportErrorHandling:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-broken')
+            report = await run_stage(stage, [], watermark, [], run_id='run-broken')
 
         # Degraded: empty items and stats (get_assembled_report was NOT called)
         assert report.items_flagged == [], (
@@ -527,7 +530,7 @@ class TestStartReportErrorHandling:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            result = await stage.run([], watermark, [], run_id='run-valuerr')
+            result = await run_stage(stage, [], watermark, [], run_id='run-valuerr')
 
         assert isinstance(result, StageReport), 'run() must return StageReport on start_report failure'
         assert result.started_at is not None
@@ -560,7 +563,7 @@ class TestStartReportErrorHandling:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=cli_mock,
         ):
-            result = await stage.run([], watermark, [], run_id='run-shortcircuit')
+            result = await run_stage(stage, [], watermark, [], run_id='run-shortcircuit')
 
         assert cli_mock.await_count == 0, (
             'run_stage_via_cli must NOT be invoked when start_report fails — '
@@ -624,7 +627,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-prose')
+            report = await run_stage(stage, [], watermark, [], run_id='run-prose')
 
         assert report.stats['stage1_prose_phantom_citations'] == 1
         # WARN-ONLY reaches all the way out: the finding's prose is returned
@@ -654,7 +657,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-prose-ts')
+            report = await run_stage(stage, [], watermark, [], run_id='run-prose-ts')
 
         assert report.stats['stage1_prose_citations_tombstoned'] == 1
         assert report.stats['stage1_prose_phantom_citations'] == 0
@@ -706,7 +709,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            await stage.run([], watermark, [], run_id='run-shared-resolver')
+            await run_stage(stage, [], watermark, [], run_id='run-shared-resolver')
 
         stage.memory.get_memory_by_id.assert_awaited_once_with('test_project', missing)
 
@@ -741,7 +744,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-both-halves')
+            report = await run_stage(stage, [], watermark, [], run_id='run-both-halves')
 
         assert report.stats['stage1_phantom_citations_dropped'] == 1
         assert report.stats['stage1_prose_phantom_citations'] == 1
@@ -796,7 +799,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-degraded-prefix')
+            report = await run_stage(stage, [], watermark, [], run_id='run-degraded-prefix')
 
         assert prefix == 'stage1'
         for suffix in (
@@ -829,7 +832,7 @@ class TestSessionMintAndRunRow:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(side_effect=_runner),
         ):
-            await stage.run([], Watermark(project_id='test_project'), [], run_id='run-sc1')
+            await run_stage(stage, [], Watermark(project_id='test_project'), [], run_id='run-sc1')
 
         assert uuid.UUID(captured['session_id']).version == 4, (
             'session_id must be a uuid4 string'
@@ -859,7 +862,8 @@ class TestSessionMintAndRunRow:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=StageResult(report={}, success=True)),
             ):
-                await stage.run(
+                await run_stage(
+                    stage,
                     [], Watermark(project_id='test_project'), [], run_id='run-row-untouched',
                 )
 
@@ -924,7 +928,7 @@ class TestStageTranscriptArchival:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=self._transcript_writing_runner(captured),
         ):
-            await stage.run([], Watermark(project_id='test_project'), [], run_id='run-a1')
+            await run_stage(stage, [], Watermark(project_id='test_project'), [], run_id='run-a1')
 
         archived = self._archived(tmp_path, 'run-a1', captured['session_id'])
         assert archived.read_bytes() == self.TRANSCRIPT
@@ -939,7 +943,7 @@ class TestStageTranscriptArchival:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=self._transcript_writing_runner(captured),
         ):
-            await stage.run([], Watermark(project_id='test_project'), [], run_id='run-a2')
+            await run_stage(stage, [], Watermark(project_id='test_project'), [], run_id='run-a2')
 
         assert self._archived(tmp_path, 'run-a2', captured['session_id']).exists()
         assert captured['source'].read_bytes() == self.TRANSCRIPT
@@ -956,7 +960,7 @@ class TestStageTranscriptArchival:
                 captured, raises=asyncio.CancelledError(),
             ),
         ), pytest.raises(asyncio.CancelledError):
-            await stage.run([], Watermark(project_id='test_project'), [], run_id='run-a3')
+            await run_stage(stage, [], Watermark(project_id='test_project'), [], run_id='run-a3')
 
         archived = self._archived(tmp_path, 'run-a3', captured['session_id'])
         assert archived.read_bytes() == self.TRANSCRIPT
@@ -972,7 +976,8 @@ class TestStageTranscriptArchival:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=self._transcript_writing_runner(captured),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 [], Watermark(project_id='test_project'), [], run_id='run-a5',
             )
 
@@ -994,7 +999,8 @@ class TestStageTranscriptArchival:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=self._transcript_writing_runner(captured),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 [], Watermark(project_id='test_project'), [], run_id='run-a6',
             )
 

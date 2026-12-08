@@ -26,6 +26,7 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage
 
 CONSOLIDATOR = 'fused_memory.reconciliation.stages.memory_consolidator'
 FLAG_CHAIN = 'fused_memory.reconciliation.stage1_flag_chain'
@@ -131,7 +132,8 @@ def _full_cycle(failing_callee: str, error: BaseException, cycle_summary: AsyncM
 
 
 async def _run(stage: MemoryConsolidator) -> StageReport:
-    return await stage.run(
+    return await run_stage(
+        stage,
         events=[],
         watermark=Watermark(project_id=stage.project_id),
         prior_reports=[],

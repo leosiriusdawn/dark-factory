@@ -34,6 +34,7 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
+from reconciliation.stage_builders import run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -137,7 +138,7 @@ async def spawn(
     stage._escalation_url = ESCALATION_URL
 
     with patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')):
-        await stage.run([], Watermark(project_id=PROJECT_ID), [], run_id='recon-b8')
+        await run_stage(stage, [], Watermark(project_id=PROJECT_ID), [], run_id='recon-b8')
 
     return json.loads(dump.read_text())
 

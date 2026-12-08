@@ -32,6 +32,7 @@ from fused_memory.reconciliation.sandbox_guard import RemediationSandboxUnavaila
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.summary_pool import write_cycle_summary
 from fused_memory.services.memory_service import MemoryService
+from reconciliation.stage_builders import assemble
 from reconciliation.stubbed_stage_cli import (
     INVOKE_WITH_CAP_RETRY,
     run_stage,
@@ -352,8 +353,8 @@ class TestStage3PayloadNamesAgentOutcome:
         )
 
     async def _payload(self, prior_reports: list[StageReport]) -> str:
-        return await self._integrity_check().assemble_payload(
-            [], Watermark(project_id='test_project'), prior_reports=prior_reports,
+        return await assemble(
+            self._integrity_check(), [], Watermark(project_id='test_project'), prior_reports=prior_reports,
         )
 
     @pytest.mark.asyncio

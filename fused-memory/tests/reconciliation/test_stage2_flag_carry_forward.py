@@ -30,6 +30,7 @@ from fused_memory.reconciliation.summary_pool import (
     trailing_incomplete_agent_run_ids,
     write_cycle_summary,
 )
+from reconciliation.stage_builders import run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -271,7 +272,8 @@ class TestStage2CarriesForwardMarkers:
             model='test-model',
         ))
         with patch('fused_memory.reconciliation.stages.base.run_stage_via_cli', new=cli):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[], watermark=Watermark(project_id=_PROJECT),
                 prior_reports=[], run_id=run_id,
             )

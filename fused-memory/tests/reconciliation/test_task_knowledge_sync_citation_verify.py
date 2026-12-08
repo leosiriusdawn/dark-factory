@@ -38,6 +38,7 @@ from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
+from reconciliation.stage_builders import run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -132,7 +133,8 @@ async def _run_stage2(deps: dict, flagged: list[dict[str, Any]]):
     with ExitStack() as patches:
         for manager in stack:
             patches.enter_context(manager)
-        return await stage.run(
+        return await run_stage(
+            stage,
             [], Watermark(project_id='test_project'), [], run_id='run-stage2-cite'
         )
 
@@ -168,7 +170,8 @@ async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]):
     with ExitStack() as patches:
         for manager in stack:
             patches.enter_context(manager)
-        return await stage.run(
+        return await run_stage(
+            stage,
             [], Watermark(project_id='test_project'), [], run_id='run-stage3-cite'
         )
 
@@ -382,7 +385,8 @@ async def _run_stage2_with_rrs(deps: dict, state, cited: tuple[str, ...]):
     with ExitStack() as patches:
         for manager in stack:
             patches.enter_context(manager)
-        return await stage.run(
+        return await run_stage(
+            stage,
             [], Watermark(project_id='test_project'), [], run_id=_RRS_RUN_ID
         )
 

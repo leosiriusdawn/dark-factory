@@ -24,6 +24,7 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.reconciliation.stages.base import BaseStage
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
+from reconciliation.stage_builders import run_stage
 
 
 def _buffered_event(n: int) -> ReconciliationEvent:
@@ -65,7 +66,8 @@ async def _run_with_assembled_payload(assembled_payload: AssembledPayload | None
         stats={},
     )
     with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-        return await stage.run(
+        return await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='test_project'),
             prior_reports=[],
