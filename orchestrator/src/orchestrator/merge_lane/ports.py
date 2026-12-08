@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import time
-from collections.abc import Awaitable, Callable, Collection, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -176,6 +176,25 @@ class EscalationPort(Protocol):
     def file(self, record: EscalationRecord) -> str | None:
         """File *record*; returns the escalation id, or ``None`` when nothing was filed."""
         ...
+
+
+class MergeFinalizedSink(Protocol):
+    """Who hears how every request this lane merges settled (task 5388): the shadow coordinator.
+
+    The payload is ``{'task_id': ..., **TerminalOutcomeRecord.merge_finalized_data(...)}``
+    (``merge_lane/intake.py::notify_merge_finalized``). It is called from the
+    request future's done-callback, so an implementation never raises and never blocks.
+    """
+
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None: ...
+
+
+class _NullFinalizedSink:
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
+        """Hear nothing: the lane of a process that runs no shadow evaluation."""
+
+
+NULL_FINALIZED_SINK: MergeFinalizedSink = _NullFinalizedSink()
 
 
 class ContainmentPredicate(Protocol):

@@ -123,6 +123,7 @@ class EscalationCategory(StrEnum):
     RISK_IDENTIFIED = 'risk_identified'
     SCHEDULER_PAUSED = 'scheduler_paused'
     SCOPE_VIOLATION = 'scope_violation'
+    SHADOW_EVAL_STORM = 'shadow_eval_storm'
     SLOT_EXCEPTION_REPEATED = 'slot_exception_repeated'
     STASH_FAILED = 'stash_failed'
     STOP_INSTRUCTION = 'stop_instruction'

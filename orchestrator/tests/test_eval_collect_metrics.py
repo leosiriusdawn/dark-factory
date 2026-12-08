@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -13,6 +12,7 @@ from _campaign_gate_helpers import eval_base_config
 from _eval_diff_repo import repo_with_commit
 from _eval_workflow_cell import executor_task, stub_workflow_cell
 from _review_fixtures import review_aggregation, review_issue
+from _terminal_report_doubles import ended
 from _zcode_fixture import refused_stderr
 from shared.cli_invoke import AgentResult, SubprocessResult
 from shared.vllm_bridge_route import BridgeSettings
@@ -29,7 +29,7 @@ from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.review_outcome import ReviewRoundCounts
 from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import FailedInvocation, WorkflowMetrics
+from orchestrator.workflow import FailedInvocation, WorkflowMetrics, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
 
@@ -704,7 +704,7 @@ async def _failed_collection_cell(
     workflow = MagicMock()
 
     async def run():
-        return SimpleNamespace(outcome='done')
+        return ended(WorkflowOutcome.DONE)
 
     workflow.run = run
     workflow.config.models = ModelsConfig()

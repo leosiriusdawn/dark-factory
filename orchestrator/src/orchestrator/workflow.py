@@ -382,6 +382,7 @@ from orchestrator.workflow_types import (  # noqa: F401  re-export shim
     OnTerminalEntry,
     PublishedStewardOutcome,
     RequeueKind,
+    ShadowPhaseSink,
     StewardBudgetExhausted,
     StewardInterrupted,
     StewardOutcome,
@@ -1667,6 +1668,7 @@ class TaskWorkflow:
         task_priority: TaskPriorityLookup | None = None,
         verify_cache: CacheAccess | None = None,
         stack_target: StackTarget | None = None,
+        shadow_coordinator: ShadowPhaseSink | None = None,
     ):
         self.assignment = assignment
         self.config = config
@@ -1704,6 +1706,8 @@ class TaskWorkflow:
         # Task 10473: the predecessor commit this task's branch is stacked on
         # (early start); None dispatches off main as before.
         self._stack_target = stack_target
+        # Task 5388: hears every machine move (_enter_phase); None hears nothing.
+        self.shadow_coordinator = shadow_coordinator
 
         self.machine = WorkflowStateMachine(WorkflowState.PLAN)
         self._phase_cost_at_entry: float = 0.0
@@ -1825,6 +1829,10 @@ class TaskWorkflow:
         # _execute_verify_review_loop to route _mark_blocked with the
         # distinct infra_issue reason (task 2360, reify-4827).
         self._progress_resume_churn_info: dict | None = None
+        # The HTTP status of the latest implementer iteration of
+        # _execute_iterations when it failed, else None. Read by
+        # _execute_verify_review_loop onto an exhausted EXECUTE's block.
+        self._last_implementer_api_error_status: int | None = None
         # When True, the finally-block config-dir cleanup is skipped so the
         # preserved dir can be used for forensic analysis.  Set alongside
         # _zero_output_hang_info when that circuit breaker trips (task 1739),
@@ -3012,6 +3020,19 @@ class TaskWorkflow:
                     runner=self._verify_green_runner,
                 )
         self._phase_cost_at_entry = self.metrics.total_cost_usd
+        self._notify_shadow_transition(prev, new_state)
+
+    def _notify_shadow_transition(self, prev: WorkflowState, new: WorkflowState) -> None:
+        """Report a completed machine move to the shadow coordinator; never raises."""
+        if self.shadow_coordinator is None:
+            return
+        try:
+            self.shadow_coordinator.notify_transition(self.task_id, prev, new)
+        except Exception:
+            logger.warning(
+                'Task %s: shadow coordinator refused the %s -> %s move',
+                self.task_id, prev.value, new.value, exc_info=True,
+            )
 
     def _artifact_roots(self, worktree: Path) -> tuple[Path, Path]:
         """The ``(lane root, task root)`` every dispatch into *worktree* uses.
@@ -3902,6 +3923,7 @@ class TaskWorkflow:
                     suggested_action='cap_wait_exceeded_sanity_bound',
                     escalate_to_human=disp.escalate_to_human,
                     disposition=disp,
+                    cap_patience_spent=True,
                 )
 
             if isinstance(e, _SessionBudgetExhausted):
@@ -9670,7 +9692,10 @@ class TaskWorkflow:
                         detail=info['detail'],
                         category='infra_issue',
                     )
-                return await self._mark_blocked('Execution iterations exhausted')
+                return await self._mark_blocked(
+                    'Execution iterations exhausted',
+                    api_error_status=self._last_implementer_api_error_status,
+                )
 
             # VERIFY + DEBUGFIX loop
             #
@@ -10058,6 +10083,7 @@ class TaskWorkflow:
         # resets it.  Threshold: config.max_consecutive_zero_output_timeouts.
         consecutive_zero_output = 0
         self._zero_output_hang_info = None
+        self._last_implementer_api_error_status = None
         # Counts CONSECUTIVE progress-timeouts (is_timed_out_with_progress);
         # reset by any successful (non-timeout) result.  Purely diagnostic —
         # progress_resume_total (below) is what the cap check and the churn
@@ -10433,6 +10459,9 @@ class TaskWorkflow:
                 )
                 continue
 
+            self._last_implementer_api_error_status = (
+                None if result.success else result.api_error_status
+            )
             if not result.success:
                 logger.warning(
                     f'Task {self.task_id}: implementer iteration '
@@ -18656,6 +18685,8 @@ class TaskWorkflow:
         evidence: Sequence[EvidenceEntry] = (),
         charter_class: CharterClass | None = None,
         verify_failure: VerifyFailure | None = None,
+        api_error_status: int | None = None,
+        cap_patience_spent: bool = False,
     ) -> WorkflowOutcome:
         """Mark task as blocked and optionally create an escalation entry.
 
@@ -18669,6 +18700,8 @@ class TaskWorkflow:
         *charter_class* is the typed architect-stage cause, written to the
         TerminalReport and as the first detail line of every escalation this
         call files.
+        *api_error_status* and *cap_patience_spent* are written to the
+        TerminalReport only (``TerminalReport`` states their meaning).
         *block_status* (task 2200 / ω4) is the task-row status written when
         *merge_phase* is False — defaults to the generic ``'blocked'``.  Pass
         ``'infra-hold'`` to land the row on the first-class infra-hold status
@@ -18781,6 +18814,8 @@ class TaskWorkflow:
                 blocked_from_phase=pre_block_state,
                 block_category=category,
                 charter_class=charter_class,
+                api_error_status=api_error_status,
+                cap_patience_spent=cap_patience_spent,
             )
             return outcome
 
@@ -21107,6 +21142,7 @@ def build_workflow(
     task_priority: TaskPriorityLookup | None = None,
     verify_cache: CacheAccess | None = None,
     stack_target: StackTarget | None = None,
+    shadow_coordinator: ShadowPhaseSink | None = None,
 ) -> TaskWorkflow:
     """Single construction point for :class:`TaskWorkflow` (PRD C2 / Invariant P2).
 
@@ -21146,4 +21182,5 @@ def build_workflow(
         task_priority=task_priority,
         verify_cache=verify_cache,
         stack_target=stack_target,
+        shadow_coordinator=shadow_coordinator,
     )

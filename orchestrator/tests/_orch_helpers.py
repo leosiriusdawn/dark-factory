@@ -1700,6 +1700,7 @@ def build_usage_gate(
     session_budget_usd: float | None = None,
     probe_interval_secs: int = 300,
     max_probe_interval_secs: int = 1800,
+    probe: Callable[[AccountState], Awaitable[bool]] | None = None,
 ) -> UsageGate:
     """Create a UsageGate with tokens pre-injected (no os.environ lookup).
 
@@ -1724,6 +1725,9 @@ def build_usage_gate(
         Forwarded to UsageCapConfig.
     max_probe_interval_secs:
         Forwarded to UsageCapConfig.
+    probe:
+        The account resume probe the gate fires; ``None`` keeps the default,
+        which finds every account open at once.
 
     Raises
     ------
@@ -1766,7 +1770,7 @@ def build_usage_gate(
     gate._last_account_name = None
     gate._background_tasks = set()
     gate._probe_config_dir = MagicMock()
-    gate._run_probe = AsyncMock(return_value=True)
+    gate._run_probe = probe if probe is not None else AsyncMock(return_value=True)
     gate._accounts = [
         AccountState(name=cfg.name, token=tok)
         for cfg, tok in zip(account_configs, tokens, strict=True)

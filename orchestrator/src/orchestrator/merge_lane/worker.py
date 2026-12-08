@@ -172,9 +172,11 @@ from orchestrator.merge_lane.main_health_probe import (
 from orchestrator.merge_lane.member_redrive import MemberRedriveOutcome, MemberRedriver
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence
 from orchestrator.merge_lane.ports import (
+    NULL_FINALIZED_SINK,
     ClockPort,
     ContainmentPredicate,
     EscalationPort,
+    MergeFinalizedSink,
     ProductionClock,
     ProductionVerifier,
     VerifyPort,
@@ -4973,6 +4975,7 @@ class SpeculativeMergeWorker:
         on_host_readmitted: Callable[[str], None] | None = None,
         task_priority: TaskPriorityLookup | None = None,
         screen: ScreenPort | None = None,
+        shadow_coordinator: MergeFinalizedSink = NULL_FINALIZED_SINK,
     ):
         self._git_ops = git_ops
         self._queue = queue
@@ -5434,6 +5437,7 @@ class SpeculativeMergeWorker:
             ),
             is_reserved=self._chain_reservations.holds,
             task_priority=task_priority,
+            finalized_sink=shadow_coordinator,
         )
         # Persistent queue.get() future — kept alive across iterations to
         # avoid the lost-item hazard of cancelling an in-flight get().
