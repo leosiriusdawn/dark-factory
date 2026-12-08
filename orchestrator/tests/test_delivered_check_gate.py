@@ -23,6 +23,7 @@ import logging
 import os
 import signal
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -220,6 +221,30 @@ class TestRunnerPremiseNeverChangesVerdict:
             await self._verdict(self._grep('present', premise=self.MALFORMED_PREMISE))
             is DeliveredCheckResult.FAILED
         )
+
+
+class TestRunnerMalformedDescriptor:
+    """A descriptor that is not a valid check maps to ERRORED and runs nothing."""
+
+    @staticmethod
+    async def _never_runs(argv, **kwargs):
+        raise AssertionError(f'a malformed descriptor must not run {argv!r}')
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'check',
+        [['name', 'cap'], 'cap', None, 7],
+        ids=['list', 'str', 'none', 'int'],
+    )
+    async def test_a_non_mapping_descriptor_is_errored(self, check: Any) -> None:
+        result = await run_delivered_check(check, project_root='/proj', runner=self._never_runs)
+        assert result is DeliveredCheckResult.ERRORED
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_mapping_descriptor_is_errored(self) -> None:
+        check = {'name': 'cap', 'kind': 'grep', 'expect': 'present'}
+        result = await run_delivered_check(check, project_root='/proj', runner=self._never_runs)
+        assert result is DeliveredCheckResult.ERRORED
 
 
 # ---------------------------------------------------------------------------
