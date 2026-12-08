@@ -21,6 +21,7 @@ from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
+    LaneRun,
     VerifyScript,
     fails,
     hangs_until,
@@ -3570,19 +3571,21 @@ class TestSpeculativeMergeWorker:
         q_a: asyncio.Queue[MergeRequest] = asyncio.Queue()
         w_a = SpeculativeMergeWorker(git_ops, q_a, event_store=es_a)
         wt_a = asyncio.create_task(w_a.run())
+        try:
+            lane_a = LaneRun(wt_a)
+            with patch('orchestrator.merge_lane.worker.run_scoped_verification', _mock_verify_pass()):
+                req_n = _make_request('sphase-n', 'sphase-n', wt_n, config)
+                req_n1 = _make_request('sphase-n1', 'sphase-n1', wt_n1, config)
+                await q_a.put(req_n)
+                await q_a.put(req_n1)
+                out_n = await lane_a.outcome(req_n, timeout=None)
+                out_n1 = await lane_a.outcome(req_n1, timeout=None)
 
-        with patch('orchestrator.merge_lane.worker.run_scoped_verification', _mock_verify_pass()):
-            req_n = _make_request('sphase-n', 'sphase-n', wt_n, config)
-            req_n1 = _make_request('sphase-n1', 'sphase-n1', wt_n1, config)
-            await q_a.put(req_n)
-            await q_a.put(req_n1)
-            out_n = await wait_responsive(req_n.result, label='sphase-n: MergeOutcome')
-            out_n1 = await wait_responsive(req_n1.result, label='sphase-n1: MergeOutcome')
-
-        assert out_n.status == 'done', f'N: {out_n}'
-        assert out_n1.status == 'already_merged', f'N+1: {out_n1}'
-        await w_a.stop()
-        await wt_a
+            assert out_n.status == 'done', f'N: {out_n}'
+            assert out_n1.status == 'already_merged', f'N+1: {out_n1}'
+        finally:
+            await w_a.stop()
+            await wt_a
 
         conn = sqlite3.connect(str(db_a))
         rows_a = conn.execute(
@@ -3610,23 +3613,25 @@ class TestSpeculativeMergeWorker:
         q_b: asyncio.Queue[MergeRequest] = asyncio.Queue()
         w_b = SpeculativeMergeWorker(git_ops, q_b, event_store=es_b)
         wt_b = asyncio.create_task(w_b.run())
+        try:
+            lane_b = LaneRun(wt_b)
+            with patch('orchestrator.merge_lane.worker.run_scoped_verification', _mock_verify_pass()):
+                req_n2 = _make_request('sphase-n2', 'sphase-n2', wt_n2, config)
+                req_cfl = _make_request('sphase-cfl', 'sphase-cfl', wt_cfl, config)
+                await q_b.put(req_n2)
+                await q_b.put(req_cfl)
+                out_n2 = await lane_b.outcome(req_n2, timeout=None)
+                out_cfl = await lane_b.outcome(req_cfl, timeout=None)
 
-        with patch('orchestrator.merge_lane.worker.run_scoped_verification', _mock_verify_pass()):
-            req_n2 = _make_request('sphase-n2', 'sphase-n2', wt_n2, config)
-            req_cfl = _make_request('sphase-cfl', 'sphase-cfl', wt_cfl, config)
-            await q_b.put(req_n2)
-            await q_b.put(req_cfl)
-            out_n2 = await wait_responsive(req_n2.result, label='sphase-n2: MergeOutcome')
-            out_cfl = await wait_responsive(req_cfl.result, label='sphase-cfl: MergeOutcome')
-
-        assert out_n2.status == 'done', f'N2: {out_n2}'
-        # task-1892: the conflicting request is diverted to 'blocked'.
-        assert out_cfl.status == 'blocked', f'Conflict: {out_cfl}'
-        assert NEEDS_REBASE_REASON_PREFIX in out_cfl.reason, (
-            f'Expected rebase-conflict escalation reason, got: {out_cfl.reason!r}'
-        )
-        await w_b.stop()
-        await wt_b
+            assert out_n2.status == 'done', f'N2: {out_n2}'
+            # task-1892: the conflicting request is diverted to 'blocked'.
+            assert out_cfl.status == 'blocked', f'Conflict: {out_cfl}'
+            assert NEEDS_REBASE_REASON_PREFIX in out_cfl.reason, (
+                f'Expected rebase-conflict escalation reason, got: {out_cfl.reason!r}'
+            )
+        finally:
+            await w_b.stop()
+            await wt_b
 
         conn = sqlite3.connect(str(db_b))
         rows_b = conn.execute(
