@@ -2266,6 +2266,7 @@
     "orchestrator/tests/test_merge_lane_rebased_head.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_relane.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_remerge_base.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_merge_lane_remote_cancel.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_restart_drain.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_stacked_dispatch.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_tested_tree.py": {"patch_targets": [], "private_reads": 0},
