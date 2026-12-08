@@ -369,9 +369,13 @@ PYTEST_INTERNALERROR_QUOTES_BAILOUT_OUTPUT = (
 # task 12697: a nested xdist run's crash notice QUOTED on traceback ``E   ``
 # lines. shared's test_df_defect_plugin.py runs a deliberately crashing
 # ``-n 2`` child, and the OwnTimeExceeded it raised quotes the child's whole
-# stdout under the outer session's ``-q --tb=short``. Transcribed from the
+# stdout under the outer session's ``-q --tb=short``. Abridged from the
 # 2026-12-04 offline-lane detect log, pass 20261204T065210-2ebd03 (detect.log
-# lines 58-96), with the ``::`` the audit report had unlinked restored.
+# lines 58-96): the report's ``#   | `` prefix is stripped and the ``::`` it
+# had unlinked restored; the ``:123 _run_pytest`` and ``:349
+# run_on_own_time`` frames and the ``^`` caret lines are omitted; the
+# FAILURES and section headers, the outer short summary and the tally are
+# added so the text reads as a whole session.
 NESTED_CRASH_QUOTING_NODEID = (
     'tests/test_df_defect_plugin.py::TestACrashedRunRecordsNothing'
     '::test_a_crash_writes_neither_file[xdist]'
