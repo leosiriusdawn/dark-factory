@@ -172,6 +172,61 @@ def test_load_config_stashes_census_for_dirty_config(tmp_path, monkeypatch):
     assert hint is not None and 'git.spare_warm_lanes' in hint
 
 
+_RETIRED_TRIAGE_KEYS = {
+    'suggestion_triage_threshold': 10,
+    'models': {'triage': 'sonnet'},
+    'budgets': {'triage': 2.0},
+    'max_turns': {'triage': 25},
+    'effort': {'triage': 'medium'},
+    'timeouts': {'triage': 300},
+    'backends': {'triage': 'claude'},
+}
+
+
+def _write_stale_triage_yaml(tmp_path: Path) -> Path:
+    return _write_yaml(
+        tmp_path,
+        {'project_root': str(tmp_path), **_RETIRED_TRIAGE_KEYS},
+        name='config.yaml',
+    )
+
+
+def test_retired_triage_knobs_are_unknown_keys(tmp_path):
+    p = _write_stale_triage_yaml(tmp_path)
+    assert {uk.path for uk in census_config_keys(p).unknown} == {
+        'suggestion_triage_threshold',
+        'models.triage',
+        'budgets.triage',
+        'max_turns.triage',
+        'effort.triage',
+        'timeouts.triage',
+        'backends.triage',
+    }
+
+
+def test_a_stale_triage_knob_never_fails_a_load(tmp_path, monkeypatch):
+    p = _write_stale_triage_yaml(tmp_path)
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(p))
+    config = load_config(p)
+    assert config.project_root == tmp_path
+
+
+def test_a_stale_triage_knob_never_fails_a_reload(tmp_path, monkeypatch):
+    from orchestrator.config import apply_reload
+
+    clean = _write_yaml(tmp_path, {'project_root': str(tmp_path)}, name='clean.yaml')
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(clean))
+    live = load_config(clean)
+    stale = _write_stale_triage_yaml(tmp_path)
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(stale))
+    candidate = load_config(stale)
+
+    report = apply_reload(live, candidate)
+
+    assert report['reloaded'] is True
+    assert report['error'] is None
+
+
 def test_load_config_clean_config_empty_census(tmp_path, monkeypatch):
     p = _write_yaml(
         tmp_path,
