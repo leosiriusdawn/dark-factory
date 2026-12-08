@@ -17,6 +17,7 @@ is faked.
 from __future__ import annotations
 
 import ast
+import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
@@ -47,6 +48,7 @@ from _shadow_live_rig import (
     is_under,
     observe_shadow_sessions,
     pool_frozen,
+    probe_blocked_until,
     refs_of,
     report_of,
     saturated_host,
@@ -87,7 +89,7 @@ _MERGE_CLIENTS = frozenset({
 })
 
 LANDED_SHA = 'c' * 40
-POOL_RESET_IN = timedelta(seconds=6)
+POOL_RESET_IN = timedelta(hours=6)
 CODEX_CANDIDATE = 'codex-gpt6.2-sol'
 ONE_STEP_CANDIDATE = 'claude-sonnet-max@one-step'
 WHOLE_PLAN_ACTION = IMPLEMENTER_ACTIONS[ImplementerBriefVariant.WHOLE_PLAN]
@@ -385,25 +387,41 @@ class TestRow7CapsWaitLikeProduction:
     async def test_a_codex_candidate_dispatches_on_a_frozen_pool_and_the_cell_completes(self, live):
         """The codex implementer takes no Claude slot, so it dispatches while the pool is frozen.
 
-        The cell's Claude-backed judge does wait, like production's, until the
-        pool's reset; then the cell completes.
+        The cell's Claude-backed judge does wait, like production's. Its park
+        ends when the gate's own resume probe confirms an account, and the
+        probe confirms only once the codex dispatch has been observed, never
+        at a reset time; then the cell completes.
         """
-        gate = live.usage_gate = two_account_gate(wait_for_reset=True)
+        thaw = asyncio.Event()
+        gate = live.usage_gate = two_account_gate(
+            wait_for_reset=True, probe=probe_blocked_until(thaw),
+            probe_interval_secs=0, max_probe_interval_secs=0,
+        )
         frozen_at_dispatch: list[bool] = []
-        live.agents.shadow_script = observe_shadow_sessions(lambda: pool_frozen(gate), frozen_at_dispatch)
+        live.agents.shadow_script = observe_shadow_sessions(
+            lambda: pool_frozen(gate), frozen_at_dispatch, then=thaw.set,
+        )
         base = live.base_config(shadow_config(CODEX_CANDIDATE))
         baseline = await live.baseline(base)
         wired = live.wire(base)
-        await freeze_pool(gate, reset_in=POOL_RESET_IN)
+        try:
+            await freeze_pool(gate, reset_in=POOL_RESET_IN)
 
-        workflow, terminal = await wired.run()
-        await wired.coordinator.join()
+            workflow, terminal = await wired.run()
+            await wired.coordinator.join()
+        finally:
+            thaw.set()
 
         assert report_of(workflow, terminal) == baseline
         assert live.production_unchanged(wired)
         [call] = live.agents.shadow_calls()
         assert (call.backend, call.oauth_token) == ('codex', None)
         assert frozen_at_dispatch == [True]
+        shadow_roles = [
+            invocation.role for invocation in live.agents.invocations
+            if is_under(invocation.cwd, eval_root_of(wired.production))
+        ]
+        assert shadow_roles.index('judge') > shadow_roles.index('implementer')
         [cell] = wired.cells()
         assert cell.state is ShadowCellState.AWAITING_REFERENCE
 

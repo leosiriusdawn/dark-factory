@@ -35,7 +35,7 @@ import copy
 import dataclasses
 import json
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -52,7 +52,7 @@ from shared.cost_store import CostStore
 from shared.eval_lane import is_eval_worktree_path
 from shared.invocation_outcome import CapHit
 from shared.psi import PsiSample
-from shared.usage_gate import UsageGate
+from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator import shadow_wiring
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS, BriefingAssembler
@@ -165,18 +165,37 @@ POOL_TOKENS = ('tok-a', 'tok-b')
 """The OAuth tokens of the two accounts a rig gate leases, account A first."""
 
 
-def two_account_gate(*, wait_for_reset: bool = False) -> UsageGate:
+def two_account_gate(
+    *,
+    wait_for_reset: bool = False,
+    probe: Callable[[AccountState], Awaitable[bool]] | None = None,
+    probe_interval_secs: int = 300,
+    max_probe_interval_secs: int = 1800,
+) -> UsageGate:
     """A real UsageGate over two accounts, A then B, as the harness's own gate would be.
 
-    With *wait_for_reset* each capped account is probed again at its reset,
-    and the probe finds it open.
+    With *wait_for_reset* each capped account is probed again on the gate's
+    backoff, and *probe* answers whether it is open: by default at once.
     """
     return build_usage_gate(
         [AccountConfig(name='max-a', oauth_token_env='SHADOW_RIG_TOKEN_A'),
          AccountConfig(name='max-b', oauth_token_env='SHADOW_RIG_TOKEN_B')],
         list(POOL_TOKENS),
         wait_for_reset=wait_for_reset,
+        probe=probe,
+        probe_interval_secs=probe_interval_secs,
+        max_probe_interval_secs=max_probe_interval_secs,
     )
+
+
+def probe_blocked_until(thaw: asyncio.Event) -> Callable[[AccountState], Awaitable[bool]]:
+    """A resume probe that finds its account open only once *thaw* is set."""
+
+    async def probe(_account: AccountState) -> bool:
+        await thaw.wait()
+        return True
+
+    return probe
 
 
 async def freeze_pool(gate: UsageGate, *, reset_in: timedelta) -> None:
@@ -253,11 +272,21 @@ def cap_first_shadow_session() -> ShadowScript:
     return script
 
 
-def observe_shadow_sessions(observation: Callable[[], bool], into: list[bool]) -> ShadowScript:
-    """Every shadow implementer session records *observation* at its dispatch, then obeys."""
+def observe_shadow_sessions(
+    observation: Callable[[], bool],
+    into: list[bool],
+    *,
+    then: Callable[[], None] | None = None,
+) -> ShadowScript:
+    """Every shadow implementer session records *observation* at its dispatch, then obeys.
+
+    *then* runs right after each recording, on the event loop the session runs on.
+    """
 
     def script(call: ImplementerCall, kwargs: Mapping[str, Any]) -> None:
         into.append(observation())
+        if then is not None:
+            then()
 
     return script
 
