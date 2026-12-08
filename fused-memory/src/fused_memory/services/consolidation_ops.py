@@ -97,7 +97,7 @@ class TopicClosure:
 
     ``members`` are the RAW scroll rows, because the tool's topic-guard seed
     (step 7c) reads each row's text through
-    ``services/memory_service.py::metadata_row_text``; the envelope projects
+    ``services/store_records.py::metadata_row_text``; the envelope projects
     them, in ``server/consolidation.py::build_consolidation_result``.
     """
 
@@ -514,7 +514,7 @@ async def apply_retain_arm(
     # it).
     #
     # Task 3523 is the live seam here: `update_memory` does not run
-    # `_apply_memory_metadata_validation`, so this slug is not
+    # `memory_metadata_policy.py::apply_memory_metadata_validation`, so this slug is not
     # re-validated at the patch seam. It is validated at op entry
     # instead, which bounds the hole for this caller without closing it.
     #

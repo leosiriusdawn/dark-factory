@@ -446,7 +446,7 @@ LIVE_GRAPHITI_ENTITY = {
 }
 
 #: ``get_entity``'s degraded-fallback superset dict, verbatim from
-#: ``services/memory_service.py::_graphiti_degraded_entity_result``.  A
+#: ``services/store_records.py::graphiti_degraded_entity_result``.  A
 #: rate-limit/quota error does NOT propagate out of ``get_entity`` — it is
 #: absorbed and THIS is returned instead, whose empty ``nodes``/``edges`` are
 #: byte-identical to a genuine "this task has no preservation fact".
@@ -1262,7 +1262,7 @@ class TestDegradedCorroborationReads:
     # ── The third outcome: a channel that degrades by RETURNING ──────────────
     #
     # ``try``/``except`` is not full coverage of the Graphiti channel.  On a
-    # rate-limit/quota error ``get_entity`` does not raise: ``_degrade_or_reraise``
+    # rate-limit/quota error ``get_entity`` does not raise: ``store_records.py::degrade_or_reraise``
     # absorbs it and returns a superset dict with empty ``nodes``/``edges``.
     # That reads as a clean "no preservation fact for this task" — the exact
     # silent fail-soft INV-11 forbids, arriving through the success path.

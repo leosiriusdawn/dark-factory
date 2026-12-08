@@ -280,7 +280,7 @@ class TestCategoryCensusCanonicalByTopic:
     accumulator joins them at fold time, keyed by topic, mirroring 3198's
     write-time probe ``count_memories_by_metadata(project_id,
     {'topic': T, 'canonical': True})``
-    (fused-memory/src/fused_memory/services/memory_service.py::_check_canonical_uniqueness).
+    (fused-memory/src/fused_memory/services/memory_metadata_policy.py::check_canonical_uniqueness).
     """
 
     def test_canonical_true_keyed_by_its_topic(self):

@@ -1157,7 +1157,7 @@ class TestRetainAndTagArm:
         becomes a SECOND canonical for (project, T). Nothing downstream
         catches that: `_apply_canonical_uniqueness` is reached only from the
         `add_memory` path, and `update_memory` deliberately does not run
-        `_apply_memory_metadata_validation`. The duplicate would surface one
+        `memory_metadata_policy.py::apply_memory_metadata_validation`. The duplicate would surface one
         pass later, as a failed canonical write on the NEXT consolidation of
         this topic.
 

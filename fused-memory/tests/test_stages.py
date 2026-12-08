@@ -16408,11 +16408,11 @@ class TestReconPoolMapImportOrder:
                     'from fused_memory.reconciliation.stages.memory_consolidator import (\n'
                     '    _STAGE1_CYCLE_SUMMARY_RECON_POOL,\n'
                     ')\n'
-                    'from fused_memory.services.memory_service import (\n'
-                    '    _CYCLE_SUMMARY_STAGE_TO_RECON_POOL,\n'
+                    'from fused_memory.services.memory_metadata_policy import (\n'
+                    '    CYCLE_SUMMARY_STAGE_TO_RECON_POOL,\n'
                     ')\n'
                     'assert (\n'
-                    "    _CYCLE_SUMMARY_STAGE_TO_RECON_POOL['memory_consolidator']\n"
+                    "    CYCLE_SUMMARY_STAGE_TO_RECON_POOL['memory_consolidator']\n"
                     '    is _STAGE1_CYCLE_SUMMARY_RECON_POOL\n'
                     ')\n'
                 ),

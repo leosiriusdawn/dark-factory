@@ -166,8 +166,8 @@ def _grouped_block() -> dict:
 def _entity_envelope(nodes: list[dict], edges: list[dict], task_facts: dict | None = None) -> dict:
     """The ``get_entity`` reply envelope, in the shape the server sends it.
 
-    Mirrors ``fused_memory.services.memory_service``'s ``_node_to_dict`` /
-    ``_edge_to_dict``: nodes carry ``{uuid, name, summary, labels}`` and edges
+    Mirrors fused-memory's ``services/store_records.py::node_to_dict`` /
+    ``edge_to_dict``: nodes carry ``{uuid, name, summary, labels}`` and edges
     ``{uuid, fact, temporal}``, where ``temporal`` is a
     ``{valid_at, invalid_at}`` dict on the exact-match and the fuzzy path
     alike, and ``None`` only for an edge with neither date. A ``task_facts``

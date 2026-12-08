@@ -4,7 +4,7 @@ Regression coverage for the 894fbe90 incident: ``assemble_payload``'s "new
 episodes since last reconciliation" filter compared timestamps as STRINGS —
 ``str(watermark.last_episode_timestamp)`` renders with a space separator,
 while episode ``created_at`` values arrive from
-``services/memory_service.py::_created_at_to_utc_iso`` as ISO-8601 with a
+``services/store_records.py::created_at_to_utc_iso`` as ISO-8601 with a
 ``T`` separator. Because ``'T'`` (0x54) sorts after ``' '`` (0x20), the
 lexical ``>`` degenerated to date-granularity: any episode from the
 watermark's own calendar day compared as "newer" regardless of its actual
@@ -148,7 +148,7 @@ class TestMem0FreshnessCursor:
     """The Mem0 ``new_memories`` filter carries the IDENTICAL string-compare
     defect as the episode filter, on a separate code path. Mem0 ``created_at``
     values are ISO-with-``T`` but — unlike episodes — are NOT normalized by
-    ``_created_at_to_utc_iso``, so they can also carry non-UTC offsets."""
+    ``store_records.py::created_at_to_utc_iso``, so they can also carry non-UTC offsets."""
 
     @pytest.mark.asyncio
     async def test_same_day_earlier_memory_excluded(self):

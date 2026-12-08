@@ -124,7 +124,7 @@ class TestAddMemoryStampsReferents:
     async def test_metadata_task_id_outranks_the_derived_scan(self, service):
         """Same prose naming 3127, but ambient metadata says 3129. The bridge
         wins — and reading an INT proves the resolver sees `meta` AFTER
-        `_normalize_task_id_metadata` has coerced it to a str."""
+        `memory_metadata_policy.py::normalize_task_id_metadata` has coerced it to a str."""
         await service.add_memory(
             content='the fix for Task 3127 landed',
             category='decisions_and_rationale',

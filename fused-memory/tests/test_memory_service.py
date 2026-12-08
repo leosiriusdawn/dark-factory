@@ -17,7 +17,6 @@ from _fm_helpers import (
     _make_rate_limit_error,
     make_insufficient_quota_error,
     make_transient_rate_limit_error,
-    wrap_like_graphiti,
 )
 from _graph_access_fake import FakeGraphAccess
 from _injected_backends import injected_backends
@@ -41,13 +40,10 @@ from fused_memory.middleware import mem0_update_storm_escalator as storm_mod
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import render_add_memory_message
 from fused_memory.models.scope import Scope, resolve_project_id_for_root
-from fused_memory.services import memory_service
+from fused_memory.services import memory_metadata_policy, memory_service
 from fused_memory.services.memory_service import (
     MemoryService,
     StoreInventory,
-    _is_rate_limit_or_quota_error,
-    _serialize_temporal,
-    metadata_row_text,
 )
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName
 from fused_memory.services.queued_writes import (
@@ -167,7 +163,7 @@ def _mocked_backends() -> dict[str, MagicMock]:
     #
     #  * leaf ε (task 3198) — `mem0` is a bare MagicMock, so the
     #    canonical-uniqueness re-check at
-    #    `_apply_memory_metadata_validation` would hit
+    #    `apply_memory_metadata_validation` would hit
     #    `await mem0.count_by_metadata(...)` → `TypeError: object
     #    MagicMock can't be used in 'await' expression`, breaking
     #    already-green tests that merely write `canonical: True` (e.g.
@@ -837,7 +833,7 @@ class TestAddSystemRecord:
         """A cycle_summary write with no resolvable stage must still warn (task 2094/2109 parity)."""
         injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_system_record(
                 content='cycle summary',
                 project_id='dark_factory',
@@ -2471,15 +2467,13 @@ class TestFastPathPersistsSeamNormalizedValues:
         overwrite and content arms would drop it. That is the three-route
         split this change closed, reopened without a single failing test.
         """
-        from fused_memory.services import memory_service as ms
-
-        real = ms.validate_memory_metadata
+        real = memory_metadata_policy.validate_memory_metadata
 
         def _dropping(meta, **kwargs):
             meta.pop('x_dropped', None)
             return real(meta, **kwargs)
 
-        monkeypatch.setattr(ms, 'validate_memory_metadata', _dropping)
+        monkeypatch.setattr(memory_metadata_policy, 'validate_memory_metadata', _dropping)
 
         with pytest.raises(RuntimeError, match='x_dropped'):
             await service.update_memory(
@@ -4041,88 +4035,6 @@ class TestGetEpisodeContent:
         assert result is None
 
 
-class TestIsRateLimitOrQuotaError:
-    """Classification contract for _is_rate_limit_or_quota_error (task 2448).
-
-    Pins which exceptions count as an embedding-provider rate-limit/quota
-    error (and therefore trigger get_entity's degraded fallback) versus
-    which must keep propagating as hard errors. Note the predicate matches
-    ANY openai.RateLimitError or duck-typed status_code==429 — it does not
-    distinguish hard quota exhaustion (insufficient_quota) from a transient,
-    retryable too-many-requests rate limit; both degrade get_entity the same
-    way since it has no retry loop of its own.
-    """
-
-    def test_real_openai_rate_limit_error_matches(self):
-        """A real openai.RateLimitError (429, code=insufficient_quota) matches."""
-        exc = _make_rate_limit_error()
-        assert _is_rate_limit_or_quota_error(exc) is True
-
-    def test_duck_typed_status_code_429_matches(self):
-        """A non-openai exception with a duck-typed status_code == 429 matches,
-        even with no insufficient_quota code/message — this predicate matches
-        transient/retryable 429s too, not just hard quota exhaustion."""
-
-        class FakeQuotaError(Exception):
-            status_code = 429
-
-        assert _is_rate_limit_or_quota_error(FakeQuotaError('rate limited')) is True
-
-    def test_message_containing_insufficient_quota_matches(self):
-        """An exception whose str() contains 'insufficient_quota' matches."""
-        exc = Exception('insufficient_quota: no credits left')
-        assert _is_rate_limit_or_quota_error(exc) is True
-
-    def test_runtime_error_does_not_match(self):
-        """A plain RuntimeError unrelated to rate-limits/quota does not match."""
-        assert _is_rate_limit_or_quota_error(RuntimeError('search failed')) is False
-
-    def test_value_error_does_not_match(self):
-        """A plain ValueError unrelated to rate-limits/quota does not match."""
-        assert _is_rate_limit_or_quota_error(ValueError('nope')) is False
-
-    def test_cancelled_error_does_not_match(self):
-        """asyncio.CancelledError (a BaseException, not an Exception) never matches.
-
-        Cancellation signals must never be classified as a rate-limit/quota
-        error — they are structured-concurrency shutdown signals, not
-        application failures.
-        """
-        assert _is_rate_limit_or_quota_error(asyncio.CancelledError()) is False
-
-    def test_message_substring_does_not_match_when_status_code_contradicts(self):
-        """A message merely quoting 'insufficient_quota' must NOT match when the
-        exception also carries a concrete, non-429 status_code — a definitive
-        status code contradicts the fuzzy message-substring fallback (e.g. a
-        wrapped/log-echo error that quotes an upstream message verbatim but is
-        itself a distinct, non-rate-limit failure) (task 2448 review)."""
-
-        class WrappedError(Exception):
-            status_code = 500
-
-        exc = WrappedError('upstream said: insufficient_quota, but this is a 500')
-        assert _is_rate_limit_or_quota_error(exc) is False
-
-    def test_message_substring_does_not_match_when_code_attribute_present(self):
-        """A message merely quoting 'insufficient_quota' must NOT match when the
-        exception already carries an unrelated, non-empty `code` attribute — a
-        concrete (even if non-matching) code classification takes precedence
-        over the fuzzy message-substring fallback (task 2448 review)."""
-
-        class WrappedError(Exception):
-            code = 'some_other_code'
-
-        exc = WrappedError('upstream said: insufficient_quota, but this is unrelated')
-        assert _is_rate_limit_or_quota_error(exc) is False
-
-    def test_graphiti_wrapped_insufficient_quota_matches(self):
-        """graphiti_core re-raises the provider 429 as its own unstructured
-        RateLimitError, so the quota code is reachable only on __cause__
-        (task 10922)."""
-        exc = wrap_like_graphiti(make_insufficient_quota_error())
-        assert _is_rate_limit_or_quota_error(exc) is True
-
-
 class TestGetEntity:
     # ------------------------------------------------------------------
     # baseline success regression test
@@ -4796,7 +4708,7 @@ class TestGetEntity:
     # (task 2448) — response SHAPE mirrors search()'s degraded/failed_stores
     # convention, but the TRIGGER is narrower: search() degrades on any
     # per-store Exception, get_entity only on a classified rate-limit/quota
-    # error (see _is_rate_limit_or_quota_error). Everything else still
+    # error (see is_rate_limit_or_quota_error). Everything else still
     # propagates — see test_non_quota_error_still_propagates below.
     # ------------------------------------------------------------------
 
@@ -4822,7 +4734,7 @@ class TestGetEntity:
         status_code, no code attribute) also degrades through get_entity
         end-to-end. The other degraded-fallback tests here all use either a
         real openai.RateLimitError or a duck-typed status_code==429, leaving
-        this third classification branch of _is_rate_limit_or_quota_error
+        this third classification branch of is_rate_limit_or_quota_error
         untested through get_entity itself (task 2448 review)."""
         injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
         injected_backends(service).graphiti.search = AsyncMock(
@@ -4919,97 +4831,6 @@ class TestGetEntity:
 
         with pytest.raises(asyncio.CancelledError):
             await service.get_entity('entity', project_id='test')
-
-
-class TestEdgeToDict:
-    """Unit tests for the module-level _edge_to_dict helper."""
-
-    def test_edge_to_dict_normalizes_dict_shape(self):
-        """A plain EdgeDict (from get_valid_edges_for_node) normalizes uuid/fact,
-        drops 'name', and yields temporal=None (EdgeDict carries no valid_at/invalid_at).
-        """
-        result = memory_service._edge_to_dict({'uuid': 'e-1', 'fact': 'F', 'name': 'N'})
-        assert result == {'uuid': 'e-1', 'fact': 'F', 'temporal': None}
-
-    def test_edge_to_dict_dict_shape_with_temporal_serializes(self):
-        """A dict input that DOES carry valid_at/invalid_at still serializes them via
-        _serialize_temporal, locking in the docstring's forward-compatibility claim
-        that the dict branch stays correct if EdgeDict is later enriched with
-        temporal fields.
-        """
-        dt_valid = datetime(2024, 3, 1, 10, 0, 0, tzinfo=UTC)
-        result = memory_service._edge_to_dict(
-            {'uuid': 'e-1', 'fact': 'F', 'valid_at': dt_valid, 'invalid_at': None}
-        )
-        assert result == {
-            'uuid': 'e-1',
-            'fact': 'F',
-            'temporal': {'valid_at': '2024-03-01T10:00:00+00:00', 'invalid_at': None},
-        }
-
-
-class TestSerializeTemporal:
-    """Unit tests for the _serialize_temporal module-level helper."""
-
-    def test_both_none_returns_none(self):
-        """When both valid_at and invalid_at are None, returns None."""
-        result = _serialize_temporal(None, None)
-        assert result is None
-
-    def test_both_set_returns_isoformat_dict(self):
-        """When both are set, returns dict with ISO 8601 strings."""
-        dt_valid = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
-        dt_invalid = datetime(2024, 6, 15, 12, 0, 0, tzinfo=UTC)
-        result = _serialize_temporal(dt_valid, dt_invalid)
-        assert result is not None
-        assert result['valid_at'] == '2024-01-15T12:00:00+00:00'
-        assert result['invalid_at'] == '2024-06-15T12:00:00+00:00'
-
-    def test_only_valid_at(self):
-        """When only valid_at is set, returns dict with valid_at string and invalid_at=None."""
-        dt = datetime(2024, 3, 1, 0, 0, 0, tzinfo=UTC)
-        result = _serialize_temporal(dt, None)
-        assert result is not None
-        assert result['valid_at'] == '2024-03-01T00:00:00+00:00'
-        assert result['invalid_at'] is None
-
-    def test_only_invalid_at(self):
-        """When only invalid_at is set, returns dict with valid_at=None and invalid_at string.
-
-        This covers the old truthiness bug: the original code used `if not valid_at and
-        not invalid_at` as the outer guard — which would return None for falsy-but-not-None
-        values. The fix uses identity checks (`is None`) for correctness.
-        """
-        dt = datetime(2024, 9, 1, 0, 0, 0, tzinfo=UTC)
-        result = _serialize_temporal(None, dt)
-        assert result is not None
-        assert result['valid_at'] is None
-        assert result['invalid_at'] == '2024-09-01T00:00:00+00:00'
-
-    def test_string_input_uses_str_fallback(self):
-        """Raw ISO 8601 strings pass through str() instead of raising AttributeError.
-
-        Graphiti may return temporal values as pre-serialized strings rather than
-        datetime objects. _serialize_temporal must not call .isoformat() on a string.
-        """
-        iso_valid = '2024-01-15T12:00:00+00:00'
-        iso_invalid = '2024-06-15T12:00:00+00:00'
-        result = _serialize_temporal(iso_valid, iso_invalid)
-        assert result is not None
-        assert result['valid_at'] == iso_valid
-        assert result['invalid_at'] == iso_invalid
-
-    def test_integer_timestamp_uses_str_fallback(self):
-        """Integer timestamps pass through str() instead of raising AttributeError.
-
-        If a caller passes an integer Unix timestamp, _serialize_temporal must not
-        call .isoformat() on it. str(int) is returned as the fallback.
-        """
-        ts = 1705320000
-        result = _serialize_temporal(ts, None)
-        assert result is not None
-        assert result['valid_at'] == str(ts)
-        assert result['invalid_at'] is None
 
 
 # ---------------------------------------------------------------------------
@@ -6987,296 +6808,12 @@ class TestGetStatusSurfacesDeadByOperation:
             await queue.close()
 
 
-class TestReconPoolAutoTag:
-    """Module-level _infer_recon_pool helper + _CYCLE_SUMMARY_STAGE_TO_RECON_POOL map.
-
-    recon_pool is the only key the pool-cap trim and prune script filter on
-    (reconciliation/summary_pool.py, scripts/prune_recon_cycle_summaries.py).
-    _infer_recon_pool derives it server-side from metadata.stage for
-    kind == 'cycle_summary' writes only, so tagging no longer depends on LLM
-    prompt compliance (task 2077).
-    """
-
-    def test_memory_consolidator_stage_maps_to_stage1_pool(self):
-        from fused_memory.services.memory_service import _infer_recon_pool
-        meta = {'kind': 'cycle_summary', 'stage': 'memory_consolidator'}
-        assert _infer_recon_pool(meta) == 'stage1_cycle_summary'
-
-    def test_task_knowledge_sync_stage_maps_to_stage2_pool(self):
-        from fused_memory.services.memory_service import _infer_recon_pool
-        meta = {'kind': 'cycle_summary', 'stage': 'task_knowledge_sync'}
-        assert _infer_recon_pool(meta) == 'stage2_cycle_summary'
-
-    def test_missing_stage_returns_none(self):
-        """stage absent -> cannot infer; add_memory must leave any caller recon_pool alone."""
-        from fused_memory.services.memory_service import _infer_recon_pool
-        meta = {'kind': 'cycle_summary'}
-        assert _infer_recon_pool(meta) is None
-
-    def test_unknown_stage_returns_none(self):
-        from fused_memory.services.memory_service import _infer_recon_pool
-        meta = {'kind': 'cycle_summary', 'stage': 'unknown_stage'}
-        assert _infer_recon_pool(meta) is None
-
-    def test_non_cycle_summary_kind_returns_none(self):
-        """Only kind == 'cycle_summary' writes are touched; other kinds pass through untouched."""
-        from fused_memory.services.memory_service import _infer_recon_pool
-        meta = {'kind': 'note', 'stage': 'memory_consolidator'}
-        assert _infer_recon_pool(meta) is None
-
-    def test_empty_metadata_returns_none(self):
-        from fused_memory.services.memory_service import _infer_recon_pool
-        assert _infer_recon_pool({}) is None
-
-    def test_map_matches_canonical_per_stage_constants(self):
-        """Sanity check: the per-stage constants and the map's values must be
-        the SAME object (identity) as the leaf-module source of truth
-        (recon_pool_map.py, task 2140) — i.e. every site aliases those
-        objects today rather than defining its own copy.
-
-        Caveat: 'stage1_cycle_summary' / 'stage2_cycle_summary' are
-        identifier-like literals that CPython typically interns, so `is`
-        can still hold even if a stage re-introduced its own literal
-        definition — this assertion alone does not prove duplication is
-        impossible. The real duplication guards are the
-        `== 'stage1_cycle_summary'` / `== 'stage2_cycle_summary'` pins on
-        the stage constants plus TestReconPoolMapImportOrder's fresh-
-        subprocess import-order check; this test only pins that today's
-        objects are aliased, not redefined."""
-        from fused_memory.reconciliation.recon_pool_map import (
-            STAGE1_CYCLE_SUMMARY_RECON_POOL,
-            STAGE2_CYCLE_SUMMARY_RECON_POOL,
-        )
-        from fused_memory.reconciliation.stages.memory_consolidator import (
-            _STAGE1_CYCLE_SUMMARY_RECON_POOL,
-        )
-        from fused_memory.reconciliation.stages.task_knowledge_sync import (
-            _STAGE2_CYCLE_SUMMARY_RECON_POOL,
-        )
-        from fused_memory.services.memory_service import (
-            _CYCLE_SUMMARY_STAGE_TO_RECON_POOL,
-        )
-        assert _STAGE1_CYCLE_SUMMARY_RECON_POOL is STAGE1_CYCLE_SUMMARY_RECON_POOL
-        assert _STAGE2_CYCLE_SUMMARY_RECON_POOL is STAGE2_CYCLE_SUMMARY_RECON_POOL
-        assert (
-            _CYCLE_SUMMARY_STAGE_TO_RECON_POOL['memory_consolidator']
-            is _STAGE1_CYCLE_SUMMARY_RECON_POOL
-        )
-        assert (
-            _CYCLE_SUMMARY_STAGE_TO_RECON_POOL['task_knowledge_sync']
-            is _STAGE2_CYCLE_SUMMARY_RECON_POOL
-        )
-
-    def test_map_is_the_shared_recon_pool_map_object(self):
-        """_CYCLE_SUMMARY_STAGE_TO_RECON_POOL is imported from, not a copy of,
-        the leaf module's canonical dict (task 2140)."""
-        from fused_memory.reconciliation.recon_pool_map import (
-            CYCLE_SUMMARY_STAGE_TO_RECON_POOL,
-        )
-        from fused_memory.services.memory_service import (
-            _CYCLE_SUMMARY_STAGE_TO_RECON_POOL,
-        )
-        assert _CYCLE_SUMMARY_STAGE_TO_RECON_POOL is CYCLE_SUMMARY_STAGE_TO_RECON_POOL
-
-
-class TestMissingCycleSummaryKeys:
-    """Module-level _missing_cycle_summary_keys helper (task 2094).
-
-    Returns which required keys among ('stage', 'run_id') are missing/invalid
-    on a cycle_summary write, else []. stage is invalid when absent, non-str,
-    or not a known key in _CYCLE_SUMMARY_STAGE_TO_RECON_POOL. run_id is
-    invalid when absent, non-str, or empty/whitespace-only. Non-cycle_summary
-    kinds (and empty metadata) are never flagged.
-    """
-
-    def test_known_stage1_and_run_id_present_returns_empty(self):
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        meta = {'kind': 'cycle_summary', 'stage': 'memory_consolidator', 'run_id': 'r1'}
-        assert _missing_cycle_summary_keys(meta) == []
-
-    def test_known_stage2_and_run_id_present_returns_empty(self):
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        meta = {'kind': 'cycle_summary', 'stage': 'task_knowledge_sync', 'run_id': 'r1'}
-        assert _missing_cycle_summary_keys(meta) == []
-
-    def test_valid_stage_missing_run_id_flags_run_id(self):
-        meta = {'kind': 'cycle_summary', 'stage': 'memory_consolidator'}
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        assert _missing_cycle_summary_keys(meta) == ['run_id']
-
-    def test_valid_stage_empty_run_id_flags_run_id(self):
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        meta = {
-            'kind': 'cycle_summary',
-            'stage': 'memory_consolidator',
-            'run_id': '',
-        }
-        assert _missing_cycle_summary_keys(meta) == ['run_id']
-
-    def test_valid_stage_whitespace_run_id_flags_run_id(self):
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        meta = {
-            'kind': 'cycle_summary',
-            'stage': 'memory_consolidator',
-            'run_id': '   ',
-        }
-        assert _missing_cycle_summary_keys(meta) == ['run_id']
-
-    def test_missing_stage_present_run_id_flags_stage(self):
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        meta = {'kind': 'cycle_summary', 'run_id': 'r1'}
-        assert _missing_cycle_summary_keys(meta) == ['stage']
-
-    def test_unknown_stage_present_run_id_flags_stage(self):
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        meta = {'kind': 'cycle_summary', 'stage': 'unknown_stage', 'run_id': 'r1'}
-        assert _missing_cycle_summary_keys(meta) == ['stage']
-
-    def test_both_missing_returns_stable_order(self):
-        """Both absent -> ['stage', 'run_id'], deterministic order."""
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        meta = {'kind': 'cycle_summary'}
-        assert _missing_cycle_summary_keys(meta) == ['stage', 'run_id']
-
-    def test_non_cycle_summary_kind_returns_empty(self):
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        meta = {'kind': 'note'}
-        assert _missing_cycle_summary_keys(meta) == []
-
-    def test_empty_metadata_returns_empty(self):
-        from fused_memory.services.memory_service import _missing_cycle_summary_keys
-        assert _missing_cycle_summary_keys({}) == []
-
-
-class TestCycleSummaryRunIdBackfillHelper:
-    """Module-level _cycle_summary_run_id_backfill pure helper (task 2109).
-
-    Auto-backfills a missing/invalid cycle_summary run_id from an
-    authoritative causation id, server-side, independent of LLM prompt
-    compliance — mirrors the _infer_recon_pool precedent (task 2077).
-
-    Two candidate sources are checked, in order:
-      1. meta['_causation_id'] — the task's literal wording; also what a
-         direct in-process caller would set.
-      2. the causation_id parameter — the production MCP-boundary path:
-         server/tools.py::_extract_causation pops '_causation_id' out of the
-         metadata dict into this parameter before MemoryService.add_memory
-         runs, so on the real reconciliation stage-agent path
-         meta['_causation_id'] is always absent and the run_id value lives
-         only in this parameter.
-
-    RED: the helper does not exist yet (ImportError).
-    """
-
-    def test_missing_run_id_backfills_from_meta_causation_id(self):
-        from fused_memory.services.memory_service import _cycle_summary_run_id_backfill
-        meta = {
-            'kind': 'cycle_summary',
-            'stage': 'memory_consolidator',
-            '_causation_id': 'run-a',
-        }
-        assert _cycle_summary_run_id_backfill(meta, None) == 'run-a'
-
-    def test_missing_run_id_backfills_from_causation_id_param(self):
-        """The production MCP-boundary path: _extract_causation already
-        popped _causation_id out of metadata into the causation_id
-        parameter, so meta has no '_causation_id' key at all."""
-        from fused_memory.services.memory_service import _cycle_summary_run_id_backfill
-        meta = {'kind': 'cycle_summary', 'stage': 'memory_consolidator'}
-        assert _cycle_summary_run_id_backfill(meta, 'run-b') == 'run-b'
-
-    def test_both_sources_present_prefers_meta_causation_id(self):
-        from fused_memory.services.memory_service import _cycle_summary_run_id_backfill
-        meta = {
-            'kind': 'cycle_summary',
-            'stage': 'memory_consolidator',
-            '_causation_id': 'run-a',
-        }
-        assert _cycle_summary_run_id_backfill(meta, 'run-b') == 'run-a'
-
-    def test_run_id_already_valid_returns_none(self):
-        """Nothing to repair — must not clobber a valid caller-supplied run_id."""
-        from fused_memory.services.memory_service import _cycle_summary_run_id_backfill
-        meta = {
-            'kind': 'cycle_summary',
-            'stage': 'memory_consolidator',
-            'run_id': 'r1',
-            '_causation_id': 'run-a',
-        }
-        assert _cycle_summary_run_id_backfill(meta, 'run-b') is None
-
-    def test_empty_or_whitespace_run_id_backfills_stripped_value(self):
-        """run_id present but empty/whitespace-only is treated as missing,
-        and the backfilled value is stripped."""
-        from fused_memory.services.memory_service import _cycle_summary_run_id_backfill
-        meta = {
-            'kind': 'cycle_summary',
-            'stage': 'memory_consolidator',
-            'run_id': '   ',
-        }
-        assert _cycle_summary_run_id_backfill(meta, '  run-c  ') == 'run-c'
-
-    def test_no_source_available_returns_none(self):
-        """run_id absent AND no causation source anywhere -> unrepairable, None."""
-        from fused_memory.services.memory_service import _cycle_summary_run_id_backfill
-        meta = {'kind': 'cycle_summary', 'stage': 'memory_consolidator'}
-        assert _cycle_summary_run_id_backfill(meta, None) is None
-
-    def test_non_cycle_summary_kind_returns_none(self):
-        """Only kind == 'cycle_summary' writes are ever touched, even when a
-        causation source is available."""
-        from fused_memory.services.memory_service import _cycle_summary_run_id_backfill
-        meta = {'kind': 'note'}
-        assert _cycle_summary_run_id_backfill(meta, 'run-b') is None
-
-
-# ---------------------------------------------------------------------------
-# Task 2620 amendment: _normalize_task_id_metadata helper tests (extracted
-# shared helper, sibling of _apply_cycle_summary_metadata_tagging above)
-# ---------------------------------------------------------------------------
-
-class TestNormalizeTaskIdMetadata:
-    """Module-level _normalize_task_id_metadata helper (task 2620 amendment).
-
-    Extracted from add_memory's inline task_id coercion so add_system_record
-    (a parallel Mem0-only write path sharing the same exact-match read
-    filters) gets identical treatment — see _normalize_task_id_metadata's
-    docstring for the full false-negative rationale.
-    """
-
-    def test_int_task_id_normalized_to_str(self):
-        from fused_memory.services.memory_service import _normalize_task_id_metadata
-        meta = {'task_id': 2614}
-        _normalize_task_id_metadata(meta)
-        assert meta['task_id'] == '2614'
-
-    def test_str_task_id_unaffected(self):
-        from fused_memory.services.memory_service import _normalize_task_id_metadata
-        meta = {'task_id': '2614'}
-        _normalize_task_id_metadata(meta)
-        assert meta['task_id'] == '2614'
-
-    def test_missing_task_id_key_unaffected(self):
-        from fused_memory.services.memory_service import _normalize_task_id_metadata
-        meta = {'other_key': 'value'}
-        _normalize_task_id_metadata(meta)
-        assert 'task_id' not in meta
-
-    def test_none_task_id_value_unaffected(self):
-        """A present-but-None task_id (distinct from a missing key) must not
-        be coerced to the string 'None'."""
-        from fused_memory.services.memory_service import _normalize_task_id_metadata
-        meta = {'task_id': None}
-        _normalize_task_id_metadata(meta)
-        assert meta['task_id'] is None
-
-
 class TestReconPoolAutoTagInjection:
     """Integration: add_memory must inject recon_pool into the metadata dict
     handed to mem0.add for cycle_summary writes, server-side, independent of
     whether the caller passed recon_pool (task 2077).
 
-    RED until _infer_recon_pool is wired into add_memory (step-4).
+    RED until infer_recon_pool is wired into add_memory (step-4).
     """
 
     @pytest.mark.asyncio
@@ -7377,7 +6914,7 @@ class TestReconPoolAutoTagMissingStageWarning:
 
     @pytest.mark.asyncio
     async def test_missing_stage_logs_warning(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7404,7 +6941,7 @@ class TestReconPoolAutoTagMissingStageWarning:
 
     @pytest.mark.asyncio
     async def test_unknown_stage_logs_warning(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7430,7 +6967,7 @@ class TestReconPoolAutoTagMissingStageWarning:
     @pytest.mark.asyncio
     async def test_known_stage_no_warning(self, service, caplog):
         """Happy path (known stage) must not trigger the missing-stage WARNING."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7451,7 +6988,7 @@ class TestReconPoolAutoTagMissingStageWarning:
     @pytest.mark.asyncio
     async def test_non_cycle_summary_kind_no_warning_even_without_stage(self, service, caplog):
         """Only kind == 'cycle_summary' writes are subject to this warning."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Always use type hints',
                 category='observations_and_summaries',
@@ -7468,7 +7005,7 @@ class TestReconPoolAutoTagMissingStageWarning:
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == 'fused_memory.services.memory_service'
+            and r.name == memory_metadata_policy.__name__
         ]
         assert warning_records == [], (
             f'Expected no WARNING for a non-cycle_summary kind, got: '
@@ -7477,7 +7014,7 @@ class TestReconPoolAutoTagMissingStageWarning:
 
     @pytest.mark.asyncio
     async def test_no_metadata_no_warning(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Always use type hints',
                 category='observations_and_summaries',
@@ -7497,7 +7034,7 @@ class TestNonCycleSummaryReconPoolStrip:
     pool.
     """
 
-    _LOGGER = 'fused_memory.services.memory_service'
+    _LOGGER = memory_metadata_policy.__name__
 
     def _scoped_warnings(self, caplog):
         return [
@@ -7640,7 +7177,7 @@ class TestCycleSummaryRunIdGuard:
     async def test_run_id_dropped_with_valid_stage_is_backfilled(self, service, caplog):
         """Superseded by task 2109: a dropped run_id is now backfilled from
         causation_id rather than merely warned about."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7661,7 +7198,7 @@ class TestCycleSummaryRunIdGuard:
     async def test_empty_run_id_with_valid_stage_is_backfilled(self, service, caplog):
         """Superseded by task 2109: an empty run_id is now backfilled from
         causation_id rather than merely warned about."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7685,7 +7222,7 @@ class TestCycleSummaryRunIdGuard:
     @pytest.mark.asyncio
     async def test_stage_and_run_id_both_present_no_warning(self, service, caplog):
         """Control: known stage AND present run_id -> silent (happy path)."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7710,13 +7247,13 @@ class TestCycleSummaryRunIdBackfillInjection:
     independent of LLM prompt compliance (task 2109 — replaces the
     warn-only guard from task 2094; see TestCycleSummaryRunIdGuard).
 
-    RED until _cycle_summary_run_id_backfill is wired into add_memory
+    RED until cycle_summary_run_id_backfill is wired into add_memory
     (step-4).
     """
 
     @pytest.mark.asyncio
     async def test_backfills_from_meta_causation_id_no_warning(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7740,7 +7277,7 @@ class TestCycleSummaryRunIdBackfillInjection:
         """The production MCP path: _extract_causation already popped
         _causation_id out of metadata into the causation_id parameter, so
         meta itself carries no '_causation_id' key."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7758,7 +7295,7 @@ class TestCycleSummaryRunIdBackfillInjection:
 
     @pytest.mark.asyncio
     async def test_empty_run_id_backfilled_from_causation_id_param(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7782,7 +7319,7 @@ class TestCycleSummaryRunIdBackfillInjection:
     async def test_no_causation_source_falls_back_to_warning(self, service, caplog):
         """Unrepairable: no meta['_causation_id'] and no causation_id param ->
         the pre-task-2109 warn-only fallback still fires."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7807,7 +7344,7 @@ class TestCycleSummaryRunIdBackfillInjection:
         """run_id is backfillable, but stage is NOT — the fallback WARNING
         must still fire, scoped to ['stage'] only (run_id must no longer be
         flagged once repaired)."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7837,7 +7374,7 @@ class TestCycleSummaryRunIdBackfillToolsBoundary:
     has no signal to tell that call-scoped synthetic value apart from a
     genuine run-scoped causation id — reconciliation/harness.py generates
     run_id the same way, via str(uuid4()) — so
-    `_cycle_summary_run_id_backfill` backfills run_id from it regardless.
+    `cycle_summary_run_id_backfill` backfills run_id from it regardless.
 
     This is a KNOWN, ACCEPTED-FOR-NOW LIMITATION, not intended long-term
     behavior: the write stops warning (looks healthy), but the backfilled
@@ -7873,7 +7410,7 @@ class TestCycleSummaryRunIdBackfillToolsBoundary:
             'no-_causation_id-supplied fallback path.'
         )
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -8711,7 +8248,7 @@ class TestSearchJournalSuccessFlagOnDegrade:
 # ---------------------------------------------------------------------------
 # task 2653: search() query-execution degradation self-describing diagnostics
 #
-# step-1 (RED) / step-2 (GREEN): _store_failure_diagnostics pure helper +
+# step-1 (RED) / step-2 (GREEN): store_failure_diagnostics pure helper +
 #   SearchResults.failure_diagnostics attribute
 # step-3 (RED) / step-4 (GREEN): wired into search()'s raised-exception path
 # step-5 (RED) / step-6 (GREEN): rate_limit_or_quota classification
@@ -8720,37 +8257,18 @@ class TestSearchJournalSuccessFlagOnDegrade:
 # ---------------------------------------------------------------------------
 
 
-class TestStoreFailureDiagnosticsHelper:
-    """Module-level _store_failure_diagnostics pure helper (task 2653).
+class TestSearchFailureDiagnostics:
+    """search() attaches store_failure_diagnostics to a degraded SearchResults (task 2653).
 
     search()'s degraded path previously logged only {'store': ..., 'error':
     str(e)} — no exception type, no query shape, no rate-limit/quota
     classification — leaving a recurring degradation unattributable even
     though get_status/`/health` reported the store connected (a
-    query-execution failure, not a connectivity loss). This helper builds
-    the structured diagnostic dict search() attaches to a degraded
+    query-execution failure, not a connectivity loss).
+    services/store_records.py::store_failure_diagnostics builds the
+    structured diagnostic dict search() attaches to a degraded
     SearchResults so the loud degrade is self-describing.
-
-    RED: the helper does not exist yet (ImportError).
     """
-
-    def test_exception_variant_fields(self):
-        from fused_memory.services.memory_service import _store_failure_diagnostics
-
-        diag = _store_failure_diagnostics(
-            SourceStore.graphiti,
-            RuntimeError('cypher boom'),
-            query='dup nodes q',
-            project_id='reify',
-            reason='exception',
-        )
-
-        assert diag['store'] == 'graphiti'
-        assert diag['reason'] == 'exception'
-        assert diag['error_type'] == 'RuntimeError'
-        assert 'cypher boom' in diag['error']
-        assert diag['query_len'] == len('dup nodes q')
-        assert diag['project_id'] == 'reify'
 
     @pytest.mark.asyncio
     async def test_search_raised_exception_populates_failure_diagnostics(self, service):
@@ -8811,7 +8329,7 @@ class TestStoreFailureDiagnosticsHelper:
         """A rate-limit/quota error from graphiti.search is classified the same way
         get_entity already classifies it (task 2448 parity): rate_limit_or_quota=True.
 
-        RED: _store_failure_diagnostics does not yet emit rate_limit_or_quota.
+        RED: store_failure_diagnostics does not yet emit rate_limit_or_quota.
         """
         injected_backends(service).graphiti.search = AsyncMock(side_effect=_make_rate_limit_error())
 
@@ -8828,7 +8346,7 @@ class TestStoreFailureDiagnosticsHelper:
         assert graphiti_diag['error_type'] == 'RateLimitError'
         assert graphiti_diag.get('rate_limit_or_quota') is True, (
             f"Expected rate_limit_or_quota=True, got {graphiti_diag!r}. "
-            "RED: _store_failure_diagnostics does not yet emit rate_limit_or_quota."
+            "RED: store_failure_diagnostics does not yet emit rate_limit_or_quota."
         )
 
     @pytest.mark.asyncio
@@ -9241,37 +8759,6 @@ class TestGetMemoryById:
             await service.get_memory_by_id(project_id='dark_factory', memory_id='u')
 
 
-class TestMetadataRowText:
-    """metadata_row_text: the text of one get_memories_by_metadata row.
-
-    Rows take the real scroll shape ``{'id', 'created_at', 'metadata'}`` of
-    backends/mem0_client.py::Mem0Backend._normalise_point, where ``metadata``
-    is the full payload.
-    """
-
-    def test_reads_the_text_from_the_payload_under_metadata(self):
-        row = {
-            'id': 'u',
-            'created_at': '2026-01-01T00:00:00+00:00',
-            'metadata': {'data': 'the text', 'topic': 't', 'created_at': '2026-01-01T00:00:00+00:00'},
-        }
-
-        assert metadata_row_text(row) == 'the text'
-
-    def test_a_top_level_content_key_is_not_the_rows_text(self):
-        row = {'id': 'u', 'content': 'stray', 'created_at': None, 'metadata': {'topic': 't'}}
-
-        assert metadata_row_text(row) == ''
-
-    @pytest.mark.parametrize(
-        'row',
-        [{'id': 'u'}, {'id': 'u', 'metadata': None}, {'id': 'u', 'metadata': 'not-a-dict'}],
-        ids=['no-metadata-key', 'metadata-none', 'metadata-not-a-dict'],
-    )
-    def test_a_row_without_a_payload_dict_reads_as_empty(self, row):
-        assert metadata_row_text(row) == ''
-
-
 class _FakePointStore:
     """A minimal in-memory stand-in for the Qdrant point behind Mem0Backend.
 
@@ -9615,7 +9102,7 @@ def _mm_configure_project_root(svc, root):
     REQUIRED SETUP for the storm cases, not decoration — do not delete it.
     The shared ``mock_config`` fixture (``tests/conftest.py:184``) leaves
     ``taskmaster=None``, so ``configured_primary_root`` returns ``''``
-    and ``_apply_memory_metadata_validation`` takes its documented
+    and ``apply_memory_metadata_validation`` takes its documented
     "no project queue to file into — census only, do not escalate" branch.
     Without this install the storm escape is UNREACHABLE under the fixture:
     the crossing case never reaches the filer at all, and the no-crossing
@@ -9763,7 +9250,7 @@ _MM_ENTRY_POINTS = ['add_memory', 'add_system_record', 'update_memory']
 
 #: The two CREATE paths only.  Used by the single case whose subject is the
 #: ordering of the add path's server-side tagging helpers
-#: (``_apply_cycle_summary_metadata_tagging``), which an in-place amendment
+#: (``apply_cycle_summary_metadata_tagging``), which an in-place amendment
 #: deliberately does not run: those stamps were applied when the record was
 #: created, and re-deriving `recon_pool`/`run_id` on every patch would rewrite
 #: provenance the patch never mentioned.  Scoped explicitly rather than by
@@ -9945,7 +9432,7 @@ class TestMemoryMetadataValidationAtSeam:
     ):
         """A cycle_summary write must not census-warn on the SERVER's own stamps.
 
-        ``_apply_cycle_summary_metadata_tagging`` writes recon_pool/run_id
+        ``apply_cycle_summary_metadata_tagging`` writes recon_pool/run_id
         into meta. Validating before it would either warn on the server's own
         fields or force a second copy of the server-stamped key list, so the
         ordering is a real contract rather than an implementation detail.
@@ -9998,7 +9485,7 @@ class TestMemoryMetadataValidationAtSeam:
         crossing.record = MagicMock(return_value=True)
         service._metadata_storm_detector = crossing
 
-        with patch.object(memory_service, 'file_unknown_key_storm_escalation', _fake_filer):
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
             await _mm_write(
                 service, entry_point,
                 metadata={'drifting_key': 1},
@@ -10035,7 +9522,7 @@ class TestMemoryMetadataValidationAtSeam:
             filed.append(project_root)
             return 'esc-memory-metadata-unknown-key-storm-1'
 
-        with patch.object(memory_service, 'file_unknown_key_storm_escalation', _fake_filer):
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
             await _mm_write(service, entry_point, metadata={'drifting_key': 1})
 
         assert filed == [str(target.resolve())]
@@ -10069,7 +9556,7 @@ class TestMemoryMetadataValidationAtSeam:
         crossing.record = MagicMock(return_value=True)
         service._metadata_storm_detector = crossing
 
-        with patch.object(memory_service, 'file_unknown_key_storm_escalation', _fake_filer):
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
             await _mm_write(service, entry_point, metadata={'drifting_key': 1})
 
         assert filer_threads, 'the filer must still be called'
@@ -10081,7 +9568,7 @@ class TestMemoryMetadataValidationAtSeam:
         # Configured root, so this pins the DETECTOR gate rather than passing
         # vacuously on the unconfigured-project_root branch (see the helper).
         _mm_configure_project_root(service, tmp_path)
-        with patch.object(memory_service, 'file_unknown_key_storm_escalation') as filer:
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation') as filer:
             await _mm_write(service, entry_point, metadata={'drifting_key': 1})
         filer.assert_not_called()
 
@@ -10136,7 +9623,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
     Task 3523. Wiring the seam into `update_memory` without this rule would
     make `enforce` start re-validating records at rest on every patch —
     silently contradicting a model the codebase both states in prose and
-    MEASURES against. `_check_canonical_uniqueness`'s docstring and PRD §9
+    MEASURES against. `check_canonical_uniqueness`'s docstring and PRD §9
     leaf ε's 2026-08-04 amendment both say "`enforce` rejects WRITES and
     never re-validates the corpus", and quantify the flip's blast radius
     (~20 → ~19 false rejections/week) on exactly that basis; task 3626's
@@ -11113,7 +10600,7 @@ class TestParentIdLivenessAtSeam:
     Leaf β pinned `validate_memory_metadata` as pure-by-construction — it
     takes a dict and structurally cannot reach a store — and reserved
     liveness for this leaf "at the seam". So the lookup lives in
-    `_apply_memory_metadata_validation`, and every case runs against BOTH
+    `apply_memory_metadata_validation`, and every case runs against BOTH
     entry points: D8/§2 pin enforcement at the SERVICE seam precisely so
     `add_system_record` cannot bypass it.
     """
@@ -11263,7 +10750,7 @@ class TestParentIdLivenessAtSeam:
         exception type in the log an operator debugging a burst of
         `parent_id_liveness_unavailable` has nothing to correlate against.
         """
-        caplog.set_level(logging.WARNING, logger='fused_memory.services.memory_service')
+        caplog.set_level(logging.WARNING, logger=memory_metadata_policy.__name__)
         injected_backends(service).mem0.get_point_by_id = AsyncMock(
             side_effect=TimeoutError('qdrant read timeout')
         )

@@ -307,7 +307,6 @@ from fused_memory.services.id_resolver import IdResolver, is_uuid_prefix
 from fused_memory.services.memory_service import (
     MemoryService,
     memory_not_found,
-    metadata_row_text,
 )
 from fused_memory.services.read_telemetry import (
     caller_params,
@@ -318,6 +317,7 @@ from fused_memory.services.read_telemetry import (
     task_search_params,
 )
 from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
+from fused_memory.services.store_records import metadata_row_text
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
 from fused_memory.utils.mem0_content_keys import payload_without_text

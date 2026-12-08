@@ -346,7 +346,7 @@ class TestKeyLayers:
 
         assert frozenset({
             'category',    # memory_service.py:2193 (add_memory), :2542 (add_system_record)
-            'recon_pool',  # _apply_cycle_summary_metadata_tagging (memory_service.py:389)
+            'recon_pool',  # services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging
             # NOTE: `run_id` is stamped by that same helper, but mem0 also owns
             # it, so it is classified under MEM0_MANAGED_METADATA_KEYS only —
             # see test_layers_are_pairwise_disjoint.
@@ -1259,7 +1259,7 @@ class TestCanonicalRoutingRule:
     # TypeError), and the seam's warn-mode test would stop seeing the census
     # code.  A dedicated test would pin call shape rather than behaviour and
     # add nothing the siblings do not already catch.  The reason it is sync
-    # while `_check_canonical_uniqueness` is async is in its docstring.
+    # while `memory_metadata_policy.py::check_canonical_uniqueness` is async is in its docstring.
 
 
 class TestCompletionRecordRegistry:

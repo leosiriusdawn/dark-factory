@@ -518,8 +518,8 @@ class TestTaskEntityChannel:
         self, briefing: BriefingAssembler,
     ):
         """The exact-name path dates its edges ({valid_at, invalid_at}) since
-        fused-memory's memory_service.py::_edge_to_dict maps them through
-        _serialize_temporal, so the reply order no longer decides the order."""
+        fused-memory's services/store_records.py::edge_to_dict maps them through
+        store_records.py::serialize_temporal, so the reply order no longer decides the order."""
         context = await self._render(briefing, _entity_envelope(
             nodes=[_node('Task 3609')],
             edges=[

@@ -89,7 +89,7 @@ The two discriminator vocabularies
 because they are independent vocabularies answering different questions:
 
 - ``kind == 'cycle_summary'`` is the POOL IDENTITY. It is what
-  ``services.memory_service._apply_cycle_summary_metadata_tagging`` keys on
+  ``services.memory_metadata_policy.apply_cycle_summary_metadata_tagging`` keys on
   to auto-stamp ``recon_pool``, and it is shared by both writers of a
   cycle_summary record.
 - ``record_type == 'ledger_stamp'`` (task 2468) DISCRIMINATES the
