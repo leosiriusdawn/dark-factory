@@ -141,12 +141,36 @@ def harness(config: OrchestratorConfig, tmp_path: Path) -> MainProbeHarness:
     return _harness_with_task_files(config, tmp_path / 'probe')
 
 
-def _failing(reds: Mapping[str, UnitFailure | None], **overrides) -> VerifyResult:
-    category, cause_hint = _run_wide(reds) if any(reds.values()) else ('lint_error', '')
+def _module_signature(prefix: str, reds: Mapping[str, UnitFailure | None]) -> VerifyResult:
+    """The run-wide category and hint ``run_verification`` reports for *prefix* alone."""
+    own = {name: failure for name, failure in reds.items() if failure and name.startswith(f'module:{prefix}:')}
+    if not own:
+        return VerifyResult(
+            passed=True, test_output='', lint_output='', type_output='', summary='All checks passed',
+            category='passed',
+        )
+    category, cause_hint = _run_wide(own)
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='', summary='Failures: branch',
+        category=category, cause_hint=cause_hint,
+    )
+
+
+def _branch_run_wide(reds: Mapping[str, UnitFailure | None], prefixes: tuple[str, ...]) -> tuple[str, str]:
+    """The one category and joined hint a verify of *reds* across *prefixes* reports, built as
+    production builds it: per module first, then aggregated across modules in module order."""
+    aggregated = verify._aggregate_results([_module_signature(prefix, reds) for prefix in prefixes])
+    return aggregated.category, aggregated.cause_hint
+
+
+def _failing(
+    reds: Mapping[str, UnitFailure | None], *, prefixes: tuple[str, ...] = ('A', 'B'), **overrides,
+) -> VerifyResult:
+    category, cause_hint = _branch_run_wide(reds, prefixes) if any(reds.values()) else ('lint_error', '')
     fields = {
         'passed': False, 'test_output': '', 'lint_output': '', 'type_output': '',
         'summary': 'Failures: branch', 'category': category, 'cause_hint': cause_hint,
-        'units': _units(('A', 'B'), reds), **overrides,
+        'units': _units(prefixes, reds), **overrides,
     }
     return VerifyResult(**fields)
 
@@ -172,7 +196,7 @@ def _merge_failing(
     """A full-breadth merge verify's failure: units, plus junit ids attributed to every module."""
     by_module = {prefix: list((ids or {}).get(prefix, [])) for prefix in prefixes}
     return _failing(
-        reds, units=_units(prefixes, reds),
+        reds, prefixes=prefixes,
         failing_test_ids=[test_id for module_ids in by_module.values() for test_id in module_ids],
         failing_test_ids_by_module=by_module,
     )
@@ -325,7 +349,7 @@ class TestMergeRole:
         verdict = _merge_probe(merge_config, merge_harness, _merge_failing(reds, {'A': [TEST_ID]}), main_side)
 
         assert verdict == (False, '')
-        assert all(mc.test_command for mc in main_side.runs)
+        assert main_side.runs == [MODULES['A']]
 
     def test_a_red_test_leg_holding_no_id_takes_the_signature_probe(self, merge_config, merge_harness):
         reds = {'module:A:test': TEST, 'module:A:lint': LINT}
@@ -334,7 +358,10 @@ class TestMergeRole:
         assert _merge_probe(merge_config, merge_harness, _merge_failing(reds), main_side) == (True, MAIN_SHA)
         assert main_side.ran_a_test_leg()
 
-    @pytest.mark.parametrize('lint_red', [{'module:B:lint': LINT}, {}], ids=['with a lint red', 'control'])
+    @pytest.mark.parametrize(
+        'lint_red', [{'module:B:lint': LINT}, {'module:A:lint': LINT}, {}],
+        ids=['with a lint red in B', 'with a lint red in A', 'control'],
+    )
     def test_an_attributable_new_id_blames_the_branch_beside_a_red_test_leg_holding_no_id(
         self, merge_config, merge_harness, lint_red,
     ):

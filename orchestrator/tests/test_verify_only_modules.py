@@ -212,10 +212,11 @@ class TestOnlyUnits:
         _, full = _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), None)
         _, cut = _verify_units(legged_worktree, legged_config, list(BOTH_SOURCES), frozenset({'module:A:lint'}))
 
+        plan = derive_verify_plan(list(BOTH_SOURCES), list(LEGGED.values()), None, BOTH_SOURCES.get)
+        (a_lint,) = [run.to_dict() for run in plan.runs if run.module_prefix == 'A' and planned_run_leg(run) == 'lint']
+
         assert cut.plan is not None and full.plan is not None
-        (a_lint,) = [
-            run for run in full.plan['runs'] if run['module_prefix'] == 'A' and run['reason'].startswith('lint:')
-        ]
+        assert a_lint in full.plan['runs']
         assert cut.plan['runs'] == [a_lint]
 
     def test_a_named_unit_the_plan_does_not_execute_does_not_run(self, legged_worktree, legged_config):
