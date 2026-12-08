@@ -938,8 +938,9 @@ class TestRecordNamesTheCheckOwner:
         }
         lines = esc.detail.splitlines()
         assert f'Check owner: task {self._PRODUCER}, the dependency.' in esc.detail
-        assert [line for line in lines if self._DEPENDENT in line] == [lines[-1]]
-        assert lines[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        assert [line for line in lines if self._DEPENDENT in line] == [lines[-2]]
+        assert lines[-2].startswith('Blocked dependents are NOT auto-re-pended')
+        assert lines[-1].startswith('Exception: if the blocked task stops depending')
         assert esc.summary.startswith(
             f'DEP_CAPABILITY_NOT_DELIVERED: task {self._DEPENDENT} — dep {self._PRODUCER} '
             f'done but check {_OWNER_CAP!r} fails on main@'
@@ -1029,6 +1030,8 @@ class TestRecordNamesTheCheckOwner:
             'check_name': _OWNER_CAP,
             'sidecar': {'path': _OWNER_SIDECAR, 'on_main': 'unverified'},
         }
-        assert esc.detail.splitlines()[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        *_, re_pend, stale_premise = esc.detail.splitlines()
+        assert re_pend.startswith('Blocked dependents are NOT auto-re-pended')
+        assert stale_premise.startswith('Exception: if the blocked task stops depending')
         status = next(t['status'] for t in session.tasks if str(t['id']) == self._DEPENDENT)
         assert status == 'blocked'
