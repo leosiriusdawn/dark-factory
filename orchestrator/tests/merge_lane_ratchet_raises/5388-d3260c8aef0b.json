@@ -1,0 +1,12 @@
+{
+  "task_id": "5388",
+  "reason": "New test test_harness_shadow_merge_sink.py pins that the harness builds its merge worker with the run's shadow coordinator (or NULL_FINALIZED_SINK) as the finalized sink. It is the one shadow-wiring row that touches the merge lane, kept apart from test_harness_shadow_wiring.py so the lane ratchet counts only its three reads of the harness's lifecycle registry (_build_lifecycle_registry, _lifecycle), which has no public accessor. Net-additive coverage of new wiring, not a refactor.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6120,
+      "current": 6123
+    }
+  ]
+}

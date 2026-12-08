@@ -2075,8 +2075,9 @@ fairness:
 # constructed only in harness.py, so no cell reaches it and every cell verifies on the
 # workstation. Each extra cell lands entirely on the workstation's task slots, which
 # bears on how far to raise this. Do not raise above 2 without remote cell verifies.
-# No shadow runner is wired in production yet (shadow_eval.py::ShadowCoordinator is never
-# constructed in orchestrator/src), so this value has no runtime effect until one is.
+# Every run builds a shadow coordinator (harness.py::Harness._start_shadow_eval, task 5388),
+# but shadow_eval.enabled is not set here and defaults to false, so this value has no
+# runtime effect until shadow eval is enabled.
 # verify_admission_task_slots is deliberately untouched by this task (value and history:
 # plans/verify-admission-task-slots-gate.md).
 # Rollback: one reload_config with max_concurrent back at 1 (or delete this block).

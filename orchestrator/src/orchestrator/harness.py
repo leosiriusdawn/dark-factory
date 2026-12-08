@@ -299,6 +299,8 @@ from orchestrator.service_restart import (
     StaleServiceRestartCoordinator,
     schedule_detached_systemd_restart,
 )
+from orchestrator.shadow_eval import ShadowCoordinator
+from orchestrator.shadow_wiring import SHADOW_EXPIRE_INTERVAL_SECS, build_shadow_coordinator
 from orchestrator.slot_exception_backstop import (
     SlotExceptionStreaks,
     block_repeated_slot_failure,
@@ -381,6 +383,7 @@ from orchestrator.verify_runner import RunnerUnavailable
 from orchestrator.workflow import (
     ResumeFailure,
     TerminalReport,
+    WorkflowMetrics,
     WorkflowOutcome,
     build_workflow,
 )
@@ -1723,6 +1726,62 @@ def _deterministic_report(task_id: str, task: dict, outcome: WorkflowOutcome) ->
     )
 
 
+def task_report_from_run(
+    assignment: TaskAssignment,
+    terminal_report: TerminalReport,
+    metrics: WorkflowMetrics,
+    review_cycles: int,
+    steward_cost: float,
+    steward_invocations: int,
+    *,
+    block_reason: str,
+    completed_at: str,
+) -> TaskReport:
+    """The TaskReport of a slot whose workflow run returned *terminal_report*."""
+    return TaskReport(
+        task_id=assignment.task_id,
+        title=assignment.task.get('title', ''),
+        outcome=terminal_report.outcome,
+        cost_usd=metrics.total_cost_usd,
+        duration_ms=metrics.total_duration_ms,
+        agent_invocations=metrics.agent_invocations,
+        execute_iterations=metrics.execute_iterations,
+        verify_attempts=metrics.verify_attempts,
+        review_cycles=review_cycles,
+        steward_cost_usd=steward_cost,
+        steward_invocations=steward_invocations,
+        completed_at=completed_at,
+        block_reason=block_reason,
+        block_detail=terminal_report.detail,
+        # REVIEW-CYCLE-1 fix: block_phase comes from blocked_from_phase
+        # (the PRE-block WORKING phase), NOT terminal_report.phase (the
+        # terminal machine.state — BLOCKED for a _mark_blocked exit).
+        # _maybe_auto_eval gates its optimistic-path redo on block_phase
+        # in config.auto_eval_phases = {plan,execute,verify,review};
+        # 'blocked' is never a member of that set, so mapping from the
+        # terminal phase would silently and permanently disable the
+        # Lever B/C auto-eval recovery. blocked_from_phase defaults to
+        # None on clean/non-block exits, mapped to '' here — matching
+        # the pre-2247 _last_block_phase default.
+        block_phase=(
+            terminal_report.blocked_from_phase.value
+            if terminal_report.blocked_from_phase is not None
+            else ''
+        ),
+        block_category=terminal_report.block_category,
+        # Task 2988: carry the disposition's cap-accounting policy
+        # through to _apply_retry_cap's record_requeue call.
+        counts_against_requeue_cap=terminal_report.counts_against_requeue_cap,
+        # Task 3315 (PRD C2): carry the structured 5xx evidence
+        # through to the same call, where it routes the requeue
+        # to the transient bucket (INV-1).
+        api_error_status=terminal_report.api_error_status,
+        requeue_cause=terminal_report.requeue_cause,
+        charter_class=terminal_report.charter_class,
+        merge_sha=terminal_report.merge_sha,
+    )
+
+
 def _repend_while_paused_note(task_id: str, pause_reason: str) -> str:
     return (
         f'{REPEND_WHILE_PAUSED_MARKER} task {task_id} is pending, but dispatch is '
@@ -1768,6 +1827,9 @@ class _StaleL0StrandSweep:
 
 class Harness:
     """Top-level orchestration loop."""
+
+    # Built by the 'shadow-eval' service; None until then, or when this run hosts none.
+    _shadow_coordinator: ShadowCoordinator | None = None
 
     def __init__(
         self, config: OrchestratorConfig, *, deployed_sha: DeployedSha | None = None,
@@ -2596,20 +2658,22 @@ class Harness:
         W10-η — PRD §5.3 LR-1/2/3).
 
         Registration order (also the ``stop_all()`` REVERSE order — LR-2):
-        loop-stall-monitor, escalation-server, merge-worker, offline-lane,
+        loop-stall-monitor, escalation-server, shadow-eval, merge-worker, offline-lane,
         orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
         stranded-reconcile, main-tip-sweep, no-landings-breaker,
         deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
         ptodo-liveness-sweep, deferred-suggestion-recovery, task-meta-gc,
         stale-service-restart, merge-heartbeat, verify-admission-watch,
         flake-debt-drain, flake-debt-resolution, flake-ledger-health,
-        progress-age.
+        progress-age, shadow-expire.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
         after ``start_all()`` returns) needs the escalation server live and the
         merge worker CONSTRUCTED, not running; ``_launch_merge_worker_loop``
-        runs its loop after ``scheduler.finish_startup()``. Each sweep
+        runs its loop after ``scheduler.finish_startup()``. shadow-eval
+        precedes merge-worker because the worker is built with its
+        coordinator as the finalized sink (task 5388). Each sweep
         that has a config enable gate is registered only when that gate is
         on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
@@ -2637,6 +2701,12 @@ class Harness:
             name='escalation-server',
             start_fn=self._start_escalation_server,
             stop_fn=self._stop_escalation_server,
+            stop_timeout_secs=_LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS,
+        ))
+        registry.register(ManagedService(
+            name='shadow-eval',
+            start_fn=self._start_shadow_eval,
+            stop_fn=self._stop_shadow_eval,
             stop_timeout_secs=_LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS,
         ))
         registry.register(ManagedService(
@@ -2801,6 +2871,14 @@ class Harness:
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
         registry.register(self._progress_age_service(sweep_backoff))
+        registry.register(BackgroundService(
+            name='shadow-expire',
+            pass_fn=self._run_shadow_expire_pass,
+            interval_secs=SHADOW_EXPIRE_INTERVAL_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
         self._lifecycle = registry
 
     def _task_meta_gc_service(self, backoff: BackoffPolicy) -> BackgroundService:
@@ -11304,6 +11382,7 @@ class Harness:
                 # the property the single-construction-point factory exists to
                 # guarantee, and the factory's keyword-set tripwire enforces.
                 resume_outcome_sink=self,
+                shadow_coordinator=self._shadow_coordinator,
             )
 
             if self.event_store:
@@ -11330,56 +11409,26 @@ class Harness:
                 steward_cost = steward.metrics.total_cost_usd
                 steward_invocations = steward.metrics.invocations
 
-            report = TaskReport(
-                task_id=assignment.task_id,
-                title=assignment.task.get('title', ''),
-                outcome=outcome,
-                cost_usd=workflow.metrics.total_cost_usd,
-                duration_ms=workflow.metrics.total_duration_ms,
-                agent_invocations=workflow.metrics.agent_invocations,
-                execute_iterations=workflow.metrics.execute_iterations,
-                verify_attempts=workflow.metrics.verify_attempts,
-                review_cycles=(
+            block_reason = (
+                self._consume_cancel_reason(assignment.task_id, lease)
+                if terminal_report.hard_cancelled
+                else terminal_report.reason
+            )
+            report = task_report_from_run(
+                assignment,
+                terminal_report,
+                workflow.metrics,
+                (
                     workflow.artifacts.get_review_cycles_total()
                     if workflow.artifacts is not None
                     else 0
                 ),
-                steward_cost_usd=steward_cost,
-                steward_invocations=steward_invocations,
+                steward_cost,
+                steward_invocations,
+                block_reason=block_reason,
                 completed_at=datetime.now(UTC).isoformat(),
-                block_reason=(
-                    self._consume_cancel_reason(assignment.task_id, lease)
-                    if terminal_report.hard_cancelled
-                    else terminal_report.reason
-                ),
-                block_detail=terminal_report.detail,
-                # REVIEW-CYCLE-1 fix: block_phase comes from blocked_from_phase
-                # (the PRE-block WORKING phase), NOT terminal_report.phase (the
-                # terminal machine.state — BLOCKED for a _mark_blocked exit).
-                # _maybe_auto_eval gates its optimistic-path redo on block_phase
-                # in config.auto_eval_phases = {plan,execute,verify,review};
-                # 'blocked' is never a member of that set, so mapping from the
-                # terminal phase would silently and permanently disable the
-                # Lever B/C auto-eval recovery. blocked_from_phase defaults to
-                # None on clean/non-block exits, mapped to '' here — matching
-                # the pre-2247 _last_block_phase default.
-                block_phase=(
-                    terminal_report.blocked_from_phase.value
-                    if terminal_report.blocked_from_phase is not None
-                    else ''
-                ),
-                block_category=terminal_report.block_category,
-                # Task 2988: carry the disposition's cap-accounting policy
-                # through to _apply_retry_cap's record_requeue call.
-                counts_against_requeue_cap=terminal_report.counts_against_requeue_cap,
-                # Task 3315 (PRD C2): carry the structured 5xx evidence
-                # through to the same call, where it routes the requeue
-                # to the transient bucket (INV-1).
-                api_error_status=terminal_report.api_error_status,
-                requeue_cause=terminal_report.requeue_cause,
-                charter_class=terminal_report.charter_class,
-                merge_sha=terminal_report.merge_sha,
             )
+            self._notify_shadow_terminal(assignment.task_id, outcome)
 
             if self.event_store:
                 self.event_store.emit(
@@ -11477,6 +11526,7 @@ class Harness:
                 block_reason=self._consume_cancel_reason(assignment.task_id, lease),
                 block_phase=_block_phase,
             )
+            self._notify_shadow_terminal(assignment.task_id, WorkflowOutcome.CANCELLED)
             # Task 3172: emit on the cancel path too.  Before this, the emit
             # above sat on the SUCCESS path only, so a hard-cancelled slot left
             # NO events.db row at all and its sole durable trace was the runs.db
@@ -12944,6 +12994,45 @@ class Harness:
         except OSError as e:
             logger.warning('Failed to save HarnessReport: %s', e)
 
+    async def _start_shadow_eval(self) -> None:
+        """Host this run's shadow coordinator: the 'shadow-eval' ManagedService start phase.
+
+        Fails the cells a previous run left held. Shadow evaluation never
+        stops a run, so a failure is logged and leaves no coordinator.
+        """
+        try:
+            coordinator = build_shadow_coordinator(
+                self.config,
+                run_store=self._run_store,
+                event_store=self.event_store,
+                cost_store=self.cost_store,
+                escalation_queue=self._escalation_queue,
+                scheduler=self.scheduler,
+                git_ops=self.git_ops,
+                usage_gate=self.usage_gate,
+                run_id=self._run_id or '',
+            )
+            if coordinator is not None:
+                await coordinator.reconcile_on_start()
+        except Exception:
+            logger.exception('shadow eval: start failed; this run hosts no shadow coordinator')
+            return
+        self._shadow_coordinator = coordinator
+
+    async def _stop_shadow_eval(self) -> None:
+        if self._shadow_coordinator is not None:
+            await self._shadow_coordinator.aclose()
+
+    async def _run_shadow_expire_pass(self) -> None:
+        """``pass_fn`` for 'shadow-expire': expire awaiting cells past their settle deadline."""
+        if self._shadow_coordinator is not None:
+            await self._shadow_coordinator.expire(datetime.now(UTC))
+
+    def _notify_shadow_terminal(self, task_id: str, outcome: WorkflowOutcome) -> None:
+        """Tell the shadow coordinator, when this run hosts one, how the task's run ended."""
+        if self._shadow_coordinator is not None:
+            self._shadow_coordinator.notify_production_terminal(task_id, outcome)
+
     async def _start_merge_worker(self) -> None:
         """Construct the merge worker: the 'merge-worker' ManagedService start phase.
 
@@ -12959,6 +13048,7 @@ class Harness:
             enforce_merge_liveness_margin,
             enforce_persistent_worktree_serial_lane,
         )
+        from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK
         from orchestrator.merge_lane.screen import MergeScreen
         from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 
@@ -13052,6 +13142,9 @@ class Harness:
                 self.git_ops, event_store=self.event_store,
                 escalation_queue=self._escalation_queue,
                 cold_fallbacks=self._cold_fallbacks,
+            ),
+            shadow_coordinator=(
+                NULL_FINALIZED_SINK if self._shadow_coordinator is None else self._shadow_coordinator
             ),
         )
         # Manage every remote host from the start, so a task-path bench before

@@ -81,10 +81,13 @@ pytestmark = pytest.mark.medium
 # flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
 # 3792). deferred-suggestion-recovery, always on, follows warm-lane-gc (task
 # 12181); task-meta-gc follows it on its own timer (task 3159), and
-# progress-age, whose kill switch is read per pass, comes last (task 3171).
+# progress-age, whose kill switch is read per pass, follows (task 3171).
+# shadow-eval precedes merge-worker, which is built with its coordinator as
+# the finalized sink, and shadow-expire comes last (task 5388).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
+    'shadow-eval',
     'merge-worker',
     'offline-lane',
     'orphan-l0-reaper',
@@ -105,6 +108,7 @@ _CANONICAL_ORDER = [
     'flake-debt-resolution',
     'flake-ledger-health',
     'progress-age',
+    'shadow-expire',
 ]
 
 

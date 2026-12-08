@@ -6,14 +6,15 @@ Driven through the harness's lifecycle services and its slot path:
   closes it on stop;
 - 'shadow-expire' expires overdue awaiting cells;
 - each slot hands the coordinator to its workflow and reports the task's
-  terminal outcome to it;
-- the merge worker gets the coordinator as its finalized sink.
+  terminal outcome to it.
+
+The merge worker's sink is pinned in test_harness_shadow_merge_sink.py, the
+one file here that touches the merge lane.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -22,16 +23,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from _run_slot_driver import build_slot_harness
-from _startup_harness import merge_lane_harness_factory
 from shared.cost_store import CostStore
 from shared.usage_gate import UsageGate
 
 from orchestrator import harness as harness_mod
-from orchestrator.background_service import BackgroundService, LifecycleService
-from orchestrator.config import OrchestratorConfig
+from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
+from orchestrator.config import FusedMemoryConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness, TaskReport, task_report_from_run
-from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.run_store import RunStore, ShadowCell
 from orchestrator.scheduler import TaskAssignment
@@ -52,7 +51,7 @@ _COMPLETED_AT = '2026-12-08T13:00:00+00:00'
 
 
 def _config(tmp_path: Path) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=tmp_path, fused_memory={'project_id': _PROJECT})
+    return OrchestratorConfig(project_root=tmp_path, fused_memory=FusedMemoryConfig(project_id=_PROJECT))
 
 
 def _assignment() -> TaskAssignment:
@@ -63,6 +62,12 @@ def _service(harness: Harness, name: str) -> LifecycleService:
     harness._build_lifecycle_registry()
     assert harness._lifecycle is not None
     [service] = [s for s in harness._lifecycle.services if s.name == name]
+    return service
+
+
+def _managed(harness: Harness, name: str) -> ManagedService:
+    service = _service(harness, name)
+    assert isinstance(service, ManagedService)
     return service
 
 
@@ -208,7 +213,7 @@ class TestShadowEvalService:
                        opened_at=datetime.now(UTC) - timedelta(hours=1))
         store.insert_shadow_cell(orphan)
 
-        await _service(run_harness, 'shadow-eval').start()
+        await _managed(run_harness, 'shadow-eval').start()
 
         [kwargs] = builds
         assert kwargs['usage_gate'] is run_harness.usage_gate
@@ -221,7 +226,7 @@ class TestShadowEvalService:
         assert (row.state, row.reason) == (ShadowCellState.FAILED, 'orphaned_by_restart')
 
     async def test_stop_closes_the_coordinator(self, run_harness):
-        service = _service(run_harness, 'shadow-eval')
+        service = _managed(run_harness, 'shadow-eval')
         await service.start()
         store = _run_store(run_harness)
         own = _cell(2, state=ShadowCellState.RUNNING, run_id=_RUN_ID,
@@ -242,7 +247,7 @@ class TestShadowEvalService:
         _substitute(monkeypatch, coordinator)
         captured = _WorkflowBuilds(AsyncMock(return_value=_done()))
 
-        await _service(run_harness, 'shadow-eval').start()
+        await _managed(run_harness, 'shadow-eval').start()
         with captured.patching:
             await run_harness._run_slot(_assignment(), _lease(run_harness))
 
@@ -252,7 +257,7 @@ class TestShadowEvalService:
 @pytest.mark.asyncio
 class TestShadowExpireService:
     async def test_a_pass_expires_an_overdue_awaiting_cell(self, run_harness):
-        await _service(run_harness, 'shadow-eval').start()
+        await _managed(run_harness, 'shadow-eval').start()
         store = _run_store(run_harness)
         overdue = _cell(3, state=ShadowCellState.AWAITING_REFERENCE, run_id='run-old',
                         opened_at=datetime.now(UTC) - timedelta(hours=200))
@@ -299,7 +304,7 @@ class _WorkflowBuilds:
 
     @property
     def kwargs(self) -> dict[str, Any]:
-        return self._build.call_args.kwargs
+        return dict(self._build.call_args.kwargs)
 
 
 @pytest.mark.asyncio
@@ -309,7 +314,7 @@ class TestSlotWiring:
     ) -> tuple[MagicMock, _WorkflowBuilds, TaskReport | None]:
         coordinator = _recording_coordinator()
         _substitute(monkeypatch, coordinator)
-        await _service(harness, 'shadow-eval').start()
+        await _managed(harness, 'shadow-eval').start()
         builds = _WorkflowBuilds(run)
         with builds.patching:
             report = await harness._run_slot(_assignment(), _lease(harness))
@@ -344,39 +349,3 @@ class TestSlotWiring:
             await harness._run_slot(_assignment(), _lease(harness))
 
         assert builds.kwargs['shadow_coordinator'] is None
-
-
-@pytest.fixture
-def make_merge_lane_harness(tmp_path: Path) -> Callable[[], Harness]:
-    return merge_lane_harness_factory(tmp_path)
-
-
-@pytest.mark.asyncio
-class TestMergeWorkerSink:
-    async def _worker_kwargs(
-        self, harness: Harness, monkeypatch: pytest.MonkeyPatch, coordinator: Any,
-    ) -> dict[str, Any]:
-        _substitute(monkeypatch, coordinator)
-        worker_cls = MagicMock()
-        monkeypatch.setattr(harness_mod, 'SpeculativeMergeWorker', worker_cls)
-
-        await _service(harness, 'shadow-eval').start()
-        await _service(harness, 'merge-worker').start()
-
-        return worker_cls.call_args.kwargs
-
-    async def test_the_worker_settles_into_the_coordinator(
-        self, make_merge_lane_harness, monkeypatch,
-    ):
-        coordinator = _recording_coordinator()
-
-        kwargs = await self._worker_kwargs(make_merge_lane_harness(), monkeypatch, coordinator)
-
-        assert kwargs['shadow_coordinator'] is coordinator
-
-    async def test_without_a_coordinator_the_worker_gets_the_null_sink(
-        self, make_merge_lane_harness, monkeypatch,
-    ):
-        kwargs = await self._worker_kwargs(make_merge_lane_harness(), monkeypatch, None)
-
-        assert kwargs['shadow_coordinator'] is NULL_FINALIZED_SINK
