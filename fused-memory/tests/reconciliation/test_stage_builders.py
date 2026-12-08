@@ -15,6 +15,7 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledge
 from reconciliation.stage_builders import (
     PIPELINE_STAGES,
     assemble,
+    binds_run_id,
     build_stage,
     mock_stage_deps,
     run_stage,
@@ -196,6 +197,14 @@ async def test_assemble_without_a_run_id_keeps_the_stage_missing_run_id_guard():
 
     with pytest.raises(RuntimeError):
         await assemble(stage, [], Watermark(project_id='test_project'), [])
+
+
+@pytest.mark.parametrize(
+    ('stage_cls', 'binds'),
+    [(TaskKnowledgeSync, True), (MemoryConsolidator, False), (IntegrityCheck, False)],
+)
+def test_binds_run_id_names_the_stages_assemble_binds_a_run_id_for(stage_cls, binds):
+    assert binds_run_id(build_stage(stage_cls, mock_stage_deps())) is binds
 
 
 @pytest.mark.asyncio

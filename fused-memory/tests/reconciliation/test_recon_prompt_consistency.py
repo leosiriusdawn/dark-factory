@@ -31,7 +31,7 @@ from reconciliation.harness_fixtures import (
     make_memory_service,
     make_reconciliation_config,
 )
-from reconciliation.stage_builders import assemble, build_stage
+from reconciliation.stage_builders import assemble, binds_run_id, build_stage
 
 PROJECT_ID = 'test_proj'
 SCOPE_ROOT = '/tmp/test_proj'
@@ -80,7 +80,7 @@ _STAGE_FACTORIES: dict[str, Callable[[], BaseStage]] = {
 
 async def _assembled_payload(payload_name: str) -> str:
     stage = _STAGE_FACTORIES[payload_name]()
-    run_id = 'test-run' if isinstance(stage, TaskKnowledgeSync) else None
+    run_id = 'test-run' if binds_run_id(stage) else None
     return await assemble(stage, [], Watermark(project_id=PROJECT_ID), [], run_id=run_id)
 
 

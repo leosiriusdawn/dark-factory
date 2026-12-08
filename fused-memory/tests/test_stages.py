@@ -33,7 +33,13 @@ from _tool_surface_classification import assert_tool_surface_classified
 from df_pytest_child_env import workspace_child_env
 from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
-from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
+from reconciliation.stage_builders import (
+    assemble,
+    binds_run_id,
+    build_stage,
+    run_stage,
+    set_stage_inputs,
+)
 from reconciliation.stage_builders import mock_stage_deps as _mock_stage_deps
 from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
@@ -3719,7 +3725,7 @@ class TestStagePayloadProjectIdGuideline:
         elif extra_setup == 'taskmaster':
             mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
 
-        run_id = 'test-run' if extra_setup == 'taskmaster' else None
+        run_id = 'test-run' if binds_run_id(stage) else None
         payload = await assemble(stage, [], Watermark(project_id=project_id), [], run_id=run_id)
 
         assert PROJECT_ID_GUIDELINE.format(project_id=project_id) in payload

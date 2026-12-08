@@ -23,6 +23,7 @@ __all__ = [
     'PIPELINE_STAGES',
     'PipelineStage',
     'assemble',
+    'binds_run_id',
     'build_stage',
     'mock_stage_deps',
     'run_stage',
@@ -67,6 +68,7 @@ PIPELINE_STAGES: Mapping[type[BaseStage], PipelineStage] = MappingProxyType({
 _ENDPOINT_INPUTS = MappingProxyType({'escalation_url': '_escalation_url', 'escalation_queue': '_escalation_queue'})
 _ALWAYS_ACCEPTED = frozenset({'known_projects', *_ENDPOINT_INPUTS})
 _ANY_STAGE_INPUT = _ALWAYS_ACCEPTED.union(*(entry.harness_set_inputs for entry in PIPELINE_STAGES.values()))
+_RUN_ID_ATTRIBUTE = '_current_run_id'
 
 
 def _pipeline_entry(stage_cls: type[BaseStage]) -> PipelineStage | None:
@@ -146,6 +148,11 @@ async def run_stage(
     return await stage.run(events, watermark, prior_reports, run_id, model=model)
 
 
+def binds_run_id(stage: BaseStage) -> bool:
+    """Whether *stage*'s class declares a run id that must be bound before assembly."""
+    return hasattr(type(stage), _RUN_ID_ATTRIBUTE)
+
+
 async def assemble(
     stage: BaseStage,
     events: list[ReconciliationEvent],
@@ -156,7 +163,7 @@ async def assemble(
 ) -> str:
     """Assemble *stage*'s payload, first binding *run_id* when given."""
     if run_id is not None:
-        if not isinstance(stage, TaskKnowledgeSync):
+        if not binds_run_id(stage):
             raise TypeError(f'{type(stage).__name__} binds no run id; call assemble without run_id')
-        stage._current_run_id = run_id
+        setattr(stage, _RUN_ID_ATTRIBUTE, run_id)
     return await stage.assemble_payload(events, watermark, prior_reports)
