@@ -671,6 +671,9 @@ async def test_a_leg_cancelled_while_its_channel_is_being_created_leaves_no_chan
         await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the channel create to be reached')
         assert not stall.blocked_loop, 'the channel create ran on the event loop thread'
         task.cancel()
+        await _yield_to_the_loop(5)
+
+        assert not task.done(), 'the leg ended while its channel was still being created'
         stall.release()
         await wait_responsive(asyncio.wait([task]), timeout=MERGE_RESULT_TIMEOUT, label='the cancelled leg to end')
 
