@@ -3414,7 +3414,7 @@ class TestNonPoolInvocationNeverWaitsOnTheClaudePool:
         assert [c['oauth_token'] for c in cli.calls] == [None]
         lease.assert_not_called()
         mock_sleep.assert_not_awaited()
-        assert got.account_name not in gate.account_names
+        assert got.account_name == ''
         assert gate.capped_account_names == ('a', 'b')
 
     async def test_backend_window_is_slept_holding_no_claude_slot(self):

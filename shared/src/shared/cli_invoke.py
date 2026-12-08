@@ -110,16 +110,13 @@ class _UnleasedSlot:
 
     It leases nothing and presents no token, so the pool has nothing to learn
     from it: no verdict settles a pool account, and no failure is a pool
-    account's cap. *account_name* names the backend's own credential.
+    account's cap. Its account name is empty, as on the ungated path: no pool
+    account was spent, and the invocation's backend says whose credential was.
     """
 
-    account_name: str
+    account_name: str = ''
     token: None = None
     lease: None = None
-
-    @classmethod
-    def for_backend(cls, backend: str) -> contextlib.nullcontext[_UnleasedSlot]:
-        return contextlib.nullcontext(cls(account_name=f'{backend}-own-credential'))
 
     def confirm(self, cost_usd: float = 0.0) -> None:
         pass
@@ -2997,7 +2994,7 @@ async def invoke_with_cap_retry(
                                 **slot_kwargs,
                             )
                             if spends_leased_account
-                            else _UnleasedSlot.for_backend(backend),
+                            else contextlib.nullcontext(_UnleasedSlot()),
                         )
                     except PoolFrozen as frozen:
                         if not park_on_frozen_pool:
