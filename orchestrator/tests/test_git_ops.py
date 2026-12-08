@@ -14464,6 +14464,32 @@ class TestGetHeadTreeHash:
         assert await git_ops.get_head_tree_hash(not_a_repo) is None
 
 
+@pytest.mark.asyncio
+class TestGetCommitTreeHash:
+    """GitOps.get_commit_tree_hash — the committed tree of a named commit."""
+
+    async def test_returns_the_commits_tree(self, git_ops: GitOps, git_repo: Path):
+        _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
+        _, expected, _ = await _run(['git', 'rev-parse', f'{head.strip()}^{{tree}}'], cwd=git_repo)
+
+        assert await git_ops.get_commit_tree_hash(head.strip()) == expected.strip()
+
+    async def test_resolves_the_named_commit_not_head(self, git_ops: GitOps, git_repo: Path):
+        _, old_head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
+        old_tree = await git_ops.get_head_tree_hash(git_repo)
+        (git_repo / 'later.txt').write_text('later\n')
+        await _run(['git', 'add', '-A'], cwd=git_repo)
+        await _run(['git', 'commit', '-m', 'Add later'], cwd=git_repo)
+
+        result = await git_ops.get_commit_tree_hash(old_head.strip())
+
+        assert result == old_tree
+        assert result != await git_ops.get_head_tree_hash(git_repo)
+
+    async def test_unknown_commit_returns_none(self, git_ops: GitOps):
+        assert await git_ops.get_commit_tree_hash('0123456789abcdef' * 2 + '01234567') is None
+
+
 # ---------------------------------------------------------------------------
 # step-1 RED: module-level _run helper feeds optional input_text to child stdin
 # ---------------------------------------------------------------------------
