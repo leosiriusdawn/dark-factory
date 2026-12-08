@@ -101,12 +101,12 @@ class TestBaseStageScopeContract:
 
     def test_stub_stage_without_scope_raises_type_error(self):
         """scope is a required keyword-only argument — omitting it is a TypeError."""
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="'scope'"):
             build_stage(_StubStage, _minimal_ctor_args())
 
     def test_memory_consolidator_without_scope_raises_type_error(self):
         """The contract propagates through MemoryConsolidator's *args/**kwargs forward."""
-        with pytest.raises(TypeError):
+        with pytest.raises(TypeError, match="'scope'"):
             build_stage(MemoryConsolidator, _minimal_ctor_args())
 
     def test_scope_populates_project_id_and_project_root(self):
