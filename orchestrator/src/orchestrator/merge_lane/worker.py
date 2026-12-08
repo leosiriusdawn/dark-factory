@@ -40,7 +40,7 @@ from collections.abc import (
 )
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from escalation.models import Escalation
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
@@ -71,6 +71,7 @@ from orchestrator.main_health_fix_owner import (
     ensure_main_fix_owner,
 )
 from orchestrator.main_probe_turns import MainProbeTurns
+from orchestrator.merge_lane.cas_cursor import rebased_tip
 from orchestrator.merge_lane.chain_policy import (
     ChainPolicyState,
     choose_depth,
@@ -2859,26 +2860,6 @@ class _TrainAdvance:
             )
 
 
-class _RebasedTip(NamedTuple):
-    """The SHA fields of a ``'rebased_pending_reverify'`` advance, narrowed to ``str``."""
-
-    rebased_sha: str
-    rebased_from: str
-    """The ``expected_main`` that advance was handed, not necessarily the
-    base the tree was verified on (see :func:`_advance_train`)."""
-    rebased_onto: str
-
-
-def _rebased_tip(adv: AdvanceOutcome, task_id: str) -> _RebasedTip:
-    """Narrow the SHA fields ``advance_main`` always sets on a rebased_pending_reverify."""
-    if adv.advanced_sha is None or adv.rebased_from is None or adv.rebased_onto is None:
-        raise AssertionError(
-            f'advance_main returned rebased_pending_reverify '
-            f'without SHA fields (task {task_id})'
-        )
-    return _RebasedTip(adv.advanced_sha, adv.rebased_from, adv.rebased_onto)
-
-
 async def _advance_train(
     worker: _TrainMergeHost,
     req: GroupMergeRequest,
@@ -2948,7 +2929,7 @@ async def _advance_train(
                 attempt=retries, started_monotonic=started_monotonic,
             )
             continue
-        tip = _rebased_tip(adv, req.task_id)
+        tip = rebased_tip(adv, req.task_id)
         gate = await _reverify_rebased_tree(
             git_ops, req, merge_wt,
             verified_merge_sha=candidate,
@@ -3177,7 +3158,7 @@ async def _do_train_merge(
     advance path:
 
     1. Its own CAS loop (:func:`_advance_train`), sharing the gate, the
-       write-ahead advance and :func:`_rebased_tip` with the single-branch
+       write-ahead advance and ``cas_cursor.py::rebased_tip`` with the single-branch
        one, whose weaker post-CAS-loss gate anchor is task 6232.  The train passes
        ``reverify_on_rebase=True``: a main that moved under the train verify
        rebases the train's merge worktree, and the rebased tip goes through
@@ -15493,7 +15474,7 @@ class SpeculativeMergeWorker:
         item = candidate.item
         req = item.request
         current_sha = candidate.sha
-        rebased_sha, rebased_from, rebased_onto = _rebased_tip(adv_outcome, req.task_id)
+        rebased_sha, rebased_from, rebased_onto = rebased_tip(adv_outcome, req.task_id)
         if await self._git_ops.is_ancestor_checked(current_sha, rebased_onto) is True:
             await self._finalize_landed_by_successor(
                 item, candidate.merge_wt, spec_warm=candidate.spec_warm,
