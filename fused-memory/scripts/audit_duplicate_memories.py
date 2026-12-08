@@ -209,7 +209,7 @@ import math
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
 
@@ -246,6 +246,9 @@ from fused_memory.reconciliation.recon_prose_grammar import (
 from fused_memory.utils.created_at import parse_created_at
 from fused_memory.utils.mem0_content_keys import mem0_payload_text
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.backends.mem0_client import Mem0Backend
 
 logger = logging.getLogger('audit_duplicate_memories')
 
@@ -2589,7 +2592,7 @@ def build_metric_series(
 
 
 async def fetch_memories(
-    mem0: Any,
+    mem0: Mem0Backend,
     project_id: str,
     *,
     categories: Iterable[str] = ALL_CATEGORIES,
@@ -2671,7 +2674,7 @@ async def fetch_memories(
 
 
 async def fetch_procedural_memories(
-    mem0: Any,
+    mem0: Mem0Backend,
     project_id: str,
     scan_limit: int = 5000,
 ) -> list[dict[str, Any]]:
@@ -2972,7 +2975,7 @@ would be a self-inflicted load spike.
 
 
 async def fetch_ann_neighbors(
-    mem0: Any,
+    mem0: Mem0Backend,
     project_id: str,
     records: list[dict[str, Any]],
     *,

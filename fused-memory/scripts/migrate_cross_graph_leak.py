@@ -107,7 +107,7 @@ import logging
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.maintenance.cross_graph_move import (
@@ -117,6 +117,9 @@ from fused_memory.maintenance.cross_graph_move import (
     recreate_subgraph_relationships,
 )
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.backends.graphiti_client import GraphitiBackend
 
 logger = logging.getLogger('migrate_cross_graph_leak')
 
@@ -253,7 +256,7 @@ def build_manifest(
 # ---------------------------------------------------------------------------
 
 async def census_foreign_nodes(
-    graphiti: Any,
+    graphiti: GraphitiBackend,
     graph_key: str,
     *,
     page_size: int = DEFAULT_PAGE_SIZE,
@@ -351,7 +354,7 @@ async def count_node_edges_episodes(graph: GraphHandle, uuid: str) -> dict:
 
 
 async def classify_node(
-    graphiti: Any,
+    graphiti: GraphitiBackend,
     node: dict,
     populated_graphs: set[str] | list[str] | frozenset[str],
     *,
@@ -488,7 +491,7 @@ def missing_required_node_keys(node: dict) -> list[str]:
     return [key for key in _REQUIRED_NODE_KEYS if key not in node]
 
 
-async def run(args: Any, graphiti: Any) -> dict:
+async def run(args: Any, graphiti: GraphitiBackend) -> dict:
     """Census -> classify -> manifest (dry-run), or apply a reviewed manifest.
 
     Dry-run (default, ``args.apply`` False): enumerates every populated
@@ -952,7 +955,7 @@ async def run(args: Any, graphiti: Any) -> dict:
 # ---------------------------------------------------------------------------
 
 @contextlib.asynccontextmanager
-async def open_graphiti(args: Any, config: Any) -> AsyncIterator[Any]:
+async def open_graphiti(args: Any, config: Any) -> AsyncIterator[GraphitiBackend]:
     """Open the GraphitiBackend run() drives, branching on args.apply, and close it on exit.
 
     Dry-run (``args.apply`` False): the census/classify path only ever

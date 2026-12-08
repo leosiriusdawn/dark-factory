@@ -67,6 +67,8 @@ from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 if TYPE_CHECKING:
+    from fused_memory.backends.graphiti_client import GraphitiBackend
+    from fused_memory.backends.mem0_client import Mem0Backend
     from fused_memory.maintenance._utils import MaintenanceStores
 
 # ---------------------------------------------------------------------------
@@ -118,7 +120,7 @@ def build_purge_report(
 # ---------------------------------------------------------------------------
 
 async def enumerate_graphiti_namespace(
-    graphiti: Any,
+    graphiti: GraphitiBackend,
     namespace: str,
     *,
     limit: int = 1000,
@@ -144,7 +146,7 @@ async def enumerate_graphiti_namespace(
     ]
 
 
-async def purge_graphiti_namespace(graphiti: Any, namespace: str) -> dict:
+async def purge_graphiti_namespace(graphiti: GraphitiBackend, namespace: str) -> dict:
     """Best-effort ``MATCH (n) DETACH DELETE n`` against the *namespace* graph."""
     graph = graphiti.graph_access.graph(namespace)
     try:
@@ -163,7 +165,7 @@ async def purge_graphiti_namespace(graphiti: Any, namespace: str) -> dict:
 # ---------------------------------------------------------------------------
 
 async def enumerate_mem0_namespace(
-    mem0: Any,
+    mem0: Mem0Backend,
     namespace: str,
     *,
     limit: int = 1000,

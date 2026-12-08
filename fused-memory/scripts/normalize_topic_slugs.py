@@ -64,6 +64,7 @@ from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.mem0_client import (
     DEFAULT_SCROLL_MAX_PAGES,
+    Mem0Backend,
     ScrollPageBudgetExhausted,
 )
 from fused_memory.canonical_marker import is_canonical
@@ -236,7 +237,7 @@ def census_categories() -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 async def enumerate_topic_bearing(
-    mem0: Any,
+    mem0: Mem0Backend,
     project_id: str,
     *,
     categories: list[str] | None = None,

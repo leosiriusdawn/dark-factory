@@ -46,12 +46,15 @@ import contextlib
 import json
 import logging
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
 
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.utils.validation import is_path_shaped_name
+
+if TYPE_CHECKING:
+    from fused_memory.backends.graphiti_client import GraphitiBackend
 
 # ---------------------------------------------------------------------------
 # Module-level constants
@@ -105,7 +108,7 @@ def detect_collision_groups(graph_names: list[str]) -> dict:
 # ---------------------------------------------------------------------------
 
 async def probe_node_across_graphs(
-    graphiti: Any,
+    graphiti: GraphitiBackend,
     uuid: str,
     graph_names: list[str],
     errors: list[dict] | None = None,
@@ -235,7 +238,7 @@ def build_investigation_report(
 # Orchestration
 # ---------------------------------------------------------------------------
 
-async def run(args: Any, graphiti: Any) -> dict:
+async def run(args: Any, graphiti: GraphitiBackend) -> dict:
     """Enumerate GRAPH.LIST, detect collisions, probe the target uuid, and
     build the investigation report. Strictly read-only: it holds only the
     graph backend, and issues no mutating graph query."""

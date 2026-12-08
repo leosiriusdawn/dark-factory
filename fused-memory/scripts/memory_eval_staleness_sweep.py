@@ -94,6 +94,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from fused_memory.backends.mem0_client import Mem0Backend
     from fused_memory.maintenance._utils import MaintenanceStores
 
 logger = logging.getLogger('memory_eval_staleness_sweep')
@@ -1418,7 +1419,7 @@ async def _gather_all(coroutines: Iterable[Any]) -> list[Any]:
 
 
 async def fetch_pointer_records(
-    mem0: Any,
+    mem0: Mem0Backend,
     project_id: str,
     *,
     categories: Iterable[str] = SWEEP_CATEGORIES,
