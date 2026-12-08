@@ -19,7 +19,7 @@ from shared.vllm_bridge_route import BridgeSettings
 
 from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.config import ModelsConfig, PriceEntry
-from orchestrator.evals import runner
+from orchestrator.evals import metrics, runner
 from orchestrator.evals.cell_sandbox import CellSandbox
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest, compute_composite
@@ -347,6 +347,10 @@ def test_unrecorded_role_usage_reads_none() -> None:
 
     assert legacy.role_usage is None
     assert legacy.candidate_usage is None
+
+
+def test_unrecorded_candidate_refusals_read_none() -> None:
+    assert EvalMetrics.from_dict({}).candidate_refusals is None
 
 
 def _zero_work_workflow(variant: ImplementerBriefVariant, iterations: int) -> MagicMock:
@@ -853,3 +857,84 @@ class TestFailedCollectionKeepsItsTaint:
 
         assert 'cap_tainted' not in persisted.metrics
         assert 'invocation_errors' not in persisted.metrics
+
+
+_IMPLEMENTER_403_OUTPUT = 'API Error: 403 {"error":{"message":"plan suspended"}}'
+_REFUSED_IMPLEMENTER = FailedInvocation(
+    'implementer', 'claude',
+    AgentResult(success=False, output=_IMPLEMENTER_403_OUTPUT, api_error_status=403),
+)
+
+
+def _failure(role: str, output: str, status: int | None = None) -> FailedInvocation:
+    return FailedInvocation(role, 'claude', AgentResult(success=False, output=output, api_error_status=status))
+
+
+@pytest.mark.asyncio
+class TestCandidateRefusalsAreCaptured:
+    """Every candidate-role refusal carrying an HTTP status is persisted with its body (task 7994)."""
+
+    async def test_only_the_candidate_roles_refusals_are_recorded_in_order(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        workflow = _failing_workflow(
+            _REFUSED_IMPLEMENTER,
+            _failure('reviewer_comprehensive', 'API Error: 500 upstream', 500),
+            _failure('debugger', 'tests still failing'),
+            _REFUSED_DEBUGGER,
+        )
+
+        m = await _collect(repo, base, workflow=workflow)
+
+        assert m.candidate_refusals == [
+            {'role': 'implementer', 'status': 403, 'message': _IMPLEMENTER_403_OUTPUT},
+            {'role': 'debugger', 'status': 429, 'message': 'API Error: Request rejected (429)'},
+        ]
+
+    async def test_a_long_body_keeps_its_head(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        body = 'x' * (metrics.REFUSAL_MESSAGE_CHARS + 500)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_failure('implementer', body, 429)))
+
+        assert m.candidate_refusals is not None
+        assert m.candidate_refusals[0]['message'] == body[:metrics.REFUSAL_MESSAGE_CHARS]
+
+    async def test_a_cell_without_failures_records_no_refusals(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base)
+
+        assert m.candidate_refusals == []
+
+    async def test_the_refusals_survive_a_json_round_trip(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_REFUSED_IMPLEMENTER))
+        read_back = EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict())))
+
+        assert read_back.candidate_refusals == m.candidate_refusals
+
+
+@pytest.mark.asyncio
+class TestFailedCollectionKeepsItsRefusals:
+    """A refused cell whose metric collection raised still persists its candidate refusals."""
+
+    async def test_a_refused_implementer_is_still_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, failed_invocations=(_REFUSED_IMPLEMENTER,),
+        )
+
+        assert persisted.metrics['candidate_refusals'] == [
+            {'role': 'implementer', 'status': 403, 'message': _IMPLEMENTER_403_OUTPUT},
+        ]
+
+    async def test_an_unreadable_failure_record_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, failed_invocations=object(),
+        )
+
+        assert 'candidate_refusals' not in persisted.metrics
