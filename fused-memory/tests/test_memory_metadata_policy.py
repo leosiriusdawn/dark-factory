@@ -13,13 +13,7 @@ from fused_memory.services.memory_metadata_policy import (
     normalize_task_id_metadata,
 )
 
-MEMORY_METADATA_POLICY = (
-    pathlib.Path(__file__).parents[1]
-    / 'src'
-    / 'fused_memory'
-    / 'services'
-    / 'memory_metadata_policy.py'
-)
+MEMORY_METADATA_POLICY = pathlib.Path(memory_metadata_policy.__file__)
 
 
 class TestReconPoolAutoTag:

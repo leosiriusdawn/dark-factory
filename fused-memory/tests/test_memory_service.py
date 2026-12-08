@@ -41,7 +41,7 @@ from fused_memory.middleware import mem0_update_storm_escalator as storm_mod
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import render_add_memory_message
 from fused_memory.models.scope import Scope, resolve_project_id_for_root
-from fused_memory.services import memory_service
+from fused_memory.services import memory_metadata_policy, memory_service
 from fused_memory.services.memory_service import (
     MemoryService,
     StoreInventory,
@@ -167,7 +167,7 @@ def _mocked_backends() -> dict[str, MagicMock]:
     #
     #  * leaf ε (task 3198) — `mem0` is a bare MagicMock, so the
     #    canonical-uniqueness re-check at
-    #    `_apply_memory_metadata_validation` would hit
+    #    `apply_memory_metadata_validation` would hit
     #    `await mem0.count_by_metadata(...)` → `TypeError: object
     #    MagicMock can't be used in 'await' expression`, breaking
     #    already-green tests that merely write `canonical: True` (e.g.
@@ -837,7 +837,7 @@ class TestAddSystemRecord:
         """A cycle_summary write with no resolvable stage must still warn (task 2094/2109 parity)."""
         injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_system_record(
                 content='cycle summary',
                 project_id='dark_factory',
@@ -2471,15 +2471,15 @@ class TestFastPathPersistsSeamNormalizedValues:
         overwrite and content arms would drop it. That is the three-route
         split this change closed, reopened without a single failing test.
         """
-        from fused_memory.services import memory_service as ms
+        from fused_memory.services import memory_metadata_policy
 
-        real = ms.validate_memory_metadata
+        real = memory_metadata_policy.validate_memory_metadata
 
         def _dropping(meta, **kwargs):
             meta.pop('x_dropped', None)
             return real(meta, **kwargs)
 
-        monkeypatch.setattr(ms, 'validate_memory_metadata', _dropping)
+        monkeypatch.setattr(memory_metadata_policy, 'validate_memory_metadata', _dropping)
 
         with pytest.raises(RuntimeError, match='x_dropped'):
             await service.update_memory(
@@ -6992,7 +6992,7 @@ class TestReconPoolAutoTagInjection:
     handed to mem0.add for cycle_summary writes, server-side, independent of
     whether the caller passed recon_pool (task 2077).
 
-    RED until _infer_recon_pool is wired into add_memory (step-4).
+    RED until infer_recon_pool is wired into add_memory (step-4).
     """
 
     @pytest.mark.asyncio
@@ -7093,7 +7093,7 @@ class TestReconPoolAutoTagMissingStageWarning:
 
     @pytest.mark.asyncio
     async def test_missing_stage_logs_warning(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7120,7 +7120,7 @@ class TestReconPoolAutoTagMissingStageWarning:
 
     @pytest.mark.asyncio
     async def test_unknown_stage_logs_warning(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7146,7 +7146,7 @@ class TestReconPoolAutoTagMissingStageWarning:
     @pytest.mark.asyncio
     async def test_known_stage_no_warning(self, service, caplog):
         """Happy path (known stage) must not trigger the missing-stage WARNING."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7167,7 +7167,7 @@ class TestReconPoolAutoTagMissingStageWarning:
     @pytest.mark.asyncio
     async def test_non_cycle_summary_kind_no_warning_even_without_stage(self, service, caplog):
         """Only kind == 'cycle_summary' writes are subject to this warning."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Always use type hints',
                 category='observations_and_summaries',
@@ -7184,7 +7184,7 @@ class TestReconPoolAutoTagMissingStageWarning:
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == 'fused_memory.services.memory_service'
+            and r.name == memory_metadata_policy.__name__
         ]
         assert warning_records == [], (
             f'Expected no WARNING for a non-cycle_summary kind, got: '
@@ -7193,7 +7193,7 @@ class TestReconPoolAutoTagMissingStageWarning:
 
     @pytest.mark.asyncio
     async def test_no_metadata_no_warning(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Always use type hints',
                 category='observations_and_summaries',
@@ -7213,7 +7213,7 @@ class TestNonCycleSummaryReconPoolStrip:
     pool.
     """
 
-    _LOGGER = 'fused_memory.services.memory_service'
+    _LOGGER = memory_metadata_policy.__name__
 
     def _scoped_warnings(self, caplog):
         return [
@@ -7356,7 +7356,7 @@ class TestCycleSummaryRunIdGuard:
     async def test_run_id_dropped_with_valid_stage_is_backfilled(self, service, caplog):
         """Superseded by task 2109: a dropped run_id is now backfilled from
         causation_id rather than merely warned about."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7377,7 +7377,7 @@ class TestCycleSummaryRunIdGuard:
     async def test_empty_run_id_with_valid_stage_is_backfilled(self, service, caplog):
         """Superseded by task 2109: an empty run_id is now backfilled from
         causation_id rather than merely warned about."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7401,7 +7401,7 @@ class TestCycleSummaryRunIdGuard:
     @pytest.mark.asyncio
     async def test_stage_and_run_id_both_present_no_warning(self, service, caplog):
         """Control: known stage AND present run_id -> silent (happy path)."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7426,13 +7426,13 @@ class TestCycleSummaryRunIdBackfillInjection:
     independent of LLM prompt compliance (task 2109 — replaces the
     warn-only guard from task 2094; see TestCycleSummaryRunIdGuard).
 
-    RED until _cycle_summary_run_id_backfill is wired into add_memory
+    RED until cycle_summary_run_id_backfill is wired into add_memory
     (step-4).
     """
 
     @pytest.mark.asyncio
     async def test_backfills_from_meta_causation_id_no_warning(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7456,7 +7456,7 @@ class TestCycleSummaryRunIdBackfillInjection:
         """The production MCP path: _extract_causation already popped
         _causation_id out of metadata into the causation_id parameter, so
         meta itself carries no '_causation_id' key."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7474,7 +7474,7 @@ class TestCycleSummaryRunIdBackfillInjection:
 
     @pytest.mark.asyncio
     async def test_empty_run_id_backfilled_from_causation_id_param(self, service, caplog):
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7498,7 +7498,7 @@ class TestCycleSummaryRunIdBackfillInjection:
     async def test_no_causation_source_falls_back_to_warning(self, service, caplog):
         """Unrepairable: no meta['_causation_id'] and no causation_id param ->
         the pre-task-2109 warn-only fallback still fires."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7523,7 +7523,7 @@ class TestCycleSummaryRunIdBackfillInjection:
         """run_id is backfillable, but stage is NOT — the fallback WARNING
         must still fire, scoped to ['stage'] only (run_id must no longer be
         flagged once repaired)."""
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -7553,7 +7553,7 @@ class TestCycleSummaryRunIdBackfillToolsBoundary:
     has no signal to tell that call-scoped synthetic value apart from a
     genuine run-scoped causation id — reconciliation/harness.py generates
     run_id the same way, via str(uuid4()) — so
-    `_cycle_summary_run_id_backfill` backfills run_id from it regardless.
+    `cycle_summary_run_id_backfill` backfills run_id from it regardless.
 
     This is a KNOWN, ACCEPTED-FOR-NOW LIMITATION, not intended long-term
     behavior: the write stops warning (looks healthy), but the backfilled
@@ -7589,7 +7589,7 @@ class TestCycleSummaryRunIdBackfillToolsBoundary:
             'no-_causation_id-supplied fallback path.'
         )
 
-        with caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'):
+        with caplog.at_level(logging.WARNING, logger=memory_metadata_policy.__name__):
             await service.add_memory(
                 content='Cycle 3 summary: completed steps 1-4',
                 category='observations_and_summaries',
@@ -9331,7 +9331,7 @@ def _mm_configure_project_root(svc, root):
     REQUIRED SETUP for the storm cases, not decoration — do not delete it.
     The shared ``mock_config`` fixture (``tests/conftest.py:184``) leaves
     ``taskmaster=None``, so ``configured_primary_root`` returns ``''``
-    and ``_apply_memory_metadata_validation`` takes its documented
+    and ``apply_memory_metadata_validation`` takes its documented
     "no project queue to file into — census only, do not escalate" branch.
     Without this install the storm escape is UNREACHABLE under the fixture:
     the crossing case never reaches the filer at all, and the no-crossing
@@ -9479,7 +9479,7 @@ _MM_ENTRY_POINTS = ['add_memory', 'add_system_record', 'update_memory']
 
 #: The two CREATE paths only.  Used by the single case whose subject is the
 #: ordering of the add path's server-side tagging helpers
-#: (``_apply_cycle_summary_metadata_tagging``), which an in-place amendment
+#: (``apply_cycle_summary_metadata_tagging``), which an in-place amendment
 #: deliberately does not run: those stamps were applied when the record was
 #: created, and re-deriving `recon_pool`/`run_id` on every patch would rewrite
 #: provenance the patch never mentioned.  Scoped explicitly rather than by
@@ -9661,7 +9661,7 @@ class TestMemoryMetadataValidationAtSeam:
     ):
         """A cycle_summary write must not census-warn on the SERVER's own stamps.
 
-        ``_apply_cycle_summary_metadata_tagging`` writes recon_pool/run_id
+        ``apply_cycle_summary_metadata_tagging`` writes recon_pool/run_id
         into meta. Validating before it would either warn on the server's own
         fields or force a second copy of the server-stamped key list, so the
         ordering is a real contract rather than an implementation detail.
@@ -9714,7 +9714,7 @@ class TestMemoryMetadataValidationAtSeam:
         crossing.record = MagicMock(return_value=True)
         service._metadata_storm_detector = crossing
 
-        with patch.object(memory_service, 'file_unknown_key_storm_escalation', _fake_filer):
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
             await _mm_write(
                 service, entry_point,
                 metadata={'drifting_key': 1},
@@ -9751,7 +9751,7 @@ class TestMemoryMetadataValidationAtSeam:
             filed.append(project_root)
             return 'esc-memory-metadata-unknown-key-storm-1'
 
-        with patch.object(memory_service, 'file_unknown_key_storm_escalation', _fake_filer):
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
             await _mm_write(service, entry_point, metadata={'drifting_key': 1})
 
         assert filed == [str(target.resolve())]
@@ -9785,7 +9785,7 @@ class TestMemoryMetadataValidationAtSeam:
         crossing.record = MagicMock(return_value=True)
         service._metadata_storm_detector = crossing
 
-        with patch.object(memory_service, 'file_unknown_key_storm_escalation', _fake_filer):
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation', _fake_filer):
             await _mm_write(service, entry_point, metadata={'drifting_key': 1})
 
         assert filer_threads, 'the filer must still be called'
@@ -9797,7 +9797,7 @@ class TestMemoryMetadataValidationAtSeam:
         # Configured root, so this pins the DETECTOR gate rather than passing
         # vacuously on the unconfigured-project_root branch (see the helper).
         _mm_configure_project_root(service, tmp_path)
-        with patch.object(memory_service, 'file_unknown_key_storm_escalation') as filer:
+        with patch.object(memory_metadata_policy, 'file_unknown_key_storm_escalation') as filer:
             await _mm_write(service, entry_point, metadata={'drifting_key': 1})
         filer.assert_not_called()
 
@@ -9852,7 +9852,7 @@ class TestUpdateMemoryValidatesTheDeltaNotTheCorpus:
     Task 3523. Wiring the seam into `update_memory` without this rule would
     make `enforce` start re-validating records at rest on every patch —
     silently contradicting a model the codebase both states in prose and
-    MEASURES against. `_check_canonical_uniqueness`'s docstring and PRD §9
+    MEASURES against. `check_canonical_uniqueness`'s docstring and PRD §9
     leaf ε's 2026-08-04 amendment both say "`enforce` rejects WRITES and
     never re-validates the corpus", and quantify the flip's blast radius
     (~20 → ~19 false rejections/week) on exactly that basis; task 3626's
@@ -10829,7 +10829,7 @@ class TestParentIdLivenessAtSeam:
     Leaf β pinned `validate_memory_metadata` as pure-by-construction — it
     takes a dict and structurally cannot reach a store — and reserved
     liveness for this leaf "at the seam". So the lookup lives in
-    `_apply_memory_metadata_validation`, and every case runs against BOTH
+    `apply_memory_metadata_validation`, and every case runs against BOTH
     entry points: D8/§2 pin enforcement at the SERVICE seam precisely so
     `add_system_record` cannot bypass it.
     """
@@ -10979,7 +10979,7 @@ class TestParentIdLivenessAtSeam:
         exception type in the log an operator debugging a burst of
         `parent_id_liveness_unavailable` has nothing to correlate against.
         """
-        caplog.set_level(logging.WARNING, logger='fused_memory.services.memory_service')
+        caplog.set_level(logging.WARNING, logger=memory_metadata_policy.__name__)
         injected_backends(service).mem0.get_point_by_id = AsyncMock(
             side_effect=TimeoutError('qdrant read timeout')
         )
