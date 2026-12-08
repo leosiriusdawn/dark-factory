@@ -361,6 +361,10 @@ class EventQueue:
         event is handed to the dead-letter writer and an overflow warning is
         logged (rate-limited to once per ``overflow_warn_interval_seconds``).
 
+        With a journal, the append and the put run as one hand-off shielded
+        from the caller's cancellation, so a caller cancelled mid-append still
+        leaves its event on the in-memory queue once the row commits.
+
         Await it on the thread running the queue's event loop: the in-memory
         ``asyncio.Queue`` is not thread-safe.
         """
@@ -372,12 +376,20 @@ class EventQueue:
                 _dead_letter_record(event, reason='post_close', attempts=0),
             )
             return False
+        if self._journal is None:
+            return self._put_or_divert(event)
+        return await asyncio.shield(self._journaled_hand_off(self._journal, event))
+
+    async def _journaled_hand_off(self, journal: EventJournal, event: ReconciliationEvent) -> bool:
         # Durable-at-enqueue: commit the event BEFORE the in-memory put, so a
         # hard kill between here and the drainer's commit cannot silently drop
         # it. The in-memory queue is a dispatch cache over this durable row;
         # startup recover() re-enqueues survivors.
-        if self._journal is not None:
-            await self._journal.append(event)
+        await journal.append(event)
+        return self._put_or_divert(event)
+
+    def _put_or_divert(self, event: ReconciliationEvent) -> bool:
+        """Put *event* on the in-memory queue, or hand it to the dead-letter writer when full."""
         try:
             self._queue.put_nowait(event)
             return True
