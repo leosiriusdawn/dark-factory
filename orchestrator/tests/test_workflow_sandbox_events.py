@@ -378,7 +378,9 @@ async def _env_overrides_seen(
         tmp_path, metadata_files=['x.py'], role_env_overrides=role_env_overrides,
     )
     mock_cap_retry = await _invoke_unconfined(workflow, role, cwd)
-    return mock_cap_retry.await_args.kwargs['env_overrides'], write_set
+    await_args = mock_cap_retry.await_args
+    assert await_args is not None
+    return await_args.kwargs['env_overrides'], write_set
 
 
 @pytest.mark.asyncio
