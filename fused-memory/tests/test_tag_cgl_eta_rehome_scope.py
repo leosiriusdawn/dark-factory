@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -20,6 +21,9 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 
+from fused_memory.maintenance._utils import MaintenanceStores
+from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'tag_cgl_eta_rehome_scope.py'
@@ -36,6 +40,16 @@ _neutralise = neutralise_fixture(
     -- to refuse, to record, or to pass -- so the guard's own behaviour is
     still pinned explicitly rather than assumed away.""",
 )
+
+
+def _stores_over(mem0) -> Any:
+    """One run's MaintenanceStores: *mem0* beside a service double with no
+    backend attribute and a WriteJournal double. Typed Any so the doubles'
+    assert_* API type-checks."""
+    return MaintenanceStores(
+        config=MagicMock(), service=MagicMock(spec=MemoryService), graphiti=MagicMock(spec=[]),
+        mem0=mem0, write_journal=AsyncMock(spec=WriteJournal),
+    )
 
 
 def _rehome_record(
@@ -232,9 +246,9 @@ class TestBuildTagReport:
 # ===========================================================================
 
 class TestRun:
-    """Async end-to-end tests for run(args, *, memory, known_projects_map).
+    """Async end-to-end tests for run(args, *, stores, known_projects_map).
 
-    Mirrors test_prune_recon_cycle_summaries.TestRun's mock-memory harness.
+    Mirrors test_prune_recon_cycle_summaries.TestRun's mock-stores harness.
     """
 
     def _fixture_records(self) -> list[dict]:
@@ -248,21 +262,19 @@ class TestRun:
             _rehome_record('m-no-src-project', src_project=None),
         ]
 
-    def _make_memory(self, records: list[dict] | None = None) -> MagicMock:
-        """Mock memory whose mem0 backend exposes the scroll+count+update contract.
+    def _make_stores(self, records: list[dict] | None = None) -> Any:
+        """Stores whose mem0 backend exposes the scroll+count+update contract.
 
         ``scroll_by_metadata`` is assumed to already return only the
         server-side-filtered {'kind': CGL_ETA_REHOME_KIND} records (mirrors
         the real Qdrant payload-filtered scroll).
         """
-        memory = MagicMock()
         mem0 = MagicMock()
         all_records = records if records is not None else []
         mem0.scroll_by_metadata = AsyncMock(return_value=all_records)
         mem0.count_by_metadata = AsyncMock(return_value=len(all_records))
         mem0.update = AsyncMock(return_value={'message': 'Memory updated successfully!'})
-        memory.mem0 = mem0
-        return memory
+        return _stores_over(mem0)
 
     def _args(self, apply=False, project_id=None, scan_limit=10000) -> argparse.Namespace:
         return argparse.Namespace(
@@ -279,16 +291,16 @@ class TestRun:
         """Dry-run performs NO update calls; scroll_by_metadata is called
         with the CGL-eta rehome filter; report classifies the fixture
         correctly: 1 taggable, 2 skipped (already-tagged + no-src_project)."""
-        memory = self._make_memory(self._fixture_records())
+        stores = self._make_stores(self._fixture_records())
         args = self._args(apply=False, project_id='dark_factory', scan_limit=10000)
 
-        report = await _mod.run(args, memory=memory, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
 
-        memory.mem0.update.assert_not_awaited()
+        stores.mem0.update.assert_not_awaited()
         assert report['dry_run'] is True
 
-        memory.mem0.scroll_by_metadata.assert_awaited_once()
-        call = memory.mem0.scroll_by_metadata.call_args
+        stores.mem0.scroll_by_metadata.assert_awaited_once()
+        call = stores.mem0.scroll_by_metadata.call_args
         assert call.args[0].project_id == 'dark_factory'
         assert call.args[1] == {'kind': _mod.CGL_ETA_REHOME_KIND}
         assert call.kwargs.get('limit') == 10000
@@ -301,7 +313,7 @@ class TestRun:
 
     @pytest.mark.asyncio
     async def test_apply_updates_only_taggable_record_with_preserved_metadata(self):
-        """--apply calls memory.mem0.update exactly once -- for the single
+        """--apply calls stores.mem0.update exactly once -- for the single
         'tag' record in the fixture -- passing (id, tagged_content, scope)
         positionally and the record's CUSTOM-provenance metadata subset (mem0-
         owned keys like 'data' stripped per _MEM0_MANAGED_METADATA_KEYS) as the
@@ -312,13 +324,13 @@ class TestRun:
         proven here by the single-call assertion covering the whole fixture,
         not just the taggable record."""
         records = self._fixture_records()
-        memory = self._make_memory(records)
+        stores = self._make_stores(records)
         args = self._args(apply=True, project_id='dark_factory', scan_limit=10000)
 
-        report = await _mod.run(args, memory=memory, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
 
-        memory.mem0.update.assert_awaited_once()
-        call = memory.mem0.update.call_args
+        stores.mem0.update.assert_awaited_once()
+        call = stores.mem0.update.call_args
         assert call.args[0] == 'm-taggable'
         assert call.args[1] == (
             '[reify:task 948] Stage 2 should re-escalate task 948 after remediation.'
@@ -355,15 +367,100 @@ class TestRun:
                 data='[reify:task 948] Stage 2 should re-escalate task 948 after remediation.',
             ),
         ]
-        memory = self._make_memory(already_tagged_records)
+        stores = self._make_stores(already_tagged_records)
         args = self._args(apply=True, project_id='dark_factory', scan_limit=10000)
 
-        report = await _mod.run(args, memory=memory, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
 
-        memory.mem0.update.assert_not_awaited()
+        stores.mem0.update.assert_not_awaited()
         assert report['dry_run'] is False
         assert report['totals']['taggable'] == 0
         assert report['totals']['tagged'] == 0
+
+
+# ===========================================================================
+# Tests: each raw tag update is journaled (task 9208, S26-5: B)
+# ===========================================================================
+
+_TAG_OPERATION = 'tag_cgl_eta_rehome_scope_update'
+
+
+def _journal_rows(stores) -> list[dict]:
+    return [call.kwargs for call in stores.write_journal.log_write_op.await_args_list]
+
+
+@pytest.mark.asyncio
+class TestApplyTagsJournalsEachRawUpdate:
+    """The tag is a raw Mem0 update with no MemoryService counterpart, so each
+    one leaves exactly one write_ops row, success or failure."""
+
+    def _plan(self, *records: dict) -> tuple[dict, dict]:
+        return (
+            {'dark_factory': [_mod.classify_rehome_record(r) for r in records]},
+            {'dark_factory': list(records)},
+        )
+
+    def _stores(self, update: AsyncMock) -> Any:
+        mem0 = MagicMock()
+        mem0.update = update
+        return _stores_over(mem0)
+
+    async def test_each_applied_tag_journals_one_success_row(self):
+        stores = self._stores(AsyncMock(return_value={'message': 'Memory updated successfully!'}))
+        decisions, records = self._plan(
+            _rehome_record('m-1'), _rehome_record('m-2', src_entity='task 949'),
+        )
+
+        applied = await _mod.apply_tags(stores, decisions, records)
+
+        assert applied == {'m-1', 'm-2'}
+        assert stores.mem0.update.await_count == 2
+        assert [
+            (row['operation'], row['params'], row['success'], row['source'], row['project_id'])
+            for row in _journal_rows(stores)
+        ] == [
+            (_TAG_OPERATION, {'memory_id': mid, 'kind': _mod.CGL_ETA_REHOME_KIND},
+             True, 'maintenance', 'dark_factory')
+            for mid in ('m-1', 'm-2')
+        ]
+        assert all(
+            row['result_summary'] == {'message': 'Memory updated successfully!'}
+            for row in _journal_rows(stores)
+        ), 'a success row carries what the backend answered'
+
+    async def test_a_failed_update_journals_its_failure_and_the_batch_continues(self):
+        async def _update(memory_id, *_args, **_kwargs):
+            if memory_id == 'm-1':
+                raise ConnectionError('qdrant went away')
+            return {'message': 'Memory updated successfully!'}
+
+        stores = self._stores(AsyncMock(side_effect=_update))
+        decisions, records = self._plan(
+            _rehome_record('m-1'), _rehome_record('m-2', src_entity='task 949'),
+        )
+
+        applied = await _mod.apply_tags(stores, decisions, records)
+
+        assert applied == {'m-2'}, 'the failed id is excluded; the next one still lands'
+        rows = _journal_rows(stores)
+        assert [(row['params']['memory_id'], row['success']) for row in rows] == [
+            ('m-1', False), ('m-2', True),
+        ]
+        assert rows[0]['error'] == 'ConnectionError: qdrant went away'
+
+    @pytest.mark.parametrize('apply, rows', [(False, 0), (True, 1)], ids=['dry-run', 'apply'])
+    async def test_only_an_applied_run_journals(self, apply, rows):
+        mem0 = MagicMock()
+        mem0.scroll_by_metadata = AsyncMock(return_value=[_rehome_record('m-taggable')])
+        mem0.update = AsyncMock(return_value={'message': 'Memory updated successfully!'})
+        stores = _stores_over(mem0)
+
+        await _mod.run(
+            argparse.Namespace(apply=apply, project_id=None, scan_limit=10000),
+            stores=stores, known_projects_map={'dark_factory': '/some/path'},
+        )
+
+        assert len(_journal_rows(stores)) == rows
 
 
 # ===========================================================================
@@ -376,14 +473,12 @@ class TestScanTruncationSurface:
     is idempotent and non-destructive, so a truncated scan is surfaced as a
     report-level flag rather than an abort (see plan design_decisions #5)."""
 
-    def _make_memory(self, records: list[dict]) -> MagicMock:
-        memory = MagicMock()
+    def _make_stores(self, records: list[dict]) -> Any:
         mem0 = MagicMock()
         mem0.scroll_by_metadata = AsyncMock(return_value=records)
         mem0.count_by_metadata = AsyncMock(return_value=len(records))
         mem0.update = AsyncMock(return_value={'message': 'Memory updated successfully!'})
-        memory.mem0 = mem0
-        return memory
+        return _stores_over(mem0)
 
     def _args(self, apply=False, project_id='dark_factory', scan_limit=2) -> argparse.Namespace:
         return argparse.Namespace(apply=apply, project_id=project_id, scan_limit=scan_limit)
@@ -404,16 +499,16 @@ class TestScanTruncationSurface:
         (coverage still isn't proven) but performs zero further updates,
         i.e. idempotent re-run remains safe even in the truncated case."""
         records = [_rehome_record('m1'), _rehome_record('m2', src_project=None)]
-        memory = self._make_memory(records)
+        stores = self._make_stores(records)
         args = self._args(apply=True, scan_limit=2)
 
-        report = await _mod.run(args, memory=memory, known_projects_map=self._known_map())
+        report = await _mod.run(args, stores=stores, known_projects_map=self._known_map())
 
         assert not report.get('aborted')
         assert report.get('possibly_truncated') is True
         assert 'dark_factory' in (report.get('truncated_projects') or [])
         assert report['projects']['dark_factory']['scanned'] == 2
-        memory.mem0.update.assert_awaited_once()
+        stores.mem0.update.assert_awaited_once()
         assert report['projects']['dark_factory']['tagged'] == 1
 
         rerun_records = [
@@ -423,14 +518,14 @@ class TestScanTruncationSurface:
             ),
             _rehome_record('m2', src_project=None),
         ]
-        memory2 = self._make_memory(rerun_records)
+        stores2 = self._make_stores(rerun_records)
         report2 = await _mod.run(
-            self._args(apply=True, scan_limit=2), memory=memory2,
+            self._args(apply=True, scan_limit=2), stores=stores2,
             known_projects_map=self._known_map(),
         )
 
         assert report2.get('possibly_truncated') is True
-        memory2.mem0.update.assert_not_awaited()
+        stores2.mem0.update.assert_not_awaited()
 
 
 # ===========================================================================
@@ -458,7 +553,7 @@ class TestRunApplyStoreMutationPreflight:
     Ported from ``test_sweep_toolcall_xml_leak.TestRunApplyStoreMutationPreflight``
     (task 3686), which is the in-repo precedent for this contract.
 
-    ``apply_tags`` mutates through a bare ``memory.mem0.update(...)`` on the
+    ``apply_tags`` mutates through a bare ``stores.mem0.update(...)`` on the
     RAW backend -- deliberately bypassing MemoryService, per this script's own
     docstring -- so a grep for the usual mutation spellings does not find it.
     That call sits in a sequential loop behind a best-effort
@@ -476,16 +571,14 @@ class TestRunApplyStoreMutationPreflight:
             _rehome_record('m-taggable-2', src_entity='task 949'),
         ]
 
-    def _make_memory(self, records: list[dict] | None = None) -> MagicMock:
-        """Mirror of ``TestRun._make_memory``."""
-        memory = MagicMock()
+    def _make_stores(self, records: list[dict] | None = None) -> Any:
+        """Mirror of ``TestRun._make_stores``."""
         mem0 = MagicMock()
         all_records = self._records() if records is None else records
         mem0.scroll_by_metadata = AsyncMock(return_value=all_records)
         mem0.count_by_metadata = AsyncMock(return_value=len(all_records))
         mem0.update = AsyncMock(return_value={'message': 'Memory updated successfully!'})
-        memory.mem0 = mem0
-        return memory
+        return _stores_over(mem0)
 
     def _args(self, apply=True, project_id='dark_factory', scan_limit=10000):
         """Mirror of ``TestRun._args``."""
@@ -502,22 +595,22 @@ class TestRunApplyStoreMutationPreflight:
     ):
         """The whole point: refuse to start rather than half-complete.
 
-        The mutation asserted here is the raw ``memory.mem0.update`` a pattern
+        The mutation asserted here is the raw ``stores.mem0.update`` a pattern
         sweep provably misses -- it is the ONLY write this script performs.
         """
         deny(_mod, monkeypatch)
-        memory = self._make_memory()
+        stores = self._make_stores()
 
         with pytest.raises(
             StoreMutationUnavailable, match=SENTINEL
         ):
             await _mod.run(
                 self._args(apply=True),
-                memory=memory,
+                stores=stores,
                 known_projects_map=self._known_map(),
             )
 
-        memory.mem0.update.assert_not_awaited()
+        stores.mem0.update.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_guard_sits_before_every_backend_read(self, monkeypatch):
@@ -530,17 +623,17 @@ class TestRunApplyStoreMutationPreflight:
         project. Nothing is TAGGED either, which is the point of the guard.
         """
         deny(_mod, monkeypatch)
-        memory = self._make_memory()
+        stores = self._make_stores()
 
         with pytest.raises(StoreMutationUnavailable):
             await _mod.run(
                 self._args(apply=True),
-                memory=memory,
+                stores=stores,
                 known_projects_map=self._known_map(),
             )
 
-        memory.mem0.scroll_by_metadata.assert_not_awaited()
-        memory.mem0.update.assert_not_awaited()
+        stores.mem0.scroll_by_metadata.assert_not_awaited()
+        stores.mem0.update.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_never_gated_on_write_capability(self, monkeypatch):
@@ -548,33 +641,33 @@ class TestRunApplyStoreMutationPreflight:
         to mutate -- the tag report stays obtainable from anywhere, with the
         deny still installed."""
         deny(_mod, monkeypatch)
-        memory = self._make_memory()
+        stores = self._make_stores()
 
         report = await _mod.run(
             self._args(apply=False),
-            memory=memory,
+            stores=stores,
             known_projects_map=self._known_map(),
         )
 
         assert report['dry_run'] is True
         assert report['totals']['taggable'] == 2
         assert report['totals']['tagged'] == 0
-        memory.mem0.update.assert_not_awaited()
+        stores.mem0.update.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_apply_is_unchanged_when_the_preflight_passes(self):
         """Happy path: a writable environment tags exactly as before."""
-        memory = self._make_memory()
+        stores = self._make_stores()
 
         report = await _mod.run(
             self._args(apply=True),
-            memory=memory,
+            stores=stores,
             known_projects_map=self._known_map(),
         )
 
         assert report['dry_run'] is False
         assert report['totals']['tagged'] == 2
-        assert memory.mem0.update.await_count == 2
+        assert stores.mem0.update.await_count == 2
 
     @pytest.mark.asyncio
     async def test_the_probe_names_the_operation_being_gated(self, monkeypatch):
@@ -585,11 +678,11 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        memory = self._make_memory()
+        stores = self._make_stores()
 
         report = await _mod.run(
             self._args(apply=True),
-            memory=memory,
+            stores=stores,
             known_projects_map=self._known_map(),
         )
 
@@ -615,17 +708,17 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        memory = self._make_memory()
+        stores = self._make_stores()
 
         report = await _mod.run(
             self._args(apply=True, project_id='no-such-project'),
-            memory=memory,
+            stores=stores,
             known_projects_map=self._known_map(),
         )
 
         assert report['aborted'] is True
         assert calls == [], 'an abort that mutates nothing must not probe'
-        memory.mem0.update.assert_not_awaited()
+        stores.mem0.update.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_the_refusal_is_loud(self, monkeypatch, caplog):
@@ -636,7 +729,7 @@ class TestRunApplyStoreMutationPreflight:
         exception class and no remedy.
         """
         deny(_mod, monkeypatch)
-        memory = self._make_memory()
+        stores = self._make_stores()
 
         with (
             caplog.at_level(logging.ERROR),
@@ -644,7 +737,7 @@ class TestRunApplyStoreMutationPreflight:
         ):
             await _mod.run(
                 self._args(apply=True),
-                memory=memory,
+                stores=stores,
                 known_projects_map=self._known_map(),
             )
 
@@ -654,4 +747,4 @@ class TestRunApplyStoreMutationPreflight:
             'the fail-closed diagnosis before raising; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
-        memory.mem0.update.assert_not_awaited()
+        stores.mem0.update.assert_not_awaited()
