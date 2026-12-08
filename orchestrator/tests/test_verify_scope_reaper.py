@@ -32,6 +32,13 @@ import pytest
 from _fake_systemctl import fake_systemctl as fake_systemctl
 from _fake_systemctl import recorded_calls
 from _fake_systemd_run import fake_systemd_run as fake_systemd_run
+from _verify_scope_sweep_rig import (
+    CURRENT_STAMP_USEC,
+    INCARNATION_START,
+    PREDECESSOR_STAMP_USEC,
+    show_reply,
+    signals_sent_to,
+)
 from shared.proc_group import pid_running
 from shared.verify_scope_tag import parse_verify_scope_unit, scope_tag_for
 
@@ -42,8 +49,6 @@ pytestmark = pytest.mark.medium
 UNREACHED_COMMAND_TIMEOUT_SECS = 120
 TIMED_OUT_CHILD_SLEEP_SECS = 30
 SYSTEMCTL_TIMEOUT_UNDER_TEST_SECS = 2.0
-INCARNATION_START = verify.IncarnationStart(monotonic_usec=5_000_000)
-PREDECESSOR_STAMP_USEC = 1_000_000
 
 
 class TestVerifyScopeName:
@@ -137,7 +142,7 @@ case "$2" in
     echo '{unit_b} loaded active running Verify B'
     echo '{sibling} loaded active running Sibling verify'
     exit 0;;
-  show) echo 1000000; exit 0;;
+  show) {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
   is-active) echo inactive; exit 3;;
 esac
 """)
@@ -192,7 +197,7 @@ case "$2" in
     echo '{dead} loaded active running Verify dead'
     echo '{alive} loaded active running Verify alive'
     exit 0;;
-  show) echo 1000000; exit 0;;
+  show) {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
   is-active)
     if [ "$3" = '{alive}' ]; then echo active; exit 0; fi
     echo inactive; exit 3;;
@@ -328,7 +333,7 @@ esac
         _script_systemctl(tmp_path, monkeypatch, f"""
 case "$2" in
   list-units) echo '{unit} loaded active running Verify'; exit 0;;
-  show) echo 1000000; exit 0;;
+  show) {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
   is-active) {print_token}; {print_stderr}; exit {rc};;
 esac
 """)
@@ -354,7 +359,7 @@ esac
         _script_systemctl(tmp_path, monkeypatch, f"""
 case "$2" in
   list-units) echo '{unit} loaded active running Verify'; exit 0;;
-  show) echo 1000000; exit 0;;
+  show) {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
   is-active) echo 'Failed to connect to bus' >&2; exit 1;;
 esac
 """)
@@ -386,8 +391,8 @@ case "$2" in
     echo '{new} loaded active running Verify new'
     exit 0;;
   show)
-    if [ "$3" = '{old}' ]; then echo {PREDECESSOR_STAMP_USEC}; exit 0; fi
-    echo 6000000; exit 0;;
+    if [ "$3" = '{old}' ]; then {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0; fi
+    {show_reply(CURRENT_STAMP_USEC)}; exit 0;;
   is-active) echo inactive; exit 3;;
 esac
 """)
@@ -396,28 +401,29 @@ esac
 
         assert report.reaped == (old,), report
         assert report.spared == (new,), report
-        assert _signals_sent_to(new, recorded_calls(fake_systemctl)) == []
+        assert signals_sent_to(new, recorded_calls(fake_systemctl)) == []
 
     @pytest.mark.parametrize(
-        ('stamp', 'rc', 'stderr', 'bucket'),
+        ('stamp', 'load_state', 'rc', 'stderr', 'bucket'),
         [
-            ('1000000', 0, '', 'reaped'),
-            ('4999999', 0, '', 'reaped'),
-            ('5000000', 0, '', 'spared'),
-            ('6000000', 0, '', 'spared'),
-            ('0', 0, '', 'undated'),
-            ('', 1, 'Failed to connect to bus', 'undated'),
-            ('banana', 0, '', 'undated'),
+            (PREDECESSOR_STAMP_USEC, 'loaded', 0, '', 'reaped'),
+            (INCARNATION_START.monotonic_usec - 1, 'loaded', 0, '', 'reaped'),
+            (INCARNATION_START.monotonic_usec, 'loaded', 0, '', 'spared'),
+            (CURRENT_STAMP_USEC, 'loaded', 0, '', 'spared'),
+            (0, 'loaded', 0, '', 'undated'),
+            (None, 'loaded', 1, 'Failed to connect to bus', 'undated'),
+            ('banana', 'loaded', 0, '', 'undated'),
+            (0, 'not-found', 0, '', 'vanished'),
         ],
     )
     @pytest.mark.asyncio
     async def test_activation_stamp_decides_the_origin_bucket(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         fake_systemctl: Path, fake_systemd_run: Path,
-        stamp: str, rc: int, stderr: str, bucket: str,
+        stamp: object, load_state: str, rc: int, stderr: str, bucket: str,
     ) -> None:
         unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
-        print_stamp = f"echo '{stamp}'" if stamp else ':'
+        print_stamp = ':' if stamp is None else show_reply(stamp, load_state)
         print_stderr = f"echo '{stderr}' >&2" if stderr else ':'
         _script_systemctl(tmp_path, monkeypatch, f"""
 case "$2" in
@@ -435,12 +441,13 @@ esac
             'unconfirmed': report.unconfirmed,
             'spared': report.spared,
             'undated': report.undated,
+            'vanished': report.vanished,
         }
         assert buckets == {
             name: (unit,) if name == bucket else () for name in buckets
         }, report
-        if bucket in ('spared', 'undated'):
-            assert _signals_sent_to(unit, recorded_calls(fake_systemctl)) == []
+        if bucket in ('spared', 'undated', 'vanished'):
+            assert signals_sent_to(unit, recorded_calls(fake_systemctl)) == []
 
     @pytest.mark.asyncio
     async def test_undated_scope_is_warned_with_the_probe_failure(
@@ -465,6 +472,53 @@ esac
             unit in m and 'Failed to connect to bus' in m for m in _warnings(caplog)
         ), _warnings(caplog)
 
+    @pytest.mark.asyncio
+    async def test_undated_warning_names_the_unreadable_stamp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        """A probe that succeeded but printed an unreadable stamp has no
+        stderr to show, so the warning names what it printed."""
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  show) {show_reply('banana')}; exit 0;;
+  is-active) echo inactive; exit 3;;
+esac
+""")
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
+
+        assert report.undated == (unit,), report
+        assert any(unit in m and 'banana' in m for m in _warnings(caplog)), _warnings(caplog)
+
+    @pytest.mark.asyncio
+    async def test_scope_gone_before_its_probe_is_neither_killed_nor_warned(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        """A live verify of this incarnation can finish and be collected
+        between the listing and its probe; systemd then no longer knows it."""
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  show) {show_reply(0, 'not-found')}; exit 0;;
+esac
+""")
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
+
+        assert report.vanished == (unit,), report
+        assert report.undated == (), report
+        assert signals_sent_to(unit, recorded_calls(fake_systemctl)) == []
+        assert _warnings(caplog) == []
+
 
 class TestIncarnationStart:
     def test_incarnation_start_now_is_monotonic_microseconds(self) -> None:
@@ -488,8 +542,3 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
         r.getMessage() for r in caplog.records
         if r.levelno >= logging.WARNING and r.name == 'orchestrator.verify'
     ]
-
-
-def _signals_sent_to(unit: str, calls: list[list[str]]) -> list[list[str]]:
-    """The recorded ``kill`` / ``stop`` calls that name *unit*."""
-    return [c for c in calls if c[1] in ('kill', 'stop') and unit in c]

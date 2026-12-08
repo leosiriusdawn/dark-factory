@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
+import select
 import subprocess
 import time
 import uuid
@@ -30,6 +32,13 @@ from _fake_systemctl import fake_systemctl as fake_systemctl
 from _fake_systemctl import recorded_calls
 from _fake_systemd_run import fake_systemd_run as fake_systemd_run
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
+from _verify_scope_sweep_rig import (
+    INCARNATION_START,
+    PREDECESSOR_STAMP_USEC,
+    show_properties_text,
+    show_reply,
+    signals_sent_to,
+)
 from shared.proc_group import pid_running
 from shared.verify_scope_tag import scope_tag_for
 
@@ -41,7 +50,7 @@ from orchestrator.run_store import RunStore
 
 pytestmark = pytest.mark.medium
 
-INCARNATION_START = verify.IncarnationStart(monotonic_usec=5_000_000)
+SCOPE_READY_TIMEOUT_SECS = 10.0
 
 # ---------------------------------------------------------------------------
 # Test factory (mirrors test_harness_interactive_reaper._make_harness)
@@ -309,7 +318,7 @@ case "$2" in
     exit 0;;
   show)
     case "$3" in
-      '{predecessor}') echo 1000000; exit 0;;
+      '{predecessor}') {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
       '{launched}') cat '{stamp_file}'; exit 0;;
     esac;;
   is-active) echo inactive; exit 3;;
@@ -318,7 +327,7 @@ esac
         monkeypatch.setenv('FAKE_SYSTEMCTL_SCRIPT', str(script))
 
         def launch_verify_scope() -> None:
-            stamp_file.write_text(str(time.monotonic_ns() // 1000))
+            stamp_file.write_text(show_properties_text(time.monotonic_ns() // 1000))
 
         harness, _rs = _make_harness(tmp_path)
         await self._drive_empty_until_idle_run(
@@ -329,9 +338,7 @@ esac
         assert stamp_file.exists(), 'step 1b never started the services'
         calls = recorded_calls(fake_systemctl)
         assert ['--user', 'kill', '--signal=SIGKILL', predecessor] in calls, calls
-        assert [
-            c for c in calls if c[1] in ('kill', 'stop') and launched in c
-        ] == [], calls
+        assert signals_sent_to(launched, calls) == [], calls
 
 
 # ---------------------------------------------------------------------------
@@ -379,31 +386,29 @@ def _scope_pids(unit: str) -> list[int]:
         return []
 
 
-def _launch_scope(unit: str) -> subprocess.Popen:
-    """Launch a live-sleeper transient scope (foreground systemd-run, detached)."""
-    return subprocess.Popen(
-        ['systemd-run', '--user', '--scope', f'--unit={unit}', 'sleep', '300'],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+def _launch_ready_scope(unit: str, fifo: Path) -> subprocess.Popen:
+    """Launch a live-sleeper transient scope and return once it is running.
 
-
-def _wait_active(unit: str, timeout: float = 10.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if _is_active(unit) == 'active':
-            return True
-        time.sleep(0.2)
-    return _is_active(unit) == 'active'
-
-
-def _wait_scope_pids(unit: str, timeout: float = 10.0) -> list[int]:
-    deadline = time.monotonic() + timeout
-    pids = _scope_pids(unit)
-    while not pids and time.monotonic() < deadline:
-        time.sleep(0.2)
-        pids = _scope_pids(unit)
-    return pids
+    ``systemd-run --scope`` starts the unit before it execs the command, so
+    the command's write to *fifo* means the scope is active and its sleeper
+    is in the scope's cgroup.
+    """
+    os.mkfifo(fifo)
+    ready_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        launcher = subprocess.Popen(
+            [
+                'systemd-run', '--user', '--scope', f'--unit={unit}',
+                'sh', '-c', 'echo ready > "$0"; exec sleep 300', str(fifo),
+            ],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        readable, _, _ = select.select([ready_fd], [], [], SCOPE_READY_TIMEOUT_SECS)
+        assert readable and os.read(ready_fd, 64), f'{unit} never started its command'
+        return launcher
+    finally:
+        os.close(ready_fd)
 
 
 @pytest.mark.skipif(
@@ -433,23 +438,18 @@ class TestVerifyScopeReaperRealSystemd:
         late_unit = f'df-verify-{tag}-{uuid.uuid4().hex[:12]}.scope'
         sibling_unit = f'df-verify-{sibling_tag}-{uuid.uuid4().hex[:12]}.scope'
 
-        launcher: subprocess.Popen | None = None
-        sibling_launcher: subprocess.Popen | None = None
-        late_launcher: subprocess.Popen | None = None
+        launchers: list[subprocess.Popen] = []
         try:
-            launcher = _launch_scope(unit)
-            sibling_launcher = _launch_scope(sibling_unit)
-            assert _wait_active(unit), f'{unit} never became active'
-            assert _wait_active(sibling_unit), f'{sibling_unit} never became active'
+            launchers.append(_launch_ready_scope(unit, tmp_path / 'unit.fifo'))
+            launchers.append(_launch_ready_scope(sibling_unit, tmp_path / 'sibling.fifo'))
 
-            sleeper_pids = _wait_scope_pids(unit)
+            sleeper_pids = _scope_pids(unit)
             assert sleeper_pids and all(pid_running(p) for p in sleeper_pids), (
                 f'sleeper(s) for {unit} not running (cgroup pids={sleeper_pids})'
             )
 
             start = verify.IncarnationStart.now()
-            late_launcher = _launch_scope(late_unit)
-            assert _wait_active(late_unit), f'{late_unit} never became active'
+            launchers.append(_launch_ready_scope(late_unit, tmp_path / 'late.fifo'))
 
             harness, _rs = _make_harness(root)
             report = await harness._run_leftover_verify_scope_reaper_pass(start)
@@ -495,9 +495,8 @@ class TestVerifyScopeReaperRealSystemd:
                     _sc('stop', u)
                 with contextlib.suppress(Exception):
                     _sc('reset-failed', u)
-            for p in (launcher, sibling_launcher, late_launcher):
-                if p is not None:
-                    with contextlib.suppress(Exception):
-                        p.terminate()
-                    with contextlib.suppress(Exception):
-                        p.wait(timeout=5)
+            for p in launchers:
+                with contextlib.suppress(Exception):
+                    p.terminate()
+                with contextlib.suppress(Exception):
+                    p.wait(timeout=5)
