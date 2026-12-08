@@ -645,9 +645,10 @@ async def test_dedup_flags_multiple_flags_one_ledger_failure_does_not_poison_bat
 
 
 class TestFilterSuppressed:
-    """Tests for filter_suppressed(memory_service, project_id, flags).
+    """Tests for filter_suppressed(memory_service, project_id, flags, *, run_id).
 
-    filter_suppressed reads memory_service.recon_ledger.list_suppressions(
+    It returns a SuppressionFilterOutcome: kept_flags plus the count of
+    partial_drops.  It reads memory_service.recon_ledger.list_suppressions(
     project_id) — an indexed (project_id, record_kind, state) query — instead
     of issuing a Mem0 search (task 2227 step-4).
     """
@@ -928,20 +929,17 @@ class TestFilterSuppressed:
 
 
 # ---------------------------------------------------------------------------
-# RED (task 2454 step-5): filter_suppressed must DECOMPOSE a composite
-# comma-joined suppression row's task_id so a single-component flag lookup
-# matches. Today the whole row.task_id string is one opaque map key, so a
-# lookup on any single component (e.g. flag task_id=544 against a row
-# task_id='2405,540,544') never matches.
+# Row-side composites (task 2454): a suppression row whose task_id is
+# comma-joined suppresses each of its components.
 # ---------------------------------------------------------------------------
 
 
 class TestFilterSuppressedComposite:
-    """filter_suppressed decomposes a composite/comma-joined suppression
-    row's task_id, indexing EACH component into the suppressed map (per
-    plan.json design decision: read-time decomposition, not write-time
-    fan-out) — so a single-component flag lookup matches any component of a
-    pre-existing or newly-written composite row."""
+    """filter_suppressed decomposes a composite suppression row's task_id at
+    read time (not by write-time fan-out), and a flag's task_id the same way:
+    a flag is dropped when any of its components is covered by a matching row.
+    These cases pin the row side; flag-side composites and partial drops are
+    in tests/reconciliation/test_flag_suppression_composite.py."""
 
     @pytest.mark.asyncio
     async def test_two_id_composite_drops_both_components_keeps_unrelated(

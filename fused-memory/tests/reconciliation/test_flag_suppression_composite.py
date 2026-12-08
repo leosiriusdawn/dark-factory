@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -284,6 +285,28 @@ class TestPartialHitRecord:
             {'run_id': 'run-1', 'subject': '3105,4223', 'uncovered': ['4223']}
         ]
         assert payload['partial_hit_count'] == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('payload_json', ['[]', '7', '{not json'])
+    async def test_a_non_object_payload_is_left_byte_identical(
+        self, service, caplog, payload_json
+    ):
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
+        row = (await _rows(service))[('3105', '')]
+        await service.recon_ledger.upsert(replace(row, payload_json=payload_json))
+
+        with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.flag_dedup'):
+            outcome = await filter_suppressed(
+                service, PROJECT, [_flag('3105,4223')], run_id='run-1'
+            )
+
+        assert outcome.kept_flags == []
+        assert outcome.partial_drops == 1
+        assert (await _rows(service))[('3105', '')].payload_json == payload_json
+        assert any(
+            r.levelno == logging.WARNING and 'task_id=3105' in r.getMessage()
+            for r in caplog.records
+        )
 
 
 async def _no_storm_escape(result: EntityStandingSuppressionResult) -> None:
