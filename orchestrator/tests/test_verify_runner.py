@@ -24,6 +24,7 @@ from _gate_fixtures import (
 )
 from _git_fixtures import seed_repo
 from _orch_helpers import pydantic_spec, wait_responsive
+from _poll_responsive import poll_responsive
 from _verify_cache_fixtures import (
     LOG_MODES,
     MARKERS_ENV,
@@ -4814,14 +4815,14 @@ class TestCheckEnvSkipsUnreadToolchainProbes:
 
 @pytest.mark.asyncio
 class TestCaptureEnvFingerprintProbeTimeout:
-    """A HUNG probe must not hold the merge-verify lease and both host slots.
+    """A HUNG probe must not hang its env check forever.
 
-    check_env runs inside _run_drift_check's merge_verify_lease block, after
-    both allocator slots are taken, and _maybe_run_drift_check fires it with
-    asyncio.create_task and no timeout of its own — so nothing above would ever
-    reclaim those resources.  The local seam is a bare create_subprocess_exec +
-    communicate(), and the committed probe set includes `npx pyright
-    --version`, which on a cold npm cache reaches the npm registry.
+    The drift check (merge_lane/drift.py::DriftCheck) fires check_env with
+    asyncio.create_task at the tick that owes a check, with no timeout of its
+    own, so nothing above would ever reclaim that task.  The local seam is a
+    bare create_subprocess_exec + communicate(), and the committed probe set
+    includes `npx pyright --version`, which on a cold npm cache reaches the
+    npm registry.
     """
 
     def _hanging_run(self, *, hangs=()):
@@ -4864,7 +4865,7 @@ class TestCaptureEnvFingerprintProbeTimeout:
         assert fp.extra_probes['uv'] == 'uv 1.0.0'
 
     async def test_capture_returns_promptly_under_a_hung_probe(self, monkeypatch):
-        """The whole point: the lease is released rather than parked forever."""
+        """The whole point: the env check ends rather than hanging forever."""
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         started = time.monotonic()
@@ -4875,8 +4876,8 @@ class TestCaptureEnvFingerprintProbeTimeout:
         elapsed = time.monotonic() - started
         assert elapsed < 5.0, (
             f'capture took {elapsed:.1f}s under a hung probe — the bound did '
-            f'not apply, and in production this would hold the merge-verify '
-            f'lease and both verify host slots for that whole time'
+            f'not apply, and in production the env check task would hang '
+            f'for that whole time'
         )
 
     async def test_hung_toolchain_probe_does_not_raise(self, monkeypatch):
@@ -6288,15 +6289,9 @@ def _gated_verify(gate, result, *, on_finish=None):
     return AsyncMock(side_effect=_body)
 
 
-async def _until(predicate):
-    """Poll *predicate* until it holds; the caller bounds the wait."""
-    while not predicate():
-        await asyncio.sleep(0.01)
-
-
 async def _until_awaited(fake):
     """Wait, bounded, until the AsyncMock *fake* has been awaited, then let the loop settle."""
-    await wait_responsive(_until(lambda: fake.await_count > 0), timeout=_LEG_WAIT_SECS, label='leg ran')
+    await poll_responsive(lambda: fake.await_count > 0, timeout=_LEG_WAIT_SECS, label='leg ran')
     for _ in range(3):
         await asyncio.sleep(0)
 
@@ -6369,8 +6364,8 @@ class TestDriftDetectorConcurrentLegs:
             detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                _until(lambda: ('bench', 'laptop') in log), timeout=_LEG_WAIT_SECS,
+            await poll_responsive(
+                lambda: ('bench', 'laptop') in log, timeout=_LEG_WAIT_SECS,
                 label='remote leg benched',
             )
             assert ('local finished',) not in log
@@ -7589,7 +7584,7 @@ class TestEnvProbeLocalSeamMatchesVerifySeam:
         """ROUTING: with local_run omitted, check_env must use the scrubbed seam.
 
         The seam existing is not enough — the production call site
-        (merge_drift._run_drift_check) is the ONLY caller that relies on the
+        (merge_lane/drift.py::DriftCheck) is the ONLY caller that relies on the
         ``local_run=None`` default, so a seam the default does not reach fixes
         nothing.
         """

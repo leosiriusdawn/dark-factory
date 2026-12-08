@@ -38,8 +38,8 @@ def probe_free_orch_config(
     conftest.py::_isolate_orch_config is autouse and points ORCH_CONFIG_PATH at
     this repo's own dark-factory-orchestrator.yaml, which declares probes — so
     without this a config built here inherits them, and
-    orchestrator/src/orchestrator/merge_lane/drift.py::_run_drift_check would
-    capture the LOCAL fingerprint
+    orchestrator/src/orchestrator/merge_lane/drift.py::DriftCheck would, at
+    the tick that owes a check, capture the LOCAL fingerprint
     through verify_runner.py::env_probe_local_run: real, untimed
     subprocesses (npx/uv/node/python3 plus rustc/cargo/sccache) spawned by
     tests that are about runner-pool wiring, not about env probing.  Any test

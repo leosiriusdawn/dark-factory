@@ -333,7 +333,7 @@ The Lever-C drift-check runner and its land-hook cadence gate live in
 worker).
 
 **Correction to the step-3 plan prose:** despite both being off-serial-lane detective controls
-spawned from the same `'done'`-land hook, `_run_drift_check` does **not** call
+spawned from the same `'done'`-land hook, the drift check does **not** call
 `_run_cold_shadow_verify` / `_run_shadow_compare` — drift-check and shadow-compare are
 independent sibling detectives, not caller/callee. Both modules import the verify-pool cluster
 (`build_merge_verify_spec` / `VerifyRunnerPool` / `LocalRunner`, from `orchestrator/verify_runner.py`)
@@ -341,8 +341,8 @@ directly; the worker is imported only under `TYPE_CHECKING`.
 
 | Symbol | Location | Description |
 |--------|----------|--------------|
-| `_run_drift_check()` | merge_lane/drift.py | Drift detective: `DriftDetector.check` in a throwaway worktree against a 2-host (local + remote) pool |
-| `_maybe_run_drift_check()` | merge_lane/drift.py | Cadence gate + off-serial-lane spawn, called immediately after `_maybe_schedule_shadow_compare` |
+| `DriftCheck.note_landing()` | merge_lane/drift.py | Cadence gate (owes one check every Nth counted landing) and sampler (the next landing resting on a remote host's merge verify whose commit is on main); called after `_maybe_schedule_shadow_compare` and for each landed chain link (task 11001) |
+| `DriftCheck.resume()` | merge_lane/drift.py | Runs the legs a persisted sample still owes, at startup; each leg claims its host's next free slot and runs `DriftDetector.check` (task 11001) |
 | `_build_remote_runners()` | merge_lane/drift.py | Builds the remote-only `RemoteRunner` list from operator config (Lever C); moved out of the worker, task 5036 |
 
 ### 7.5 merge_lane/liveness.py — startup liveness margin, verify-host alarms, persistent-worktree guards (MQ-refactor task γ)

@@ -131,6 +131,7 @@ from _orch_helpers import (
     DEEP_LANDING_SCENE_TEST_TIMEOUT,
     count_git_spawns,
     spawn_budget_violation,
+    wait_responsive,
 )
 from _verify_result_doubles import real_verify_result
 
@@ -3982,10 +3983,14 @@ class TestADueDriftCheckSamplesTheLandedChainTip:
             laptop=_passing_laptop(entered=entered, release=release),
         )
         round_task = asyncio.ensure_future(scene.round_(tag='drift', head_tid='101'))
-        await asyncio.wait_for(entered.wait(), timeout=DEEP_LANDING_ADOPT_WAIT_SECS)
+        await wait_responsive(
+            entered.wait(), timeout=DEEP_LANDING_ADOPT_WAIT_SECS, label='the tip verify on the laptop',
+        )
         assert scene.worker.cancel_request(scene.reqs['104'].request_id).cancelled
         release.set()
-        rec = await asyncio.wait_for(round_task, timeout=DEEP_LANDING_ADOPT_WAIT_SECS)
+        rec = await wait_responsive(
+            round_task, timeout=DEEP_LANDING_ADOPT_WAIT_SECS, label='the round to land the walk',
+        )
 
         assert [tid for tid, _ in rec['chain'].links] == ['102', '103', '104']
         for tid in ('101', '102', '103'):

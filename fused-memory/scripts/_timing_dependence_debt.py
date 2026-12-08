@@ -109,7 +109,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_eval_bootstrap_smoke.py': 3,
     'orchestrator/tests/test_harness_lifecycle_registry.py': 3,
     'orchestrator/tests/test_harness_watcher_supervisor.py': 3,
-    'orchestrator/tests/test_merge_drift.py': 3,
+    'orchestrator/tests/test_merge_drift.py': 1,
     'orchestrator/tests/test_merge_queue_bounce.py': 3,
     'orchestrator/tests/test_merge_queue_resolve_release.py': 3,
     'orchestrator/tests/test_merge_queue_verifier_raw_cancel.py': 3,
