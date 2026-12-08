@@ -7,6 +7,10 @@ across per-dispatch inputs, or the cross-dispatch cache could never hit.
 
 from __future__ import annotations
 
+import logging
+
+import pytest
+
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.config import OrchestratorConfig
@@ -14,7 +18,7 @@ from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 
 
 def _digest(config: OrchestratorConfig, metadata: dict | None = None) -> str:
-    digest = reviewer_config_fingerprint(config, metadata)
+    digest = reviewer_config_fingerprint(config, metadata, task_id='7')
     assert digest is not None
     return digest
 
@@ -78,8 +82,12 @@ def test_per_dispatch_metadata_leaves_the_digest_alone() -> None:
     assert _digest(config, per_dispatch) == _digest(config, {}) == _digest(config, None)
 
 
-def test_an_unreadable_config_cannot_confirm_identity() -> None:
+def test_an_unreadable_config_cannot_confirm_identity_and_names_the_task(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger='orchestrator.reviewer_fingerprint')
     config = OrchestratorConfig()
     config.review = config.review.model_copy(update={'reviewer_briefing': 'no-such-generation'})
 
-    assert reviewer_config_fingerprint(config, {}) is None
+    assert reviewer_config_fingerprint(config, {}, task_id='4242') is None
+    assert 'Task 4242' in caplog.text

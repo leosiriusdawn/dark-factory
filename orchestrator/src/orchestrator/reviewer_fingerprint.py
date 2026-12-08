@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 
 def reviewer_config_fingerprint(
-    config: OrchestratorConfig, task_metadata: Mapping[str, Any] | None,
+    config: OrchestratorConfig, task_metadata: Mapping[str, Any] | None, *, task_id: str,
 ) -> str | None:
     """Short sha256 digest of the configured identity of the reviewers that would run.
 
@@ -33,7 +33,8 @@ def reviewer_config_fingerprint(
     and none targets a reviewer role). Folding them in would churn the digest
     every dispatch and defeat the cross-dispatch verdict cache.
 
-    ``None`` means "cannot confirm identity", which forces a review.
+    ``None`` means "cannot confirm identity", which forces a review; the warning
+    names *task_id*, which is not hashed.
     """
     try:
         overrides = (task_metadata or {}).get('model_overrides') or {}
@@ -56,8 +57,9 @@ def reviewer_config_fingerprint(
         return hashlib.sha256(payload.encode()).hexdigest()[:16]
     except Exception as exc:
         logger.warning(
-            'reviewer-config fingerprint failed (%s) — verdict cache will force a full review',
-            exc,
+            'Task %s: reviewer-config fingerprint failed (%s) — verdict cache will '
+            'force a full review',
+            task_id, exc,
         )
         return None
 

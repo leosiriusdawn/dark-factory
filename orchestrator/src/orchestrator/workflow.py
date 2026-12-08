@@ -9561,7 +9561,9 @@ class TaskWorkflow:
 
     def _reviewer_config_fingerprint(self) -> str | None:
         """This task's :func:`orchestrator.reviewer_fingerprint.reviewer_config_fingerprint`."""
-        return reviewer_config_fingerprint(self.config, self.task.get('metadata'))
+        return reviewer_config_fingerprint(
+            self.config, self.task.get('metadata'), task_id=self.task_id,
+        )
 
     def _emit_review_completed(self, cycle: int, reviews: ReviewAggregation) -> None:
         if self.event_store is None:

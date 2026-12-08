@@ -607,7 +607,7 @@ class TestStrandedReaperRequiresAPassingReview:
     async def test_a_review_under_the_tasks_config_submits(
         self, reviewing_harness: Harness, tmp_path: Path,
     ) -> None:
-        fingerprint = reviewer_config_fingerprint(reviewing_harness.config, _PINNED)
+        fingerprint = reviewer_config_fingerprint(reviewing_harness.config, _PINNED, task_id=_TID)
         _strand_on_green(reviewing_harness, tmp_path, recorded_fingerprint=fingerprint)
 
         assert await _submit_stranded(reviewing_harness, _TID, _PINNED) is True
@@ -624,7 +624,7 @@ class TestStrandedReaperRequiresAPassingReview:
     async def test_a_review_without_the_tasks_model_pin_does_not_submit(
         self, reviewing_harness: Harness, tmp_path: Path,
     ) -> None:
-        unpinned = reviewer_config_fingerprint(reviewing_harness.config, {})
+        unpinned = reviewer_config_fingerprint(reviewing_harness.config, {}, task_id=_TID)
         _strand_on_green(reviewing_harness, tmp_path, recorded_fingerprint=unpinned)
 
         assert await _submit_stranded(reviewing_harness, _TID, _PINNED) is False

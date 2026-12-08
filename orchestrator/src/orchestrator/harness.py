@@ -6485,7 +6485,9 @@ class Harness:
             git_ops=self.git_ops,
             event_store=self.event_store,
             worktree_resolver=self._resolve_task_worktree,
-            reviewer_fingerprint=reviewer_config_fingerprint(self.config, metadata),
+            reviewer_fingerprint=reviewer_config_fingerprint(
+                self.config, metadata, task_id=tid,
+            ),
         )
         if match is None:
             return False
