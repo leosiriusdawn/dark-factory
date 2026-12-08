@@ -21,6 +21,7 @@ from test_merge_queue_frozen_prefix import _make_worker, _seed_frozen
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeResult
+from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
@@ -129,7 +130,8 @@ def _gate(item: RealMergeItem, task: GateTask) -> PendingGate:
     return PendingGate(
         task=task,
         candidate=LandingCandidate(
-            item=item, sha=commit, merge_wt=item.merge_wt, spec_warm=False,
+            item=item, cursor=CasCursor.start(commit, verified_on=item.base_sha),
+            merge_wt=item.merge_wt, spec_warm=False,
             warm_results={}, verified_commit=commit,
         ),
         rebased_sha='sha-rebased',

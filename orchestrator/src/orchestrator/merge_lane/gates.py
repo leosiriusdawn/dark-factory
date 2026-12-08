@@ -4102,8 +4102,9 @@ async def _reverify_rebased_tree(
     """Shared gate for the disjoint-delta re-verify check.
 
     Called by both CAS loops after ``advance_main`` returns
-    ``'rebased_pending_reverify'``: ``SpeculativeMergeWorker._finalize_inflight``
-    and ``worker.py::_advance_train``.  For a train's ``GroupMergeRequest``,
+    ``'rebased_pending_reverify'``, only through ``worker.py::_gate_rebased_tip``,
+    which takes its SHAs from a ``merge_lane/cas_cursor.py::GateSpan``: the
+    single-branch loop parks it on the head, the train loop awaits it inline.  For a train's ``GroupMergeRequest``,
     ``req.worktree`` is the TIP's worktree, whose stacked history carries
     every member's commits, so the branch-touched set is the train's union
     footprint, not the tip member's own diff.
@@ -4172,7 +4173,10 @@ async def _reverify_rebased_tree(
         The commit whose tree the lane already holds verified green: the
         verified merge commit, or the tip a previous gate cleared.
     rebased_from:
-        The original ``expected_main`` SHA (pre-churn main tip).
+        The main the verified tree's verification is anchored on
+        (``merge_lane/cas_cursor.py::CasCursor.verified_base``), not the main
+        the last advance expected: after a lost CAS that is the re-read main,
+        and a delta from it omits the drift that won the CAS (task 6232).
     rebased_onto:
         The current main SHA the branch was rebased onto.
     timeouts / enospc_retries / max_timeouts / max_enospc:

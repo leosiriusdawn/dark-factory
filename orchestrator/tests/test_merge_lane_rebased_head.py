@@ -15,6 +15,7 @@ from _merge_lane_fakes import lane_scene_config
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane.cas_cursor import CasCursor
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite
 from orchestrator.merge_lane.rebased_head import (
     is_gate_reanchor,
@@ -78,9 +79,10 @@ def _speculative_item(config: OrchestratorConfig, task_id: str, commit: str) -> 
     )
 
 
-def _candidate(item: RealMergeItem, sha: str) -> LandingCandidate:
+def _candidate(item: RealMergeItem, sha: str, *, spent: int = 0) -> LandingCandidate:
     return LandingCandidate(
-        item=item, sha=sha, merge_wt=item.merge_wt, spec_warm=True,
+        item=item, cursor=CasCursor.start(sha, verified_on=item.base_sha, spent=spent),
+        merge_wt=item.merge_wt, spec_warm=True,
         warm_results={}, verified_commit=item.merge_result.merge_commit or '',
     )
 
@@ -145,6 +147,18 @@ class TestRebasedHeadItem:
         )
 
         assert head.gate_rebase_of == 'sha-a-skip-cleared'
+
+    async def test_the_head_resumes_the_retries_its_landing_spent(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        item = _speculative_item(config, 'a', 'sha-a')
+
+        head = rebased_head_item(
+            _candidate(item, 'sha-a', spent=3),
+            rebased_sha=_REBASED, rebased_onto=_ONTO, merge_wt=_NEW_WT, cap_permit=None,
+        )
+
+        assert (head.cas_retries, item.cas_retries) == (3, 0)
 
     async def test_the_candidate_item_is_left_untouched(
         self, config: OrchestratorConfig,

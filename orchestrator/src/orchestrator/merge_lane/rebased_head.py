@@ -39,6 +39,8 @@ def rebased_head_item(
 
     ``dataclasses.replace`` keeps every field not named here, the request, the
     merged branch tip and the start clock among them, so none is silently dropped.
+    The retries the candidate's cursor spent travel on as ``cas_retries``, so the
+    re-dispatched head resumes the request's one CAS budget.
     """
     item = candidate.item
     return dataclasses.replace(
@@ -52,7 +54,8 @@ def rebased_head_item(
         permit=None,
         cap_permit=cap_permit,
         remerge_base=None,
-        gate_rebase_of=candidate.sha,
+        gate_rebase_of=candidate.cursor.sha,
+        cas_retries=candidate.cursor.spent,
     )
 
 

@@ -3291,7 +3291,7 @@ class TestSpeculativeMergeWorker:
         abandoned (cancelled) the request there is no workflow coroutine left
         to own that halt.  stash_failed must therefore join
         unmerged_state/pop_conflict_no_advance in the abandoned "skip the halt"
-        early-out — which pops cas/gate retries and returns WITHOUT calling
+        early-out — which returns WITHOUT calling
         _map_advance_failure — otherwise _map_advance_failure would engage an
         ownerless (orphan) halt that requires force_unhalt to clear.
 
@@ -3307,9 +3307,6 @@ class TestSpeculativeMergeWorker:
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
-        # Pre-seed retry counters so we can assert the early-out pops them.
-        worker._cas_retries['stashf-ab-1'] = 2
-        worker._gate_retries['stashf-ab-1'] = 1
         worker_task = asyncio.create_task(worker.run())
 
         advance_event = asyncio.Event()
@@ -3375,9 +3372,6 @@ class TestSpeculativeMergeWorker:
             '_map_advance_failure must NOT run on the abandoned halt-result '
             'early-out (it would engage the orphan halt)'
         )
-        # cas/gate retries popped, mirroring unmerged_state abandoned handling.
-        assert 'stashf-ab-1' not in worker._cas_retries
-        assert 'stashf-ab-1' not in worker._gate_retries
         # Abandoned request's future is dropped, never resolved.
         assert not req.result.done()
 
@@ -6459,6 +6453,7 @@ class TestSpeculativeGateReverifyConsumesAdvanceOutcome:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
         worker_task = asyncio.create_task(worker.run())
+        verified_base = await git_ops.get_main_sha()
 
         REBASED_SHA = 'ab' * 20
         REBASED_FROM = 'ba' * 20
@@ -6510,14 +6505,16 @@ class TestSpeculativeGateReverifyConsumesAdvanceOutcome:
             f'expected the deliberate not_descendant failure, not a swallowed '
             f'AssertionError; got reason={outcome.reason!r}'
         )
+        assert advance_calls[0][1]['expected_main'] == verified_base
         assert captured_reverify_kwargs == {
-            'rebased_from': REBASED_FROM,
+            'rebased_from': verified_base,
             'rebased_onto': REBASED_ONTO,
             'merge_sha': REBASED_SHA,
         }, (
             f'_reverify_rebased_tree must be called with the AdvanceOutcome '
-            f'fields, not the (unset) getattr side channel; got '
-            f'{captured_reverify_kwargs!r}'
+            f'rebased fields, measured from the verified base rather than '
+            f'advance_main\'s rebased_from echo ({REBASED_FROM!r}, task 6232); '
+            f'got {captured_reverify_kwargs!r}'
         )
         assert len(advance_calls) == 2, (
             f'advance_main must be retried after the gate clears; got '

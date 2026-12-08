@@ -778,7 +778,7 @@ class TestDispatchedRebasedHeadGateAttempts:
                 scene.end_lockstep()
 
             assert outcome_a.status == 'blocked', outcome_a
-            assert 'Gate retry limit exhausted' in (outcome_a.reason or ''), outcome_a
+            assert 'CAS retry limit exhausted' in (outcome_a.reason or ''), outcome_a
             assert scene.verified.count('cap-a') == cap + 1, scene.verified
             assert [row['attempt'] for row in _gate_retries(store, 'cap-a')] == list(
                 range(1, cap + 1),

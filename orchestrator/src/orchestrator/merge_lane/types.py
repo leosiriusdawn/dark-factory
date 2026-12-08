@@ -29,6 +29,7 @@ from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 from orchestrator.branch_stack import PreStackTip
 from orchestrator.critical_gate import critical_filing_gate
 from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
@@ -1477,6 +1478,9 @@ class RealMergeItem:
     # The commit a gate-rebased head supersedes, set only by
     # rebased_head.py::rebased_head_item (plans/merge-lane-policy-prd.md D3).
     gate_rebase_of: str | None = None
+    # The CAS retries a gate-rebased head spent before it was re-dispatched, set
+    # only by rebased_head.py::rebased_head_item, so one budget spans the request.
+    cas_retries: int = 0
 
 
 @dataclass
@@ -2026,8 +2030,10 @@ class VerifyBaseDivergence:
 class LandingCandidate:
     """A verified tree the finalize CAS loop is landing on main (task 6155).
 
-    ``item.base_sha`` is the main the CAS expects, ``sha`` the tree it moves
-    main onto, and ``verified_commit`` the merge commit whose verify passed.
+    ``cursor`` is where the landing stands in its CAS loop
+    (``cas_cursor.py::CasCursor``): the commit it moves main onto, the main
+    the CAS expects, which ``item.base_sha`` always equals, and the retries
+    it has spent.  ``verified_commit`` is the merge commit whose verify passed.
     ``merge_wt`` and ``spec_warm`` travel together, as ``_release_or_cleanup``
     needs both. ``docs_superseded`` holds the pre-rebase commits this
     candidate superseded through ``GateClearance.docs_delta`` gate clearances
@@ -2043,7 +2049,7 @@ class LandingCandidate:
     """
 
     item: RealMergeItem
-    sha: str
+    cursor: CasCursor
     merge_wt: Path
     spec_warm: bool
     warm_results: Mapping[str, str]
@@ -2053,15 +2059,34 @@ class LandingCandidate:
     chain_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
 
+    def __post_init__(self) -> None:
+        if self.item.base_sha != self.cursor.expected_main:
+            raise ValueError(
+                f'a landing candidate expects main at {self.cursor.expected_main!r} '
+                f'but its item is based on {self.item.base_sha!r}'
+            )
+
     @property
     def built_commit(self) -> str | None:
         return self.verified_commit if self.own_verify_passed else None
 
     def reanchored(
-        self, item: RealMergeItem, sha: str, *, docs_superseded: tuple[str, ...],
+        self, cursor: CasCursor, *, docs_superseded: tuple[str, ...],
     ) -> LandingCandidate:
-        """The same verified tree, landing *sha* as the rebuilt *item*, having superseded *docs_superseded*."""
-        return dataclasses.replace(self, item=item, sha=sha, docs_superseded=docs_superseded)
+        """The same verified tree at *cursor*, having superseded *docs_superseded*.
+
+        An item whose base moved is rebuilt on the main *cursor* expects.  The
+        rebuild copies every field but ``remerge_base`` (task 1990's I3): the
+        anchor ``_remerge`` recorded describes the old base, and left set on a
+        fell-to-main anchor it would keep the §5.3 carve-out on a base it never
+        justified.
+        """
+        item = self.item
+        if item.base_sha != cursor.expected_main:
+            item = dataclasses.replace(item, base_sha=cursor.expected_main, remerge_base=None)
+        return dataclasses.replace(
+            self, item=item, cursor=cursor, docs_superseded=docs_superseded,
+        )
 
 
 @dataclass(frozen=True)
@@ -2082,6 +2107,12 @@ class PendingGate:
     rebased_sha: str
     rebased_onto: str
     started_at: float | None = None
+
+    @property
+    def tip(self) -> RebasedTip:
+        """The rebased tip as the advance that rebased it reported it: from the
+        main the parked candidate's CAS expected, onto ``rebased_onto``."""
+        return RebasedTip(self.rebased_sha, self.candidate.cursor.expected_main, self.rebased_onto)
 
 
 class LeaseActivity(StrEnum):

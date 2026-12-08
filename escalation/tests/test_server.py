@@ -5625,16 +5625,18 @@ class TestGetMergeQueue:
             f'reverify, got: {captured_snapshot_reverify}'
         )
 
-        # The SHAs forwarded to the reverify gate must come from the
-        # AdvanceOutcome return value — the stub has no getattr side channel.
+        # The rebased SHAs forwarded to the reverify gate come from the
+        # AdvanceOutcome return value — the stub has no getattr side channel —
+        # and the delta is measured from the verified base (the item's
+        # base_sha), never from advance_main's rebased_from echo (task 6232).
         assert captured_reverify_kwargs == {
-            'rebased_from': REBASED_FROM,
+            'rebased_from': 'base0sha',
             'rebased_onto': REBASED_ONTO,
             'merge_sha': REBASED_SHA,
         }, (
             f'_reverify_rebased_tree must be called with the AdvanceOutcome '
-            f'fields, not the (unset) getattr side channel; got '
-            f'{captured_reverify_kwargs!r}'
+            f'rebased fields from the verified base, not the echo '
+            f'{REBASED_FROM!r}; got {captured_reverify_kwargs!r}'
         )
 
         # advance_main must have been called twice
