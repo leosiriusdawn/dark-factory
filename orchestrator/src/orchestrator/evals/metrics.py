@@ -129,6 +129,17 @@ class ReviewRoundRecord(TypedDict):
     suggestions: int
 
 
+class ProviderRefusalRecord(TypedDict):
+    """The persisted, JSON-safe form of one candidate-role invocation the provider refused."""
+
+    role: str
+    status: int
+    message: str
+
+
+REFUSAL_MESSAGE_CHARS = 2000
+
+
 class RoleUsage(TypedDict):
     """The persisted, JSON-safe usage of one workflow role, or of several roles summed."""
 
@@ -397,6 +408,9 @@ class EvalMetrics:
     # The sum of role_usage over the roles whose spend is the candidate's
     # (candidate_usage); None exactly when role_usage is.
     candidate_usage: RoleUsage | None = None
+    # The candidate roles' refusals that carried an HTTP status (candidate_refusals);
+    # None means not recorded (a cell before task 7994, or an unreadable failure record).
+    candidate_refusals: list[ProviderRefusalRecord] | None = None
 
     # Live shadow eval (plans/live-shadow-eval-prd.md C1/C4): the shadow_cells row
     # is the record's home and this is its pointer. None on every non-shadow cell
@@ -557,6 +571,27 @@ def workflow_taint_stamps(failures: tuple[FailedInvocation, ...]) -> TaintStamps
         raise TypeError(f'not a tuple of failed invocations: {failures!r}')
     records = workflow_invocation_errors(failures)
     return TaintStamps(invocation_errors=records or None, cap_tainted=bool(records))
+
+
+def candidate_refusals(
+    failures: tuple[FailedInvocation, ...], role: RoleUnderTest,
+) -> list[ProviderRefusalRecord]:
+    """In dispatch order, each of *failures* that a provider refused with an HTTP status
+    while running one of *role*'s candidate workflow roles.
+
+    Raises TypeError for anything that is not a tuple.
+    """
+    if not isinstance(failures, tuple):
+        raise TypeError(f'not a tuple of failed invocations: {failures!r}')
+    candidate_roles = CANDIDATE_WORKFLOW_ROLES[role]
+    return [
+        ProviderRefusalRecord(
+            role=f.role, status=f.result.api_error_status,
+            message=(f.result.output or '')[:REFUSAL_MESSAGE_CHARS],
+        )
+        for f in failures
+        if f.role in candidate_roles and f.result.api_error_status is not None
+    ]
 
 
 def _parse_terminal_stamp(value: object) -> datetime | None:
