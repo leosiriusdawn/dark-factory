@@ -695,8 +695,8 @@ def _summarise_ticket_row(row: dict) -> dict:
     Pulls a candidate title out of the stored ``candidate_json`` blob
     (kwargs.title / kwargs.prompt fallback chain mirrors the path-guard
     rejection helper in :mod:`task_interceptor`). Drops ``result_json`` —
-    the full payload is large and verbose; callers can use ``get_ticket``
-    when they want the raw row.
+    the full payload is large and verbose; the ``get_ticket`` tool returns
+    the raw row, ``candidate_json`` included.
     """
     title = '<unknown>'
     candidate_json = row.get('candidate_json')
@@ -10620,6 +10620,7 @@ def create_mcp_server(
 
         Returns each ticket with extracted candidate_title for at-a-glance
         triage. ``result_json`` is omitted (verbose; not useful here).
+        ``get_ticket`` returns one ticket's full row, ``candidate_json`` included.
 
         Note on ``expires_at``: this field is a non-load-bearing advisory
         far-future placeholder (now + 365 days at submit time). The retired
@@ -10665,6 +10666,38 @@ def create_mcp_server(
         rows = result.pop('rows', [])
         result['tickets'] = [_summarise_ticket_row(r) for r in rows]
         return result
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def get_ticket(ticket_id: str) -> dict[str, Any]:
+        """Read one submit_task ticket's full row by its ticket id.
+
+        A pure read, window-free and project-agnostic, unlike ``list_tickets``:
+        the row names its own ``project_id``. The row is durable, so a ticket a
+        restart marked ``failed``/``server_restart`` still carries its whole
+        submitted payload in ``candidate_json`` (stored JSON text).
+
+        Answers:
+        - the row verbatim, every tickets column;
+        - ``{'error': 'not_found', 'ticket_id': ...}`` when no such ticket exists;
+        - ``{'error', 'error_type'}`` for a malformed id (``ValidationError``)
+          or an unwired ticket store (``TicketStoreNotConfiguredError``), so
+          misconfiguration never reads as absence.
+
+        The caller rule is ``skills/_shared/ticket-failure-handling.md``.
+
+        Args:
+            ticket_id: The ``tkt_…`` ticket identifier returned by ``submit_task``.
+        """
+        if not is_ticket_id(ticket_id):
+            return {
+                'error': f'ticket_id must start with tkt_ (got {ticket_id!r})',
+                'error_type': 'ValidationError',
+            }
+        row = await task_interceptor.get_ticket_row(ticket_id)
+        if row is None:
+            return {'error': 'not_found', 'ticket_id': ticket_id}
+        return row
 
     async def _search_tasks_reply(
         project_root: str,
