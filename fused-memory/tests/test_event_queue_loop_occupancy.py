@@ -75,6 +75,31 @@ async def test_enqueue_leaves_the_loop_free_while_its_journal_write_waits(tmp_pa
         await q.close()
 
 
+@pytest.mark.asyncio
+async def test_a_cancelled_enqueue_still_queues_its_journaled_event(tmp_path):
+    """A caller cancelled while its append waits still gets its event onto the
+    in-memory queue once the row commits, rather than leaving it only in the
+    journal until the next restart's recover()."""
+    ej = tmp_path / 'ej.db'
+    q = EventQueue(AsyncMock(), dead_letter_path=tmp_path / 'dl.jsonl', journal_path=ej)
+    e1, e2 = make_event(), make_event()
+    try:
+        with held_journal_write_lock(ej):
+            pending = asyncio.ensure_future(q.enqueue(e1))
+            assert await heartbeat(3) == 3
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+        assert await q.enqueue(e2) is True
+        assert await heartbeat(2) == 2
+
+        assert q.stats()['queue_depth'] == 2
+        assert set(await journaled_events(ej)) == {e1.id, e2.id}
+    finally:
+        await q.close()
+
+
 # ── No journal operation on the loop thread (INV-8 census) ─────────────────
 
 
