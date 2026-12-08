@@ -401,9 +401,9 @@ class TestInvokeRedirectsToolCaches:
     async def test_unsandboxed_role_gets_no_redirect(self, tmp_path, monkeypatch):
         assert not ARCHITECT.sandboxed
 
-        env, _ = await _env_overrides_seen(tmp_path, monkeypatch, ARCHITECT)
+        env, write_set = await _env_overrides_seen(tmp_path, monkeypatch, ARCHITECT)
 
-        assert env is None or 'npm_config_cache' not in env
+        assert set(sandbox_tool_env(write_set)).isdisjoint(env or {})
 
     async def test_project_role_env_override_wins_without_infra_warning(
         self, tmp_path, monkeypatch, caplog,

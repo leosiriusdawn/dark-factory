@@ -73,9 +73,21 @@ resolve through the same shared function and refuse with
   `orchestrator/src/orchestrator/agents/write_set.py::sandbox_tool_env`
   redirects each pure-cache env var under the dispatch's task root,
   `.task-meta/task-<id>/` (contract row 2b), for every sandboxed invocation. A
-  pure-cache var relocates nothing but re-fetchable cache content, so the
-  redirect changes cost, never what a tool reads or builds. It is the base
-  layer of the agent env: `env_overrides` and `role_env_overrides` override it.
+  pure-cache var relocates only content the tool re-fetches or re-derives on a
+  miss, so the redirect changes cost, never what a tool builds. One visible
+  effect: an `npx <pkg>` with no local install resolves the registry's current
+  version into the fresh cache rather than whatever `~/.npm/_npx` held. It is
+  the base layer of the agent env: `env_overrides` and `role_env_overrides`
+  override it, and nothing else does. Being an env var, it also outranks every
+  npmrc file, because npm reads `npm_config_*` before any npmrc. A project
+  whose `.npmrc` sets `cache=` keeps that cache for its sandboxed roles only by
+  also setting `npm_config_cache` in `role_env_overrides` for them.
+  pump-web-ui is the one fleet project that does so today (root `.npmrc`
+  `cache=/tmp/npm-cache-pump-web-ui`, measured 2026-12-08); its paired task
+  adds the `role_env_overrides` entry. Until that lands, its sandboxed roles'
+  ad-hoc npm calls use the per-task cache, about 100M cold per task; its
+  declared commands keep their inline `npm_config_cache=` prefixes and are
+  unaffected.
   Today it covers `npm_config_cache`, at `<task root>/npm-cache`. The cache is
   cold once per task and warm across that task's re-dispatches.
   `orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc` reclaims it
