@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 def reviewer_config_fingerprint(
     config: OrchestratorConfig, task_metadata: Mapping[str, Any] | None, *, task_id: str,
 ) -> str | None:
-    """Short sha256 digest of the configured identity of the reviewers that would run.
+    """Short sha256 digest of the reviewer roster and each reviewer's configured model,
+    effort and turn cap.
 
     Hashes the roster (``reviewers_for`` the configured generation) and, per reviewer
     role, its configured model, effort and turn cap (read at the ``_config_key``
@@ -31,7 +32,8 @@ def reviewer_config_fingerprint(
     Excludes per-dispatch inputs: dispatch count, routing tier, plan shape,
     spend / ceilings, and ``routing.rules`` outputs (rules match on those inputs,
     and none targets a reviewer role). Folding them in would churn the digest
-    every dispatch and defeat the cross-dispatch verdict cache.
+    every dispatch and defeat the cross-dispatch verdict cache. Each reviewer's
+    harness backend (``config.backends``) is not hashed either.
 
     ``None`` means "cannot confirm identity", which forces a review; the warning
     names *task_id*, which is not hashed.
