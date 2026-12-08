@@ -49,6 +49,12 @@ the summariser itself faulted.  ``write_ops`` is the table this same task adds a
 prune for because it reached 16 GB, so an unbounded caller-supplied string has
 no business in it.
 
+TASK SEARCH.  This module is also the home of the ``search_tasks`` row shape
+(plans/fused-recall-relations-and-routes-prd.md C4): ``task_search_params`` builds
+its ``params`` and ``summarize_task_search`` its ``result_summary``.  It reuses
+the query bound and the result cap above, and is total over any reply, so a
+malformed reply never turns a working task search into an error.
+
 SEAM NOTE (PRD §8).  When task 3127's triage acknowledgement lands, its
 ``routed`` / ``canonical_id`` fields join this dict — PRODUCED there, only
 LOGGED here.  Do not implement them in this module.
@@ -60,6 +66,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 SEARCH_TELEMETRY_SCHEMA_VERSION = 1
+TASK_SEARCH_TELEMETRY_SCHEMA_VERSION = 1
 
 # CHARACTERS, not tokens — see the module docstring.  Emitted as a key so a
 # reader never has to infer it.
@@ -261,4 +268,51 @@ def summarize_search_results(
         'results_logged': len(kept),
         'results_truncated': len(kept) < len(items),
         **_degradation(failed_stores),
+    }
+
+
+def task_search_params(
+    *,
+    query: str | None,
+    similar_to: str | int | None,
+    limit: int,
+    score_threshold: float,
+    caller_agent_id: str | None,
+    caller_task_id: str | None,
+) -> dict[str, Any]:
+    """The ``params`` of a search_tasks journal row; the caller ids only when supplied."""
+    if similar_to is not None:
+        params: dict[str, Any] = {'mode': 'similar_to', 'similar_to': str(similar_to)}
+    else:
+        params = {'mode': 'query', **summarize_search_query('' if query is None else query)}
+    params |= {'limit': limit, 'score_threshold': score_threshold}
+    if caller_agent_id is not None:
+        params['caller_agent_id'] = caller_agent_id
+    if caller_task_id is not None:
+        params['caller_task_id'] = caller_task_id
+    return params
+
+
+def summarize_task_search(reply: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``result_summary`` of a search_tasks journal row; never raises.
+
+    ``count`` is the reply's hit count. Hits past SEARCH_TELEMETRY_MAX_RESULTS
+    are dropped (``results_truncated``) and a hit that is not a dict is
+    skipped, so ``results_logged`` can fall short of ``count`` either way.
+    """
+    hits = reply.get('results')
+    items = hits if isinstance(hits, list) else []
+    kept = [
+        {'task_id': hit.get('task_id'), 'score': hit.get('score'), 'status': hit.get('status')}
+        for hit in items[:SEARCH_TELEMETRY_MAX_RESULTS]
+        if isinstance(hit, Mapping)
+    ]
+    return {
+        'schema_version': TASK_SEARCH_TELEMETRY_SCHEMA_VERSION,
+        'count': len(items),
+        'results': kept,
+        'results_logged': len(kept),
+        'results_truncated': len(items) > SEARCH_TELEMETRY_MAX_RESULTS,
+        'error_type': reply.get('error_type'),
+        'degraded': reply.get('degraded') is True,
     }

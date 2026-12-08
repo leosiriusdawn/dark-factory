@@ -37,8 +37,10 @@ COUNT_READ_SQL = (
 )
 
 # Consumers of per-row search detail: leaf eta/theta (WriteJournalConfig.search_retention_days),
-# scripts/harvest_production_queries.py, and WriteJournal.get_ops_by_causation.
-READ_OPERATIONS_KEPT_PER_ROW = frozenset({'search'})
+# scripts/harvest_production_queries.py, and WriteJournal.get_ops_by_causation. search_tasks
+# rows are read by leaf pi and gate theta of plans/fused-recall-relations-and-routes-prd.md C4;
+# the readers above filter on operation = 'search' exactly, so these rows do not reach them.
+READ_OPERATIONS_KEPT_PER_ROW = frozenset({'search', 'search_tasks'})
 
 
 def keeps_read_row(*, operation: str | None, success: bool) -> bool:
