@@ -3,6 +3,7 @@ TaskCurator.search_corpus."""
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,9 +20,12 @@ from _curator_helpers import (
     keyed_embedder,
     make_config,
 )
+from _out_of_band_task_writes import write_task_out_of_band
 from mcp.server.fastmcp import FastMCP
 from qdrant_client import AsyncQdrantClient
 
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import CorpusSearchError, NoStoredVectorError, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -276,6 +280,109 @@ class TestSearchCorpusNearTask:
                 await curator.search_corpus_near_task('1', 'p', limit=10, score_threshold=0.0)
         finally:
             await curator.close()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Interceptor layer: TaskInterceptor.similar_tasks over a real task store
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class SimilarStack:
+    interceptor: TaskInterceptor
+    backend: SqliteTaskBackend
+    curator: TaskCurator | None
+    root: str
+
+    async def file(self, title: str, *, metadata: dict[str, Any] | None = None) -> str:
+        added = await self.backend.add_task(
+            project_root=self.root, title=title,
+            metadata=None if metadata is None else json.dumps(metadata),
+        )
+        task_id = added['id']
+        if self.curator is not None:
+            await self.curator.record_task(task_id, CandidateTask(title=title), resolve_project_id(self.root))
+        return task_id
+
+
+@asynccontextmanager
+async def _similar_stack(tmp_path: Path, curator: TaskCurator | None) -> AsyncIterator[SimilarStack]:
+    """A TaskInterceptor over a real SqliteTaskBackend; the curator is on iff *curator* is given."""
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
+    await backend.start()
+    buffer = EventBuffer(db_path=tmp_path / 'eb.db', buffer_size_threshold=100)
+    await buffer.initialize()
+    config = make_config()
+    config.taskmaster = None
+    config.curator.enabled = curator is not None
+    interceptor = TaskInterceptor(backend, AsyncMock(), buffer, config=config, curator=curator)
+    try:
+        yield SimilarStack(interceptor, backend, curator, str(tmp_path / 'proj'))
+    finally:
+        await interceptor.close()
+        if curator is not None:
+            await curator.close()
+        await buffer.close()
+        await backend.close()
+
+
+class TestSimilarTasks:
+    @pytest.mark.asyncio
+    async def test_neighbours_leave_out_the_task_and_everything_spawned_from_it(self, tmp_path):
+        curator = in_memory_corpus_curator(keyed_embedder({'kwShared': [1.0]}))
+        async with _similar_stack(tmp_path, curator) as stack:
+            origin = await stack.file('origin kwShared')
+            child_str = await stack.file('child one kwShared', metadata={'spawned_from': origin})
+            child_int = await stack.file('child two kwShared', metadata={'spawned_from': int(origin)})
+            open_task = await stack.file('unrelated open kwShared')
+            done_task = await stack.file('unrelated done kwShared')
+            write_task_out_of_band(stack.root, done_task, status='done')
+
+            reply = await stack.interceptor.similar_tasks(stack.root, origin)
+
+        assert list(reply) == ['results']
+        statuses = {hit['task_id']: hit['status'] for hit in reply['results']}
+        assert statuses == {open_task: 'pending', done_task: 'done'}
+        assert not {origin, child_str, child_int} & set(statuses)
+
+    @pytest.mark.asyncio
+    async def test_a_task_with_no_stored_vector_answers_no_stored_vector(self, tmp_path):
+        curator = in_memory_corpus_curator(keyed_embedder({'kwShared': [1.0]}))
+        async with _similar_stack(tmp_path, curator) as stack:
+            await stack.file('filed kwShared')
+            reply = await stack.interceptor.similar_tasks(stack.root, '999')
+
+        assert set(reply) == {'error', 'error_type', 'task_id'}
+        assert reply['error_type'] == 'NoStoredVector'
+        assert reply['task_id'] == '999'
+        assert '999' in reply['error']
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_corpus_answers_degraded_as_search_tasks_does(self, tmp_path):
+        config = make_config()
+        config.mem0.qdrant_url = 'http://127.0.0.1:9'
+        curator = TaskCurator(
+            config=config, taskmaster=None, embedder=exhaustible_embedder(), qdrant_client=None,
+        )
+        async with _similar_stack(tmp_path, curator) as stack:
+            similar = await stack.interceptor.similar_tasks(stack.root, '1')
+            searched = await stack.interceptor.search_tasks(stack.root, 'anything')
+
+        assert set(similar) == set(searched) == {
+            'results', 'degraded', 'error', 'error_type', 'billing_exhausted',
+        }
+        assert similar['results'] == []
+        assert similar['degraded'] is True
+        assert similar['error_type'] == searched['error_type']
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_curator_answers_as_search_tasks_does(self, tmp_path):
+        async with _similar_stack(tmp_path, None) as stack:
+            similar = await stack.interceptor.similar_tasks(stack.root, '1')
+            searched = await stack.interceptor.search_tasks(stack.root, 'anything')
+
+        assert similar == searched
+        assert similar['error_type'] == 'ConfigurationError'
 
 
 # ──────────────────────────────────────────────────────────────────────────────
