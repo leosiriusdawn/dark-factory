@@ -4642,8 +4642,9 @@ def _with_reason(lease: HostLease | None, reason: RunnerReason) -> HostLease | N
 
 @dataclass(eq=False)
 class _SlotClaim:
-    """A claimant parked in :meth:`HostAllocator.acquire_local_when_free`."""
+    """A claimant parked for *host*'s next free slot; *local_factory* builds a local lease's runner."""
 
+    host: str
     local_factory: Any
     lease: asyncio.Future[HostLease]
 
@@ -4656,7 +4657,9 @@ class HostAllocator:
     intentionally leaseless and is NEVER routed through this allocator — it
     never calls ``acquire_local``/``acquire_remote``, so its classification
     work never occupies a slot here and a host's occupancy in this allocator
-    never reflects a main-health probe running.
+    never reflects a main-health probe running.  The drift check's env probes
+    are leaseless the same way: :meth:`unleased_remote` names their remote
+    without touching its slot (task 11001).
 
     Selection policy: chosen by ``OrchestratorConfig.verify_host_policy`` and
     supplied to :meth:`acquire` per call (task 5097 / PRD task C′).
@@ -4807,7 +4810,26 @@ class HostAllocator:
         lease = _with_reason(self.acquire_local(local_factory), RunnerReason.LOCAL_ONLY_RULE)
         if lease is not None:
             return lease
-        claim = _SlotClaim(local_factory, asyncio.get_running_loop().create_future())
+        return await self._handed_over_when_free(self._local_name, local_factory)
+
+    async def acquire_remote_when_free(self, name: str) -> HostLease:
+        """Acquire remote *name*'s slot, waiting for it to be released when it is held.
+
+        The remote counterpart of :meth:`acquire_local_when_free`, for work that
+        must run on that one host (task 11001's drift leg).  A slot released,
+        re-admitted or un-quarantined is handed to the longest-waiting claimant
+        for that host before any :meth:`acquire` can take it; a quarantined
+        slot is never handed over.  Cancelling the wait withdraws the claim.
+        """
+        if name not in self._remote_runners:
+            raise ValueError(f'acquire_remote_when_free: {name!r} is not a remote host of this allocator')
+        lease = self.acquire_remote(name=name)
+        if lease is not None:
+            return lease
+        return await self._handed_over_when_free(name, None)
+
+    async def _handed_over_when_free(self, host: str, local_factory: Any) -> HostLease:
+        claim = _SlotClaim(host, local_factory, asyncio.get_running_loop().create_future())
         self._claimants.append(claim)
         try:
             return await claim.lease
@@ -4824,21 +4846,30 @@ class HostAllocator:
                 self._free(lease.name)
 
     def _offer(self, name: str) -> None:
-        """Hand slot *name*, when it is the free local slot, to the longest-waiting live claimant."""
-        while name == self._local_name and self._claimants and self._is_acquirable(name):
-            claim = self._claimants.popleft()
+        """Hand slot *name*, while acquirable, to the longest-waiting live claimant for that host."""
+        while name in self._slots and self._is_acquirable(name):
+            claim = next((waiting for waiting in self._claimants if waiting.host == name), None)
+            if claim is None:
+                return
+            self._claimants.remove(claim)
             if claim.lease.done():
                 continue
             try:
-                lease = HostLease(
-                    name=name, runner=claim.local_factory(), is_local=True, reason=RunnerReason.LOCAL_ONLY_RULE,
-                )
+                lease = self._claimed_lease(claim)
             except Exception as exc:
                 claim.lease.set_exception(exc)
                 continue
             self._slots[name] = _SLOT_BUSY
             self._handed_over[name] = lease
             claim.lease.set_result(lease)
+
+    def _claimed_lease(self, claim: _SlotClaim) -> HostLease:
+        if claim.host == self._local_name:
+            return HostLease(
+                name=claim.host, runner=claim.local_factory(), is_local=True,
+                reason=RunnerReason.LOCAL_ONLY_RULE,
+            )
+        return HostLease(name=claim.host, runner=self._remote_runners[claim.host], is_local=False)
 
     def _admits(self, lease: HostLease) -> bool:
         """False for a superseded lease on a slot since handed to a claimant.
@@ -4904,9 +4935,11 @@ class HostAllocator:
         host eligible for :meth:`acquire_remote` again — no restart required.
 
         Clearing a name that is not in the quarantine (including names that
-        were never quarantined) is a safe no-op.
+        were never quarantined) is a safe no-op.  A FREE slot it makes
+        acquirable goes to a waiting claimant first (task 11001).
         """
         self._quarantine.discard(name)
+        self._offer(name)
 
     def readmit(self, name: str, *, expect_epoch: int | None = None) -> bool:
         """Fully re-engage host *name* in the pool: un-quarantine AND un-PARK.
@@ -5099,6 +5132,19 @@ class HostAllocator:
         logger.info('HostAllocator: host %r slot un-PARKED (source=%s)', name, source)
         self._free(name)
         return True
+
+    def unleased_remote(self) -> Any | None:
+        """The first non-quarantined remote runner, leasing nothing; None when there is none.
+
+        For leaseless work against a remote's environment (the drift check's
+        env probes, task 11001), like the main-health probe in the class
+        docstring: slot state is neither read nor changed, so a busy remote is
+        still named and stays with its holder.
+        """
+        return next(
+            (runner for name, runner in self._remote_runners.items() if name not in self._quarantine),
+            None,
+        )
 
     def remote_runner(self, name: str) -> Any | None:
         """Return the runner object declared for remote host *name*, else None.
