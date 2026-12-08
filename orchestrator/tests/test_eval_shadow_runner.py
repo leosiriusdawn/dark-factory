@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
+import logging
 import math
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,6 +23,7 @@ from _workflow_helpers import PLAN, AgentStub
 from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 from shared.usage_gate import UsageGate
 
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
 from orchestrator.evals.configs import EvalConfig
@@ -40,6 +44,8 @@ pytestmark = pytest.mark.medium
 _GATES = {'test': 'true', 'lint': 'true', 'typecheck': 'true'}
 _CANDIDATE = EvalConfig('probe', 'claude', 'sonnet', 'high')
 _OTHER_CANDIDATE = EvalConfig('other-probe', 'claude', 'haiku', 'high')
+_MIMO = EvalConfig('mimo-arm', 'claude', 'mimo-v2.6-pro', 'high')
+_GLM = EvalConfig('glm-arm', 'claude', 'glm-5.3', 'high')
 _TASK = {'id': '4242', 'title': PLAN['title'], 'description': PLAN['analysis'], 'metadata': {}}
 _OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
 
@@ -54,6 +60,7 @@ def _production_plan() -> dict:
 
 def _cell(
     base_sha: str, *, shape: ShadowShape = ShadowShape.IMPLEMENTER, candidate: EvalConfig = _CANDIDATE,
+    cost_basis: CostBasis = CostBasis.METERED,
 ) -> ShadowCell:
     return ShadowCell(
         cell_id=uuid4().hex,
@@ -65,7 +72,7 @@ def _cell(
         stratum=('df', 'small', 'feature'),
         base_sha=base_sha,
         state=ShadowCellState.OPENED,
-        cost_basis=CostBasis.METERED,
+        cost_basis=cost_basis,
         configured_model=candidate.model,
         opened_at=_OPENED_AT,
         settle_deadline=_OPENED_AT + timedelta(hours=48),
@@ -88,20 +95,25 @@ class _Rig:
         self.plans: dict[str, dict | None] = {'4242': _production_plan()}
         self.gate: UsageGate | None = None
 
-    def runner(self) -> ImplementerShadowRunner:
+    def runner(
+        self, *, clock: Callable[[], datetime] | None = None, verify_commands: dict[str, str] | None = None,
+    ) -> ImplementerShadowRunner:
+        gates = verify_commands or _GATES
         return ImplementerShadowRunner(
             self.base,
             usage_gate=self.gate,
             production_plan=self.plans.get,
             results=self.results,
-            verify_commands=lambda _project: dict(_GATES),
+            verify_commands=lambda _project: dict(gates),
+            clock=clock,
         )
 
     def request(
         self, *, shape: ShadowShape = ShadowShape.IMPLEMENTER, candidate: EvalConfig = _CANDIDATE,
+        cost_basis: CostBasis = CostBasis.METERED,
     ) -> CellRequest:
         return CellRequest(
-            cell=_cell(self.base_sha, shape=shape, candidate=candidate),
+            cell=_cell(self.base_sha, shape=shape, candidate=candidate, cost_basis=cost_basis),
             task=dict(_TASK),
             candidate=candidate,
         )
@@ -312,3 +324,162 @@ async def test_a_real_cell_runs_the_frozen_production_plan_to_completion(
     assert json.loads(run.result_path.read_text())['outcome'] == 'done'
     await shadow.release(request, worktree)
     assert str(worktree) not in rig.worktrees()
+
+
+_SHADOW_RUNNER_LOGGER = 'orchestrator.evals.shadow_runner'
+_IMPLEMENTER_TOKENS = {'input_tokens': 1_000, 'cache_create_tokens': 200, 'cache_read_tokens': 5_000, 'output_tokens': 300}
+_IMPLEMENTER_CREDITS = 552_500
+_DEBUGGER_TOKENS = {'input_tokens': 100, 'cache_create_tokens': 0, 'cache_read_tokens': 1_000, 'output_tokens': 50}
+_DEBUGGER_CREDITS = 62_500
+_NON_CANDIDATE_TOKENS = {'input_tokens': 1_000_000, 'cache_create_tokens': 0, 'cache_read_tokens': 0, 'output_tokens': 1_000_000}
+_ROLE_TOKENS = {'implementer': _IMPLEMENTER_TOKENS, 'debugger': _DEBUGGER_TOKENS}
+
+
+def _candidate_usage(usage: TokenUsage) -> dict[str, Any]:
+    return {
+        'invocations': 1, 'turns': 1, 'cost_usd': 0.0, 'cost_source': 'price_table',
+        **dataclasses.asdict(usage),
+    }
+
+
+def _refusal(status: int) -> dict[str, Any]:
+    return {'role': 'implementer', 'status': status, 'message': f'API Error: {status} {{"error":{{"message":"uncaptured"}}}}'}
+
+
+def _clock(*instants: datetime) -> Callable[[], datetime]:
+    return iter(instants).__next__
+
+
+def _subscription(rig: _Rig, candidate: EvalConfig) -> CellRequest:
+    return rig.request(candidate=candidate, cost_basis=CostBasis.SUBSCRIPTION)
+
+
+async def _run(shadow: ImplementerShadowRunner, request: CellRequest):
+    worktree = await shadow.prepare(request)
+    return await shadow.run(request, worktree)
+
+
+@pytest.mark.asyncio
+async def test_a_real_mimo_cell_is_charged_for_its_implementer_and_debugger_tokens_only(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    agents = AgentStub()
+
+    async def with_tokens(*args: Any, **kwargs: Any):
+        result = await agents.invoke_agent(*args, **kwargs)
+        return dataclasses.replace(result, **_ROLE_TOKENS.get(agents.calls[-1], _NON_CANDIDATE_TOKENS))
+
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', with_tokens)
+    monkeypatch.setattr(
+        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
+    )
+    marker = tmp_path / 'failed-once'
+    fail_once = {**_GATES, 'test': f'test -e {marker} || {{ touch {marker}; exit 1; }}'}
+
+    run = await _run(rig.runner(verify_commands=fail_once), _subscription(rig, _MIMO))
+
+    assert {'debugger', 'judge'} <= set(agents.calls)
+    assert any(role.startswith('reviewer') for role in agents.calls)
+    n_impl, n_dbg = agents.calls.count('implementer'), agents.calls.count('debugger')
+    assert run.cost_credits == n_impl * _IMPLEMENTER_CREDITS + n_dbg * _DEBUGGER_CREDITS
+
+
+@pytest.mark.asyncio
+async def test_a_metered_cell_is_charged_no_credits(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    metrics = {'candidate_usage': _candidate_usage(TokenUsage(**_IMPLEMENTER_TOKENS))}
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', metrics))
+
+    run = await _run(rig.runner(), rig.request())
+
+    assert run.cost_credits == 0.0
+
+
+_ABSENT = object()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('candidate', 'cost_basis', 'outcome', 'refusals', 'end'), [
+    (_MIMO, CostBasis.SUBSCRIPTION, 'blocked', [_refusal(403)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, 'timeout', [_refusal(503)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, 'done', [_refusal(429)], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, runner.CAP_PATIENCE_SPENT_OUTCOME, [_refusal(429)], RunEnd.USAGE_CAP),
+    (_MIMO, CostBasis.SUBSCRIPTION, 'blocked', [], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, _ABSENT, RunEnd.PROVIDER_LIMIT),
+    (_GLM, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
+    (_CANDIDATE, CostBasis.METERED, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
+])
+async def test_a_refused_subscription_run_ends_by_its_plans_classifier(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+    candidate: EvalConfig, cost_basis: CostBasis, outcome: str, refusals: object, end: RunEnd,
+) -> None:
+    metrics: dict[str, Any] = {'candidate_usage': _candidate_usage(TokenUsage())}
+    if refusals is not _ABSENT:
+        metrics['candidate_refusals'] = refusals
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval(outcome, metrics))
+
+    run = await _run(rig.runner(), rig.request(candidate=candidate, cost_basis=cost_basis))
+
+    assert run.end is end
+
+
+def _shadow_runner_records(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == _SHADOW_RUNNER_LOGGER and r.levelno == level]
+
+
+@pytest.mark.asyncio
+async def test_a_credits_exhausted_end_logs_the_captured_refusal(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    refusal = _refusal(403)
+    metrics = {'candidate_usage': _candidate_usage(TokenUsage()), 'candidate_refusals': [refusal]}
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('blocked', metrics))
+    request = _subscription(rig, _MIMO)
+
+    run = await _run(rig.runner(), request)
+
+    [warning] = _shadow_runner_records(caplog, logging.WARNING)
+    assert request.cell.cell_id in warning
+    assert '403' in warning
+    assert refusal['message'] in warning
+    assert str(run.result_path) in warning
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_cell_without_candidate_usage_is_unmeasured(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', {}))
+    request = _subscription(rig, _MIMO)
+
+    run = await _run(rig.runner(), request)
+
+    assert run.cost_credits == 0.0
+    [warning] = _shadow_runner_records(caplog, logging.WARNING)
+    assert request.cell.cell_id in warning
+    assert 'unmeasured' in warning
+
+
+_GLM_USAGE = TokenUsage(input_tokens=1_000, cache_create_tokens=200, cache_read_tokens=5_000, output_tokens=300)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('started_at', 'ended_at', 'credits', 'coefficient'), [
+    (datetime(2026, 12, 7, 12, 0, tzinfo=UTC), datetime(2026, 12, 7, 12, 30, tzinfo=UTC), 1.199, '0.5'),
+    (datetime(2026, 12, 7, 7, 0, tzinfo=UTC), datetime(2026, 12, 7, 7, 30, tzinfo=UTC), 2.398, '1.0'),
+])
+async def test_the_runner_charges_at_its_own_clock(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    started_at: datetime, ended_at: datetime, credits: float, coefficient: str,
+) -> None:
+    caplog.set_level(logging.INFO, logger=_SHADOW_RUNNER_LOGGER)
+    metrics = {'candidate_usage': _candidate_usage(_GLM_USAGE)}
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', metrics))
+
+    run = await _run(rig.runner(clock=_clock(started_at, ended_at)), _subscription(rig, _GLM))
+
+    assert run.cost_credits == pytest.approx(credits)
+    [info] = _shadow_runner_records(caplog, logging.INFO)
+    assert f'coefficient {coefficient}' in info

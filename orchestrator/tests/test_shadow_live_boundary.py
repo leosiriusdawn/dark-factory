@@ -64,10 +64,13 @@ from test_merge_lane_intake_buffers import RecordingLifecycle
 from orchestrator import shadow_eval
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import SandboxConfig
 from orchestrator.evals.configs import (
     DEEPSEEK_AUTH_TOKEN_ENV,
     KIMI_AUTH_TOKEN_ENV,
+    MIMO_AUTH_TOKEN_ENV,
+    MIMO_BASE_URL_ENV,
     MINIMAX_AUTH_TOKEN_ENV,
 )
 from orchestrator.evals.shadow_invocation import build_shadow_orch_config
@@ -466,6 +469,76 @@ class TestRow7CapsWaitLikeProduction:
         assert sorted(cell.candidate for cell in cells) == sorted(ENDPOINT_CANDIDATES)
         assert {(cell.state, cell.reason) for cell in cells} == {
             (ShadowCellState.CAP_EXCLUDED, CellEndReason.PROVIDER_LIMIT.value),
+        }
+        assert wired.coordinator.storm_state().paused is False
+
+
+MIMO_CANDIDATES = ('mimo-v2.6-pro-endpoint', 'mimo-v2.6-flash-endpoint')
+MIMO_UNCAPTURED_403 = AgentResult(
+    success=False,
+    output='API Error: 403 {"error":{"message":"uncaptured"}}',
+    api_error_status=403,
+    cost_usd=0.0,
+    turns=0,
+    duration_ms=800,
+)
+IMPLEMENTER_PRO_CREDITS = 552_500
+DEBUGGER_PRO_CREDITS = 62_500
+CREDIT_TOKENS = {
+    'implementer': TokenUsage(input_tokens=1_000, cache_create_tokens=200, cache_read_tokens=5_000, output_tokens=300),
+    'debugger': TokenUsage(input_tokens=100, cache_create_tokens=0, cache_read_tokens=1_000, output_tokens=50),
+    'reviewer_comprehensive': TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000),
+    'judge': TokenUsage(input_tokens=1_000_000, output_tokens=1_000_000),
+}
+
+
+@pytest.fixture
+def mimo_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(MIMO_BASE_URL_ENV, 'https://token-plan-ams.xiaomimimo.com/anthropic')
+    monkeypatch.setenv(MIMO_AUTH_TOKEN_ENV, 'tp-rig')
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('mimo_plan')
+class TestSubscriptionCreditArms:
+    """A MiMo Token Plan cell is charged its candidate's own credits, and a refused plan brakes (task 7994)."""
+
+    async def test_a_mimo_cell_is_charged_its_implementer_and_debugger_credits(self, live):
+        live.usage_gate = two_account_gate()
+        live.agents.tokens_by_role = dict(CREDIT_TOKENS)
+        base = live.base_config(shadow_config('mimo-v2.6-pro-endpoint'))
+        baseline = await live.baseline(base)
+        wired = live.wire(base)
+
+        workflow, terminal = await wired.run()
+        await wired.coordinator.join()
+
+        assert report_of(workflow, terminal) == baseline
+        [cell] = wired.cells()
+        assert cell.state is ShadowCellState.AWAITING_REFERENCE
+        shadow = live.agents.shadow_invocations
+        assert shadow('reviewer_comprehensive') >= 1
+        assert shadow('judge') >= 1
+        assert cell.cost_credits == (
+            shadow('implementer') * IMPLEMENTER_PRO_CREDITS + shadow('debugger') * DEBUGGER_PRO_CREDITS
+        )
+
+    async def test_an_uncaptured_refusal_settles_every_mimo_cell_credits_exhausted(self, live):
+        live.usage_gate = two_account_gate()
+        live.agents.shadow_script = every_shadow_session(MIMO_UNCAPTURED_403)
+        base = live.base_config(shadow_config(*MIMO_CANDIDATES, failure_streak_pause=len(MIMO_CANDIDATES)))
+        baseline = await live.baseline(base)
+        wired = live.wire(base)
+
+        workflow, terminal = await wired.run()
+        await wired.coordinator.join()
+
+        assert report_of(workflow, terminal) == baseline
+        assert live.production_unchanged(wired)
+        cells = wired.cells()
+        assert sorted(cell.candidate for cell in cells) == sorted(MIMO_CANDIDATES)
+        assert {(cell.state, cell.reason) for cell in cells} == {
+            (ShadowCellState.CAP_EXCLUDED, CellEndReason.CREDITS_EXHAUSTED.value),
         }
         assert wired.coordinator.storm_state().paused is False
 
