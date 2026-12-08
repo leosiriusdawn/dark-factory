@@ -10,12 +10,12 @@ import asyncio
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
 from _graph_access_fake import FakeGraphAccess
+from _maintenance_stores_over import StoresDoubles, stores_over_doubles
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -23,9 +23,7 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 
-from fused_memory.maintenance._utils import MaintenanceStores
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'purge_knowlive_namespace.py'
@@ -69,21 +67,17 @@ def _mem0_double(members: list[dict], count: int | None = None) -> MagicMock:
     return mem0
 
 
-def _stores_over(graphiti, mem0, *, delete_side_effect=None) -> Any:
-    """One run's MaintenanceStores: *graphiti* and *mem0* beside a service
-    double with no backend attribute, whose ``delete_memory`` and
-    ``update_edge`` are the two service writes the purge makes, and a
-    WriteJournal double. Typed Any so the doubles' assert_* API type-checks."""
+def _purge_doubles(graphiti, mem0, *, delete_side_effect=None) -> StoresDoubles:
+    """One run's stores over *graphiti* and *mem0*, beside a service double
+    with no backend attribute whose ``delete_memory`` and ``update_edge`` are
+    the two service writes the purge makes."""
     service = MagicMock(spec=MemoryService)
     service.delete_memory = (
         AsyncMock(return_value=None) if delete_side_effect is None
         else AsyncMock(side_effect=delete_side_effect)
     )
     service.update_edge = AsyncMock(return_value=None)
-    return MaintenanceStores(
-        config=MagicMock(), service=service, graphiti=graphiti, mem0=mem0,
-        write_journal=AsyncMock(spec=WriteJournal),
-    )
+    return stores_over_doubles(service=service, graphiti=graphiti, mem0=mem0)
 
 
 _neutralise = neutralise_fixture(
@@ -526,61 +520,61 @@ class TestRunDryRun:
         return _types.SimpleNamespace(**base)
 
     @pytest.fixture
-    def make_stores(self, make_backend, mock_config):
+    def make_doubles(self, make_backend, mock_config):
         def _factory(
             graphiti_rows: list[list] | None = None,
             mem0_members: list[dict] | None = None,
             mem0_count: int | None = None,
             delete_side_effect=None,
         ):
-            """Stores whose graphiti is a real backend over the LEGACY_NAMESPACE
+            """Doubles whose graphiti is a real backend over the LEGACY_NAMESPACE
             graph alone (any other key raises KeyError) and whose mem0 serves
             the no-filter count/get_all; returns them with that graph."""
             graph = _make_graph_mock(graphiti_rows or [])
             graphiti = make_backend(
                 mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
             )
-            stores = _stores_over(
+            doubles = _purge_doubles(
                 graphiti, _mem0_double(mem0_members or [], mem0_count),
                 delete_side_effect=delete_side_effect,
             )
-            return stores, graph
+            return doubles, graph
 
         return _factory
 
     @pytest.mark.asyncio
-    async def test_dry_run_does_not_mutate(self, make_stores):
+    async def test_dry_run_does_not_mutate(self, make_doubles):
         """Dry-run (args.apply=False): no DETACH DELETE, no delete_memory,
         no update_edge -- nothing is mutated."""
         rows = [['uuid-1', ['Entity'], 'Node A']]
         members = [_mem0_member('m1')]
-        stores, graph = make_stores(
+        doubles, graph = make_doubles(
             graphiti_rows=rows, mem0_members=members,
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=False), stores,
+            self._args(apply=False), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
         graph.query.assert_not_called()
-        stores.service.delete_memory.assert_not_called()
-        stores.service.update_edge.assert_not_called()
+        doubles.service.delete_memory.assert_not_called()
+        doubles.service.update_edge.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_dry_run_report_shape(self, make_stores):
+    async def test_dry_run_report_shape(self, make_doubles):
         """Dry-run report has dry_run=True, enumerated graphiti node_uuids +
         mem0 memory_ids, and the stale_flags uuids."""
         rows = [['uuid-1', ['Entity'], 'Node A'], ['uuid-2', ['Entity'], 'Node B']]
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        stores, _ = make_stores(
+        doubles, _ = make_doubles(
             graphiti_rows=rows, mem0_members=members,
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False), stores,
+            self._args(apply=False), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -593,35 +587,35 @@ class TestRunDryRun:
         assert report['stale_flags']['uuids'] == list(_mod.STALE_FLAG_EDGE_UUIDS)
 
     @pytest.mark.asyncio
-    async def test_dry_run_uses_default_namespace_when_unset(self, make_stores):
+    async def test_dry_run_uses_default_namespace_when_unset(self, make_doubles):
         """With no args.namespace, LEGACY_NAMESPACE is used to enumerate both stores."""
-        stores, graph = make_stores()
+        doubles, graph = make_doubles()
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=False), stores,
+            self._args(apply=False), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
         graph.ro_query.assert_awaited_once()
-        stores.mem0.count.assert_called_once()
+        doubles.mem0.count.assert_called_once()
         assert (
-            stores.mem0.count.call_args.args[0].project_id
+            doubles.mem0.count.call_args.args[0].project_id
             == _mod.LEGACY_NAMESPACE
         )
 
     @pytest.mark.asyncio
-    async def test_reports_enumeration_capped_when_graphiti_limit_hit(self, make_stores):
+    async def test_reports_enumeration_capped_when_graphiti_limit_hit(self, make_doubles):
         """The manifest self-documents an incomplete graphiti enumeration:
         report['graphiti']['enumeration_capped'] is True when the row count
         hits --limit, since --apply's DETACH DELETE is unbounded by limit and
         would silently delete nodes absent from this recovery record."""
         rows = [['uuid-1', ['Entity'], 'Node A'], ['uuid-2', ['Entity'], 'Node B']]
-        stores, _ = make_stores(graphiti_rows=rows)
+        doubles, _ = make_doubles(graphiti_rows=rows)
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False, limit=2), stores,
+            self._args(apply=False, limit=2), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -629,15 +623,15 @@ class TestRunDryRun:
 
     @pytest.mark.asyncio
     async def test_reports_enumeration_not_capped_when_under_graphiti_limit(
-        self, make_stores,
+        self, make_doubles,
     ):
         """Row count below --limit -> enumeration_capped=False."""
         rows = [['uuid-1', ['Entity'], 'Node A']]
-        stores, _ = make_stores(graphiti_rows=rows)
+        doubles, _ = make_doubles(graphiti_rows=rows)
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False, limit=1000), stores,
+            self._args(apply=False, limit=1000), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -645,20 +639,20 @@ class TestRunDryRun:
 
     @pytest.mark.asyncio
     async def test_reports_authoritative_mem0_count_distinct_from_enumerated(
-        self, make_stores,
+        self, make_doubles,
     ):
         """report['mem0']['count'] is the authoritative count_memories_by_metadata
         total, not len(memory_ids) -- a scroll-capped namespace must not be
         under-reported in the manifest. report['mem0']['enumerated'] carries the
         enumerated/deletable slice size separately."""
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        stores, _ = make_stores(
+        doubles, _ = make_doubles(
             mem0_members=members, mem0_count=5,
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False, limit=2), stores,
+            self._args(apply=False, limit=2), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -681,41 +675,41 @@ class TestRunApply:
         return _types.SimpleNamespace(**base)
 
     @pytest.fixture
-    def make_stores(self, make_backend, mock_config):
+    def make_doubles(self, make_backend, mock_config):
         def _factory(
             graphiti_rows: list[list] | None = None,
             mem0_members: list[dict] | None = None,
             mem0_count: int | None = None,
             delete_side_effect=None,
         ):
-            """Stores whose graphiti is a real backend over the LEGACY_NAMESPACE
+            """Doubles whose graphiti is a real backend over the LEGACY_NAMESPACE
             graph alone (any other key raises KeyError) and whose mem0 serves
             the no-filter count/get_all; returns them with that graph."""
             graph = _make_graph_mock(graphiti_rows or [])
             graphiti = make_backend(
                 mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
             )
-            stores = _stores_over(
+            doubles = _purge_doubles(
                 graphiti, _mem0_double(mem0_members or [], mem0_count),
                 delete_side_effect=delete_side_effect,
             )
-            return stores, graph
+            return doubles, graph
 
         return _factory
 
     @pytest.mark.asyncio
     async def test_apply_purges_graphiti_and_never_targets_another_namespace(
-        self, make_stores,
+        self, make_doubles,
     ):
         """purge issues a DETACH DELETE write against the namespace graph; the
         enumerate, the purge and the after-recount all reach LEGACY_NAMESPACE, the
         only graph wired -- never know_live/dark_factory (safety guard)."""
         rows = [['uuid-1', ['Entity'], 'Node A']]
-        stores, graph = make_stores(graphiti_rows=rows)
+        doubles, graph = make_doubles(graphiti_rows=rows)
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -726,59 +720,59 @@ class TestRunApply:
         assert 'DETACH DELETE' in cypher
 
     @pytest.mark.asyncio
-    async def test_apply_deletes_each_enumerated_mem0_member(self, make_stores):
+    async def test_apply_deletes_each_enumerated_mem0_member(self, make_doubles):
         """delete_memory is called once per enumerated mem0 member."""
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        stores, _ = make_stores(mem0_members=members)
+        doubles, _ = make_doubles(mem0_members=members)
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
-        assert stores.service.delete_memory.call_count == 2
+        assert doubles.service.delete_memory.call_count == 2
         called_ids = {
-            c.kwargs.get('memory_id') for c in stores.service.delete_memory.call_args_list
+            c.kwargs.get('memory_id') for c in doubles.service.delete_memory.call_args_list
         }
         assert called_ids == {'m1', 'm2'}
 
     @pytest.mark.asyncio
     async def test_apply_invalidates_each_stale_flag_with_host_project_and_time(
-        self, make_stores,
+        self, make_doubles,
     ):
         """update_edge is called once per stale-flag uuid with
         project_id=FLAG_HOST_PROJECT and invalid_at=invalidation_time."""
-        stores, _ = make_stores()
+        doubles, _ = make_doubles()
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
-        assert stores.service.update_edge.call_count == 2
+        assert doubles.service.update_edge.call_count == 2
         called_uuids = {
-            c.kwargs.get('edge_uuid') for c in stores.service.update_edge.call_args_list
+            c.kwargs.get('edge_uuid') for c in doubles.service.update_edge.call_args_list
         }
         assert called_uuids == set(_mod.STALE_FLAG_EDGE_UUIDS)
-        for c in stores.service.update_edge.call_args_list:
+        for c in doubles.service.update_edge.call_args_list:
             assert c.kwargs.get('project_id') == _mod.FLAG_HOST_PROJECT
             assert c.kwargs.get('invalid_at') == invalidation_time
 
     @pytest.mark.asyncio
-    async def test_apply_report_has_after_recounts_and_tallies(self, make_stores):
+    async def test_apply_report_has_after_recounts_and_tallies(self, make_doubles):
         """Apply report has dry_run=False, deleted/invalidated tallies, empty
         failed lists on full success, and an 'after' recount block."""
         rows = [['uuid-1', ['Entity'], 'Node A']]
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        stores, _ = make_stores(
+        doubles, _ = make_doubles(
             graphiti_rows=rows, mem0_members=members,
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -791,12 +785,12 @@ class TestRunApply:
         assert report['after'] == {'graphiti_count': 1, 'mem0_count': 2}
 
     @pytest.mark.asyncio
-    async def test_apply_tolerates_partial_mem0_delete_failure(self, make_stores):
+    async def test_apply_tolerates_partial_mem0_delete_failure(self, make_doubles):
         """A single failing mem0 delete does not abort the run or raise;
         report['mem0_failed'] records it and the rest of the report still
         builds normally."""
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        stores, _ = make_stores(
+        doubles, _ = make_doubles(
             mem0_members=members,
             delete_side_effect=[RuntimeError('Qdrant error'), None],
         )
@@ -804,7 +798,7 @@ class TestRunApply:
 
         # Must not raise.
         report = await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -826,12 +820,12 @@ class TestRunApply:
         graph.query = AsyncMock(side_effect=RuntimeError('FalkorDB connection lost'))
         graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}))
 
-        stores = _stores_over(graphiti, _mem0_double([_mem0_member('m1')]))
+        doubles = _purge_doubles(graphiti, _mem0_double([_mem0_member('m1')]))
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         # Must not raise.
         report = await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -843,20 +837,20 @@ class TestRunApply:
         assert report['after'] == {'graphiti_count': 1, 'mem0_count': 1}
 
     @pytest.mark.asyncio
-    async def test_apply_tolerates_partial_flag_invalidation_failure(self, make_stores):
+    async def test_apply_tolerates_partial_flag_invalidation_failure(self, make_doubles):
         """A single failing update_edge does not abort run(): report['flags_failed']
         records the failed uuid and the rest of the report still builds normally
         -- retire_stale_flags's best-effort handling is exercised through run(),
         not just in isolation."""
-        stores, _ = make_stores()
-        stores.service.update_edge = AsyncMock(
+        doubles, _ = make_doubles()
+        doubles.service.update_edge = AsyncMock(
             side_effect=[RuntimeError('graph unavailable'), None]
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         # Must not raise.
         report = await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -871,8 +865,8 @@ class TestRunApply:
 _GRAPH_PURGE_OPERATION = 'purge_knowlive_namespace_graph_purge'
 
 
-def _journal_rows(stores) -> list[dict]:
-    return [call.kwargs for call in stores.write_journal.log_write_op.await_args_list]
+def _journal_rows(write_journal) -> list[dict]:
+    return [call.kwargs for call in write_journal.log_write_op.await_args_list]
 
 
 class TestRunJournalsTheGraphPurge:
@@ -885,7 +879,7 @@ class TestRunJournalsTheGraphPurge:
         import types as _types
         return _types.SimpleNamespace(apply=apply)
 
-    def _stores(self, make_backend, mock_config, *, purge_error: Exception | None = None):
+    def _doubles(self, make_backend, mock_config, *, purge_error: Exception | None = None):
         result = MagicMock()
         result.result_set = [['uuid-1', ['Entity'], 'Node A']]
         graph = MagicMock()
@@ -896,18 +890,18 @@ class TestRunJournalsTheGraphPurge:
         graphiti = make_backend(
             mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
         )
-        return _stores_over(graphiti, _mem0_double([_mem0_member('m1')]))
+        return _purge_doubles(graphiti, _mem0_double([_mem0_member('m1')]))
 
     @pytest.mark.asyncio
     async def test_a_successful_purge_journals_one_success_row(self, make_backend, mock_config):
-        stores = self._stores(make_backend, mock_config)
+        doubles = self._doubles(make_backend, mock_config)
 
         report = await _mod.run(
-            self._args(apply=True), stores, invalidation_time=self._INVALIDATION_TIME,
+            self._args(apply=True), doubles.stores, invalidation_time=self._INVALIDATION_TIME,
         )
 
         assert report['graphiti']['purge'] == {'ok': True, 'error': None}
-        rows = _journal_rows(stores)
+        rows = _journal_rows(doubles.write_journal)
         assert [
             (row['operation'], row['params'], row['success'], row['source'], row['project_id'])
             for row in rows
@@ -921,16 +915,16 @@ class TestRunJournalsTheGraphPurge:
     async def test_a_failed_purge_journals_one_failure_row_and_still_reports_it(
         self, make_backend, mock_config,
     ):
-        stores = self._stores(
+        doubles = self._doubles(
             make_backend, mock_config, purge_error=RuntimeError('FalkorDB connection lost'),
         )
 
         report = await _mod.run(
-            self._args(apply=True), stores, invalidation_time=self._INVALIDATION_TIME,
+            self._args(apply=True), doubles.stores, invalidation_time=self._INVALIDATION_TIME,
         )
 
         assert report['graphiti']['purge']['ok'] is False, 'the report still says so'
-        rows = _journal_rows(stores)
+        rows = _journal_rows(doubles.write_journal)
         assert [(row['operation'], row['success']) for row in rows] == [
             (_GRAPH_PURGE_OPERATION, False),
         ], 'a caught failure must not be journaled as a success'
@@ -939,22 +933,22 @@ class TestRunJournalsTheGraphPurge:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('apply, rows', [(False, 0), (True, 1)], ids=['dry-run', 'apply'])
     async def test_only_an_applied_run_journals(self, make_backend, mock_config, apply, rows):
-        stores = self._stores(make_backend, mock_config)
+        doubles = self._doubles(make_backend, mock_config)
 
-        await _mod.run(self._args(apply=apply), stores, invalidation_time=self._INVALIDATION_TIME)
+        await _mod.run(self._args(apply=apply), doubles.stores, invalidation_time=self._INVALIDATION_TIME)
 
-        assert len(_journal_rows(stores)) == rows
+        assert len(_journal_rows(doubles.write_journal)) == rows
 
     @pytest.mark.asyncio
     async def test_the_after_count_reads_the_stores_mem0(self, make_backend, mock_config):
-        stores = self._stores(make_backend, mock_config)
-        stores.mem0.count = AsyncMock(side_effect=[1, 0])
+        doubles = self._doubles(make_backend, mock_config)
+        doubles.mem0.count = AsyncMock(side_effect=[1, 0])
 
         report = await _mod.run(
-            self._args(apply=True), stores, invalidation_time=self._INVALIDATION_TIME,
+            self._args(apply=True), doubles.stores, invalidation_time=self._INVALIDATION_TIME,
         )
 
-        assert stores.mem0.count.await_count == 2, 'once to enumerate, once after the purge'
+        assert doubles.mem0.count.await_count == 2, 'once to enumerate, once after the purge'
         assert report['after']['mem0_count'] == 0
 
 
@@ -986,31 +980,31 @@ class TestRunApplyStoreMutationPreflight:
         return _types.SimpleNamespace(**base)
 
     @pytest.fixture
-    def make_stores(self, make_backend, mock_config):
+    def make_doubles(self, make_backend, mock_config):
         def _factory(
             graphiti_rows: list[list] | None = None,
             mem0_members: list[dict] | None = None,
             mem0_count: int | None = None,
             delete_side_effect=None,
         ):
-            """Stores whose graphiti is a real backend over the LEGACY_NAMESPACE
+            """Doubles whose graphiti is a real backend over the LEGACY_NAMESPACE
             graph alone (any other key raises KeyError) and whose mem0 serves
             the no-filter count/get_all; returns them with that graph."""
             graph = _make_graph_mock(graphiti_rows or [])
             graphiti = make_backend(
                 mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
             )
-            stores = _stores_over(
+            doubles = _purge_doubles(
                 graphiti, _mem0_double(mem0_members or [], mem0_count),
                 delete_side_effect=delete_side_effect,
             )
-            return stores, graph
+            return doubles, graph
 
         return _factory
 
     @pytest.mark.asyncio
     async def test_apply_performs_zero_mutations_when_the_store_is_unwritable(
-        self, make_stores, monkeypatch
+        self, make_doubles, monkeypatch
     ):
         """The whole point: refuse to start rather than half-complete.
 
@@ -1019,7 +1013,7 @@ class TestRunApplyStoreMutationPreflight:
         vacuous, and the Graphiti DETACH DELETE is the largest of them.
         """
         deny(_mod, monkeypatch)
-        stores, graph = make_stores(
+        doubles, graph = make_doubles(
             graphiti_rows=[['uuid-1', ['Entity'], 'Node A']],
             mem0_members=[_mem0_member('m1')],
         )
@@ -1029,22 +1023,22 @@ class TestRunApplyStoreMutationPreflight:
             StoreMutationUnavailable, match=SENTINEL
         ):
             await _mod.run(
-                self._args(apply=True), stores,
+                self._args(apply=True), doubles.stores,
                 invalidation_time=invalidation_time,
             )
 
         graph.query.assert_not_awaited()          # MATCH (n) DETACH DELETE n
-        stores.service.delete_memory.assert_not_awaited()
-        stores.service.update_edge.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_the_guard_sits_before_both_enumerations(self, make_stores, monkeypatch):
+    async def test_the_guard_sits_before_both_enumerations(self, make_doubles, monkeypatch):
         """It aborts without scanning either store -- two full-namespace scans
         (a FalkorDB ro_query plus a mem0 count+get_all, --limit 1000 each) are
         not paid for in an environment that was never going to be allowed to
         purge."""
         deny(_mod, monkeypatch)
-        stores, graph = make_stores(
+        doubles, graph = make_doubles(
             graphiti_rows=[['uuid-1', ['Entity'], 'Node A']],
             mem0_members=[_mem0_member('m1')],
         )
@@ -1052,17 +1046,17 @@ class TestRunApplyStoreMutationPreflight:
 
         with pytest.raises(StoreMutationUnavailable):
             await _mod.run(
-                self._args(apply=True), stores,
+                self._args(apply=True), doubles.stores,
                 invalidation_time=invalidation_time,
             )
 
         graph.ro_query.assert_not_awaited()
-        stores.mem0.count.assert_not_awaited()
-        stores.mem0.get_all.assert_not_awaited()
+        doubles.mem0.count.assert_not_awaited()
+        doubles.mem0.get_all.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_never_gated_on_write_capability(
-        self, make_stores, monkeypatch,
+        self, make_doubles, monkeypatch,
     ):
         """A read-only run mutates nothing, so it must not require the ability
         to mutate.
@@ -1072,14 +1066,14 @@ class TestRunApplyStoreMutationPreflight:
         is about to be deleted", and it stays obtainable from anywhere.
         """
         deny(_mod, monkeypatch)
-        stores, graph = make_stores(
+        doubles, graph = make_doubles(
             graphiti_rows=[['uuid-1', ['Entity'], 'Node A']],
             mem0_members=[_mem0_member('m1')],
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False), stores,
+            self._args(apply=False), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -1087,29 +1081,29 @@ class TestRunApplyStoreMutationPreflight:
         assert report['graphiti']['node_uuids'] == ['uuid-1']
         assert report['mem0']['memory_ids'] == ['m1']
         graph.ro_query.assert_called_once()
-        stores.mem0.get_all.assert_awaited_once()
+        doubles.mem0.get_all.assert_awaited_once()
         graph.query.assert_not_awaited()
-        stores.service.delete_memory.assert_not_awaited()
-        stores.service.update_edge.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_apply_is_unchanged_when_the_preflight_passes(self, make_stores):
+    async def test_apply_is_unchanged_when_the_preflight_passes(self, make_doubles):
         """Happy path: a writable environment purges exactly as before -- all
         three mutations fire and the post-purge re-scan still runs."""
-        stores, graph = make_stores(
+        doubles, graph = make_doubles(
             graphiti_rows=[['uuid-1', ['Entity'], 'Node A']],
             mem0_members=[_mem0_member('m1')],
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
         graph.query.assert_called_once()
-        stores.service.delete_memory.assert_awaited_once()
-        assert stores.service.update_edge.await_count == len(_mod.STALE_FLAG_EDGE_UUIDS)
+        doubles.service.delete_memory.assert_awaited_once()
+        assert doubles.service.update_edge.await_count == len(_mod.STALE_FLAG_EDGE_UUIDS)
         assert report['dry_run'] is False
         assert report['deleted'] == 1
         assert report['graphiti']['purge'] == {'ok': True, 'error': None}
@@ -1117,7 +1111,7 @@ class TestRunApplyStoreMutationPreflight:
 
     @pytest.mark.asyncio
     async def test_the_probe_names_the_operation_being_gated(
-        self, make_stores, monkeypatch,
+        self, make_doubles, monkeypatch,
     ):
         """The refusal has to be attributable in a log, so the operation string
         identifies this script and its mutating mode."""
@@ -1125,13 +1119,13 @@ class TestRunApplyStoreMutationPreflight:
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        stores, _ = make_stores(
+        doubles, _ = make_doubles(
             mem0_members=[_mem0_member('m1'), _mem0_member('m2')],
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=True), stores,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -1140,7 +1134,7 @@ class TestRunApplyStoreMutationPreflight:
         assert '--apply' in calls[0]['operation']
 
     def test_the_refusal_escapes_main_and_is_never_a_zero_exit(
-        self, make_stores, monkeypatch, caplog
+        self, make_doubles, monkeypatch, caplog
     ):
         """``main`` calls ``asyncio.run`` bare -- no try/except -- and otherwise
         returns 0 unconditionally, so the refusal must PROPAGATE and exit the
@@ -1155,7 +1149,7 @@ class TestRunApplyStoreMutationPreflight:
         operator and an unexplained traceback.
         """
         deny(_mod, monkeypatch)
-        stores, _ = make_stores(
+        doubles, _ = make_doubles(
             mem0_members=[_mem0_member('m1')],
         )
         monkeypatch.setattr(
@@ -1168,7 +1162,7 @@ class TestRunApplyStoreMutationPreflight:
             coro.close()  # never construct the live MemoryService
             return real_asyncio_run(
                 _mod.run(
-                    self._args(apply=True), stores,
+                    self._args(apply=True), doubles.stores,
                     invalidation_time=invalidation_time,
                 )
             )
@@ -1186,5 +1180,5 @@ class TestRunApplyStoreMutationPreflight:
             'the fail-closed diagnosis before raising; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
-        stores.service.delete_memory.assert_not_awaited()
-        stores.service.update_edge.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
