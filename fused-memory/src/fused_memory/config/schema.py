@@ -25,6 +25,7 @@ from fused_memory.config.overlay import (
     load_overlay,
     merge_overlay,
 )
+from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
@@ -1026,8 +1027,8 @@ class ProceduralTopicCluster(BaseModel):
     near-duplicate guard that this topic guard complements (see
     ``procedural_knowledge_near_dup_guard_enabled`` on ``ReconciliationConfig``)
     remains ``procedural_knowledge``-only. A blocked write routes the writer
-    to consolidate/update the existing entries or add context to the human gate
-    task named in ``hint`` -- instead of accumulating another paraphrased,
+    to consolidate/update the existing entries or, while ``gate`` names an open
+    task, add context to that gate -- instead of accumulating another paraphrased,
     below-cosine-threshold restatement the semantic near-dup guard cannot catch
     (task 2845). ``extra='forbid'`` so a mistyped cluster key fails loud at config
     load/reload, never silently matches nothing.
@@ -1095,8 +1096,16 @@ class ProceduralTopicCluster(BaseModel):
     hint: str = Field(
         default='',
         description=(
-            'Optional remediation hint (e.g. the human gate task to route to). '
+            'Optional remediation hint. Name a gate task in `gate`, never here. '
             'When empty, the guard substitutes a module-default hint.'
+        ),
+    )
+    gate: QualifiedTaskRef | None = Field(
+        default=None,
+        description=(
+            'The open human gate task this cluster routes blocked writers to, '
+            'project-qualified. add_memory renders it into the block ONLY while the '
+            'live task registry reports it non-terminal. Never name a gate in `hint` prose.'
         ),
     )
 
