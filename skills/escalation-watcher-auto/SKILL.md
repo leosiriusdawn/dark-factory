@@ -100,6 +100,8 @@ The auto-watcher's allowed tools strictly limit what you can access. Use these f
 | `mcp__fused-memory__get_task` | Full task record including metadata and recent history |
 | `mcp__fused-memory__get_tasks` | Filtered task list — pass `statuses`, `fields` and `page_size`, and page with `offset` until `pagination.has_more` is false before treating a miss as absence; never call it bare (it returns every task in the store). Use it only on a filter narrow enough to page through: whether a task for X already exists is a `search_tasks` question |
 | `mcp__fused-memory__search_tasks` | Semantic search over filed tasks, each hit carrying its current `status`: the existence check for "is there already a task for X". Its corpus excludes deferred and uncommitted tasks |
+| `mcp__fused-memory__find_tasks_by_metadata` | Exact lookup of tasks by one top-level metadata key and value, over every status including `deferred` and `cancelled` |
+| `mcp__fused-memory__get_ticket` | One `submit_task` ticket's full row by id, `candidate_json` included; window-free, and readable after the ticket failed |
 | `mcp__fused-memory__search` | Semantic search for prior decisions, related tasks, conventions |
 | `mcp__escalation__get_escalation` | One full escalation record by id, archive included |
 | `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included, as a `{task_id, count, level_filter, escalations}` envelope. It has no `compact`, so the drain's cross-check keeps `get_task_escalations(compact=True)` ([Draining pending escalations](#draining-pending-escalations)) |
@@ -587,7 +589,7 @@ Typical sources: `harness-orphan-reaper` L0→L1 promotions of completion-time n
 
 **Does NOT apply — [promote](#promote-to-l2) instead:**
 - **Judgement-shaped content.** `design_concern` / `risk_identified` / `missing_premise` content you cannot resolve at L1 needs a human ruling. Never file a task that amounts to "have an agent resolve this design concern" (operator ruling 2026-08-12). Unsure whether it is work or judgement → promote.
-- **Curator-origin records** — `agent_role` is `fused-memory/task-curator` or `fused-memory/ticket-janitor`. The curator is the failing component, so a re-file feeds a watcher→curator→watcher loop. Handle them under [Curator-origin records](#curator-origin-records--promote-never-re-file); never call `submit_task` for them.
+- **Curator-origin records** — `agent_role` is `fused-memory/task-curator` or `fused-memory/ticket-janitor`. The curator is the failing component, so a re-file feeds a watcher→curator→watcher loop. Handle them under [Curator-origin records](#curator-origin-records--promote-never-re-file); never call `submit_task` for them. The exception is a ticket-janitor `ticket_failure` record, handled under [`ticket_failure`](#ticket_failure), whose loop-breaker caps refiles at one per finding.
 - **A record that already reports a curator `refused` outcome.** A refusal is a deterministic guard; a re-file re-hits it.
 - **A cancel-children residue record** (`scope_violation` with a non-empty `cancel_children`). Condition (a)'s "the task is terminal" is true of every one, because its subject is the cancelled parent. Handle it under [Cancel-children residue records](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume).
 
@@ -1010,6 +1012,91 @@ A task is blocked with no active workflow and no pending sibling escalation (fil
    )
    ```
    Add to digest: `DISPATCHED: stranded_blocked — <task_id> — predicate stale, closed (close_only)`
+
+#### `ticket_failure`
+
+**Discriminator:** `category == "ticket_failure"` AND `agent_role == "fused-memory/ticket-janitor"` (`fused-memory/src/fused_memory/middleware/ticket_janitor.py::TicketJanitor._escalate_failed_tickets`). `detail` is a JSON list with one entry per failed ticket: `{ticket_id, reason, candidate_title, suggestion_hash, created_at, resolved_at}`. This rule covers EVERY `reason` (`server_restart`, `worker_dead`, `curator_failed`, `bad_candidate_json`, ...). The janitor's other records (`infra_issue`) stay on the [Curator-origin rung](#curator-origin-records--promote-never-re-file).
+
+**Probe, never trust status.** `status`, `reason`, `task_id` and `resolved_at` do NOT tell a lost finding from a landed one; `resolved_at` is when the record was closed, not a success. On 2026-08-27 two tickets failed alike: `tkt_0RSY04GQ884D1NFRRFXH5BVVE8` was lost, while `tkt_0RSY04VQQ9JESXRC7ZFKSY628J`'s finding landed as reify task 6816 through an agent-followup filing.
+
+For each ticket in `json.loads(esc["detail"])`:
+
+**1. Read the payload.** The ticket row is durable and keeps its full submission.
+
+```python
+row = mcp__fused-memory__get_ticket(ticket_id=<ticket_id>)
+candidate = json.loads(row["candidate_json"])
+kwargs = candidate["kwargs"]      # title, description, priority
+meta = candidate["metadata"]      # spawned_from, escalation_id, suggestion_hash, files, source
+# {"error": "not_found", ...}, any other error, or unparseable candidate_json
+#   → this ticket cannot be reconstructed → promote.
+```
+
+**2. Loop-breaker.** A ticket that is itself one of this rule's refiles is never refiled again, so the watcher→curator→watcher loop is capped at one refile per finding:
+
+```python
+if meta.get("source") == "watcher-ticket-failure-refile":
+    ...  # our refile failed too → promote, never refile
+```
+
+**3. Probe for an owner.** A hit is a candidate owner, not proof: read its title and description against the payload.
+
+```python
+# Exact: also sees deferred and cancelled tasks, which search_tasks does not.
+# value is type-strict, so pass it as stored (spawned_from is a string).
+mcp__fused-memory__find_tasks_by_metadata(project_root=<root>, key="spawned_from", value=meta["spawned_from"])
+mcp__fused-memory__find_tasks_by_metadata(project_root=<root>, key="suggestion_hash", value=meta["suggestion_hash"])  # when present
+# Semantic: the title, then a paraphrase of the description. 0.1 is deliberate.
+mcp__fused-memory__search_tasks(project_root=<root>, query=kwargs["title"], score_threshold=0.1)
+mcp__fused-memory__search_tasks(project_root=<root>, query="<paraphrase of kwargs['description']>", score_threshold=0.1)
+# A reply with "degraded": true, or an error → the probe did not run → promote, never "nothing found".
+```
+
+**4. Owned.** An owner in `pending`/`in-progress`/`blocked`/`deferred`/`review`/`done` → the ticket is "owned by task N"; never refile. A `cancelled` owner → promote: a refile would reverse a cancel.
+
+**5. Not owned → refile once.** The description stands alone: the original title and description verbatim, plus the original ticket id, its failure reason, the `spawned_from` task and this escalation id.
+
+```python
+ticket = mcp__fused-memory__submit_task(
+    title=kwargs["title"],
+    description="<kwargs['description'] verbatim> + provenance: <ticket_id>, <reason>, spawned_from, esc id",
+    priority=kwargs.get("priority", "low"),
+    metadata={
+        "source": "watcher-ticket-failure-refile",
+        "spawn_context": "watcher_ticket_failure_refile",
+        "spawned_from": meta.get("spawned_from") or "N/A",
+        "files": meta.get("files", []),
+        "escalation_id": esc["id"],
+        "suggestion_hash": hashlib.sha256(ticket_id.encode()).hexdigest()[:16],
+    },
+    project_root=<root>,
+)
+result = mcp__fused-memory__resolve_ticket(ticket=ticket["ticket"], project_root=<root>)
+# "created" | "combined" → refiled as task result["task_id"]; "combined" is the curator
+#              catching a racing refile: expected and safe, so add no race-avoidance.
+# "refused"  → terminal and a SUCCESS, no "task_id" key, never retry → "refused: <reason>".
+# "pending" | "awaiting_curation" → resolve_ticket ONCE more on the SAME ticket
+#              (skills/_shared/ticket-failure-handling.md); still open → promote with the ticket id.
+# "failed"   → promote with result["reason"] and the ticket id.
+```
+
+Never call `submit_task` twice for one ticket in a rotation.
+
+**Close or promote.** Close only when every ticket ended owned, refiled (`created`/`combined`) or refused; the resolution lists each ticket's outcome:
+
+```python
+mcp__escalation__resolve_issue(
+    escalation_id=esc["id"],
+    resolution="ticket_failure: <ticket_id> → owned by task N | refiled as task N (created|combined) | refused: <reason>; ...",
+    action="close_only",
+    resolved_by="escalation-watcher-auto",
+    resolution_class="converted" if any_refiled else "benign",
+)
+```
+
+Any other outcome → promote the record via [Convert to tracked work](#convert-to-tracked-work-file-and-resolve) step 4, with every ticket's outcome in `evidence`.
+
+Add to digest: `TICKET-FAILURE (L1 <id>): <ticket_id> → owned by task N | refiled as task N (created|combined) | refused: <reason> [benign|converted]`
 
 #### Done-step-commit "orphan" amend-fold (`orphan-reaper-amend-folded-step-recurring-df`)
 
@@ -1505,7 +1592,7 @@ Add to digest: `PROMOTED (L2 <id>): <category> — <task_id> — <summary>`
 
 **Discriminator: `agent_role`**, not a category list — curator categories already outnumber any list:
 - `fused-memory/task-curator` — every curator L1, filed by `fused-memory/src/fused_memory/middleware/curator_escalator.py::_curator_escalation` under task_id `task-curator`;
-- `fused-memory/ticket-janitor` — `ticket_failure` L1s from `fused-memory/src/fused_memory/middleware/ticket_janitor.py`.
+- `fused-memory/ticket-janitor` — that role's records of every category EXCEPT `ticket_failure` (the curation-backlog and dedup-outage `infra_issue` records) from `fused-memory/src/fused_memory/middleware/ticket_janitor.py`. Its `ticket_failure` records go to [`ticket_failure`](#ticket_failure), which may refile: its loop-breaker caps refiles at one per finding.
 
 Never apply [Convert to tracked work](#convert-to-tracked-work-file-and-resolve) to these, and never call `submit_task` while handling them: the curator is the failing component, and a re-file loops watcher→curator→watcher. Promote them; the `root_cause` keeps the `recon-issue:` prefix (e.g. `"recon-issue:curator_failure"`) so pending L2s under that key still fold:
 
@@ -1557,6 +1644,7 @@ Feature-detect **once at startup** (step 2 in the Main Loop) by checking whether
 |-----------|-----------|
 | All present | Full mode: every L1 ends resolved, filed-and-resolved or promoted ([Terminal dispositions](#terminal-dispositions--never-park)). |
 | Filing pair **absent** | Promote every item you would have filed, with its content verbatim in `evidence`. The tree stays total. |
+| `get_ticket` **absent** (an orchestrator not yet restarted onto the task-5255 grant) | Promote every [`ticket_failure`](#ticket_failure) record with its `detail` verbatim in `evidence`. |
 | `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — a real-task `scope_violation` that is not a clean file-level widening and a cancel-children residue record included — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
 
 Nothing durable records the items the `promote_to_l2`-absent state leaves pending. The digest is this rotation's final chat message and no component reads it, so it is not a fallback. What an operator sees is the symptom: `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` keeps re-arming rotations on them.
