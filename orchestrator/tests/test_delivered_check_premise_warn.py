@@ -19,8 +19,6 @@ from orchestrator.delivered_check_premise_warn import (
     premise_recheck_fingerprint,
 )
 
-pytestmark = pytest.mark.medium
-
 TODAY = date(2026, 11, 28)
 THRESHOLD = 14
 MAIN_SHA = 'abc123def456'
