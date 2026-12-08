@@ -3,15 +3,17 @@
 Companion to reify flipping ``verify_use_cgroup_scope: true``. Mirrors
 test_harness_interactive_reaper.py's structure:
 
-  step-07/08 — ``_run_leftover_verify_scope_reaper_pass()`` delegates to
-               ``verify.reap_leftover_verify_scopes(self.config.project_root)``,
+  step-07/08 — ``_run_leftover_verify_scope_reaper_pass(start)`` delegates to
+               ``verify.reap_leftover_verify_scopes(project_root, start)``,
                logs one INFO line per reaped unit + a summary INFO line,
                returns the reaper's report, and never raises.
-  step-09/10 — an unconditional sweep runs once at ``run()`` startup, before
-               first dispatch.
+  step-09/10 — an unconditional sweep runs once at ``run()`` startup, and
+               spares a verify scope a startup service launched after this
+               incarnation began (task 3501).
   step-11    — the task's mandated real-systemd live-sleeper acceptance signal
                (skip-guarded): the tagged scope is stopped while a
-               differently-tagged sibling scope SURVIVES (cross-project safety).
+               differently-tagged sibling scope SURVIVES (cross-project safety),
+               and a same-tag scope started after the incarnation began is spared.
 """
 from __future__ import annotations
 
@@ -24,6 +26,9 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_systemctl import fake_systemctl as fake_systemctl
+from _fake_systemctl import recorded_calls
+from _fake_systemd_run import fake_systemd_run as fake_systemd_run
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from shared.proc_group import pid_running
 from shared.verify_scope_tag import scope_tag_for
@@ -35,6 +40,8 @@ from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 
 pytestmark = pytest.mark.medium
+
+INCARNATION_START = verify.IncarnationStart(monotonic_usec=5_000_000)
 
 # ---------------------------------------------------------------------------
 # Test factory (mirrors test_harness_interactive_reaper._make_harness)
@@ -78,9 +85,13 @@ class TestRunLeftoverVerifyScopeReaperPass:
             patch('orchestrator.verify.reap_leftover_verify_scopes', mock_reap),
             caplog.at_level(logging.INFO, logger='orchestrator.harness'),
         ):
-            result = await harness._run_leftover_verify_scope_reaper_pass()
+            result = await harness._run_leftover_verify_scope_reaper_pass(
+                INCARNATION_START,
+            )
 
-        mock_reap.assert_awaited_once_with(harness.config.project_root)
+        mock_reap.assert_awaited_once_with(
+            harness.config.project_root, INCARNATION_START,
+        )
         assert result is report
 
         info_records = [r for r in caplog.records if r.levelno == logging.INFO]
@@ -97,6 +108,31 @@ class TestRunLeftoverVerifyScopeReaperPass:
         )
 
     @pytest.mark.asyncio
+    async def test_pass_logs_spared_units_at_info(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        """A scope this incarnation started is named at INFO as spared."""
+        harness, _rs = _make_harness(tmp_path)
+        unit = 'df-verify-proj-1a2b3c4d-0e00e00e00e0.scope'
+        report = verify.VerifyScopeReapReport(spared=(unit,))
+        mock_reap = AsyncMock(return_value=report)
+
+        with (
+            patch('orchestrator.verify.reap_leftover_verify_scopes', mock_reap),
+            caplog.at_level(logging.INFO, logger='orchestrator.harness'),
+        ):
+            result = await harness._run_leftover_verify_scope_reaper_pass(
+                INCARNATION_START,
+            )
+
+        assert result is report
+        assert any(
+            r.levelno == logging.INFO and r.name == 'orchestrator.harness'
+            and unit in r.getMessage()
+            for r in caplog.records
+        ), [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.asyncio
     async def test_pass_logs_debug_when_nothing_reaped(
         self, tmp_path: Path, caplog,
     ) -> None:
@@ -109,9 +145,13 @@ class TestRunLeftoverVerifyScopeReaperPass:
             patch('orchestrator.verify.reap_leftover_verify_scopes', mock_reap),
             caplog.at_level(logging.INFO, logger='orchestrator.harness'),
         ):
-            result = await harness._run_leftover_verify_scope_reaper_pass()
+            result = await harness._run_leftover_verify_scope_reaper_pass(
+                INCARNATION_START,
+            )
 
-        mock_reap.assert_awaited_once_with(harness.config.project_root)
+        mock_reap.assert_awaited_once_with(
+            harness.config.project_root, INCARNATION_START,
+        )
         assert result is report
         info_records = [r for r in caplog.records if r.levelno == logging.INFO]
         assert not info_records, (
@@ -133,7 +173,9 @@ class TestRunLeftoverVerifyScopeReaperPass:
             caplog.at_level(logging.ERROR, logger='orchestrator.harness'),
         ):
             # Must not raise.
-            result = await harness._run_leftover_verify_scope_reaper_pass()
+            result = await harness._run_leftover_verify_scope_reaper_pass(
+                INCARNATION_START,
+            )
 
         mock_reap.assert_awaited_once()
         assert result is None
@@ -152,7 +194,9 @@ class TestRunLeftoverVerifyScopeReaperPass:
         harness, _rs = _make_harness(tmp_path)
 
         with caplog.at_level(logging.ERROR, logger='orchestrator.harness'):
-            result = await harness._run_leftover_verify_scope_reaper_pass()
+            result = await harness._run_leftover_verify_scope_reaper_pass(
+                INCARNATION_START,
+            )
 
         assert result == verify.VerifyScopeReapReport()
         assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
@@ -204,9 +248,17 @@ class TestVerifyScopeReaperStartupSweep:
 
     async def _drive_empty_until_idle_run(
         self, harness: Harness, monkeypatch,
+        start_all: AsyncMock | None = None,
     ) -> None:
-        """Drive run() to a clean, immediate exit on a drained empty tree."""
+        """Drive run() to a clean, immediate exit on a drained empty tree.
+
+        *start_all* replaces the neutralised step-1b service start, so a test
+        can act as a service that starts work during startup.
+        """
         _neutralise_heavy_startup(harness)
+        if start_all is not None:
+            assert harness._lifecycle is not None
+            harness._lifecycle.start_all = start_all
         harness.scheduler.acquire_next = AsyncMock(return_value=None)
         harness.scheduler.get_statuses = AsyncMock(
             return_value=({'1': 'pending'}, None),
@@ -235,6 +287,51 @@ class TestVerifyScopeReaperStartupSweep:
         await self._drive_empty_until_idle_run(harness, monkeypatch)
 
         mock_pass.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_scope_launched_while_services_start_survives_the_sweep(
+        self, tmp_path: Path, monkeypatch,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        """A verify scope a startup service launched at step 1b, before the
+        1c1h sweep ran, is this incarnation's own live verify: the sweep kills
+        the predecessor's leftover and leaves the launched scope alone."""
+        tag = scope_tag_for(tmp_path)
+        predecessor = f'df-verify-{tag}-01d01d01d01d.scope'
+        launched = f'df-verify-{tag}-0e00e00e00e0.scope'
+        stamp_file = tmp_path / 'launched-stamp'
+        script = tmp_path / 'systemctl-script.sh'
+        script.write_text(f"""
+case "$2" in
+  list-units)
+    echo '{predecessor} loaded active running Verify predecessor'
+    echo '{launched} loaded active running Verify launched'
+    exit 0;;
+  show)
+    case "$3" in
+      '{predecessor}') echo 1000000; exit 0;;
+      '{launched}') cat '{stamp_file}'; exit 0;;
+    esac;;
+  is-active) echo inactive; exit 3;;
+esac
+""")
+        monkeypatch.setenv('FAKE_SYSTEMCTL_SCRIPT', str(script))
+
+        def launch_verify_scope() -> None:
+            stamp_file.write_text(str(time.monotonic_ns() // 1000))
+
+        harness, _rs = _make_harness(tmp_path)
+        await self._drive_empty_until_idle_run(
+            harness, monkeypatch,
+            start_all=AsyncMock(side_effect=launch_verify_scope),
+        )
+
+        assert stamp_file.exists(), 'step 1b never started the services'
+        calls = recorded_calls(fake_systemctl)
+        assert ['--user', 'kill', '--signal=SIGKILL', predecessor] in calls, calls
+        assert [
+            c for c in calls if c[1] in ('kill', 'stop') and launched in c
+        ] == [], calls
 
 
 # ---------------------------------------------------------------------------
@@ -333,10 +430,12 @@ class TestVerifyScopeReaperRealSystemd:
         assert tag != sibling_tag, (tag, sibling_tag)
 
         unit = f'df-verify-{tag}-{uuid.uuid4().hex[:12]}.scope'
+        late_unit = f'df-verify-{tag}-{uuid.uuid4().hex[:12]}.scope'
         sibling_unit = f'df-verify-{sibling_tag}-{uuid.uuid4().hex[:12]}.scope'
 
         launcher: subprocess.Popen | None = None
         sibling_launcher: subprocess.Popen | None = None
+        late_launcher: subprocess.Popen | None = None
         try:
             launcher = _launch_scope(unit)
             sibling_launcher = _launch_scope(sibling_unit)
@@ -348,8 +447,12 @@ class TestVerifyScopeReaperRealSystemd:
                 f'sleeper(s) for {unit} not running (cgroup pids={sleeper_pids})'
             )
 
+            start = verify.IncarnationStart.now()
+            late_launcher = _launch_scope(late_unit)
+            assert _wait_active(late_unit), f'{late_unit} never became active'
+
             harness, _rs = _make_harness(root)
-            report = await harness._run_leftover_verify_scope_reaper_pass()
+            report = await harness._run_leftover_verify_scope_reaper_pass(start)
             assert report is not None, 'the reaper raised; see the harness ERROR log'
             assert report.reaped == (unit,), (
                 f'reaper did not confirm {unit} gone: {report!r}'
@@ -357,6 +460,7 @@ class TestVerifyScopeReaperRealSystemd:
             assert sibling_unit not in (
                 report.reaped + report.survivors + report.unconfirmed
             ), report
+            assert report.spared == (late_unit,), report
 
             # The tagged scope + its sleeper(s) are reaped (poll briefly for the
             # SIGKILL/stop to settle).
@@ -378,15 +482,20 @@ class TestVerifyScopeReaperRealSystemd:
                 f'sibling {sibling_unit} must survive the tag-scoped sweep '
                 f'(state={_is_active(sibling_unit)!r})'
             )
+            # A same-tag scope started after the incarnation began is spared.
+            assert _is_active(late_unit) == 'active', (
+                f'{late_unit} started after the incarnation began must survive '
+                f'(state={_is_active(late_unit)!r})'
+            )
         finally:
-            for u in (unit, sibling_unit):
+            for u in (unit, sibling_unit, late_unit):
                 with contextlib.suppress(Exception):
                     _sc('kill', '--signal=SIGKILL', u)
                 with contextlib.suppress(Exception):
                     _sc('stop', u)
                 with contextlib.suppress(Exception):
                     _sc('reset-failed', u)
-            for p in (launcher, sibling_launcher):
+            for p in (launcher, sibling_launcher, late_launcher):
                 if p is not None:
                     with contextlib.suppress(Exception):
                         p.terminate()
