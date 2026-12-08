@@ -6288,20 +6288,17 @@ def _gated_verify(gate, result, *, on_finish=None):
     return AsyncMock(side_effect=_body)
 
 
-class _LegDoneRecorder:
-    """An ``on_leg_done`` sink: logs ``('done', runner.name)`` and sets that leg's Event."""
+async def _until(predicate):
+    """Poll *predicate* until it holds; the caller bounds the wait."""
+    while not predicate():
+        await asyncio.sleep(0.01)
 
-    def __init__(self, log=None):
-        self.log = [] if log is None else log
-        self.ended = {'local': asyncio.Event(), 'laptop': asyncio.Event()}
 
-    async def __call__(self, runner):
-        self.log.append(('done', runner.name))
-        self.ended[runner.name].set()
-
-    @property
-    def done(self):
-        return [entry[1] for entry in self.log if entry[0] == 'done']
+async def _until_awaited(fake):
+    """Wait, bounded, until the AsyncMock *fake* has been awaited, then let the loop settle."""
+    await wait_responsive(_until(lambda: fake.await_count > 0), timeout=_LEG_WAIT_SECS, label='leg ran')
+    for _ in range(3):
+        await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -6330,27 +6327,22 @@ class TestDriftDetectorConcurrentLegs:
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
         assert result.verdict == DriftVerdict.AGREE
 
-    async def test_on_leg_done_reports_the_remote_leg_before_the_local_leg_completes(self):
+    async def test_the_remote_leg_ends_while_the_local_leg_still_runs(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
-        pool, local_fake, _ = _make_drift_pool()
+        pool, local_fake, remote_fake = _make_drift_pool()
         local_gate = asyncio.Event()
         local_fake.run_merge_verify = _gated_verify(local_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=MagicMock())
         check = asyncio.create_task(
-            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
+            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['laptop'].wait(), timeout=_LEG_WAIT_SECS,
-                label='remote leg reported done',
-            )
-            assert recorder.done == ['laptop']
+            await _until_awaited(remote_fake.run_merge_verify)
+            assert not check.done()
         finally:
             local_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert recorder.done == ['laptop', 'local']
         assert result.verdict == DriftVerdict.AGREE
         event_store.emit.assert_called_once()
         (event_type,), kwargs = event_store.emit.call_args
@@ -6360,7 +6352,7 @@ class TestDriftDetectorConcurrentLegs:
             'local_category', 'remote_category',
         }
 
-    async def test_unavailable_remote_is_benched_before_its_slot_is_reported_done(self):
+    async def test_unavailable_remote_is_benched_while_the_local_leg_still_runs(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, RunnerUnavailable
         log: list[tuple[str, ...]] = []
         pool, local_fake, remote_fake = _make_drift_pool(
@@ -6371,23 +6363,21 @@ class TestDriftDetectorConcurrentLegs:
             local_gate, _make_pass_result(), on_finish=lambda: log.append(('local finished',)),
         )
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('down'))
-        recorder = _LegDoneRecorder(log)
         event_store, escalation_queue = MagicMock(), MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
         check = asyncio.create_task(
-            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
+            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
             await wait_responsive(
-                recorder.ended['laptop'].wait(), timeout=_LEG_WAIT_SECS,
-                label='remote leg reported done',
+                _until(lambda: ('bench', 'laptop') in log), timeout=_LEG_WAIT_SECS,
+                label='remote leg benched',
             )
             assert ('local finished',) not in log
         finally:
             local_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert log.index(('bench', 'laptop')) < log.index(('done', 'laptop'))
-        assert log.index(('local finished',)) < log.index(('done', 'local'))
+        assert log == [('bench', 'laptop'), ('local finished',)]
         assert result.verdict == DriftVerdict.INCONCLUSIVE
         assert [event for event, _ in _emitted(event_store)] == [EventType.drift_check_no_result]
         escalation_queue.submit.assert_not_called()
@@ -6401,21 +6391,17 @@ class TestDriftDetectorConcurrentLegs:
         remote_gate = asyncio.Event()
         local_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('local down'))
         remote_fake.run_merge_verify = _gated_verify(remote_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         check = asyncio.create_task(
-            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
+            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['local'].wait(), timeout=_LEG_WAIT_SECS,
-                label='local leg reported done',
-            )
+            await _until_awaited(local_fake.run_merge_verify)
+            assert not check.done()
         finally:
             remote_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
         remote_fake.run_merge_verify.assert_awaited_once()
         assert benched == []
-        assert sorted(recorder.done) == ['laptop', 'local']
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_unexpected_leg_exception_is_raised_after_both_legs_finish(self):
@@ -6424,20 +6410,16 @@ class TestDriftDetectorConcurrentLegs:
         remote_gate = asyncio.Event()
         local_fake.run_merge_verify = AsyncMock(side_effect=ValueError('boom'))
         remote_fake.run_merge_verify = _gated_verify(remote_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         check = asyncio.create_task(
-            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()), on_leg_done=recorder)
+            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['local'].wait(), timeout=_LEG_WAIT_SECS,
-                label='local leg reported done',
-            )
+            await _until_awaited(local_fake.run_merge_verify)
+            assert not check.done(), 'the check must wait for the remote leg before raising'
         finally:
             remote_gate.set()
         with pytest.raises(ValueError, match='boom'):
             await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert sorted(recorder.done) == ['laptop', 'local']
         remote_fake.run_merge_verify.assert_awaited_once()
 
 

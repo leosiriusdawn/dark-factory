@@ -331,14 +331,15 @@ class EventType(StrEnum):
     #   - merge_shadow's warm/cold compare emits a wholly different
     #     {merge_commit, shadow_compare, warm_test_count, cold_test_count}.
     verdict_parity_ok = 'verdict_parity_ok'
-    # A due drift check could not acquire both host slots within its settle
-    # window, or a warm lane where a pool is configured, so it ran nothing and
-    # re-arms for the next landing.  Producer:
-    # merge_lane/drift.py::_run_drift_check.  Payload {merge_sha,
-    # consecutive_deferrals, hosts, cause, detail}, hosts being
-    # HostAllocator.host_states(), cause a DriftDeferralCause value and detail
-    # the cause's own report (why no warm lane could be seeded), else null.
-    drift_check_deferred = 'drift_check_deferred'
+    # A counted landing made a drift check owed (task 11001).  Producer:
+    # merge_lane/drift.py::DriftCheck.note_landing.  Payload {merge_sha: the
+    # commit that landing rested on, or null; land_count}.
+    drift_check_owed = 'drift_check_owed'
+    # A landing resting on a remote's verify of a commit on main settled the
+    # owed drift check (task 11001).  Producer:
+    # merge_lane/drift.py::DriftCheck.note_landing.  Payload {merge_sha,
+    # vouching_request_id, first_leg_host, first_leg_accepted, legs_to_run}.
+    drift_check_sampled = 'drift_check_sampled'
     # A drift check's other outcomes (task 11000).  Producer:
     # verify_runner.py::DriftDetector.check; payload
     # drift_conclusion.py::DriftFinding.event_data, diverged adding `escalated`.

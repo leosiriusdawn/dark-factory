@@ -3946,15 +3946,12 @@ class DriftDetector:
         spec: MergeVerifySpec,
         *,
         probe: DivergenceProbe,
-        on_leg_done: Callable[[VerifyRunner], Awaitable[None]] | None = None,
     ) -> DriftCheckResult:
         """Run *merge_sha* on both runners at once, conclude, and record the outcome.
 
         *probe* re-runs a failing leg on its own host (drift_conclusion.conclude).
-        *on_leg_done* is awaited once per first leg, with that leg's runner, as
-        soon as the leg ends (pass, fail or raise), so a caller can free that
-        host while the other leg still runs.  A remote RunnerUnavailable is
-        reported before its leg's *on_leg_done*.  A leg is never cancelled
+        Each runner holds its own host for as long as its leg runs (task 11001's
+        drift legs claim and release their own slots).  A leg is never cancelled
         because its sibling failed; an unexpected leg exception is raised once
         both legs have ended.
 
@@ -3971,7 +3968,7 @@ class DriftDetector:
         if local is None or remote is None:
             return self._report(_no_result(merge_sha, NoResultReason.NO_ELIGIBLE_REMOTE))
 
-        results = await self._run_legs(local, remote, merge_sha, spec, on_leg_done)
+        results = await self._run_legs(local, remote, merge_sha, spec)
         if results is None:
             # No verdict ≠ divergence (Invariant 5): a closed/flaky host must
             # never raise a false drift alarm.
@@ -4011,7 +4008,6 @@ class DriftDetector:
         remote: VerifyRunner,
         merge_sha: str,
         spec: MergeVerifySpec,
-        on_leg_done: Callable[[VerifyRunner], Awaitable[None]] | None,
     ) -> tuple[VerifyResult, VerifyResult] | None:
         """Both legs' results, or None when either leg's runner was unavailable."""
 
@@ -4020,13 +4016,8 @@ class DriftDetector:
                 return await runner.run_merge_verify(merge_sha, spec)
             except RunnerUnavailable as exc:
                 if runner is remote:
-                    # Benched BEFORE on_leg_done frees its slot, so nothing is
-                    # dispatched onto a host that just failed.
                     self._pool.report_unavailable(runner.name, exc)
                 raise
-            finally:
-                if on_leg_done is not None:
-                    await on_leg_done(runner)
 
         local_outcome, remote_outcome = await asyncio.gather(
             _leg(local), _leg(remote), return_exceptions=True,
