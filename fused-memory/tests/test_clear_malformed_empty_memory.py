@@ -13,7 +13,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import load_script_module
+from _fm_helpers import load_script_module, pydantic_spec
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -22,6 +22,7 @@ from _store_mutation_preflight_contract import (
 )
 
 from fused_memory.backends.mem0_client import Mem0Backend
+from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.maintenance._utils import MaintenanceStores
 from fused_memory.models.scope import Scope
 from fused_memory.services.memory_service import MemoryService
@@ -61,7 +62,7 @@ def _stores_over(payload: dict | None) -> Any:
     returns *payload* (None is an absent record); the service double has no
     backend attribute, and the write journal is a WriteJournal double. Typed
     Any so the doubles' assert_* API type-checks."""
-    config = MagicMock()
+    config = MagicMock(spec_set=pydantic_spec(FusedMemoryConfig))
     config.mem0.collection_prefix = 'fused'
     mem0 = MagicMock(spec=Mem0Backend)
     mem0.get_point_by_id = AsyncMock(return_value=payload)
