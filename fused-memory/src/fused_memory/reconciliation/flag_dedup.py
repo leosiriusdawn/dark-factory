@@ -354,6 +354,7 @@ from fused_memory.recon_state.recon_ledger import (
     nonnegative_int_from_payload,
 )
 from fused_memory.reconciliation.flag_identity import (
+    FlagSubject,
     FlagTypeFamily,
     canonical_flag_type_family,
     compute_marker_signature,
@@ -402,8 +403,7 @@ class _SuppressionMetadata(TypedDict):
     per-component query (``filters={'task_id': '544'}``) does NOT match it —
     only an exact-composite-string query does. Per-component matching for a
     composite record is provided solely by the ``recon_ledger`` read path
-    (``filter_suppressed``, via :func:`_decompose_suppression_task_id`), not
-    by the Mem0 mirror.
+    (``filter_suppressed``), not by the Mem0 mirror.
 
     Reader (``filter_suppressed``) tolerates and str-coerces both ``int``
     and ``str`` task_ids for backward compat with legacy hand-authored
@@ -436,105 +436,166 @@ class SuppressionPayload(TypedDict):
     metadata: _SuppressionMetadata
 
 
-def _decompose_suppression_task_id(tid: str) -> list[str]:
-    """Split a ``stage1_flag_suppression`` ledger row's ``task_id`` into its
-    component id string(s) (task 2454).
+@dataclass(frozen=True)
+class _ActiveSuppression:
+    """One active ``stage1_flag_suppression`` row, parsed once for matching.
 
-    A single-id row (e.g. ``'42'``) decomposes to a one-element list
-    (``['42']``). A composite comma-joined row (e.g. ``'2405,540,544'``, a
-    signature spanning multiple projects) decomposes to one entry per id,
-    each stripped of surrounding whitespace. Falsy/empty input (or input
-    that decomposes to only blank components, e.g. ``','``) returns ``[]``.
-
-    Only the SUPPRESSION row's task_id is ever decomposed by this helper --
-    a flag's own task_id is never split (see :func:`filter_suppressed`).
-    :func:`_flag_candidate_task_ids` (task 3476) is the separate
-    splitter that DOES decompose a flag's own composite task_id, for its own
-    task-resolution purposes; that claim above stays true of this helper.
-
-    Pure, sync, no I/O.
+    ``components`` is :func:`parse_flag_subject` of the row's ``task_id``;
+    ``family`` is :func:`canonical_flag_type_family` of its ``flag_type``, or
+    ``None`` for a wildcard (``flag_type == ''``) row.
     """
-    if not tid:
-        return []
-    return [p.strip() for p in tid.split(',') if p.strip()]
+
+    record: ReconLedgerRecord
+    components: frozenset[str]
+    family: str | None
 
 
-#: ``(project_id, task_id, family)`` keys for which :func:`filter_suppressed`
-#: has already logged a flag_type-family-collision WARNING (task 2503
-#: amendment, reviewer_comprehensive robustness_log_noise). Suppression rows
-#: never expire (``expires_at=None``), and ``filter_suppressed`` rebuilds its
-#: ``suppressed`` map from scratch on every call with no memory of prior
-#: calls -- so a pre-existing (e.g. legacy or composite-seeded) collision
-#: between two distinct raw flag_types would otherwise re-emit the identical
-#: WARNING on EVERY reconciliation cycle indefinitely. This module-level set
-#: makes the log "once per distinct collision key for the life of the
-#: process" rather than "once per call". Tests that assert on this WARNING
-#: must reset this between cases -- see the
+@dataclass(frozen=True)
+class _SuppressionMatch:
+    """The rows matching one flag subject, and the components none of them covers."""
+
+    rows: tuple[_ActiveSuppression, ...]
+    uncovered: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SuppressionFilterOutcome:
+    """What :func:`filter_suppressed` kept."""
+
+    kept_flags: list[dict[str, Any]]
+
+
+#: ``(project_id, task_id component, family)`` keys for which
+#: :func:`filter_suppressed` has already logged a flag_type-family-collision
+#: WARNING (task 2503 amendment, reviewer_comprehensive
+#: robustness_log_noise). Suppression rows never expire (``expires_at=None``)
+#: and every call re-reads them, so a pre-existing collision between two
+#: distinct raw flag_types would otherwise re-emit the identical WARNING on
+#: EVERY reconciliation cycle. This set makes the log "once per distinct
+#: collision key for the life of the process". Tests that assert on this
+#: WARNING must reset it between cases -- see the
 #: ``_reset_flag_type_family_collision_warning_cache`` autouse fixture in
 #: test_flag_dedup.py.
 #:
 #: UNBOUNDED GROWTH (task 2503 amendment, reviewer_comprehensive
-#: robustness_resource): this set has no eviction and accumulates for the
-#: life of the process -- one entry per distinct ``(project_id, task_id,
-#: family)`` collision ever observed, never per reconciliation cycle or per
-#: flag filtered. Accepted as-is rather than capped (e.g. LRU/maxlen): actual
-#: cardinality is bounded by the number of distinct legacy/composite-seeded
-#: flag_type collisions across all suppression rows ever written, which is
-#: expected to be small (a collision is a data-quality signal, not the common
-#: case) -- and a size-based cap would let the WARNING re-fire for an evicted
-#: key on a later cycle, silently breaking the "once per process lifetime"
-#: contract this cache exists to provide, for exactly the long-lived-process
-#: case a cap would aim to help. Revisit with a bounded cache only if this
-#: assumption is ever observed to not hold in practice.
+#: robustness_resource): no eviction, one entry per distinct collision ever
+#: observed. Accepted rather than capped: a collision is a data-quality signal,
+#: not the common case, and a size-based cap would let the WARNING re-fire for
+#: an evicted key, breaking the "once per process lifetime" contract.
 _WARNED_FLAG_TYPE_FAMILY_COLLISIONS: set[tuple[str, str, str]] = set()
+
+
+def _parse_active_suppressions(
+    project_id: str, rows: list[ReconLedgerRecord]
+) -> list[_ActiveSuppression]:
+    """Parse the listed rows, skipping any whose task_id has no components.
+
+    Also logs the flag_type family-collision WARNING (see
+    :func:`filter_suppressed`'s ACCEPTED RISK paragraph): two DISTINCT raw
+    scoped flag_types for one task_id component collapsing into one family.
+    A component already covered by a wildcard row seen earlier is not
+    examined further.
+    """
+    active: list[_ActiveSuppression] = []
+    raw_types_by_component: dict[str, dict[str, set[str]] | None] = {}
+    for row in rows:
+        components = parse_flag_subject(row.task_id).components
+        if not components:
+            continue
+        family = canonical_flag_type_family(row.flag_type) if row.flag_type else None
+        active.append(_ActiveSuppression(row, frozenset(components), family))
+        for component in components:
+            if component in raw_types_by_component and raw_types_by_component[component] is None:
+                continue
+            if family is None:
+                raw_types_by_component[component] = None
+                continue
+            families = raw_types_by_component.get(component)
+            if families is None:
+                families = raw_types_by_component[component] = {}
+            raw_variants = families.setdefault(family, set())
+            if raw_variants and row.flag_type not in raw_variants:
+                _warn_flag_type_family_collision(
+                    project_id, component, family, raw_variants | {row.flag_type}
+                )
+            raw_variants.add(row.flag_type)
+    return active
+
+
+def _warn_flag_type_family_collision(
+    project_id: str, component: str, family: str, raw_flag_types: set[str]
+) -> None:
+    collision_key = (project_id, component, family)
+    if collision_key in _WARNED_FLAG_TYPE_FAMILY_COLLISIONS:
+        return
+    _WARNED_FLAG_TYPE_FAMILY_COLLISIONS.add(collision_key)
+    logger.warning(
+        'filter_suppressed: flag_type family collision for project'
+        ' %s task_id=%s: family=%r groups distinct raw flag_types'
+        ' %r -- verify these describe the same finding (task 2503'
+        ' accepted over-suppression risk; logged once per'
+        ' project/task_id/family for the process lifetime)',
+        project_id,
+        component,
+        family,
+        sorted(raw_flag_types),
+    )
+
+
+def _match_suppressions(
+    active: list[_ActiveSuppression], subject: FlagSubject, flag_type: object
+) -> _SuppressionMatch:
+    """The suppression rule, shared by the filter and the writer's coverage check.
+
+    A row matches when it covers any of *subject*'s components AND it is a
+    wildcard or its family is *flag_type*'s family.  A ``None`` *flag_type*
+    matches only wildcard rows; so does ``''``, whose family no scoped row has.
+    """
+    flag_family = None if flag_type is None else canonical_flag_type_family(str(flag_type))
+    rows = tuple(
+        row
+        for row in active
+        if subject.covered_by(row.components)
+        and (row.family is None or row.family == flag_family)
+    )
+    covered = {component for row in rows for component in subject.covered_by(row.components)}
+    return _SuppressionMatch(
+        rows=rows, uncovered=tuple(c for c in subject.components if c not in covered)
+    )
 
 
 async def filter_suppressed(
     memory_service: Any,
     project_id: str,
     flags: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
+    *,
+    run_id: str,
+) -> SuppressionFilterOutcome:
     """Drop flags matched by an active ``stage1_flag_suppression`` ledger record.
 
     Reads ``memory_service.recon_ledger.list_suppressions(project_id)`` -- an
     indexed ``(project_id, record_kind, state)`` query on the
-    ``recon_ledger`` table (no Mem0 search) -- then builds a
-    ``task_id -> (wildcard | flag_types)`` map from the returned rows'
-    ``task_id``/``flag_type`` columns:
+    ``recon_ledger`` table (no Mem0 search).  Both a row's ``task_id`` and a
+    flag's ``task_id`` are read with :func:`parse_flag_subject`, so either
+    may be a composite comma-joined id (``'2405,540,544'``).
 
-    - A row's ``task_id`` is DECOMPOSED into its component id(s) via
-      :func:`_decompose_suppression_task_id` before indexing (task 2454): a
-      single-id row (e.g. ``'42'``) decomposes to one component, while a
-      composite comma-joined row (e.g. ``'2405,540,544'``, mixing ids across
-      projects) decomposes to one entry per id -- so a single-component flag
-      lookup (e.g. ``task_id=544``) matches even though the ledger row is a
-      composite. Read-time decomposition (rather than write-time fan-out)
-      also matches any pre-existing/opaque composite row. Only the
-      SUPPRESSION row's task_id is decomposed -- the flag-side task_id
-      (below) is never split.
-    - A row with ``flag_type == ''`` is a WILDCARD -- it blanket-suppresses
-      every flag_type for each of its component task_id(s).
-    - A row with a non-empty ``flag_type`` is SCOPED -- it suppresses that
-      (component task_id, flag_type) pair AND any FAMILY VARIANT of
-      ``flag_type`` (task 2503): the scoped allowlist stores
-      :func:`canonical_flag_type_family` of each row's ``flag_type`` rather
-      than the raw string, so a case/separator/whitespace/word-order
-      variant (e.g. ``'deliverable_missing'`` for a seeded
-      ``'missing_deliverable'`` row) is also recognized as suppressed.
-      Family matching is a strict superset of exact-string matching -- an
-      exact match still matches, since :func:`canonical_flag_type_family`
-      is a pure function of its input.
-    - When both a scoped and a wildcard row (or component) exist for the
-      same task_id (in either row order), the wildcard wins -- union
-      semantics, since a blanket suppression cannot be narrowed by a more
-      specific record.
+    - A row with ``flag_type == ''`` is a WILDCARD: it suppresses every
+      flag_type for each of its components.
+    - A row with a non-empty ``flag_type`` is SCOPED: it suppresses that
+      flag_type and any FAMILY VARIANT of it (task 2503), compared through
+      :func:`canonical_flag_type_family`, so ``'deliverable_missing'``
+      matches a ``'missing_deliverable'`` row.  A flag with no
+      ``flag_type`` matches only wildcard rows.
 
-    A flag is dropped iff its ``task_id`` has a wildcard entry, or has a
-    scoped entry whose family set contains the flag's (str-coerced,
-    family-canonicalized) ``flag_type``. A flag with no ``flag_type``
-    (``None``/absent) can never match a scoped entry -- it is kept unless
-    the task_id entry is a wildcard. The remaining flags are returned
-    unchanged so they can proceed through the signature-dedup loop.
+    A flag is DROPPED when any row matches it: the row shares at least one
+    component with the flag's task_id and is a wildcard or of the flag's
+    family.  So a row ``'3105'`` drops flags ``'3105'``, ``'3105,4223'`` and
+    ``'4223,3105'``.  A flag whose task_id has no components (``None``,
+    ``''``, ``','``, a bool or a float) is always kept, as is a row with
+    none.  The kept flags are returned unchanged in
+    :attr:`SuppressionFilterOutcome.kept_flags`, so they can proceed through
+    the signature-dedup loop.  *run_id* names the reconciliation run doing
+    the filtering.
 
     ACCEPTED RISK -- word-order collisions (task 2503 review;
     reviewer_comprehensive over-suppression-risk): :func:`canonical_flag_type_family`
@@ -548,34 +609,26 @@ async def filter_suppressed(
     (see the task 2503 design_decisions entry and
     :func:`canonical_flag_type_family`'s docstring): under-suppression (missing
     a genuine reworded/reordered-variant match) was judged the worse failure
-    mode. As a partial mitigation, the row-scan below logs a WARNING whenever
+    mode. As a partial mitigation, the row parse logs a WARNING whenever
     it observes two DISTINCT raw ``flag_type`` values for the same task_id
     collapsing into the same family, so an operator can audit the ledger for a
     suspected collision -- this can only detect a collision AMONG SUPPRESSION
-    ROWS themselves, not between a row and a flag being filtered, since only
-    the ledger side is available for comparison in this function. Since
+    ROWS themselves, not between a row and a flag being filtered. Since
     suppression rows never expire, this WARNING is throttled to at most once
     per ``(project_id, task_id, family)`` for the life of the process (task
     2503 amendment, reviewer_comprehensive robustness_log_noise) -- see
-    :data:`_WARNED_FLAG_TYPE_FAMILY_COLLISIONS` -- so a persistent benign
-    collision in a pre-existing (legacy or composite-seeded) row cannot flood
-    the log with an identical WARNING on every reconciliation cycle.
-
-    Rows with ``task_id == ''`` (or which decompose to no components) are
-    skipped when building the map (a degenerate/malformed suppression with
-    no task target) -- this mirrors the old producer-side guard that
-    rejected a missing/empty ``task_id``.
+    :data:`_WARNED_FLAG_TYPE_FAMILY_COLLISIONS`.
 
     Conservative pass-through (zero I/O beyond the attribute check itself):
     when *flags* is empty, or ``memory_service.recon_ledger`` is unset/
-    ``None`` (ledger disabled or not yet wired), *flags* is returned
-    unchanged -- the same "no suppression in effect" contract the old
-    Mem0-search-exception path provided. The same pass-through applies, with
-    a WARNING logged, when ``list_suppressions`` itself raises -- a ledger
-    read failure must never abort the caller's whole ``dedup_flags`` batch.
+    ``None`` (ledger disabled or not yet wired), every flag is kept -- the
+    same "no suppression in effect" contract the old Mem0-search-exception
+    path provided. The same pass-through applies, with a WARNING logged, when
+    ``list_suppressions`` itself raises -- a ledger read failure must never
+    abort the caller's whole ``dedup_flags`` batch.
     """
     if not flags:
-        return []
+        return SuppressionFilterOutcome(kept_flags=[])
 
     ledger = getattr(memory_service, 'recon_ledger', None)
     if ledger is None:
@@ -585,7 +638,7 @@ async def filter_suppressed(
             project_id,
             len(flags),
         )
-        return flags
+        return SuppressionFilterOutcome(kept_flags=list(flags))
 
     try:
         rows = await ledger.list_suppressions(project_id)
@@ -599,93 +652,17 @@ async def filter_suppressed(
             len(flags),
             exc_info=True,
         )
-        return flags
+        return SuppressionFilterOutcome(kept_flags=list(flags))
 
-    # task_id (str) -> None (wildcard/blanket) | dict[family -> set(raw
-    # flag_type strings observed for that family)].  See docstring for
-    # wildcard-wins union semantics.  Each row's task_id is decomposed into
-    # its component id(s) (task 2454) so a composite comma-joined row indexes
-    # every component.  The inner dict (rather than a flat set[str] of
-    # families) retains the raw strings purely so a FAMILY COLLISION -- two
-    # distinct raw flag_types landing in the same family bucket -- can be
-    # logged as a monitoring/audit signal (see "ACCEPTED RISK" above);
-    # membership testing for suppression matching (`family in allowlist`,
-    # below in `_keep`) is unaffected by this extra bookkeeping since `in` on
-    # a dict tests its keys.
-    suppressed: dict[str, dict[str, set[str]] | None] = {}
-    for row in rows:
-        if not row.task_id:
-            continue  # degenerate row with no task target; can never match a kept flag
-
-        for tid_str in _decompose_suppression_task_id(row.task_id):
-            if tid_str in suppressed and suppressed[tid_str] is None:
-                continue  # already wildcard for this task_id; cannot be narrowed further
-
-            if not row.flag_type:
-                # Wildcard/blanket row -> overrides any scoped entry accumulated
-                # so far for this task_id (union semantics: wildcard wins).
-                suppressed[tid_str] = None
-                continue
-
-            scoped = suppressed.get(tid_str)
-            if not isinstance(scoped, dict):
-                scoped = {}
-                suppressed[tid_str] = scoped
-            # Store the flag_type FAMILY key (task 2503), not the raw string, so a
-            # case/separator/word-order variant is recognized as the same finding.
-            family = canonical_flag_type_family(row.flag_type)
-            raw_variants = scoped.setdefault(family, set())
-            if raw_variants and row.flag_type not in raw_variants:
-                # Monitoring/audit signal (task 2503 amendment,
-                # reviewer_comprehensive over-suppression-risk): two DISTINCT
-                # raw flag_type strings for the same task_id collapsed into the
-                # same family. This may be a benign reworded/reordered variant
-                # of the SAME finding (the intended case) or a genuine
-                # token-multiset collision between two DIFFERENT findings (the
-                # accepted-risk failure mode) -- this function cannot tell
-                # which, so it surfaces both raw values for operator review.
-                # Logged at most ONCE per (project_id, task_id, family) for the
-                # life of the process (task 2503 amendment,
-                # reviewer_comprehensive robustness_log_noise): suppression
-                # rows never expire, so an unfixed benign collision would
-                # otherwise flood the log with an identical WARNING on every
-                # reconciliation cycle.
-                collision_key = (project_id, tid_str, family)
-                if collision_key not in _WARNED_FLAG_TYPE_FAMILY_COLLISIONS:
-                    _WARNED_FLAG_TYPE_FAMILY_COLLISIONS.add(collision_key)
-                    logger.warning(
-                        'filter_suppressed: flag_type family collision for project'
-                        ' %s task_id=%s: family=%r groups distinct raw flag_types'
-                        ' %r -- verify these describe the same finding (task 2503'
-                        ' accepted over-suppression risk; logged once per'
-                        ' project/task_id/family for the process lifetime)',
-                        project_id,
-                        tid_str,
-                        family,
-                        sorted(raw_variants | {row.flag_type}),
-                    )
-            raw_variants.add(row.flag_type)
-
-    def _keep(f: dict[str, Any]) -> bool:
-        flag_tid = f.get('task_id')
-        if flag_tid is None or flag_tid == '':
-            return True  # symmetric with producer-side suppression-record guard above
-        tid_str = str(flag_tid)
-        if tid_str not in suppressed:
-            return True
-        allowlist = suppressed[tid_str]
-        if allowlist is None:
-            return False  # wildcard/blanket suppression
-        flag_type = f.get('flag_type')
-        if flag_type is None:
-            return True  # cannot match a scoped allowlist without a flag_type
-        # ACCEPTED RISK (see docstring): this is a TOKEN-MULTISET (word-order
-        # insensitive) match, so a flag_type that merely shares tokens with an
-        # unrelated suppressed finding for this task_id (e.g. 'missing_user'
-        # vs 'user_missing') is treated as covered here.
-        return canonical_flag_type_family(str(flag_type)) not in allowlist
-
-    return [f for f in flags if _keep(f)]
+    active = _parse_active_suppressions(project_id, rows)
+    kept = [
+        flag
+        for flag in flags
+        if not _match_suppressions(
+            active, parse_flag_subject(flag.get('task_id')), flag.get('flag_type')
+        ).rows
+    ]
+    return SuppressionFilterOutcome(kept_flags=kept)
 
 
 # --------------------------------------------------------------------------- #
@@ -1430,7 +1407,7 @@ async def dedup_flags(
     # Drop flags for tasks with active stage1_flag_suppression records BEFORE
     # the signature-dedup loop so suppressed flags never reach the per-flag
     # marker path.
-    flags = await filter_suppressed(memory_service, project_id, flags)
+    flags = (await filter_suppressed(memory_service, project_id, flags, run_id=run_id)).kept_flags
 
     result: list[dict[str, Any]] = []
     # ONE cross-project get_task memo for the whole batch (task 4381
@@ -1853,8 +1830,7 @@ def build_suppression_payload(
     stores the full joined string, so only an exact-composite-string query
     matches it; a per-component query does not. Per-component matching for a
     composite record is provided solely by the ``recon_ledger`` read path
-    (:func:`filter_suppressed`, via :func:`_decompose_suppression_task_id`),
-    not by the Mem0 mirror.
+    (:func:`filter_suppressed`), not by the Mem0 mirror.
 
     ``project_id`` is intentionally absent — it is a write-time concern that
     must be passed separately to ``memory_service.add_memory``, keeping this
@@ -1901,7 +1877,7 @@ async def _existing_suppression_coverage(
     :func:`canonical_flag_type_family` keys already covered by existing
     scoped rows for *tid*. A row covers *tid* iff ``tid == row.task_id``
     (exact match, catching an exact-composite duplicate) OR ``tid`` is one of
-    ``row.task_id``'s components per :func:`_decompose_suppression_task_id`
+    ``row.task_id``'s components per :func:`parse_flag_subject`
     (task 2503 step-8; reuses task 2454's read-time decomposition) -- so a
     single-id write is recognized as covered by a pre-existing composite
     cross-project row (e.g. ``'2405,540,544'``). Coverage across multiple
@@ -1956,7 +1932,7 @@ async def _existing_suppression_coverage(
     wildcard = False
     families: set[str] = set()
     for row in rows:
-        if tid != row.task_id and tid not in _decompose_suppression_task_id(row.task_id):
+        if tid != row.task_id and tid not in parse_flag_subject(row.task_id).components:
             continue
         if not row.flag_type:
             wildcard = True
@@ -5089,11 +5065,6 @@ def _flag_candidate_task_ids(flag: dict[str, Any]) -> list[str]:
     2. ``flag['cited_tasks'][].task_id``, non-dict entries skipped.
        ``project_id`` is deliberately NOT filtered on; see
        :func:`filter_accounted_cluster_growth_flags`' docstring.
-
-    NOT :func:`_decompose_suppression_task_id`: that helper's contract reserves
-    comma-decomposition for suppression LEDGER rows and states that a flag's
-    own task_id is never split by it.  ``parse_flag_subject`` is the separate
-    splitter for a flag's own task_id.
 
     Total over malformed LLM-authored input.  Results are deduped ACROSS both
     channels, keeping first position; returns ``[]`` when nothing resolvable

@@ -657,7 +657,7 @@ class TestFilterSuppressed:
         """(a) Empty flags input → empty result + zero I/O (ledger never queried)."""
         from fused_memory.reconciliation.flag_dedup import filter_suppressed
 
-        result = await filter_suppressed(ledger_memory_service, 'p', [])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [], run_id='run-1')).kept_flags
         assert result == []
         ledger_memory_service.search.assert_not_called()
 
@@ -670,7 +670,7 @@ class TestFilterSuppressed:
             {'task_id': 42, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'stale_metadata'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == flags
 
     @pytest.mark.asyncio
@@ -680,7 +680,7 @@ class TestFilterSuppressed:
         from fused_memory.reconciliation.flag_dedup import filter_suppressed
 
         await _seed_suppression(ledger_memory_service.recon_ledger, 'p', '42', '')
-        await filter_suppressed(ledger_memory_service, 'p', [{'task_id': 42, 'flag_type': 'x'}])
+        await filter_suppressed(ledger_memory_service, 'p', [{'task_id': 42, 'flag_type': 'x'}], run_id='run-1')
         ledger_memory_service.search.assert_not_called()
 
     @pytest.mark.asyncio
@@ -709,7 +709,7 @@ class TestFilterSuppressed:
         ]
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.flag_dedup'):
-            result = await filter_suppressed(ledger_memory_service, 'p', flags)
+            result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
 
         assert result == flags
         assert any(
@@ -749,7 +749,7 @@ class TestFilterSuppressed:
         unrelated_flag = {'task_id': 99, 'flag_type': 'stale_metadata'}
         flags = [suppressed_flag, unrelated_flag]
 
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert len(result) == 1
         assert result[0] == unrelated_flag
 
@@ -762,7 +762,7 @@ class TestFilterSuppressed:
         await _seed_suppression(ledger_memory_service.recon_ledger, 'p', '', '')
 
         flags = [{'task_id': 42, 'flag_type': 'missing_deliverable'}]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert len(result) == 1
         assert result[0] == flags[0]
 
@@ -796,7 +796,7 @@ class TestFilterSuppressed:
             await _seed_suppression(ledger_memory_service.recon_ledger, 'p', seeded_task_id, '')
 
         flag_with_none_task_id = {'task_id': None, 'flag_type': 'missing_deliverable'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag_with_none_task_id])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag_with_none_task_id], run_id='run-1')).kept_flags
 
         assert result == [flag_with_none_task_id], (
             f'[{label}] Expected flag with task_id=None to be preserved but got: {result}'
@@ -818,9 +818,9 @@ class TestFilterSuppressed:
 
         suppressed_flag = {'task_id': 452, 'flag_type': 'human_review_required_deferred'}
         surviving_flag = {'task_id': 452, 'flag_type': 'live_workflow_recurrence_counter_needed'}
-        result = await filter_suppressed(
-            ledger_memory_service, 'p', [suppressed_flag, surviving_flag]
-        )
+        result = (await filter_suppressed(
+            ledger_memory_service, 'p', [suppressed_flag, surviving_flag], run_id='run-1'
+        )).kept_flags
 
         assert result == [surviving_flag]
 
@@ -834,7 +834,7 @@ class TestFilterSuppressed:
 
         flag_a = {'task_id': 452, 'flag_type': 'human_review_required_deferred'}
         flag_b = {'task_id': 452, 'flag_type': 'live_workflow_recurrence_counter_needed'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag_a, flag_b])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag_a, flag_b], run_id='run-1')).kept_flags
 
         assert result == []
 
@@ -852,7 +852,7 @@ class TestFilterSuppressed:
         await _seed_suppression(
             ledger_memory_service.recon_ledger, 'p', '452', 'human_review_required_deferred'
         )
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag_no_type])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag_no_type], run_id='run-1')).kept_flags
         assert result == [flag_no_type], 'flag_type=None cannot match a scoped allowlist'
 
         wildcard_ledger = ReconLedgerStore(tmp_path / 'wildcard_reconciliation.db')
@@ -861,7 +861,7 @@ class TestFilterSuppressed:
             await _seed_suppression(wildcard_ledger, 'p', '452', '')
             wildcard_service = AsyncMock()
             wildcard_service.recon_ledger = wildcard_ledger
-            result2 = await filter_suppressed(wildcard_service, 'p', [flag_no_type])
+            result2 = (await filter_suppressed(wildcard_service, 'p', [flag_no_type], run_id='run-1')).kept_flags
             assert result2 == [], 'wildcard row must still drop a flag with no flag_type'
         finally:
             await wildcard_ledger.close()
@@ -887,7 +887,7 @@ class TestFilterSuppressed:
         )
 
         suppressed_flag = {'task_id': flag_task_id, 'flag_type': 'human_review_required_deferred'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [suppressed_flag])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [suppressed_flag], run_id='run-1')).kept_flags
         assert result == []
 
     @pytest.mark.asyncio
@@ -923,7 +923,7 @@ class TestFilterSuppressed:
 
         flag_a = {'task_id': 452, 'flag_type': 'human_review_required_deferred'}
         flag_b = {'task_id': 452, 'flag_type': 'live_workflow_recurrence_counter_needed'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag_a, flag_b])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag_a, flag_b], run_id='run-1')).kept_flags
         assert result == []
 
 
@@ -958,7 +958,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 544, 'flag_type': 'stale_metadata'},
             {'task_id': 99, 'flag_type': 'missing_deliverable'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == [{'task_id': 99, 'flag_type': 'missing_deliverable'}]
 
     @pytest.mark.asyncio
@@ -974,7 +974,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 2425, 'flag_type': 'z'},
             {'task_id': 99, 'flag_type': 'x'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == [{'task_id': 99, 'flag_type': 'x'}]
 
     @pytest.mark.asyncio
@@ -995,7 +995,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 2405, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'missing_deliverable'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == [{'task_id': 99, 'flag_type': 'missing_deliverable'}]
 
     @pytest.mark.asyncio
@@ -1012,7 +1012,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 544, 'flag_type': 'a'},
             {'task_id': '544', 'flag_type': 'b'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == []
 
     @pytest.mark.asyncio
@@ -1029,9 +1029,9 @@ class TestFilterSuppressedComposite:
 
         suppressed_flag = {'task_id': 544, 'flag_type': 'human_review_required_deferred'}
         surviving_flag = {'task_id': 544, 'flag_type': 'live_workflow_recurrence_counter_needed'}
-        result = await filter_suppressed(
-            ledger_memory_service, 'p', [suppressed_flag, surviving_flag]
-        )
+        result = (await filter_suppressed(
+            ledger_memory_service, 'p', [suppressed_flag, surviving_flag], run_id='run-1'
+        )).kept_flags
         assert result == [surviving_flag]
 
     @pytest.mark.asyncio
@@ -1053,7 +1053,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 544, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'missing_deliverable'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == [{'task_id': 99, 'flag_type': 'missing_deliverable'}]
 
     @pytest.mark.asyncio
@@ -1067,14 +1067,10 @@ class TestFilterSuppressedComposite:
     async def test_degenerate_composite_row_decomposes_to_no_components_is_skipped(
         self, ledger_memory_service, degenerate_task_id
     ):
-        """A row whose task_id decomposes to NO components (e.g. ',' or
-        ', ,') is truthy -- it passes the ``if not row.task_id`` guard at
-        flag_dedup.py:310 -- but must still be skipped when building the
-        suppressed map, since _decompose_suppression_task_id returns [] for
-        it and contributes no entries. All input flags must pass through
-        unchanged; this pins the guard's interaction with the
-        empty-decomposition branch, which the well-formed 2-/3-id composite
-        tests above never exercise."""
+        """A row whose task_id is truthy but parses to NO components (e.g.
+        ',' or ', ,') under flag_identity.parse_flag_subject can match no
+        flag, so all input flags pass through unchanged. The well-formed
+        2-/3-id composite tests above never exercise this branch."""
         from fused_memory.reconciliation.flag_dedup import filter_suppressed
 
         await _seed_suppression(ledger_memory_service.recon_ledger, 'p', degenerate_task_id, '')
@@ -1083,7 +1079,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 452, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'stale_metadata'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == flags
 
 
@@ -1256,7 +1252,7 @@ class TestFilterSuppressedFlagTypeFamily:
         )
 
         flag = {'task_id': 544, 'flag_type': flag_flag_type}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag], run_id='run-1')).kept_flags
         assert result == [], (
             f'flag_type={flag_flag_type!r} should be recognized as the same '
             f'family as the seeded missing_deliverable suppression'
@@ -1273,7 +1269,7 @@ class TestFilterSuppressedFlagTypeFamily:
         )
 
         flag = {'task_id': 544, 'flag_type': 'stale_metadata'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag], run_id='run-1')).kept_flags
         assert result == [flag]
 
     @pytest.mark.asyncio
@@ -1295,7 +1291,7 @@ class TestFilterSuppressedFlagTypeFamily:
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.flag_dedup'):
             await filter_suppressed(
-                ledger_memory_service, 'p', [{'task_id': 1, 'flag_type': 'unrelated'}]
+                ledger_memory_service, 'p', [{'task_id': 1, 'flag_type': 'unrelated'}], run_id='run-1'
             )
 
         assert any(
@@ -1321,7 +1317,7 @@ class TestFilterSuppressedFlagTypeFamily:
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.flag_dedup'):
             await filter_suppressed(
-                ledger_memory_service, 'p', [{'task_id': 544, 'flag_type': 'missing_deliverable'}]
+                ledger_memory_service, 'p', [{'task_id': 544, 'flag_type': 'missing_deliverable'}], run_id='run-1'
             )
 
         assert not any('family collision' in record.message for record in caplog.records)
@@ -2000,7 +1996,7 @@ class TestWriteSuppressionRecord:
             {'task_id': 42, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'missing_deliverable'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
 
         assert result == [{'task_id': 99, 'flag_type': 'missing_deliverable'}]
 
