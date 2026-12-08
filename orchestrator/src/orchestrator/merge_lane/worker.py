@@ -71,7 +71,13 @@ from orchestrator.main_health_fix_owner import (
     ensure_main_fix_owner,
 )
 from orchestrator.main_probe_turns import MainProbeTurns
-from orchestrator.merge_lane.cas_cursor import CasCursor, CasExhausted, GateSpan, rebased_tip
+from orchestrator.merge_lane.cas_cursor import (
+    CasCursor,
+    CasExhausted,
+    GateSpan,
+    RebasedTip,
+    rebased_tip,
+)
 from orchestrator.merge_lane.cas_loop import (
     CasAdvanced,
     advance_past_lost_cas,
@@ -15538,8 +15544,9 @@ class SpeculativeMergeWorker:
 
         True when a successor already carried the candidate onto main.
         Otherwise the rebased tree's gate re-verify is launched and parked on
-        ``entry.gate``, and this returns False with no await after the park,
-        so the caller sees the gate the moment this returns.
+        ``entry.gate`` (:meth:`_park_gate`), or the request blocked when the
+        rebase finds its retry budget spent, and this returns False with no
+        await after the park, so the caller sees the gate the moment this returns.
 
         The pre-rebase commit is recorded dead before the gate runs. If the
         gate clears it as ``GateClearance.docs_delta``, the commit is released
@@ -15568,6 +15575,18 @@ class SpeculativeMergeWorker:
             notify_merger=False,
         )
         self._speculation_controller.on_base_invalidated(current_sha, LiveTip(tip.rebased_sha, req))
+        await self._park_gate(entry, candidate, tip)
+        return False
+
+    async def _park_gate(
+        self, entry: InflightEntry, candidate: LandingCandidate, tip: RebasedTip,
+    ) -> None:
+        """Spend a retry for the rebase to *tip*, then park its gate re-verify on ``entry.gate``.
+
+        A spent budget blocks the request instead: no gate runs and the rebased
+        commit is recorded dead.  Nothing is awaited after the park.
+        """
+        req = candidate.item.request
         opened = open_gate(
             _LandingCasPorts.for_landing(self, entry, candidate), candidate.cursor, tip,
             budget=self.MAX_CAS_RETRIES,
@@ -15575,7 +15594,7 @@ class SpeculativeMergeWorker:
         if isinstance(opened, CasExhausted):
             self._record_unlanded_rebase(tip.rebased_sha, req.task_id)
             await self._block_exhausted_landing(candidate)
-            return False
+            return
 
         self._note_transition(
             req.request_id, ItemLifecycleState.FINALIZING,
@@ -15599,7 +15618,6 @@ class SpeculativeMergeWorker:
             rebased_onto=tip.rebased_onto,
             started_at=self._clock.now(),
         )
-        return False
 
     async def _candidate_after_gate(
         self, entry: InflightEntry, gate: PendingGate, cleared: MergeOutcome | GateClearance,
