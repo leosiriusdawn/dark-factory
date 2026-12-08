@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _curator_helpers import (
@@ -20,6 +20,7 @@ from _curator_helpers import (
     keyed_embedder,
     make_config,
 )
+from _fused_memory_tool_surface import FUSED_MEMORY_TOOL_PREFIX, registered_fused_memory_tools
 from _out_of_band_task_writes import write_task_out_of_band
 from mcp.server.fastmcp import FastMCP
 from qdrant_client import AsyncQdrantClient
@@ -448,6 +449,98 @@ async def test_search_tasks_rejects_nonpositive_limit():
 
     assert result['error_type'] == 'ValidationError'
     mock_interceptor.search_tasks.assert_not_called()
+
+
+def _similar_server(reply: dict[str, Any] | None = None) -> tuple[FastMCP, AsyncMock]:
+    interceptor = AsyncMock()
+    interceptor.similar_tasks = AsyncMock(return_value=reply or {'results': []})
+    interceptor.search_tasks = AsyncMock(return_value={'results': []})
+    return create_mcp_server(_make_mock_service(), interceptor), interceptor
+
+
+async def _call_search_tasks(server: FastMCP, **arguments: Any) -> dict[str, Any]:
+    return await server._tool_manager.call_tool('search_tasks', {'project_root': PROJECT_ROOT, **arguments})
+
+
+class TestSearchTasksSimilarToMode:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reply', [
+        {'results': [{'task_id': '7', 'status': 'pending', 'score': 0.8}]},
+        {'error': 'task 42 has no vector', 'error_type': 'NoStoredVector', 'task_id': '42'},
+    ])
+    async def test_similar_to_dispatches_to_similar_tasks_and_passes_its_reply_through(self, reply):
+        server, interceptor = _similar_server(reply)
+
+        result = await _call_search_tasks(server, similar_to='42')
+
+        assert result == reply
+        interceptor.similar_tasks.assert_awaited_once_with(ANY, '42', limit=10, score_threshold=0.3)
+        interceptor.search_tasks.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_int_similar_to_is_accepted_as_its_decimal_text(self):
+        server, interceptor = _similar_server()
+
+        await _call_search_tasks(server, similar_to=42)
+
+        assert interceptor.similar_tasks.await_args.args[1] == '42'
+
+    @pytest.mark.asyncio
+    async def test_both_query_and_similar_to_is_a_validation_error_naming_both(self):
+        server, interceptor = _similar_server()
+
+        result = await _call_search_tasks(server, query='parser bug', similar_to='42')
+
+        assert result['error_type'] == 'ValidationError'
+        assert 'query' in result['error'] and 'similar_to' in result['error']
+        interceptor.similar_tasks.assert_not_called()
+        interceptor.search_tasks.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_neither_query_nor_similar_to_is_a_validation_error(self):
+        server, interceptor = _similar_server()
+
+        result = await _call_search_tasks(server)
+
+        assert result['error_type'] == 'ValidationError'
+        assert 'query' in result['error'] and 'similar_to' in result['error']
+        interceptor.search_tasks.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('similar_to', ['0', 'abc', '15.2'])
+    async def test_a_similar_to_that_is_no_task_id_is_a_validation_error(self, similar_to):
+        server, interceptor = _similar_server()
+
+        result = await _call_search_tasks(server, similar_to=similar_to)
+
+        assert result['error_type'] == 'ValidationError'
+        assert similar_to in result['error']
+        interceptor.similar_tasks.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_limit_is_clamped_in_similar_to_mode(self):
+        server, interceptor = _similar_server()
+
+        await _call_search_tasks(server, similar_to='42', limit=500)
+
+        assert interceptor.similar_tasks.await_args.kwargs['limit'] == 100
+
+    @pytest.mark.asyncio
+    async def test_query_mode_still_dispatches_to_search_tasks(self):
+        server, interceptor = _similar_server()
+
+        await _call_search_tasks(server, query='parser bug', limit=5, score_threshold=0.6)
+
+        interceptor.search_tasks.assert_awaited_once_with(
+            project_root=ANY, query='parser bug', limit=5, score_threshold=0.6,
+        )
+        interceptor.similar_tasks.assert_not_called()
+
+    def test_the_live_schema_makes_query_optional_and_lists_the_new_params(self):
+        schema = registered_fused_memory_tools()[f'{FUSED_MEMORY_TOOL_PREFIX}search_tasks'].inputSchema
+
+        assert schema.get('required', []) == ['project_root']
+        assert {'similar_to', 'caller_agent_id', 'caller_task_id', 'query'} <= set(schema['properties'])
 
 
 @pytest.mark.asyncio
