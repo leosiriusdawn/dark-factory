@@ -13,9 +13,10 @@ import json
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from enum import Enum, auto
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -272,7 +273,15 @@ _LANE = '_lane-0'
 _TIP = 'deadbeef0123456789abcdef0123456789abcdef'
 _TREE = 'tree0123456789abcdef0123456789abcdef0123'
 _FP = 'reviewer-fp-1'
-_NO_VERDICT = object()
+
+
+class _Verdict(Enum):
+    """Sentinel: record no review verdict."""
+
+    NONE = auto()
+
+
+_RecordedFingerprint = str | None | Literal[_Verdict.NONE]
 
 _Env = tuple[GitOps, EventStore, Callable[[str], Path], Path]
 
@@ -303,13 +312,13 @@ def _build_env(
     raise_on_resolve: bool = False,
     plan_at_lane_root: bool = False,
     tip_tree: str | None = _TREE,
-    recorded_fingerprint: object = _FP,
+    recorded_fingerprint: _RecordedFingerprint = _FP,
 ) -> _Env:
     """Build (git_ops, event_store, worktree_resolver, worktree) for the detector.
 
     Defaults describe the POSITIVE verified-green shape: plan.json at the task
     root, and a PASS verdict for the tip's tree minted under ``_FP`` there;
-    override one knob per negative case (``recorded_fingerprint=_NO_VERDICT``
+    override one knob per negative case (``recorded_fingerprint=_Verdict.NONE``
     records none).
     """
     worktree_base = tmp_path / 'wtbase'
@@ -340,12 +349,12 @@ def _build_env(
         TaskArtifacts.meta_root_for(worktree_base, _LANE) if plan_at_lane_root else task_root
     )
     _write_plan(plan_root, steps if steps is not None else _all_done_steps())
-    if recorded_fingerprint is not _NO_VERDICT:
+    if recorded_fingerprint is not _Verdict.NONE:
         task_root.mkdir(parents=True, exist_ok=True)
         TaskArtifacts(
             worktree, TaskArtifacts.meta_root_for(worktree_base, _LANE), task_root,
         ).record_review_verdict(
-            _TREE, 'PASS', False, reviewer_fingerprint=cast(str | None, recorded_fingerprint),
+            _TREE, 'PASS', False, reviewer_fingerprint=recorded_fingerprint,
         )
 
     def _resolver(tid: str) -> Path:
@@ -403,7 +412,7 @@ class TestDetectVerifiedGreen:
         pytest.param({'steps': []}, id='plan-phase-plan'),
         # A collaborator raising → None (never a false match, PRD §2.2).
         pytest.param({'raise_on_resolve': True}, id='fail-safe-on-collaborator-exception'),
-        pytest.param({'recorded_fingerprint': _NO_VERDICT}, id='no-review-verdict'),
+        pytest.param({'recorded_fingerprint': _Verdict.NONE}, id='no-review-verdict'),
         pytest.param({'recorded_fingerprint': 'STALE'}, id='verdict-under-another-fingerprint'),
         pytest.param({'recorded_fingerprint': None}, id='verdict-with-no-fingerprint'),
         pytest.param({'tip_tree': None}, id='tip-tree-unresolvable'),
@@ -579,7 +588,9 @@ def reviewing_harness(harness: Harness) -> Harness:
     return harness
 
 
-def _strand_on_green(harness: Harness, tmp_path: Path, *, recorded_fingerprint: object) -> None:
+def _strand_on_green(
+    harness: Harness, tmp_path: Path, *, recorded_fingerprint: _RecordedFingerprint,
+) -> None:
     """Install the verified-green shape, its review verdict minted under *recorded_fingerprint*."""
     harness.git_ops = _build_env(tmp_path, recorded_fingerprint=recorded_fingerprint)[0]
     assert harness.event_store is not None
@@ -603,7 +614,7 @@ class TestStrandedReaperRequiresAPassingReview:
     async def test_no_review_does_not_submit(
         self, reviewing_harness: Harness, tmp_path: Path,
     ) -> None:
-        _strand_on_green(reviewing_harness, tmp_path, recorded_fingerprint=_NO_VERDICT)
+        _strand_on_green(reviewing_harness, tmp_path, recorded_fingerprint=_Verdict.NONE)
 
         assert await _submit_stranded(reviewing_harness, _TID, _PINNED) is False
         assert _merge_queue_depth(reviewing_harness) == 0
