@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,7 +62,7 @@ class HermeticTaskStack:
     curator: TaskCurator | None
     root: str
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Any]:
         return iter((self.server, self.interceptor))
 
     async def call(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
