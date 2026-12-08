@@ -12,7 +12,6 @@ import logging
 import os
 import sys
 import types
-from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -631,16 +630,8 @@ class TestMainCliWiring:
             graph_access=FakeGraphAccess({'reify': _make_graph_mock([])}),
         )
         fake = make_fake_maintenance_stores(mock_config, MagicMock(spec=MemoryService), graphiti=graphiti)
-        opened: list[ServiceOpen] = []
-
-        @asynccontextmanager
-        async def opener(config_path=None, *, config=None, open_as=ServiceOpen.FULL, recon_ledger=None):
-            opened.append(open_as)
-            async with fake(config_path, config=config, open_as=open_as) as stores:
-                yield stores
-
-        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', opener)
-        return opened
+        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake)
+        return fake.opened_as
 
     def test_the_run_opens_the_stores_read_only(self, monkeypatch, opened):
         monkeypatch.setattr(sys, 'argv', ['investigate_cross_graph_duplication.py'])

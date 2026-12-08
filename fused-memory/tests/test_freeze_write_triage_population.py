@@ -6,7 +6,6 @@ three reads the freeze makes (``mem0.scroll_all_by_metadata``, ``search`` and
 """
 from __future__ import annotations
 
-import contextlib
 import functools
 import hashlib
 import json
@@ -19,7 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
-from _maintenance_stores_over import stores_over_doubles
+from _maintenance_stores_over import FakeMaintenanceStores, stores_over_doubles
 
 from fused_memory.maintenance._utils import MaintenanceStores
 from fused_memory.models.enums import MEM0_PRIMARY, SourceStore
@@ -616,17 +615,10 @@ class TestTheCommandLine:
         from fused_memory.maintenance._utils import ServiceOpen
 
         mem0 = _Mem0({})
-        stores = _stores_over(_Store(), mem0)
-        opened: list[Any] = []
-
-        @contextlib.asynccontextmanager
-        async def opener(config_path=None, *, config=None, open_as=None, recon_ledger=None):
-            opened.append(open_as)
-            yield stores
-
+        fake = FakeMaintenanceStores(_stores_over(_Store(), mem0))
         monkeypatch.setattr('fused_memory.config.schema.FusedMemoryConfig', lambda: mock_config)
-        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', opener)
+        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake)
 
         assert _mod().main(['--out-root', str(tmp_path), '--projects', 'reify']) == 0
-        assert opened == [ServiceOpen.READS]
+        assert fake.opened_as == [ServiceOpen.READS]
         assert mem0.calls == [('reify', {'category': category}) for category in CATEGORIES]

@@ -25,7 +25,6 @@ import contextlib
 import dataclasses
 import functools
 import os
-import sqlite3
 import types
 from pathlib import Path
 from typing import Any
@@ -33,7 +32,7 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
-from _maintenance_stores_over import stores_over_doubles
+from _maintenance_stores_over import FakeMaintenanceStores, stores_over_doubles
 
 from fused_memory.maintenance._utils import MaintenanceStores
 
@@ -2428,8 +2427,6 @@ class _StoreDouble:
         # Recorded separately from search_calls so the depth a run actually
         # searched at can be asserted against the depth it DISCLOSED.
         self.search_limits: list[int] = []
-        self.opened_as: list[Any] = []
-        self.closed = False
         self.service = _ServiceFacet(self)
         self.mem0 = _Mem0Facet(self)
 
@@ -2453,10 +2450,6 @@ class _StoreDouble:
         if isinstance(seeded, SearchResults):
             return seeded
         return list(seeded)
-
-    # -- lifecycle, driven by the stand-in store factory --------------------
-    async def open(self, open_as):
-        self.opened_as.append(open_as)
 
 
 def _tripwire(name: str):
@@ -2543,14 +2536,14 @@ def _seeded_double(*, search_results=None) -> _StoreDouble:
 
 def _install_run_band(
     monkeypatch, tmp_path, double, *, taskmaster_statuses=None, project_root='/repo',
-):
+) -> FakeMaintenanceStores:
     """Point the lazily-imported store factory and config at test stand-ins.
 
     No test-only seam in the script: ``_run`` imports both inside the function
     (the D8 pattern), so patching the module attributes is enough to drive the
-    real argparse/_run/emit path end to end. The stand-in factory opens
-    *double* as it is asked to, yields the stores over its two facets, and
-    marks it closed on every exit, as ``maintenance_stores`` does.
+    real argparse/_run/emit path end to end. The returned stand-in factory
+    yields the stores over *double*'s two facets, and records how it was
+    opened and how often it was closed.
     """
     from fused_memory.backends import sqlite_task_backend
     from fused_memory.config import schema
@@ -2560,15 +2553,8 @@ def _install_run_band(
         else types.SimpleNamespace(project_root=project_root)
     )
 
-    @contextlib.asynccontextmanager
-    async def opener(config_path=None, *, config=None, open_as=None, recon_ledger=None):
-        try:
-            await double.open(open_as)
-            yield _stores_for(double, config)
-        finally:
-            double.closed = True
-
-    monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', opener)
+    fake = FakeMaintenanceStores(_stores_for(double))
+    monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake)
     monkeypatch.setattr(
         schema, 'FusedMemoryConfig',
         lambda *a, **kw: types.SimpleNamespace(
@@ -2580,6 +2566,7 @@ def _install_run_band(
         sqlite_task_backend, 'SqliteTaskBackend',
         lambda cfg: _BackendDouble(cfg, statuses=taskmaster_statuses or {}),
     )
+    return fake
 
 
 def _metrics_root(tmp_path):
@@ -2587,17 +2574,24 @@ def _metrics_root(tmp_path):
     return tmp_path / 'metrics'
 
 
-def _run_main(monkeypatch, tmp_path, double, *extra_argv, taskmaster_statuses=None):
-    """Drive the real ``main()`` with the stamp pinned, returning its exit code."""
+def _drive_main(monkeypatch, tmp_path, *extra_argv):
+    """Drive the real ``main()`` over the installed run band with the stamp
+    pinned, returning its exit code."""
     from shared.memory_eval_metrics import RUN_STAMP_ENV_VAR
 
-    _install_run_band(monkeypatch, tmp_path, double, taskmaster_statuses=taskmaster_statuses)
     monkeypatch.setenv(RUN_STAMP_ENV_VAR, STAMP)
     return _mod().main([
         '--project-id', 'dark_factory',
         '--metrics-root', str(_metrics_root(tmp_path)),
         *extra_argv,
     ])
+
+
+def _run_main(monkeypatch, tmp_path, double, *extra_argv, taskmaster_statuses=None):
+    """Install the run band over *double* and drive the real ``main()``,
+    returning its exit code."""
+    _install_run_band(monkeypatch, tmp_path, double, taskmaster_statuses=taskmaster_statuses)
+    return _drive_main(monkeypatch, tmp_path, *extra_argv)
 
 
 class TestReadOnlyGuarantee:
@@ -2607,14 +2601,15 @@ class TestReadOnlyGuarantee:
         from fused_memory.maintenance._utils import ServiceOpen
 
         double = _seeded_double()
-
-        code = _run_main(
+        stores_factory = _install_run_band(
             monkeypatch, tmp_path, double, taskmaster_statuses={'4802': 'done'},
         )
 
+        code = _drive_main(monkeypatch, tmp_path)
+
         assert code == 0
-        assert double.opened_as == [ServiceOpen.READS]
-        assert double.closed
+        assert stores_factory.opened_as == [ServiceOpen.READS]
+        assert stores_factory.closes == 1
         # And it did real work rather than completing by doing nothing.
         assert double.scroll_calls
         assert double.id_reads
@@ -2641,21 +2636,12 @@ class TestReadOnlyGuarantee:
             _raising(TimeoutError('qdrant read timed out')),
         )
 
+        stores_factory = _install_run_band(monkeypatch, tmp_path, double)
+
         with pytest.raises(TimeoutError):
-            _run_main(monkeypatch, tmp_path, double)
+            _drive_main(monkeypatch, tmp_path)
 
-        assert double.closed
-
-    def test_the_store_is_closed_even_when_the_open_raises(self, monkeypatch, tmp_path):
-        double = _seeded_double()
-        monkeypatch.setattr(
-            double, 'open', _raising(sqlite3.Error('the planned registry db is locked')),
-        )
-
-        with pytest.raises(sqlite3.Error):
-            _run_main(monkeypatch, tmp_path, double)
-
-        assert double.closed
+        assert stores_factory.closes == 1
 
 
 def _raising(exc):
