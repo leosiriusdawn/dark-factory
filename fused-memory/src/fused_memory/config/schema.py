@@ -1027,10 +1027,10 @@ class ProceduralTopicCluster(BaseModel):
     near-duplicate guard that this topic guard complements (see
     ``procedural_knowledge_near_dup_guard_enabled`` on ``ReconciliationConfig``)
     remains ``procedural_knowledge``-only. A blocked write routes the writer
-    to consolidate/update the existing entries or, while ``gate`` names an open
-    task, add context to that gate -- instead of accumulating another paraphrased,
-    below-cosine-threshold restatement the semantic near-dup guard cannot catch
-    (task 2845). ``extra='forbid'`` so a mistyped cluster key fails loud at config
+    to the hint's outcomes (override with allow_near_duplicate, skip, or
+    escalate) or, while ``gate`` names an open task, to that gate -- instead of
+    accumulating another paraphrased, below-cosine-threshold restatement the
+    semantic near-dup guard cannot catch (task 2845). ``extra='forbid'`` so a mistyped cluster key fails loud at config
     load/reload, never silently matches nothing.
 
     The ``sufficient_phrases`` arm (task 3054) exists because hits do NOT
@@ -1176,30 +1176,35 @@ class ProceduralTopicCluster(BaseModel):
         return v
 
 
-def _adjudicated_topic_hint(summary: str, entries: str, query: str, *, context: str = '', coda: str = '') -> str:
+def _adjudicated_topic_hint(
+    *, summary: str, entries: str, query: str, context: str = '', coda: str = '',
+) -> str:
     """A seed hint for a consolidated dark_factory topic, in the three-outcome shape.
 
     The same outcomes as the pytest-xdist seed and
     ``server/topic_cluster_store.py::_consolidated_topic_hint``. A per-cluster
     hint replaces the guard's default, so it must carry the override and the
-    escalation itself, naming only tools every dispatched role holds.
+    escalation itself, naming only tools every dispatched role holds. Each
+    segment is a whole sentence or more; the empty ones are dropped.
     """
-    return (
-        f'Known dark_factory topic ({summary}), already consolidated into {entries}. '
-        f"To check, run search(query='{query}', project_id='dark_factory') and match "
-        'result ids against the uuids named here -- a bare-uuid query will not find '
-        'them, since search is semantic, not an id lookup. '
-        f'{context}'
-        'Do NOT add another entry. '
-        '(1) Your content is genuinely DISTINCT from those entries -- re-send this '
-        "write with metadata={'allow_near_duplicate': True}, which is open to every "
-        'agent. '
-        '(2) It duplicates or extends them -- SKIP the write. Consolidation belongs '
-        'to a curation sitting running skills/curate-fused-memories, not to you. '
-        '(3) It CONTRADICTS them, or you are unsure -- escalate with escalate_blocker '
-        '(or escalate_info if you are merely unsure).'
-        f'{coda}'
+    segments = (
+        f'Known dark_factory topic ({summary}), already consolidated into {entries}.',
+        f"To check, run search(query='{query}', project_id='dark_factory') and look "
+        'for a result whose id is a uuid named here -- a bare-uuid query will not '
+        'find it, since search is semantic, not an id lookup.',
+        context,
+        'Do NOT add another entry.',
+        '(1) Your content is genuinely DISTINCT from what is recorded there -- re-send '
+        "this write with metadata={'allow_near_duplicate': True}, which is open to "
+        'every agent.',
+        '(2) It duplicates or extends what is recorded there -- SKIP the write. '
+        'Consolidation belongs to a curation sitting running '
+        'skills/curate-fused-memories, not to you.',
+        '(3) It CONTRADICTS what is recorded there, or you are unsure -- escalate with '
+        'escalate_blocker (or escalate_info if you are merely unsure).',
+        coda,
     )
+    return ' '.join(segment for segment in segments if segment)
 
 
 def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
@@ -1388,14 +1393,14 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             sufficient_phrases=['_handle_already_done_report'],
             min_phrase_hits=2,
             hint=_adjudicated_topic_hint(
-                'architect report_task_already_done requires a main-reachable commit',
-                'three subcase entries: 7a9b4757-3cb8-40a1-a7bc-dc349d0ddccd (complete '
+                summary='architect report_task_already_done requires a main-reachable commit',
+                entries='three subcase entries: 7a9b4757-3cb8-40a1-a7bc-dc349d0ddccd (complete '
                 'work not on main: author a normal plan), '
                 '74542b31-8ad5-40e9-830f-798328572d8a (partial uncommitted WIP: restore '
                 'it and re-plan) and '
                 '8c7b99dc-1c11-4428-a6fb-afbf1f4c890a (a clean fast-forward, verified '
                 'and reviewed: a merge-landing desync)',
-                'architect report_task_already_done main-reachable commit',
+                query='architect report_task_already_done main-reachable commit',
             ),
         ),
         ProceduralTopicCluster(
@@ -1464,16 +1469,16 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             ],
             min_phrase_hits=2,
             hint=_adjudicated_topic_hint(
-                'architect plan-revalidation after a requeue rebase, a lock loss, or a '
+                summary='architect plan-revalidation after a requeue rebase, a lock loss, or a '
                 'warm-lane reseed that left .task/plan.json a dangling symlink',
-                'canonical memories 6a96a020-6193-4a7e-82a6-4f27bcf5378e (plan.json '
+                entries='canonical memories 6a96a020-6193-4a7e-82a6-4f27bcf5378e (plan.json '
                 'gitignore wipe) and 974b0adb-ed54-44bd-aa12-aeaeae8b3ea6 (lost-plan '
                 'reconstruction)',
-                'architect plan-revalidation lost .task/plan.json after requeue or lane reseed',
+                query='architect plan-revalidation lost .task/plan.json after requeue or lane reseed',
                 context=(
                     'The warm-lane reseed sub-case has its own entry, '
                     '469817b9-0f8f-41f8-8f13-ac00ecdfc2fb: a reseed note restating it is '
-                    'case (2) below, and only a genuinely new reseed finding is case (1). '
+                    'case (2) below, and only a genuinely new reseed finding is case (1).'
                 ),
             ),
         ),
@@ -1548,11 +1553,11 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             ],
             min_phrase_hits=2,
             hint=_adjudicated_topic_hint(
-                '`ruff format` is not an enforced gate; only `ruff check` / pyright '
+                summary='`ruff format` is not an enforced gate; only `ruff check` / pyright '
                 'gate commits',
-                'canonical memory a1792a9a-b15e-4c27-b905-77a739267000 and '
+                entries='canonical memory a1792a9a-b15e-4c27-b905-77a739267000 and '
                 'CONTRIBUTING.md section 3',
-                'ruff format is not an enforced gate',
+                query='ruff format is not an enforced gate',
             ),
         ),
         ProceduralTopicCluster(
@@ -1729,9 +1734,9 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
             ],
             min_phrase_hits=2,
             hint=_adjudicated_topic_hint(
-                '`npx pyright` aborting with npm EACCES on /home/leo/.npm/_cacache',
-                'canonical memory edebfc8e-03c4-41f7-815d-aa5527b26b17',
-                'npx pyright npm EACCES agent sandbox',
+                summary='`npx pyright` aborting with npm EACCES on /home/leo/.npm/_cacache',
+                entries='canonical memory edebfc8e-03c4-41f7-815d-aa5527b26b17',
+                query='npx pyright npm EACCES agent sandbox',
                 context=(
                     'Its older entries DISAGREE WITH EACH OTHER, so read this before '
                     'writing: the `sudo chown -R 1000:1000 /home/leo/.npm` remedy '
@@ -1742,10 +1747,10 @@ def _default_topic_guard_clusters() -> list[ProceduralTopicCluster]:
                     'ALLOW-LIST has no ~/.npm row '
                     '(orchestrator/src/orchestrator/agents/write_set.py), so npm cannot '
                     "write _cacache/_logs and aborts before exec'ing pyright. "
-                    'dark_factory:3162 owns the fix. '
+                    'dark_factory:3162 owns the fix.'
                 ),
                 coda=(
-                    ' CROSS-PROJECT WRITERS: if your note is NOT about dark-factory '
+                    'CROSS-PROJECT WRITERS: if your note is NOT about dark-factory '
                     '`npx pyright` -- e.g. it is npm EACCES in pump-web-ui, know-live, '
                     'autopilot-video or solar-challenge-platform -- then this is a KNOWN '
                     'FALSE POSITIVE, not a duplicate. This guard is not yet '
