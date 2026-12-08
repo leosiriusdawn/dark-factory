@@ -4239,7 +4239,9 @@ class TaskWorkflow:
         main but still runs the finalise tail, exactly as the inline tail did.
         Once the branch is final the deferred review suggestions are flushed,
         judged against the head the final review passed and its fork point from
-        main (task 8031).
+        main (task 8031). The completion record is written only once
+        :meth:`_finalise_merged_done` returns DONE, because a sha-less success
+        it cannot attribute, or a refused done write, ends BLOCKED (task 7245).
         """
         reviewed = await self._reviewed_tip()
         # MERGE (skip for eval mode — no merge into main)
@@ -4264,14 +4266,6 @@ class TaskWorkflow:
         # fresh stamp. Idempotent no-op when unstamped.
         await self._clear_merge_phase_entered()
 
-        # SUCCESS — write completion knowledge (best-effort after merge)
-        try:
-            await self._write_completion_to_memory()
-        except Exception as e:
-            logger.warning(
-                f'Task {self.task_id}: completion memory write failed '
-                f'(non-fatal): {e}'
-            )
         await self._flush_deferred_suggestions(reviewed)
         # Info leftovers are the exit finalizer's (_disposition_info_l0s), not a steward's.
         if self._pending_steward_l0s():
@@ -4279,7 +4273,16 @@ class TaskWorkflow:
         await self._await_steward_completion(
             escalation_id=None, wait=StewardWait.DRAIN_GRACE,
         )
-        return await self._finalise_merged_done()
+        outcome = await self._finalise_merged_done()
+        if outcome is WorkflowOutcome.DONE:
+            try:
+                await self._write_completion_to_memory()
+            except Exception as e:
+                logger.warning(
+                    f'Task {self.task_id}: completion memory write failed '
+                    f'(non-fatal): {e}'
+                )
+        return outcome
 
     async def _reviewed_tip(self) -> ReviewedTip:
         """The head the final review passed and its fork point, read before the merge: once the branch lands, main contains the head."""
