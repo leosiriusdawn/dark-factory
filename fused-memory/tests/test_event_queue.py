@@ -1788,6 +1788,13 @@ async def test_flush_dead_letters_returns_only_after_the_journal_row_is_released
     That race lets a dead-lettered event stay journaled for recover() to
     redeliver. A contending writer holds the journal's write lock, so the
     row's DELETE waits in sqlite's busy wait after the record is on disk.
+
+    The flush is checked only once the record is written and no longer
+    pending, when the dead-letter writer thread is settling it. Three thread
+    round trips then park the loop thread, freeing the GIL for that thread to
+    resolve the flush if settling did not wait on the release. A flush still
+    pending after them is waiting on the release, not on a thread that has
+    yet to run.
     """
     held = hold_fifo(tmp_path / 'dl.jsonl')
     ej = tmp_path / 'ej.db'
@@ -1796,8 +1803,10 @@ async def test_flush_dead_letters_returns_only_after_the_journal_row_is_released
         with held_journal_write_lock(ej):
             held.release.set()
             flush = asyncio.ensure_future(q.flush_dead_letters())
-            for _ in range(10):
+            while (q.stats()['dead_letters'], q.stats()['dead_letters_pending']) != (1, 0):
                 await asyncio.sleep(0)
+            for _ in range(3):
+                await asyncio.to_thread(lambda: None)
             assert not flush.done(), (
                 'flush_dead_letters() returned while the journal row release '
                 'was still waiting on the journal write lock'
