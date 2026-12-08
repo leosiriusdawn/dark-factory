@@ -21,7 +21,10 @@ while its commit, or a busy wait on a contended database, runs there (INV-8,
 PRD D15). :meth:`EventJournal.mark_processed_blocking` serves a thread running
 no event loop, such as the dead-letter writer. A submitted operation cannot be
 cancelled, so it runs even if its awaiter is cancelled. Each operation logs one
-debug line naming the thread it ran on.
+debug line naming the thread it ran on. The server logs at INFO
+(``server/main.py``) and has no per-logger level setting, so confirming after a
+deploy that journal commits run on the writer thread needs this module's
+logger temporarily raised to DEBUG.
 """
 
 from __future__ import annotations
