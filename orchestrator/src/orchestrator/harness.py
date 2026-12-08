@@ -372,6 +372,7 @@ from orchestrator.trip_escalation import (
     TripVerdict,
 )
 from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
+from orchestrator.verify import IncarnationStart
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
 from orchestrator.verify_cache.replay import CacheAccess
@@ -3115,6 +3116,7 @@ class Harness:
 
         # 0. Singleton lock — prevent concurrent orchestrators on same project
         self._lock_file = _acquire_project_lock(self.config.project_root)
+        incarnation_start = IncarnationStart.now()
 
         # 0-gc. Disable auto-gc/maintenance on the managed shared repo.
         # PRD os-sandbox α5 (D2 corollary): set gc.auto=0 / maintenance.auto=false
@@ -3237,7 +3239,12 @@ class Harness:
                 StartupStep('1c0a3', self._reconcile_landed_outbox),
                 StartupStep('1c0b', self._file_restored_pause_escalation),
                 StartupStep('1c1g', self._run_interactive_worktree_reaper_pass),
-                StartupStep('1c1h', self._run_leftover_verify_scope_reaper_pass),
+                StartupStep(
+                    '1c1h',
+                    functools.partial(
+                        self._run_leftover_verify_scope_reaper_pass, incarnation_start,
+                    ),
+                ),
                 StartupStep('1c1h-t3-sweep', self._sweep_t3_sessions),
                 StartupStep(
                     '1c1i',
@@ -9930,14 +9937,19 @@ class Harness:
     # task 2829 (companion to reify enabling verify_use_cgroup_scope)
     # ------------------------------------------------------------------
 
-    async def _run_leftover_verify_scope_reaper_pass(self) -> VerifyScopeReapReport | None:
+    async def _run_leftover_verify_scope_reaper_pass(
+        self, incarnation_start: IncarnationStart,
+    ) -> VerifyScopeReapReport | None:
         """Sweep THIS project's leftover ``df-verify-{tag}-*.scope`` verify
-        scopes once at startup (crash recovery), before the first dispatch.
+        scopes once at startup (crash recovery). A leftover is a scope that
+        became active before *incarnation_start*; startup services may already
+        run verifies of their own by now, and those are spared (task 3501).
 
         Returns ``verify.reap_leftover_verify_scopes``'s report, or None if the
         reaper raised. That function logs its own failures (a failed
-        enumeration, a survivor, an unconfirmed reap) at WARNING; this pass
-        logs each confirmed reap at INFO, and nothing above DEBUG when none.
+        enumeration, a survivor, an unconfirmed reap, an undated scope) at
+        WARNING; this pass logs each confirmed reap and the spared scopes at
+        INFO, and nothing above DEBUG when there are none.
         A raise is caught and logged as a bounded ``logger.error`` so a
         reaper fault never breaks startup.
         """
@@ -9945,8 +9957,15 @@ class Harness:
 
         try:
             report = await verify_mod.reap_leftover_verify_scopes(
-                self.config.project_root,
+                self.config.project_root, incarnation_start,
             )
+            if report.spared:
+                logger.info(
+                    'Verify-scope reaper: spared %d scope(s) started by this '
+                    'incarnation: %s',
+                    len(report.spared),
+                    ', '.join(report.spared),
+                )
             reaped = report.reaped
             for unit in reaped:
                 logger.info('Reaped leftover verify scope: %s', unit)
