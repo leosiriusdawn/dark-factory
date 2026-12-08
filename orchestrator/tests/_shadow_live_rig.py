@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _eval_config_lookup import named_eval_config
 from _git_fixtures import seed_repo
 from _orch_helpers import build_usage_gate
 from _workflow_helpers import AgentStub, FakeScheduler, agent_side_artifacts
@@ -65,7 +66,6 @@ from orchestrator.config import (
     SandboxConfig,
     ShadowEvalConfig,
 )
-from orchestrator.evals.configs import get_config_by_name
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
 from orchestrator.evals.shadow_runner import ImplementerShadowRunner
 from orchestrator.evals.snapshots import cleanup_eval_worktree, eval_worktree_root
@@ -450,7 +450,7 @@ class Production:
 
     def workflow(self, coordinator: ShadowCoordinator | None) -> TaskWorkflow:
         orch = build_eval_orch_config(
-            get_config_by_name(PRODUCTION_IMPLEMENTER),
+            named_eval_config(PRODUCTION_IMPLEMENTER),
             {'id': TASK_ID, 'project_root': str(self.repo)},
             base_config=self.config,
         )
