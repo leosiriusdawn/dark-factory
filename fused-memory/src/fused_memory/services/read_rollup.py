@@ -38,8 +38,11 @@ COUNT_READ_SQL = (
 
 # Consumers of per-row search detail: leaf eta/theta (WriteJournalConfig.search_retention_days),
 # scripts/harvest_production_queries.py, and WriteJournal.get_ops_by_causation. search_tasks
-# rows are read by leaf pi and gate theta of plans/fused-recall-relations-and-routes-prd.md C4;
-# the readers above filter on operation = 'search' exactly, so these rows do not reach them.
+# rows are read by leaf pi and gate theta of plans/fused-recall-relations-and-routes-prd.md C4.
+# The retention horizon covers every operation listed here, search_tasks included. Neither of
+# the other two readers sees search_tasks rows: the harvest script filters on
+# operation = 'search' exactly, and get_ops_by_causation keys on causation_id, which a
+# search_tasks row never carries.
 READ_OPERATIONS_KEPT_PER_ROW = frozenset({'search', 'search_tasks'})
 
 

@@ -288,8 +288,10 @@ class KeyedEmbedder:
     """A corpus embedder that embeds an input to the vector of the first keyword it contains.
 
     Each direction is zero-padded to *dimensions*. An input naming no keyword
-    fails the test, and after :meth:`exhaust` each call raises as
-    :class:`ExhaustibleEmbedder`'s does.
+    raises AssertionError, and after :meth:`exhaust` each call raises as
+    :class:`ExhaustibleEmbedder`'s does. ``TaskCurator.record_task`` logs and
+    swallows either, leaving that task without a vector rather than failing the
+    test, so a test that needs the vector asserts on it.
     """
 
     def __init__(self, dimensions: int, directions: Mapping[str, Sequence[float]]) -> None:

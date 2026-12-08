@@ -271,26 +271,37 @@ def summarize_search_results(
     }
 
 
+def caller_params(*, caller_agent_id: str | None, caller_task_id: str | None) -> dict[str, str]:
+    """The caller identity a read row records: each id only when supplied."""
+    supplied = {'caller_agent_id': caller_agent_id, 'caller_task_id': caller_task_id}
+    return {key: value for key, value in supplied.items() if value is not None}
+
+
 def task_search_params(
     *,
     query: str | None,
     similar_to: str | int | None,
-    limit: int,
+    limit_requested: int,
+    limit: int | None,
     score_threshold: float,
     caller_agent_id: str | None,
     caller_task_id: str | None,
 ) -> dict[str, Any]:
-    """The ``params`` of a search_tasks journal row; the caller ids only when supplied."""
+    """The ``params`` of a search_tasks journal row.
+
+    ``mode`` is 'query' or 'similar_to' when exactly one was given, else
+    'refused'; whichever of the two was given is recorded either way.
+    ``limit`` is the limit the search ran with (None when the requested one
+    was refused) and ``limit_requested`` the caller's.
+    """
+    modes = [name for name, given in (('query', query), ('similar_to', similar_to)) if given is not None]
+    params: dict[str, Any] = {'mode': modes[0] if len(modes) == 1 else 'refused'}
+    if query is not None:
+        params |= summarize_search_query(query)
     if similar_to is not None:
-        params: dict[str, Any] = {'mode': 'similar_to', 'similar_to': str(similar_to)}
-    else:
-        params = {'mode': 'query', **summarize_search_query('' if query is None else query)}
-    params |= {'limit': limit, 'score_threshold': score_threshold}
-    if caller_agent_id is not None:
-        params['caller_agent_id'] = caller_agent_id
-    if caller_task_id is not None:
-        params['caller_task_id'] = caller_task_id
-    return params
+        params['similar_to'] = str(similar_to)
+    params |= {'limit': limit, 'limit_requested': limit_requested, 'score_threshold': score_threshold}
+    return params | caller_params(caller_agent_id=caller_agent_id, caller_task_id=caller_task_id)
 
 
 def summarize_task_search(reply: Mapping[str, Any]) -> dict[str, Any]:

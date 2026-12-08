@@ -455,7 +455,7 @@ class TestQueryBound:
 
 def _task_params(**overrides):
     arguments = {
-        'query': None, 'similar_to': None, 'limit': 10, 'score_threshold': 0.3,
+        'query': None, 'similar_to': None, 'limit_requested': 10, 'limit': 10, 'score_threshold': 0.3,
         'caller_agent_id': None, 'caller_task_id': None,
     }
     return task_search_params(**(arguments | overrides))
@@ -463,11 +463,11 @@ def _task_params(**overrides):
 
 class TestTaskSearchParams:
     def test_a_query_search_records_its_bounded_query(self):
-        params = _task_params(query='parser bug', limit=5, score_threshold=0.6)
+        params = _task_params(query='parser bug', limit_requested=5, limit=5, score_threshold=0.6)
 
         assert params == {
             'mode': 'query', 'query': 'parser bug', 'query_truncated': False,
-            'limit': 5, 'score_threshold': 0.6,
+            'limit': 5, 'limit_requested': 5, 'score_threshold': 0.6,
         }
 
     def test_a_long_query_is_bounded_and_says_so(self):
@@ -479,7 +479,28 @@ class TestTaskSearchParams:
     def test_a_similar_to_search_records_the_task_id_as_text(self):
         params = _task_params(similar_to=42)
 
-        assert params == {'mode': 'similar_to', 'similar_to': '42', 'limit': 10, 'score_threshold': 0.3}
+        assert params == {
+            'mode': 'similar_to', 'similar_to': '42', 'limit': 10, 'limit_requested': 10, 'score_threshold': 0.3,
+        }
+
+    def test_the_limit_used_and_the_limit_requested_are_both_recorded(self):
+        clamped = _task_params(query='q', limit_requested=500, limit=100)
+        refused = _task_params(query='q', limit_requested=0, limit=None)
+
+        assert (clamped['limit'], clamped['limit_requested']) == (100, 500)
+        assert (refused['limit'], refused['limit_requested']) == (None, 0)
+
+    def test_a_call_giving_both_modes_is_refused_and_records_both(self):
+        params = _task_params(query='parser bug', similar_to=42)
+
+        assert params['mode'] == 'refused'
+        assert (params['query'], params['similar_to']) == ('parser bug', '42')
+
+    def test_a_call_giving_neither_mode_is_refused_and_records_neither(self):
+        params = _task_params()
+
+        assert params['mode'] == 'refused'
+        assert not {'query', 'query_truncated', 'similar_to'} & set(params)
 
     def test_caller_ids_appear_only_when_supplied(self):
         attributed = _task_params(query='q', caller_agent_id='claude-task-9-architect', caller_task_id='9')

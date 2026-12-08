@@ -323,6 +323,17 @@ class TestParseTaskFactRefs:
 
         assert len(parse_task_fact_refs(texts, default_project_id=PROJECT)) == MAX_TASK_FACTS_REFS
 
+    def test_an_int_is_a_bare_id_and_collapses_with_its_text(self):
+        refs = parse_task_fact_refs([7, '7', f'{PROJECT}:7', 8], default_project_id=PROJECT)
+
+        assert refs == (TaskRef(PROJECT, '7'), TaskRef(PROJECT, '8'))
+
+    def test_a_non_positive_int_is_malformed(self):
+        with pytest.raises(ValueError) as refused:
+            parse_task_fact_refs([0, -3], default_project_id=PROJECT)
+
+        assert "'0'" in str(refused.value) and "'-3'" in str(refused.value)
+
     def test_every_malformed_text_is_named(self):
         with pytest.raises(ValueError) as refused:
             parse_task_fact_refs(['15.2', '7', 'abc', 'reify:0'], default_project_id=PROJECT)

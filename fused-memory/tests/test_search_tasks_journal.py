@@ -4,6 +4,7 @@ plans/fused-recall-relations-and-routes-prd.md (C4), end to end through the MCP 
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -12,17 +13,16 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _curator_helpers import KeyedEmbedder, in_memory_corpus_curator, keyed_embedder, make_config
-from mcp.server.fastmcp import FastMCP
+from _curator_helpers import (
+    KeyedEmbedder,
+    exhaustible_embedder,
+    in_memory_corpus_curator,
+    keyed_embedder,
+    make_config,
+)
+from _hermetic_task_stack import HermeticTaskStack, hermetic_task_stack
 
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import TaskCurator
-from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -32,29 +32,19 @@ _KEYWORD = 'kwTask'
 
 @dataclass
 class JournalledStack:
-    server: FastMCP
-    interceptor: TaskInterceptor
-    backend: SqliteTaskBackend
-    curator: TaskCurator
+    stack: HermeticTaskStack
     embedder: KeyedEmbedder
     journal: WriteJournal
-    root: str
+
+    @property
+    def interceptor(self):
+        return self.stack.interceptor
 
     async def file(self, title: str, *, metadata: dict[str, Any] | None = None) -> str:
-        added = await self.backend.add_task(
-            project_root=self.root, title=f'{title} {_KEYWORD}',
-            metadata=None if metadata is None else json.dumps(metadata),
-        )
-        task_id = added['id']
-        await self.curator.record_task(
-            task_id, CandidateTask(title=f'{title} {_KEYWORD}'), resolve_project_id(self.root),
-        )
-        return task_id
+        return await self.stack.file_task(f'{title} {_KEYWORD}', metadata=metadata)
 
     async def search_tasks(self, **arguments: Any) -> dict[str, Any]:
-        return await self.server._tool_manager.call_tool(
-            'search_tasks', {'project_root': self.root, **arguments},
-        )
+        return await self.stack.call('search_tasks', {'project_root': self.stack.root, **arguments})
 
     async def rows(self) -> list[dict[str, Any]]:
         """The stored search_tasks journal rows, params and result_summary decoded."""
@@ -70,31 +60,15 @@ class JournalledStack:
 
 
 @asynccontextmanager
-async def _journalled_stack(tmp_path: Path) -> AsyncIterator[JournalledStack]:
-    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
-    await backend.start()
-    buffer = EventBuffer(db_path=tmp_path / 'eb.db', buffer_size_threshold=100)
-    await buffer.initialize()
+async def _journalled_stack(tmp_path: Path, curator: TaskCurator | None = None) -> AsyncIterator[JournalledStack]:
+    """A hermetic stack journalling to a fresh WriteJournal; its curator embeds by keyword unless *curator* is given."""
+    embedder = keyed_embedder({_KEYWORD: [1.0]})
     journal = WriteJournal(tmp_path / 'wj')
     await journal.initialize()
-    embedder = keyed_embedder({_KEYWORD: [1.0]})
-    curator = in_memory_corpus_curator(embedder)
-    config = make_config()
-    config.taskmaster = None
-    config.curator.enabled = True
-    interceptor = TaskInterceptor(backend, AsyncMock(), buffer, config=config, curator=curator)
-    try:
-        with patch('fused_memory.server.tools.resolve_main_checkout', str):
-            yield JournalledStack(
-                create_mcp_server(AsyncMock(), interceptor, journal),
-                interceptor, backend, curator, embedder, journal, str(tmp_path),
-            )
-    finally:
-        await interceptor.close()
-        await curator.close()
-        await journal.close()
-        await buffer.close()
-        await backend.close()
+    async with hermetic_task_stack(
+        tmp_path, curator=curator or in_memory_corpus_curator(embedder), write_journal=journal,
+    ) as stack:
+        yield JournalledStack(stack, embedder, journal)
 
 
 async def test_b19_similar_to_leaves_out_the_task_and_its_child_and_journals_one_row(tmp_path):
@@ -115,7 +89,7 @@ async def test_b19_similar_to_leaves_out_the_task_and_its_child_and_journals_one
     [row] = rows
     assert row['success'] == 1
     assert row['params'] == {
-        'mode': 'similar_to', 'similar_to': origin, 'limit': 10, 'score_threshold': 0.3,
+        'mode': 'similar_to', 'similar_to': origin, 'limit': 10, 'limit_requested': 10, 'score_threshold': 0.3,
         'caller_agent_id': 'claude-task-9-architect', 'caller_task_id': '9',
     }
     logged = row['result_summary']['results']
@@ -180,3 +154,56 @@ async def test_an_unattributed_call_journals_no_caller_keys(tmp_path):
 
     [row] = rows
     assert not {'caller_agent_id', 'caller_task_id'} & set(row['params'])
+
+
+async def test_an_invalid_project_root_journals_one_failed_row_with_no_project(tmp_path):
+    async with _journalled_stack(tmp_path) as stack:
+        reply = await stack.stack.call('search_tasks', {'project_root': 'relative/root', 'query': _KEYWORD})
+        rows = await stack.rows()
+
+    assert 'error' in reply
+    [row] = rows
+    assert row['success'] == 0
+    assert row['project_id'] is None
+    assert row['error'] == reply['error']
+
+
+async def test_a_degraded_reply_journals_one_row_saying_so(tmp_path):
+    config = make_config()
+    config.mem0.qdrant_url = 'http://127.0.0.1:9'
+    unreachable = TaskCurator(config=config, taskmaster=None, embedder=exhaustible_embedder(), qdrant_client=None)
+    async with _journalled_stack(tmp_path, unreachable) as stack:
+        reply = await stack.search_tasks(similar_to='1')
+        rows = await stack.rows()
+
+    assert reply['degraded'] is True
+    [row] = rows
+    assert row['success'] == 0
+    assert row['result_summary']['degraded'] is True
+    assert row['result_summary']['error_type'] == reply['error_type']
+
+
+async def test_a_clamped_limit_journals_the_limit_the_search_ran_with(tmp_path):
+    async with _journalled_stack(tmp_path) as stack:
+        await stack.search_tasks(query=_KEYWORD, limit=500)
+        rows = await stack.rows()
+
+    [row] = rows
+    assert (row['params']['limit'], row['params']['limit_requested']) == (100, 500)
+
+
+async def test_get_task_facts_is_counted_and_never_stored(tmp_path):
+    async with _journalled_stack(tmp_path) as stack:
+        task_id = await stack.file('counted')
+        reply = await stack.stack.call('get_task_facts', {
+            'refs': [task_id], 'project_id': 'dark_factory', 'caller_agent_id': 'claude-task-9-architect',
+        })
+        stored = await stack.journal.get_stored_ops_since('', kind='read')
+
+    with sqlite3.connect(stack.journal.db_path) as conn:
+        counted = conn.execute(
+            "SELECT SUM(count) FROM read_op_counts WHERE operation = 'get_task_facts'"
+        ).fetchone()[0]
+    assert 'tasks' in reply
+    assert counted == 1
+    assert not [row for row in stored if row['operation'] == 'get_task_facts']

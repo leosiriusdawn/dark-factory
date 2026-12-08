@@ -43,8 +43,8 @@ __all__ = [
 MAX_TASK_FACTS_REFS = 100
 
 
-def parse_task_fact_refs(ref_texts: Sequence[str], *, default_project_id: str) -> tuple[TaskRef, ...]:
-    """The distinct refs *ref_texts* name, in order of first appearance.
+def parse_task_fact_refs(ref_texts: Sequence[str | int], *, default_project_id: str) -> tuple[TaskRef, ...]:
+    """The distinct refs *ref_texts* name, in order of first appearance; an int is a bare id.
 
     ValueError names every malformed text, or the bound when more than
     MAX_TASK_FACTS_REFS distinct refs are asked for.
@@ -53,7 +53,7 @@ def parse_task_fact_refs(ref_texts: Sequence[str], *, default_project_id: str) -
     malformed: list[str] = []
     for text in ref_texts:
         try:
-            refs[TaskRef.parse(text, default_project_id=default_project_id)] = None
+            refs[TaskRef.parse(str(text), default_project_id=default_project_id)] = None
         except ValueError as exc:
             malformed.append(str(exc))
     if malformed:

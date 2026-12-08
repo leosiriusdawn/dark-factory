@@ -3,7 +3,6 @@ TaskCurator.search_corpus."""
 
 from __future__ import annotations
 
-import json
 import subprocess
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -21,12 +20,11 @@ from _curator_helpers import (
     make_config,
 )
 from _fused_memory_tool_surface import FUSED_MEMORY_TOOL_PREFIX, registered_fused_memory_tools
+from _hermetic_task_stack import hermetic_task_stack
 from _out_of_band_task_writes import write_task_out_of_band
 from mcp.server.fastmcp import FastMCP
 from qdrant_client import AsyncQdrantClient
 
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import CorpusSearchError, NoStoredVectorError, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -288,55 +286,16 @@ class TestSearchCorpusNearTask:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-@dataclass
-class SimilarStack:
-    interceptor: TaskInterceptor
-    backend: SqliteTaskBackend
-    curator: TaskCurator | None
-    root: str
-
-    async def file(self, title: str, *, metadata: dict[str, Any] | None = None) -> str:
-        added = await self.backend.add_task(
-            project_root=self.root, title=title,
-            metadata=None if metadata is None else json.dumps(metadata),
-        )
-        task_id = added['id']
-        if self.curator is not None:
-            await self.curator.record_task(task_id, CandidateTask(title=title), resolve_project_id(self.root))
-        return task_id
-
-
-@asynccontextmanager
-async def _similar_stack(tmp_path: Path, curator: TaskCurator | None) -> AsyncIterator[SimilarStack]:
-    """A TaskInterceptor over a real SqliteTaskBackend; the curator is on iff *curator* is given."""
-    backend = SqliteTaskBackend(TaskmasterConfig(project_root=str(tmp_path)))
-    await backend.start()
-    buffer = EventBuffer(db_path=tmp_path / 'eb.db', buffer_size_threshold=100)
-    await buffer.initialize()
-    config = make_config()
-    config.taskmaster = None
-    config.curator.enabled = curator is not None
-    interceptor = TaskInterceptor(backend, AsyncMock(), buffer, config=config, curator=curator)
-    try:
-        yield SimilarStack(interceptor, backend, curator, str(tmp_path / 'proj'))
-    finally:
-        await interceptor.close()
-        if curator is not None:
-            await curator.close()
-        await buffer.close()
-        await backend.close()
-
-
 class TestSimilarTasks:
     @pytest.mark.asyncio
     async def test_neighbours_leave_out_the_task_and_everything_spawned_from_it(self, tmp_path):
         curator = in_memory_corpus_curator(keyed_embedder({'kwShared': [1.0]}))
-        async with _similar_stack(tmp_path, curator) as stack:
-            origin = await stack.file('origin kwShared')
-            child_str = await stack.file('child one kwShared', metadata={'spawned_from': origin})
-            child_int = await stack.file('child two kwShared', metadata={'spawned_from': int(origin)})
-            open_task = await stack.file('unrelated open kwShared')
-            done_task = await stack.file('unrelated done kwShared')
+        async with hermetic_task_stack(tmp_path, curator=curator) as stack:
+            origin = await stack.file_task('origin kwShared')
+            child_str = await stack.file_task('child one kwShared', metadata={'spawned_from': origin})
+            child_int = await stack.file_task('child two kwShared', metadata={'spawned_from': int(origin)})
+            open_task = await stack.file_task('unrelated open kwShared')
+            done_task = await stack.file_task('unrelated done kwShared')
             write_task_out_of_band(stack.root, done_task, status='done')
 
             reply = await stack.interceptor.similar_tasks(stack.root, origin)
@@ -349,8 +308,8 @@ class TestSimilarTasks:
     @pytest.mark.asyncio
     async def test_a_task_with_no_stored_vector_answers_no_stored_vector(self, tmp_path):
         curator = in_memory_corpus_curator(keyed_embedder({'kwShared': [1.0]}))
-        async with _similar_stack(tmp_path, curator) as stack:
-            await stack.file('filed kwShared')
+        async with hermetic_task_stack(tmp_path, curator=curator) as stack:
+            await stack.file_task('filed kwShared')
             reply = await stack.interceptor.similar_tasks(stack.root, '999')
 
         assert set(reply) == {'error', 'error_type', 'task_id'}
@@ -365,7 +324,7 @@ class TestSimilarTasks:
         curator = TaskCurator(
             config=config, taskmaster=None, embedder=exhaustible_embedder(), qdrant_client=None,
         )
-        async with _similar_stack(tmp_path, curator) as stack:
+        async with hermetic_task_stack(tmp_path, curator=curator) as stack:
             similar = await stack.interceptor.similar_tasks(stack.root, '1')
             searched = await stack.interceptor.search_tasks(stack.root, 'anything')
 
@@ -378,7 +337,7 @@ class TestSimilarTasks:
 
     @pytest.mark.asyncio
     async def test_a_disabled_curator_answers_as_search_tasks_does(self, tmp_path):
-        async with _similar_stack(tmp_path, None) as stack:
+        async with hermetic_task_stack(tmp_path) as stack:
             similar = await stack.interceptor.similar_tasks(stack.root, '1')
             searched = await stack.interceptor.search_tasks(stack.root, 'anything')
 
@@ -507,14 +466,14 @@ class TestSearchTasksSimilarToMode:
         interceptor.search_tasks.assert_not_called()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('similar_to', ['0', 'abc', '15.2'])
+    @pytest.mark.parametrize('similar_to', ['0', 'abc', '15.2', str(2**63), 2**63, -4])
     async def test_a_similar_to_that_is_no_task_id_is_a_validation_error(self, similar_to):
         server, interceptor = _similar_server()
 
         result = await _call_search_tasks(server, similar_to=similar_to)
 
         assert result['error_type'] == 'ValidationError'
-        assert similar_to in result['error']
+        assert 'similar_to' in result['error'] and str(similar_to) in result['error']
         interceptor.similar_tasks.assert_not_called()
 
     @pytest.mark.asyncio

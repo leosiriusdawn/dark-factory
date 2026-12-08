@@ -90,8 +90,35 @@ async def test_no_refs_give_an_empty_task_list(store: TaskFactsStore):
     assert without_read_at(await _get_task_facts(server, [])) == {'tasks': []}
 
 
-def test_the_tool_is_registered_requiring_exactly_refs_and_project_id():
+def test_the_tool_requires_refs_and_project_id_and_takes_caller_identity():
     tool = registered_fused_memory_tools()[f'{FUSED_MEMORY_TOOL_PREFIX}get_task_facts']
 
     assert sorted(tool.inputSchema.get('required', [])) == ['project_id', 'refs']
-    assert set(tool.inputSchema['properties']) == {'refs', 'project_id'}
+    assert set(tool.inputSchema['properties']) == {'refs', 'project_id', 'caller_agent_id', 'caller_task_id'}
+
+
+@pytest.mark.asyncio
+async def test_an_int_ref_is_a_bare_id(store: TaskFactsStore):
+    task_id = await store.add('Count the dependencies')
+    server, _ = served(store, AsyncMock())
+
+    reply = await _get_task_facts(server, [int(task_id), 4242])
+
+    assert [(entry['ref'], entry['lookup']) for entry in reply['tasks']] == [
+        (f'{PROJECT}:{task_id}', 'found'), (f'{PROJECT}:4242', 'no_such_task'),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_caller_identity_is_accepted_and_changes_nothing_in_the_reply(store: TaskFactsStore):
+    task_id = await store.add('Attribute the read')
+    server, _ = served(store, AsyncMock())
+
+    attributed = await server._tool_manager.call_tool('get_task_facts', {
+        'refs': [task_id], 'project_id': PROJECT,
+        'caller_agent_id': 'claude-task-12463-implementer', 'caller_task_id': '12463',
+    })
+    unattributed = await _get_task_facts(server, [task_id])
+
+    assert without_read_at(attributed) == without_read_at(unattributed)
+    assert attributed['tasks'][0]['lookup'] == 'found'

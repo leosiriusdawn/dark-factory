@@ -14,14 +14,28 @@ from shared.project_id import normalize_project_id
 from shared.task_statuses import TERMINAL, TaskStatus
 
 from fused_memory.backends.task_backend_types import DependencyFact, TaskFactsRow
+from fused_memory.backends.task_rows_sql import SQLITE_INTEGER_MAX
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['NO_TASK_STORE', 'Lookup', 'TaskFacts', 'TaskFactsReader', 'TaskRef', 'read_task_facts']
+__all__ = [
+    'NO_TASK_STORE', 'Lookup', 'TaskFacts', 'TaskFactsReader', 'TaskRef', 'is_task_id', 'read_task_facts',
+]
 
 NO_TASK_STORE = 'no task store configured'
 
-_REF_TEXT = re.compile(r'(?:(?P<project>[^:\s]+):)?(?P<task_id>[1-9][0-9]*)')
+_TASK_ID = r'[1-9][0-9]*'
+_TASK_ID_TEXT = re.compile(_TASK_ID)
+_REF_TEXT = re.compile(rf'(?:(?P<project>[^:\s]+):)?(?P<task_id>{_TASK_ID})')
+
+
+def is_task_id(text: str) -> bool:
+    """Whether *text* spells a task id: a positive decimal no larger than the store's INTEGER range allows."""
+    return (
+        _TASK_ID_TEXT.fullmatch(text) is not None
+        and len(text) <= len(str(SQLITE_INTEGER_MAX))
+        and int(text) <= SQLITE_INTEGER_MAX
+    )
 
 
 @dataclass(frozen=True)
@@ -39,9 +53,10 @@ class TaskRef:
     def parse(cls, text: str, *, default_project_id: str) -> TaskRef:
         """A bare positive id names *default_project_id*'s task; '<project>:<id>' names its project's."""
         match = _REF_TEXT.fullmatch(text)
-        if match is None:
+        if match is None or not is_task_id(match['task_id']):
             raise ValueError(
-                f'task ref {text!r} is neither a bare positive id (42) nor <project>:<id> (reify:42)'
+                f'task ref {text!r} is neither a bare task id (42) nor <project>:<id> (reify:42);'
+                f' a task id is a positive integer no larger than {SQLITE_INTEGER_MAX}'
             )
         project = match['project']
         return cls(

@@ -7,7 +7,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 import time
 import uuid as uuid_mod
 from collections.abc import Callable, Mapping, Sequence
@@ -115,7 +114,13 @@ from fused_memory.middleware.routing_intent_guard import (
     routing_intent_warning,
 )
 from fused_memory.middleware.simple_task_files_guard import simple_task_files_error
-from fused_memory.middleware.task_facts import Lookup, TaskFactsReader, TaskRef, read_task_facts
+from fused_memory.middleware.task_facts import (
+    Lookup,
+    TaskFactsReader,
+    TaskRef,
+    is_task_id,
+    read_task_facts,
+)
 from fused_memory.middleware.task_interceptor import (
     TicketStoreNotConfiguredError,
     interceptor_write_succeeded,
@@ -297,6 +302,7 @@ from fused_memory.services.memory_service import (
     metadata_row_text,
 )
 from fused_memory.services.read_telemetry import (
+    caller_params,
     fallback_search_summary,
     summarize_search_query,
     summarize_search_results,
@@ -330,7 +336,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_TASK_ID_TEXT = re.compile(r'[1-9][0-9]*')
+_SEARCH_TASKS_MAX_LIMIT = 100
+
+
+def _search_tasks_limit(requested: int) -> int | None:
+    """The limit search_tasks runs with: *requested* clamped to _SEARCH_TASKS_MAX_LIMIT, None when not positive."""
+    return min(requested, _SEARCH_TASKS_MAX_LIMIT) if requested > 0 else None
 
 # Wall-clock bound on the thread-off ``FusedMemoryConfig()`` re-read inside the
 # reload_config tool (mirrors orchestrator.harness._RELOAD_LOAD_TIMEOUT_SECS): a
@@ -4894,11 +4905,8 @@ def create_mcp_server(
         journal_params: dict[str, Any] = {
             **summarize_search_query(query),
             'limit': limit,
+            **caller_params(caller_agent_id=caller_agent_id, caller_task_id=caller_task_id),
         }
-        if caller_agent_id is not None:
-            journal_params['caller_agent_id'] = caller_agent_id
-        if caller_task_id is not None:
-            journal_params['caller_task_id'] = caller_task_id
         try:
             results = await memory_service.search(
                 query=query,
@@ -5017,17 +5025,21 @@ def create_mcp_server(
     @mcp.tool()
     @mcp_tool_errors()
     async def get_task_facts(
-        refs: list[str],
+        refs: list[str | int],
         project_id: str,
+        caller_agent_id: str | None = None,
+        caller_task_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """The live facts of the tasks *refs* name (plans/fused-recall-relations-and-routes-prd.md C4).
 
         Args:
-            refs: Task refs, each a bare positive id ('42', a task of project_id's
+            refs: Task refs, each a bare positive id (42 or '42', a task of project_id's
                 project) or '<project>:<id>' ('reify:7'). Duplicates collapse; at most
                 100 distinct refs.
             project_id: The project a bare id belongs to (required)
+            caller_agent_id: Who is ASKING — attribution only, never used to filter
+            caller_task_id: Which task is asking — attribution only, never used to filter
 
         Returns:
             {'read_at', 'tasks': [...]} with one entry per distinct ref, in request
@@ -5053,6 +5065,7 @@ def create_mcp_server(
             project_id=project_id,
             agent_id=agent_id,
             session_id=session_id,
+            params=caller_params(caller_agent_id=caller_agent_id, caller_task_id=caller_task_id),
             result_summary={'refs': len(parsed)},
         )
         return reply
@@ -10631,11 +10644,14 @@ def create_mcp_server(
     async def _search_tasks_reply(
         project_root: str,
         query: str | None,
-        limit: int,
+        limit: int | None,
         score_threshold: float,
         similar_to: str | int | None,
     ) -> dict[str, Any]:
-        """search_tasks' validation, then its dispatch to the interceptor; *project_root* is normalised."""
+        """search_tasks' validation, then its dispatch to the interceptor.
+
+        *project_root* is normalised and *limit* is ``_search_tasks_limit``'s.
+        """
         if (query is None) == (similar_to is None):
             return {
                 'error': 'give exactly one of query and similar_to',
@@ -10643,14 +10659,13 @@ def create_mcp_server(
             }
         if query is not None and not query.strip():
             return {'error': 'query must be non-empty', 'error_type': 'ValidationError'}
-        if similar_to is not None and not _TASK_ID_TEXT.fullmatch(str(similar_to)):
+        if similar_to is not None and not is_task_id(str(similar_to)):
             return {
-                'error': f'similar_to must be a positive task id, got {similar_to!r}',
+                'error': f'similar_to must be a task id (a positive integer within the task store\'s range), got {similar_to!r}',
                 'error_type': 'ValidationError',
             }
-        if limit <= 0:
+        if limit is None:
             return {'error': 'limit must be positive', 'error_type': 'ValidationError'}
-        limit = min(limit, 100)
         if similar_to is not None:
             return await task_interceptor.similar_tasks(
                 project_root, str(similar_to), limit=limit, score_threshold=score_threshold,
@@ -10717,16 +10732,17 @@ def create_mcp_server(
             caller_agent_id: Who is ASKING — recorded in the journal, never used to filter
             caller_task_id: Which task is asking — recorded in the journal, never used to filter
         """
+        limit_used = _search_tasks_limit(limit)
         params = task_search_params(
-            query=query, similar_to=similar_to, limit=limit, score_threshold=score_threshold,
-            caller_agent_id=caller_agent_id, caller_task_id=caller_task_id,
+            query=query, similar_to=similar_to, limit_requested=limit, limit=limit_used,
+            score_threshold=score_threshold, caller_agent_id=caller_agent_id, caller_task_id=caller_task_id,
         )
         agent_id, session_id = _resolve_identity(None, None, ctx)
         normalized = _normalize_project_root(project_root)
         project_id = None if isinstance(normalized, dict) else resolve_project_id(normalized)
         try:
             reply = normalized if isinstance(normalized, dict) else await _search_tasks_reply(
-                normalized, query, limit, score_threshold, similar_to,
+                normalized, query, limit_used, score_threshold, similar_to,
             )
         except Exception as e:
             await _log_read(

@@ -21,6 +21,7 @@ from fused_memory.middleware.task_facts import (
     TaskFacts,
     TaskFactsReader,
     TaskRef,
+    is_task_id,
     read_task_facts,
 )
 from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -425,9 +426,19 @@ def test_a_qualified_refs_project_is_normalised():
 
 
 @pytest.mark.parametrize(
-    'text', ['', '0', '007', '15.2', 'abc', 'reify:', ':7', 'reify:0', 'a:b:3', ' 42'],
+    'text',
+    ['', '0', '007', '15.2', 'abc', 'reify:', ':7', 'reify:0', 'a:b:3', ' 42', str(2**63), 'reify:' + '9' * 5000],
 )
 def test_a_malformed_ref_is_refused_naming_its_text(text: str):
     with pytest.raises(ValueError) as refused:
         TaskRef.parse(text, default_project_id=ALPHA)
     assert repr(text) in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ('text', 'expected'),
+    [('1', True), (str(2**63 - 1), True), (str(2**63), False), ('9' * 5000, False),
+     ('0', False), ('-3', False), ('007', False), ('4.0', False), ('', False)],
+)
+def test_a_task_id_is_a_positive_integer_within_the_stores_integer_range(text: str, expected: bool):
+    assert is_task_id(text) is expected
