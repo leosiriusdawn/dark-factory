@@ -25,7 +25,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from shared.task_statuses import ACTIVE
+from shared.task_statuses import ACTIVE, TERMINAL
 
 from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.enums import MemoryCategory, SourceStore
@@ -178,7 +178,7 @@ def find_matching_topic_cluster(
     cluster qualifying on a declared-sufficient phrase. Seed order stays the
     one priority knob rather than gaining a second, implicit axis -- and both
     candidates are on-topic by construction, so the cost of the arbitration
-    is at most routing a soft block to the neighbouring human gate task.
+    is at most showing the neighbouring cluster's hint.
 
     A phrase repeated in *content* counts once (distinct-phrase membership,
     not occurrence count); an empty phrase is ignored (it would otherwise
@@ -315,7 +315,7 @@ def merge_topic_clusters(
     FIRST qualifying cluster, so an operator's curated cluster produces the
     diagnostic whenever both would match. On a ``topic_id`` collision the
     config seed wins and the runtime cluster is dropped, because curated
-    ``sufficient_phrases`` and gate-task hints are what a derived cluster
+    ``sufficient_phrases``, hints and ``gate`` are what a derived cluster
     cannot reproduce. A repeated runtime ``topic_id`` keeps its first entry.
     *retired* drops runtime clusters only; a config seed is retired by
     removing it from the config list.
@@ -464,8 +464,10 @@ def confirm_live_gate(
     status = facts.status
     if facts.lookup is not Lookup.FOUND or status is None:
         reason = facts.reason or 'the registry has no such task'
-    elif status not in ACTIVE:
+    elif status in TERMINAL:
         reason = 'the gate task is terminal'
+    elif status not in ACTIVE:
+        reason = f'status {status!r} is not an active status'
     elif not project_root:
         reason = 'no project_root is registered for the gate project'
     else:

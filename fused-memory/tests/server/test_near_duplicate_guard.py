@@ -631,9 +631,33 @@ class TestConfirmLiveGate:
         assert 'dark_factory:4242' in message
         assert str(facts.lookup) in message
 
-    def test_open_gate_without_a_project_root_is_dropped(self):
+    @staticmethod
+    def _not_routed_reason(caplog) -> str:
+        warnings = [r for r in caplog.records if r.name == _GUARD_LOGGER and r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert message.startswith('topic_cluster_gate.not_routed')
+        return message.partition(' reason=')[2]
+
+    def test_terminal_gate_is_reported_as_terminal(self, caplog):
+        facts = TaskFacts.found(REF, status='done', title='Human gate: X')
+        with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+            confirm_live_gate('topic-a', GATE, facts, project_root='/tmp/df')
+        assert self._not_routed_reason(caplog) == 'the gate task is terminal'
+
+    def test_status_outside_the_vocabulary_is_dropped_and_not_called_terminal(self, caplog):
+        facts = TaskFacts.found(REF, status='weird', title='Human gate: X')
+        with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+            assert confirm_live_gate('topic-a', GATE, facts, project_root='/tmp/df') is None
+        reason = self._not_routed_reason(caplog)
+        assert 'terminal' not in reason
+        assert "'weird'" in reason
+
+    def test_open_gate_without_a_project_root_is_dropped(self, caplog):
         facts = TaskFacts.found(REF, status='pending', title='Human gate: X')
-        assert confirm_live_gate('topic-a', GATE, facts, project_root=None) is None
+        with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+            assert confirm_live_gate('topic-a', GATE, facts, project_root=None) is None
+        assert self._not_routed_reason(caplog) == 'no project_root is registered for the gate project'
 
     def test_facts_for_another_task_are_an_invariant_breach(self):
         facts = TaskFacts.found(TaskRef('dark_factory', '9999'), status='pending', title='other')
