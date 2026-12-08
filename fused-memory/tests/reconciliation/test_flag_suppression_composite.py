@@ -164,10 +164,10 @@ class TestPartialHitRecord:
 
     @pytest.mark.asyncio
     async def test_every_matching_row_records_the_hit(self, service):
-        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
         await write_suppression_record(
             service, project_id=PROJECT, task_id=3105, flag_types=['missing_deliverable']
         )
+        await write_suppression_record(service, project_id=PROJECT, task_id=3105)
         hit = {'run_id': 'run-1', 'subject': '3105,9999', 'uncovered': ['9999']}
 
         await filter_suppressed(

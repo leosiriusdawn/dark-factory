@@ -341,7 +341,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
@@ -460,9 +460,34 @@ class _SuppressionMatch:
 
 @dataclass(frozen=True)
 class SuppressionFilterOutcome:
-    """What :func:`filter_suppressed` kept."""
+    """What :func:`filter_suppressed` kept, and how many drops were partial.
+
+    ``partial_drops`` counts dropped flags with a task_id component that no
+    matching row covers.
+    """
 
     kept_flags: list[dict[str, Any]]
+    partial_drops: int
+
+
+class SuppressionPartialHit(TypedDict):
+    """One partial drop, as recorded on a suppression row's payload.
+
+    ``subject`` is the flag's task_id as carried (:attr:`FlagSubject.raw`);
+    ``uncovered`` lists its components that no matching row covers.
+    """
+
+    run_id: str
+    subject: str
+    uncovered: list[str]
+
+
+#: Payload key of a suppression row's newest :class:`SuppressionPartialHit` entries.
+PARTIAL_HITS_PAYLOAD_KEY = 'partial_hits'
+#: Payload key of the total number of partial hits ever recorded on a row.
+PARTIAL_HIT_COUNT_PAYLOAD_KEY = 'partial_hit_count'
+#: How many :class:`SuppressionPartialHit` entries a row keeps, newest last.
+MAX_PARTIAL_HITS = 10
 
 
 #: ``(project_id, task_id component, family)`` keys for which
@@ -594,8 +619,23 @@ async def filter_suppressed(
     ``''``, ``','``, a bool or a float) is always kept, as is a row with
     none.  The kept flags are returned unchanged in
     :attr:`SuppressionFilterOutcome.kept_flags`, so they can proceed through
-    the signature-dedup loop.  *run_id* names the reconciliation run doing
-    the filtering.
+    the signature-dedup loop.
+
+    PARTIAL DROPS.  A drop is PARTIAL when some component of the flag's
+    task_id is covered by no matching row (a row ``'3105'`` dropping
+    ``'3105,4223'`` leaves ``'4223'`` uncovered).  Each matching row of a
+    partial drop records it on its payload: :data:`PARTIAL_HITS_PAYLOAD_KEY`
+    holds the newest :data:`MAX_PARTIAL_HITS` :class:`SuppressionPartialHit`
+    entries (``run_id`` is *run_id*), and :data:`PARTIAL_HIT_COUNT_PAYLOAD_KEY`
+    counts every hit ever recorded.  Every drop is decided first; then each
+    row gets ONE read-modify-write per call, of the payload this call listed,
+    through ``upsert_if_state(..., existing_state='active')`` so a row lifted
+    meanwhile is never revived.  A hit lost to a concurrent write of the same
+    row is accepted.  The record is best-effort: a payload that is not a JSON
+    object is left untouched, a malformed history restarts from this call's
+    hits, and a failed write is logged at WARNING.  The drop stands in every
+    case.  :attr:`SuppressionFilterOutcome.partial_drops` counts the
+    partially dropped flags.
 
     ACCEPTED RISK -- word-order collisions (task 2503 review;
     reviewer_comprehensive over-suppression-risk): :func:`canonical_flag_type_family`
@@ -628,7 +668,7 @@ async def filter_suppressed(
     abort the caller's whole ``dedup_flags`` batch.
     """
     if not flags:
-        return SuppressionFilterOutcome(kept_flags=[])
+        return SuppressionFilterOutcome(kept_flags=[], partial_drops=0)
 
     ledger = getattr(memory_service, 'recon_ledger', None)
     if ledger is None:
@@ -638,7 +678,7 @@ async def filter_suppressed(
             project_id,
             len(flags),
         )
-        return SuppressionFilterOutcome(kept_flags=list(flags))
+        return SuppressionFilterOutcome(kept_flags=list(flags), partial_drops=0)
 
     try:
         rows = await ledger.list_suppressions(project_id)
@@ -652,17 +692,86 @@ async def filter_suppressed(
             len(flags),
             exc_info=True,
         )
-        return SuppressionFilterOutcome(kept_flags=list(flags))
+        return SuppressionFilterOutcome(kept_flags=list(flags), partial_drops=0)
 
     active = _parse_active_suppressions(project_id, rows)
-    kept = [
-        flag
-        for flag in flags
-        if not _match_suppressions(
-            active, parse_flag_subject(flag.get('task_id')), flag.get('flag_type')
-        ).rows
-    ]
-    return SuppressionFilterOutcome(kept_flags=kept)
+    kept: list[dict[str, Any]] = []
+    hits_by_row: dict[_ActiveSuppression, list[SuppressionPartialHit]] = {}
+    partial_drops = 0
+    for flag in flags:
+        subject = parse_flag_subject(flag.get('task_id'))
+        match = _match_suppressions(active, subject, flag.get('flag_type'))
+        if not match.rows:
+            kept.append(flag)
+            continue
+        if not match.uncovered:
+            continue
+        partial_drops += 1
+        hit: SuppressionPartialHit = {
+            'run_id': run_id,
+            'subject': subject.raw or '',
+            'uncovered': list(match.uncovered),
+        }
+        for row in match.rows:
+            hits_by_row.setdefault(row, []).append(hit)
+
+    for row, hits in hits_by_row.items():
+        await _record_partial_hits(ledger, project_id, row.record, hits)
+    return SuppressionFilterOutcome(kept_flags=kept, partial_drops=partial_drops)
+
+
+async def _record_partial_hits(
+    ledger: Any, project_id: str, record: ReconLedgerRecord, hits: list[SuppressionPartialHit]
+) -> None:
+    """Append *hits* to *record*'s payload while the row is still active; never raises."""
+    try:
+        payload = json.loads(record.payload_json)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        logger.warning(
+            'filter_suppressed: suppression row project=%s task_id=%s flag_type=%r has a'
+            ' payload that is not a JSON object; %d partial hit(s) not recorded',
+            project_id,
+            record.task_id,
+            record.flag_type,
+            len(hits),
+        )
+        return
+    history = payload.get(PARTIAL_HITS_PAYLOAD_KEY)
+    updated = {
+        **payload,
+        PARTIAL_HITS_PAYLOAD_KEY: [*(history if isinstance(history, list) else []), *hits][
+            -MAX_PARTIAL_HITS:
+        ],
+        PARTIAL_HIT_COUNT_PAYLOAD_KEY: (
+            nonnegative_int_from_payload(payload, PARTIAL_HIT_COUNT_PAYLOAD_KEY) + len(hits)
+        ),
+    }
+    try:
+        written = await ledger.upsert_if_state(
+            replace(record, payload_json=json.dumps(updated)), existing_state=STATE_ACTIVE
+        )
+    except Exception:
+        logger.warning(
+            'filter_suppressed: recording %d partial hit(s) on suppression row project=%s'
+            ' task_id=%s flag_type=%r failed; the flags stay dropped',
+            len(hits),
+            project_id,
+            record.task_id,
+            record.flag_type,
+            exc_info=True,
+        )
+        return
+    if not written:
+        logger.info(
+            'filter_suppressed: suppression row project=%s task_id=%s flag_type=%r was'
+            ' lifted before its %d partial hit(s) were recorded; not reviving it',
+            project_id,
+            record.task_id,
+            record.flag_type,
+            len(hits),
+        )
 
 
 # --------------------------------------------------------------------------- #
