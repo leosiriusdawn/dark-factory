@@ -3405,17 +3405,15 @@ _PROBE_NOT_FOUND_RC = 127
 # reads as parity rather than as drift.
 _PROBE_TIMEOUT_RC = 124
 
-# Wall-clock ceiling on ONE probe, LOCAL side.  check_env runs inside
-# _run_drift_check's `async with git_ops.merge_verify_lease(lane_dir=wt)` block
-# and AFTER allocator.acquire_local()/acquire_remote() have taken both verify
-# host slots, and _maybe_run_drift_check fires the coroutine with
-# asyncio.create_task and applies no timeout of its own — so nothing above this
-# would ever reclaim those resources from a hung probe.  The local seam
+# Wall-clock ceiling on ONE probe, LOCAL side.  check_env runs in a background
+# task merge_lane/drift.py::DriftCheck spawns at the tick that owes a drift
+# check, holding no host slot, and applies no timeout of its own — so nothing
+# above this would ever end a hung probe.  The local seam
 # (env_probe_local_run, and capture's own _default_subprocess_run fallback) is
 # a bare create_subprocess_exec + communicate()
 # with no bound at all, and the committed probe set includes
 # `npx pyright --version`, which on a cold npm cache reaches the npm registry.
-# 30s is generous for a --version query and short against the lease.
+# 30s is generous for a --version query.
 _PROBE_TIMEOUT_SECS = 30.0
 
 # Same ceiling for a probe dispatched over ssh, deliberately SHORTER than
