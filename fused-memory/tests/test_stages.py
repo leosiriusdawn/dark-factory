@@ -5587,6 +5587,30 @@ class TestBriefingKnownGapsRefresh:
         gap_source.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_a_fetched_injected_tree_dedups_without_a_get_tasks_round_trip(self, tmp_path):
+        """A fetched injected tree is the dedup source: its pending task suppresses the filing."""
+        mismatch = {'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}
+        taskmaster = AsyncMock()
+        fetched_tree = filter_task_tree({
+            'tasks': [{
+                'id': 9001,
+                'status': 'pending',
+                'title': 'Refresh briefing: remove task 1751 from known_gaps',
+            }],
+        })
+
+        await run_briefing_refresh(
+            taskmaster,
+            _scope('reify', str(tmp_path)),
+            filtered_task_tree=fetched_tree,
+            run_id='test-run-fetched-tree',
+            briefing_gap_source=AsyncMock(return_value=[mismatch]),
+        )
+
+        taskmaster.get_tasks.assert_not_awaited()
+        taskmaster.add_task.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_an_unavailable_injected_tree_does_not_suppress_the_dedup_fetch(
         self, mock_deps, tmp_path, caplog,
     ):
