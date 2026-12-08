@@ -10,11 +10,10 @@ from __future__ import annotations
 
 import ast
 import enum
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
-from types import MappingProxyType
 
 import pytest
 from _ast_guard import parse_python_module
@@ -59,14 +58,6 @@ class Site:
 
     def __str__(self) -> str:
         return f'{self.path}:{self.line} {self.rule.value}'
-
-
-# Temporary migration scaffolding (task 9788): each test step removes a group, each impl step migrates it.
-_NOT_YET_MIGRATED: Mapping[str, frozenset[Rule]] = MappingProxyType({
-    'reconciliation/stage_fixtures.py': frozenset({Rule.construct, Rule.write}),
-    'reconciliation/test_live_workflow_section.py': frozenset({Rule.write}),
-    'test_stages.py': frozenset({Rule.write}),
-})
 
 
 def _terminal_name(node: ast.expr) -> str | None:
@@ -249,11 +240,7 @@ def test_discovery_finds_the_shared_helper():
 
 
 def test_only_the_shared_helper_handles_a_stage():
-    offenders = sorted(
-        site
-        for site in _discover_sites()
-        if site.path != HELPER and site.rule not in _NOT_YET_MIGRATED.get(site.path, frozenset())
-    )
+    offenders = sorted(site for site in _discover_sites() if site.path != HELPER)
     assert not offenders, (
         'These sites construct, configure or run a reconciliation stage directly:\n'
         + '\n'.join(f'  {site}' for site in offenders)
