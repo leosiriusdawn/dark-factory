@@ -823,7 +823,7 @@ class ShadowCoordinator:
     async def _on_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None:
         """Open what the move's edges trigger, from the task's live record."""
         edges = phase_edges(prev, new)
-        if not any(self._edge_opens_a_shape(phase, entering) for phase, entering in edges):
+        if not any(self._triggered_shapes(phase, entering) for phase, entering in edges):
             return
         read = await self._read_live_task(task_id)
         if isinstance(read, TaskAbsent):
@@ -833,11 +833,13 @@ class ShadowCoordinator:
         for phase, entering in edges:
             await self.on_phase(read.task, phase, entering)
 
-    def _edge_opens_a_shape(self, phase: WorkflowState, entering: bool) -> bool:
+    def _triggered_shapes(self, phase: WorkflowState, entering: bool) -> list[ShadowShape]:
+        """The enabled shapes an edge opens, in ShadowShape order; none while shadow eval is off."""
+        if not self._config.enabled:
+            return []
         enabled = frozenset(self._config.shapes)
-        return self._config.enabled and any(
-            shape_enabled(shape, enabled) for shape in shapes_triggered_by(phase, entering)
-        )
+        triggered = shapes_triggered_by(phase, entering)
+        return [shape for shape in ShadowShape if shape in triggered and shape_enabled(shape, enabled)]
 
     async def _read_live_task(self, task_id: str) -> TaskRead:
         """The task's record now. Never raises; a failed read is logged here.
@@ -869,8 +871,6 @@ class ShadowCoordinator:
 
     async def on_phase(self, task: dict, phase: WorkflowState, entering: bool) -> list[str]:
         """The harness hook for every phase enter/exit: the cell ids it opened. Never raises."""
-        if not self._config.enabled:
-            return []
         try:
             return await self._open_triggered(task, phase, entering)
         except Exception:
@@ -880,15 +880,16 @@ class ShadowCoordinator:
     async def _open_triggered(
         self, task: dict, phase: WorkflowState, entering: bool,
     ) -> list[str]:
+        shapes = self._triggered_shapes(phase, entering)
+        if not shapes:
+            return []
         task_id = _task_id_of(task)
-        enabled = frozenset(self._config.shapes)
         opened: list[str] = []
-        for shape in ShadowShape:
-            if shape in shapes_triggered_by(phase, entering) and shape_enabled(shape, enabled):
-                for name in self._candidates_for(shape):
-                    cell_id = await self._try_open(task, task_id, shape, name)
-                    if cell_id is not None:
-                        opened.append(cell_id)
+        for shape in shapes:
+            for name in self._candidates_for(shape):
+                cell_id = await self._try_open(task, task_id, shape, name)
+                if cell_id is not None:
+                    opened.append(cell_id)
         return opened
 
     def _candidates_for(self, shape: ShadowShape) -> list[str]:
