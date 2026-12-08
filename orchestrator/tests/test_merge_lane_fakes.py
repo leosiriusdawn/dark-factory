@@ -608,7 +608,7 @@ class TestLaneRunReachesABarrier:
 
 
 class TestLaneRunUntil:
-    """``LaneRun.until``: wait, with no clock, until a condition on lane state holds.
+    """``LaneRun.until``: wait, with no deadline, until a condition on lane state holds.
 
     It fails at once on the same two states as ``reaches``: the lane's ``run()``
     ended, or a request that must still be pending was resolved.

@@ -24,9 +24,9 @@ that owns its worker never falls back to a production adapter by omission;
 ``running_lane`` runs such a lane for the body of a block and
 ``merge_through_lane`` until it resolves one request; the ``LaneRun`` that
 ``running_lane`` yields waits, with no clock, for a barrier the lane must
-reach (``LaneRun.reaches``), until a condition on lane state holds
-(``LaneRun.until``) or, given ``timeout=None``, for the outcome of a
-request (``LaneRun.outcome``); ``drive_merge`` plays
+reach (``LaneRun.reaches``) or, given ``timeout=None``, for the outcome of
+a request (``LaneRun.outcome``), and, re-checking with no deadline, until a
+condition on lane state holds (``LaneRun.until``); ``drive_merge`` plays
 the merger for a caller that enqueues onto a queue
 nothing is draining. ``main_health_probe_spawned`` reads off a red
 ``MergeOutcome`` whether it left a detached main-health probe running, and
