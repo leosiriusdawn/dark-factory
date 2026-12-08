@@ -71,14 +71,19 @@ resolve through the same shared function and refuse with
   a sandboxed write there is later read by unsandboxed processes on the host.
 - **Harness redirect.**
   `orchestrator/src/orchestrator/agents/write_set.py::sandbox_tool_env`
-  redirects each pure-cache env var under the dispatch's lane
-  `.task-meta/<name>/` (contract row 2) for every sandboxed invocation. A
+  redirects each pure-cache env var under the dispatch's task root,
+  `.task-meta/task-<id>/` (contract row 2b), for every sandboxed invocation. A
   pure-cache var relocates nothing but re-fetchable cache content, so the
   redirect changes cost, never what a tool reads or builds. It is the base
   layer of the agent env: `env_overrides` and `role_env_overrides` override it.
-  Today it covers `npm_config_cache`, at `<lane>/npm-cache`. The cost: the
-  cache is cold once per lane occupant, and it is reaped with the lane's meta
-  root.
+  Today it covers `npm_config_cache`, at `<task root>/npm-cache`. The cache is
+  cold once per task and warm across that task's re-dispatches.
+  `orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc` reclaims it
+  together with the task root once the task is terminal and past
+  `task_meta_gc.grace_days`; a large cache lengthens that sweep's per-root
+  mtime walk. It is not the lane root, because a cold per-task worktree's lane
+  root is never removed: `GitOps.cleanup_worktree` leaves it, and TaskMetaGc
+  sweeps only `task-<id>` roots.
 - **Project-owned.** A var that also relocates config, installed tools, data
   or a build's identity is never set by the harness. A project that needs one
   sets it in `role_env_overrides`, and in `verify_env` as well when build
@@ -94,7 +99,7 @@ resolve through the same shared function and refuse with
   (row 8, task 3382) stay as they are.
 - **Missing directories.** `ensure_sandbox_dirs` pre-creates every granted
   carve-out outside the sandbox, and both backends name a dropped grant. A
-  redirect target needs neither: row 2 exists from `TaskArtifacts.init`, and
+  redirect target needs neither: row 2b exists from `TaskArtifacts.init`, and
   the tool creates its own cache dir beneath it.
 
 ## Census
@@ -163,7 +168,8 @@ systemctl --user list-units 'orchestrator-*.service' --no-legend
   replaced D12, the eval runner's forced `enabled: false` (S1 μ, task 9849).
 - Each sibling's own registry holds its row; nothing in this repo does.
 - The §Tool caches redirect: `orchestrator/tests/test_write_set.py::TestSandboxToolEnv`
-  (derivation, and that project-owned homes are absent),
+  (derivation, inside the task root and reclaimed with it by the task-meta GC,
+  and that project-owned homes are absent),
   `orchestrator/tests/test_workflow_sandbox_events.py::TestInvokeRedirectsToolCaches`
   (delivery to sandboxed roles only, project override wins) and
   `orchestrator/tests/test_sandbox_enforcement_matrix.py` row 08c (real
