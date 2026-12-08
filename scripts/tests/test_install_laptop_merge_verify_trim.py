@@ -33,11 +33,19 @@ WORKTREE_DIR = "trees"
 LIB_REL = ".local/lib/reify-verify-host"
 
 GOOD_TRIM = "#!/usr/bin/env bash\nset -euo pipefail\necho trimmed\n"
-GOOD_GC = "#!/usr/bin/env bash\ncase \"$wt\" in *_merge-verify*) continue ;; esac\n"
+GOOD_GC = (
+    "#!/usr/bin/env bash\n"
+    'WORKTREE_DIR="${REIFY_WORKTREE_BASE:-$HOME/src/reify/.worktrees}"\n'
+    'case "$wt" in *_merge-verify*) continue ;; esac\n'
+)
 GOOD_SERVICE = (
     "[Service]\nType=oneshot\n"
-    f"ExecStart=%h/{LIB_REL}/prune-unconsulted-target.sh --window-days 3\n"
+    "Environment=REIFY_WORKTREE_BASE=%h/src/reify/.worktrees\n"
+    f"ExecStart=%h/{LIB_REL}/prune-unconsulted-target.sh --window-days 3"
+    " --lock ${REIFY_WORKTREE_BASE}/_merge-verify.lock"
+    " ${REIFY_WORKTREE_BASE}/_merge-verify/target/debug\n"
 )
+DROP_IN_REL = f"{UNIT}.service.d/worktree-base.conf"
 GOOD_TIMER = "[Timer]\nOnCalendar=hourly\n[Install]\nWantedBy=timers.target\n"
 
 # Mirrors tests/scripts/shell_sections.py::SIGPIPE_BULK_BYTES, where the measurements live; scripts/tests cannot import tests/scripts.
@@ -151,6 +159,14 @@ def lib(world):
 
 def unit_dir(world):
     return world["home"] / ".config/systemd/user"
+
+
+def drop_in(world):
+    return unit_dir(world) / DROP_IN_REL
+
+
+def worktree_base(world):
+    return world["remote_reify"] / WORKTREE_DIR
 
 
 def cron_filler():
@@ -289,12 +305,56 @@ def test_missing_deliverable_refuses_before_touching_the_host(world, rel):
      "installed copy"),
     (lambda s: (s / "scripts/gc-worktree-targets.sh").write_text("#!/usr/bin/env bash\n"),
      "still wipe the warm target"),
+    (lambda s: (s / f"deploy/systemd/{UNIT}.service").write_text(
+        "[Service]\nType=oneshot\n"
+        f"ExecStart=%h/{LIB_REL}/prune-unconsulted-target.sh"
+        " --lock %h/src/reify/.worktrees/_merge-verify.lock"
+        " %h/src/reify/.worktrees/_merge-verify/target/debug\n"),
+     "REIFY_WORKTREE_BASE"),
+    (lambda s: (s / "scripts/gc-worktree-targets.sh").write_text(
+        "#!/usr/bin/env bash\nWORKTREE_DIR=$HOME/src/reify/.worktrees\n"
+        'case "$wt" in *_merge-verify*) continue ;; esac\n'),
+     "REIFY_WORKTREE_BASE"),
 ])
 def test_contract_violation_refuses(world, mutate, message):
     mutate(world["source"])
     result = run(world)
     assert result.returncode == 1
     assert message in result.stderr
+    assert_nothing_installed(world)
+
+
+def test_apply_installs_a_drop_in_naming_the_roster_worktree_base(world):
+    result = run(world)
+    assert result.returncode == 0, result.stderr
+    lines = drop_in(world).read_text().splitlines()
+    assert "[Service]" in lines
+    environment = [line for line in lines if line.startswith("Environment=")]
+    assert environment == [f"Environment=REIFY_WORKTREE_BASE={worktree_base(world)}"]
+
+
+def test_a_differing_drop_in_is_backed_up(world):
+    old = "[Service]\nEnvironment=REIFY_WORKTREE_BASE=/elsewhere/.worktrees\n"
+    drop_in(world).parent.mkdir(parents=True)
+    drop_in(world).write_text(old)
+
+    result = run(world)
+
+    assert result.returncode == 0, result.stderr
+    assert (lib(world) / "worktree-base.conf.bak-testlabel").read_text() == old
+    assert f"Environment=REIFY_WORKTREE_BASE={worktree_base(world)}" in drop_in(world).read_text()
+
+
+@pytest.mark.parametrize("worktree_dir", ["t%rees", "t rees"])
+def test_an_unsafe_worktree_base_refuses_before_ssh(world, worktree_dir):
+    write_roster(world["roster"].parent, world["remote_reify"], worktree_dir)
+    (world["remote_reify"] / worktree_dir / "_merge-verify/target").mkdir(parents=True)
+
+    result = run(world)
+
+    assert result.returncode == 1
+    assert f"{world['remote_reify']}/{worktree_dir}" in result.stderr
+    assert ssh_hosts(world) == []
     assert_nothing_installed(world)
 
 
