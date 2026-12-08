@@ -21,6 +21,7 @@ from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.flag_dedup import (
     EntityStandingSuppressionResult,
+    build_suppression_payload,
     filter_suppressed,
     write_suppression_record,
 )
@@ -326,3 +327,66 @@ class TestStage1FlagChain:
         outcome = await run_stage1_flag_chain([_flag('100')], _chain_context(service))
 
         assert outcome.stats['stage1_flag_suppression_partial_drops'] == 0
+
+
+class TestWritePathCoverage:
+    @pytest.mark.asyncio
+    async def test_a_composite_write_covered_by_its_components_rows_is_skipped(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=2405)
+        await write_suppression_record(service, project_id=PROJECT, task_id=540)
+        service.add_memory.reset_mock()
+
+        result = await write_suppression_record(service, project_id=PROJECT, task_id='2405,540')
+
+        assert sorted(await _rows(service)) == [('2405', ''), ('540', '')]
+        service.add_memory.assert_not_called()
+        assert result.memory_ids == []
+
+    @pytest.mark.asyncio
+    async def test_a_superset_row_covers_a_composite_write(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id='2405,540,544')
+
+        await write_suppression_record(service, project_id=PROJECT, task_id='2405,540')
+
+        assert sorted(await _rows(service)) == [('2405,540,544', '')]
+
+    @pytest.mark.asyncio
+    async def test_scoped_coverage_covers_only_its_family(self, service):
+        await write_suppression_record(
+            service, project_id=PROJECT, task_id=2405, flag_types=['missing_deliverable']
+        )
+        await write_suppression_record(service, project_id=PROJECT, task_id=540)
+
+        await write_suppression_record(
+            service, project_id=PROJECT, task_id='2405,540', flag_types=['deliverable_missing']
+        )
+        assert ('2405,540', 'deliverable_missing') not in await _rows(service)
+
+        await write_suppression_record(service, project_id=PROJECT, task_id='2405,540')
+        assert [key for key in await _rows(service) if key[0] == '2405,540'] == [('2405,540', '')]
+
+    @pytest.mark.asyncio
+    async def test_a_partly_covered_composite_write_lands(self, service):
+        await write_suppression_record(service, project_id=PROJECT, task_id=2405)
+
+        await write_suppression_record(service, project_id=PROJECT, task_id='2405,540')
+
+        assert ('2405,540', '') in await _rows(service)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('task_id', 'stored'),
+        [('540,540', '540'), (' 2405 , 540 ', '2405,540'), ('007,8', '7,8')],
+    )
+    async def test_task_ids_are_stored_in_canonical_form(self, service, task_id, stored):
+        await write_suppression_record(service, project_id=PROJECT, task_id=task_id)
+
+        assert list(await _rows(service)) == [(stored, '')]
+
+
+@pytest.mark.parametrize('task_id', [True, 42.0, '-5', '2405,-5', ','])
+def test_build_suppression_payload_rejects_a_non_task_id(task_id):
+    with pytest.raises(ValueError, match='build_suppression_payload') as raised:
+        build_suppression_payload(task_id)
+
+    assert repr(task_id) in str(raised.value)
