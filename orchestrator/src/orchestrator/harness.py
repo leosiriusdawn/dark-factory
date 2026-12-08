@@ -136,6 +136,7 @@ from orchestrator.config import (
     config_unknown_keys_signature,
     load_config,
 )
+from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS, run_recovery_pass
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     gate_mark_done_on_delivered_checks,
@@ -2597,9 +2598,10 @@ class Harness:
         orphan-l0-reaper, terminal-status-watcher, watcher-supervisor,
         stranded-reconcile, main-tip-sweep, no-landings-breaker,
         deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
-        ptodo-liveness-sweep, task-meta-gc, stale-service-restart,
-        merge-heartbeat, verify-admission-watch, flake-debt-drain,
-        flake-debt-resolution, flake-ledger-health, progress-age.
+        ptodo-liveness-sweep, deferred-suggestion-recovery, task-meta-gc,
+        stale-service-restart, merge-heartbeat, verify-admission-watch,
+        flake-debt-drain, flake-debt-resolution, flake-ledger-health,
+        progress-age.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2609,7 +2611,8 @@ class Harness:
         that has a config enable gate is registered only when that gate is
         on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
-        absent from the registry. The last seven always run: they must keep
+        absent from the registry. deferred-suggestion-recovery always runs,
+        with no enable gate (task 12181). The last seven always run: they must keep
         their cadence whatever the dispatch loop is doing (task 5344; the
         verify-admission watch, task 5628; the flake-debt drain, task 6934;
         the flake-debt resolution sweep, task 8409; the flake-ledger health
@@ -2732,6 +2735,14 @@ class Harness:
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             ))
+        registry.register(BackgroundService(
+            name='deferred-suggestion-recovery',
+            pass_fn=self._run_deferred_suggestion_recovery_pass,
+            interval_secs=RECOVERY_INTERVAL_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
         if self.config.task_meta_gc.enabled:
             registry.register(self._task_meta_gc_service(sweep_backoff))
         registry.register(BackgroundService(
@@ -2812,6 +2823,40 @@ class Harness:
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         )
+
+    async def _run_deferred_suggestion_recovery_pass(self) -> None:
+        """One pass of orchestrator/src/orchestrator/deferred_suggestion_recovery.py, with
+        collaborators read when it runs."""
+        await run_recovery_pass(
+            self.git_ops.worktree_base,
+            read_statuses=self.scheduler.get_statuses,
+            is_live=self.scheduler.is_actively_held,
+            flush=self._flush_landed_review_suggestions,
+        )
+
+    async def _flush_landed_review_suggestions(self, task_id: str) -> None:
+        """File a done task's deferred review-suggestion queue through a never-run workflow
+        (orchestrator/src/orchestrator/deferred_suggestion_recovery.py)."""
+        task = await self.scheduler.get_task(task_id)
+        if task is None:
+            logger.warning(
+                'Task %s: could not read the task to flush its deferred review '
+                'suggestions; the queue stays for the next recovery pass',
+                task_id,
+            )
+            return
+        workflow = build_workflow(
+            assignment=TaskAssignment(task_id=task_id, task=task, modules=[]),
+            config=self.config,
+            git_ops=self.git_ops,
+            scheduler=self.scheduler,
+            briefing=self.briefing,
+            mcp=self.mcp,
+            escalation_queue=self._escalation_queue,
+            event_store=self.event_store,
+            run_id=self._run_id,
+        )
+        await workflow.flush_review_suggestions_after_landing()
 
     def _held_workflow_slots(self) -> dict[str, HeldSlot]:
         """Each live TaskWorkflow slot that holds a lease, from when its permit was granted."""
