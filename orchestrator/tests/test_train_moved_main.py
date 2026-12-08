@@ -15,8 +15,8 @@ from typing import Any
 from unittest.mock import AsyncMock, call, patch
 
 import pytest
-from _merge_lane_fakes import FakeVerifier, delegates_to, make_lane, merge_through_lane
 from _moved_main_scene import (
+    ContendedAdvance,
     Mover,
     VerifyCall,
     VerifyDouble,
@@ -29,6 +29,7 @@ from _moved_main_scene import (
     parents_of,
     queue_landed,
     rewrite_shared_line,
+    run_through_lane,
     seed_moved_main_repo,
     shared_drift,
     shared_lines_at,
@@ -124,12 +125,7 @@ def _train(scene: _Scene, *, train_id: str = 'train-5070') -> _Train:
 async def _run_train(
     scene: _Scene, train: _Train, verify: VerifyDouble, store: _RecordingEventStore,
 ) -> MergeOutcome:
-    queue: asyncio.Queue[Any] = asyncio.Queue()
-    lane = make_lane(
-        scene.git_ops, queue,
-        verifier=FakeVerifier(delegates_to(verify.run_scoped_verification)), event_store=store,
-    )
-    return await merge_through_lane(lane, queue, train.request)
+    return await run_through_lane(scene.git_ops, train.request, verify, store)
 
 
 def _attempts(store: _RecordingEventStore, outcome: str, train_id: str) -> list[dict[str, Any]]:
@@ -373,6 +369,29 @@ async def test_perpetually_moving_main_exhausts_the_cas_budget_without_landing(
     assert derailed['derail_reason'] == _CAS_DERAIL_REASON
     assert main_sha(scene.repo) == verify.drifts[-1]
     assert not {'a.txt', 'b.txt', 'c.txt'} & files_at(scene.repo, 'main')
+    train.mark_member_done.assert_not_awaited()
+
+
+async def test_lost_cases_and_rebases_spend_one_budget(tmp_path: Path) -> None:
+    """Three lost CASes and two cleared rebases spend the budget; the third rebase exhausts it."""
+    scene = await _stacked_train_scene(tmp_path, merge_verify_breadth='scoped')
+    train = _train(scene)
+    verify = VerifyDouble(scene.repo)
+    store = _RecordingEventStore()
+    contended = ContendedAdvance(scene.repo, scene.git_ops.advance_main, lost=3, rebased=3)
+
+    with patch.object(scene.git_ops, 'advance_main', new=contended):
+        outcome = await _run_train(scene, train, verify, store)
+
+    assert outcome.status == 'blocked', outcome
+    [derailed] = events(store, 'train_derailed')
+    assert derailed['derail_reason'] == _CAS_DERAIL_REASON
+    train_id = train.request.train_id
+    assert [row['attempt'] for row in _attempts(store, 'cas_retry', train_id)] == [1, 2, 3]
+    assert [row['attempt'] for row in _attempts(store, 'gate_retry', train_id)] == [4, 5]
+    [exhausted] = _attempts(store, 'cas_exhausted', train_id)
+    assert exhausted['attempt'] == MergeLane.MAX_CAS_RETRIES + 1
+    assert len(verify.calls) == 1
     train.mark_member_done.assert_not_awaited()
 
 
