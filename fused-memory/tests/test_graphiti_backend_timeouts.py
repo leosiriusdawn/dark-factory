@@ -171,17 +171,6 @@ class _HangingAddEpisodeGraphitiClient(FakeGraphitiClient):
         await asyncio.Event().wait()
 
 
-_LANDED_EPISODE = object()
-
-
-class _SlowAddEpisodeGraphitiClient(FakeGraphitiClient):
-    """An add_episode pipeline that outlasts the Cypher write budget, then lands."""
-
-    async def add_episode(self, **kwargs):
-        await asyncio.sleep(4 * _BUDGET_S)
-        return _LANDED_EPISODE
-
-
 @pytest.fixture
 def read_budgeted_backend(mock_config, make_backend, make_graph_driver) -> GraphitiBackend:
     mock_config.queue.backend_read_timeout_seconds = _BUDGET_S
@@ -244,8 +233,15 @@ async def test_add_episode_outlasting_the_cypher_write_budget_still_lands(
 ):
     """add_episode's whole LLM pipeline runs under the queue's attempt-budget
     cap, not the per-Cypher-write budget (task 12974)."""
+    landed_episode = object()
+
+    class SlowAddEpisodeGraphitiClient(FakeGraphitiClient):
+        async def add_episode(self, **kwargs):
+            await asyncio.sleep(4 * _BUDGET_S)
+            return landed_episode
+
     mock_config.queue.backend_write_timeout_seconds = _BUDGET_S
     mock_config.queue.write_timeout_max_seconds = 40 * _BUDGET_S
-    backend = make_backend_over_fake_graphiti(mock_config, _SlowAddEpisodeGraphitiClient())
+    backend = make_backend_over_fake_graphiti(mock_config, SlowAddEpisodeGraphitiClient())
 
-    assert await backend.add_episode('n', 'body', group_id=_GROUP) is _LANDED_EPISODE
+    assert await backend.add_episode('n', 'body', group_id=_GROUP) is landed_episode
