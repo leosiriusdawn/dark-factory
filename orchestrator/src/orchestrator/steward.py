@@ -51,7 +51,7 @@ import contextlib
 import json
 import logging
 from collections.abc import MutableMapping, MutableSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -898,10 +898,7 @@ class TaskSteward:
         once that record is no longer pending, so a retry never re-runs
         finished work.  Otherwise it rebuilds the full initial prompt from
         the LIVE record and freshly-gathered pending escalations; a fresh
-        retry sends it, a resumed one keeps its own continuation.  The
-        handled copy's ``detail``/``summary`` are laid over the live record
-        because pre-triage replaces exactly those two fields on a copy it
-        never persists.
+        retry sends it, a resumed one keeps its own continuation.
         """
         async def rebuild_prompt() -> str | None:
             live = self.escalation_queue.get(escalation.id)
@@ -915,9 +912,7 @@ class TaskSteward:
             ]
             return await self.briefing.build_steward_initial_prompt(
                 task=self.task,
-                escalation=replace(
-                    live, detail=escalation.detail, summary=escalation.summary,
-                ).to_dict(),
+                escalation=live.to_dict(),
                 pending_escalations=pending_dicts,
                 worktree=self.worktree,
                 handled=self._briefing_digest(),
