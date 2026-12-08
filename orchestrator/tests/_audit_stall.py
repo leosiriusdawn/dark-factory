@@ -17,32 +17,30 @@ from typing import Any
 
 
 class AuditStall:
-    """One armed stall, as the test sees it: whether it was reached, on which thread, and its release."""
+    """One armed stall, as the test sees it: whether it was reached, whether the loop thread reached it, and its release."""
 
     def __init__(self, event: str, path_fragment: str, loop_thread: int) -> None:
-        self.event = event
-        self.path_fragment = path_fragment
-        self.loop_thread = loop_thread
-        self.stalled = threading.Event()
-        self.blocked_loop = False
-        self.raised_on: int | None = None
+        self._event = event
+        self._path_fragment = path_fragment
+        self._loop_thread = loop_thread
+        self._stalled = threading.Event()
         self._release = threading.Event()
+        self.blocked_loop = False
 
     def reached(self) -> bool:
-        return self.stalled.is_set() or self.blocked_loop
+        return self._stalled.is_set() or self.blocked_loop
 
     def release(self) -> None:
         self._release.set()
 
-    def matches(self, event: str, args: tuple[Any, ...]) -> bool:
-        return event == self.event and bool(args) and self.path_fragment in str(args[0])
+    def _matches(self, event: str, args: tuple[Any, ...]) -> bool:
+        return event == self._event and bool(args) and self._path_fragment in str(args[0])
 
-    def hold_in_this_thread(self) -> None:
-        self.raised_on = threading.get_ident()
-        if self.raised_on == self.loop_thread:
+    def _hold_in_this_thread(self) -> None:
+        if threading.get_ident() == self._loop_thread:
             self.blocked_loop = True
             return
-        self.stalled.set()
+        self._stalled.set()
         self._release.wait()
 
 
@@ -55,7 +53,7 @@ def _claim(event: str, args: tuple[Any, ...]) -> AuditStall | None:
     global _armed
     with _lock:
         stall = _armed
-        if stall is None or not stall.matches(event, args):
+        if stall is None or not stall._matches(event, args):
             return None
         _armed = None
         return stall
@@ -67,7 +65,7 @@ def _hook(event: str, args: tuple[Any, ...]) -> None:
     try:
         stall = _claim(event, args)
         if stall is not None:
-            stall.hold_in_this_thread()
+            stall._hold_in_this_thread()
     except Exception:
         return
 
@@ -93,7 +91,7 @@ def stalling_first_audit_event(
     stall = AuditStall(event, path_fragment, loop_thread)
     with _lock:
         if _armed is not None:
-            raise RuntimeError(f'an audit stall on {_armed.event!r} is already armed')
+            raise RuntimeError(f'an audit stall on {_armed._event!r} is already armed')
         _armed = stall
     try:
         yield stall
