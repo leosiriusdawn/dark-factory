@@ -340,6 +340,7 @@ from orchestrator.scope_drift import (
 )
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.session_records import build_session_slug
+from orchestrator.simple_task_gate import is_declared_simple_task
 from orchestrator.stale_pick_markers import clear_stale_pick_markers
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -7013,7 +7014,6 @@ class TaskWorkflow:
         (``_stamp_simple_saturated``), the "simple" label is retired and every
         subsequent dispatch takes the full architect path.
         """
-        from orchestrator.agents.triage import is_declared_simple_task
         metadata = self.task.get('metadata') or {}
         return (
             not self.initial_plan
@@ -14295,8 +14295,7 @@ class TaskWorkflow:
 
         # Read the merger's structured disposition instead of grepping its
         # free-text output for "BLOCKED" (task 2483 / PRD task γ). Defensive
-        # extraction mirrors extract_triage_verdict's untrusted-shape
-        # contract: only a dict envelope with a dict 'verdict' carrying a
+        # extraction: only a dict envelope with a dict 'verdict' carrying a
         # bool 'blocked' is trusted; anything else is treated as absent.
         envelope = self.artifacts.read_verdict('merger')
         if envelope is None and merger_result.success:
@@ -19880,7 +19879,7 @@ class TaskWorkflow:
         ``_check_escalation_idempotency`` which matches
         ``(escalation_id, suggestion_hash)`` metadata against existing
         non-cancelled tasks.  Each ticket carries its own item's
-        ``orchestrator.agents.triage.suggestion_hash``, so a suggestion
+        ``orchestrator.review_suggestions.dedup.suggestion_hash``, so a suggestion
         re-submitted in any later batch is marked 'combined' → 0 new rows.  A
         re-review that rewords a suggestion produces a new key; that duplicate
         is left to the curator's semantic dedup.

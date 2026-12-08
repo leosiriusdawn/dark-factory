@@ -1,9 +1,10 @@
-"""Dedup helpers for the review-suggestion direct-to-curator path.
+"""Dedup keys for review suggestions.
 
-These three functions are the single canonical owner of the
-``#hash:<hex16>#`` format used both in the steward escalation fallback
-(``_escalate_suggestions`` in workflow.py) and the new fire-and-forget
-curator path (``_route_review_suggestions_to_curator``).
+This module owns the review-suggestion dedup keys: the 16-char sha256-hex
+shape (``sha256_16``), the per-suggestion identity hash
+(``suggestion_hash``) and the ``#hash:<hex16>#`` payload marker used both in
+the steward escalation fallback (``_escalate_suggestions`` in workflow.py)
+and the curator path (``_route_review_suggestions_to_curator``).
 
 Convention:  every call site that participates in review-suggestion dedup
 should import from this module to avoid re-inlining the hash shape.
@@ -11,11 +12,63 @@ should import from this module to avoid re-inlining the hash shape.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterable
 from typing import Any
 
-from orchestrator.agents.triage import sha256_16
+
+def sha256_16(data: str) -> str:
+    """Return the first 16 hex chars of the SHA-256 digest of *data*.
+
+    Canonical shape contract: every 16-char sha256-hex token in this module
+    (``suggestion_hash``, ``review_suggestion_payload_hash``) is produced
+    through this helper.  Two fused-memory sites and one shared site use equivalent
+    inline ``hashlib.sha256(...).hexdigest()[:16]`` expressions and share the
+    same shape contract (stdlib-only — neither ``fused-memory`` nor ``shared``
+    depends on ``orchestrator``, so routing through this helper is not
+    possible without adding a new workspace dependency edge):
+
+    * ``fused_memory/src/fused_memory/middleware/curator_types.py::CandidateTask.payload_hash``
+      — curator decision-cache key; combine-on-combine drift guard.
+    * ``fused_memory/src/fused_memory/middleware/candidate_key.py::compute_candidate_key``
+      — the task "sameness" key; ``TaskCurator._normalize_key`` delegates to it
+      for the R3 pre-LLM short-circuit.
+    * ``shared/src/shared/followup_items.py::_sha256_16`` — behind ``item_key``
+      and the follow-up bundle's server-derived ``suggestion_hash``.
+
+    The ``cleanup_needed`` R4 snippet in ``skills/escalation-watcher/SKILL.md``
+    also uses an equivalent inline expression for the same stdlib-only reason.
+
+    Any change to the length or algorithm here must be mirrored at all mirror
+    sites listed above.
+
+    :raises ValueError: if *data* is empty — callers must ensure a non-empty
+        payload (e.g. via a ``detail or summary or id`` fallback chain) before
+        calling this function.
+    """
+    if not data:
+        raise ValueError("sha256_16 requires non-empty input")
+    return hashlib.sha256(data.encode()).hexdigest()[:16]
+
+
+def suggestion_hash(suggestion: dict) -> str:
+    """Stable 16-char hash over a review suggestion's identity fields.
+
+    Keys the curator's ``(escalation_id, suggestion_hash)`` idempotency
+    check (plan R4): recomputing it for the same suggestion yields the
+    same key across retries.
+
+    The output shape (16-char sha256-hex) is owned by :func:`sha256_16`.
+    """
+    payload = (
+        '\x00'.join(
+            str(suggestion.get(f, ''))
+            for f in ('reviewer', 'location', 'category', 'description')
+        )
+        + '\x00'
+    )
+    return sha256_16(payload)
 
 
 def review_suggestion_payload_hash(suggestions: list) -> str:
@@ -27,9 +80,8 @@ def review_suggestion_payload_hash(suggestions: list) -> str:
             json.dumps(suggestions, sort_keys=True).encode()
         ).hexdigest()[:16]
 
-    Routed through :func:`orchestrator.agents.triage.sha256_16` to honour the
-    canonical 16-char sha256-hex shape contract documented in that function's
-    docstring.
+    Routed through :func:`sha256_16` to honour the canonical 16-char
+    sha256-hex shape contract documented in that function's docstring.
 
     :raises ValueError: when *suggestions* is empty — hashing an empty
         suggestion list has no meaningful dedup value and likely indicates a

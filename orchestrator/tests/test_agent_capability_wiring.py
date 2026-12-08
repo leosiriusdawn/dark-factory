@@ -38,7 +38,6 @@ from orchestrator.agents.roles import (
     AgentRole,
     reviewers_for,
 )
-from orchestrator.agents.triage import TRIAGE
 from orchestrator.agents.write_set import compute_write_set
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -320,8 +319,8 @@ class TestEveryRoleDeniesTheUncalledBuiltins:
 
     @pytest.mark.parametrize(
         'role',
-        [*ROLES.values(), TRIAGE, RESETTLED_ADJUDICATOR],
-        ids=[*ROLES, TRIAGE.name, RESETTLED_ADJUDICATOR.name],
+        [*ROLES.values(), RESETTLED_ADJUDICATOR],
+        ids=[*ROLES, RESETTLED_ADJUDICATOR.name],
     )
     def test_every_shipped_role_denies_all_six(self, role):
         missing = sorted(UNCALLED_BUILTINS - set(role.disallowed_tools))

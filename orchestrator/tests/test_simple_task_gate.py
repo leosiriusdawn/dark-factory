@@ -8,6 +8,7 @@ title-regex / file-count / priority classifier).
 from __future__ import annotations
 
 import pytest
+
 from orchestrator.simple_task_gate import has_simple_task_blocker, is_declared_simple_task
 
 
