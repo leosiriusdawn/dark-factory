@@ -38,7 +38,7 @@ from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import build_stage, run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -104,8 +104,7 @@ def _stage_result(flagged: list[dict[str, Any]]) -> StageResult:
 
 async def _run_stage2(deps: dict, flagged: list[dict[str, Any]]):
     """Drive TaskKnowledgeSync.run() through the real BaseStage assembly path."""
-    stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **deps, recon_report_state=None)
-    stage._current_run_id = 'run-stage2-cite'
+    stage = build_stage(TaskKnowledgeSync, deps, recon_report_state=None)
 
     stack = [
         patch(
@@ -141,7 +140,7 @@ async def _run_stage2(deps: dict, flagged: list[dict[str, Any]]):
 
 async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]):
     """Drive IntegrityCheck.run() (the STAGE3_REPORT_SCHEMA stage) the same way."""
-    stage = IntegrityCheck(StageId.integrity_check, **deps, recon_report_state=None)
+    stage = build_stage(IntegrityCheck, deps, recon_report_state=None)
 
     stack = [
         patch(
@@ -344,8 +343,7 @@ async def _run_stage2_with_rrs(deps: dict, state, cited: tuple[str, ...]):
     """
     from fused_memory.reconciliation.cli_stage_runner import StageResult
 
-    stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **deps, recon_report_state=state)
-    stage._current_run_id = _RRS_RUN_ID
+    stage = build_stage(TaskKnowledgeSync, deps, recon_report_state=state)
 
     async def _fake_cli(**_kwargs):
         finding_id = state.add_finding(

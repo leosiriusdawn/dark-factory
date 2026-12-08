@@ -16,7 +16,7 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
-from reconciliation.consolidator_fixtures import make_consolidator, make_scope
+from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.stage_builders import assemble, run_stage
 
 _SNAPSHOT_LINE = '1505 done / 148 cancelled / 1653 total'
@@ -315,8 +315,7 @@ class TestRunSurfacesSnapshotStrippedStat:
 
         Mirrors the census-inconsistency pattern from TestMemoryConsolidatorRunWiring.
         """
-        stage = make_consolidator()
-        stage.scope = make_scope('test_project', stage.scope.project_root)
+        stage = make_consolidator(project_id='test_project')
         stage._entity_summary_snapshot_lines_stripped = 3
 
         base_report = StageReport(

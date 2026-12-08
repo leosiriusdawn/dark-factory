@@ -24,7 +24,7 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import make_harness, open_journal
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import build_stage, run_stage
 
 pytestmark = pytest.mark.medium
 
@@ -48,22 +48,23 @@ class _StubStage(BaseStage):
 def _make_stage(
     recon_report_port: int = 8003,
     recon_report_state=None,
+    **overrides,
 ) -> _StubStage:
-    """Build a _StubStage with minimal mock deps."""
-    config = ReconciliationConfig()
-    memory_mock = AsyncMock()
-
-    stage = _StubStage(
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
-        scope=ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
+    """Build a _StubStage with minimal mock deps; *overrides* replace any of them."""
+    return build_stage(
+        _StubStage,
+        {
+            'stage_id': StageId.memory_consolidator,
+            'memory_service': AsyncMock(),
+            'taskmaster': AsyncMock(),
+            'journal': AsyncMock(),
+            'config': ReconciliationConfig(),
+            'scope': ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
+        },
         recon_report_port=recon_report_port,
         recon_report_state=recon_report_state,
+        **overrides,
     )
-    return stage
 
 
 class _FakeReconState:
@@ -82,17 +83,15 @@ class _FakeReconState:
         return self._assembled
 
 
-def _minimal_ctor_args():
-    """Positional args shared by every BaseStage subclass constructor in this file."""
-    config = ReconciliationConfig()
-    memory_mock = AsyncMock()
-    return (
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
-    )
+def _minimal_ctor_args() -> dict:
+    """Constructor deps, short of a scope, shared by every BaseStage subclass built in this file."""
+    return {
+        'stage_id': StageId.memory_consolidator,
+        'memory_service': AsyncMock(),
+        'taskmaster': AsyncMock(),
+        'journal': AsyncMock(),
+        'config': ReconciliationConfig(),
+    }
 
 
 class TestBaseStageScopeContract:
@@ -103,23 +102,23 @@ class TestBaseStageScopeContract:
     def test_stub_stage_without_scope_raises_type_error(self):
         """scope is a required keyword-only argument — omitting it is a TypeError."""
         with pytest.raises(TypeError):
-            _StubStage(*_minimal_ctor_args())  # type: ignore[call-arg]
+            build_stage(_StubStage, _minimal_ctor_args())
 
     def test_memory_consolidator_without_scope_raises_type_error(self):
         """The contract propagates through MemoryConsolidator's *args/**kwargs forward."""
         with pytest.raises(TypeError):
-            MemoryConsolidator(*_minimal_ctor_args())
+            build_stage(MemoryConsolidator, _minimal_ctor_args())
 
     def test_scope_populates_project_id_and_project_root(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope)
         assert stage.project_id == 'p'
         assert stage.project_root == '/root'
         assert stage.scope is scope
 
     def test_project_id_has_no_setter(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope)
         with pytest.raises(AttributeError):
             # setattr, not a direct attribute assignment, so this stays pyright-clean
             # (a direct assignment to a read-only property is reportAttributeAccessIssue).
@@ -127,7 +126,7 @@ class TestBaseStageScopeContract:
 
     def test_project_root_has_no_setter(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope)
         with pytest.raises(AttributeError):
             # setattr, not a direct attribute assignment, so this stays pyright-clean
             # (a direct assignment to a read-only property is reportAttributeAccessIssue).
@@ -135,13 +134,13 @@ class TestBaseStageScopeContract:
 
     def test_known_projects_defaults_to_empty_dict(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope)
         assert stage.known_projects == {}
 
     def test_known_projects_stored_when_passed(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
         known_projects = {'p': '/root', 'q': '/other'}
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope, known_projects=known_projects)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope, known_projects=known_projects)
         assert stage.known_projects == known_projects
 
 
@@ -820,8 +819,7 @@ class TestSessionMintAndRunRow:
     async def test_session_minted_and_forwarded(self, tmp_path):
         from shared.config_dir import TaskConfigDir
 
-        stage = _make_stage(recon_report_state=None)
-        stage.journal = MagicMock(data_dir=tmp_path)
+        stage = _make_stage(recon_report_state=None, journal=MagicMock(data_dir=tmp_path))
         captured: dict = {}
 
         async def _runner(**kwargs):
@@ -854,9 +852,11 @@ class TestSessionMintAndRunRow:
                 status=RunStatus.running,
             ))
             before = await journal.get_run('run-row-untouched')
-            stage = _make_stage(recon_report_state=None)
-            stage.journal = journal
-            stage.config = ReconciliationConfig(explore_codebase_root=str(tmp_path / 'proj'))
+            stage = _make_stage(
+                recon_report_state=None,
+                journal=journal,
+                config=ReconciliationConfig(explore_codebase_root=str(tmp_path / 'proj')),
+            )
 
             with patch(
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
@@ -889,12 +889,11 @@ class TestStageTranscriptArchival:
     TRANSCRIPT = b'{"type":"user","message":"stage payload"}\n'
 
     def _make_archiving_stage(self, tmp_path, **config_overrides):
-        stage = _make_stage(recon_report_state=None)
-        stage.journal = MagicMock(data_dir=tmp_path / 'data')
-        stage.config = ReconciliationConfig(
-            explore_codebase_root=str(tmp_path / 'proj'), **config_overrides,
+        return _make_stage(
+            recon_report_state=None,
+            journal=MagicMock(data_dir=tmp_path / 'data'),
+            config=ReconciliationConfig(explore_codebase_root=str(tmp_path / 'proj'), **config_overrides),
         )
-        return stage
 
     def _transcript_writing_runner(self, captured: dict, raises=None):
         """Plant the transcript where the CLI writes it, in the forwarded config dir."""

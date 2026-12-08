@@ -36,7 +36,7 @@ from fused_memory.reconciliation.dangling_citation import (
 )
 from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import build_stage, run_stage
 
 PROJECT = 'test_project'
 PRIOR_RUN = '06a4466d-cdc0-49ac-8e99-e6723be39392'
@@ -158,7 +158,7 @@ async def journal(tmp_path: Any):
 
 
 async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]) -> StageReport:
-    stage = IntegrityCheck(StageId.integrity_check, **deps, recon_report_state=None)
+    stage = build_stage(IntegrityCheck, deps, recon_report_state=None)
     stack = [
         patch(
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',

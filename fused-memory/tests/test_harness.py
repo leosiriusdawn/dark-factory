@@ -30,14 +30,14 @@ from reconciliation.harness_fixtures import (
     stub_stage_runs,
 )
 from reconciliation.legacy_drains import drain_unattributed
-from reconciliation.stage_builders import assemble, run_stage
+from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
 from shared.config_dir import TaskConfigDir
 from shared.project_layout import escalation_queue_dir
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.testing import make_gate_mock
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.config.schema import ReconciliationConfig, TaskmasterConfig
 from fused_memory.memory_metadata import RECONCILIATION_COMPLETION_ECHO_MARKER
 from fused_memory.models.invocation_ledger import LedgerRole
 from fused_memory.models.reconciliation import (
@@ -3330,10 +3330,16 @@ async def test_remediation_payload_assembly():
     """MemoryConsolidator produces findings-only payload in remediation mode."""
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
-    stage = MemoryConsolidator.__new__(MemoryConsolidator)
-    stage.scope = _scope('test-project', '/tmp/test-project')
-    stage.remediation_findings = _make_s3_findings()[:2]  # actionable only
-    stage.prior_s3_findings = None
+    stage = build_stage(
+        MemoryConsolidator,
+        memory_service=AsyncMock(),
+        taskmaster=None,
+        journal=AsyncMock(),
+        config=ReconciliationConfig(),
+        scope=_scope('test-project', '/tmp/test-project'),
+        remediation_findings=_make_s3_findings()[:2],  # actionable only
+        prior_s3_findings=None,
+    )
 
     payload = await stage._assemble_remediation_payload()
     assert 'Remediation Run' in payload
@@ -3346,20 +3352,20 @@ async def test_remediation_payload_assembly():
 @pytest.mark.asyncio
 async def test_normal_payload_includes_prior_s3_findings(mock_memory_service):
     """Normal assemble_payload includes prior S3 findings section when set."""
-    from fused_memory.models.reconciliation import StageId, Watermark
+    from fused_memory.models.reconciliation import Watermark
     from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 
-    stage = MemoryConsolidator(
-        StageId.memory_consolidator,
-        mock_memory_service,
-        None,
-        AsyncMock(),
-        AsyncMock(),
+    stage = build_stage(
+        MemoryConsolidator,
+        memory_service=mock_memory_service,
+        taskmaster=None,
+        journal=AsyncMock(),
+        config=AsyncMock(),
         scope=_scope('test-project', '/tmp/test-project'),
+        episode_limit=500,
+        memory_limit=1000,
+        prior_s3_findings=[_make_s3_findings()[0]],
     )
-    stage.episode_limit = 500
-    stage.memory_limit = 1000
-    stage.prior_s3_findings = [_make_s3_findings()[0]]
 
     watermark = Watermark(project_id='test-project')
     payload = await assemble(stage, [], watermark, [])
@@ -6881,8 +6887,7 @@ async def test_opus_tier_propagates_limits_to_consolidator(
     # Without this reset, deleting harness.py:418-419 would leave stage0 at its class
     # defaults, and the test would still pass.  By forcing to 0 first we guarantee the
     # test fails when propagation is absent.
-    stage0.episode_limit = 0
-    stage0.memory_limit = 0
+    set_stage_inputs(stage0, episode_limit=0, memory_limit=0)
 
     tier = await harness._select_tier(ProjectId('test-project'))
     await harness.run_full_cycle('test-project', 'buffer_size:16', tier=tier)
@@ -6923,8 +6928,7 @@ async def test_remediation_propagates_tier_limits_to_consolidator(
     assert isinstance(stage1, MemoryConsolidator)
 
     # Zero-sentinel to ensure test fails if propagation is absent
-    stage1.episode_limit = 0
-    stage1.memory_limit = 0
+    set_stage_inputs(stage1, episode_limit=0, memory_limit=0)
 
     _mock_stage_run(stage1, before_return=capture_attrs)
     _mock_stage_run(stages[1])

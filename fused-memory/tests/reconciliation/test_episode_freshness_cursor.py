@@ -419,7 +419,6 @@ class TestUndatableFreshnessRecords:
         test_assemble_payload_snapshot_filter.py: run() must copy the
         pre-set instance attr into report.stats."""
         stage = _make_consolidator()
-        stage.scope = _scope('test_project', stage.scope.project_root)
         stage._undatable_freshness_records = 4
 
         base_report = StageReport(
@@ -450,7 +449,6 @@ class TestUndatableFreshnessRecords:
         needed downstream), matching the file's stage1_flag_markers_acknowledged
         / stage1_cycle_summary_ledger_written convention."""
         stage = _make_consolidator()
-        stage.scope = _scope('test_project', stage.scope.project_root)
 
         base_report = StageReport(
             stage=StageId.memory_consolidator,

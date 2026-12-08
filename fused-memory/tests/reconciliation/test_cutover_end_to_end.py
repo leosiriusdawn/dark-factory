@@ -12,7 +12,7 @@ from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import STAGE_REPORT_SCHEMA, StageResult
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.server.recon_report import ReconReportState
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import build_stage, run_stage
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -58,12 +58,13 @@ def _make_stub_stage(
     recon_report_state: ReconReportState,
 ) -> _StubStage:
     config = ReconciliationConfig()
-    stage = _StubStage(
-        stage_id,
-        AsyncMock(),  # memory_service
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
+    stage = build_stage(
+        _StubStage,
+        stage_id=stage_id,
+        memory_service=AsyncMock(),
+        taskmaster=AsyncMock(),
+        journal=AsyncMock(),
+        config=config,
         scope=_scope(_PROJECT_ID, _PROJECT_ROOT),
         recon_report_port=8003,
         recon_report_state=recon_report_state,

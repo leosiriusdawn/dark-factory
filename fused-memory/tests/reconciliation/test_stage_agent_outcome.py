@@ -32,7 +32,7 @@ from fused_memory.reconciliation.sandbox_guard import RemediationSandboxUnavaila
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.summary_pool import write_cycle_summary
 from fused_memory.services.memory_service import MemoryService
-from reconciliation.stage_builders import assemble
+from reconciliation.stage_builders import assemble, build_stage
 from reconciliation.stubbed_stage_cli import (
     INVOKE_WITH_CAP_RETRY,
     run_stage,
@@ -343,8 +343,8 @@ def _payload_section(payload: str, header: str) -> str:
 class TestStage3PayloadNamesAgentOutcome:
     @staticmethod
     def _integrity_check() -> IntegrityCheck:
-        return IntegrityCheck(
-            StageId.integrity_check,
+        return build_stage(
+            IntegrityCheck,
             memory_service=AsyncMock(),
             taskmaster=AsyncMock(),
             journal=AsyncMock(),
