@@ -1501,8 +1501,10 @@ async def dedup_flags(
             When supplied, ``'cross_project_fix_task_suppressed'``,
             ``'cross_project_fix_task_suppressed_weakly_corroborated'`` (the
             subset of those suppressions whose citation title did NOT
-            corroborate — task 4864 amendment) and
-            ``'cross_project_fix_task_suppression_exhausted'`` are incremented
+            corroborate — task 4864 amendment),
+            ``'cross_project_fix_task_suppression_exhausted'`` and
+            ``'suppression_partial_drops'`` (the suppression gate's
+            :attr:`SuppressionFilterOutcome.partial_drops`) are incremented
             (creating the keys as needed) so the caller can publish them as
             ``report.stats`` entries.  Without it, a cross-project drop is
             indistinguishable from a ``filter_suppressed`` drop in a cycle
@@ -1516,7 +1518,12 @@ async def dedup_flags(
     # Drop flags for tasks with active stage1_flag_suppression records BEFORE
     # the signature-dedup loop so suppressed flags never reach the per-flag
     # marker path.
-    flags = (await filter_suppressed(memory_service, project_id, flags, run_id=run_id)).kept_flags
+    suppression = await filter_suppressed(memory_service, project_id, flags, run_id=run_id)
+    flags = suppression.kept_flags
+    if stats is not None and suppression.partial_drops:
+        stats['suppression_partial_drops'] = (
+            stats.get('suppression_partial_drops', 0) + suppression.partial_drops
+        )
 
     result: list[dict[str, Any]] = []
     # ONE cross-project get_task memo for the whole batch (task 4381

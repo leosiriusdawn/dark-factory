@@ -234,6 +234,8 @@ async def _dedup(flags: list[Flag], ctx: FlagChainContext) -> tuple[list[Flag], 
     The cross-project gate needs both taskmaster and known_projects, or it
     degrades to a silent no-op. Its count is published apart from the
     suppression gate's, because the signature diff merges the two causes.
+    The suppression gate's partial drops are counted apart too, because the
+    signature diff cannot tell a partial drop from a full one.
     """
     dedup_counters: dict[str, Any] = {}
     deduped = await dedup_flags(
@@ -251,6 +253,9 @@ async def _dedup(flags: list[Flag], ctx: FlagChainContext) -> tuple[list[Flag], 
         ),
         'stage1_flag_cross_project_fix_task_suppression_exhausted': int(
             dedup_counters.get('cross_project_fix_task_suppression_exhausted', 0)
+        ),
+        'stage1_flag_suppression_partial_drops': int(
+            dedup_counters.get('suppression_partial_drops', 0)
         ),
         'stage1_completion_markers_self_deleted': sum(
             1 for f in deduped if f.get('completion_marker_self_deleted') is True
