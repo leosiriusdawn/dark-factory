@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from _drift_lanes import registered_drift_lanes
 from _gate_fixtures import TEST_DEPLOYED_SHA
 from _git_fixtures import seed_repo
 from _lane_test_helpers import get_head
@@ -33,21 +35,22 @@ from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
     commit_seed_script,
     make_seed_test_repo,
+    seed_default_warm_base,
     warm_pool_git_config,
 )
 from _verify_artifact_fixtures import registry_config
 
 from orchestrator import verify
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
+from orchestrator.drift_conclusion import DriftLeg
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.merge_lane.drift import DriftCheck, DriftCheckPorts
-from orchestrator.merge_lane.drift_state import DriftCheckState, DriftStateStore
+from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
-from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_runner import HostAllocator
+from orchestrator.verify_runner import DriftDetector, HostAllocator
 
 pytestmark = pytest.mark.medium
 
@@ -155,8 +158,8 @@ class _RecordingEventStore(EventStore):
     """Records (event_type, data) pairs — the drift path's None-safe sink.
 
     Subclasses EventStore (skipping its __init__, so no sqlite file is opened)
-    rather than duck-typing it: ``_run_drift_check``'s ``event_store``
-    parameter is declared ``EventStore | None``, and pyright over ``tests`` is
+    rather than duck-typing it: the drift check's ``event_store`` port
+    answers ``EventStore | None``, and pyright over ``tests`` is
     clause 2 of this repo's merge-verify type gate.  Same shape as the
     pre-existing ``_FakeEventStore`` stand-ins in this file.
     """
@@ -207,430 +210,6 @@ class _RecordingEscalationQueue:
             and (category is None or e.category == category)
             for e in self.submitted
         )
-
-
-@pytest.mark.asyncio
-class TestDriftCheckEnvDivergenceWiring:
-    """_run_drift_check actually RUNS the env check — the wiring 4537 exists for.
-
-    EnvFingerprint / capture_env_fingerprint / compare_env_fingerprints were
-    tested for months with zero production callers.  These tests assert BOTH
-    arms through the live path: a matching pair emits the faithful outcome and
-    files nothing, a perturbed pair emits divergence naming the dimension and
-    the probe and files exactly one escalation.  A test of the matching arm
-    alone would be passed by a detector that never fires.
-    """
-
-    async def _run(self, tmp_path, *, remote_output, probes=_ENV_PROBE_CONFIG):
-        """Drive _run_drift_check with a 2-host pool and controllable probes.
-
-        Returns (event_store, escalation_queue, local_seam, remote_seam).
-        """
-        from orchestrator.merge_lane.drift import _run_drift_check
-        from orchestrator.verify_runner import HostAllocator
-
-        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
-
-        req = MagicMock()
-        req.task_id = 'task-env-drift'
-        req.task_files = None
-        req.module_configs = []
-        req.config = OrchestratorConfig(
-            project_root=tmp_path, verify_env_probes=probes,
-        )
-
-        pass_result = VerifyResult(
-            passed=True, test_output='', lint_output='', type_output='', summary='ok',
-        )
-        remote_seam = _make_env_probe_seam(remote_output)
-        fake_remote = MagicMock()
-        fake_remote.name = 'laptop'
-        fake_remote.is_local = False
-        fake_remote.run_merge_verify = AsyncMock(return_value=pass_result)
-        fake_remote.env_probe_run = AsyncMock(return_value=remote_seam)
-        allocator = HostAllocator([fake_remote], quarantine=set())
-
-        local_seam = _make_env_probe_seam(_LOCAL_PROBE_OUTPUT)
-        event_store = _RecordingEventStore()
-        escalation_queue = _RecordingEscalationQueue()
-
-        with (
-            patch(
-                'orchestrator.merge_lane.worker.run_scoped_verification',
-                AsyncMock(return_value=pass_result),
-            ),
-            # The LOCAL host is probed through check_env's scoped seam
-            # (_target_subprocess_env + cwd=$HOME); patching it keeps the test
-            # off the real machine.  The unscoped fallback is patched with a
-            # tripwire so a routing regression fails loudly rather than
-            # silently spawning the probes for real.
-            patch('orchestrator.verify_runner.env_probe_local_run', local_seam),
-            patch(
-                'orchestrator.verify_runner._default_subprocess_run',
-                _unscoped_seam_tripwire,
-            ),
-        ):
-            await _run_drift_check(
-                git_ops, req, 'commit-sha', escalation_queue, event_store,
-                allocator=allocator, verifier=PRODUCTION_VERIFIER,
-            )
-        return event_store, escalation_queue, local_seam, remote_seam
-
-    async def test_matching_hosts_emit_env_parity_and_file_nothing(
-        self, tmp_path: Path,
-    ) -> None:
-        from orchestrator.event_store import EventType
-
-        event_store, queue, _, _ = await self._run(
-            tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING,
-        )
-        assert EventType.verify_env_parity_ok in event_store.types()
-        assert EventType.verify_env_divergence not in event_store.types()
-        assert queue.submitted == []
-
-    async def test_matching_hosts_still_run_the_verdict_drift_check(
-        self, tmp_path: Path,
-    ) -> None:
-        """The pre-existing alarm keeps firing alongside the new one."""
-        from orchestrator.event_store import EventType
-
-        event_store, _, _, _ = await self._run(
-            tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING,
-        )
-        assert EventType.verdict_parity_ok in event_store.types()
-
-    async def test_skewed_probe_emits_divergence_naming_dimension_and_probe(
-        self, tmp_path: Path,
-    ) -> None:
-        from orchestrator.event_store import EventType
-
-        event_store, _, _, _ = await self._run(
-            tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_SKEWED,
-        )
-        payloads = event_store.data_for(EventType.verify_env_divergence)
-        assert len(payloads) == 1
-        data = payloads[0]
-        assert tuple(data['drift_dimensions']) == ('extra_probes',)
-        assert data['diverging_probes'] == {
-            'pyright': {'local': 'pyright 1.1.403', 'remote': 'pyright 1.1.377'}
-        }
-        assert EventType.verify_env_parity_ok not in event_store.types()
-
-    async def test_skewed_probe_files_exactly_one_escalation(
-        self, tmp_path: Path,
-    ) -> None:
-        _, queue, _, _ = await self._run(
-            tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_SKEWED,
-        )
-        assert len(queue.submitted) == 1
-        esc = queue.submitted[0]
-        assert esc.category == 'verify_env_divergence'
-        assert esc.level == 1
-        blob = esc.summary + esc.detail
-        assert 'pyright' in blob
-        assert 'pyright 1.1.403' in blob
-        assert 'pyright 1.1.377' in blob
-
-    async def test_skewed_probe_does_not_quarantine_the_remote(
-        self, tmp_path: Path,
-    ) -> None:
-        """Fail-safe: env drift must not bench a verify host.
-
-        The load-bearing assertion is that verdict_parity_ok is STILL emitted,
-        which is only possible if the remote was still eligible when check()
-        ran.
-        """
-        from orchestrator.merge_lane.drift import _run_drift_check
-        from orchestrator.verify_runner import HostAllocator
-
-        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
-        req = MagicMock()
-        req.task_id = 'task-env-drift-noquarantine'
-        req.task_files = None
-        req.module_configs = []
-        req.config = OrchestratorConfig(
-            project_root=tmp_path,
-            verify_env_probes=_ENV_PROBE_CONFIG,
-        )
-        pass_result = VerifyResult(
-            passed=True, test_output='', lint_output='', type_output='', summary='ok',
-        )
-        fake_remote = MagicMock()
-        fake_remote.name = 'laptop'
-        fake_remote.is_local = False
-        fake_remote.run_merge_verify = AsyncMock(return_value=pass_result)
-        fake_remote.env_probe_run = AsyncMock(
-            return_value=_make_env_probe_seam(_REMOTE_PROBE_OUTPUT_SKEWED)
-        )
-        allocator = HostAllocator([fake_remote], quarantine=set())
-        event_store = _RecordingEventStore()
-        with (
-            patch(
-                'orchestrator.merge_lane.worker.run_scoped_verification',
-                AsyncMock(return_value=pass_result),
-            ),
-            patch(
-                'orchestrator.verify_runner.env_probe_local_run',
-                _make_env_probe_seam(_LOCAL_PROBE_OUTPUT),
-            ),
-            patch(
-                'orchestrator.verify_runner._default_subprocess_run',
-                _unscoped_seam_tripwire,
-            ),
-        ):
-            await _run_drift_check(
-                git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                event_store, allocator=allocator, verifier=PRODUCTION_VERIFIER,
-            )
-        from orchestrator.event_store import EventType
-        assert EventType.verify_env_divergence in event_store.types(), (
-            'the env check must actually have fired, or the no-quarantine '
-            'assertion below is vacuous'
-        )
-        assert EventType.verdict_parity_ok in event_store.types(), (
-            'the remote was benched by the env check: the verdict drift check '
-            f'found no eligible remote.  emitted: {event_store.types()!r}'
-        )
-
-    async def test_operator_declared_argv_is_what_reaches_both_hosts(
-        self, tmp_path: Path,
-    ) -> None:
-        """The probe set comes from config, not from a hardcoded Rust list."""
-        _, _, local_seam, remote_seam = await self._run(
-            tmp_path,
-            remote_output=_REMOTE_PROBE_OUTPUT_MATCHING,
-            probes=[{'key': 'uv', 'argv': ['uv', '--version']}],
-        )
-        assert ['uv', '--version'] in local_seam.issued
-        assert ['uv', '--version'] in remote_seam.issued
-        assert ['npx', 'pyright', '--version'] not in remote_seam.issued
-
-    async def test_empty_probe_list_emits_no_env_event_and_probes_nothing(
-        self, tmp_path: Path,
-    ) -> None:
-        """The shipped default is inert: no env event, no host touched."""
-        from orchestrator.event_store import EventType
-
-        event_store, queue, local_seam, remote_seam = await self._run(
-            tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING, probes=[],
-        )
-        assert EventType.verify_env_parity_ok not in event_store.types()
-        assert EventType.verify_env_divergence not in event_store.types()
-        assert queue.submitted == []
-        assert local_seam.issued == []
-        assert remote_seam.issued == []
-        # ...and the pre-existing verdict check is untouched by all of that.
-        assert EventType.verdict_parity_ok in event_store.types()
-
-    async def test_unprobeable_remote_spawns_no_local_subprocess(
-        self, tmp_path: Path,
-    ) -> None:
-        """A remote whose probe seam is unusable must cost ZERO local spawns.
-
-        merge_drift's ``_run_drift_check`` calls ``check_env`` with NO
-        ``local_run``, so the local fingerprint is captured through
-        ``verify_runner.env_probe_local_run`` — real
-        ``create_subprocess_exec`` calls against whatever is on PATH (rustc,
-        cargo, sccache, plus every declared probe; ``npx`` reaches the npm
-        registry on a cold cache, and nothing applies a timeout).
-
-        That has to be reached only when a comparison is actually possible.
-        The remote here is a bare MagicMock — the shape every drift test that
-        predates Lever C uses — so its auto-mocked ``env_probe_run()`` returns
-        a non-awaitable and the remote capture cannot succeed.  Probing the
-        remote FIRST makes that discovery free; probing the local host first
-        spends seven unpinned external commands to build a fingerprint that is
-        then thrown away.
-        """
-        from orchestrator.merge_lane.drift import _run_drift_check
-        from orchestrator.verify_runner import HostAllocator
-
-        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
-
-        req = MagicMock()
-        req.task_id = 'task-env-drift-no-local-spawn'
-        req.task_files = None
-        req.module_configs = []
-        req.config = OrchestratorConfig(
-            project_root=tmp_path,
-            verify_env_probes=_ENV_PROBE_CONFIG,
-        )
-
-        pass_result = VerifyResult(
-            passed=True, test_output='', lint_output='', type_output='', summary='ok',
-        )
-        fake_remote = MagicMock()
-        fake_remote.name = 'laptop'
-        fake_remote.is_local = False
-        fake_remote.run_merge_verify = AsyncMock(return_value=pass_result)
-        allocator = HostAllocator([fake_remote], quarantine=set())
-
-        local_seam = _make_env_probe_seam(_LOCAL_PROBE_OUTPUT)
-        event_store = _RecordingEventStore()
-
-        with (
-            patch(
-                'orchestrator.merge_lane.worker.run_scoped_verification',
-                AsyncMock(return_value=pass_result),
-            ),
-            patch('orchestrator.verify_runner.env_probe_local_run', local_seam),
-            # Both local seams are stubbed: the assertion below is "no local
-            # spawn happened", and a stub on only ONE of them would let a
-            # regression satisfy it by spawning through the other for real.
-            patch(
-                'orchestrator.verify_runner._default_subprocess_run',
-                _unscoped_seam_tripwire,
-            ),
-        ):
-            await _run_drift_check(
-                git_ops, req, 'commit-sha', _RecordingEscalationQueue(), event_store,
-                allocator=allocator, verifier=PRODUCTION_VERIFIER,
-            )
-
-        assert local_seam.issued == [], (
-            f'the local host was probed {len(local_seam.issued)} time(s) for a '
-            f'comparison that could never complete: {local_seam.issued!r} — on '
-            f'the production path these are unpinned, untimed external binaries'
-        )
-
-
-# ---------------------------------------------------------------------------
-# task 4537 step-17: the NEW env check must never break the OLD verdict check
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestEnvCheckCannotBreakVerdictDriftCheck:
-    """A broken env probe must not take the pre-existing verdict alarm with it.
-
-    The verdict drift check is load-bearing: it is what catches a remote PASS
-    against a local trust-anchor FAIL, the split that lands unverified code on
-    main.  The env check is a brand-new detective bolted in front of it.  If
-    the two shared one try block, any failure in the new code — an ssh probe
-    hanging up, a malformed probe argv, a bug in check_env itself — would skip
-    detector.check() entirely and silently disarm the older alarm.
-
-    So the env check gets its OWN try/except, and this test is the proof.
-    """
-
-    async def test_env_check_exception_still_runs_the_verdict_check(
-        self, tmp_path: Path, caplog,
-    ) -> None:
-        import logging
-
-        from orchestrator.event_store import EventType
-        from orchestrator.merge_lane.drift import _run_drift_check
-        from orchestrator.verify_runner import DriftDetector, HostAllocator
-
-        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
-
-        req = MagicMock()
-        req.task_id = 'task-env-check-blast-radius'
-        req.task_files = None
-        req.module_configs = []
-        req.config = OrchestratorConfig(
-            project_root=tmp_path,
-            verify_env_probes=_ENV_PROBE_CONFIG,
-        )
-
-        pass_result = VerifyResult(
-            passed=True, test_output='', lint_output='', type_output='', summary='ok',
-        )
-        fake_remote = MagicMock()
-        fake_remote.name = 'laptop'
-        fake_remote.is_local = False
-        fake_remote.run_merge_verify = AsyncMock(return_value=pass_result)
-        fake_remote.env_probe_run = AsyncMock(
-            return_value=_make_env_probe_seam(_REMOTE_PROBE_OUTPUT_MATCHING)
-        )
-        allocator = HostAllocator([fake_remote], quarantine=set())
-        event_store = _RecordingEventStore()
-
-        async def _explode(*args, **kwargs):
-            raise RuntimeError('env probe seam blew up')
-
-        with (
-            patch(
-                'orchestrator.merge_lane.worker.run_scoped_verification',
-                AsyncMock(return_value=pass_result),
-            ),
-            patch.object(DriftDetector, 'check_env', _explode),
-            caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'),
-        ):
-            await _run_drift_check(
-                git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                event_store, allocator=allocator, verifier=PRODUCTION_VERIFIER,
-            )
-
-        assert EventType.verdict_parity_ok in event_store.types(), (
-            'an exception from the NEW env check swallowed the PRE-EXISTING '
-            f'verdict drift check; emitted: {event_store.types()!r}'
-        )
-
-    async def test_env_check_exception_is_logged_at_warning(
-        self, tmp_path: Path, caplog,
-    ) -> None:
-        """Swallowed must not mean silent — a broken probe has to be visible."""
-        import logging
-
-        from orchestrator.merge_lane.drift import _run_drift_check
-        from orchestrator.verify_runner import DriftDetector, HostAllocator
-
-        git_ops = _no_pool_git_ops(Path('/repo/_throwaway'))
-
-        req = MagicMock()
-        req.task_id = 'task-env-check-logged'
-        req.task_files = None
-        req.module_configs = []
-        req.config = OrchestratorConfig(
-            project_root=tmp_path,
-            verify_env_probes=_ENV_PROBE_CONFIG,
-        )
-
-        pass_result = VerifyResult(
-            passed=True, test_output='', lint_output='', type_output='', summary='ok',
-        )
-        fake_remote = MagicMock()
-        fake_remote.name = 'laptop'
-        fake_remote.is_local = False
-        fake_remote.run_merge_verify = AsyncMock(return_value=pass_result)
-        fake_remote.env_probe_run = AsyncMock(
-            return_value=_make_env_probe_seam(_REMOTE_PROBE_OUTPUT_MATCHING)
-        )
-        allocator = HostAllocator([fake_remote], quarantine=set())
-
-        async def _explode(*args, **kwargs):
-            raise RuntimeError('env probe seam blew up')
-
-        with (
-            patch(
-                'orchestrator.merge_lane.worker.run_scoped_verification',
-                AsyncMock(return_value=pass_result),
-            ),
-            patch.object(DriftDetector, 'check_env', _explode),
-            caplog.at_level(logging.WARNING, logger='orchestrator.verify_runner'),
-        ):
-            await _run_drift_check(
-                git_ops, req, 'commit-sha', _RecordingEscalationQueue(),
-                _RecordingEventStore(), allocator=allocator, verifier=PRODUCTION_VERIFIER,
-            )
-
-        env_warnings = [
-            r for r in caplog.records
-            if r.name == 'orchestrator.verify_runner'
-            and r.levelno == logging.WARNING
-            and 'Env drift check failed' in r.getMessage()
-        ]
-        assert len(env_warnings) == 1, (
-            'expected exactly one env-specific WARNING naming the env check; '
-            f'saw: {[r.getMessage() for r in caplog.records]!r}'
-        )
-        assert env_warnings[0].exc_info is not None, (
-            'the warning must carry the traceback (exc_info=True) or a broken '
-            'probe is undiagnosable from the journal'
-        )
-        assert req.task_id in env_warnings[0].getMessage()
-
 
 
 # ---------------------------------------------------------------------------
@@ -1376,3 +955,522 @@ class TestDriftDivergenceIsConfirmedOnTheFailingHost:
         for hosts in (before, after):
             assert hosts.allocator is not None
             assert _laptop_takes_the_next_merge(hosts.allocator, scene)
+
+
+# ---------------------------------------------------------------------------
+# task 11001: a restart resumes the owed legs on the same commit
+# ---------------------------------------------------------------------------
+
+_LAPTOP_RED = VerifyResult(
+    passed=False, test_output='FAILED tests/test_x.py::test_x\n', lint_output='',
+    type_output='', summary='Failures: tests failed', category='test_failure',
+    failing_leg_categories=['test_failure'],
+)
+_LOCAL_KILLED = VerifyResult(
+    passed=False, test_output='', lint_output='', type_output='',
+    summary='Verification killed', category='infra_kill',
+    failing_leg_categories=['infra_kill'], incomplete_causes=['killed'],
+)
+_ACCEPTED = VerifyResult(
+    passed=True, test_output='', lint_output='', type_output='',
+    summary='accepted: request req-laptop passed its merge verify on laptop',
+    failing_leg_categories=[], incomplete_causes=[],
+)
+
+
+def _laptop_runs(*results: VerifyResult) -> AsyncMock:
+    """The laptop's runs in order: the first leg, then any re-runs."""
+    return AsyncMock(side_effect=list(results))
+
+
+def _laptop_hangs_then(gate: asyncio.Event, entered: asyncio.Event, *then: VerifyResult) -> AsyncMock:
+    """The laptop's first run waits on *gate* and passes; later runs return *then* in order."""
+    later = iter(then)
+    calls = iter(range(1_000))
+
+    async def _body(*_args: Any, **_kwargs: Any) -> VerifyResult:
+        if next(calls) == 0:
+            entered.set()
+            await gate.wait()
+            return _PASS
+        return next(later)
+    return AsyncMock(side_effect=_body)
+
+
+def _owed_sample(*, remote: VerifyResult | None = _ACCEPTED, local: VerifyResult | None = None) -> DriftCheckState:
+    return DriftCheckState(land_count=1, owed=True, sample=DriftSample(
+        merge_sha='drift-sha', task_id='task-sampled', request_id='req-laptop',
+        first_host='laptop', local=local, remote=remote,
+    ))
+
+
+@pytest.mark.asyncio
+class TestDriftCheckResumesAfterARestart:
+    """resume(config) runs the legs a persisted sample still owes, and only those."""
+
+    async def test_a_leg_killed_by_a_restart_runs_again_on_the_same_commit(self, tmp_path: Path) -> None:
+        state_path = tmp_path / 'data' / 'drift_check_state.json'
+        scene = _DriftScene.build(tmp_path, state_path=state_path)
+        DriftStateStore(state_path).save(_owed_sample())
+        gate, entered = asyncio.Event(), asyncio.Event()
+        before = scene.check(FakeVerifier(default=hangs_until(gate, entered=entered)))
+
+        assert before.resume(scene.config) is not None
+        await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='drift local leg entered')
+        await before.stop()
+
+        assert DriftStateStore(state_path).load() == _owed_sample()
+        assert scene.slot('local') == 'free'
+
+        scene.store = DriftStateStore(state_path)
+        verifier = FakeVerifier()
+        after = scene.check(verifier)
+        await _finished(after.resume(scene.config))
+
+        assert verifier.entered_count == 1
+        assert scene.parity_events() == 1
+        assert DriftStateStore(state_path).load() == DriftCheckState(land_count=1)
+        scene.remote.run_merge_verify.assert_not_awaited()
+
+    async def test_a_leg_that_ended_before_the_restart_is_not_run_again(self, tmp_path: Path) -> None:
+        state_path = tmp_path / 'drift_check_state.json'
+        gate, entered = asyncio.Event(), asyncio.Event()
+        scene = _DriftScene.build(
+            tmp_path, state_path=state_path, merge_verify_breadth='scoped',
+            remote_verify=_laptop_hangs_then(gate, entered, _PASS),
+        )
+        scene.store.save(_owed_sample(remote=None))
+        local_before = FakeVerifier()
+        before = scene.check(local_before)
+
+        assert before.resume(scene.config) is not None
+        await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='laptop leg entered')
+        await _until(lambda: scene.store.load() != _owed_sample(remote=None))
+        await before.stop()
+        assert local_before.entered_count == 1
+        persisted = DriftStateStore(state_path).load().sample
+        assert persisted is not None and persisted.pending_legs == (DriftLeg.REMOTE,)
+
+        local_after = FakeVerifier()
+        await _finished(scene.check(local_after).resume(scene.config))
+
+        assert local_after.entered_count == 0, 'the local leg ended before the restart'
+        assert scene.remote.run_merge_verify.await_count == 2
+        assert scene.parity_events() == 1
+
+    async def test_resume_with_nothing_owed_starts_nothing(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path)
+        verifier = FakeVerifier()
+
+        assert scene.check(verifier).resume(scene.config) is None
+        scene.store.save(DriftCheckState(land_count=3, owed=True))
+        assert scene.check(verifier).resume(scene.config) is None
+        assert verifier.entered_count == 0
+
+
+# ---------------------------------------------------------------------------
+# task 11001: a narrower first leg runs too, each leg when its own host frees
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestANarrowerFirstLegRunsOnItsOwnHost:
+    """At a scoped gate breadth the remote verdict is not accepted: both legs run."""
+
+    async def test_each_leg_starts_when_its_own_host_frees(self, tmp_path: Path) -> None:
+        laptop_gate, laptop_entered = asyncio.Event(), asyncio.Event()
+        scene = _DriftScene.build(
+            tmp_path, merge_verify_breadth='scoped',
+            remote_verify=_laptop_hangs_then(laptop_gate, laptop_entered),
+        )
+        verifier = FakeVerifier()
+        local_merge = scene.allocator.acquire_local(lambda: None)
+        laptop_merge = scene.allocator.acquire_remote(name='laptop')
+        assert local_merge is not None and laptop_merge is not None
+
+        legs = await scene.land(scene.check(verifier), _laptop_verdict())
+        assert legs is not None
+        (sampled,) = scene.sampled()
+        assert (sampled['first_leg_accepted'], sampled['legs_to_run']) == (False, ['local', 'remote'])
+        await _settle()
+        assert verifier.entered_count == 0
+        scene.remote.run_merge_verify.assert_not_awaited()
+
+        await scene.allocator.release(laptop_merge)
+        await wait_responsive(laptop_entered.wait(), timeout=_WAIT_SECS, label='laptop leg entered')
+        assert verifier.entered_count == 0, 'the local leg waits for its own host'
+
+        await scene.allocator.release(local_merge)
+        await _until(lambda: verifier.entered_count == 1)
+        laptop_gate.set()
+        await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert scene.store.load() == DriftCheckState(land_count=1)
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+
+    @pytest.mark.parametrize(('rerun', 'outcome', 'escalations'), [
+        (_PASS, EventType.drift_check_flaked, 0),
+        (_LAPTOP_RED, EventType.drift_check_diverged, 1),
+    ], ids=['rerun-passes', 'rerun-fails'])
+    async def test_a_laptop_red_is_rerun_on_the_laptop_at_the_same_sha_and_spec(
+        self, tmp_path: Path, rerun: VerifyResult, outcome: EventType, escalations: int,
+    ) -> None:
+        scene = _DriftScene.build(
+            tmp_path, merge_verify_breadth='scoped', remote_verify=_laptop_runs(_LAPTOP_RED, rerun),
+        )
+        verifier = FakeVerifier()
+
+        await _finished(await scene.land(scene.check(verifier), _laptop_verdict()))
+
+        first, again = scene.remote.run_merge_verify.await_args_list
+        assert first.args[0] == 'drift-sha'
+        assert again.args == first.args, 'the re-run must verify the same sha and spec'
+        assert verifier.entered_count == 1, 'the passing local leg runs once'
+        assert _outcomes(scene) == [outcome]
+        assert len(scene.escalations.submitted) == escalations
+        assert scene.benched == []
+
+    async def test_a_laptop_rerun_waits_for_the_slot_a_merge_took(self, tmp_path: Path) -> None:
+        local_gate, local_entered = asyncio.Event(), asyncio.Event()
+        scene = _DriftScene.build(
+            tmp_path, merge_verify_breadth='scoped', remote_verify=_laptop_runs(_LAPTOP_RED, _PASS),
+        )
+        verifier = FakeVerifier(default=hangs_until(local_gate, entered=local_entered))
+        legs = await scene.land(scene.check(verifier), _laptop_verdict())
+        assert legs is not None
+        await wait_responsive(local_entered.wait(), timeout=_WAIT_SECS, label='drift local leg entered')
+        await _until(lambda: scene.slot('laptop') == 'free')
+        merge = scene.allocator.acquire_remote()
+        assert merge is not None
+
+        local_gate.set()
+        await _settle()
+        assert scene.remote.run_merge_verify.await_count == 1, 'the re-run waits for the merge on the laptop'
+        assert not legs.done()
+
+        await scene.allocator.release(merge)
+        await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.drift_check_flaked]
+        assert scene.remote.run_merge_verify.await_count == 2
+        assert scene.slot('laptop') == 'free'
+
+
+# ---------------------------------------------------------------------------
+# task 11001: a held leg (halt, unseedable lane) stays owed; no result resamples
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestAHeldLegStaysOwed:
+    """A halted or unseedable leg runs nothing and holds nothing; it is re-armed later."""
+
+    async def test_a_halt_records_the_sample_but_claims_no_slot(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path)
+        verifier = FakeVerifier()
+        check = scene.check(verifier)
+        scene.halt = True
+
+        legs = await scene.land(check, _laptop_verdict())
+        if legs is not None:
+            await _finished(legs)
+
+        assert len(scene.sampled()) == 1
+        assert verifier.entered_count == 0
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+        state = scene.store.load()
+        assert state.owed and state.sample is not None
+        assert state.sample.pending_legs == (DriftLeg.LOCAL,)
+
+        scene.halt = False
+        await _finished(await scene.land(check, _local_verdict()))
+
+        assert verifier.entered_count == 1
+        assert scene.parity_events() == 1
+        assert scene.store.load() == DriftCheckState(land_count=2)
+
+    async def test_a_halt_while_the_claim_waits_gives_the_slot_straight_back(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path)
+        verifier = FakeVerifier()
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+        legs = await scene.land(scene.check(verifier), _laptop_verdict())
+        assert legs is not None
+        await _settle()
+
+        scene.halt = True
+        await scene.allocator.release(merge)
+        await _finished(legs)
+
+        assert verifier.entered_count == 0
+        assert scene.slot('local') == 'free'
+        sample = scene.store.load().sample
+        assert sample is not None and sample.pending_legs == (DriftLeg.LOCAL,)
+        assert _outcomes(scene) == []
+
+    async def test_an_unseedable_warm_lane_holds_the_leg_until_a_seed_is_available(
+        self, tmp_path: Path,
+    ) -> None:
+        scene, head = await _warm_scene(tmp_path, warm_base=False)
+        legs = _WarmLegs()
+        check = scene.check(legs.verifier())
+
+        await _finished(await scene.land(check, _laptop_verdict(head)))
+
+        assert legs.seen == [], 'no local leg may run, warm or cold'
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+        sample = scene.store.load().sample
+        assert sample is not None and sample.pending_legs == (DriftLeg.LOCAL,)
+        assert registered_drift_lanes(scene.git_ops.project_root) == [], 'no residue left'
+        assert _outcomes(scene) == []
+
+        seed_default_warm_base(scene.git_ops.project_root)
+        await _finished(await scene.land(check, _local_verdict()))
+
+        ((_wt, seeded),) = legs.seen
+        assert seeded
+        assert scene.parity_events() == 1
+        assert scene.store.load() == DriftCheckState(land_count=2)
+
+    async def test_a_leg_without_a_verdict_drops_the_sample_and_stays_owed(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path)
+        verifier = _local_runs(_LOCAL_KILLED, _PASS)
+        check = scene.check(verifier)
+
+        await _finished(await scene.land(check, _laptop_verdict()))
+
+        assert _outcomes(scene) == [EventType.drift_check_no_result]
+        (no_result,) = scene.event_store.data_for(EventType.drift_check_no_result)
+        assert no_result['reason'] == 'leg_incomplete'
+        assert no_result['local']['incomplete_causes'] == ['killed']
+        assert no_result['rerun'] is None, 'an incomplete first leg is never re-run'
+        assert scene.escalations.submitted == []
+        assert scene.store.load() == DriftCheckState(land_count=1, owed=True)
+
+        await _finished(await scene.land(check, _laptop_verdict(request_id='req-next'), counted=False))
+
+        assert [s['vouching_request_id'] for s in scene.sampled()] == ['req-laptop', 'req-next']
+        assert scene.parity_events() == 1
+        assert verifier.entered_count == 2
+        assert scene.store.load() == DriftCheckState(land_count=1)
+
+
+# ---------------------------------------------------------------------------
+# task 4537 / 11001: the env probes run at the owed tick and take no slot
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class _EnvScene:
+    """A drift scene whose laptop answers the env probes with *remote_output*."""
+
+    scene: _DriftScene
+    local_seam: Any
+    remote_seam: Any
+
+    @classmethod
+    def build(cls, tmp_path: Path, *, remote_output: dict, probes: Any = _ENV_PROBE_CONFIG) -> _EnvScene:
+        scene = _DriftScene.build(tmp_path, verify_env_probes=probes)
+        remote_seam = _make_env_probe_seam(remote_output)
+        scene.remote.env_probe_run = AsyncMock(return_value=remote_seam)
+        return cls(scene, _make_env_probe_seam(_LOCAL_PROBE_OUTPUT), remote_seam)
+
+    def seams(self) -> Any:
+        """The LOCAL probe seam patched, and the unscoped fallback as a tripwire."""
+        return _patched_env_seams(self.local_seam)
+
+    async def env_outcome(self) -> None:
+        await _until(lambda: any(
+            t in self.scene.event_store.types()
+            for t in (EventType.verify_env_parity_ok, EventType.verify_env_divergence)
+        ))
+
+
+class _patched_env_seams:
+    """Patch the local env-probe seam with *local_seam* and the unscoped fallback with a tripwire."""
+
+    def __init__(self, local_seam: Any) -> None:
+        self._patches = (
+            patch('orchestrator.verify_runner.env_probe_local_run', local_seam),
+            patch('orchestrator.verify_runner._default_subprocess_run', _unscoped_seam_tripwire),
+        )
+
+    def __enter__(self) -> None:
+        for active in self._patches:
+            active.start()
+
+    def __exit__(self, *_exc: object) -> None:
+        for active in self._patches:
+            active.stop()
+
+
+@pytest.mark.asyncio
+class TestDriftCheckEnvDivergenceWiring:
+    """The tick that owes a check runs the env check, holding no slot (tasks 4537, 11001).
+
+    Both arms are asserted: a matching pair emits the faithful outcome and
+    files nothing, a perturbed pair emits divergence naming the dimension and
+    the probe and files exactly one escalation.
+    """
+
+    async def test_matching_hosts_emit_env_parity_while_both_slots_stay_with_their_merges(
+        self, tmp_path: Path,
+    ) -> None:
+        env = _EnvScene.build(tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING)
+        scene = env.scene
+        assert scene.allocator.acquire_local(lambda: None) is not None
+        assert scene.allocator.acquire_remote(name='laptop') is not None
+        before = scene.allocator.host_states()
+
+        with env.seams():
+            assert await scene.land(scene.check(), _local_verdict()) is None
+            await env.env_outcome()
+
+        assert EventType.verify_env_parity_ok in scene.event_store.types()
+        assert EventType.verify_env_divergence not in scene.event_store.types()
+        assert scene.escalations.submitted == []
+        assert scene.allocator.host_states() == before
+
+    async def test_matching_hosts_still_run_the_verdict_drift_check(self, tmp_path: Path) -> None:
+        env = _EnvScene.build(tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING)
+        scene = env.scene
+
+        with env.seams():
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+            await env.env_outcome()
+
+        assert EventType.verify_env_parity_ok in scene.event_store.types()
+        assert scene.parity_events() == 1
+
+    async def test_skewed_probe_emits_divergence_and_files_one_escalation(self, tmp_path: Path) -> None:
+        env = _EnvScene.build(tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_SKEWED)
+        scene = env.scene
+
+        with env.seams():
+            assert await scene.land(scene.check(), _local_verdict()) is None
+            await env.env_outcome()
+
+        (data,) = scene.event_store.data_for(EventType.verify_env_divergence)
+        assert tuple(data['drift_dimensions']) == ('extra_probes',)
+        assert data['diverging_probes'] == {
+            'pyright': {'local': 'pyright 1.1.403', 'remote': 'pyright 1.1.377'}
+        }
+        assert EventType.verify_env_parity_ok not in scene.event_store.types()
+        (esc,) = scene.escalations.submitted
+        assert esc.category == 'verify_env_divergence'
+        assert esc.level == 1
+        blob = esc.summary + esc.detail
+        for fact in ('pyright', 'pyright 1.1.403', 'pyright 1.1.377'):
+            assert fact in blob
+
+    async def test_skewed_probe_does_not_quarantine_the_remote(self, tmp_path: Path) -> None:
+        env = _EnvScene.build(tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_SKEWED)
+        scene = env.scene
+
+        with env.seams():
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+            await env.env_outcome()
+
+        assert EventType.verify_env_divergence in scene.event_store.types()
+        assert not scene.allocator.is_quarantined('laptop')
+        assert scene.parity_events() == 1
+        assert _laptop_takes_the_next_merge(scene.allocator, scene)
+
+    async def test_operator_declared_argv_is_what_reaches_both_hosts(self, tmp_path: Path) -> None:
+        env = _EnvScene.build(
+            tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING,
+            probes=[{'key': 'uv', 'argv': ['uv', '--version']}],
+        )
+        scene = env.scene
+
+        with env.seams():
+            assert await scene.land(scene.check(), _local_verdict()) is None
+            await env.env_outcome()
+
+        assert ['uv', '--version'] in env.local_seam.issued
+        assert ['uv', '--version'] in env.remote_seam.issued
+        assert ['npx', 'pyright', '--version'] not in env.remote_seam.issued
+
+    async def test_empty_probe_list_emits_no_env_event_and_probes_nothing(self, tmp_path: Path) -> None:
+        env = _EnvScene.build(tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING, probes=[])
+        scene = env.scene
+
+        with env.seams():
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+            await _settle()
+
+        assert EventType.verify_env_parity_ok not in scene.event_store.types()
+        assert EventType.verify_env_divergence not in scene.event_store.types()
+        assert env.local_seam.issued == [] and env.remote_seam.issued == []
+        assert scene.parity_events() == 1
+
+    async def test_the_env_check_runs_only_at_the_tick_that_owes_a_check(self, tmp_path: Path) -> None:
+        env = _EnvScene.build(tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING)
+        scene = env.scene
+        check = scene.check()
+
+        with env.seams():
+            assert await scene.land(check, _local_verdict()) is None
+            await env.env_outcome()
+            assert await scene.land(check, _local_verdict('again')) is None
+            await _settle()
+
+        assert scene.event_store.types().count(EventType.verify_env_parity_ok) == 1
+
+    async def test_unprobeable_remote_spawns_no_local_subprocess(self, tmp_path: Path) -> None:
+        """A remote whose probe seam is unusable must cost ZERO local spawns: check_env
+        probes the remote first, so a comparison that cannot complete never
+        spends unpinned, untimed local binaries."""
+        env = _EnvScene.build(tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING)
+        scene = env.scene
+        scene.remote.env_probe_run = MagicMock()
+
+        with env.seams():
+            assert await scene.land(scene.check(), _local_verdict()) is None
+            await _until(lambda: scene.remote.env_probe_run.called)
+            await _settle()
+
+        assert env.local_seam.issued == []
+
+
+@pytest.mark.asyncio
+class TestEnvCheckCannotBreakVerdictDriftCheck:
+    """A broken env probe must not take the verdict alarm with it.
+
+    The verdict drift check catches a remote PASS against a local trust-anchor
+    FAIL, the split that lands unverified code on main; the env check is a
+    separate detective and its failure is logged, never propagated.
+    """
+
+    async def test_env_check_exception_still_runs_the_verdict_check_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        env = _EnvScene.build(tmp_path, remote_output=_REMOTE_PROBE_OUTPUT_MATCHING)
+        scene = env.scene
+
+        async def _explode(*_args: Any, **_kwargs: Any) -> None:
+            raise RuntimeError('env probe seam blew up')
+
+        def _env_warnings() -> list[logging.LogRecord]:
+            return [
+                r for r in caplog.records
+                if r.name == 'orchestrator.verify_runner' and r.levelno == logging.WARNING
+                and 'Env drift check failed' in r.getMessage()
+            ]
+
+        with (
+            env.seams(),
+            patch.object(DriftDetector, 'check_env', _explode),
+            caplog.at_level(logging.WARNING, logger='orchestrator.verify_runner'),
+        ):
+            await _finished(await scene.land(scene.check(), _laptop_verdict(), task_id='task-env-check'))
+            await _until(lambda: bool(_env_warnings()))
+
+        assert scene.parity_events() == 1, (
+            'an exception from the env check swallowed the verdict drift check; '
+            f'emitted: {scene.event_store.types()!r}'
+        )
+        (warning,) = _env_warnings()
+        assert warning.exc_info is not None, 'the warning must carry the traceback'
+        assert 'task-env-check' in warning.getMessage()
