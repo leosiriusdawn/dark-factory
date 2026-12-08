@@ -674,11 +674,17 @@ AGENT_FILABLE_LEVELS: frozenset[int] = frozenset({0, 1})
 # NOTE_TO_FILE_CLASS is stamped only by escalate_info(note_to_file=True), filed
 # resolved at filing; like 'moot-terminal-subject' it is neither benign nor
 # actionable.  Rationale: plans/plan-deviation-recording-prd.md D2.
+#
+# 'stale-premise' (task 3048) is the DISTINCT, non-benign stamp written when a
+# dependency_capability record is dismissed because its premise (the cited
+# dependency is still a dependency of the blocked task, still terminal, and
+# still declares the check) was withdrawn; like 'moot-terminal-subject' it is
+# neither benign nor actionable.
 NOTE_TO_FILE_CLASS: str = 'note-to-file'
 RESOLUTION_CLASSES: frozenset[str] = frozenset({
     'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
     'addressed', 'observation-consumed', 'converted', 'status-info',
-    NOTE_TO_FILE_CLASS,
+    NOTE_TO_FILE_CLASS, 'stale-premise',
 })
 
 
