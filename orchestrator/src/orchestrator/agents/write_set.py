@@ -32,7 +32,9 @@ Contract (PRD Sec Contract) — derived per-invocation from the worktree path:
          ``docs_scope.docs_only_paths(declared_files)`` is non-empty
          (``plans/os-sandbox-worktree-containment-prd.md`` §Docs-only main grant)
 
-Everything else is read-only. The common dir's ``rr-cache`` is deliberately
+Everything else is read-only. A sandboxed role's tool caches are redirected
+into these rows by ``sandbox_tool_env``, never granted a new row
+(``docs/sandbox-fleet-status.md`` §Tool caches). The common dir's ``rr-cache`` is deliberately
 not granted; sandboxed agents run with rerere off instead
 (``orchestrator/src/orchestrator/agents/sandbox_git_config.py``).
 ``compute_write_set`` is a PURE derivation —
@@ -397,3 +399,20 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
         except OSError:
             failed.append(path)
     return failed
+
+
+_TOOL_CACHE_REDIRECTS: tuple[tuple[str, str], ...] = (
+    ('npm_config_cache', 'npm-cache'),
+)
+
+
+def sandbox_tool_env(write_set: WriteSet) -> dict[str, str]:
+    """The pure-cache env vars a sandboxed role gets, each redirected to a
+    subdir of contract row 2 (the lane ``.task-meta/<name>/``). PURE like
+    ``compute_write_set``: no mkdir, since row 2 exists from
+    ``TaskArtifacts.init`` and the tool creates its own cache dir beneath it.
+    Callers layer it UNDER every config env layer. Policy, including which vars
+    are deliberately absent and why: ``docs/sandbox-fleet-status.md`` §Tool
+    caches.
+    """
+    return {var: str(write_set.task_meta / subdir) for var, subdir in _TOOL_CACHE_REDIRECTS}
