@@ -15,6 +15,8 @@ from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from orchestrator.config import LaneCommand
 from orchestrator.offline_lane_runs import command_cwd, provision_worktree
 
+pytestmark = pytest.mark.medium
+
 _ESCAPES = 'outside the offline-deep worktree'
 
 

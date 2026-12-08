@@ -1,10 +1,12 @@
-"""How the offline lane runs a sub-run: one streaming launcher, the three detection seams, the outage probe.
+"""How the offline lane runs its children: one streaming launcher, the three detection seams, the outage probe, the worktree provision.
 
 Every sub-run, detection or confirm, streams its child's combined output
 straight to a file in its pass directory and leaves a run record beside it
 (``orchestrator/src/orchestrator/offline_lane_records.py::RunRecordStore``).
 The outage probe (PRD ``plans/offline-lane-red-path-prd.md`` D7) is not a sub-run:
 :func:`run_probe` answers a ``ProbeResult``, which the pass writes onto its detect record.
+Nor is the provision: :func:`provision_worktree` rebuilds what a reset deleted
+from the worktree before any sub-run, and only logs what it did.
 """
 
 from __future__ import annotations
@@ -64,6 +66,8 @@ _T = TypeVar('_T')
 ProbeSeam: TypeAlias = 'Callable[[LaneCommand, Path], Awaitable[ProbeResult]]'
 # The wall-clock bound, in seconds, of one lane run; read at each launch, so a reload reaches the next run.
 RunBound: TypeAlias = Callable[[], float]
+# Provisions a reset worktree with a shell command, bounded in seconds; true if it did.
+Provisioner: TypeAlias = Callable[[Path, str, float], Awaitable[bool]]
 
 RUN_OFFLINE_DEEP_SCRIPT = 'scripts/run-offline-deep.sh'
 
@@ -446,6 +450,42 @@ async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
             command.name, proc.returncode, stderr.decode(errors='replace')[-_TAIL_CHARS:],
         )
     return result
+
+
+async def provision_worktree(worktree: Path, command: str, timeout_secs: float) -> bool:
+    """Run *command* through ``sh -c`` in *worktree* at background nice, bounded by *timeout_secs*; true if it exited 0.
+
+    An empty *command* provisions nothing and is true.  Fail-open: a command that cannot start,
+    times out or exits non-zero is logged and answers false, and the lane's legs run anyway.
+    """
+    if not command:
+        return True
+    started = time.monotonic()
+    try:
+        proc = await spawn_group_leader(
+            *nice_prefix('background'), 'sh', '-c', command,
+            kill_group=_terminate_group,
+            cwd=str(worktree),
+            env=_lane_env(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except OSError:
+        logger.exception('offline-lane: provision %r could not start in %s', command, worktree)
+        return False
+    answer = await _within_bound(proc, proc.communicate(), timeout_secs, worktree)
+    if isinstance(answer, _Overran):
+        logger.error('offline-lane: provision %r in %s timed out after %ss', command, worktree, timeout_secs)
+        return False
+    output, _ = answer
+    if proc.returncode != 0:
+        logger.warning(
+            'offline-lane: provision %r in %s failed (exit %s); the legs run anyway; output tail: %s',
+            command, worktree, proc.returncode, output.decode(errors='replace')[-_TAIL_CHARS:],
+        )
+        return False
+    logger.info('offline-lane: provisioned %s in %.1fs', worktree, time.monotonic() - started)
+    return True
 
 
 class ConfirmRunner(Protocol):
