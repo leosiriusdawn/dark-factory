@@ -33,7 +33,7 @@ from _tool_surface_classification import assert_tool_surface_classified
 from df_pytest_child_env import workspace_child_env
 from reconciliation._preservation_specimen_history import unresolved_passes
 from reconciliation.harness_fixtures import make_harness
-from reconciliation.stage_builders import assemble, run_stage
+from reconciliation.stage_builders import assemble, build_stage, run_stage
 from reconciliation.stage_builders import mock_stage_deps as _mock_stage_deps
 from reconciliation.stage_fixtures import make_configured_task_knowledge_sync_stage
 from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
@@ -331,7 +331,7 @@ class TestDisallowedToolLists:
             (TaskKnowledgeSync, StageId.task_knowledge_sync),
             (IntegrityCheck, StageId.integrity_check),
         ):
-            assert tool in cls(stage_id, **deps).get_disallowed_tools(), cls.__name__
+            assert tool in build_stage(cls, deps, stage_id=stage_id).get_disallowed_tools(), cls.__name__
 
     def test_no_stage_disallow_list_carries_a_duplicate_entry(self):
         """The overlay overlaps DISALLOW_MEMORY_WRITES, so it must never fold into Stage 3."""
@@ -584,7 +584,7 @@ class TestDisallowedToolLists:
                 (TaskKnowledgeSync, StageId.task_knowledge_sync),
                 (IntegrityCheck, StageId.integrity_check),
             )
-            if tool not in cls(stage_id, **deps).get_disallowed_tools()
+            if tool not in build_stage(cls, deps, stage_id=stage_id).get_disallowed_tools()
         }
         assert holders == {'MemoryConsolidator'}
 
@@ -653,7 +653,7 @@ class TestDisallowedToolLists:
             (TaskKnowledgeSync, StageId.task_knowledge_sync),
             (IntegrityCheck, StageId.integrity_check),
         ):
-            hook = set(cls(stage_id, **deps).get_disallowed_tools())
+            hook = set(build_stage(cls, deps, stage_id=stage_id).get_disallowed_tools())
             assert set(DISALLOW_ESCALATION_MERGE_LANE_CONTROL).issubset(hook)
 
     def test_escalate_blocker_stays_allowed_in_stage2_only(self):
@@ -677,12 +677,12 @@ class TestDisallowedToolLists:
             (MemoryConsolidator, StageId.memory_consolidator),
             (IntegrityCheck, StageId.integrity_check),
         ):
-            stage = cls(stage_id, **deps)
+            stage = build_stage(cls, deps, stage_id=stage_id)
             assert set(DISALLOW_ESCALATION_WRITES).issubset(set(stage.get_disallowed_tools())), (
                 f'{cls.__name__}.get_disallowed_tools() must cover the escalation writes'
             )
         stage2_disallowed = set(
-            TaskKnowledgeSync(StageId.task_knowledge_sync, **deps).get_disallowed_tools()
+            build_stage(TaskKnowledgeSync, deps).get_disallowed_tools()
         )
         assert not set(DISALLOW_ESCALATION_WRITES) & stage2_disallowed, (
             'TaskKnowledgeSync.get_disallowed_tools() must keep the escalation writes'
@@ -701,7 +701,7 @@ class TestDisallowedToolLists:
             (TaskKnowledgeSync, StageId.task_knowledge_sync),
             (IntegrityCheck, StageId.integrity_check),
         ):
-            stage = cls(stage_id, **deps)
+            stage = build_stage(cls, deps, stage_id=stage_id)
             assert set(DISALLOW_ESCALATION_READS).issubset(set(stage.get_disallowed_tools())), (
                 f'{cls.__name__}.get_disallowed_tools() must cover the escalation reads'
             )
@@ -851,15 +851,15 @@ class TestStageSubclasses:
         return _mock_stage_deps()
 
     def test_memory_consolidator_disallowed(self, mock_deps):
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
         assert stage.get_disallowed_tools() == STAGE1_DISALLOWED
 
     def test_task_knowledge_sync_disallowed(self, mock_deps):
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
+        stage = build_stage(TaskKnowledgeSync, mock_deps)
         assert stage.get_disallowed_tools() == STAGE2_DISALLOWED
 
     def test_integrity_check_disallowed(self, mock_deps):
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
+        stage = build_stage(IntegrityCheck, mock_deps)
         assert stage.get_disallowed_tools() == STAGE3_DISALLOWED
 
 
@@ -1017,15 +1017,15 @@ class TestPerStageReportSchema:
         return _mock_stage_deps()
 
     def test_integrity_check_returns_stage3_schema(self, mock_deps):
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
+        stage = build_stage(IntegrityCheck, mock_deps)
         assert stage.get_report_schema() is STAGE3_REPORT_SCHEMA
 
     def test_memory_consolidator_returns_base_schema(self, mock_deps):
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
         assert stage.get_report_schema() is STAGE_REPORT_SCHEMA
 
     def test_task_knowledge_sync_returns_base_schema(self, mock_deps):
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
+        stage = build_stage(TaskKnowledgeSync, mock_deps)
         assert stage.get_report_schema() is STAGE_REPORT_SCHEMA
 
 
@@ -1035,9 +1035,10 @@ class TestMcpConfig:
     @pytest.fixture
     def stage(self):
         config = ReconciliationConfig(explore_codebase_root='/tmp/test')
-        return BaseStage(
-            StageId.memory_consolidator,
-            AsyncMock(), AsyncMock(), AsyncMock(), config,
+        return build_stage(
+            BaseStage,
+            stage_id=StageId.memory_consolidator,
+            memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
         )
 
@@ -2201,7 +2202,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_run_raises_on_empty_project_id(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
 
         with self._patch_stage(stage), pytest.raises(ValueError, match='project_id'):
             stage.scope = _scope('', stage.scope.project_root)
@@ -2216,8 +2217,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_run_raises_on_whitespace_project_id(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('   ', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('   ', '/tmp/test'))
 
         with self._patch_stage(stage), pytest.raises(ValueError, match='project_id'):
             await run_stage(
@@ -2231,8 +2231,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_run_raises_on_watermark_project_id_mismatch(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('project_a', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('project_a', '/tmp/test'))
 
         with self._patch_stage(stage), pytest.raises(ValueError) as exc_info:
             await run_stage(
@@ -2249,8 +2248,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_run_allows_matching_watermark_project_id(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         with self._patch_stage(stage):
             result = await run_stage(
@@ -2414,8 +2412,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
         may carry un-stripped whitespace.  BaseStage.run() must not raise a mismatch error
         in this situation."""
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         # Build a Watermark that bypasses the field_validator — project_id is NOT stripped.
         padded_watermark = Watermark.model_construct(project_id=' dark_factory ')
@@ -2440,8 +2437,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
         None — it should treat None the same as an empty project_id and skip the mismatch
         check with a DEBUG log."""
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         # Build a Watermark that bypasses the field_validator — project_id is None.
         none_watermark = Watermark.model_construct(project_id=None)
@@ -2478,8 +2474,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     ):
         """Empty or whitespace-only watermark project_id: mismatch check is skipped,
         a DEBUG log is emitted, and the run succeeds with full results."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         with self._patch_stage(stage), caplog.at_level(
             logging.DEBUG, logger='fused_memory.reconciliation.stages.base'
@@ -2648,8 +2643,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_recon_context_includes_project_id(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         captured_kwargs = {}
 
@@ -2678,7 +2672,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     def test_patch_stage_patches_assemble_payload_and_run_stage(self, mock_deps):
         """_patch_stage replaces both assemble_payload and run_stage_via_cli with mocks."""
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
         original_run_stage_via_cli = base_module.run_stage_via_cli
         original_assemble_payload = stage.assemble_payload
 
@@ -2699,7 +2693,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     def test_patch_stage_accepts_cli_side_effect(self, mock_deps):
         """_patch_stage wires a custom cli_side_effect onto the run_stage_via_cli mock."""
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
         original_run_stage_via_cli = base_module.run_stage_via_cli
         original_assemble_payload = stage.assemble_payload
 
@@ -2723,7 +2717,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
     def test_patch_stage_restores_on_exception(self, mock_deps):
         """_patch_stage restores originals even when an exception is raised inside the with block."""
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
         original_run_stage_via_cli = base_module.run_stage_via_cli
         original_assemble_payload = stage.assemble_payload
 
@@ -3268,8 +3262,7 @@ class TestRunIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_run_raises_on_empty_run_id(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         with self._patch_stage(stage), pytest.raises(ValueError, match='run_id'):
             await run_stage(
@@ -3283,8 +3276,7 @@ class TestRunIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_run_raises_on_whitespace_run_id(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         with self._patch_stage(stage), pytest.raises(ValueError, match='run_id'):
             await run_stage(
@@ -3303,8 +3295,7 @@ class TestRunIdValidation(BaseStageValidationTest):
     ], ids=['newline', 'backtick', 'semicolon'])
     async def test_run_raises_on_injection_run_id(self, mock_deps, bad_run_id):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         with self._patch_stage(stage), pytest.raises(ValueError, match='run_id'):
             await run_stage(
@@ -3318,8 +3309,7 @@ class TestRunIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_run_allows_valid_uuid_run_id(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         valid_uuid = '550e8400-e29b-41d4-a716-446655440000'
 
@@ -3338,8 +3328,7 @@ class TestRunIdValidation(BaseStageValidationTest):
     @pytest.mark.asyncio
     async def test_recon_context_includes_run_id(self, mock_deps):
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         captured_kwargs = {}
         run_id_value = 'test-run-abc123'
@@ -3398,7 +3387,7 @@ class TestStageInvocationLedger(BaseStageValidationTest):
         self, mock_deps, stage_cls, stage_id,
     ):
         store = MagicMock(name='cost_store')
-        stage = stage_cls(stage_id, **mock_deps, cost_store=store)
+        stage = build_stage(stage_cls, mock_deps, stage_id=stage_id, cost_store=store)
 
         captured, report = await self._run_capturing(stage)
 
@@ -3411,7 +3400,7 @@ class TestStageInvocationLedger(BaseStageValidationTest):
 
     @pytest.mark.asyncio
     async def test_stage_without_store_passes_no_ledger(self, mock_deps):
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
 
         captured, _report = await self._run_capturing(stage)
 
@@ -3556,9 +3545,9 @@ class TestTierConfig:
 
     def test_default_limits(self):
         config = ReconciliationConfig()
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator,
-            AsyncMock(), AsyncMock(), AsyncMock(), config,
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
         )
         assert stage.episode_limit is None
@@ -3566,9 +3555,9 @@ class TestTierConfig:
 
     def test_limits_are_writable(self):
         config = ReconciliationConfig()
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator,
-            AsyncMock(), AsyncMock(), AsyncMock(), config,
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
         )
         assert stage.episode_limit is None
@@ -3581,12 +3570,11 @@ class TestTierConfig:
     @pytest.mark.asyncio
     async def test_assemble_payload_raises_without_limits(self):
         config = ReconciliationConfig()
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator,
-            AsyncMock(), AsyncMock(), AsyncMock(), config,
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
         )
-        stage.scope = _scope('test_project', stage.scope.project_root)
         watermark = Watermark(project_id='test_project')
         with pytest.raises(ValueError, match='episode_limit and memory_limit must be explicitly set'):
             await assemble(stage, events=[], watermark=watermark, prior_reports=[])
@@ -3599,12 +3587,11 @@ class TestTierConfig:
         memory_mock.list_memories = AsyncMock(return_value={'results': []})
         memory_mock.get_status = AsyncMock(return_value={})
         memory_mock.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator,
-            memory_mock, AsyncMock(), AsyncMock(), config,
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=memory_mock, taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
         )
-        stage.scope = _scope('test_project', stage.scope.project_root)
         stage.episode_limit = 125
         stage.memory_limit = 250
         watermark = Watermark(project_id='test_project')
@@ -3616,12 +3603,11 @@ class TestTierConfig:
     @pytest.mark.asyncio
     async def test_remediation_path_also_validates_limits(self):
         config = ReconciliationConfig()
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator,
-            AsyncMock(), AsyncMock(), AsyncMock(), config,
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
         )
-        stage.scope = _scope('test_project', stage.scope.project_root)
         # Set remediation findings but leave limits as None
         stage.remediation_findings = [{'description': 'test finding'}]
         watermark = Watermark(project_id='test_project')
@@ -3708,14 +3694,18 @@ class TestStagePayloadProjectIdGuideline:
             'TaskKnowledgeSync': TaskKnowledgeSync,
             'IntegrityCheck': IntegrityCheck,
         }
-        stage = cls_map[stage_class](stage_id, **mock_deps_for_stage)
-        stage.scope = _scope(project_id, stage.scope.project_root)
+        project_root = '/home/leo/src/test_proj' if extra_setup == 'taskmaster' else '/tmp/test'
+        stage = build_stage(
+            cls_map[stage_class],
+            mock_deps_for_stage,
+            stage_id=stage_id,
+            scope=_scope(project_id, project_root),
+        )
 
         if extra_setup == 'limits':
             stage.episode_limit = 125
             stage.memory_limit = 250
         elif extra_setup == 'taskmaster':
-            stage.scope = _scope(stage.scope.project_id, '/home/leo/src/test_proj')
             stage._current_run_id = 'test-run'
             mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
 
@@ -4094,11 +4084,11 @@ class TestMemoryConsolidatorFilteredTaskTree:
         self, mock_memory, watermark,
     ):
         """assemble_payload includes '### Active Task Tree' when filtered_task_tree is set."""
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator, mock_memory, None, AsyncMock(), AsyncMock(),
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=mock_memory, taskmaster=None, journal=AsyncMock(), config=AsyncMock(),
             scope=_scope('test_project', '/tmp/test'),
         )
-        stage.scope = _scope('test_project', stage.scope.project_root)
         stage.episode_limit = 100
         stage.memory_limit = 200
         stage.filtered_task_tree = self._make_active_tree(3)
@@ -4111,11 +4101,11 @@ class TestMemoryConsolidatorFilteredTaskTree:
     @pytest.mark.asyncio
     async def test_payload_omits_section_when_tree_none(self, mock_memory, watermark):
         """assemble_payload does NOT include '### Active Task Tree' when filtered_task_tree is None."""
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator, mock_memory, None, AsyncMock(), AsyncMock(),
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=mock_memory, taskmaster=None, journal=AsyncMock(), config=AsyncMock(),
             scope=_scope('test_project', '/tmp/test'),
         )
-        stage.scope = _scope('test_project', stage.scope.project_root)
         stage.episode_limit = 100
         stage.memory_limit = 200
         stage.filtered_task_tree = None
@@ -4137,11 +4127,11 @@ class TestMemoryConsolidatorFilteredTaskTree:
             total_tokens=0,
             events_remaining=0,
         )
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator, mock_memory, None, AsyncMock(), AsyncMock(),
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=mock_memory, taskmaster=None, journal=AsyncMock(), config=AsyncMock(),
             scope=_scope('test_project', '/tmp/test'),
         )
-        stage.scope = _scope('test_project', stage.scope.project_root)
         stage.episode_limit = 100
         stage.memory_limit = 200
         stage.assembled_payload = ap
@@ -4600,7 +4590,7 @@ class TestInvariantAfterTask643:
         emitted.  Mirrors test_check_filtered_tree_invariant_warns_on_violation
         for the done pair.
         """
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
+        stage = build_stage(TaskKnowledgeSync, mock_deps)
         violating_tree = FilteredTaskTree(
             active_tasks=[],
             done_tasks=[],
@@ -4630,7 +4620,7 @@ class TestInvariantAfterTask643:
         changes to the rest of ``assemble_payload``'s rendering logic cannot break
         this test.
         """
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
+        stage = build_stage(TaskKnowledgeSync, mock_deps)
         violating_tree = FilteredTaskTree(
             active_tasks=[],
             done_tasks=[],
@@ -4661,7 +4651,7 @@ class TestInvariantAfterTask643:
         Verifies the new check does not false-positive on valid trees.  Mirrors
         test_check_filtered_tree_invariant_no_warning_when_ok for the done pair.
         """
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
+        stage = build_stage(TaskKnowledgeSync, mock_deps)
         ok_tree = FilteredTaskTree(
             active_tasks=[],
             done_tasks=[],
@@ -4680,7 +4670,7 @@ class TestInvariantAfterTask643:
 
     def test_check_filtered_tree_invariant_no_warning_when_ok(self, mock_deps, caplog):
         """Unit test for _check_filtered_tree_invariant: no warning when invariant holds."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
+        stage = build_stage(TaskKnowledgeSync, mock_deps)
         ok_tree = FilteredTaskTree(
             active_tasks=[],
             done_tasks=[self._make_task(1, 'done')],
@@ -5640,8 +5630,7 @@ class TestBriefingKnownGapsRefresh:
         (tmp_path / 'review').mkdir()
         (tmp_path / 'review' / 'briefing.yaml').write_text('')
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', str(tmp_path))
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', str(tmp_path)))
         stage.filtered_task_tree = FilteredTaskTree(
             unavailable_reason=TaskTreeUnavailableReason.fetch_error,
         )
@@ -5997,8 +5986,7 @@ class TestMemoryConsolidatorFlagDedup:
     @pytest.mark.asyncio
     async def test_normal_cycle_invokes_dedup_flags(self, mock_deps):
         """Normal (non-remediation) cycle calls dedup_flags with the report's flagged items."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
         stage.episode_limit = 10
         stage.memory_limit = 10
 
@@ -6048,8 +6036,7 @@ class TestMemoryConsolidatorFlagDedup:
     @pytest.mark.asyncio
     async def test_remediation_run_skips_dedup_flags(self, mock_deps):
         """Remediation runs (remediation_findings set) must NOT call dedup_flags."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
         stage.episode_limit = 10
         stage.memory_limit = 10
         stage.remediation_findings = [{'description': 'x'}]  # remediation mode
@@ -6110,11 +6097,15 @@ class TestMemoryConsolidatorTerminalMetadataFilter:
         flagged_items across cycles.  The flag must be dropped before dedup_flags
         so the marker write/delete churn stops.
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        taskmaster = AsyncMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            taskmaster=taskmaster,
+        )
         stage.episode_limit = 10
         stage.memory_limit = 10
-        stage.scope = _scope(stage.scope.project_id, '/proj')
 
         cancelled_flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
@@ -6135,8 +6126,7 @@ class TestMemoryConsolidatorTerminalMetadataFilter:
                 return {'status': 'cancelled'}
             return {'status': 'pending'}
 
-        stage.taskmaster = AsyncMock()
-        stage.taskmaster.get_task = AsyncMock(side_effect=_mock_get_task)
+        taskmaster.get_task = AsyncMock(side_effect=_mock_get_task)
 
         # dedup_flags passthrough spy — returns its flags argument unchanged
         dedup_call_args: list = []
@@ -6216,11 +6206,15 @@ class TestMemoryConsolidatorStaleBulkGetStatusesFilter:
         report.stats['stale_bulk_get_statuses_flags_dropped'], and forwarded to
         acknowledge_resolved_flags(mode='delete') for marker reclaim.
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        taskmaster = AsyncMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            taskmaster=taskmaster,
+        )
         stage.episode_limit = 10
         stage.memory_limit = 10
-        stage.scope = _scope(stage.scope.project_id, '/proj')
 
         stale_flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
@@ -6240,11 +6234,10 @@ class TestMemoryConsolidatorStaleBulkGetStatusesFilter:
         def _statuses(project_root_arg, ids=None, tag=None):
             return {'2992': 'done'}
 
-        stage.taskmaster = AsyncMock()
-        stage.taskmaster.get_statuses = AsyncMock(side_effect=_statuses)
+        taskmaster.get_statuses = AsyncMock(side_effect=_statuses)
         # active_flag is stale_metadata; keep its task non-terminal so it survives
         # filter_terminal_metadata_flags cleanly and is the sole survivor.
-        stage.taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
+        taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
 
         dedup_call_args: list = []
 
@@ -6374,8 +6367,13 @@ class TestMemoryConsolidatorAlreadyRecordedCaveatFilter:
     _CAVEAT_MEMORY_ID = '6597957b-2269-4913-b4a3-8c5bff0df51d'
 
     def _stage(self, *, hint_queries: list[str]) -> MemoryConsolidator:
-        stage = MemoryConsolidator(StageId.memory_consolidator, **_mock_stage_deps())
-        stage.scope = _scope('pump_web_ui', '/proj')
+        taskmaster = AsyncMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            _mock_stage_deps(),
+            scope=_scope('pump_web_ui', '/proj'),
+            taskmaster=taskmaster,
+        )
         stage.episode_limit = 10
         stage.memory_limit = 10
         task_18 = {
@@ -6386,8 +6384,7 @@ class TestMemoryConsolidatorAlreadyRecordedCaveatFilter:
             'details': '',
             'metadata': {'memory_hints': {'queries': hint_queries}},
         }
-        stage.taskmaster = AsyncMock()
-        stage.taskmaster.get_task = AsyncMock(
+        taskmaster.get_task = AsyncMock(
             side_effect=lambda tid, root: task_18 if str(tid) == '18' else {'status': 'pending'}
         )
         return stage
@@ -6465,12 +6462,16 @@ class TestMemoryConsolidatorBenignSweepDeletionFilter:
     _SWEPT = '445c97ac-14d7-4956-9e46-e4475eecff16'
 
     def _stage(self, *, tombstoned: bool) -> MemoryConsolidator:
-        stage = MemoryConsolidator(StageId.memory_consolidator, **_mock_stage_deps())
-        stage.scope = _scope('p', '/proj')
+        taskmaster = AsyncMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            _mock_stage_deps(),
+            scope=_scope('p', '/proj'),
+            taskmaster=taskmaster,
+        )
         stage.episode_limit = 10
         stage.memory_limit = 10
-        stage.taskmaster = AsyncMock()
-        stage.taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
+        taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
         trim = {'deleter': 'stage1_cycle_summary_trim', 'deleting_run_id': 'run-trim'}
         stage.memory.get_mem0_deletion_tombstone = AsyncMock(
             side_effect=lambda pid, mid: trim if tombstoned and mid == self._SWEPT else None
@@ -6579,11 +6580,15 @@ class TestMemoryConsolidatorFlagAcknowledgment:
         forwarded to acknowledge_resolved_flags(mode='delete'); the surviving
         flag is NOT forwarded; report.stats reflects the mocked return value.
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        taskmaster = AsyncMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            taskmaster=taskmaster,
+        )
         stage.episode_limit = 10
         stage.memory_limit = 10
-        stage.scope = _scope(stage.scope.project_id, '/proj')
 
         dropped_flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
@@ -6603,8 +6608,7 @@ class TestMemoryConsolidatorFlagAcknowledgment:
                 return {'status': 'cancelled'}
             return {'status': 'pending'}
 
-        stage.taskmaster = AsyncMock()
-        stage.taskmaster.get_task = AsyncMock(side_effect=_mock_get_task)
+        taskmaster.get_task = AsyncMock(side_effect=_mock_get_task)
 
         ack_mock = AsyncMock(return_value=1)
 
@@ -6648,11 +6652,15 @@ class TestMemoryConsolidatorFlagAcknowledgment:
         """When no flag is dropped by the filter chain, acknowledge_resolved_flags
         is called with an empty list and the stat is explicitly 0 (not absent).
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        taskmaster = AsyncMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            taskmaster=taskmaster,
+        )
         stage.episode_limit = 10
         stage.memory_limit = 10
-        stage.scope = _scope(stage.scope.project_id, '/proj')
 
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
 
@@ -6666,8 +6674,7 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             tokens_used=100,
         )
 
-        stage.taskmaster = AsyncMock()
-        stage.taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
+        taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
 
         ack_mock = AsyncMock(return_value=0)
 
@@ -6707,11 +6714,9 @@ class TestMemoryConsolidatorFlagAcknowledgment:
         stats['stage2_flag_markers_acknowledged'], which is unconditionally set
         (task-2029 amendment).
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
         stage.episode_limit = 10
         stage.memory_limit = 10
-        stage.scope = _scope(stage.scope.project_id, '/proj')
 
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -6745,11 +6750,15 @@ class TestMemoryConsolidatorFlagAcknowledgment:
         would erase recurrence history for when the suppression is later lifted
         (task-2029 amendment).
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        taskmaster = AsyncMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            taskmaster=taskmaster,
+        )
         stage.episode_limit = 10
         stage.memory_limit = 10
-        stage.scope = _scope(stage.scope.project_id, '/proj')
 
         suppressed_flag = {'task_id': '55', 'flag_type': 'stale_metadata'}
         active_flag = {'task_id': '2000', 'flag_type': 'stale_metadata'}
@@ -6764,8 +6773,7 @@ class TestMemoryConsolidatorFlagAcknowledgment:
             tokens_used=100,
         )
 
-        stage.taskmaster = AsyncMock()
-        stage.taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
+        taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
 
         ack_mock = AsyncMock(return_value=0)
 
@@ -6828,11 +6836,15 @@ class TestMemoryConsolidatorFlagAcknowledgment:
         one that over-broadly excludes every dropped flag, terminal included)
         (task-2029 amendment round 2, reviewer finding: test_coverage).
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        taskmaster = AsyncMock()
+        stage = build_stage(
+            MemoryConsolidator,
+            mock_deps,
+            scope=_scope('p', '/proj'),
+            taskmaster=taskmaster,
+        )
         stage.episode_limit = 10
         stage.memory_limit = 10
-        stage.scope = _scope(stage.scope.project_id, '/proj')
 
         terminal_flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
         suppressed_flag = {'task_id': '55', 'flag_type': 'stale_metadata'}
@@ -6853,8 +6865,7 @@ class TestMemoryConsolidatorFlagAcknowledgment:
                 return {'status': 'cancelled'}
             return {'status': 'pending'}
 
-        stage.taskmaster = AsyncMock()
-        stage.taskmaster.get_task = AsyncMock(side_effect=_mock_get_task)
+        taskmaster.get_task = AsyncMock(side_effect=_mock_get_task)
 
         ack_mock = AsyncMock(return_value=1)
 
@@ -6926,8 +6937,7 @@ class TestMemoryConsolidatorStaleOperatorDetector:
     @pytest.mark.asyncio
     async def test_hor_flag_at_threshold_escalated(self, mock_deps):
         """(a) HOR flag at threshold → track called, compute returns stalled, escalate called; stats recorded."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
         stage.episode_limit = 10
         stage.memory_limit = 10
         fake_queue = MagicMock()
@@ -6971,8 +6981,7 @@ class TestMemoryConsolidatorStaleOperatorDetector:
     @pytest.mark.asyncio
     async def test_hor_flag_below_threshold_no_escalation(self, mock_deps):
         """(b) stall count below threshold → maybe_escalate NOT called; stalled=0, escalated=0."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
         stage.episode_limit = 10
         stage.memory_limit = 10
         fake_queue = MagicMock()
@@ -7009,8 +7018,7 @@ class TestMemoryConsolidatorStaleOperatorDetector:
     @pytest.mark.asyncio
     async def test_no_hor_flags_zero_cost_path(self, mock_deps):
         """(c) no HOR flags → none of the new helpers are awaited."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
         stage.episode_limit = 10
         stage.memory_limit = 10
         stage._escalation_queue = MagicMock()
@@ -7048,8 +7056,7 @@ class TestMemoryConsolidatorStaleOperatorDetector:
         Tracking is suppressed (not just escalation) to avoid accumulating Mem0
         markers that nothing will ever consume when escalation is unavailable.
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
         stage.episode_limit = 10
         stage.memory_limit = 10
         stage._escalation_queue = None  # explicit None
@@ -7086,8 +7093,7 @@ class TestMemoryConsolidatorStaleOperatorDetector:
     @pytest.mark.asyncio
     async def test_remediation_mode_skips_all_stall_logic(self, mock_deps):
         """(e) remediation_findings set → ALL stale-operator logic skipped; no crash."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', stage.scope.project_root)
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/tmp/test'))
         stage.episode_limit = 10
         stage.memory_limit = 10
         stage.remediation_findings = [{'description': 'fix me'}]  # remediation mode
@@ -10658,9 +10664,7 @@ class TestTaskKnowledgeSyncActiveQueryFlags:
         happens before the filter_task_tree branch, so neither taskmaster.get_tasks nor
         memory_service.search should be awaited.
         """
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         # Intentionally NOT setting stage._current_run_id — that is the SUT condition.
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
@@ -10957,9 +10961,7 @@ class TestTaskKnowledgeSyncStaleFlagEscalation:
     ):
         """A newly-rendered stale section must persist an escalation marker."""
         from unittest.mock import call as mock_call
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         stage._current_run_id = 'run-marker-test'
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['memory_service'].add_memory.return_value = {'memory_ids': ['m1']}
@@ -11030,9 +11032,7 @@ class TestReconMarkersGcSweptStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -11106,9 +11106,7 @@ class TestReconMarkersGcSweptStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -11191,9 +11189,7 @@ class TestTaskKnowledgeSyncStalePersistenceMarkersGcSweptStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -11242,9 +11238,7 @@ class TestTaskKnowledgeSyncStalePersistenceMarkersGcSweptStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -11325,9 +11319,7 @@ class TestTaskKnowledgeSyncStaleMem0FlagMarkersGcSweptStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -11386,9 +11378,7 @@ class TestTaskKnowledgeSyncStaleMem0FlagMarkersGcSweptStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -11476,9 +11466,7 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -11551,9 +11539,7 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -11607,8 +11593,7 @@ class TestTaskKnowledgeSyncStaleMem0FlagForStage2MarkersGcSweptStat:
 
         from fused_memory.models.reconciliation import StageId, StageReport
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         base_report = StageReport(
@@ -11761,9 +11746,7 @@ class TestTaskKnowledgeSyncMissingRunIdMarkersStat:
 
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         # One current-cycle marker, one mismatched, and two with absent run_id
         mock_deps['memory_service'].search.return_value = [
@@ -11814,9 +11797,7 @@ class TestTaskKnowledgeSyncMissingRunIdMarkersStat:
 
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         # All markers have matching run_id → zero missing
         mock_deps['memory_service'].search.return_value = [
@@ -11890,9 +11871,7 @@ class TestAssemblePayloadRunWindowStart:
             TaskKnowledgeSync,
         )
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         run_window_start = datetime(2026, 5, 15, 10, 0, 0, tzinfo=UTC)
@@ -11936,9 +11915,7 @@ class TestAssemblePayloadRunWindowStart:
             TaskKnowledgeSync,
         )
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         mock_deps['journal'].get_run = AsyncMock(side_effect=RuntimeError('journal unavailable'))
@@ -11976,9 +11953,7 @@ class TestAssemblePayloadRunWindowStart:
             TaskKnowledgeSync,
         )
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         mock_run = MagicMock()
@@ -12037,9 +12012,7 @@ class TestAssemblePayloadRunWindowStart:
             TaskKnowledgeSync,
         )
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         naive_started_at = datetime(2026, 5, 15, 10, 0, 0)  # NAIVE — no tzinfo
@@ -12136,9 +12109,7 @@ class TestRescuedInWindowMarkersStat:
 
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         T0 = datetime(2026, 5, 15, 10, 0, 0, tzinfo=UTC)
@@ -12187,9 +12158,7 @@ class TestRescuedInWindowMarkersStat:
 
         from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['journal'].get_run = AsyncMock(side_effect=RuntimeError('journal down'))
 
@@ -12233,9 +12202,7 @@ class TestRescuedInWindowMarkersStat:
             TaskKnowledgeSync,
         )
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         mock_deps['journal'].get_run = AsyncMock(side_effect=RuntimeError('journal down'))
 
@@ -12292,9 +12259,7 @@ class TestStage3PayloadIncludesProjectRoot:
     @pytest.mark.asyncio
     async def test_integrity_check_payload_emits_use_project_root_directive(self, mock_deps):
         """assemble_payload() for reify must contain Use project_root="/home/leo/src/reify"."""
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         watermark = Watermark(project_id='reify')
         payload = await assemble(stage, [], watermark, [])
@@ -12313,9 +12278,7 @@ class TestStage3PayloadIncludesProjectRoot:
         self, mock_deps
     ):
         """assemble_payload() for dark_factory must use dark-factory root in directive."""
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/dark-factory')
+        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('dark_factory', '/home/leo/src/dark-factory'))
 
         watermark = Watermark(project_id='dark_factory')
         payload = await assemble(stage, [], watermark, [])
@@ -12361,7 +12324,7 @@ class TestMemoryConsolidatorPayloadIncludesProjectRoot:
     @pytest.mark.asyncio
     async def test_memory_consolidator_payload_emits_use_project_root_directive(self, mock_deps):
         """assemble_payload() must contain Use project_root="/home/leo/src/reify"."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
         stage.episode_limit = 125
         stage.memory_limit = 250
 
@@ -12531,8 +12494,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
     @pytest.mark.asyncio
     async def test_run_suppresses_stage1_dup_and_keeps_unique(self, mock_deps, caplog):
         """run() drops Stage 2 items that duplicate Stage 1 human_operator_required flags."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         _now = datetime.now(tz=UTC)
         stage1_report = StageReport(
@@ -12617,8 +12579,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
     @pytest.mark.asyncio
     async def test_run_empty_prior_reports_no_op(self, mock_deps, caplog):
         """Empty prior_reports → no suppression, no log, items_flagged unchanged."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         stage2_flagged = [
             {'task_id': '99', 'flag_type': 'assumption_invalid', 'resolution_status': 'human_operator_required', 'description': 'item'},
@@ -12658,8 +12619,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
     @pytest.mark.asyncio
     async def test_run_empty_stage1_flags_no_op(self, mock_deps, caplog):
         """prior_reports[0].items_flagged empty → no suppression, no log."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         _now = datetime.now(tz=UTC)
         stage1_report = StageReport(
@@ -12706,8 +12666,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
     @pytest.mark.asyncio
     async def test_run_no_duplicates_no_suppression_log(self, mock_deps, caplog):
         """Stage 2 emits non-duplicate items only → all kept, no suppression log fired."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         _now = datetime.now(tz=UTC)
         stage1_report = StageReport(
@@ -12757,8 +12716,7 @@ class TestTaskKnowledgeSyncSuppressesStage1HumanOperatorDups:
     @pytest.mark.asyncio
     async def test_run_prior_reports_first_stage_not_memory_consolidator_no_op(self, mock_deps, caplog):
         """prior_reports[0].stage != memory_consolidator → guard fires, no suppression even if items would match."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
 
         _now = datetime.now(tz=UTC)
         # Use StageId.task_knowledge_sync (a real-but-wrong stage) so the
@@ -12871,9 +12829,7 @@ class TestPostFlightGuardsNoForensicReclassification:
     @pytest.mark.asyncio
     async def test_terminal_state_write_not_reclassified(self, stage2_guard_mock_deps):
         """update_task on a task whose live status is 'done' is left alone."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **stage2_guard_mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/project')
+        stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         ops = [{
             'id': 'op-term-42',
@@ -12912,9 +12868,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         self, stage2_guard_mock_deps
     ):
         """set_task_status(target=done) on a task whose live status is 'pending' is left alone."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **stage2_guard_mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/project')
+        stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         ops = [{
             'id': 'op-sts-7',
@@ -12951,9 +12905,7 @@ class TestPostFlightGuardsNoForensicReclassification:
     @pytest.mark.asyncio
     async def test_stall_guard_freshness_not_reclassified(self, stage2_guard_mock_deps):
         """add_memory with a stale snapshot_status metadata field is left alone."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **stage2_guard_mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/project')
+        stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         ops = [{
             'id': 'op-mem-11',
@@ -13001,9 +12953,7 @@ class TestPostFlightGuardsNoForensicReclassification:
         longer imported by the module. The op below is left alone regardless
         of live-workflow status, since no code path inspects it post-deletion.
         """
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **stage2_guard_mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/project')
+        stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         ops = [{
             'id': 'op-live-sts',
@@ -13065,9 +13015,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
     ):
         """stage1_analytical_findings_processed=1 (agent) survives even though
         prior_reports[0] (Stage 1) flagged 4 items (ground truth)."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **stage2_guard_mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/project')
+        stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         _now = datetime.now(tz=UTC)
         stage1_prior = StageReport(
@@ -13102,9 +13050,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
     ):
         """stage1_mem0_flags_processed=5 (agent) survives even though only 2
         flag_deleted records were emitted (ground truth)."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **stage2_guard_mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/project')
+        stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         flag_records = [
             {'action': 'flag_deleted', 'flag_id': f'flag-{i}', 'reason': 'processed'}
@@ -13140,9 +13086,7 @@ class TestPostFlightGuardsNoFlagCounterClamp:
         """Companion: the surviving normalize setdefault remainder still
         guarantees both stage1 counters are present (defaulting to 0) when
         the agent reports neither. Green both before and after step-4."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **stage2_guard_mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/project')
+        stage = build_stage(TaskKnowledgeSync, stage2_guard_mock_deps, scope=_scope('dark_factory', '/project'))
 
         with (
             patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
@@ -13179,12 +13123,12 @@ class TestBaseStageEscalationQueueAttribute:
 
     def test_escalation_queue_initialised_to_none(self, mock_deps):
         """(a) Fresh MemoryConsolidator has _escalation_queue == None."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
         assert stage._escalation_queue is None
 
     def test_escalation_queue_is_settable(self, mock_deps):
         """(b) _escalation_queue is settable and round-trips."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
+        stage = build_stage(MemoryConsolidator, mock_deps)
         fake_queue = MagicMock()
         stage._escalation_queue = fake_queue
         assert stage._escalation_queue is fake_queue
@@ -15079,8 +15023,7 @@ class TestIntegrityCheckRecordTaskDumpSpotCheck:
         value.  The mismatch signal is delegated to the Stage-3 LLM (prompt guard);
         the direct-path coverage for mismatch is in TestDetectTaskDumpContamination.
         """
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
         stage.filtered_task_tree = FilteredTaskTree(
             active_tasks=[
                 {'id': '1654', 'title': 'impl(step-1)', 'status': 'in-progress'},
@@ -15108,8 +15051,7 @@ class TestIntegrityCheckRecordTaskDumpSpotCheck:
 
     def test_clean_tree_does_not_record_stat(self, mock_deps):
         """When filtered_task_tree contains normal titles, no stat is recorded (non-destructive)."""
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
         stage.filtered_task_tree = FilteredTaskTree(
             active_tasks=[
                 {'id': '1654', 'title': 'Fix authentication bug', 'status': 'in-progress'},
@@ -15126,8 +15068,7 @@ class TestIntegrityCheckRecordTaskDumpSpotCheck:
 
     def test_no_filtered_task_tree_is_noop(self, mock_deps):
         """When filtered_task_tree is None, the method is a no-op."""
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
+        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('dark_factory', '/tmp/test'))
         # filtered_task_tree defaults to None (not yet set by harness)
         report = self._fresh_report()
         stage.record_task_dump_spot_check(report)
@@ -15152,12 +15093,11 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
         mem_svc.get_status = AsyncMock(return_value={})
         mem_svc.list_memories = AsyncMock(return_value=get_all_return)
         mem_svc.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator,
-            mem_svc, AsyncMock(), AsyncMock(), config,
-            scope=_scope('test_project', '/tmp/test'),
+        stage = build_stage(
+            MemoryConsolidator,
+            memory_service=mem_svc, taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
+            scope=_scope('dark_factory', '/tmp/test'),
         )
-        stage.scope = _scope('dark_factory', stage.scope.project_root)
         stage.episode_limit = 100
         stage.memory_limit = 200
         return stage
@@ -15233,7 +15173,7 @@ class TestIntegrityCheckTaskCountSnapshotWiring:
 
     @staticmethod
     async def _run(mock_deps, items_flagged: list[dict]) -> StageReport:
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
+        stage = build_stage(IntegrityCheck, mock_deps)
         stage.filtered_task_tree = None
         base_report = StageReport(
             stage=StageId.integrity_check,
@@ -15327,8 +15267,7 @@ class TestIntegrityCheckContaminationCeilingWiring:
 
         RED: run() does not yet apply the filter or set the stat.
         """
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('autopilot_video', stage.scope.project_root)
+        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('autopilot_video', '/tmp/test'))
         stage.filtered_task_tree = None
 
         ceiling_flag = {
@@ -15386,8 +15325,7 @@ class TestIntegrityCheckContaminationCeilingWiring:
 
         RED: run() does not yet apply the filter or set the stat.
         """
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
+        stage = build_stage(IntegrityCheck, mock_deps, scope=_scope('reify', '/tmp/test'))
         stage.filtered_task_tree = None
 
         ceiling_flag = {
@@ -15473,7 +15411,7 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
         mock_deps['taskmaster'].get_task = AsyncMock(
             return_value={'id': '42', 'title': 'Foreign task', 'status': 'pending'}
         )
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
+        stage = build_stage(IntegrityCheck, mock_deps)
         stage.known_projects = {'origin': '/tmp/test', 'other': '/other'}
         stage.filtered_task_tree = None
 
@@ -15522,7 +15460,7 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
 
         RED: run() does not yet set the stat.
         """
-        stage = IntegrityCheck(StageId.integrity_check, **mock_deps)
+        stage = build_stage(IntegrityCheck, mock_deps)
         stage.known_projects = {'origin': '/tmp/test', 'other': '/other'}
         stage.filtered_task_tree = None
 
@@ -15619,9 +15557,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
     async def _run_stage(self, mock_deps, run_id: str) -> StageReport:
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         watermark = Watermark(project_id='reify')
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=self._base_report(run_id))):
@@ -15682,9 +15618,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         )
 
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         watermark = Watermark(project_id='reify')
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=full_report)):
@@ -15736,9 +15670,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         )
 
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         stage.remediation_mode = True
         watermark = Watermark(project_id='reify')
 
@@ -15785,9 +15717,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
         )
 
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
         assert stage.remediation_mode is False
         watermark = Watermark(project_id='reify')
 
@@ -16123,9 +16053,7 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -16178,9 +16106,7 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         mock_deps['memory_service'].search.return_value = []
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
@@ -16235,9 +16161,7 @@ class TestTaskKnowledgeSyncStage2FlagMarkersAcknowledgedStat:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.stages.base import BaseStage
 
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, '/home/leo/src/reify')
+        stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
 
         # Simulate a previous run's leftover combined_flags sitting on the
         # instance BEFORE this run starts.
@@ -18029,8 +17953,7 @@ class TestMemoryConsolidatorEntityStandingDecision:
     ):
         """(a) A flag matching an active standing decision is suppressed BEFORE
         dedup_flags; an unrelated flag survives; the stat counts the suppression."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', '/proj')
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
         stage.episode_limit = 10
         stage.memory_limit = 10
 
@@ -18092,8 +18015,7 @@ class TestMemoryConsolidatorEntityStandingDecision:
         """(b) Suppression is NOT resolution: a flag dropped by the standing-decision
         filter is EXCLUDED from acknowledge_resolved_flags, so its stage1_flag_marker
         (recurrence history) is preserved for when the decision is later lifted."""
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', '/proj')
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
         stage.episode_limit = 10
         stage.memory_limit = 10
 
@@ -18153,8 +18075,7 @@ class TestMemoryConsolidatorEntityStandingDecision:
         """
         from escalation.queue import EscalationQueue
 
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', '/proj')
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
         stage.episode_limit = 10
         stage.memory_limit = 10
 
@@ -18220,8 +18141,7 @@ class TestMemoryConsolidatorEntityStandingDecision:
         has to distinguish "0" from "absent" (reviewer finding correctness,
         amendment pass).
         """
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', '/proj')
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
         stage.episode_limit = 10
         stage.memory_limit = 10
         stage.remediation_findings = [{'description': 'fix me'}]
@@ -18279,15 +18199,14 @@ class TestMemoryConsolidatorSuppressionStreak:
     @pytest.fixture
     def stage(self):
         config = ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test')
-        stage = MemoryConsolidator(
-            StageId.memory_consolidator,
+        stage = build_stage(
+            MemoryConsolidator,
             memory_service=AsyncMock(),
             taskmaster=AsyncMock(),
             journal=AsyncMock(),
             config=config,
-            scope=_scope('test_project', '/tmp/test'),
+            scope=_scope('p', '/proj'),
         )
-        stage.scope = _scope('p', '/proj')
         stage.episode_limit = 10
         stage.memory_limit = 10
         return stage
@@ -18533,8 +18452,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         }
 
     def _make_stage(self, mock_deps):
-        stage = MemoryConsolidator(StageId.memory_consolidator, **mock_deps)
-        stage.scope = _scope('p', '/proj')
+        stage = build_stage(MemoryConsolidator, mock_deps, scope=_scope('p', '/proj'))
         stage.episode_limit = 10
         stage.memory_limit = 10
         # Hook A is not under test here; leave it nothing to read.
