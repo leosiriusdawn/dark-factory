@@ -80,7 +80,7 @@ _NOT_YET_MIGRATED: Mapping[str, frozenset[Rule]] = MappingProxyType({
     'reconciliation/test_parked_queue_warnings.py': frozenset({Rule.write}),
     'reconciliation/test_recon_prompt_consistency.py': frozenset({Rule.construct, Rule.write}),
     'reconciliation/test_recon_stage_escalation_read_boundary.py': frozenset({Rule.write}),
-    'reconciliation/test_stage1.py': frozenset({Rule.construct, Rule.write, Rule.assemble, Rule.run}),
+    'reconciliation/test_stage1.py': frozenset({Rule.construct, Rule.write}),
     'reconciliation/test_stage1_assembled_budget.py': frozenset({Rule.write}),
     'reconciliation/test_stage1_auto_consolidation_wiring.py': frozenset({Rule.write}),
     'reconciliation/test_stage1_child_memories.py': frozenset({Rule.write}),
@@ -99,7 +99,7 @@ _NOT_YET_MIGRATED: Mapping[str, frozenset[Rule]] = MappingProxyType({
     'test_recon_gate_closure_guidance.py': frozenset({Rule.construct, Rule.write}),
     'test_stage2_stats_audit.py': frozenset({Rule.construct}),
     'test_stage2_tasks_created_accounting.py': frozenset({Rule.construct}),
-    'test_stages.py': frozenset({Rule.construct, Rule.write, Rule.assemble, Rule.run}),
+    'test_stages.py': frozenset({Rule.construct, Rule.write}),
 })
 
 
