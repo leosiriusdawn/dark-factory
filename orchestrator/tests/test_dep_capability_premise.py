@@ -242,6 +242,7 @@ def _still_pending(queue: EscalationQueue, esc_id: str) -> bool:
     return record is not None and record.status == 'pending'
 
 
+@pytest.mark.asyncio
 class TestStalePremiseSweep:
     async def test_rewired_away_dep_dismisses_the_record_as_stale_premise(
         self, queue, event_store,
