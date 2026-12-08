@@ -34,6 +34,7 @@ from escalation.actionable_l1 import actionable_l1s
 from escalation.models import RESOLUTION_CLASSES
 from escalation.queue import EscalationQueue
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
+from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
 from shared.project_layout import escalation_queue_dir
 from shared.repo_paths import DARK_FACTORY_ROOT_ENV
 
@@ -3707,11 +3708,18 @@ def _ticket_failure_code_blocks() -> list[str]:
     return _fenced_code_blocks(_skill_section(_watcher_skill_text(), _TICKET_FAILURE_HEADING))
 
 
+def _ticket_failure_submit_code() -> str:
+    code = '\n'.join(block for block in _ticket_failure_code_blocks() if 'submit_task(' in block)
+    assert code, 'the ticket_failure section has no submit_task( code block'
+    return code
+
+
 class TestWatcherTicketFailureRule:
     """A ticket_failure record is probed by payload, never trusted by status.
 
     Pins only call shapes and structured tokens of the section: tool names,
-    call order, the refile's source key and resolve_ticket status literals.
+    call order, the refile's source key, resolve_ticket status literals, the
+    server-stamped metadata keys the refile drops and its submit error branch.
     """
 
     def test_the_rule_calls_the_probe_reads_and_the_filing_pair(self) -> None:
@@ -3762,6 +3770,26 @@ class TestWatcherTicketFailureRule:
             f'the refile source {source!r} must also appear in a non-filing code '
             "block, the loop-breaker check on the failed ticket's candidate "
             'metadata; a renamed source would otherwise silently disarm it'
+        )
+
+    def test_the_refile_drops_the_submit_stamped_metadata_keys(self) -> None:
+        submit_code = _ticket_failure_submit_code()
+        undropped = [
+            key
+            for key in (DECLARED_SCOPE_METADATA_KEY, '_causation_id')
+            if not re.search(rf'["\']{key}["\']', submit_code)
+        ]
+        assert not undropped, (
+            "get_ticket's candidate metadata is the post-stamp value: a resubmitted "
+            'declared_scope is refused by shared/src/shared/declared_scope.py::stamp_violation, '
+            "and a carried _causation_id misattributes the refile's creation-journal row "
+            f'to the original run; the refile code names no drop of: {undropped}'
+        )
+
+    def test_a_refused_refile_submission_is_promoted_not_indexed(self) -> None:
+        assert re.search(r'["\']error_type["\']', _ticket_failure_submit_code()), (
+            'a submit_task answer with no "ticket" key filed nothing and must be '
+            'promoted with its error; the refile code has no "error_type" branch'
         )
 
     def test_resolve_ticket_branches_on_every_status_and_closes_benign_or_converted(self) -> None:

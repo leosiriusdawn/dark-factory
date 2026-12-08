@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _fastmcp_tool_result import tool_result_dict
+from _hermetic_task_stack import hermetic_task_stack
+from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
 
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
@@ -112,3 +114,51 @@ async def test_a_missing_ticket_store_is_not_reported_as_absence():
 
     assert answer.get('error_type') == 'TicketStoreNotConfiguredError', answer
     assert answer.get('error') != 'not_found', answer
+
+
+_SERVER_STAMPED_KEYS = (DECLARED_SCOPE_METADATA_KEY, '_causation_id')
+
+
+@pytest.mark.asyncio
+async def test_candidate_metadata_is_post_stamp_and_resubmits_once_stamped_keys_are_dropped(
+    tmp_path: Path,
+):
+    title = 'Recover the lost ticket-janitor finding'
+    description = 'A standalone description of the follow-up work.'
+    async with hermetic_task_stack(tmp_path) as stack:
+        submitted = await stack.call('submit_task', {
+            'project_root': stack.root,
+            'title': title,
+            'description': description,
+            'metadata': {
+                'files': ['skills/escalation-watcher-auto/SKILL.md'],
+                'source': 'agent-followup',
+                'spawned_from': '6798',
+                '_causation_id': 'run-5255',
+            },
+        })
+        assert 'ticket' in submitted, submitted
+        row = await stack.call('get_ticket', {'ticket_id': submitted['ticket']})
+        meta = json.loads(row['candidate_json'])['metadata']
+        assert set(_SERVER_STAMPED_KEYS) <= set(meta), meta
+
+        verbatim = await stack.call('submit_task', {
+            'project_root': stack.root, 'title': title, 'description': description,
+            'metadata': meta,
+        })
+        assert verbatim.get('error_type') == 'DeclaredScopeWriteAuthorityError', verbatim
+        assert 'ticket' not in verbatim, verbatim
+
+        refile_metadata = {
+            **{k: v for k, v in meta.items() if k not in _SERVER_STAMPED_KEYS},
+            'source': 'watcher-ticket-failure-refile',
+            'spawn_context': 'watcher_ticket_failure_refile',
+            'spawned_from': '6798',
+            'escalation_id': 'esc-6798-1',
+            'suggestion_hash': '0123456789abcdef',
+        }
+        refiled = await stack.call('submit_task', {
+            'project_root': stack.root, 'title': title, 'description': description,
+            'metadata': refile_metadata,
+        })
+        assert 'ticket' in refiled, refiled
