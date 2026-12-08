@@ -78,6 +78,7 @@ from fused_memory.middleware.cross_project_provenance import (
     with_cross_project_provenance,
 )
 from fused_memory.middleware.deferral_gate import StatusWriteScope
+from fused_memory.middleware.delivered_checks_guard import delivered_checks_error
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
     inject_task_kind,
@@ -10273,6 +10274,12 @@ def create_mcp_server(
         if _mo_err is not None:
             return _mo_err
 
+        # delivered_checks shape guard (task 4700): reject a malformed descriptor,
+        # premise included, now; the curator path validates only asynchronously.
+        _dc_err = delivered_checks_error(metadata)
+        if _dc_err is not None:
+            return _dc_err
+
         # Execution-class guard η: for recon-stage callers, require + validate
         # metadata.execution_class (declaration layer, PRD §8.5), then normalise
         # so the declared class persists via the existing metadata path. This is
@@ -11529,6 +11536,12 @@ def create_mcp_server(
         _mo_err = model_overrides_error(metadata)
         if _mo_err is not None:
             return _mo_err
+
+        # delivered_checks shape guard (task 4700): see the matching submit_task
+        # call site above.
+        _dc_err = delivered_checks_error(metadata)
+        if _dc_err is not None:
+            return _dc_err
 
         # Enumeration liveness gate (task 3056), update half: see the matching
         # submit_task call site and enumeration_guard's module docstring.

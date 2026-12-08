@@ -112,6 +112,7 @@ from orchestrator.config import (
     coerce_tier,
 )
 from orchestrator.delivered_check_owner import derive_check_owner
+from orchestrator.delivered_check_premise_warn import PremiseRecheckWarner
 from orchestrator.delivered_checks import (
     ChecksAtCommit,
     DeliveredCheckResult,
@@ -2137,6 +2138,7 @@ class Scheduler:
         # deliberately never written here and is re-run every sweep (see
         # the FAILED branch below).
         self._delivered_check_cache: dict[tuple[str, str, str], bool] = {}
+        self._premise_recheck_warner = PremiseRecheckWarner()
         # The main SHA the cache above was last pruned/keyed against. None
         # before the first sweep that finds at least one checked dep.
         self._delivered_check_sha: str | None = None
@@ -3734,11 +3736,30 @@ class Scheduler:
         ``get_task`` fetch upstream in ``_phase_backfill_terminal_dep_records``,
         which logs a bounded WARNING for it) is likewise skipped — a
         conscious fail-OPEN, not a silent gap; see the skip site below.
+
+        The overdue-premise warning (task 4700) runs only after the projection
+        is fixed and swallows its own failures, so it cannot change a verdict.
         """
         sweep = await self._read_delivered_checks(
             pending_tasks, status_map, tasks_by_id, terminal_dep_records,
         )
-        return await self._apply_delivered_check_sweep(sweep, status_map)
+        projection = await self._apply_delivered_check_sweep(sweep, status_map)
+        self._warn_overdue_premises(sweep)
+        return projection
+
+    def _warn_overdue_premises(self, sweep: DeliveredCheckSweep) -> None:
+        if sweep.main_sha is None:
+            return
+        try:
+            self._premise_recheck_warner.warn(
+                self.escalation_queue,
+                sweep.checked_deps,
+                today=self._wall_now().date(),
+                recheck_after_days=self.config.delivered_checks.premise_recheck_after_days,
+                main_sha=sweep.main_sha,
+            )
+        except Exception:
+            logger.warning('delivered_check premise recheck warning failed', exc_info=True)
 
     async def _read_delivered_checks(
         self,
