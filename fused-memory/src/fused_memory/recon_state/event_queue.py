@@ -1,13 +1,16 @@
 """In-memory event queue with background drainer.
 
 Decouples MCP-tool write paths from the SQLite-backed :class:`EventBuffer`.
-Callers enqueue events via a non-blocking ``put_nowait`` and return to the
-MCP boundary immediately. A single background drainer task pulls events out
-of the queue and pushes them into the buffer, retrying transient SQLite
-failures (``aiosqlite.OperationalError``) with exponential backoff. Events
-that hit non-retriable errors or overflow the queue are handed to a dedicated
-dead-letter writer thread, which appends them to a JSONL file for manual
-replay.
+Callers await :meth:`EventQueue.enqueue`, which commits the event to the
+durable :class:`EventJournal` when one is configured and then ``put_nowait``-s
+it, and return to the MCP boundary without waiting on the buffer. The
+journal's sqlite work runs on the journal's own writer thread, so the event
+loop never waits on a commit (INV-8). A single background drainer task pulls
+events out of the queue and pushes them into the buffer, retrying transient
+SQLite failures (``aiosqlite.OperationalError``) with exponential backoff.
+Events that hit non-retriable errors or overflow the queue are handed to a
+dedicated dead-letter writer thread, which appends them to a JSONL file for
+manual replay and then releases their journal rows.
 
 Design rationale: before WP-B, a locked ``reconciliation.db`` surfaced as
 an MCP error on ``submit_task`` / ``set_task_status`` / etc., even after the
@@ -31,7 +34,7 @@ from collections import deque
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
 
@@ -46,9 +49,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_Outcome = TypeVar('_Outcome')
-
-
 def _dead_letter_record(
     event: ReconciliationEvent, *, reason: str, attempts: int,
 ) -> dict[str, Any]:
@@ -60,21 +60,15 @@ def _dead_letter_record(
     }
 
 
-def _release_row_once_written(
-    loop: asyncio.AbstractEventLoop,
-    journal: EventJournal,
-    event_id: str,
-    ok: bool,
-) -> None:
+def _release_row_once_written(journal: EventJournal, event_id: str, ok: bool) -> None:
     """``on_settled`` hook of a journaled event's dead-letter write.
 
-    Runs before the write's future resolves: on the writer thread, or inline
-    when the hand-off itself failed. The journal's connection is
-    loop-thread-only, so the release is marshalled onto the loop, where it
-    runs ahead of every waiter that resumes through
-    :func:`_await_after_queued_loop_callbacks`. A failed write, or a loop that
-    has already closed, keeps the row for :meth:`EventQueue.recover` to
-    redeliver.
+    Runs before the write's future resolves: on the dead-letter writer thread,
+    or inline when the hand-off itself failed. A written record's journal row
+    is deleted here, blocking that thread until the journal's writer commits,
+    so the row is already gone when the future resolves. A failed write, or a
+    journal that has already closed, keeps the row for
+    :meth:`EventQueue.recover` to redeliver.
     """
     if not ok:
         logger.warning(
@@ -84,56 +78,13 @@ def _release_row_once_written(
         )
         return
     try:
-        loop.call_soon_threadsafe(_release_journal_row, journal, event_id)
-    except RuntimeError as exc:
-        logger.warning(
-            'EventQueue: event loop closed before the journal row of '
-            'dead-lettered event=%s could be released; recover() will '
-            'redeliver it: %s',
-            event_id, exc,
-        )
-
-
-def _release_journal_row(journal: EventJournal, event_id: str) -> None:
-    """Loop callback: the event's dead-letter record is on disk, so drop its journal row."""
-    try:
-        journal.mark_processed(event_id)
+        journal.mark_processed_blocking(event_id)
     except Exception as exc:
         logger.warning(
             'EventQueue: could not release the journal row of dead-lettered '
-            'event=%s: %s',
+            'event=%s; recover() will redeliver it: %s',
             event_id, exc,
         )
-
-
-async def _await_after_queued_loop_callbacks(future: Future[_Outcome]) -> _Outcome:
-    """Await a writer-thread future, resuming only after every loop callback queued before it resolved.
-
-    ``asyncio.wrap_future`` gives no such order: from CPython 3.13.12 it
-    resolves an already-done future inline, without a pass through the loop.
-    """
-    loop = asyncio.get_running_loop()
-    resumed: asyncio.Future[_Outcome] = loop.create_future()
-
-    def _copy(done: Future[_Outcome]) -> None:
-        if resumed.cancelled():
-            return
-        if done.cancelled():
-            resumed.cancel()
-            return
-        exc = done.exception()
-        if exc is not None:
-            resumed.set_exception(exc)
-        else:
-            resumed.set_result(done.result())
-
-    def _hop(done: Future[_Outcome]) -> None:
-        # A closed loop has no awaiter left to resume.
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(_copy, done)
-
-    future.add_done_callback(_hop)
-    return await resumed
 
 
 def _iter_lines_reversed(
@@ -225,12 +176,10 @@ class EventQueue:
         self._dead_letter_writer = DeadLetterWriter(
             self._dead_letter_path, max_bytes=max_bytes, keep_rotations=keep_rotations,
         )
-        # Durable-at-enqueue write-ahead log. None (the default) keeps every
-        # existing journal_path-less caller/test byte-unchanged — critically the
-        # timing test test_enqueue_returns_immediately, which would regress if a
-        # synchronous FULL commit were added to enqueue unconditionally. main.py
-        # wires the real path (data_dir/'event_journal.db'); the None default is
-        # the off-switch.
+        # Durable-at-enqueue write-ahead log, written on its own thread. None
+        # (the default) is the off-switch: a journal-less enqueue adds no
+        # durable write, which test_enqueue_returns_immediately pins. main.py
+        # wires the real path (data_dir/'event_journal.db').
         self._journal = EventJournal(journal_path) if journal_path is not None else None
         self._queue: asyncio.Queue[ReconciliationEvent] = asyncio.Queue(maxsize=maxsize)
         self._retry_initial = retry_initial_seconds
@@ -291,12 +240,13 @@ class EventQueue:
         exists). Redelivery is at-least-once, so the drainer may re-push an
         already-committed event; ``EventBuffer.push`` is idempotent (INSERT OR
         IGNORE) so that is a harmless no-op. On overflow the event is
-        dead-lettered (``recover_overflow``) and its journal row released once
-        the record is written. Returns the number of events recovered.
+        dead-lettered (``recover_overflow``); the hand-off returns once the
+        record is written and its journal row released. Returns the number of
+        events recovered.
         """
         if self._journal is None:
             return 0
-        events = self._journal.load_unprocessed()
+        events = await self._journal.load_unprocessed()
         recovered = 0
         for event in events:
             try:
@@ -304,7 +254,7 @@ class EventQueue:
                 recovered += 1
             except asyncio.QueueFull:
                 self._overflow_drops += 1
-                await _await_after_queued_loop_callbacks(self._hand_off_to_dead_letter(
+                await asyncio.wrap_future(self._hand_off_to_dead_letter(
                     event, reason='recover_overflow', attempts=0,
                 ))
         if recovered:
@@ -332,10 +282,11 @@ class EventQueue:
         # Close the durable journal last: every surviving in-flight event has
         # now been either committed to the buffer (drainer marked it processed)
         # or handed to the dead-letter writer, and the flush waits until each
-        # written record's journal-row release has run.
+        # written record's journal row is released. Closing joins the journal's
+        # writer thread, so it runs off the loop.
         await self.flush_dead_letters()
         if self._journal is not None:
-            self._journal.close()
+            await asyncio.to_thread(self._journal.close)
 
     async def _stop_drainer(self, drainer: asyncio.Task) -> None:
         """Give ``drainer`` the bounded flush window, cancel it, and dead-letter the residue."""
@@ -394,10 +345,11 @@ class EventQueue:
     async def flush_dead_letters(self) -> None:
         """Return once every dead-letter record handed off before the call is written or has failed.
 
-        By then each written record's journal-row release has run on the
-        loop, which is why :meth:`close` calls it before closing the journal.
+        By then each written record's journal row has been released on the
+        dead-letter writer thread, which is why :meth:`close` calls it before
+        closing the journal.
         """
-        await _await_after_queued_loop_callbacks(self._dead_letter_writer.flushed())
+        await asyncio.wrap_future(self._dead_letter_writer.flushed())
 
     # ── enqueue (awaited, event-loop thread only) ──────────────────────
 
@@ -420,12 +372,12 @@ class EventQueue:
                 _dead_letter_record(event, reason='post_close', attempts=0),
             )
             return False
-        # Durable-at-enqueue: persist the event synchronously BEFORE the
-        # in-memory put, so a hard kill between here and the drainer's commit
-        # cannot silently drop it. The in-memory queue is a dispatch cache over
-        # this durable row; startup recover() re-enqueues survivors.
+        # Durable-at-enqueue: commit the event BEFORE the in-memory put, so a
+        # hard kill between here and the drainer's commit cannot silently drop
+        # it. The in-memory queue is a dispatch cache over this durable row;
+        # startup recover() re-enqueues survivors.
         if self._journal is not None:
-            self._journal.append(event)
+            await self._journal.append(event)
         try:
             self._queue.put_nowait(event)
             return True
@@ -513,7 +465,7 @@ class EventQueue:
                 # the row for recover() to redeliver, and EventBuffer.push is
                 # idempotent (INSERT OR IGNORE) so the redelivery is a no-op.
                 if self._journal is not None:
-                    self._journal.mark_processed(event.id)
+                    await self._journal.mark_processed(event.id)
                 self._last_commit_ts = time.time()
                 self._events_committed += 1
                 if self._retry_in_flight > 0 and attempts > 1:
@@ -547,7 +499,7 @@ class EventQueue:
                     'EventQueue.drain: non-retriable error for event=%s: %s',
                     event.id, exc, exc_info=True,
                 )
-                await _await_after_queued_loop_callbacks(self._hand_off_to_dead_letter(
+                await asyncio.wrap_future(self._hand_off_to_dead_letter(
                     event, reason='non_retriable', attempts=attempts,
                 ))
                 if self._retry_in_flight > 0 and attempts > 1:
@@ -568,21 +520,16 @@ class EventQueue:
     ) -> Future[bool]:
         """Hand a journaled event to the dead-letter writer.
 
-        Its journal row is released on the running loop only once the record
-        is on disk, so a kill -9 while the append is pending leaves the event
-        in the journal rather than in neither store. The returned future
-        resolves ``True`` once the record is written, ``False`` if it failed;
-        a coroutine awaiting it through :func:`_await_after_queued_loop_callbacks`
-        resumes only after that release has run, because the release is the
-        write's ``on_settled`` hook, queued on the loop before the future
-        resolves.
+        Its journal row is released on the dead-letter writer thread only once
+        the record is on disk, so a kill -9 while the append is pending leaves
+        the event in the journal rather than in neither store. The returned
+        future resolves ``True`` once the record is written and its row
+        released, ``False`` if the write failed; the release is the write's
+        ``on_settled`` hook, which runs before the future resolves.
         """
         release_row = None
         if self._journal is not None:
-            release_row = functools.partial(
-                _release_row_once_written,
-                asyncio.get_running_loop(), self._journal, event.id,
-            )
+            release_row = functools.partial(_release_row_once_written, self._journal, event.id)
         return self._dead_letter_writer.append(
             _dead_letter_record(event, reason=reason, attempts=attempts),
             on_settled=release_row,

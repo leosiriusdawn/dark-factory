@@ -156,7 +156,7 @@ async def test_every_journal_operation_runs_on_its_writer_thread(tmp_path, caplo
         )
     loop_thread = threading.current_thread().name
     for record in records:
-        assert record.threadName.startswith(WRITER_THREAD_PREFIX), record.threadName
+        assert (record.threadName or '').startswith(WRITER_THREAD_PREFIX), record.threadName
         assert record.threadName != loop_thread
         assert record.threadName in record.getMessage()
 

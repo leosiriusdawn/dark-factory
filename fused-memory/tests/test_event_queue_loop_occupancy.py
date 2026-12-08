@@ -122,7 +122,7 @@ async def test_no_journal_operation_runs_on_the_loop_thread(tmp_path, caplog):
     for path, (operation, records) in by_path.items():
         messages = [(r.threadName, r.getMessage()) for r in records]
         assert any(operation in r.getMessage().split() for r in records), (path, messages)
-        assert all(r.threadName.startswith(WRITER_THREAD_PREFIX) for r in records), (
+        assert all((r.threadName or '').startswith(WRITER_THREAD_PREFIX) for r in records), (
             path, messages,
         )
         assert all(r.threadName != loop_thread for r in records), (path, messages)
