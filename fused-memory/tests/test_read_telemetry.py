@@ -19,9 +19,12 @@ from fused_memory.services.read_telemetry import (
     SEARCH_TELEMETRY_MAX_RESULTS,
     SEARCH_TELEMETRY_SCHEMA_VERSION,
     SEARCH_TELEMETRY_SIZE_UNIT,
+    TASK_SEARCH_TELEMETRY_SCHEMA_VERSION,
     fallback_search_summary,
     summarize_search_query,
     summarize_search_results,
+    summarize_task_search,
+    task_search_params,
 )
 
 
@@ -445,3 +448,103 @@ class TestQueryBound:
             f'tail, it does not reinstate the retired query[:200]. RED: got '
             f'{SEARCH_TELEMETRY_MAX_QUERY_CHARS!r}.'
         )
+
+
+# ── The task-search row (plans/fused-recall-relations-and-routes-prd.md C4) ──
+
+
+def _task_params(**overrides):
+    arguments = {
+        'query': None, 'similar_to': None, 'limit': 10, 'score_threshold': 0.3,
+        'caller_agent_id': None, 'caller_task_id': None,
+    }
+    return task_search_params(**(arguments | overrides))
+
+
+class TestTaskSearchParams:
+    def test_a_query_search_records_its_bounded_query(self):
+        params = _task_params(query='parser bug', limit=5, score_threshold=0.6)
+
+        assert params == {
+            'mode': 'query', 'query': 'parser bug', 'query_truncated': False,
+            'limit': 5, 'score_threshold': 0.6,
+        }
+
+    def test_a_long_query_is_bounded_and_says_so(self):
+        params = _task_params(query='x' * (SEARCH_TELEMETRY_MAX_QUERY_CHARS + 10))
+
+        assert len(params['query']) == SEARCH_TELEMETRY_MAX_QUERY_CHARS
+        assert params['query_truncated'] is True
+
+    def test_a_similar_to_search_records_the_task_id_as_text(self):
+        params = _task_params(similar_to=42)
+
+        assert params == {'mode': 'similar_to', 'similar_to': '42', 'limit': 10, 'score_threshold': 0.3}
+
+    def test_caller_ids_appear_only_when_supplied(self):
+        attributed = _task_params(query='q', caller_agent_id='claude-task-9-architect', caller_task_id='9')
+        agent_only = _task_params(query='q', caller_agent_id='orchestrator-chronic-flake')
+
+        assert (attributed['caller_agent_id'], attributed['caller_task_id']) == ('claude-task-9-architect', '9')
+        assert agent_only['caller_agent_id'] == 'orchestrator-chronic-flake'
+        assert 'caller_task_id' not in agent_only
+        assert not {'caller_agent_id', 'caller_task_id'} & set(_task_params(query='q'))
+
+
+def _hit(task_id: str, score: float = 0.8, status: str | None = 'pending') -> dict:
+    return {'task_id': task_id, 'title': 'T', 'description': 'D', 'score': score, 'status': status}
+
+
+class TestSummarizeTaskSearch:
+    def test_a_successful_reply_logs_each_hit_by_id_score_and_status(self):
+        summary = summarize_task_search({'results': [_hit('1', 0.9, 'done'), _hit('2', 0.4)]})
+
+        assert summary == {
+            'schema_version': TASK_SEARCH_TELEMETRY_SCHEMA_VERSION,
+            'count': 2,
+            'results': [
+                {'task_id': '1', 'score': 0.9, 'status': 'done'},
+                {'task_id': '2', 'score': 0.4, 'status': 'pending'},
+            ],
+            'results_logged': 2,
+            'results_truncated': False,
+            'error_type': None,
+            'degraded': False,
+        }
+
+    def test_the_hit_list_is_capped_and_the_cap_disclosed(self):
+        hits = [_hit(str(n)) for n in range(SEARCH_TELEMETRY_MAX_RESULTS + 5)]
+
+        summary = summarize_task_search({'results': hits})
+
+        assert summary['count'] == SEARCH_TELEMETRY_MAX_RESULTS + 5
+        assert len(summary['results']) == summary['results_logged'] == SEARCH_TELEMETRY_MAX_RESULTS
+        assert summary['results_truncated'] is True
+
+    def test_an_error_reply_copies_its_error_type(self):
+        for error_type in ('NoStoredVector', 'ValidationError'):
+            summary = summarize_task_search({'error': 'e', 'error_type': error_type})
+
+            assert summary['error_type'] == error_type
+            assert summary['count'] == 0
+            assert summary['degraded'] is False
+
+    def test_a_degraded_reply_is_marked_degraded(self):
+        summary = summarize_task_search({
+            'results': [], 'degraded': True, 'error': 'e', 'error_type': 'RateLimitError',
+            'billing_exhausted': 'api_key_credits',
+        })
+
+        assert (summary['degraded'], summary['error_type'], summary['count']) == (True, 'RateLimitError', 0)
+
+    def test_a_malformed_reply_still_summarises(self):
+        assert summarize_task_search({})['count'] == 0
+        assert summarize_task_search({'results': 'not a list'})['count'] == 0
+
+    def test_a_hit_that_is_no_dict_is_skipped_and_the_skip_disclosed(self):
+        summary = summarize_task_search({'results': [_hit('1'), 'junk', _hit('2')]})
+
+        assert summary['count'] == 3
+        assert summary['results_logged'] == 2
+        assert [hit['task_id'] for hit in summary['results']] == ['1', '2']
+        assert summary['results_truncated'] is False
