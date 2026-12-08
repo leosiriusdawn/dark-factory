@@ -24,10 +24,8 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     is_mixed_temporal_framing,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
-from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
-    TaskKnowledgeSync,
-)
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import (
     make_memory_service,

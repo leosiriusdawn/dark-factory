@@ -31,11 +31,9 @@ from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
-    TaskKnowledgeSync,
-)
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
 pytestmark = pytest.mark.medium
 

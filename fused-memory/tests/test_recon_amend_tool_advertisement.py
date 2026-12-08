@@ -204,7 +204,7 @@ class TestDisallowListForAmendAndEpisodeTools:
         from test_stages import _mock_stage_deps
 
         from fused_memory.models.reconciliation import StageId
-        from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+        from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 
         stage = IntegrityCheck(StageId.integrity_check, **_mock_stage_deps())
         disallowed_tools = stage.get_disallowed_tools()

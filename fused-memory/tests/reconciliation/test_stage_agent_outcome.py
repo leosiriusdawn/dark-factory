@@ -29,7 +29,7 @@ from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.sandbox_guard import RemediationSandboxUnavailable
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.summary_pool import write_cycle_summary
 from fused_memory.services.memory_service import MemoryService
 from reconciliation.stubbed_stage_cli import (

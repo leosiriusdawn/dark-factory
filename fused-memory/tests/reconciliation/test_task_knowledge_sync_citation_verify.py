@@ -36,10 +36,8 @@ from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import StageResult
-from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
-    TaskKnowledgeSync,
-)
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
 pytestmark = pytest.mark.medium
 
@@ -114,9 +112,6 @@ async def _run_stage2(deps: dict, flagged: list[dict[str, Any]]):
             new=AsyncMock(return_value=_stage_result(flagged)),
         ),
         patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-        patch.object(
-            stage, '_maybe_queue_briefing_refresh_tasks', new=AsyncMock(return_value=None)
-        ),
         patch.object(stage, '_apply_post_flight_guards', new=AsyncMock(return_value=None)),
         patch.object(
             stage, '_run_entity_standing_decision_growth_sweep', new=AsyncMock(return_value=None)
@@ -153,14 +148,14 @@ async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]):
         ),
         patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
         patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync'
+            'fused_memory.reconciliation.stages.integrity_check'
             '.filter_false_phantom_task_creation_flags',
             new=AsyncMock(side_effect=lambda *, taskmaster, known_projects, flags: flags),
         ),
     ]
     stack += [
         patch(
-            f'fused_memory.reconciliation.stages.task_knowledge_sync.{name}',
+            f'fused_memory.reconciliation.stages.integrity_check.{name}',
             side_effect=lambda items, **_kw: items,
         )
         for name in _STAGE3_FINDING_FILTERS
@@ -371,9 +366,6 @@ async def _run_stage2_with_rrs(deps: dict, state, cited: tuple[str, ...]):
             new=AsyncMock(side_effect=_fake_cli),
         ),
         patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-        patch.object(
-            stage, '_maybe_queue_briefing_refresh_tasks', new=AsyncMock(return_value=None)
-        ),
         patch.object(stage, '_apply_post_flight_guards', new=AsyncMock(return_value=None)),
         patch.object(
             stage, '_run_entity_standing_decision_growth_sweep', new=AsyncMock(return_value=None)

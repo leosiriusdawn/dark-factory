@@ -105,12 +105,12 @@ from fused_memory.reconciliation.sqlite_failures import (
     sqlite_classification,
     sqlite_log_fields,
 )
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import (
     MemoryConsolidator,
     write_stage1_cycle_summary,
 )
 from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
     TaskKnowledgeSync,
     write_stage2_cycle_summary,
 )

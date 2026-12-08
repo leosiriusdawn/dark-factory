@@ -78,6 +78,11 @@ from fused_memory.reconciliation.consolidation_auto_executor import (
 )
 from fused_memory.reconciliation.consolidation_auto_switches import AutoMode
 from fused_memory.reconciliation.live_workflow_section import NO_PER_TASK_SIGNAL_TOKEN
+from fused_memory.reconciliation.policies.briefing_refresh import (
+    queue_briefing_refresh_tasks,
+    run_briefing_known_gaps_script,
+    run_briefing_refresh,
+)
 from fused_memory.reconciliation.preservation_specimen_guard import (
     CANDIDATE_TASK_IDS_STAT,
     PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
@@ -93,26 +98,26 @@ from fused_memory.reconciliation.prompts import (
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
+from fused_memory.reconciliation.stage_report_format import (
+    FLAGGED_ITEMS_CHAR_BUDGET,
+    format_flagged_items,
+)
 from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import (
     _FLAG_FOR_STAGE2_GC_SWEEP_SOURCE,
     _FLAG_FOR_STAGE2_MEM0_MAX_AGE_DAYS,
     _FLAG_FOR_STAGE2_TASKLESS_MAX_AGE_DAYS,
-    _FLAGGED_ITEMS_CHAR_BUDGET,
     STAGE1_FLAG_MARKER_MEM0_MAX_AGE_DAYS,
-    IntegrityCheck,
     TaskKnowledgeSync,
-    _format_flagged,
     _git_show_name_only,
     _needs_hint_attention,
     _render_done_provenance_section,
-    _run_briefing_known_gaps_script,
     _select_proactive_sample,
     _suppress_same_run_human_operator_dups,
     _sweep_stale_mem0_flag_for_stage2_markers,
     _sweep_stale_mem0_flag_markers,
-    queue_briefing_refresh_tasks,
     retire_flag_markers_for_terminal_task,
     select_tasks_needing_hint_attention,
 )
@@ -158,6 +163,8 @@ def _scope(project_id: str, project_root: str) -> ProjectScope:
 
 
 _TKS_LOGGER = 'fused_memory.reconciliation.stages.task_knowledge_sync'
+_REPORT_FORMAT_LOGGER = 'fused_memory.reconciliation.stage_report_format'
+_BRIEFING_LOGGER = 'fused_memory.reconciliation.policies.briefing_refresh'
 
 
 class TestMockTypesConstant:
@@ -2058,7 +2065,7 @@ class TestDoneProvenanceSection:
         """Many tasks with long notes exceed a deliberately small section
         budget: rendering stops early, a truncation footer names the
         remaining count, and a structured WARNING is logged — mirroring
-        _format_flagged's char-budget pattern (TestFormatFlaggedCharBudget).
+        format_flagged_items's char-budget pattern (TestFormatFlaggedCharBudget).
 
         Guards the amendment that gives '### Done-task Provenance' a total
         char budget: before task 4702's argv fix, a done task citing a merge
@@ -4867,17 +4874,17 @@ class TestCliStageRunnerCapWaitSanityBound:
 
 
 # ---------------------------------------------------------------------------
-# _format_flagged: no-silent-truncation tests (step-1)
+# format_flagged_items: no-silent-truncation tests (step-1)
 # ---------------------------------------------------------------------------
 
 
 class TestFormatFlaggedNoSilentTruncation:
-    """_format_flagged renders all items — no silent [:50] truncation."""
+    """format_flagged_items renders all items — no silent [:50] truncation."""
 
     def test_all_100_items_present_in_text(self):
         """100 items must all appear in the rendered text — no [:50] cap."""
         items = [{'description': f'item-{i}', 'severity': 'minor'} for i in range(100)]
-        text = _format_flagged(items)
+        text = format_flagged_items(items)
         for i in range(100):
             assert f'item-{i}' in text, (
                 f'Expected item-{i} description in rendered text; got:\n{text[:500]}...'
@@ -4886,37 +4893,37 @@ class TestFormatFlaggedNoSilentTruncation:
     def test_no_truncation_footer_when_all_items_rendered(self):
         """When all 100 items render, there must be no '... and N more' footer line."""
         items = [{'description': f'item-{i}', 'severity': 'minor'} for i in range(100)]
-        text = _format_flagged(items)
+        text = format_flagged_items(items)
         assert '... and ' not in text, (
             f'Unexpected truncation footer found in rendered text; got:\n{text[:500]}...'
         )
 
     def test_empty_list_returns_no_flagged_items(self):
         """Empty list must return the sentinel string."""
-        text = _format_flagged([])
+        text = format_flagged_items([])
         assert text == 'No flagged items.'
 
 
 # ---------------------------------------------------------------------------
-# _format_flagged: char budget tests (step-3)
+# format_flagged_items: char budget tests (step-3)
 # ---------------------------------------------------------------------------
 
 
 class TestFormatFlaggedCharBudget:
-    """_format_flagged applies a char budget and emits a warning when truncating."""
+    """format_flagged_items applies a char budget and emits a warning when truncating."""
 
     def test_under_budget_no_warning(self, caplog):
         """10 small items stay well under the 40000-char budget — no warning."""
         items = [{'description': f'small-{i}', 'severity': 'minor'} for i in range(10)]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            _format_flagged(items)
+            format_flagged_items(items)
 
         assert not any(
             rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             for rec in caplog.records
         ), (
             'Expected no WARNING for 10 small items; '
@@ -4927,22 +4934,22 @@ class TestFormatFlaggedCharBudget:
         """200 items with ~300-byte descriptions exceed 40000 chars; text is capped."""
         # Each item produces ~320+ chars when JSON-serialised + '- ' prefix
         items = [{'description': 'x' * 300, 'index': i} for i in range(200)]
-        text = _format_flagged(items)
+        text = format_flagged_items(items)
         # Tight upper bound: running_chars ≤ budget + \n separator + footer line.
         # running_chars can be at most budget_chars when truncation fires.
         max_dropped = len(items)  # worst-case: only first item fully rendered
         max_footer = len(f'... and {max_dropped} more (truncated: char budget)')
-        tight_bound = _FLAGGED_ITEMS_CHAR_BUDGET + 1 + max_footer
+        tight_bound = FLAGGED_ITEMS_CHAR_BUDGET + 1 + max_footer
         assert len(text) <= tight_bound, (
             f'Expected text ≤ {tight_bound} chars '
-            f'(budget={_FLAGGED_ITEMS_CHAR_BUDGET} + 1 newline + footer={max_footer}) '
+            f'(budget={FLAGGED_ITEMS_CHAR_BUDGET} + 1 newline + footer={max_footer}) '
             f'but got {len(text)}'
         )
 
     def test_over_budget_has_footer(self):
         """Over-budget render must end with a truncation footer line."""
         items = [{'description': 'x' * 300, 'index': i} for i in range(200)]
-        text = _format_flagged(items)
+        text = format_flagged_items(items)
         assert '... and ' in text, (
             f'Expected truncation footer in text; last 200 chars: {text[-200:]!r}'
         )
@@ -4952,14 +4959,14 @@ class TestFormatFlaggedCharBudget:
         items = [{'description': 'x' * 300, 'index': i} for i in range(200)]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            _format_flagged(items)  # result not needed here; warning is what we check
+            format_flagged_items(items)  # result not needed here; warning is what we check
 
         warning_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
         ]
         assert len(warning_records) == 1, (
             f'Expected exactly 1 WARNING; got {len(warning_records)}: '
@@ -4981,8 +4988,8 @@ class TestFormatFlaggedCharBudget:
         )
         assert rendered > 0, f'rendered must be > 0, got {rendered}'
         assert dropped > 0, f'dropped must be > 0, got {dropped}'
-        assert budget_chars == _FLAGGED_ITEMS_CHAR_BUDGET, (
-            f'budget_chars must be {_FLAGGED_ITEMS_CHAR_BUDGET}, got {budget_chars}'
+        assert budget_chars == FLAGGED_ITEMS_CHAR_BUDGET, (
+            f'budget_chars must be {FLAGGED_ITEMS_CHAR_BUDGET}, got {budget_chars}'
         )
         # 200×~330-char items — none of them is the oversized-first-item case
         assert rec.first_item_fragmented is False, (
@@ -4992,12 +4999,12 @@ class TestFormatFlaggedCharBudget:
 
 
 # ---------------------------------------------------------------------------
-# _format_flagged: first-item-exceeds-budget edge case (amendment: suggestion 3)
+# format_flagged_items: first-item-exceeds-budget edge case (amendment: suggestion 3)
 # ---------------------------------------------------------------------------
 
 
 class TestFormatFlaggedFirstItemEdgeCase:
-    """_format_flagged always renders at least a truncated fragment of the first item."""
+    """format_flagged_items always renders at least a truncated fragment of the first item."""
 
     def test_single_oversized_item_renders_truncated_fragment(self, caplog):
         """A single item whose JSON exceeds the budget produces a truncated line, not a footer-only body."""
@@ -5005,9 +5012,9 @@ class TestFormatFlaggedFirstItemEdgeCase:
         items = [{'description': 'y' * 50_000, 'severity': 'critical'}]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            text = _format_flagged(items)
+            text = format_flagged_items(items)
 
         assert text.startswith('- ')
         assert_elided(text[len('- '):], json.dumps(items[0]))
@@ -5015,14 +5022,14 @@ class TestFormatFlaggedFirstItemEdgeCase:
         assert '... and ' not in text, (
             f'Unexpected "... and N more" footer for single-item list; text: {text[:200]!r}'
         )
-        assert len(text) <= _FLAGGED_ITEMS_CHAR_BUDGET, (
-            f'Text too long: {len(text)} chars; expected ≤ {_FLAGGED_ITEMS_CHAR_BUDGET}'
+        assert len(text) <= FLAGGED_ITEMS_CHAR_BUDGET, (
+            f'Text too long: {len(text)} chars; expected ≤ {FLAGGED_ITEMS_CHAR_BUDGET}'
         )
         # A truncation warning must still be emitted
         warning_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
         ]
         assert len(warning_records) == 1, (
             f'Expected exactly 1 WARNING for oversized single item; got {len(warning_records)}'
@@ -5037,9 +5044,9 @@ class TestFormatFlaggedFirstItemEdgeCase:
         ]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            text = _format_flagged(items)
+            text = format_flagged_items(items)
 
         first_line = text.splitlines()[0]
         assert_elided(first_line[len('- '):], json.dumps(items[0]))
@@ -5055,14 +5062,14 @@ class TestFormatFlaggedFirstItemEdgeCase:
         items = [{'description': 'y' * 50_000, 'severity': 'critical'}]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            _format_flagged(items)
+            format_flagged_items(items)
 
         warning_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             and rec.message == 'reconciliation.flagged_items_truncated'
         ]
         assert len(warning_records) == 1, (
@@ -5090,9 +5097,9 @@ class TestFormatFlaggedFirstItemEdgeCase:
         ]
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
-            text = _format_flagged(items)
+            text = format_flagged_items(items)
 
         # Footer shows only completely_missing items (not the fragmented first item)
         assert '... and 1 more (truncated: char budget)' in text, (
@@ -5102,7 +5109,7 @@ class TestFormatFlaggedFirstItemEdgeCase:
         warning_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             and rec.message == 'reconciliation.flagged_items_truncated'
         ]
         assert len(warning_records) == 1
@@ -5119,7 +5126,7 @@ class TestFormatFlaggedFirstItemEdgeCase:
     def test_budget_too_small_for_the_marker_raises(self):
         """A budget that cannot hold the counted marker is refused, not rendered as a footer-only body."""
         with pytest.raises(ValueError, match='elision marker'):
-            _format_flagged([{'description': 'y' * 100}], budget_chars=10)
+            format_flagged_items([{'description': 'y' * 100}], budget_chars=10)
 
 
 # ---------------------------------------------------------------------------
@@ -5131,7 +5138,7 @@ def _make_stage1_report_with_n_large_items(n: int) -> StageReport:
     """Build a Stage 1 StageReport whose items_flagged list has *n* large dicts.
 
     Each item's 'description' is ~300 bytes so that 200 items exceed the
-    40000-char budget when rendered by _format_flagged.
+    40000-char budget when rendered by format_flagged_items.
     """
     now = datetime.now(tz=UTC)
     return StageReport(
@@ -5146,10 +5153,10 @@ def _make_stage1_report_with_n_large_items(n: int) -> StageReport:
 
 
 class TestStage2HandoffShortfallWarning:
-    """TaskKnowledgeSync.assemble_payload warns via _format_flagged when items are truncated.
+    """TaskKnowledgeSync.assemble_payload warns via format_flagged_items when items are truncated.
 
     After collapsing the two-warning design (suggestions 1+2), the single
-    ``reconciliation.flagged_items_truncated`` warning emitted by ``_format_flagged``
+    ``reconciliation.flagged_items_truncated`` warning emitted by ``format_flagged_items``
     carries ``run_stage='stage2'`` so ops can correlate the drop to Stage 2 without
     a separate stage-specific shortfall warning.
     """
@@ -5176,15 +5183,15 @@ class TestStage2HandoffShortfallWarning:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
             await stage.assemble_payload([], watermark, [stage1_report])
 
-        # The single collapsed warning comes from _format_flagged with run_stage='stage2'
+        # The single collapsed warning comes from format_flagged_items with run_stage='stage2'
         truncation_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             and 'reconciliation.flagged_items_truncated' in rec.getMessage()
             and getattr(rec, 'run_stage', None) == 'stage2'
         ]
@@ -5226,14 +5233,14 @@ class TestStage2HandoffShortfallWarning:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_REPORT_FORMAT_LOGGER,
         ):
             await stage.assemble_payload([], watermark, [stage1_report])
 
         truncation_records = [
             rec for rec in caplog.records
             if rec.levelno == logging.WARNING
-            and rec.name == _TKS_LOGGER
+            and rec.name == _REPORT_FORMAT_LOGGER
             and 'flagged_items_truncated' in rec.getMessage()
             and getattr(rec, 'run_stage', None) == 'stage2'
         ]
@@ -5244,7 +5251,8 @@ class TestStage2HandoffShortfallWarning:
 
 
 class TestBriefingKnownGapsRefresh:
-    """Tests for _run_briefing_known_gaps_script and queue_briefing_refresh_tasks helpers."""
+    """Tests for policies/briefing_refresh.py: the known-gaps script runner,
+    queue_briefing_refresh_tasks and the run_briefing_refresh hook."""
 
     @pytest.fixture
     def mock_deps(self, tmp_path):
@@ -5262,7 +5270,7 @@ class TestBriefingKnownGapsRefresh:
         return Watermark(project_id='reify')
 
     # ------------------------------------------------------------------ #
-    # _run_briefing_known_gaps_script                                       #
+    # run_briefing_known_gaps_script                                        #
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
@@ -5270,7 +5278,7 @@ class TestBriefingKnownGapsRefresh:
         """No scripts/refresh_briefing_known_gaps.py → returns None without subprocess."""
         # tmp_path has neither the script nor the briefing file
         with patch('asyncio.create_subprocess_exec') as mock_subproc:
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         mock_subproc.assert_not_called()
@@ -5285,7 +5293,7 @@ class TestBriefingKnownGapsRefresh:
         # review/briefing.yaml intentionally absent
 
         with patch('asyncio.create_subprocess_exec') as mock_subproc:
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         mock_subproc.assert_not_called()
@@ -5311,7 +5319,7 @@ class TestBriefingKnownGapsRefresh:
         mock_proc.communicate = AsyncMock(return_value=(stdout_bytes, b''))
 
         with patch('asyncio.create_subprocess_exec', return_value=mock_proc) as mock_exec:
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result == mismatch_data
 
@@ -5346,15 +5354,15 @@ class TestBriefingKnownGapsRefresh:
 
         with patch('asyncio.create_subprocess_exec', return_value=mock_proc), caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         # The warning must use the canonical message key and carry the exit code in extra.
@@ -5458,52 +5466,33 @@ class TestBriefingKnownGapsRefresh:
         assert '1751' not in result['skipped']
 
     # ------------------------------------------------------------------ #
-    # TaskKnowledgeSync.run() integration                                   #
+    # run_briefing_refresh — the Stage-2-head hook                         #
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
-    async def test_run_invokes_briefing_refresh_hook_before_super_run(self, mock_deps, tmp_path):
-        """run() calls _maybe_queue_briefing_refresh_tasks then super().run()."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, str(tmp_path))
-
+    async def test_refresh_queues_one_task_per_gap_source_mismatch(self, tmp_path):
+        """Each mismatch the gap source reports becomes one canonical refresh task."""
         mismatch = {'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        mock_deps['taskmaster'].add_task.return_value = {'id': '9001', 'message': 'created'}
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        taskmaster.add_task.return_value = {'id': '9001', 'message': 'created'}
+        gap_source = AsyncMock(return_value=[mismatch])
 
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync._run_briefing_known_gaps_script',
-                new=AsyncMock(return_value=[mismatch]),
-            ),
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                new=AsyncMock(return_value=StageResult(
-                    success=True, report={'summary': 'ok'},
-                )),
-            ),
-        ):
-            report = await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='test-run-1086',
-            )
+        await run_briefing_refresh(
+            taskmaster,
+            _scope('reify', str(tmp_path)),
+            filtered_task_tree=None,
+            run_id='test-run-1086',
+            briefing_gap_source=gap_source,
+        )
 
-        # The hook should have called add_task once
-        mock_deps['taskmaster'].add_task.assert_called_once()
-        call_kwargs = mock_deps['taskmaster'].add_task.call_args[1]
+        gap_source.assert_awaited_once_with(ProjectRoot(str(tmp_path)))
+        taskmaster.add_task.assert_called_once()
+        call_kwargs = taskmaster.add_task.call_args[1]
         assert call_kwargs['title'] == 'Refresh briefing: remove task 1751 from known_gaps'
 
-        # And the run should have completed with a StageReport
-        assert report is not None
-
     @pytest.mark.asyncio
-    async def test_run_success_log_uses_non_reserved_logrecord_keys(
-        self, mock_deps, tmp_path, caplog,
-    ):
+    async def test_success_log_uses_non_reserved_logrecord_keys(self, tmp_path, caplog):
         """Success-path INFO log must not collide with reserved LogRecord attrs.
 
         Regression: 'created' is a reserved LogRecord attribute (timestamp);
@@ -5514,42 +5503,23 @@ class TestBriefingKnownGapsRefresh:
         that the success path emits the INFO record cleanly and that no
         'briefing_refresh_hook_failed' WARNING is produced.
         """
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, str(tmp_path))
-
         mismatch = {'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        mock_deps['taskmaster'].add_task.return_value = {'id': '9001', 'message': 'created'}
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        taskmaster.add_task.return_value = {'id': '9001', 'message': 'created'}
 
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync._run_briefing_known_gaps_script',
-                new=AsyncMock(return_value=[mismatch]),
-            ),
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                new=AsyncMock(return_value=StageResult(
-                    success=True, report={'summary': 'ok'},
-                )),
-            ),
-            caplog.at_level(
-                logging.INFO,
-                logger=_TKS_LOGGER,
-            ),
-        ):
-            await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
+        with caplog.at_level(logging.INFO, logger=_BRIEFING_LOGGER):
+            await run_briefing_refresh(
+                taskmaster,
+                _scope('reify', str(tmp_path)),
+                filtered_task_tree=None,
                 run_id='test-run-1086-log',
+                briefing_gap_source=AsyncMock(return_value=[mismatch]),
             )
 
-        target_logger = 'fused_memory.reconciliation.stages.task_knowledge_sync'
         info_records = [
             r for r in caplog.records
-            if r.name == target_logger
+            if r.name == _BRIEFING_LOGGER
             and r.levelno == logging.INFO
             and 'briefing_refresh_tasks_queued' in r.getMessage()
         ]
@@ -5564,7 +5534,7 @@ class TestBriefingKnownGapsRefresh:
         # And no false-positive failure WARNING should have fired.
         failure_warnings = [
             r for r in caplog.records
-            if r.name == target_logger
+            if r.name == _BRIEFING_LOGGER
             and r.levelno == logging.WARNING
             and 'briefing_refresh_hook_failed' in r.getMessage()
         ]
@@ -5573,54 +5543,72 @@ class TestBriefingKnownGapsRefresh:
         )
 
     @pytest.mark.asyncio
-    async def test_run_dedupes_when_invoked_twice_with_same_mismatch(self, mock_deps, tmp_path):
-        """Calling run() twice: second call skips add_task because first created pending task."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, str(tmp_path))
-
+    async def test_second_refresh_skips_a_gap_already_pending(self, tmp_path):
+        """Refreshing twice: the second call files nothing once the first task is pending."""
         mismatch = {'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}
         canonical_title = 'Refresh briefing: remove task 1751 from known_gaps'
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks.return_value = {'tasks': []}
+        taskmaster.add_task.return_value = {'id': '9001', 'message': 'created'}
+        scope = _scope('reify', str(tmp_path))
+        gap_source = AsyncMock(return_value=[mismatch])
 
-        # First call: no existing tasks
-        mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
-        mock_deps['taskmaster'].add_task.return_value = {'id': '9001', 'message': 'created'}
+        await run_briefing_refresh(
+            taskmaster, scope, filtered_task_tree=None, run_id='test-run-1',
+            briefing_gap_source=gap_source,
+        )
+        taskmaster.add_task.assert_called_once()
 
-        fake_cli_result = StageResult(success=True, report={'summary': 'ok'})
+        taskmaster.get_tasks.return_value = {
+            'tasks': [{'id': '9001', 'status': 'pending', 'title': canonical_title}]
+        }
+        taskmaster.add_task.reset_mock()
 
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync._run_briefing_known_gaps_script',
-                new=AsyncMock(return_value=[mismatch]),
-            ),
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                new=AsyncMock(return_value=fake_cli_result),
-            ),
-        ):
-            await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='test-run-1',
-            )
+        await run_briefing_refresh(
+            taskmaster, scope, filtered_task_tree=None, run_id='test-run-2',
+            briefing_gap_source=gap_source,
+        )
 
-            # Now update get_tasks to include the just-created task as pending
-            mock_deps['taskmaster'].get_tasks.return_value = {
-                'tasks': [{'id': '9001', 'status': 'pending', 'title': canonical_title}]
-            }
-            mock_deps['taskmaster'].add_task.reset_mock()
+        taskmaster.add_task.assert_not_called()
 
-            await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
-                run_id='test-run-2',
-            )
+    @pytest.mark.asyncio
+    async def test_a_project_off_the_allowlist_never_awaits_the_gap_source(self, tmp_path):
+        """The hook is reify-only: any other project returns before the gap source runs."""
+        gap_source = AsyncMock(return_value=[])
 
-        # Second invocation must not call add_task again
-        mock_deps['taskmaster'].add_task.assert_not_called()
+        await run_briefing_refresh(
+            AsyncMock(),
+            _scope('dark_factory', str(tmp_path)),
+            filtered_task_tree=None,
+            run_id='test-run-off-allowlist',
+            briefing_gap_source=gap_source,
+        )
+
+        gap_source.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_fetched_injected_tree_dedups_without_a_get_tasks_round_trip(self, tmp_path):
+        """A fetched injected tree is the dedup source: its pending task suppresses the filing."""
+        mismatch = {'task_id': '1751', 'title': 'Foo', 'subproject': 'bar', 'what': 'gap'}
+        taskmaster = AsyncMock()
+        fetched_tree = filter_task_tree({
+            'tasks': [{
+                'id': 9001,
+                'status': 'pending',
+                'title': 'Refresh briefing: remove task 1751 from known_gaps',
+            }],
+        })
+
+        await run_briefing_refresh(
+            taskmaster,
+            _scope('reify', str(tmp_path)),
+            filtered_task_tree=fetched_tree,
+            run_id='test-run-fetched-tree',
+            briefing_gap_source=AsyncMock(return_value=[mismatch]),
+        )
+
+        taskmaster.get_tasks.assert_not_awaited()
+        taskmaster.add_task.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_an_unavailable_injected_tree_does_not_suppress_the_dedup_fetch(
@@ -5658,7 +5646,7 @@ class TestBriefingKnownGapsRefresh:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=StageResult(success=True, report={'summary': 'ok'})),
             ),
-            caplog.at_level(logging.INFO, logger=_TKS_LOGGER),
+            caplog.at_level(logging.INFO, logger=_BRIEFING_LOGGER),
         ):
             await stage.run(
                 events=[],
@@ -5669,54 +5657,33 @@ class TestBriefingKnownGapsRefresh:
 
         queued_records = [
             r for r in caplog.records
-            if r.name == _TKS_LOGGER and r.getMessage() == 'briefing_refresh_tasks_queued'
+            if r.name == _BRIEFING_LOGGER and r.getMessage() == 'briefing_refresh_tasks_queued'
         ]
         assert [getattr(r, 'skipped_ids', None) for r in queued_records] == [['1751']]
         mock_deps['taskmaster'].add_task.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_run_swallows_helper_failure(self, mock_deps, tmp_path, caplog):
-        """If _run_briefing_known_gaps_script raises, run() still completes and logs WARNING."""
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.scope = _scope('reify', stage.scope.project_root)
-        stage.scope = _scope(stage.scope.project_id, str(tmp_path))
-
-        fake_cli_result = StageResult(success=True, report={'summary': 'ok'})
-
-        with (
-            patch(
-                'fused_memory.reconciliation.stages.task_knowledge_sync._run_briefing_known_gaps_script',
-                new=AsyncMock(side_effect=RuntimeError('boom')),
-            ),
-            patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-            patch(
-                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-                new=AsyncMock(return_value=fake_cli_result),
-            ),
-            caplog.at_level(
-                logging.WARNING,
-                logger=_TKS_LOGGER,
-            ),
-        ):
-            report = await stage.run(
-                events=[],
-                watermark=Watermark(project_id='reify'),
-                prior_reports=[],
+    async def test_a_raising_gap_source_is_logged_not_raised(self, tmp_path, caplog):
+        """A gap source that raises leaves the hook returning normally, with one WARNING."""
+        with caplog.at_level(logging.WARNING, logger=_BRIEFING_LOGGER):
+            await run_briefing_refresh(
+                AsyncMock(),
+                _scope('reify', str(tmp_path)),
+                filtered_task_tree=None,
                 run_id='test-run-swallow',
+                briefing_gap_source=AsyncMock(side_effect=RuntimeError('boom')),
             )
-
-        assert report is not None
 
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
             and 'briefing_refresh_hook_failed' in r.getMessage()
         ]
         assert len(warning_records) == 1
 
     # ------------------------------------------------------------------ #
-    # _run_briefing_known_gaps_script — timeout path                        #
+    # run_briefing_known_gaps_script — timeout path                         #
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
@@ -5734,29 +5701,29 @@ class TestBriefingKnownGapsRefresh:
         mock_proc.communicate = AsyncMock(return_value=(b'', b''))
 
         with patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync.asyncio.create_subprocess_exec',
+            'asyncio.create_subprocess_exec',
             return_value=mock_proc,
         ), patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync.asyncio.wait_for',
+            'asyncio.wait_for',
             side_effect=TimeoutError,
         ), caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         mock_proc.kill.assert_called_once()
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         assert 'briefing_known_gaps_script_timeout' in warning_records[0].getMessage()
 
     # ------------------------------------------------------------------ #
-    # _run_briefing_known_gaps_script — bad JSON path                       #
+    # run_briefing_known_gaps_script — bad JSON path                        #
     # ------------------------------------------------------------------ #
 
     @pytest.mark.asyncio
@@ -5774,19 +5741,19 @@ class TestBriefingKnownGapsRefresh:
         mock_proc.communicate = AsyncMock(return_value=(b'not valid json {', b''))
 
         with patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync.asyncio.create_subprocess_exec',
+            'asyncio.create_subprocess_exec',
             return_value=mock_proc,
         ), caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
-            result = await _run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
+            result = await run_briefing_known_gaps_script(ProjectRoot(str(tmp_path)))
 
         assert result is None
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         assert 'briefing_known_gaps_script_bad_json' in warning_records[0].getMessage()
@@ -5808,7 +5775,7 @@ class TestBriefingKnownGapsRefresh:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
             result = await queue_briefing_refresh_tasks(taskmaster, ProjectRoot('/tmp/p'), mismatches)
 
@@ -5818,7 +5785,7 @@ class TestBriefingKnownGapsRefresh:
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         assert 'briefing_refresh_add_task_failed' in warning_records[0].getMessage()
@@ -5852,7 +5819,7 @@ class TestBriefingKnownGapsRefresh:
 
         with caplog.at_level(
             logging.INFO,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
             result = await queue_briefing_refresh_tasks(taskmaster, ProjectRoot('/tmp/p'), mismatches)
 
@@ -5866,7 +5833,7 @@ class TestBriefingKnownGapsRefresh:
 
         our_records = [
             r for r in caplog.records
-            if r.name == _TKS_LOGGER
+            if r.name == _BRIEFING_LOGGER
         ]
         failed_warnings = [
             r for r in our_records
@@ -5927,7 +5894,7 @@ class TestBriefingKnownGapsRefresh:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
             result = await queue_briefing_refresh_tasks(taskmaster, ProjectRoot('/tmp/p'), mismatches)
 
@@ -5941,7 +5908,7 @@ class TestBriefingKnownGapsRefresh:
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == _TKS_LOGGER
+            and r.name == _BRIEFING_LOGGER
         ]
         assert len(warning_records) == 1
         assert 'briefing_refresh_add_task_unexpected_shape' in warning_records[0].getMessage()
@@ -5976,7 +5943,7 @@ class TestBriefingKnownGapsRefresh:
 
         with caplog.at_level(
             logging.WARNING,
-            logger=_TKS_LOGGER,
+            logger=_BRIEFING_LOGGER,
         ):
             result = await queue_briefing_refresh_tasks(taskmaster, ProjectRoot('/tmp/p'), mismatches)
 
@@ -14894,32 +14861,29 @@ class TestRenderLiveWorkflowSectionPendingPureGate:
         )
 
 
-class TestMaybeQueueBriefingRefreshTasksNoTaskmasterNoOp:
-    """TaskKnowledgeSync._maybe_queue_briefing_refresh_tasks retains its
-    taskmaster-None no-op (task 2150 step-3/4): the falsy-``project_root``
-    half of its guard is dead code under a required ProjectScope and is
-    deleted in step-4, but the taskmaster-None half survives (a stage
-    legitimately runs without a task backend) — this pins that surviving
-    behavior so the deletion has a characterization test to break if it
-    regresses.
+class TestBriefingRefreshNoTaskmasterNoOp:
+    """run_briefing_refresh retains its taskmaster-None no-op (task 2150
+    step-3/4): the falsy-``project_root`` half of its guard is dead code under
+    a required ProjectScope and was deleted, but the taskmaster-None half
+    survives (a stage legitimately runs without a task backend) — this pins
+    that surviving behavior so the deletion has a characterization test to
+    break if it regresses.
     """
 
-    @pytest.fixture
-    def mock_deps(self):
-        return _mock_stage_deps()
-
     @pytest.mark.asyncio
-    async def test_no_taskmaster_no_ops_without_invoking_briefing_script(self, mock_deps):
-        stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **mock_deps)
-        stage.taskmaster = None
+    async def test_no_taskmaster_never_awaits_the_gap_source(self):
+        # 'reify' is on the allowlist, so only the taskmaster guard can stop it.
+        gap_source = AsyncMock(return_value=[])
 
-        with patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync'
-            '._run_briefing_known_gaps_script',
-        ) as mock_script:
-            await stage._maybe_queue_briefing_refresh_tasks(run_id='r1')
+        await run_briefing_refresh(
+            None,
+            _scope('reify', '/tmp/reify'),
+            filtered_task_tree=None,
+            run_id='r1',
+            briefing_gap_source=gap_source,
+        )
 
-        mock_script.assert_not_called()
+        gap_source.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
