@@ -455,7 +455,7 @@ reconciliation:
   #
   # The fit is deliberately conservative and comes from two points on two
   # different tiers — re-derive it from live data with
-  # `python -m fused_memory.reconciliation.throughput --db ... --project ...`
+  # `python -m fused_memory.recon_state.throughput --db ... --project ...`
   # rather than trusting it indefinitely.
   conditional_trigger_ratio: 0.6
   # Task 4278 (recon lever 3). Folds repeat task_status_changed events (except

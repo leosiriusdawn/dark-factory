@@ -208,9 +208,9 @@ from fused_memory.utils.validation import _safe_repr, require_full_uuid
 
 if TYPE_CHECKING:
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
-    from fused_memory.reconciliation.event_buffer import EventBuffer
-    from fused_memory.reconciliation.journal import ReconciliationJournal
-    from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+    from fused_memory.recon_state.event_buffer import EventBuffer
+    from fused_memory.recon_state.journal import ReconciliationJournal
+    from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
@@ -5061,7 +5061,7 @@ class MemoryService:
 
         ``stage_not_run`` is reachable only for a run whose ``stage_reports``
         have SETTLED (the journal projection's ``settled`` verdict, see
-        ``reconciliation/journal.py::ReconciliationJournal._stage_reports_are_settled``).
+        ``recon_state/journal.py::ReconciliationJournal._stage_reports_are_settled``).
         A run still executing
         has not had the blob written yet, so the absence of a stage key there is
         not evidence — and Stage 3 checks the CURRENT run from inside the

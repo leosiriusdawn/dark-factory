@@ -22,8 +22,8 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation import event_journal as event_journal_module
-from fused_memory.reconciliation.event_journal import EventJournal
+from fused_memory.recon_state import event_journal as event_journal_module
+from fused_memory.recon_state.event_journal import EventJournal
 
 
 def _make_event(

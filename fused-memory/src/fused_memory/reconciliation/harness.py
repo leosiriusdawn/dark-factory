@@ -47,6 +47,8 @@ from fused_memory.models.scope import (
     configured_known_projects_map,
     configured_primary_root,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
 from fused_memory.reconciliation.cli_stage_runner import (
@@ -72,7 +74,6 @@ from fused_memory.reconciliation.episode_window import next_episode_window_ancho
 from fused_memory.reconciliation.escalation_archive import (
     scan_recently_resolved_fingerprints,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.finding_task_escalation import (
     FINDING_TASK_ESCALATION_CATEGORY,
     build_finding_task_escalation_kwargs,
@@ -85,7 +86,6 @@ from fused_memory.reconciliation.finding_task_escalation import (
 )
 from fused_memory.reconciliation.index_drift_detector import escalate_missing_indices
 from fused_memory.reconciliation.index_health import summarize_index_health
-from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.judge import Judge, NoVerdict, NoVerdictReason
 from fused_memory.reconciliation.mem0_dedup import find_prior_memory
 from fused_memory.reconciliation.overreach_flags import (

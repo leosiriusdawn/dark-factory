@@ -39,7 +39,7 @@ from fused_memory.embedder.endpoint_probe import (  # noqa: E402  # debt: task 1
 from fused_memory.models.invocation_ledger import (  # noqa: E402  # debt: task 10130
     invocations_ledger_path,
 )
-from fused_memory.reconciliation.audit_trail_rotation import (  # noqa: E402
+from fused_memory.recon_state.audit_trail_rotation import (  # noqa: E402  # debt: task 10130
     memory_service_archive,
 )
 from fused_memory.reconciliation.consolidation_gate import (  # noqa: E402
@@ -80,10 +80,10 @@ if TYPE_CHECKING:
     from fused_memory.middleware.task_interceptor import TaskInterceptor
     from fused_memory.middleware.ticket_janitor import TicketJanitor
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
+    from fused_memory.recon_state.journal import ReconciliationJournal
+    from fused_memory.recon_state.recon_ledger import ReconLedgerStore
     from fused_memory.reconciliation.harness import ReconciliationHarness
-    from fused_memory.reconciliation.journal import ReconciliationJournal
-    from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
     from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
     from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer
     from fused_memory.server.topic_cluster_store import TopicClusterStore
@@ -737,10 +737,10 @@ async def run_server():
 
     if recon_stores is not None:
         from fused_memory.middleware.task_interceptor import TaskInterceptor
+        from fused_memory.recon_state.event_buffer import EventBuffer
+        from fused_memory.recon_state.event_queue import EventQueue
         from fused_memory.reconciliation.backlog_policy import BacklogPolicy
         from fused_memory.reconciliation.bulk_reset_guard import BulkResetGuard
-        from fused_memory.reconciliation.event_buffer import EventBuffer
-        from fused_memory.reconciliation.event_queue import EventQueue
         from fused_memory.reconciliation.harness import (
             ReconciliationHarness,
             build_reconciliation_usage_gate,
@@ -953,7 +953,7 @@ async def run_server():
     else:
         # Always create task_interceptor for tool registration
         from fused_memory.middleware.task_interceptor import TaskInterceptor
-        from fused_memory.reconciliation.event_buffer import EventBuffer
+        from fused_memory.recon_state.event_buffer import EventBuffer
 
         event_buffer = EventBuffer(db_path=None)
         await event_buffer.initialize()
@@ -1404,7 +1404,7 @@ async def _open_recon_stores(
     """
     if not config.reconciliation.enabled:
         return None
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.journal import ReconciliationJournal
 
     journal = ReconciliationJournal(resolve_data_dir(config))
     await journal.initialize()
@@ -1421,14 +1421,14 @@ async def _build_recon_ledger_store(data_dir: Path) -> ReconLedgerStore:
     """Construct and initialise a :class:`ReconLedgerStore` for the given data directory.
 
     The store is backed by ``data_dir/'reconciliation.db'`` — the same file
-    :class:`~fused_memory.reconciliation.journal.ReconciliationJournal` owns,
+    :class:`~fused_memory.recon_state.journal.ReconciliationJournal` owns,
     opened via a second ``aiosqlite`` connection (WAL mode + busy timeout make
     this safe). :meth:`~ReconLedgerStore.initialize` is called before
     returning so the ``recon_ledger`` table and its indexes are created.
 
     Mirrors :func:`_build_ticket_store`.
     """
-    from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+    from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
     store = ReconLedgerStore(data_dir / 'reconciliation.db')
     await store.initialize()
@@ -2259,7 +2259,7 @@ def _wire_audit_trail_archive(task_interceptor: Any, memory_service: Any) -> Non
 
     Called from both ``TaskInterceptor`` construction arms, beside
     ``_wire_closure_collaborators``. The rule lives in
-    ``reconciliation/audit_trail_rotation.py``.
+    ``recon_state/audit_trail_rotation.py``.
     """
     task_interceptor.set_audit_trail_archive(memory_service_archive(memory_service))
 

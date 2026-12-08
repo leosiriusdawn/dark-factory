@@ -3445,7 +3445,7 @@ and its substantive question are out of scope.
 
 ### Enforcement
 
-`fused-memory/src/fused_memory/reconciliation/audit_trail_rotation.py` is
+`fused-memory/src/fused_memory/recon_state/audit_trail_rotation.py` is
 the harness side of this rule. It runs after every reconciliation-stage
 `update_task` lands, touches only `description` and `metadata`, and
 reports its outcome in the response's `audit_trail_rotation` field:

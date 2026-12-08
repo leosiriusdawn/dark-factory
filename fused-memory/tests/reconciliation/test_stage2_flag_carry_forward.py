@@ -23,8 +23,8 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.cli_stage_runner import StageResult
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from fused_memory.reconciliation.summary_pool import (
     trailing_incomplete_agent_run_ids,

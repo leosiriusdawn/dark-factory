@@ -335,10 +335,10 @@ if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
 
     from fused_memory.middleware.task_interceptor import TaskInterceptor
+    from fused_memory.recon_state.event_queue import EventQueue
+    from fused_memory.recon_state.journal import ReconciliationJournal
     from fused_memory.reconciliation.backlog_policy import BacklogPolicy
-    from fused_memory.reconciliation.event_queue import EventQueue
     from fused_memory.reconciliation.harness import ReconciliationHarness
-    from fused_memory.reconciliation.journal import ReconciliationJournal
     from fused_memory.server.markup_residue_spool import MarkupResidueSpool
     from fused_memory.services.write_journal import WriteJournal
 
@@ -9183,7 +9183,7 @@ def create_mcp_server(
     # callable and return structured errors when Taskmaster is unavailable.
     if task_interceptor is None:
         from fused_memory.middleware.task_interceptor import TaskInterceptor
-        from fused_memory.reconciliation.event_buffer import EventBuffer
+        from fused_memory.recon_state.event_buffer import EventBuffer
 
         _fallback_buffer = EventBuffer(db_path=None)
         task_interceptor = TaskInterceptor(None, None, _fallback_buffer)

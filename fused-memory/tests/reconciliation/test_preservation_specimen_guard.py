@@ -40,8 +40,8 @@ from fused_memory.models.reconciliation import (
     StageId,
     StageReport,
 )
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation import preservation_specimen_guard
-from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.preservation_specimen_guard import (
     CANDIDATE_TASK_IDS_STAT,
     CATEGORY_PRESERVATION_SPECIMEN_STORM,

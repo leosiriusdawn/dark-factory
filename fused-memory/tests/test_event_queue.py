@@ -32,10 +32,10 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation.dead_letter_writer import DeadLetterWriter
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.reconciliation.event_journal import EventJournal
-from fused_memory.reconciliation.event_queue import EventQueue, _iter_lines_reversed
+from fused_memory.recon_state.dead_letter_writer import DeadLetterWriter
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.event_journal import EventJournal
+from fused_memory.recon_state.event_queue import EventQueue, _iter_lines_reversed
 
 pytestmark = pytest.mark.medium
 
@@ -107,7 +107,7 @@ async def _wait_for_drained(queue, expected: int, *, timeout: float = 10.0) -> d
 
     Gates on the queue's OWN accounting rather than on buffer rows because
     ``_events_committed += 1`` and the ``finally: task_done()`` that follows it are
-    separated by no await point (event_queue.py::_commit_with_retry / _drain_loop) —
+    separated by no await point (recon_state/event_queue.py::_commit_with_retry / _drain_loop) —
     so observing ``events_committed == expected`` guarantees ``queue.join()`` is already
     satisfied, and a subsequent ``close()`` never consults ``shutdown_flush_seconds``.
     Thin wrapper over ``_wait_for``; see its docstring for the load-tolerance rationale.
@@ -126,7 +126,7 @@ def _signal_after_commits(buffer: EventBuffer, count: int) -> asyncio.Event:
     The Event is set inside the drainer's own push call, so its synchronous post-push
     bookkeeping (journal mark_processed, events_committed, task_done) has already run
     when a waiter resumes. That relies on no await point after push in
-    fused-memory/src/fused_memory/reconciliation/event_queue.py::EventQueue._commit_with_retry
+    fused-memory/src/fused_memory/recon_state/event_queue.py::EventQueue._commit_with_retry
     / _drain_loop. Await ``.wait()`` bare; pytest-timeout bounds a drainer that never
     commits.
     """
@@ -1390,7 +1390,7 @@ def test_iter_lines_reversed_max_line_bytes_overflow(tmp_path, caplog):
     with dl.open('w', encoding='utf-8') as fh:
         fh.write(huge_line + '\n')
 
-    with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.event_queue'):
+    with caplog.at_level(logging.WARNING, logger='fused_memory.recon_state.event_queue'):
         results = list(_iter_lines_reversed(dl, chunk_size=50, max_line_bytes=100))
 
     # (a) No exception — generator completed.
@@ -1735,7 +1735,7 @@ async def test_close_leaves_every_handed_off_record_on_disk_and_its_row_released
     names each event's store, the queue's stats() and its WARNING+ log
     records, so a red under load shows which branch failed.
     """
-    caplog.set_level(logging.WARNING, logger='fused_memory.reconciliation')
+    caplog.set_level(logging.WARNING, logger='fused_memory.recon_state')
     buf = AsyncMock()
 
     async def blocking_push(event):

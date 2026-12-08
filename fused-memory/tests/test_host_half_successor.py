@@ -29,7 +29,7 @@ from fused_memory.middleware.host_half_successor_escalation import ANCHOR_TASK_I
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 

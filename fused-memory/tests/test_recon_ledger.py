@@ -28,16 +28,16 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
-from fused_memory.reconciliation.mem0_tombstone import (
-    RECORD_KIND_MEM0_TOMBSTONE,
-    record_mem0_deletion_tombstone,
-    record_mem0_deletion_tombstones,
-)
-from fused_memory.reconciliation.recon_ledger import (
+from fused_memory.recon_state.recon_ledger import (
     MARKER_KINDS,
     ReconLedgerRecord,
     ReconLedgerStore,
     SuppressionStreakRow,
+)
+from fused_memory.reconciliation.mem0_tombstone import (
+    RECORD_KIND_MEM0_TOMBSTONE,
+    record_mem0_deletion_tombstone,
+    record_mem0_deletion_tombstones,
 )
 from fused_memory.reconciliation.standing_decision_constants import (
     EXPIRY_REASON_TTL,
@@ -1260,7 +1260,7 @@ async def test_suppression_streak_rows_are_per_entity_and_per_grounds(store, mon
     """Two entities each get their own row, and so do two grounds for one
     entity. GROUNDS_ENUM has one member today, so the second grounds value is
     admitted by widening the enum the store validates against."""
-    from fused_memory.reconciliation import recon_ledger as recon_ledger_module
+    from fused_memory.recon_state import recon_ledger as recon_ledger_module
 
     monkeypatch.setattr(
         recon_ledger_module,

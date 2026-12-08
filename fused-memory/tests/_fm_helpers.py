@@ -1509,7 +1509,7 @@ async def build_journal_with_closed_run(
         StageId,
         StageReport,
     )
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.journal import ReconciliationJournal
 
     journal = ReconciliationJournal(pathlib.Path(tmp_path))
     await journal.initialize()

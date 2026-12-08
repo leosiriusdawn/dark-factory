@@ -27,7 +27,6 @@ from shared.task_metadata import is_known_metadata_key
 from shared.task_statuses import TERMINAL
 
 from fused_memory.models.memory import Mem0WriteState
-from fused_memory.reconciliation.context_assembler import HINT_QUERIES_EXECUTED
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +38,7 @@ __all__ = [
     'ARCHIVE_AGENT_ID',
     'ARCHIVE_MAX_BYTES',
     'ARCHIVE_SOURCE',
+    'HINT_QUERIES_EXECUTED',
     'ROLLUP_KEY',
     'STANDING_INSTRUCTION',
     'AuditTrailArchive',
@@ -69,6 +69,8 @@ HISTORY_MAX = 2 * HISTORY_KEEP
 # so budget a conservative 2 bytes/token.
 ARCHIVE_MAX_BYTES = 16_000
 ROLLUP_KEY = 'audit_trail_rotation'
+# How many leading memory_hints queries a reconciliation run executes; rotation never sheds this prefix.
+HINT_QUERIES_EXECUTED = 3
 # The archive memory's blessed Mem0 'source'; it carries no 'kind' (KIND_REGISTRY is closed).
 ARCHIVE_SOURCE = 'audit_trail_rotation'
 # A recon-stage id, so reconciliation/internal_writers.py::is_internal_writer recognises it.

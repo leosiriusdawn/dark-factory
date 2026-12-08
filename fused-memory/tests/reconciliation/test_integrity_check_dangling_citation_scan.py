@@ -28,13 +28,13 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.citation_verifier import STAGE_STAT_PREFIX
 from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.dangling_citation import (
     DanglingCitation,
     dangling_citation_from_finding,
 )
-from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from reconciliation.stage_builders import build_stage, run_stage
 

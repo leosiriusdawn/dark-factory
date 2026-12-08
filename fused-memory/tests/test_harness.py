@@ -58,11 +58,11 @@ from fused_memory.models.scope import (
     ProjectScope,
     Scope,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.cli_stage_runner import (
     recon_archive_root,
     recon_config_base_dir,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.stages.base import BaseStage
@@ -1314,7 +1314,7 @@ class TestStage1CycleSummaryHarnessBackstop:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -1970,7 +1970,7 @@ class TestStage1CycleSummaryRemediationBackstop:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -2163,7 +2163,7 @@ class TestStage2CycleSummaryHarnessBackstop:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -2656,7 +2656,7 @@ class TestPreStage3CycleSummaryFlush:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'pre_stage3_flush_ledger.db')
         await s.initialize()
@@ -2912,7 +2912,7 @@ class TestStage2CycleSummaryRemediationBackstop:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()
@@ -3203,7 +3203,7 @@ class TestStage2CycleSummaryBackstopFailureContainment:
 
     @pytest_asyncio.fixture
     async def ledger_store(self, tmp_path):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 
         s = ReconLedgerStore(tmp_path / 'harness_backstop_ledger.db')
         await s.initialize()

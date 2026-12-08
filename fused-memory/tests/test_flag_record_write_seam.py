@@ -17,6 +17,7 @@ from _injected_backends import injected_backends
 
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import ClassificationResult
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation import flag_dedup
 from fused_memory.reconciliation.flag_record_contract import (
     STAGE1_FLAG_KIND,
@@ -25,7 +26,6 @@ from fused_memory.reconciliation.flag_record_contract import (
     FlagRecordSchemaError,
     ReconStageFlagRecordWriteRefused,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 
 MEM0_ONLY_CATEGORY = 'observations_and_summaries'
 SUPPRESSION_METADATA = {

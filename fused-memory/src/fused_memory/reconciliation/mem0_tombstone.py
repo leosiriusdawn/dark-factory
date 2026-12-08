@@ -51,7 +51,7 @@ Besides the four callers above, the task-4861 triage found these deletes:
   - ``reconciliation.consolidation_auto_executor.revert_auto_consolidation``
     deletes its own minted canonical. Its ledger row moving to ``reverted``
     is the audit trail.
-  - ``reconciliation.audit_trail_rotation._MemoryServiceArchive.discard`` is
+  - ``recon_state.audit_trail_rotation._MemoryServiceArchive.discard`` is
     a compensating rollback of an archive record it just wrote.
 
 - Not yet tombstoned, an open follow-up (task 12167). Each already holds its
@@ -135,7 +135,7 @@ WIDE; ALL discrimination lives in the predicates below.
 
 Import posture
 --------------
-NEAR-LEAF: imports only ``reconciliation.recon_ledger`` (for the store's row
+NEAR-LEAF: imports only ``recon_state.recon_ledger`` (for the store's row
 type and record_kind) and the import-free leaf ``reconciliation.recon_pool_map``
 (for the two cycle_summary metadata discriminators) — both of which
 ``reconciliation.summary_pool`` also imports. It must NOT import
@@ -156,7 +156,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TypeGuard
 
-from fused_memory.reconciliation.recon_ledger import (
+from fused_memory.recon_state.recon_ledger import (
     RECORD_KIND_MEM0_TOMBSTONE,
     ReconLedgerRecord,
 )
@@ -468,7 +468,7 @@ async def record_mem0_deletion_tombstone(
 ) -> bool:
     """Record one confirmed Mem0 deletion, of the record *memory_id*.
 
-    Writes ONE :class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerRecord`
+    Writes ONE :class:`~fused_memory.recon_state.recon_ledger.ReconLedgerRecord`
     with ``record_kind='mem0_tombstone'`` and ``task_id=memory_id``, leaving
     ``flag_type``/``run_id`` at their ``''`` defaults — so a later lookup needs
     only the one thing an auditor actually knows (the memory uuid) to satisfy
@@ -500,7 +500,7 @@ async def record_mem0_deletion_tombstone(
 
     Args:
         memory_service: Service that may expose a ``recon_ledger``
-            (:class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore`)
+            (:class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore`)
             attribute. Missing/``None`` => no tombstone, returns ``False``.
             Same ``getattr`` optional-store precedent as
             ``summary_pool.write_cycle_summary`` and

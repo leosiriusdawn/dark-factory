@@ -20,13 +20,13 @@ from fused_memory.models.reconciliation import (
     RunStatus,
     RunType,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.drained_event_restore import (
     restore_on_raise,
     restore_unless_completed,
     restore_unless_completed_best_effort,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.reconciliation.journal import ReconciliationJournal
 
 PROJECT_ID = 'p'
 

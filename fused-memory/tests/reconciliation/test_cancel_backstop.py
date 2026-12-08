@@ -45,8 +45,8 @@ from shared.project_layout import escalation_queue_dir
 
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import ProjectRoot
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.cancel_backstop import BackstopTasks, CancelBackstop
-from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.reconciler_escalation import EscalationQueueFactory
 from fused_memory.reconciliation.targeted import TargetedReconciler
 from reconciliation.escalation_queue_fixtures import (

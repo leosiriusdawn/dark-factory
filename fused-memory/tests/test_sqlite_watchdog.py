@@ -402,7 +402,7 @@ async def test_wedge_fires_with_real_event_queue(tmp_path, caplog):
         EventType,
         ReconciliationEvent,
     )
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     # Buffer that always raises "database is locked" — the drainer retries
     # indefinitely, so last_commit_ts stays None and queue_depth stays > 0.

@@ -9391,7 +9391,7 @@ class TestInPlaceTagAcceptanceSignal:
 
 def _tombstone_row(payload_json, created_at='2026-07-20T00:00:00+00:00'):
     """A ReconLedgerRecord as ReconLedgerStore.get_mem0_tombstone would return it."""
-    from fused_memory.reconciliation.recon_ledger import (
+    from fused_memory.recon_state.recon_ledger import (
         RECORD_KIND_MEM0_TOMBSTONE,
         ReconLedgerRecord,
     )

@@ -24,12 +24,12 @@ from escalation.queue import EscalationQueue
 
 from fused_memory.config.schema import ConsolidationAutoConfig
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
 from fused_memory.reconciliation.consolidation_auto_executor import (
     auto_consolidation_initial_stats,
     run_auto_consolidation,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.stages import memory_consolidator as memory_consolidator_module
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason

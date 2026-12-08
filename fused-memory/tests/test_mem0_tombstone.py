@@ -957,7 +957,7 @@ class TestSweepDeletionGuardReadsRealTombstones:
     async def test_trim_tombstone_clears_and_unregistered_deleter_keeps(
         self, tmp_path, mock_config, build_memory_service,
     ):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
         from fused_memory.reconciliation.sweep_deletion_guard import (
             filter_benign_sweep_deletion_flags,
         )
@@ -1014,7 +1014,7 @@ class TestSweepDeletionGuardReadsRealTombstones:
     async def test_agent_mcp_delete_of_a_mirror_keeps_the_flag_through_the_real_ledger(
         self, tmp_path, mock_config, build_memory_service,
     ):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
         from fused_memory.reconciliation.sweep_deletion_guard import (
             filter_benign_sweep_deletion_flags,
         )
@@ -1068,7 +1068,7 @@ class TestFindMem0DeletionTombstones:
     async def test_each_match_is_the_exact_id_decode_plus_its_memory_id(
         self, tmp_path, mock_config, build_memory_service, monkeypatch,
     ):
-        from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+        from fused_memory.recon_state.recon_ledger import ReconLedgerStore
         store = ReconLedgerStore(tmp_path / 'reconciliation.db')
         await store.initialize()
         try:

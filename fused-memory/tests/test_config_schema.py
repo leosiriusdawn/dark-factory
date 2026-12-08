@@ -4576,7 +4576,7 @@ def test_shipped_config_steady_state_batch_amortises_the_fixed_cycle_cost(monkey
     matching the 18.9 s/event measured on 2026-07-25.  The claim is that the
     shipped batch is at least STEADY_STATE_AMORTISATION_MIN_BATCH.
     """
-    from fused_memory.reconciliation.throughput import (
+    from fused_memory.recon_state.throughput import (
         STEADY_STATE_AMORTISATION_MIN_BATCH,
     )
 
@@ -4590,7 +4590,7 @@ def test_shipped_config_steady_state_batch_amortises_the_fixed_cycle_cost(monkey
         f'{STEADY_STATE_AMORTISATION_MIN_BATCH} needed to amortise the fitted '
         f'~900s fixed per-cycle cost. Either raise the ratio or re-derive the '
         f'constant from live data via '
-        f'`python -m fused_memory.reconciliation.throughput`.'
+        f'`python -m fused_memory.recon_state.throughput`.'
     )
 
 
@@ -4601,7 +4601,7 @@ def test_shipped_config_batch_clears_the_observed_burst_inflow(monkeypatch):
     lever 1 removing the remediation duty cycle, the shipped batch must yield a
     sustainable events/day that clears the ~3.5k/day burst measured on reify.
     """
-    from fused_memory.reconciliation.throughput import (
+    from fused_memory.recon_state.throughput import (
         FITTED_CYCLE_FIXED_SECONDS,
         FITTED_CYCLE_MARGINAL_SECONDS,
         OBSERVED_BURST_EVENTS_PER_DAY,
@@ -4666,7 +4666,7 @@ def test_coalesce_task_events_is_restart_only():
 
 
 def test_event_buffer_default_matches_the_config_default():
-    from fused_memory.reconciliation.event_buffer import EventBuffer
+    from fused_memory.recon_state.event_buffer import EventBuffer
 
     assert EventBuffer().coalesce_task_events is ReconciliationConfig().coalesce_task_events
 
