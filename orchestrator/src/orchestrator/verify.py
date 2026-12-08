@@ -175,7 +175,7 @@ from orchestrator.verify_command_resources import (
     allocate_command_capture,
     watch_relocations,
 )
-from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log
+from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
 
 logger = logging.getLogger(__name__)
@@ -8958,15 +8958,17 @@ async def run_verification(
         """
         if cmd is None:
             return CheckRun.skipped(label)
-        async with private_pytest_temp_root() as temp_root:
-            with allocate_verify_event_log(role=role) as event_log:
-                run = await _run_leg_command(
-                    cmd, label=label, current_attempt=current_attempt,
-                    leg_env=temp_root.export_into(
-                        event_log.export_into(verify_env), overlaid_on=os.environ,
-                    ),
-                )
-                channel = event_log.read()
+        async with (
+            private_pytest_temp_root() as temp_root,
+            allocate_verify_event_log_off_loop(role=role) as event_log,
+        ):
+            run = await _run_leg_command(
+                cmd, label=label, current_attempt=current_attempt,
+                leg_env=temp_root.export_into(
+                    event_log.export_into(verify_env), overlaid_on=os.environ,
+                ),
+            )
+            channel = await event_log.read_off_loop()
         _log_event_channel(label, channel)
         return replace(run, event_channel=channel)
 
