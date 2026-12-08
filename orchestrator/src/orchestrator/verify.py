@@ -724,8 +724,13 @@ _XDIST_VERBOSE_OUTCOME_PERCENT_RE = re.compile(
 # per-test defect. Not anchored to line-start/end (unlike the _PYTEST_* line
 # patterns above) since xdist's crash notices can be prefixed by pytest's own
 # progress/worker-id decoration.
+#
+# _XDIST_CRASHED_WORKER is the one spelling of the worker-id phrase, shared by
+# this crash-signature detector and _XDIST_CRASH_NODEID_RE's crash attribution
+# so the two cannot drift apart.
+_XDIST_CRASHED_WORKER = r"worker '?gw\d+'? crashed"
 _XDIST_WORKER_CRASH_RE = re.compile(
-    r"node down: Not properly terminated|worker '?gw\d+'? crashed|\[gw\d+\] node down",
+    rf"node down: Not properly terminated|{_XDIST_CRASHED_WORKER}|\[gw\d+\] node down",
     re.MULTILINE,
 )
 
@@ -1248,7 +1253,7 @@ _FAILED_LINE_NODEID_RE = re.compile(r'^FAILED\s+(\S+\.py::\S+)', re.MULTILINE)
 _ERROR_LINE_NODEID_RE = re.compile(r'^ERROR\s+(\S+\.py::\S+)', re.MULTILINE)
 _ERROR_LINE_FILE_RE = re.compile(r'^ERROR\s+(\S+\.py)(?:\s|$)', re.MULTILINE)
 _XDIST_CRASH_NODEID_RE = re.compile(
-    r"^worker '?gw\d+'? crashed while running '?([^'\s]+\.py::[^'\s]+)'?", re.MULTILINE,
+    rf"^{_XDIST_CRASHED_WORKER} while running '?([^'\s]+\.py::[^'\s]+)'?", re.MULTILINE,
 )
 _XDIST_NODE_DOWN_PRECEDING_NODEID_RE = re.compile(
     r'^(\S+\.py::\S+?)\s*\n\[gw\d+\] node down: Not properly terminated',
