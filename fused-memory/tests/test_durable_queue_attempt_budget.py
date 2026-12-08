@@ -217,6 +217,7 @@ class TestBudgetOverrunsCounter:
                 (_GROUP, 'add_episode', '{"content": "pre-migration"}', None, time.time()),
             )
             item_id = cursor.lastrowid
+            assert item_id is not None
             await legacy.commit()
 
         async def lands(value):
