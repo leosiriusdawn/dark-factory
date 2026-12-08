@@ -510,41 +510,45 @@ MAX_PARTIAL_HITS = 10
 _WARNED_FLAG_TYPE_FAMILY_COLLISIONS: set[tuple[str, str, str]] = set()
 
 
-def _parse_active_suppressions(
-    project_id: str, rows: list[ReconLedgerRecord]
-) -> list[_ActiveSuppression]:
-    """Parse the listed rows, skipping any whose task_id has no components.
+def _parse_active_suppressions(rows: list[ReconLedgerRecord]) -> list[_ActiveSuppression]:
+    """Parse the listed rows, skipping any whose task_id has no components."""
+    return [
+        _ActiveSuppression(
+            record=row,
+            components=frozenset(components),
+            family=canonical_flag_type_family(row.flag_type) if row.flag_type else None,
+        )
+        for row in rows
+        if (components := parse_flag_subject(row.task_id).components)
+    ]
 
-    Also logs the flag_type family-collision WARNING (see
-    :func:`filter_suppressed`'s ACCEPTED RISK paragraph): two DISTINCT raw
-    scoped flag_types for one task_id component collapsing into one family.
-    A component already covered by a wildcard row seen earlier is not
-    examined further.
+
+def _warn_flag_type_family_collisions(
+    project_id: str, active: list[_ActiveSuppression]
+) -> None:
+    """Log each scoped family that groups DISTINCT raw flag_types for one component.
+
+    See :func:`filter_suppressed`'s ACCEPTED RISK paragraph.  A component
+    already covered by a wildcard row seen earlier is not examined further.
     """
-    active: list[_ActiveSuppression] = []
     raw_types_by_component: dict[str, dict[str, set[str]] | None] = {}
-    for row in rows:
-        components = parse_flag_subject(row.task_id).components
-        if not components:
-            continue
-        family = canonical_flag_type_family(row.flag_type) if row.flag_type else None
-        active.append(_ActiveSuppression(row, frozenset(components), family))
-        for component in components:
+    for row in active:
+        flag_type = row.record.flag_type
+        for component in sorted(row.components):
             if component in raw_types_by_component and raw_types_by_component[component] is None:
                 continue
-            if family is None:
+            if row.family is None:
                 raw_types_by_component[component] = None
                 continue
             families = raw_types_by_component.get(component)
             if families is None:
                 families = raw_types_by_component[component] = {}
-            raw_variants = families.setdefault(family, set())
-            if raw_variants and row.flag_type not in raw_variants:
+            raw_variants = families.setdefault(row.family, set())
+            if raw_variants and flag_type not in raw_variants:
                 _warn_flag_type_family_collision(
-                    project_id, component, family, raw_variants | {row.flag_type}
+                    project_id, component, row.family, raw_variants | {flag_type}
                 )
-            raw_variants.add(row.flag_type)
-    return active
+            raw_variants.add(flag_type)
 
 
 def _warn_flag_type_family_collision(
@@ -573,15 +577,16 @@ def _match_suppressions(
     """The suppression rule, shared by the filter and the writer's coverage check.
 
     A row matches when it covers any of *subject*'s components AND it is a
-    wildcard or its family is *flag_type*'s family.  A ``None`` *flag_type*
-    matches only wildcard rows; so does ``''``, whose family no scoped row has.
+    wildcard or its family is *flag_type*'s family.  A *flag_type* with an
+    empty family (``None``, ``''``, or separators only) matches only wildcard
+    rows.
     """
-    flag_family = None if flag_type is None else canonical_flag_type_family(str(flag_type))
+    flag_family = '' if flag_type is None else canonical_flag_type_family(str(flag_type))
     rows = tuple(
         row
         for row in active
         if subject.covered_by(row.components)
-        and (row.family is None or row.family == flag_family)
+        and (row.family is None or (flag_family and row.family == flag_family))
     )
     covered = {component for row in rows for component in subject.covered_by(row.components)}
     return _SuppressionMatch(
@@ -694,7 +699,8 @@ async def filter_suppressed(
         )
         return SuppressionFilterOutcome(kept_flags=list(flags), partial_drops=0)
 
-    active = _parse_active_suppressions(project_id, rows)
+    active = _parse_active_suppressions(rows)
+    _warn_flag_type_family_collisions(project_id, active)
     kept: list[dict[str, Any]] = []
     hits_by_row: dict[_ActiveSuppression, list[SuppressionPartialHit]] = {}
     partial_drops = 0
@@ -1886,43 +1892,36 @@ def _canonicalize_suppression_task_id(task_id: int | str) -> str:
     """Validate and canonicalize *task_id* to the ``str`` form used by
     ``stage1_flag_suppression`` records.
 
-    Accepts a single numeric id (``int`` or numeric ``str``) OR a
-    comma-joined composite of numeric ids (e.g. ``'2405,540,544'``, mixing
-    ids across projects) — a composite's components are stripped of
-    surrounding whitespace before joining (``'2405, 540'`` canonicalizes to
-    ``'2405,540'``). Raises a descriptive, chained ``ValueError`` (mentioning
-    ``build_suppression_payload`` and the offending value, with
-    ``__cause__`` set to the original ``ValueError``/``TypeError``) for
-    anything else — the same contract :func:`build_suppression_payload` has
-    always exposed publicly; the error message keeps mentioning
-    ``build_suppression_payload`` rather than this helper's own name since
-    that is the documented public entry point callers see.
+    *task_id* is read with :func:`parse_flag_subject`: one non-negative id
+    (``int`` or numeric ``str``) or a comma-joined composite of them (e.g.
+    ``'2405,540,544'``, mixing ids across projects).  Every component is
+    int-normalized and duplicates are dropped, keeping first position, so
+    ``' 2405 , 540 '`` -> ``'2405,540'``, ``'007,8'`` -> ``'7,8'`` and
+    ``'540,540'`` -> ``'540'``.  Anything else (a ``bool``, a ``float``, a
+    negative or non-numeric component, or no component at all) raises a
+    descriptive ``ValueError`` naming ``build_suppression_payload`` (the
+    documented public entry point) and the offending value, chained from the
+    underlying ``ValueError``.
 
-    Extracted as a standalone helper (task 2503 amendment,
-    reviewer_comprehensive efficiency_reuse) so :func:`write_suppression_record`
-    can validate/canonicalize *task_id* up front WITHOUT constructing a full
-    :class:`SuppressionPayload` (content string + metadata dict) merely to
-    read back ``metadata['task_id']`` and discard the rest.
-    :func:`build_suppression_payload` itself now delegates here too, so the
-    validation logic has exactly one implementation.
+    Shared by :func:`build_suppression_payload` and
+    :func:`write_suppression_record`, so the validation has one
+    implementation.
 
     Pure, sync, no I/O.
     """
+    components = parse_flag_subject(task_id).components
     try:
-        return str(int(task_id))
-    except (TypeError, ValueError) as e:
-        # Composite fallback: a comma-joined list of numeric ids (e.g. a
-        # cross-project signature like '2405,540,544'). Mirrors the
-        # numeric/comma-joined validation convention in
-        # is_valid_marker_task_id. Only reached when the single-id int()
-        # fast-path above fails.
-        components = [c.strip() for c in task_id.split(',')] if isinstance(task_id, str) else []
-        if len(components) >= 2 and all(c.isdigit() for c in components):
-            return ','.join(components)
+        if not components:
+            raise ValueError('no task id component')
+        ids = [int(component) for component in components]
+        if any(i < 0 for i in ids):
+            raise ValueError('negative task id')
+    except ValueError as e:
         raise ValueError(
-            f'build_suppression_payload: task_id must be an int or numeric '
-            f'string, got {task_id!r}'
+            f'build_suppression_payload: task_id must be a non-negative int, a numeric '
+            f'string, or a comma-joined list of them, got {task_id!r}'
         ) from e
+    return ','.join(dict.fromkeys(str(i) for i in ids))
 
 
 def build_suppression_payload(
@@ -1982,55 +1981,19 @@ def build_suppression_payload(
     }
 
 
-async def _existing_suppression_coverage(
+async def _read_active_suppressions(
     ledger: Any, project_id: str, tid: str
-) -> tuple[bool, set[str]]:
-    """Return the existing ``stage1_flag_suppression`` coverage for *tid*.
+) -> list[_ActiveSuppression]:
+    """The active suppression rows *write_suppression_record* checks coverage against.
 
-    Returns ``(wildcard_present, scoped_families)``: ``wildcard_present`` is
-    True iff an existing active row covering *tid* is a blanket/wildcard row
-    (``flag_type == ''``); ``scoped_families`` is the set of
-    :func:`canonical_flag_type_family` keys already covered by existing
-    scoped rows for *tid*. A row covers *tid* iff ``tid == row.task_id``
-    (exact match, catching an exact-composite duplicate) OR ``tid`` is one of
-    ``row.task_id``'s components per :func:`parse_flag_subject`
-    (task 2503 step-8; reuses task 2454's read-time decomposition) -- so a
-    single-id write is recognized as covered by a pre-existing composite
-    cross-project row (e.g. ``'2405,540,544'``). Coverage across multiple
-    covering rows is aggregated (union): wildcard OR'd, families unioned.
-
-    KNOWN ASYMMETRY -- composite *tid* writes (task 2503 amendment,
-    reviewer_comprehensive efficiency_completeness): decomposition above is
-    applied only to ``row.task_id`` (existing rows), never to *tid* itself.
-    A single-id *tid* is therefore recognized as covered by a pre-existing
-    composite row, but the reverse does NOT hold -- when *tid* is ITSELF
-    composite (e.g. ``'2405,540'``), it is covered only by an existing row
-    whose (possibly-decomposed) task_id equals the FULL composite string; it
-    is NOT considered covered merely because every one of its own components
-    (``'2405'``, ``'540'``) already has separate matching single-id
-    suppression rows. In that (rare) case the composite write proceeds and
-    mints a fresh ledger row / Mem0 companion even though each component is
-    individually already suppressed elsewhere. This is an accepted,
-    deliberately out-of-scope edge case rather than a bug: composite task_ids
-    are a rare cross-project signature shape, and biasing toward one extra
-    companion record over risking a wrongly-skipped suppression matches this
-    function's fail-open philosophy (see the "Never raises" paragraph below
-    and task 2503's plan.json design_decisions). Closing this gap would mean
-    additionally decomposing *tid* itself and requiring every component to be
-    individually covered (by family) before treating the whole write as
-    covered -- left for a future task if composite-write sprawl is ever
-    observed in practice.
-
-    Returns ``(False, set())`` -- no coverage -- when *ledger* is None.
-
-    Never raises: a ``list_suppressions`` failure is caught and degrades to
-    ``(False, set())`` with a WARNING logged -- the caller must never wrongly
-    skip a suppression write on a transient ledger read error (mirrors
-    :func:`filter_suppressed`'s conservative pass-through on a ledger read
-    failure).
+    Returns ``[]`` when *ledger* is None.  Never raises: a
+    ``list_suppressions`` failure degrades to ``[]`` with a WARNING, because
+    wrongly skipping an operator's suppression write on a transient ledger
+    read error is worse than one extra companion record (mirrors
+    :func:`filter_suppressed`'s pass-through on a ledger read failure).
     """
     if ledger is None:
-        return False, set()
+        return []
     try:
         rows = await ledger.list_suppressions(project_id)
     except Exception as e:
@@ -2044,17 +2007,8 @@ async def _existing_suppression_coverage(
             e,
             exc_info=True,
         )
-        return False, set()
-    wildcard = False
-    families: set[str] = set()
-    for row in rows:
-        if tid != row.task_id and tid not in parse_flag_subject(row.task_id).components:
-            continue
-        if not row.flag_type:
-            wildcard = True
-        else:
-            families.add(canonical_flag_type_family(row.flag_type))
-    return wildcard, families
+        return []
+    return _parse_active_suppressions(rows)
 
 
 async def write_suppression_record(
@@ -2074,18 +2028,20 @@ async def write_suppression_record(
     without constructing a full :class:`SuppressionPayload` up front just to
     discard everything but the tid) to derive the canonicalized *tid*, then
     -- before writing anything -- runs a PRE-WRITE COVERAGE CHECK (task 2503):
-    :func:`_existing_suppression_coverage` is queried for *tid*, and the
-    requested ``(flag_types or [''])`` is filtered down to the subset NOT
-    already covered by an existing active row -- covered by either an
-    existing wildcard row for *tid*, or an existing scoped row whose
-    :func:`canonical_flag_type_family` matches. This is the writer-side fix
-    for the stage1_flag_suppression companion-record sprawl (task 544): the
+    the requested ``(flag_types or [''])`` is filtered down to the subset NOT
+    already covered by the active rows.  A requested flag_type is covered
+    when a flag with *tid* as its task_id and that flag_type would already be
+    dropped by :func:`filter_suppressed` with no component left uncovered:
+    every component of *tid* is covered by a wildcard row or by a scoped row
+    of the flag_type's :func:`canonical_flag_type_family`, possibly spread
+    over several rows (so rows ``'2405'`` and ``'540'``, or one row
+    ``'2405,540,544'``, cover a write of ``'2405,540'``).  A blanket request
+    is covered by wildcard rows only.  This is the writer-side fix for the
+    stage1_flag_suppression companion-record sprawl (task 544): the
     ``recon_ledger`` UPSERT below already self-collapses EXACT (task_id,
     flag_type) identity, but the Mem0 mirror's ``add_memory`` NEVER upserts,
     so a flag_type wording variant previously minted a fresh Mem0 companion
-    on every write. Coverage for a COMPOSITE *tid* is checked as a whole
-    string, not per-component -- see :func:`_existing_suppression_coverage`'s
-    "KNOWN ASYMMETRY" paragraph for the accepted edge case this leaves open.
+    on every write.
 
     - If EVERY requested flag_type is already covered, BOTH the ledger
       upsert(s) AND the Mem0 mirror are skipped entirely: a structured
@@ -2174,16 +2130,12 @@ async def write_suppression_record(
     requested = flag_types or ['']
     is_blanket = not flag_types
 
-    wildcard_covered, covered_families = await _existing_suppression_coverage(
-        ledger, project_id, tid
-    )
+    subject = parse_flag_subject(tid)
+    active = await _read_active_suppressions(ledger, project_id, tid)
 
     def _is_covered(ft: str) -> bool:
-        if wildcard_covered:
-            return True
-        if not ft:
-            return False  # a blanket write is only covered by an existing wildcard
-        return canonical_flag_type_family(ft) in covered_families
+        match = _match_suppressions(active, subject, ft)
+        return bool(match.rows) and not match.uncovered
 
     # In-call family dedup (task 2503 amendment, reviewer_comprehensive
     # correctness-completeness): the coverage check above only guards against
