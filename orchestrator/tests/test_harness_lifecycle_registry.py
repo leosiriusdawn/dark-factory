@@ -40,11 +40,13 @@ from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 from shared.task_submit import SubmitOutcome, SubmittedTask
+from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator import flake_debt_drain
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
 from orchestrator.background_service import BackgroundService, ManagedService
 from orchestrator.config import OrchestratorConfig
+from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_debt_drain import STALE_DUE_ESCALATION_SENTINEL
 from orchestrator.flake_health import HEALTH_TICK_SECS
@@ -62,6 +64,7 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.review_suggestions.deferral import DeferredSuggestion
 from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
 
@@ -76,7 +79,8 @@ pytestmark = pytest.mark.medium
 # that keep their cadence whatever the dispatch loop does (task 5344; the
 # verify-admission watch, task 5628; the flake-debt drain, task 6934; the
 # flake-debt resolution sweep, task 8409; the flake-ledger health sweep, task
-# 3792). task-meta-gc follows warm-lane-gc on its own timer (task 3159), and
+# 3792). deferred-suggestion-recovery, always on, follows warm-lane-gc (task
+# 12181); task-meta-gc follows it on its own timer (task 3159), and
 # progress-age, whose kill switch is read per pass, comes last (task 3171).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
@@ -92,6 +96,7 @@ _CANONICAL_ORDER = [
     'deterministic-recon-sweep',
     'scheduled-deploy-settle',
     'warm-lane-gc',
+    'deferred-suggestion-recovery',
     'task-meta-gc',
     'stale-service-restart',
     'merge-heartbeat',
@@ -499,6 +504,83 @@ class TestFlakeDebtDrainPass:
         assert record.level == 1
         assert record.category == 'infra_issue'
 
+
+class TestDeferredSuggestionRecoveryPass:
+    """The registered ``deferred-suggestion-recovery`` pass files a done task's queue (task 12181).
+
+    Every MCP call, the scheduler's included, reaches a local stub: the
+    config's default fused-memory URL is a live server on this host.
+    """
+
+    _SUGGESTION = {
+        'reviewer': 'reviewer-alpha', 'category': 'category-alpha',
+        'description': 'description-alpha', 'location': 'src/a.py:5',
+    }
+
+    @staticmethod
+    def _curator(name: str, arguments: object) -> dict:
+        return {'ticket': 'tkt-1'} if name == 'submit_task' else {'success': True}
+
+    def _harness(self, tmp_path: Path, server: StubMcpServer) -> Harness:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.fused_memory.url = server.url
+        h = Harness(config)
+        h._build_lifecycle_registry()
+        h.scheduler.get_statuses = AsyncMock(return_value=({'77': 'done'}, None))
+        h.scheduler.get_task = AsyncMock(
+            return_value={'id': '77', 'title': 'T', 'description': 'd', 'metadata': {}},
+        )
+        h.scheduler.update_task = AsyncMock(return_value=True)
+        return h
+
+    def _queue(self, h: Harness) -> TaskArtifacts:
+        TaskArtifacts.task_root_for(h.git_ops.worktree_base, '77').mkdir(parents=True)
+        artifacts = TaskRootArtifacts.of(h.git_ops.worktree_base, '77')
+        artifacts.append_deferred_suggestions(
+            [DeferredSuggestion(dict(self._SUGGESTION), 'abc123').to_record()],
+        )
+        return artifacts
+
+    @staticmethod
+    def _service(h: Harness) -> BackgroundService:
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'deferred-suggestion-recovery'
+        ]
+        return service
+
+    @pytest.mark.defect('explore:20261204T055413:1')
+    @pytest.mark.asyncio
+    async def test_pass_files_a_done_tasks_queue_once_and_empties_it(
+        self, tmp_path: Path,
+    ) -> None:
+        with StubMcpServer(stateful=False, tools=self._curator) as server:
+            h = self._harness(tmp_path, server)
+            artifacts = self._queue(h)
+            service = self._service(h)
+
+            assert service.interval_secs == RECOVERY_INTERVAL_SECS
+            await service.pass_fn()
+
+            [filed] = server.tool_call_arguments('submit_task')
+        assert self._SUGGESTION['description'] in str(filed)
+        assert artifacts.read_deferred_suggestions() == []
+
+    @pytest.mark.defect('explore:20261204T055413:1')
+    @pytest.mark.asyncio
+    async def test_pass_leaves_a_held_tasks_queue(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        with StubMcpServer(stateful=False, tools=self._curator) as server:
+            h = self._harness(tmp_path, server)
+            artifacts = self._queue(h)
+            monkeypatch.setattr(h.scheduler, 'is_actively_held', lambda task_id: True)
+
+            await self._service(h).pass_fn()
+
+            assert server.tool_call_arguments('submit_task') == ()
+        assert len(artifacts.read_deferred_suggestions()) == 1
 
 class TestTaskMetaGcPass:
     """The registered ``task-meta-gc`` pass reads the scheduler and the queue when it runs.

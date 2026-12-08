@@ -118,6 +118,7 @@ from orchestrator.artifacts import (
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
+    TaskRootArtifacts,
     ZeroOutputEvidencePhase,
     iteration_entry_written_by_orchestrator,
     plan_base_commit,
@@ -4357,28 +4358,63 @@ class TaskWorkflow:
     async def _flush_deferred_suggestions(self, reviewed: ReviewedTip) -> None:
         """Route the deferred review suggestions, never blocking the DONE tail or the train hand-off.
 
-        Nothing retries the flush, so one that raises files what the queue
-        holds for steward triage and leaves the queue on disk.
+        A flush that raises files what the queue holds for steward triage and
+        clears it, or keeps it on disk for the deferred-suggestion recovery
+        when there is no escalation queue to file it to.
         """
         try:
             await self._route_deferred_review_suggestions(reviewed)
         except Exception:
             logger.warning(
-                'Task %s: flushing the deferred review suggestions failed; the '
-                'queue stays on disk and is filed for steward triage',
+                'Task %s: flushing the deferred review suggestions failed',
                 self.task_id, exc_info=True,
             )
             await self._escalate_unflushed_suggestions()
 
+    async def flush_review_suggestions_after_landing(self) -> bool:
+        """File the deferred queue of a task that went done outside this workflow's merge tail.
+
+        Built by the harness's deferred-suggestion recovery (task 12181) on a
+        workflow that never ran; the reviewed head is the task branch's tip.
+        Returns whether the queue was drained.
+        """
+        if self.artifacts is not None:
+            raise RuntimeError(
+                f'Task {self.task_id}: flush_review_suggestions_after_landing is '
+                f'only for a workflow that never ran, but its artifacts are bound'
+            )
+        artifacts = TaskRootArtifacts.of(self.git_ops.worktree_base, self.task_id)
+        self.artifacts = artifacts
+        branch = f'{self.config.git.branch_prefix}{self.task_id}'
+        head = await self.git_ops.resolve_branch_sha(branch) or ''
+        await self._flush_deferred_suggestions(ReviewedTip(head, ''))
+        return not artifacts.read_deferred_suggestions()
+
     async def _escalate_unflushed_suggestions(self) -> None:
-        """File the deferred queue's latest raises for steward triage; a failure is only logged."""
+        """File the deferred queue's latest raises for steward triage and clear it; a failure is only logged."""
+        if self.escalation_queue is None:
+            logger.warning(
+                'Task %s: no escalation queue to file the unflushed review '
+                'suggestions to; the deferred queue stays on disk for the '
+                'deferred-suggestion recovery',
+                self.task_id,
+            )
+            return
         try:
+            assert self.artifacts is not None
             queued = latest_raises(self._read_deferred_queue())
             await self._escalate_suggestions(_suggestion_batch([e.suggestion for e in queued]))
+            self.artifacts.clear_deferred_suggestions()
+            logger.warning(
+                'Task %s: the unflushed review suggestions are filed for steward '
+                'triage and the deferred queue is cleared',
+                self.task_id,
+            )
         except Exception:
             logger.warning(
                 'Task %s: filing the unflushed review suggestions for steward '
-                'triage failed too',
+                'triage failed too; the deferred queue stays on disk for the '
+                'deferred-suggestion recovery',
                 self.task_id, exc_info=True,
             )
 
@@ -17302,7 +17338,8 @@ class TaskWorkflow:
         computed a more precise diff itself.  ``None`` (the default) leaves
         the existing ``_merge_sha``-derived behaviour unchanged.
 
-        Returns ``WorkflowOutcome.DONE`` on success. If the persistence layer
+        Returns ``WorkflowOutcome.DONE`` on success, after flushing the
+        deferred review-suggestion queue (task 12181). If the persistence layer
         rejects the write, routes to ``_mark_blocked(escalate_to_human=True)``
         (returning its BLOCKED/ESCALATED outcome) instead of reporting a
         phantom DONE.
@@ -17369,6 +17406,8 @@ class TaskWorkflow:
                 escalate_to_human=True,
             )
         self._enter_phase(WorkflowState.DONE)
+        if self.artifacts is not None and self.artifacts.read_deferred_suggestions():
+            await self._flush_deferred_suggestions(await self._reviewed_tip())
         return WorkflowOutcome.DONE
 
     async def _discovered_landing_sha(
@@ -19745,9 +19784,9 @@ class TaskWorkflow:
             )
         }
         kept_entries = [e for e in latest if id(e.suggestion) in kept]
-        assert self.worktree is not None
+        repo = self.worktree if self.worktree is not None else self.git_ops.project_root
         rewritten_lines = await lines_rewritten_since_raised(
-            self.git_ops, self.worktree, reviewed, (e.raised_at for e in kept_entries),
+            self.git_ops, repo, reviewed, (e.raised_at for e in kept_entries),
         )
         fileable, rewritten = partition_rewritten(
             kept_entries,
