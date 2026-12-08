@@ -1,0 +1,1032 @@
+{
+ "_rule": "Count and price the \"whole test\" fall-backs of the A7.5 key on the key-width sample.\n\nRead-only on ../fn (its fn.py is exec'd with its one write, the blob-model pickle dump, removed).\nRun:  cd <scratch>/fallback && GIT_OPTIONAL_LOCKS=0 PYTHONDONTWRITEBYTECODE=1       nice -n 19 <main-checkout>/.venv/bin/python -B fb.py\nWrites results.json, flags.npz and sites.json beside this script.\n\nPOPULATION  fn/'s sample: 2,096 passed, recordable tests of nine modules with per-test line coverage recorded at\n            77417b, x the 238 merge verifies of seven days (fn/landings_units.json). Pooled by each module's\n            real test count (fn/results.json summary.pool_weights; tests/scripts stands in for scripts).\nCOUNT       A test is a \"whole test\" fall-back test when a function it executed -- lines in its own coverage\n            context or in the context of a wider fixture it can see (fn.load_module's rule), in a covered file,\n            its test file or a conftest of its chain -- contains, outside any nested function, a site of\n              computed_attribute: getattr/hasattr/setattr/delattr called by bare name with a 2nd argument that\n                                  is not a string literal; an attribute access `.__dict__`; a call of bare vars\n              dynamic_namespace:  a call of bare globals, locals, eval or exec\n              computed_import:    import_module(...) or __import__(...) whose 1st argument is not a string\n                                  literal; or the test's F2c key follows a name into a module defining a\n                                  top-level __getattr__.\n            Files at the repository root (no '/') are excluded: the recorder's own plugins.\n            Lower bound: sites in statements the key holds under (b)-(d) are not counted.\nPRICE       Share of (merge verify, test) pairs whose key does not move; a pass assumed stored at the previous\n            merge verify; every refusal and the schedule ignored; a count of tests, not test time.\n            base  = fn.py design F2c (the 87.9% row), and F2c with functions run at import keyed (87.7% row).\n            A fall-back test's key additionally moves when\n              grain (i)  any first-party file its process loaded changed (by object id);\n              grain (ii) any first-party .py file its process loaded changed its import surface\n                         (keys.py::import_print: function bodies cut), or was added, removed or unparsable.\n                         Its executed functions by source are already in base.\n            \"Files its process loaded\", two stand-ins, neither is one process per test file:\n              worker  = the sample shard's import_time list (every repository module the one pytest worker had\n                        imported: all of the module's test files are collected) + the test's covered and pinned\n                        files. Overstates the set, so understates the share.\n              closure = the static first-party import closure (fn/closure.py over fn/py_sources.json) of the\n                        test's pinned and covered files. Counts function-local and TYPE_CHECKING imports and\n                        misses computed ones.\nVARIANTS    all sites; sites outside any tests directory only; the one site\n            orchestrator/tests/_spawn_seam_guard.py::_resolve taken out.\n",
+ "modules": {
+  "orchestrator": {
+   "tests": 304,
+   "worker_loaded_py_files": 2317,
+   "loaded_files_median": {
+    "worker": 2318.0,
+    "closure": 572.0
+   },
+   "fallback_share": {
+    "all": 1.0,
+    "no_tests_dir": 0.3355263157894737,
+    "no_seam_guard": 1.0,
+    "no_tests_dir_no_seam": 0.3355263157894737
+   },
+   "fallback_tests": {
+    "all": 304,
+    "no_tests_dir": 102,
+    "no_seam_guard": 304,
+    "no_tests_dir_no_seam": 102
+   },
+   "tests_by_reason": {
+    "computed_import": 304,
+    "computed_attribute": 304,
+    "dynamic_namespace": 2
+   },
+   "top_sites": [
+    [
+     "orchestrator/tests/_spawn_seam_guard.py::_resolve",
+     304
+    ],
+    [
+     "orchestrator/tests/_spawn_seam_guard.py::restore_spawn_seams",
+     304
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     64
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     64
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     63
+    ],
+    [
+     "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     30
+    ],
+    [
+     "orchestrator/tests/_orch_helpers.py::pydantic_spec",
+     21
+    ],
+    [
+     "orchestrator/src/orchestrator/routing.py::configured_model",
+     14
+    ],
+    [
+     "orchestrator/src/orchestrator/routing.py::resolve_route",
+     14
+    ],
+    [
+     "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.__post_init__",
+     13
+    ],
+    [
+     "orchestrator/src/orchestrator/artifacts.py::Plan.to_json",
+     13
+    ],
+    [
+     "orchestrator/src/orchestrator/artifacts.py::PlanLifecycle.markers_present",
+     13
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.7897362892525431,
+     "i_worker_all": 0.21210194604157454,
+     "i_worker_no_tests_dir": 0.6146201901813357,
+     "i_worker_no_seam_guard": 0.21210194604157454,
+     "i_worker_no_tests_dir_no_seam": 0.6146201901813357,
+     "i_worker_EVERY_TEST": 0.21210194604157454,
+     "ii_worker_all": 0.22877045555064132,
+     "ii_worker_no_tests_dir": 0.6201487173816895,
+     "ii_worker_no_seam_guard": 0.22877045555064132,
+     "ii_worker_no_tests_dir_no_seam": 0.6201487173816895,
+     "ii_worker_EVERY_TEST": 0.22877045555064132,
+     "i_closure_all": 0.48804455992923484,
+     "i_closure_no_tests_dir": 0.7045831490490934,
+     "i_closure_no_seam_guard": 0.48804455992923484,
+     "i_closure_no_tests_dir_no_seam": 0.7045831490490934,
+     "i_closure_EVERY_TEST": 0.48804455992923484,
+     "ii_closure_all": 0.5046854268022999,
+     "ii_closure_no_tests_dir": 0.7100840336134454,
+     "ii_closure_no_seam_guard": 0.5046854268022999,
+     "ii_closure_no_tests_dir_no_seam": 0.7100840336134454,
+     "ii_closure_EVERY_TEST": 0.5046854268022999
+    },
+    "F2ci": {
+     "no_fallback": 0.7867785272003538,
+     "i_worker_all": 0.21210194604157454,
+     "i_worker_no_tests_dir": 0.6136112339672711,
+     "i_worker_no_seam_guard": 0.21210194604157454,
+     "i_worker_no_tests_dir_no_seam": 0.6136112339672711,
+     "i_worker_EVERY_TEST": 0.21210194604157454,
+     "ii_worker_all": 0.22877045555064132,
+     "ii_worker_no_tests_dir": 0.6191397611676249,
+     "ii_worker_no_seam_guard": 0.22877045555064132,
+     "ii_worker_no_tests_dir_no_seam": 0.6191397611676249,
+     "ii_worker_EVERY_TEST": 0.22877045555064132,
+     "i_closure_all": 0.48804455992923484,
+     "i_closure_no_tests_dir": 0.7035741928350288,
+     "i_closure_no_seam_guard": 0.48804455992923484,
+     "i_closure_no_tests_dir_no_seam": 0.7035741928350288,
+     "i_closure_EVERY_TEST": 0.48804455992923484,
+     "ii_closure_all": 0.5046854268022999,
+     "ii_closure_no_tests_dir": 0.7090750773993808,
+     "ii_closure_no_seam_guard": 0.5046854268022999,
+     "ii_closure_no_tests_dir_no_seam": 0.7090750773993808,
+     "ii_closure_EVERY_TEST": 0.5046854268022999
+    }
+   }
+  },
+  "fused-memory": {
+   "tests": 421,
+   "worker_loaded_py_files": 2184,
+   "loaded_files_median": {
+    "worker": 2184.0,
+    "closure": 209.0
+   },
+   "fallback_share": {
+    "all": 0.15676959619952494,
+    "no_tests_dir": 0.1377672209026128,
+    "no_seam_guard": 0.15676959619952494,
+    "no_tests_dir_no_seam": 0.1377672209026128
+   },
+   "fallback_tests": {
+    "all": 66,
+    "no_tests_dir": 58,
+    "no_seam_guard": 66,
+    "no_tests_dir_no_seam": 58
+   },
+   "tests_by_reason": {
+    "computed_attribute": 65,
+    "computed_import": 2
+   },
+   "top_sites": [
+    [
+     "fused-memory/src/fused_memory/server/mem0_update_authz.py::_mem0_update_attr",
+     9
+    ],
+    [
+     "fused-memory/src/fused_memory/server/write_triage_judge.py::_judge_attr",
+     9
+    ],
+    [
+     "fused-memory/src/fused_memory/server/write_triage.py::_write_triage_attr",
+     6
+    ],
+    [
+     "fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator._guard_registry",
+     5
+    ],
+    [
+     "fused-memory/src/fused_memory/server/near_duplicate_guard.py::_reconciliation_attr",
+     4
+    ],
+    [
+     "fused-memory/src/fused_memory/config/reload.py::_iter_leaves",
+     4
+    ],
+    [
+     "fused-memory/src/fused_memory/reconciliation/task_filter.py::FilteredTaskTree.__post_init__",
+     4
+    ],
+    [
+     "fused-memory/src/fused_memory/llm/openai_responses.py::read_token_usage",
+     3
+    ],
+    [
+     "fused-memory/src/fused_memory/server/write_triage_judge.py::_llm_attr",
+     3
+    ],
+    [
+     "fused-memory/src/fused_memory/server/write_triage_judge.py::_provider_credentials",
+     3
+    ],
+    [
+     "fused-memory/src/fused_memory/backends/falkor_read_only.py::ReadOnlyGraphProxy.__getattr__",
+     3
+    ],
+    [
+     "fused-memory/src/fused_memory/reconciliation/consolidation_adjudicator_calibration.py::CalibrationRecord.__post_init__",
+     3
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.8975029441705423,
+     "i_worker_all": 0.805475159184814,
+     "i_worker_no_tests_dir": 0.8171021377672208,
+     "i_worker_no_seam_guard": 0.805475159184814,
+     "i_worker_no_tests_dir_no_seam": 0.8171021377672208,
+     "i_worker_EVERY_TEST": 0.29281023573324816,
+     "ii_worker_all": 0.8072416615102098,
+     "ii_worker_no_tests_dir": 0.8186690353100861,
+     "ii_worker_no_seam_guard": 0.8072416615102098,
+     "ii_worker_no_tests_dir_no_seam": 0.8186690353100861,
+     "ii_worker_EVERY_TEST": 0.30479650292421007,
+     "i_closure_all": 0.8501267490369069,
+     "i_closure_no_tests_dir": 0.8537096548833311,
+     "i_closure_no_seam_guard": 0.8501267490369069,
+     "i_closure_no_tests_dir_no_seam": 0.8537096548833311,
+     "i_closure_EVERY_TEST": 0.6387951855326454,
+     "ii_closure_all": 0.8512644962973313,
+     "ii_closure_no_tests_dir": 0.8548474021437553,
+     "ii_closure_no_seam_guard": 0.8512644962973313,
+     "ii_closure_no_tests_dir_no_seam": 0.8548474021437553,
+     "ii_closure_EVERY_TEST": 0.6428072416615103
+    },
+    "F2ci": {
+     "no_fallback": 0.8973332801053914,
+     "i_worker_all": 0.8053254555979161,
+     "i_worker_no_tests_dir": 0.8169524341803229,
+     "i_worker_no_seam_guard": 0.8053254555979161,
+     "i_worker_no_tests_dir_no_seam": 0.8169524341803229,
+     "i_worker_EVERY_TEST": 0.29281023573324816,
+     "ii_worker_all": 0.8070919579233119,
+     "ii_worker_no_tests_dir": 0.8185193317231881,
+     "ii_worker_no_seam_guard": 0.8070919579233119,
+     "ii_worker_no_tests_dir_no_seam": 0.8185193317231881,
+     "ii_worker_EVERY_TEST": 0.30479650292421007,
+     "i_closure_all": 0.849977045450009,
+     "i_closure_no_tests_dir": 0.853559951296433,
+     "i_closure_no_seam_guard": 0.849977045450009,
+     "i_closure_no_tests_dir_no_seam": 0.853559951296433,
+     "i_closure_EVERY_TEST": 0.6387951855326454,
+     "ii_closure_all": 0.8511147927104333,
+     "ii_closure_no_tests_dir": 0.8546976985568574,
+     "ii_closure_no_seam_guard": 0.8511147927104333,
+     "ii_closure_no_tests_dir_no_seam": 0.8546976985568574,
+     "ii_closure_EVERY_TEST": 0.6428072416615103
+    }
+   }
+  },
+  "tests--scripts": {
+   "tests": 244,
+   "worker_loaded_py_files": 744,
+   "loaded_files_median": {
+    "worker": 745.0,
+    "closure": 435.0
+   },
+   "fallback_share": {
+    "all": 0.12295081967213115,
+    "no_tests_dir": 0.0942622950819672,
+    "no_seam_guard": 0.12295081967213115,
+    "no_tests_dir_no_seam": 0.0942622950819672
+   },
+   "fallback_tests": {
+    "all": 30,
+    "no_tests_dir": 23,
+    "no_seam_guard": 30,
+    "no_tests_dir_no_seam": 23
+   },
+   "tests_by_reason": {
+    "computed_import": 8,
+    "computed_attribute": 21,
+    "dynamic_namespace": 7
+   },
+   "top_sites": [
+    [
+     "scripts/source_measures.py::require_complexipy",
+     7
+    ],
+    [
+     "orchestrator/src/orchestrator/t3_mcp_client.py::Credential.to_json",
+     7
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     5
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     5
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     5
+    ],
+    [
+     "tests/scripts/review_all_program_cli.py::load_program_module",
+     4
+    ],
+    [
+     "scripts/verify_budget_census.py::_import_from_family_dir",
+     3
+    ],
+    [
+     "scripts/verify_budget_census.py::gate_floor_rule",
+     3
+    ],
+    [
+     "orchestrator/src/orchestrator/verify_command_resources.py::_check_types",
+     3
+    ],
+    [
+     "orchestrator/src/orchestrator/verify_command_resources.py::_check_capture_agrees",
+     3
+    ],
+    [
+     "orchestrator/src/orchestrator/verify_command_resources.py::CommandResources.to_dict",
+     3
+    ],
+    [
+     "tests/scripts/test_review_all_program_gen_brief.py::_section_heading",
+     2
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9523694723791156,
+     "i_worker_all": 0.8942175230748037,
+     "i_worker_no_tests_dir": 0.9091989254718281,
+     "i_worker_no_seam_guard": 0.8942175230748037,
+     "i_worker_no_tests_dir_no_seam": 0.9091989254718281,
+     "i_worker_EVERY_TEST": 0.45150847224135554,
+     "ii_worker_all": 0.8966283234605318,
+     "ii_worker_no_tests_dir": 0.9110070257611241,
+     "ii_worker_no_seam_guard": 0.8966283234605318,
+     "ii_worker_no_tests_dir_no_seam": 0.9110070257611241,
+     "ii_worker_EVERY_TEST": 0.4720519355283097,
+     "i_closure_all": 0.9003995040639207,
+     "i_closure_no_tests_dir": 0.9138483262157322,
+     "i_closure_no_seam_guard": 0.9003995040639207,
+     "i_closure_no_tests_dir_no_seam": 0.9138483262157322,
+     "i_closure_EVERY_TEST": 0.5030479404876704,
+     "ii_closure_all": 0.9028103044496487,
+     "ii_closure_no_tests_dir": 0.9156564265050282,
+     "ii_closure_no_seam_guard": 0.9028103044496487,
+     "ii_closure_no_tests_dir_no_seam": 0.9156564265050282,
+     "ii_closure_EVERY_TEST": 0.5236086237773798
+    },
+    "F2ci": {
+     "no_fallback": 0.9523694723791156,
+     "i_worker_all": 0.8942175230748037,
+     "i_worker_no_tests_dir": 0.9091989254718281,
+     "i_worker_no_seam_guard": 0.8942175230748037,
+     "i_worker_no_tests_dir_no_seam": 0.9091989254718281,
+     "i_worker_EVERY_TEST": 0.45150847224135554,
+     "ii_worker_all": 0.8966283234605318,
+     "ii_worker_no_tests_dir": 0.9110070257611241,
+     "ii_worker_no_seam_guard": 0.8966283234605318,
+     "ii_worker_no_tests_dir_no_seam": 0.9110070257611241,
+     "ii_worker_EVERY_TEST": 0.4720519355283097,
+     "i_closure_all": 0.9003995040639207,
+     "i_closure_no_tests_dir": 0.9138483262157322,
+     "i_closure_no_seam_guard": 0.9003995040639207,
+     "i_closure_no_tests_dir_no_seam": 0.9138483262157322,
+     "i_closure_EVERY_TEST": 0.5030479404876704,
+     "ii_closure_all": 0.9028103044496487,
+     "ii_closure_no_tests_dir": 0.9156564265050282,
+     "ii_closure_no_seam_guard": 0.9028103044496487,
+     "ii_closure_no_tests_dir_no_seam": 0.9156564265050282,
+     "ii_closure_EVERY_TEST": 0.5236086237773798
+    }
+   }
+  },
+  "shared": {
+   "tests": 260,
+   "worker_loaded_py_files": 339,
+   "loaded_files_median": {
+    "worker": 340.0,
+    "closure": 42.0
+   },
+   "fallback_share": {
+    "all": 0.03461538461538462,
+    "no_tests_dir": 0.026923076923076925,
+    "no_seam_guard": 0.03461538461538462,
+    "no_tests_dir_no_seam": 0.026923076923076925
+   },
+   "fallback_tests": {
+    "all": 9,
+    "no_tests_dir": 7,
+    "no_seam_guard": 9,
+    "no_tests_dir_no_seam": 7
+   },
+   "tests_by_reason": {
+    "computed_attribute": 8,
+    "dynamic_namespace": 1
+   },
+   "top_sites": [
+    [
+     "shared/src/shared/testing.py::make_gate_mock",
+     3
+    ],
+    [
+     "shared/src/shared/before_done_paths.py::BeforeDonePaths.__post_init__",
+     1
+    ],
+    [
+     "shared/tests/test_cancel_dispositions.py::test_every_variant_is_frozen",
+     1
+    ],
+    [
+     "shared/src/shared/config_reload.py::_child",
+     1
+    ],
+    [
+     "shared/src/shared/task_metadata.py::DoneProvenance._check_conditional_requirements",
+     1
+    ],
+    [
+     "shared/tests/test_mcp_markup_middleware_corpus.py::_synthetic_tool",
+     1
+    ],
+    [
+     "shared/tests/test_psi.py::_configured_cfg",
+     1
+    ],
+    [
+     "shared/src/shared/psi.py::PsiSample._tripping_arms",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9718002585649644,
+     "i_worker_all": 0.9671299288946348,
+     "i_worker_no_tests_dir": 0.9682449903038138,
+     "i_worker_no_seam_guard": 0.9671299288946348,
+     "i_worker_no_tests_dir_no_seam": 0.9682449903038138,
+     "i_worker_EVERY_TEST": 0.8317388493859083,
+     "ii_worker_all": 0.9671299288946348,
+     "ii_worker_no_tests_dir": 0.9682449903038138,
+     "ii_worker_no_seam_guard": 0.9671299288946348,
+     "ii_worker_no_tests_dir_no_seam": 0.9682449903038138,
+     "ii_worker_EVERY_TEST": 0.8317388493859083,
+     "i_closure_all": 0.9703943115707822,
+     "i_closure_no_tests_dir": 0.970830639948287,
+     "i_closure_no_seam_guard": 0.9703943115707822,
+     "i_closure_no_tests_dir_no_seam": 0.970830639948287,
+     "i_closure_EVERY_TEST": 0.929573367808662,
+     "ii_closure_all": 0.9703943115707822,
+     "ii_closure_no_tests_dir": 0.970830639948287,
+     "ii_closure_no_seam_guard": 0.9703943115707822,
+     "ii_closure_no_tests_dir_no_seam": 0.970830639948287,
+     "ii_closure_EVERY_TEST": 0.9296056884292179
+    },
+    "F2ci": {
+     "no_fallback": 0.9717194570135747,
+     "i_worker_all": 0.967049127343245,
+     "i_worker_no_tests_dir": 0.968164188752424,
+     "i_worker_no_seam_guard": 0.967049127343245,
+     "i_worker_no_tests_dir_no_seam": 0.968164188752424,
+     "i_worker_EVERY_TEST": 0.8317388493859083,
+     "ii_worker_all": 0.967049127343245,
+     "ii_worker_no_tests_dir": 0.968164188752424,
+     "ii_worker_no_seam_guard": 0.967049127343245,
+     "ii_worker_no_tests_dir_no_seam": 0.968164188752424,
+     "ii_worker_EVERY_TEST": 0.8317388493859083,
+     "i_closure_all": 0.9703135100193924,
+     "i_closure_no_tests_dir": 0.9707498383968972,
+     "i_closure_no_seam_guard": 0.9703135100193924,
+     "i_closure_no_tests_dir_no_seam": 0.9707498383968972,
+     "i_closure_EVERY_TEST": 0.929573367808662,
+     "ii_closure_all": 0.9703135100193924,
+     "ii_closure_no_tests_dir": 0.9707498383968972,
+     "ii_closure_no_seam_guard": 0.9703135100193924,
+     "ii_closure_no_tests_dir_no_seam": 0.9707498383968972,
+     "ii_closure_EVERY_TEST": 0.9296056884292179
+    }
+   }
+  },
+  "escalation": {
+   "tests": 209,
+   "worker_loaded_py_files": 656,
+   "loaded_files_median": {
+    "worker": 657.0,
+    "closure": 461.0
+   },
+   "fallback_share": {
+    "all": 0.19617224880382775,
+    "no_tests_dir": 0.16267942583732056,
+    "no_seam_guard": 0.19617224880382775,
+    "no_tests_dir_no_seam": 0.16267942583732056
+   },
+   "fallback_tests": {
+    "all": 41,
+    "no_tests_dir": 34,
+    "no_seam_guard": 41,
+    "no_tests_dir_no_seam": 34
+   },
+   "tests_by_reason": {
+    "computed_attribute": 40,
+    "computed_import": 16
+   },
+   "top_sites": [
+    [
+     "orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table",
+     19
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._validate_models_in_allowlist",
+     19
+    ],
+    [
+     "orchestrator/src/orchestrator/config.py::OrchestratorConfig._honor_deprecated_simple_task_scalars",
+     19
+    ],
+    [
+     "orchestrator/src/orchestrator/merge_lane/__init__.py::<module __getattr__>",
+     16
+    ],
+    [
+     "escalation/src/escalation/store_identity.py::StoreIdentity._require_project_fields_match_kind",
+     10
+    ],
+    [
+     "orchestrator/src/orchestrator/merge_lane/__init__.py::__getattr__",
+     9
+    ],
+    [
+     "escalation/tests/test_pins.py::_bucket_of",
+     5
+    ],
+    [
+     "escalation/src/escalation/shadow_ruling.py::ShadowRuling.to_note_line",
+     3
+    ],
+    [
+     "escalation/tests/test_merge_request_lane.py::_stub_git_ops",
+     2
+    ],
+    [
+     "escalation/tests/test_git_authority.py::_probe_git_ops",
+     1
+    ],
+    [
+     "scripts/legibility/trickle_state.py::RunCounters.__post_init__",
+     1
+    ],
+    [
+     "scripts/legibility/nightly.py::NightlyResult.__post_init__",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9329741465964376,
+     "i_worker_all": 0.8600176912870411,
+     "i_worker_no_tests_dir": 0.8753367375658397,
+     "i_worker_no_seam_guard": 0.8600176912870411,
+     "i_worker_no_tests_dir_no_seam": 0.8753367375658397,
+     "i_worker_EVERY_TEST": 0.49575811185718305,
+     "ii_worker_all": 0.8633147038719794,
+     "ii_worker_no_tests_dir": 0.8780708455631057,
+     "ii_worker_no_seam_guard": 0.8633147038719794,
+     "ii_worker_no_tests_dir_no_seam": 0.8780708455631057,
+     "ii_worker_EVERY_TEST": 0.5125648345462587,
+     "i_closure_all": 0.8623899320493748,
+     "i_closure_no_tests_dir": 0.8773270073579671,
+     "i_closure_no_seam_guard": 0.8623899320493748,
+     "i_closure_no_tests_dir_no_seam": 0.8773270073579671,
+     "i_closure_EVERY_TEST": 0.5076595231393993,
+     "ii_closure_all": 0.8664910940452736,
+     "ii_closure_no_tests_dir": 0.8807245386192755,
+     "ii_closure_no_seam_guard": 0.8664910940452736,
+     "ii_closure_no_tests_dir_no_seam": 0.8807245386192755,
+     "ii_closure_EVERY_TEST": 0.5284668891480037
+    },
+    "F2ci": {
+     "no_fallback": 0.9326323830967794,
+     "i_worker_all": 0.859816653934301,
+     "i_worker_no_tests_dir": 0.8751357002130996,
+     "i_worker_no_seam_guard": 0.859816653934301,
+     "i_worker_no_tests_dir_no_seam": 0.8751357002130996,
+     "i_worker_EVERY_TEST": 0.49575811185718305,
+     "ii_worker_all": 0.8631136665192393,
+     "ii_worker_no_tests_dir": 0.8778698082103655,
+     "ii_worker_no_seam_guard": 0.8631136665192393,
+     "ii_worker_no_tests_dir_no_seam": 0.8778698082103655,
+     "ii_worker_EVERY_TEST": 0.5125648345462587,
+     "i_closure_all": 0.8621888946966346,
+     "i_closure_no_tests_dir": 0.877125970005227,
+     "i_closure_no_seam_guard": 0.8621888946966346,
+     "i_closure_no_tests_dir_no_seam": 0.877125970005227,
+     "i_closure_EVERY_TEST": 0.5076595231393993,
+     "ii_closure_all": 0.8662900566925335,
+     "ii_closure_no_tests_dir": 0.8805235012665353,
+     "ii_closure_no_seam_guard": 0.8662900566925335,
+     "ii_closure_no_tests_dir_no_seam": 0.8805235012665353,
+     "ii_closure_EVERY_TEST": 0.5284668891480037
+    }
+   }
+  },
+  "dashboard": {
+   "tests": 170,
+   "worker_loaded_py_files": 315,
+   "loaded_files_median": {
+    "worker": 316.0,
+    "closure": 179.0
+   },
+   "fallback_share": {
+    "all": 0.07647058823529412,
+    "no_tests_dir": 0.07647058823529412,
+    "no_seam_guard": 0.07647058823529412,
+    "no_tests_dir_no_seam": 0.07647058823529412
+   },
+   "fallback_tests": {
+    "all": 13,
+    "no_tests_dir": 13,
+    "no_seam_guard": 13,
+    "no_tests_dir_no_seam": 13
+   },
+   "tests_by_reason": {
+    "computed_attribute": 13
+   },
+   "top_sites": [
+    [
+     "dashboard/src/dashboard/data/quality_markers.py::MarkerSource._details",
+     9
+    ],
+    [
+     "dashboard/src/dashboard/data/quality_store.py::_encode_git_check",
+     4
+    ],
+    [
+     "dashboard/src/dashboard/data/quality_store.py::_encode_row",
+     3
+    ],
+    [
+     "dashboard/src/dashboard/data/quality_snapshots.py::_state_fields",
+     2
+    ],
+    [
+     "dashboard/src/dashboard/http_pool.py::_resolve_pool",
+     1
+    ],
+    [
+     "dashboard/src/dashboard/data/quality_store.py::_ProjectTable.encode",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9641868512110726,
+     "i_worker_all": 0.9537567968363816,
+     "i_worker_no_tests_dir": 0.9537567968363816,
+     "i_worker_no_seam_guard": 0.9537567968363816,
+     "i_worker_no_tests_dir_no_seam": 0.9537567968363816,
+     "i_worker_EVERY_TEST": 0.8234799802273851,
+     "ii_worker_all": 0.9537567968363816,
+     "ii_worker_no_tests_dir": 0.9537567968363816,
+     "ii_worker_no_seam_guard": 0.9537567968363816,
+     "ii_worker_no_tests_dir_no_seam": 0.9537567968363816,
+     "ii_worker_EVERY_TEST": 0.8234799802273851,
+     "i_closure_all": 0.9524715768660406,
+     "i_closure_no_tests_dir": 0.9524715768660406,
+     "i_closure_no_seam_guard": 0.9524715768660406,
+     "i_closure_no_tests_dir_no_seam": 0.9524715768660406,
+     "i_closure_EVERY_TEST": 0.8065991102323282,
+     "ii_closure_all": 0.9524715768660406,
+     "ii_closure_no_tests_dir": 0.9524715768660406,
+     "ii_closure_no_seam_guard": 0.9524715768660406,
+     "ii_closure_no_tests_dir_no_seam": 0.9524715768660406,
+     "ii_closure_EVERY_TEST": 0.8065991102323282
+    },
+    "F2ci": {
+     "no_fallback": 0.964087988136431,
+     "i_worker_all": 0.95365793376174,
+     "i_worker_no_tests_dir": 0.95365793376174,
+     "i_worker_no_seam_guard": 0.95365793376174,
+     "i_worker_no_tests_dir_no_seam": 0.95365793376174,
+     "i_worker_EVERY_TEST": 0.8234799802273851,
+     "ii_worker_all": 0.95365793376174,
+     "ii_worker_no_tests_dir": 0.95365793376174,
+     "ii_worker_no_seam_guard": 0.95365793376174,
+     "ii_worker_no_tests_dir_no_seam": 0.95365793376174,
+     "ii_worker_EVERY_TEST": 0.8234799802273851,
+     "i_closure_all": 0.9523727137913989,
+     "i_closure_no_tests_dir": 0.9523727137913989,
+     "i_closure_no_seam_guard": 0.9523727137913989,
+     "i_closure_no_tests_dir_no_seam": 0.9523727137913989,
+     "i_closure_EVERY_TEST": 0.8065991102323282,
+     "ii_closure_all": 0.9523727137913989,
+     "ii_closure_no_tests_dir": 0.9523727137913989,
+     "ii_closure_no_seam_guard": 0.9523727137913989,
+     "ii_closure_no_tests_dir_no_seam": 0.9523727137913989,
+     "ii_closure_EVERY_TEST": 0.8065991102323282
+    }
+   }
+  },
+  "client-feed": {
+   "tests": 347,
+   "worker_loaded_py_files": 102,
+   "loaded_files_median": {
+    "worker": 102.0,
+    "closure": 43.0
+   },
+   "fallback_share": {
+    "all": 0.11239193083573487,
+    "no_tests_dir": 0.06340057636887608,
+    "no_seam_guard": 0.11239193083573487,
+    "no_tests_dir_no_seam": 0.06340057636887608
+   },
+   "fallback_tests": {
+    "all": 39,
+    "no_tests_dir": 22,
+    "no_seam_guard": 39,
+    "no_tests_dir_no_seam": 22
+   },
+   "tests_by_reason": {
+    "computed_attribute": 39
+   },
+   "top_sites": [
+    [
+     "client-feed/src/client_feed/envelope.py::payload",
+     13
+    ],
+    [
+     "client-feed/src/client_feed/validate.py::_compare_with_state",
+     13
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_record_model_is_frozen",
+     5
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_record_model_validates_its_sample_and_rejects_an_unknown_key",
+     4
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_token_types_reject_anything_else",
+     4
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_token_types_accept_an_ascii_token",
+     2
+    ],
+    [
+     "client-feed/tests/test_contract_models.py::test_feed_owned_vocabularies",
+     2
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.978616230353813,
+     "i_worker_all": 0.9734216453151866,
+     "i_worker_no_tests_dir": 0.975685951614075,
+     "i_worker_no_seam_guard": 0.9734216453151866,
+     "i_worker_no_tests_dir_no_seam": 0.975685951614075,
+     "i_worker_EVERY_TEST": 0.9327731092436975,
+     "ii_worker_all": 0.9734216453151866,
+     "ii_worker_no_tests_dir": 0.975685951614075,
+     "ii_worker_no_seam_guard": 0.9734216453151866,
+     "ii_worker_no_tests_dir_no_seam": 0.975685951614075,
+     "ii_worker_EVERY_TEST": 0.9327731092436975,
+     "i_closure_all": 0.9720049403046521,
+     "i_closure_no_tests_dir": 0.9740634005763689,
+     "i_closure_no_seam_guard": 0.9720049403046521,
+     "i_closure_no_tests_dir_no_seam": 0.9740634005763689,
+     "i_closure_EVERY_TEST": 0.9245513767466641,
+     "ii_closure_all": 0.9720049403046521,
+     "ii_closure_no_tests_dir": 0.9740634005763689,
+     "ii_closure_no_seam_guard": 0.9720049403046521,
+     "ii_closure_no_tests_dir_no_seam": 0.9740634005763689,
+     "ii_closure_EVERY_TEST": 0.9245513767466641
+    },
+    "F2ci": {
+     "no_fallback": 0.978616230353813,
+     "i_worker_all": 0.9734216453151866,
+     "i_worker_no_tests_dir": 0.975685951614075,
+     "i_worker_no_seam_guard": 0.9734216453151866,
+     "i_worker_no_tests_dir_no_seam": 0.975685951614075,
+     "i_worker_EVERY_TEST": 0.9327731092436975,
+     "ii_worker_all": 0.9734216453151866,
+     "ii_worker_no_tests_dir": 0.975685951614075,
+     "ii_worker_no_seam_guard": 0.9734216453151866,
+     "ii_worker_no_tests_dir_no_seam": 0.975685951614075,
+     "ii_worker_EVERY_TEST": 0.9327731092436975,
+     "i_closure_all": 0.9720049403046521,
+     "i_closure_no_tests_dir": 0.9740634005763689,
+     "i_closure_no_seam_guard": 0.9720049403046521,
+     "i_closure_no_tests_dir_no_seam": 0.9740634005763689,
+     "i_closure_EVERY_TEST": 0.9245513767466641,
+     "ii_closure_all": 0.9720049403046521,
+     "ii_closure_no_tests_dir": 0.9740634005763689,
+     "ii_closure_no_seam_guard": 0.9720049403046521,
+     "ii_closure_no_tests_dir_no_seam": 0.9740634005763689,
+     "ii_closure_EVERY_TEST": 0.9245513767466641
+    }
+   }
+  },
+  "cockpit": {
+   "tests": 44,
+   "worker_loaded_py_files": 76,
+   "loaded_files_median": {
+    "worker": 76.0,
+    "closure": 44.0
+   },
+   "fallback_share": {
+    "all": 0.13636363636363635,
+    "no_tests_dir": 0.13636363636363635,
+    "no_seam_guard": 0.13636363636363635,
+    "no_tests_dir_no_seam": 0.13636363636363635
+   },
+   "fallback_tests": {
+    "all": 6,
+    "no_tests_dir": 6,
+    "no_seam_guard": 6,
+    "no_tests_dir_no_seam": 6
+   },
+   "tests_by_reason": {
+    "computed_attribute": 6
+   },
+   "top_sites": [
+    [
+     "cockpit/src/cockpit/registry_reader.py::build_snapshot",
+     6
+    ],
+    [
+     "cockpit/src/cockpit/app.py::_decisions_snapshot",
+     6
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9789915966386554,
+     "i_worker_all": 0.9789915966386554,
+     "i_worker_no_tests_dir": 0.9789915966386554,
+     "i_worker_no_seam_guard": 0.9789915966386554,
+     "i_worker_no_tests_dir_no_seam": 0.9789915966386554,
+     "i_worker_EVERY_TEST": 0.9789915966386554,
+     "ii_worker_all": 0.9789915966386554,
+     "ii_worker_no_tests_dir": 0.9789915966386554,
+     "ii_worker_no_seam_guard": 0.9789915966386554,
+     "ii_worker_no_tests_dir_no_seam": 0.9789915966386554,
+     "ii_worker_EVERY_TEST": 0.9789915966386554,
+     "i_closure_all": 0.9732620320855615,
+     "i_closure_no_tests_dir": 0.9732620320855615,
+     "i_closure_no_seam_guard": 0.9732620320855615,
+     "i_closure_no_tests_dir_no_seam": 0.9732620320855615,
+     "i_closure_EVERY_TEST": 0.9369747899159664,
+     "ii_closure_all": 0.9732620320855615,
+     "ii_closure_no_tests_dir": 0.9732620320855615,
+     "ii_closure_no_seam_guard": 0.9732620320855615,
+     "ii_closure_no_tests_dir_no_seam": 0.9732620320855615,
+     "ii_closure_EVERY_TEST": 0.9369747899159664
+    },
+    "F2ci": {
+     "no_fallback": 0.9789915966386554,
+     "i_worker_all": 0.9789915966386554,
+     "i_worker_no_tests_dir": 0.9789915966386554,
+     "i_worker_no_seam_guard": 0.9789915966386554,
+     "i_worker_no_tests_dir_no_seam": 0.9789915966386554,
+     "i_worker_EVERY_TEST": 0.9789915966386554,
+     "ii_worker_all": 0.9789915966386554,
+     "ii_worker_no_tests_dir": 0.9789915966386554,
+     "ii_worker_no_seam_guard": 0.9789915966386554,
+     "ii_worker_no_tests_dir_no_seam": 0.9789915966386554,
+     "ii_worker_EVERY_TEST": 0.9789915966386554,
+     "i_closure_all": 0.9732620320855615,
+     "i_closure_no_tests_dir": 0.9732620320855615,
+     "i_closure_no_seam_guard": 0.9732620320855615,
+     "i_closure_no_tests_dir_no_seam": 0.9732620320855615,
+     "i_closure_EVERY_TEST": 0.9369747899159664,
+     "ii_closure_all": 0.9732620320855615,
+     "ii_closure_no_tests_dir": 0.9732620320855615,
+     "ii_closure_no_seam_guard": 0.9732620320855615,
+     "ii_closure_no_tests_dir_no_seam": 0.9732620320855615,
+     "ii_closure_EVERY_TEST": 0.9369747899159664
+    }
+   }
+  },
+  "sampler": {
+   "tests": 97,
+   "worker_loaded_py_files": 35,
+   "loaded_files_median": {
+    "worker": 36.0,
+    "closure": 48.0
+   },
+   "fallback_share": {
+    "all": 0.061855670103092786,
+    "no_tests_dir": 0.0,
+    "no_seam_guard": 0.061855670103092786,
+    "no_tests_dir_no_seam": 0.0
+   },
+   "fallback_tests": {
+    "all": 6,
+    "no_tests_dir": 0,
+    "no_seam_guard": 6,
+    "no_tests_dir_no_seam": 0
+   },
+   "tests_by_reason": {
+    "computed_attribute": 6
+   },
+   "top_sites": [
+    [
+     "sampler/tests/test_load_store.py::_CountingConnection.__getattr__",
+     3
+    ],
+    [
+     "sampler/tests/test_due_groups.py::_Connection.__getattr__",
+     2
+    ],
+    [
+     "sampler/tests/test_metric_groups.py::TestConstructionInvariants.test_specs_and_groups_are_frozen",
+     1
+    ]
+   ],
+   "unmoved": {
+    "F2c": {
+     "no_fallback": 0.9778220566577146,
+     "i_worker_all": 0.9773455774062202,
+     "i_worker_no_tests_dir": 0.9778220566577146,
+     "i_worker_no_seam_guard": 0.9773455774062202,
+     "i_worker_no_tests_dir_no_seam": 0.9778220566577146,
+     "i_worker_EVERY_TEST": 0.9705882352941176,
+     "ii_worker_all": 0.9773455774062202,
+     "ii_worker_no_tests_dir": 0.9778220566577146,
+     "ii_worker_no_seam_guard": 0.9773455774062202,
+     "ii_worker_no_tests_dir_no_seam": 0.9778220566577146,
+     "ii_worker_EVERY_TEST": 0.9705882352941176,
+     "i_closure_all": 0.9750064974443385,
+     "i_closure_no_tests_dir": 0.9778220566577146,
+     "i_closure_no_seam_guard": 0.9750064974443385,
+     "i_closure_no_tests_dir_no_seam": 0.9778220566577146,
+     "i_closure_EVERY_TEST": 0.9327731092436975,
+     "ii_closure_all": 0.9750064974443385,
+     "ii_closure_no_tests_dir": 0.9778220566577146,
+     "ii_closure_no_seam_guard": 0.9750064974443385,
+     "ii_closure_no_tests_dir_no_seam": 0.9778220566577146,
+     "ii_closure_EVERY_TEST": 0.9327731092436975
+    },
+    "F2ci": {
+     "no_fallback": 0.9778220566577146,
+     "i_worker_all": 0.9773455774062202,
+     "i_worker_no_tests_dir": 0.9778220566577146,
+     "i_worker_no_seam_guard": 0.9773455774062202,
+     "i_worker_no_tests_dir_no_seam": 0.9778220566577146,
+     "i_worker_EVERY_TEST": 0.9705882352941176,
+     "ii_worker_all": 0.9773455774062202,
+     "ii_worker_no_tests_dir": 0.9778220566577146,
+     "ii_worker_no_seam_guard": 0.9773455774062202,
+     "ii_worker_no_tests_dir_no_seam": 0.9778220566577146,
+     "ii_worker_EVERY_TEST": 0.9705882352941176,
+     "i_closure_all": 0.9750064974443385,
+     "i_closure_no_tests_dir": 0.9778220566577146,
+     "i_closure_no_seam_guard": 0.9750064974443385,
+     "i_closure_no_tests_dir_no_seam": 0.9778220566577146,
+     "i_closure_EVERY_TEST": 0.9327731092436975,
+     "ii_closure_all": 0.9750064974443385,
+     "ii_closure_no_tests_dir": 0.9778220566577146,
+     "ii_closure_no_seam_guard": 0.9750064974443385,
+     "ii_closure_no_tests_dir_no_seam": 0.9778220566577146,
+     "ii_closure_EVERY_TEST": 0.9327731092436975
+    }
+   }
+  }
+ },
+ "pooled": {
+  "fallback_share": {
+   "all": 0.44111076028823626,
+   "no_tests_dir": 0.18910731349426713,
+   "no_seam_guard": 0.44111076028823626,
+   "no_tests_dir_no_seam": 0.18910731349426713
+  },
+  "unmoved": {
+   "F2c": {
+    "no_fallback": 0.8785892477192093,
+    "i_worker_all": 0.6302135151655504,
+    "i_worker_no_tests_dir": 0.781623117899266,
+    "i_worker_no_seam_guard": 0.6302135151655504,
+    "i_worker_no_tests_dir_no_seam": 0.781623117899266,
+    "i_worker_EVERY_TEST": 0.3783794900312679,
+    "ii_worker_all": 0.6371997519412025,
+    "ii_worker_no_tests_dir": 0.7844332403851623,
+    "ii_worker_no_seam_guard": 0.6371997519412025,
+    "ii_worker_no_tests_dir_no_seam": 0.7844332403851623,
+    "ii_worker_EVERY_TEST": 0.39140898558723275,
+    "i_closure_all": 0.7450975443469325,
+    "i_closure_no_tests_dir": 0.8265985481788932,
+    "i_closure_no_seam_guard": 0.7450975443469325,
+    "i_closure_no_tests_dir_no_seam": 0.8265985481788932,
+    "i_closure_EVERY_TEST": 0.6044173903301859,
+    "ii_closure_all": 0.7518954393385711,
+    "ii_closure_no_tests_dir": 0.8292801736518647,
+    "ii_closure_no_seam_guard": 0.7518954393385711,
+    "ii_closure_no_tests_dir_no_seam": 0.8292801736518647,
+    "ii_closure_EVERY_TEST": 0.6150061070098879
+   },
+   "F2ci": {
+    "no_fallback": 0.8774469698914924,
+    "i_worker_all": 0.6301480710376618,
+    "i_worker_no_tests_dir": 0.7811938673704586,
+    "i_worker_no_seam_guard": 0.6301480710376618,
+    "i_worker_no_tests_dir_no_seam": 0.7811938673704586,
+    "i_worker_EVERY_TEST": 0.3783794900312679,
+    "ii_worker_all": 0.6371343078133137,
+    "ii_worker_no_tests_dir": 0.7840039898563549,
+    "ii_worker_no_seam_guard": 0.6371343078133137,
+    "ii_worker_no_tests_dir_no_seam": 0.7840039898563549,
+    "ii_worker_EVERY_TEST": 0.39140898558723275,
+    "i_closure_all": 0.7450321002190439,
+    "i_closure_no_tests_dir": 0.8261692976500858,
+    "i_closure_no_seam_guard": 0.7450321002190439,
+    "i_closure_no_tests_dir_no_seam": 0.8261692976500858,
+    "i_closure_EVERY_TEST": 0.6044173903301859,
+    "ii_closure_all": 0.7518299952106824,
+    "ii_closure_no_tests_dir": 0.8288509231230573,
+    "ii_closure_no_seam_guard": 0.7518299952106824,
+    "ii_closure_no_tests_dir_no_seam": 0.8288509231230573,
+    "ii_closure_EVERY_TEST": 0.6150061070098879
+   }
+  }
+ },
+ "pool_weights": {
+  "orchestrator": 47444,
+  "fused-memory": 42055,
+  "tests--scripts": 17396,
+  "shared": 13248,
+  "dashboard": 5075,
+  "escalation": 3696,
+  "client-feed": 1737,
+  "cockpit": 542,
+  "sampler": 385
+ }
+}

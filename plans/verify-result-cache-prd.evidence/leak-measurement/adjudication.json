@@ -1,0 +1,147 @@
+{
+ "_rule": "Every candidate leak (a judged pair whose key did not move under at least one of D0x/D3/D4/D2) is adjudicated; no sampling. verdict: real_leak | noise | undecided.",
+ "merge:814200|orchestrator/tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_clock_closes_with_the_command_not_after_the_diagnostics": {
+  "verdict": "noise",
+  "class": "flaky timing assertion",
+  "breaking_file": "none: diff is fused-memory lock_charter_guard.py, shared/locking.py and 2 tests; none on the test's code path",
+  "reason": "wall-clock bound 0.46s < 0.25s; the test failed in 13 of 173 archived runs across 10+ unrelated branches"
+ },
+ "task:10995:2026-12-05T15:15:19.216836+00:00|fused-memory/tests/test_plan_route_e2e.py::TestACappedPlanThroughMemoryService::test_a_capped_write_parks_behind_one_l2_and_drains_when_the_plan_returns": {
+  "verdict": "noise",
+  "class": "flaky async race",
+  "breaking_file": "none: the only fused-memory change B..T is one integer in fused-memory/scripts/_timing_dependence_debt.py (a lint budget for an orchestrator test); the other 29 files are orchestrator merge_lane code and tests the fused-memory test does not import",
+  "reason": "'nothing parked' async assertion; failed once in 227 archived runs; fused-memory src identical to B"
+ },
+ "merge-cancelled:807031|dashboard/tests/test_mcp_fanout.py::TestTTLCacheSparesABypassRunningOnAnotherLiveLoop::test_a_live_foreign_loops_bypass_keeps_both_its_roster_entries": {
+  "verdict": "noise",
+  "class": "flaky async race",
+  "breaking_file": "none: diff touches no dashboard path (fused-memory server, orchestrator workflow, CLAUDE.md)",
+  "reason": "asyncio task-roster race in TTLCache; dashboard/ subtree identical to B; failed once in 171 archived runs"
+ },
+ "merge:784819|orchestrator/tests/test_verify.py::TestRunVerificationThreadsEachLegsOwnDuration::test_two_killed_legs_each_report_their_own_duration": {
+  "verdict": "noise",
+  "class": "flaky timing assertion",
+  "breaking_file": "none: one-file diff under scripts/",
+  "reason": "duration bound 0.44s < 0.25s; 13 of 174 archived runs fail it, across unrelated branches"
+ },
+ "merge:771777|orchestrator/tests/test_verify.py::TestRunVerificationThreadsEachLegsOwnDuration::test_two_killed_legs_each_report_their_own_duration": {
+  "verdict": "noise",
+  "class": "flaky timing assertion",
+  "breaking_file": "none: diff is dashboard, fused-memory, shared/write_queue_statuses.py; orchestrator/ subtree identical to B",
+  "reason": "same timing test as above; the same branch's previous verify (tip 37ed98c, 12:54) passed it with byte-identical orchestrator/ and shared/"
+ },
+ "merge:771777|orchestrator/tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_clock_closes_with_the_command_not_after_the_diagnostics": {
+  "verdict": "noise",
+  "class": "flaky timing assertion",
+  "breaking_file": "none (as above)",
+  "reason": "timing bound 0.65s < 0.25s; same verify ran on a loaded host (4 timing tests red together)"
+ },
+ "merge:771777|orchestrator/tests/test_verify_scope_memory.py::TestScopeSpawnCarriesMemoryLimits::test_every_leg_scope_carries_configured_limits[merge]": {
+  "verdict": "noise",
+  "class": "flaky (same code passed)",
+  "breaking_file": "none: orchestrator/ and shared/ byte-identical between the passing verify 37ed98c (12:54) and this failing tip 17ea5cf (14:14)",
+  "reason": "fake systemd-run recorded 0 of 3 scope spawns; 1 of 173 archived runs; co-failed with the load-sensitive timing tests"
+ },
+ "merge:771777|orchestrator/tests/test_verify_scope_memory.py::TestScopeSpawnCarriesMemoryLimits::test_reloaded_limit_applies_to_next_spawn": {
+  "verdict": "noise",
+  "class": "flaky (same code passed)",
+  "breaking_file": "none (as above)",
+  "reason": "same as its sibling: 0 of 3 spawns recorded; same code passed 80 minutes earlier"
+ },
+ "merge:797315|orchestrator/tests/test_merge_queue_restart_hook.py::test_cancelled_owned_request_is_kept_in_the_journal": {
+  "verdict": "noise",
+  "class": "infrastructure timeout",
+  "breaking_file": "none: 2-file fused-memory diff",
+  "reason": "pytest-timeout >300s in teardown; 5 of 173 runs, on 5 unrelated branches"
+ },
+ "merge:793344|orchestrator/tests/test_merge_queue_restart_hook.py::test_cancelled_owned_request_is_kept_in_the_journal": {
+  "verdict": "noise",
+  "class": "infrastructure timeout",
+  "breaking_file": "none: diff is fused-memory config, scripts/tests and shared/project_layout.py (an import-print change D0x/D3/D4 see; only D2 misses it); the failure is a teardown hang, not an assertion",
+  "reason": "teardown timeout as above"
+ },
+ "merge:793344|orchestrator/tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_clock_closes_with_the_command_not_after_the_diagnostics": {
+  "verdict": "noise",
+  "class": "flaky timing assertion",
+  "breaking_file": "none",
+  "reason": "0.28s < 0.25s timing bound; 13 of 173 runs"
+ },
+ "merge:800321|orchestrator/tests/test_verify.py::TestRunVerificationThreadsEachLegsOwnDuration::test_two_killed_legs_each_report_their_own_duration": {
+  "verdict": "noise",
+  "class": "flaky timing assertion",
+  "breaking_file": "none: diff scripts/deploy, scripts/tests, shared/cli_invoke.py",
+  "reason": "0.37s < 0.25s timing bound"
+ },
+ "merge:809535|orchestrator/tests/test_verify_admission_order_integration.py::TestPlanEvent::test_a_plans_later_legs_keep_its_place_ahead_of_a_later_plan": {
+  "verdict": "noise",
+  "class": "flaky ordering race",
+  "breaking_file": "none: the diff is one fused-memory test file",
+  "reason": "timestamps 141 ms out of order between two plans; 1 of 175 runs; an orchestrator test cannot read a fused-memory test file"
+ },
+ "merge:809535|orchestrator/tests/test_verify_summary_facts.py::TestTheSlotWaitIsRecorded::test_a_gated_test_leg_records_its_wait_and_not_as_command_time": {
+  "verdict": "noise",
+  "class": "flaky timing assertion",
+  "breaking_file": "none: one fused-memory test file",
+  "reason": "1.38s < 0.36s timing bound; 8 of 174 runs across unrelated branches"
+ },
+ "merge:807026|orchestrator/tests/test_harness_lifecycle_registry.py::TestLifecycleRegistrationOrder::test_scheduled_deploy_settle_follows_the_recon_sweep_gate": {
+  "verdict": "noise",
+  "class": "main already red (baseline broken)",
+  "breaking_file": "dark-factory-orchestrator.yaml, changed by direct-to-main commit 4987b6c512 (19:04) which is an ancestor of this B; the B..T diff (fused-memory files) is innocent",
+  "reason": "the test reads the operational yaml (main-tip sweep turned off) through a shard-wide session read; red on every chain built on main between 19:04 and the 11488 fix (64e17d3549, 22:31)"
+ },
+ "merge:807026|orchestrator/tests/test_harness_lifecycle_registry.py::TestLifecycleRegistrationOrder::test_all_enabled_matches_canonical_order": {
+  "verdict": "noise",
+  "class": "main already red (baseline broken)",
+  "breaking_file": "dark-factory-orchestrator.yaml, changed by direct-to-main commit 4987b6c512 (19:04) which is an ancestor of this B; the B..T diff (fused-memory files) is innocent",
+  "reason": "the test reads the operational yaml (main-tip sweep turned off) through a shard-wide session read; red on every chain built on main between 19:04 and the 11488 fix (64e17d3549, 22:31)"
+ },
+ "merge:807026|orchestrator/tests/test_harness_lifecycle_registry.py::TestLifecycleRegistrationOrder::test_an_enabled_ptodo_liveness_sweep_registers_after_warm_lane_gc": {
+  "verdict": "noise",
+  "class": "main already red (baseline broken)",
+  "breaking_file": "dark-factory-orchestrator.yaml, changed by direct-to-main commit 4987b6c512 (19:04) which is an ancestor of this B; the B..T diff (fused-memory files) is innocent",
+  "reason": "the test reads the operational yaml (main-tip sweep turned off) through a shard-wide session read; red on every chain built on main between 19:04 and the 11488 fix (64e17d3549, 22:31)"
+ },
+ "merge:807026|orchestrator/tests/test_harness_lifecycle_registry.py::TestLifecycleRegistrationOrder::test_disabled_sweep_is_conditionally_absent": {
+  "verdict": "noise",
+  "class": "main already red (baseline broken)",
+  "breaking_file": "dark-factory-orchestrator.yaml, changed by direct-to-main commit 4987b6c512 (19:04) which is an ancestor of this B; the B..T diff (fused-memory files) is innocent",
+  "reason": "the test reads the operational yaml (main-tip sweep turned off) through a shard-wide session read; red on every chain built on main between 19:04 and the 11488 fix (64e17d3549, 22:31)"
+ },
+ "merge:806168|orchestrator/tests/test_harness_lifecycle_registry.py::TestLifecycleRegistrationOrder::test_an_enabled_ptodo_liveness_sweep_registers_after_warm_lane_gc": {
+  "verdict": "noise",
+  "class": "main already red (baseline broken)",
+  "breaking_file": "dark-factory-orchestrator.yaml, changed by direct-to-main commit 4987b6c512 (19:04) which is an ancestor of this B; the B..T diff (fused-memory files) is innocent",
+  "reason": "the test reads the operational yaml (main-tip sweep turned off) through a shard-wide session read; red on every chain built on main between 19:04 and the 11488 fix (64e17d3549, 22:31)"
+ },
+ "merge:806168|orchestrator/tests/test_harness_lifecycle_registry.py::TestLifecycleRegistrationOrder::test_disabled_sweep_is_conditionally_absent": {
+  "verdict": "noise",
+  "class": "main already red (baseline broken)",
+  "breaking_file": "dark-factory-orchestrator.yaml, changed by direct-to-main commit 4987b6c512 (19:04) which is an ancestor of this B; the B..T diff (fused-memory files) is innocent",
+  "reason": "the test reads the operational yaml (main-tip sweep turned off) through a shard-wide session read; red on every chain built on main between 19:04 and the 11488 fix (64e17d3549, 22:31)"
+ },
+ "merge:806168|orchestrator/tests/test_harness_lifecycle_registry.py::TestLifecycleRegistrationOrder::test_all_enabled_matches_canonical_order": {
+  "verdict": "noise",
+  "class": "main already red (baseline broken)",
+  "breaking_file": "dark-factory-orchestrator.yaml, changed by direct-to-main commit 4987b6c512 (19:04) which is an ancestor of this B; the B..T diff (fused-memory files) is innocent",
+  "reason": "the test reads the operational yaml (main-tip sweep turned off) through a shard-wide session read; red on every chain built on main between 19:04 and the 11488 fix (64e17d3549, 22:31)"
+ },
+ "merge:806168|orchestrator/tests/test_harness_lifecycle_registry.py::TestLifecycleRegistrationOrder::test_scheduled_deploy_settle_follows_the_recon_sweep_gate": {
+  "verdict": "noise",
+  "class": "main already red (baseline broken)",
+  "breaking_file": "dark-factory-orchestrator.yaml, changed by direct-to-main commit 4987b6c512 (19:04) which is an ancestor of this B; the B..T diff (fused-memory files) is innocent",
+  "reason": "the test reads the operational yaml (main-tip sweep turned off) through a shard-wide session read; red on every chain built on main between 19:04 and the 11488 fix (64e17d3549, 22:31)"
+ },
+ "task-remote:9477:2026-12-06T02:00:14.500368+00:00|fused-memory/tests/reconciliation/test_harness_cycle_progress.py::test_run_loop_runs_the_alarm_and_stops_it_on_shutdown": {
+  "verdict": "noise",
+  "class": "flaky async timeout",
+  "breaking_file": "none: the same task code (fused-memory backends, server, middleware and these test files byte-identical) passed in attempt-3 at 04:39 (tip 90b75b5c52)",
+  "reason": "30 s wait / connect-timeout under a 42k-test laptop run; 2 failures of 42,017"
+ },
+ "task-remote:9477:2026-12-06T02:00:14.500368+00:00|fused-memory/tests/server/test_write_triage_judge.py::TestTheFrontierArmSkipGuard::test_an_unreached_provider_skips_naming_the_host_and_cause[connect-timeout]": {
+  "verdict": "noise",
+  "class": "flaky async timeout",
+  "breaking_file": "none: the same task code (fused-memory backends, server, middleware and these test files byte-identical) passed in attempt-3 at 04:39 (tip 90b75b5c52)",
+  "reason": "30 s wait / connect-timeout under a 42k-test laptop run; 2 failures of 42,017"
+ }
+}
