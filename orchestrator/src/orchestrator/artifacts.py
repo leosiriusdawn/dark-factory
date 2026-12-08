@@ -905,11 +905,6 @@ class TaskArtifacts:
         base = worktree.parent
         return cls(worktree, cls.meta_root_for(base, worktree.name), cls.task_root_for(base, task_id))
 
-    @classmethod
-    def for_task_id(cls, worktree_base: Path, task_id: str) -> TaskArtifacts:
-        """The artifacts of a task whose dispatch lane is unknown; its TASK-rooted artifacts are the task's wherever it ran."""
-        return cls.for_task(worktree_base / task_id, task_id)
-
     @property
     def lane_root(self) -> Path:
         return self._lane_root
@@ -1069,7 +1064,7 @@ class TaskArtifacts:
         IMPORTANT: This method is safe to call when the roots already exist
         (e.g. inherited from a contaminated main).
         """
-        self._lane_root.mkdir(parents=True, exist_ok=True)
+        self.lane_root.mkdir(parents=True, exist_ok=True)
         self._task_root.mkdir(parents=True, exist_ok=True)
         self.artifact_path('reviews').mkdir(exist_ok=True)
         self.artifact_path('verdicts').mkdir(exist_ok=True)
@@ -2568,3 +2563,33 @@ class TaskArtifacts:
                 'TaskArtifacts: skipping _write_json to %s — root %s no longer exists',
                 path, root,
             )
+
+
+class TaskRootArtifacts(TaskArtifacts):
+    """The TASK-rooted artifacts of a task whose dispatch lane is unknown.
+
+    Its TASK root is the task's wherever it ran. It has no lane, so every
+    LANE-rooted access raises ``LookupError`` rather than reading a guessed lane.
+    """
+
+    @classmethod
+    def of(cls, worktree_base: Path, task_id: str) -> TaskRootArtifacts:
+        """
+        Raises:
+            ValueError: *task_id* fails ``_validate_task_id``.
+        """
+        return cls(worktree_base / task_id, task_root=cls.task_root_for(worktree_base, task_id))
+
+    @property
+    def lane_root(self) -> Path:
+        raise LookupError(f'{self.task_root}: this task\'s dispatch lane is unknown')
+
+    def _root_for(self, key: str) -> Path:
+        if ARTIFACT_ROOTS.get(key) is ArtifactRoot.LANE:
+            raise LookupError(
+                f'{key!r} is LANE-rooted, and the dispatch lane of {self.task_root} is unknown'
+            )
+        return super()._root_for(key)
+
+    def ensure_lane_symlinks(self) -> None:
+        raise LookupError(f'{self.task_root}: this task\'s dispatch lane is unknown')

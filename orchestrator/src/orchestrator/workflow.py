@@ -118,6 +118,7 @@ from orchestrator.artifacts import (
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
+    TaskRootArtifacts,
     ZeroOutputEvidencePhase,
     iteration_entry_written_by_orchestrator,
     plan_base_commit,
@@ -4365,27 +4366,29 @@ class TaskWorkflow:
             await self._route_deferred_review_suggestions(reviewed)
         except Exception:
             logger.warning(
-                'Task %s: flushing the deferred review suggestions failed; the '
-                'queue is filed for steward triage',
+                'Task %s: flushing the deferred review suggestions failed',
                 self.task_id, exc_info=True,
             )
             await self._escalate_unflushed_suggestions()
 
-    async def flush_review_suggestions_after_landing(self) -> None:
+    async def flush_review_suggestions_after_landing(self) -> bool:
         """File the deferred queue of a task that went done outside this workflow's merge tail.
 
         Built by the harness's deferred-suggestion recovery (task 12181) on a
         workflow that never ran; the reviewed head is the task branch's tip.
+        Returns whether the queue was drained.
         """
         if self.artifacts is not None:
             raise RuntimeError(
                 f'Task {self.task_id}: flush_review_suggestions_after_landing is '
                 f'only for a workflow that never ran, but its artifacts are bound'
             )
-        self.artifacts = TaskArtifacts.for_task_id(self.git_ops.worktree_base, self.task_id)
+        artifacts = TaskRootArtifacts.of(self.git_ops.worktree_base, self.task_id)
+        self.artifacts = artifacts
         branch = f'{self.config.git.branch_prefix}{self.task_id}'
         head = await self.git_ops.resolve_branch_sha(branch) or ''
         await self._flush_deferred_suggestions(ReviewedTip(head, ''))
+        return not artifacts.read_deferred_suggestions()
 
     async def _escalate_unflushed_suggestions(self) -> None:
         """File the deferred queue's latest raises for steward triage and clear it; a failure is only logged."""
@@ -4402,10 +4405,16 @@ class TaskWorkflow:
             queued = latest_raises(self._read_deferred_queue())
             await self._escalate_suggestions(_suggestion_batch([e.suggestion for e in queued]))
             self.artifacts.clear_deferred_suggestions()
+            logger.warning(
+                'Task %s: the unflushed review suggestions are filed for steward '
+                'triage and the deferred queue is cleared',
+                self.task_id,
+            )
         except Exception:
             logger.warning(
                 'Task %s: filing the unflushed review suggestions for steward '
-                'triage failed too',
+                'triage failed too; the deferred queue stays on disk for the '
+                'deferred-suggestion recovery',
                 self.task_id, exc_info=True,
             )
 

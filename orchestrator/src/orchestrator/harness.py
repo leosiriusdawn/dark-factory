@@ -2834,9 +2834,9 @@ class Harness:
             flush=self._flush_landed_review_suggestions,
         )
 
-    async def _flush_landed_review_suggestions(self, task_id: str) -> None:
+    async def _flush_landed_review_suggestions(self, task_id: str) -> bool:
         """File a done task's deferred review-suggestion queue through a never-run workflow
-        (orchestrator/src/orchestrator/deferred_suggestion_recovery.py)."""
+        (orchestrator/src/orchestrator/deferred_suggestion_recovery.py); whether it drained."""
         task = await self.scheduler.get_task(task_id)
         if task is None:
             logger.warning(
@@ -2844,7 +2844,7 @@ class Harness:
                 'suggestions; the queue stays for the next recovery pass',
                 task_id,
             )
-            return
+            return False
         workflow = build_workflow(
             assignment=TaskAssignment(task_id=task_id, task=task, modules=[]),
             config=self.config,
@@ -2856,7 +2856,7 @@ class Harness:
             event_store=self.event_store,
             run_id=self._run_id,
         )
-        await workflow.flush_review_suggestions_after_landing()
+        return await workflow.flush_review_suggestions_after_landing()
 
     def _held_workflow_slots(self) -> dict[str, HeldSlot]:
         """Each live TaskWorkflow slot that holds a lease, from when its permit was granted."""

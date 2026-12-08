@@ -15,6 +15,7 @@ from orchestrator.review_suggestions.deferral import DeferredSuggestion
 pytestmark = pytest.mark.medium
 
 _DEFECT = 'explore:20261204T055413:1'
+_LOGGER = 'orchestrator.deferred_suggestion_recovery'
 
 
 def _task_root(base: Path, task_id: str) -> TaskArtifacts:
@@ -50,6 +51,16 @@ async def _run(
 
 def _flushed(flush: AsyncMock) -> list[str]:
     return [call.args[0] for call in flush.await_args_list]
+
+
+def _recovery_log_args(caplog, level: int) -> list[tuple[object, ...]]:
+    """The args of each *level* record the recovery's own logger emitted."""
+    logged = []
+    for record in caplog.records:
+        if record.name == _LOGGER and record.levelno == level:
+            assert isinstance(record.args, tuple)
+            logged.append(record.args)
+    return logged
 
 
 @pytest.mark.asyncio
@@ -110,25 +121,35 @@ class TestRunRecoveryPass:
             flush = await _run(tmp_path, _statuses({}, RuntimeError('store down')))
 
         flush.assert_not_awaited()
-        assert any(r.levelname == 'WARNING' for r in caplog.records)
+        assert [args[0] for args in _recovery_log_args(caplog, logging.WARNING)] == [1]
 
     @pytest.mark.defect(_DEFECT)
     async def test_one_failing_flush_does_not_stop_the_next(self, tmp_path, caplog):
         _queued(tmp_path, '7')
         _queued(tmp_path, '8')
 
-        async def flush_one(task_id: str) -> None:
+        async def flush_one(task_id: str) -> bool:
             if task_id == '7':
                 raise RuntimeError('curator down')
+            return True
 
         flush = AsyncMock(side_effect=flush_one)
         with caplog.at_level(logging.WARNING):
             await _run(tmp_path, _statuses({'7': 'done', '8': 'done'}), flush=flush)
 
         assert _flushed(flush) == ['7', '8']
-        assert any(
-            r.levelname == 'WARNING' and '7' in r.getMessage() for r in caplog.records
-        )
+        assert [args[0] for args in _recovery_log_args(caplog, logging.WARNING)] == ['7']
+
+    @pytest.mark.defect(_DEFECT)
+    async def test_only_drained_queues_are_counted_as_drained(self, tmp_path, caplog):
+        _queued(tmp_path, '7')
+        _queued(tmp_path, '8')
+        flush = AsyncMock(side_effect=lambda task_id: task_id == '8')
+
+        with caplog.at_level(logging.INFO, logger=_LOGGER):
+            await _run(tmp_path, _statuses({'7': 'done', '8': 'done'}), flush=flush)
+
+        assert _recovery_log_args(caplog, logging.INFO) == [(1,)]
 
     @pytest.mark.defect(_DEFECT)
     async def test_an_absent_task_meta_directory_is_a_no_op(self, tmp_path):

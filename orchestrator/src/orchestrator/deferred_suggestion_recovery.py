@@ -11,7 +11,7 @@ from pathlib import Path
 
 from shared.task_statuses import TaskStatus
 
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
 from orchestrator.task_meta_gc import StatusReader
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ RECOVERY_INTERVAL_SECS = 600.0
 def tasks_with_deferred_suggestions(worktree_base: Path) -> list[str]:
     return sorted(
         task_id for task_id in TaskArtifacts.task_roots(worktree_base)
-        if TaskArtifacts.for_task_id(worktree_base, task_id).read_deferred_suggestions()
+        if TaskRootArtifacts.of(worktree_base, task_id).read_deferred_suggestions()
     )
 
 
@@ -31,12 +31,13 @@ async def run_recovery_pass(
     *,
     read_statuses: StatusReader,
     is_live: Callable[[str], bool],
-    flush: Callable[[str], Awaitable[None]],
+    flush: Callable[[str], Awaitable[bool]],
 ) -> None:
     """Flush each queued task that is done and held by no live workflow.
 
-    A listing ``OSError`` propagates; a status-read failure or one task's
-    failing flush is logged and leaves the queue for the next pass.
+    *flush* returns whether it drained the task's queue. A listing ``OSError``
+    propagates; a status-read failure or one task's failing flush is logged
+    and leaves the queue for the next pass.
     """
     queued = await asyncio.to_thread(tasks_with_deferred_suggestions, worktree_base)
     if not queued:
@@ -49,12 +50,13 @@ async def run_recovery_pass(
             len(queued), error,
         )
         return
-    flushed = 0
+    drained = 0
     for task_id in queued:
         if statuses.get(task_id) != TaskStatus.DONE or is_live(task_id):
             continue
         try:
-            await flush(task_id)
+            if await flush(task_id):
+                drained += 1
         except Exception:
             logger.warning(
                 'Deferred-suggestion recovery: flushing task %s failed; its queue '
@@ -62,10 +64,9 @@ async def run_recovery_pass(
                 task_id, exc_info=True,
             )
             continue
-        flushed += 1
-    if flushed:
+    if drained:
         logger.info(
-            'Deferred-suggestion recovery: flushed the deferred review-suggestion '
+            'Deferred-suggestion recovery: drained the deferred review-suggestion '
             'queue of %d done task(s)',
-            flushed,
+            drained,
         )

@@ -43,7 +43,7 @@ from shared.task_submit import SubmitOutcome, SubmittedTask
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator import flake_debt_drain
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
 from orchestrator.background_service import BackgroundService, ManagedService
 from orchestrator.config import OrchestratorConfig
 from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS
@@ -535,7 +535,7 @@ class TestDeferredSuggestionRecoveryPass:
 
     def _queue(self, h: Harness) -> TaskArtifacts:
         TaskArtifacts.task_root_for(h.git_ops.worktree_base, '77').mkdir(parents=True)
-        artifacts = TaskArtifacts.for_task_id(h.git_ops.worktree_base, '77')
+        artifacts = TaskRootArtifacts.of(h.git_ops.worktree_base, '77')
         artifacts.append_deferred_suggestions(
             [DeferredSuggestion(dict(self._SUGGESTION), 'abc123').to_record()],
         )
