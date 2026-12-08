@@ -22,7 +22,6 @@ import contextlib
 import logging
 import os
 import signal
-from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -185,7 +184,7 @@ class TestRunnerPremiseNeverChangesVerdict:
 
     OLD_PREMISE = {
         'stated': 'nothing still names the legacy shim',
-        'as_of': (date.today() - timedelta(days=400)).isoformat(),
+        'as_of': '2020-01-01',
     }
     MALFORMED_PREMISE = {'stated': '', 'as_of': 'last year'}
 

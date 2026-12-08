@@ -38,7 +38,6 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -1070,6 +1069,8 @@ _PREMISE_TOKEN = 'PREMISE_LEGACY_TOKEN_NEVER_COMMITTED'
 _PREMISE_MARKER = 'src/premise_marker.py'
 _PREMISE_PRODUCER = '9470'
 _PREMISE_DEPENDENT = '9471'
+_OVERDUE_AS_OF = '2020-01-01'
+_FRESH_AS_OF = '2099-12-31'
 
 
 class TestOverduePremiseWarnsNeverBlocks:
@@ -1077,18 +1078,13 @@ class TestOverduePremiseWarnsNeverBlocks:
     info L0 against the producer that declares it, and the gate's verdict and
     the dependent's dispatch are exactly what they would be without it."""
 
-    @staticmethod
-    def _premise(age_days: int) -> dict:
-        as_of = datetime.now(UTC).date() - timedelta(days=age_days)
-        return {'stated': f'nothing names {_PREMISE_TOKEN}', 'as_of': as_of.isoformat()}
-
-    def _harness(self, tmp_path: Path, *, expect: str, age_days: int, grace_cycles: int | None = None) -> Harness:
+    def _harness(self, tmp_path: Path, *, expect: str, as_of: str, grace_cycles: int | None = None) -> Harness:
         project_root = _init_git_repo(tmp_path / 'repo', marker_rel_path=_PREMISE_MARKER)
         session = _LocalDepMcpSession()
         check = {
             **_grep_check(_PREMISE_CAP, _PREMISE_TOKEN, [_PREMISE_MARKER]),
             'expect': expect,
-            'premise': self._premise(age_days),
+            'premise': {'stated': f'nothing names {_PREMISE_TOKEN}', 'as_of': as_of},
         }
         _register_producer(session, _PREMISE_PRODUCER, status='done', checks=[check])
         _register_dependent(session, _PREMISE_DEPENDENT, dep_id=_PREMISE_PRODUCER)
@@ -1106,7 +1102,7 @@ class TestOverduePremiseWarnsNeverBlocks:
     async def test_overdue_premise_on_passing_absent_check_dispatches_and_files_one_info(
         self, tmp_path: Path
     ) -> None:
-        harness = self._harness(tmp_path, expect='absent', age_days=30)
+        harness = self._harness(tmp_path, expect='absent', as_of=_OVERDUE_AS_OF)
 
         assert await _run_tick(harness) == _PREMISE_DEPENDENT
 
@@ -1114,14 +1110,14 @@ class TestOverduePremiseWarnsNeverBlocks:
         assert warning.severity == 'info'
         assert warning.level == 0
         assert _PREMISE_CAP in warning.summary
-        assert '30 days' in warning.summary
+        assert _OVERDUE_AS_OF in warning.summary
         assert _l2_for(harness, _PREMISE_DEPENDENT) == []
 
     @pytest.mark.asyncio
     async def test_overdue_premise_on_failing_check_still_withholds_and_files_once_across_ticks(
         self, tmp_path: Path
     ) -> None:
-        harness = self._harness(tmp_path, expect='present', age_days=30, grace_cycles=5)
+        harness = self._harness(tmp_path, expect='present', as_of=_OVERDUE_AS_OF, grace_cycles=5)
 
         assert await _run_tick(harness) is None
         assert await _run_tick(harness) is None
@@ -1130,7 +1126,7 @@ class TestOverduePremiseWarnsNeverBlocks:
 
     @pytest.mark.asyncio
     async def test_fresh_premise_files_nothing(self, tmp_path: Path) -> None:
-        harness = self._harness(tmp_path, expect='absent', age_days=0)
+        harness = self._harness(tmp_path, expect='absent', as_of=_FRESH_AS_OF)
 
         assert await _run_tick(harness) == _PREMISE_DEPENDENT
 
