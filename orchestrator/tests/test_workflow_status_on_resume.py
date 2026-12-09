@@ -206,6 +206,14 @@ def _make_evrl_returner(returns: list[WorkflowOutcome]):
     return mock, state
 
 
+def _stub_resume_loop(workflow: TaskWorkflow, verify_review_loop: AsyncMock) -> AsyncMock:
+    """Drive *workflow*'s verify/review loop with *verify_review_loop*; return the succeeding invoke mock."""
+    workflow._execute_verify_review_loop = verify_review_loop  # type: ignore[method-assign]
+    invoke = AsyncMock(return_value=AgentResult(success=True, output=''))
+    workflow._invoke = invoke  # type: ignore[method-assign]
+    return invoke
+
+
 def _make_granting_steward(
     queue: EscalationQueue, task_id: str, granted_files: list[str],
 ) -> type:
@@ -281,9 +289,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -325,9 +331,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -357,9 +361,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -395,9 +397,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -496,9 +496,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -542,9 +540,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -586,8 +582,7 @@ class TestStatusPreservationOnResume:
             **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],
         }
         evrl_mock, _state = _make_evrl_returner([WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE])
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        workflow._invoke = AsyncMock(return_value=AgentResult(success=True, output=''))  # type: ignore[method-assign]
+        _stub_resume_loop(workflow, evrl_mock)
 
         assert (await workflow.run()).outcome == WorkflowOutcome.DONE
 
@@ -623,10 +618,7 @@ class TestStatusPreservationOnResume:
                 assert 'gone.py' in workflow.plan['files']
             return outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
 
-        workflow._execute_verify_review_loop = AsyncMock(  # type: ignore[method-assign]
-            side_effect=drop_on_disk_then_escalate,
-        )
-        workflow._invoke = AsyncMock(return_value=AgentResult(success=True, output=''))  # type: ignore[method-assign]
+        _stub_resume_loop(workflow, AsyncMock(side_effect=drop_on_disk_then_escalate))
 
         assert (await workflow.run()).outcome == WorkflowOutcome.DONE
 
@@ -680,9 +672,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 
@@ -747,9 +737,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         report = await workflow.run()
 
@@ -919,9 +907,7 @@ class TestStatusPreservationOnResume:
         evrl_mock, state = _make_evrl_returner(
             [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
         )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
-        workflow._invoke = invoke_mock  # type: ignore[method-assign]
+        invoke_mock = _stub_resume_loop(workflow, evrl_mock)
 
         outcome = (await workflow.run()).outcome
 

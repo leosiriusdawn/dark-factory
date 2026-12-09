@@ -231,7 +231,9 @@ class TestARecoveredRunClosesACensusedGrant:
         assert scene.stub.calls.count('architect') == 0
         assert scene.implementer_turns_before_the_first_merge_submission() == 1
         assert scene.main_file('lib.py') == seeded_lib
-        final_plan = agent_side_artifacts(scene.run.workflow.worktree).read_plan()
+        worktree = scene.run.workflow.worktree
+        assert worktree is not None
+        final_plan = agent_side_artifacts(worktree).read_plan()
         assert 'lib.py' not in final_plan['files']
         assert [
             (drop['path'], drop['confirmed_by_step'], drop['grant_step']) for drop in final_plan['dropped_files']

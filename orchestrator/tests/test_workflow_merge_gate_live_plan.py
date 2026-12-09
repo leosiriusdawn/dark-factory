@@ -10,6 +10,7 @@ module is imported here.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Protocol, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,6 +27,14 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 _SEED = RepoSeed(files=(('.gitignore', '.task/\n'), ('p.txt', 'p0\n'), ('q.txt', 'q0\n')), message='base')
 _NOT_TOUCHED_PREFIX = 'Plan files not touched by branch'
 _STEPS = [{'id': 'step-1', 'type': 'impl', 'description': 'edit p', 'status': 'done', 'commit': None}]
+
+
+class _GatedRequest(Protocol):
+    task_files: list[str]
+
+
+def _gated_files(enqueued: pytest.ExceptionInfo[Enqueued]) -> list[str]:
+    return cast(_GatedRequest, enqueued.value.request).task_files
 
 
 class _Scene:
@@ -75,7 +84,7 @@ async def test_a_stale_in_memory_file_the_disk_plan_dropped_is_not_gated(
     with pytest.raises(Enqueued) as enqueued:
         await scene.wf._submit_to_merge_queue('50', merge_phase=True)
 
-    assert 'q.txt' not in enqueued.value.request.task_files
+    assert 'q.txt' not in _gated_files(enqueued)
     scene.mark_blocked.assert_not_awaited()
     scene.narrowing_architect.assert_not_awaited()
 
@@ -104,5 +113,5 @@ async def test_with_no_plan_on_disk_the_in_memory_plan_is_gated(
     with pytest.raises(Enqueued) as enqueued:
         await scene.wf._submit_to_merge_queue('50', merge_phase=True)
 
-    assert enqueued.value.request.task_files == ['p.txt']
+    assert _gated_files(enqueued) == ['p.txt']
     scene.mark_blocked.assert_not_awaited()
