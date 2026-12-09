@@ -9763,20 +9763,27 @@ class Scheduler:
             now - stamp < grace_secs for stamp in self._merge_phase_at.values()
         )
 
-    def is_actively_held(self, tid: str) -> bool:
-        """True if *tid* is dispatched, holds a module lock, or was recently
+    def held_task_ids(self) -> frozenset[str]:
+        """Every task this Scheduler holds in any form: dispatched, holding a
+        module lock (a recovered merge's restored hold included), or recently
         cancelled (still inside the reconcile grace window).
 
-        The single public liveness check a reconcile sweep should use before
-        acting on a task — folds together the three liveness signals the
-        Scheduler owns so callers no longer reach into ``_dispatched`` /
-        ``lock_table._held`` / the cancel-grace stamp individually.
+        The input of ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease``.
         """
+        cancelled = {tid for tid in self._workflow_cancel_at if self.workflow_cancel_recent(tid)}
         return (
-            tid in self._dispatched
-            or self.lock_table.is_held(tid)
-            or self.workflow_cancel_recent(tid)
+            frozenset(self._dispatched)
+            | frozenset(self.lock_table.snapshot_held_by_task())
+            | cancelled
         )
+
+    def is_actively_held(self, tid: str) -> bool:
+        """True if *tid* is in :meth:`held_task_ids`.
+
+        The single public liveness check a reconcile sweep should use before
+        acting on a task.
+        """
+        return tid in self.held_task_ids()
 
     # --- Startup gate (task 2235, W10-α) ---
 
