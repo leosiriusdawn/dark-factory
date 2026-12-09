@@ -1651,3 +1651,18 @@ under esc-9396-1).
   `__fallback__`'s becomes 9500, still excused.
 - From 2460 (a recorded worst above 300 s) the fused-memory floor is 4900, so
   `fused-memory/orchestrator.yaml` `verify_command_timeout_secs` must rise.
+
+### What the nightly self-check reports after this merge
+
+Measured 2026-12-09, finishing 10:20:48Z, by `scripts/timeout_headroom_selfcheck.py
+--project-root /home/leo/src/dark-factory --dry-run`. It ran with this
+branch's code (main's `.venv` interpreter, with `shared/src` and `scripts`
+imported from the task 13349 worktree) over main's archive and yamls, main at
+6078065e93. It read 3715 junit runs, 0 unreadable; remote runs: laptop 591,
+verify-trial 981. It filed nothing; a dry run consults no escalation store.
+
+- `bare_magicmock_repo_scan` (2280 s, admissible 285.0 s): ok. 278 member
+  rows, worst 280.124 s, the filing's row. Worst by runner: local 184.337 s,
+  laptop 280.124 s, verify-trial 59.606 s. 0 censored, 0 timed out, 0 retired.
+- fused-memory leg: budget 4800, W 2363.17, holds `whole_tree_scan` 2340,
+  needs 4800: ok.
