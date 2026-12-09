@@ -473,7 +473,7 @@ async def test_a_fake_verifier_lane_runs_its_cold_shadow_leg_through_the_fake(
 
 
 # ---------------------------------------------------------------------------
-# The clock port's bounded wait
+# The clock port's bounded wait and deadline
 # ---------------------------------------------------------------------------
 
 
@@ -578,3 +578,45 @@ class TestFakeClockWaitsForAny:
         assert clock.monotonic() - before_mono == 20.0
         assert clock.now() == before_now
         assert clock.waits == [10.0, 10.0]
+
+
+class TestProductionClockDeadline:
+    """``ClockPort.deadline`` on the adapter the running orchestrator uses.
+
+    The deep-chain build runs under it, and the worker's narrow
+    ``except TimeoutError`` relies on both halves of the contract: the
+    deadline's own expiry surfaces as ``TimeoutError``, and a cancel from
+    outside stays ``CancelledError``.
+    """
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_an_overrun_surfaces_as_timeout_error_at_the_context_exit(self) -> None:
+        with pytest.raises(TimeoutError):
+            async with PRODUCTION_CLOCK.deadline(0.01):
+                await asyncio.get_running_loop().create_future()
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_a_body_that_finishes_inside_the_deadline_returns_normally(self) -> None:
+        async with PRODUCTION_CLOCK.deadline(60.0) as entered:
+            assert_type(entered, asyncio.Timeout)
+            await asyncio.sleep(0)
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_an_external_cancel_stays_cancelled_error(self) -> None:
+        entered: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def _body() -> None:
+            async with PRODUCTION_CLOCK.deadline(3600.0):
+                entered.set_result(None)
+                await asyncio.get_running_loop().create_future()
+
+        task = asyncio.create_task(_body())
+        done, _ = await asyncio.wait({task, entered}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            await task
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()

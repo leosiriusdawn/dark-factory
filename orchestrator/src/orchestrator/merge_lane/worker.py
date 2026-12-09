@@ -2005,8 +2005,9 @@ async def build_chain(
     dispatched item's verify task (``InflightVerifyRun._build_planned_chain``,
     task 7824) for a chain :meth:`SpeculativeMergeWorker._deep_chain_placement`
     planned, is the only thing that calls this, and it bounds the call the way
-    the caller-cost note below requires: one ``asyncio.timeout``
-    (``MergeDeepConfig.chain_build_timeout_secs``) wrapped around the whole invocation,
+    the caller-cost note below requires: one deadline on the worker's clock
+    (``ClockPort.deadline``, an ``asyncio.timeout`` in production;
+    ``MergeDeepConfig.chain_build_timeout_secs``) wrapped around the whole invocation,
     with a timeout, an unexpected exception, an unavailable lane and a
     zero-link result all mapped to "no chain this round" (today's adjacent
     verify) rather than to a failure.  The gate ALSO hoists α's kill switch
@@ -7780,7 +7781,7 @@ class SpeculativeMergeWorker:
         chain_build_timeout_secs = item.request.config.merge_deep.chain_build_timeout_secs
         _build_t0 = self._clock.monotonic()
         try:
-            async with asyncio.timeout(chain_build_timeout_secs):
+            async with self._clock.deadline(chain_build_timeout_secs):
                 result = await build_chain(
                     self._git_ops,
                     plan.links,
@@ -7797,8 +7798,9 @@ class SpeculativeMergeWorker:
             # exactly what the no-silent-fail-soft design invariant forbids.
             #
             # DELIBERATELY NARROW -- `asyncio.CancelledError` is NOT caught
-            # here, and must not be added. `asyncio.timeout` converts its OWN
-            # expiry into TimeoutError (3.11+), so a CancelledError escaping
+            # here, and must not be added. The clock's deadline converts its OWN
+            # expiry into TimeoutError (merge_lane/ports.py::ClockPort.deadline),
+            # so a CancelledError escaping
             # the context manager above can ONLY be EXTERNAL cancellation: the
             # teardown of the verify task this build runs in (task 7824).
             # Absorbing it would CONSUME the cancel request and launch a whole
@@ -7813,7 +7815,7 @@ class SpeculativeMergeWorker:
             # (see the verify-await site) is deliberately NOT copied here, and
             # adding it "for consistency" would be wrong: that idiom exists to
             # tell a LEGITIMATE self-cancel from an external one, and there is
-            # no legitimate self-cancel on this path -- `asyncio.timeout` has
+            # no legitimate self-cancel on this path -- the clock's deadline has
             # already claimed its own expiry as TimeoutError, so nothing but an
             # external cancel can reach this frame as a CancelledError.
             logger.warning(

@@ -140,7 +140,7 @@ class VerifyPort(Protocol):
 
 
 class ClockPort(Protocol):
-    """The worker's clocks, its sleep and bounded wait, and its merge-worktree progress probes."""
+    """The worker's clocks, its sleep, bounded wait and deadlines, and its merge-worktree progress probes."""
 
     def now(self) -> float: ...
 
@@ -166,6 +166,16 @@ class ClockPort(Protocol):
         *aws* must be non-empty (``asyncio.wait`` rejects an empty set).
         Only the done half is returned because no caller uses the pending
         half.
+        """
+        ...
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        """An ``async with`` deadline *secs* from now on this clock.
+
+        Its OWN expiry surfaces as ``TimeoutError`` at the context's exit,
+        as ``asyncio.timeout``'s does; a cancel from outside stays
+        ``CancelledError``. ``SpeculativeMergeWorker._build_deep_chain``'s
+        narrow ``except TimeoutError`` depends on exactly that split.
         """
         ...
 
@@ -287,6 +297,9 @@ class ProductionClock:
     ) -> set[asyncio.Future[Any]]:
         done, _ = await asyncio.wait(aws, timeout=timeout)
         return done
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return asyncio.timeout(secs)
 
 
 @dataclasses.dataclass(frozen=True)
