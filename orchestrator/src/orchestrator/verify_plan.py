@@ -806,7 +806,7 @@ def _derive_module_runs(
     worktree_reader: Callable[[str], str | None],
     role: Literal['merge', 'task'] = 'task',
     *,
-    list_pkg_tests: Callable[[str], list[str]] | None = None,
+    list_py_under: Callable[[str], list[str]] | None = None,
 ) -> list[PlannedRun]:
     """Derive one ModuleConfig's PlannedRuns — one per (module, tool) slot.
 
@@ -998,7 +998,7 @@ def _derive_module_runs(
         elif role == 'task' and production_trigger is not None:
             runs.append(_task_role_production_pytest_run(
                 mc.prefix, mc.test_command, production_trigger, collectable_tests,
-                whole_tree_guard_family(mc.prefix, list_pkg_tests, worktree_reader),
+                whole_tree_guard_family((f'{mc.prefix}/tests',), list_py_under, worktree_reader),
                 worktree_reader,
             ))
         elif collectable_tests:
@@ -1045,22 +1045,22 @@ def _derive_module_runs(
 
 
 def whole_tree_guard_family(
-    prefix: str,
-    list_pkg_tests: Callable[[str], list[str]] | None,
+    directories: tuple[str, ...],
+    list_py_under: Callable[[str], list[str]] | None,
     worktree_reader: Callable[[str], str | None],
 ) -> tuple[str, ...]:
-    """*prefix*'s collectable tests that :func:`is_whole_tree_guard_module` admits, sorted.
+    """The collectable tests under *directories* that :func:`is_whole_tree_guard_module` admits, sorted and deduplicated.
 
     Only a listed file whose content marks it a guard is classified, so a
     touched test outside the family is classified once, by the diff alone.
-    ``()`` when no *list_pkg_tests* seam was supplied: nothing can be enumerated.
+    ``()`` when no *list_py_under* seam was supplied: nothing can be enumerated.
     """
-    if list_pkg_tests is None:
+    if list_py_under is None:
         return ()
-    return tuple(sorted(
-        path for path in list_pkg_tests(prefix)
+    return tuple(sorted({
+        path for directory in directories for path in list_py_under(directory)
         if is_whole_tree_guard_module(worktree_reader(path)) and is_collectable_test_file(path)
-    ))
+    }))
 
 
 def _task_role_production_pytest_run(
@@ -2065,7 +2065,7 @@ def derive_verify_plan(
     worktree_reader: Callable[[str], str | None],
     role: Literal['merge', 'task'] = 'task',
     *,
-    list_pkg_tests: Callable[[str], list[str]] | None = None,
+    list_py_under: Callable[[str], list[str]] | None = None,
     fallback_test_floor: bool = True,
     screen: TaskScreen | None = None,
 ) -> VerifyPlan:
@@ -2098,12 +2098,11 @@ def derive_verify_plan(
     the consumer tests of a touched behavioural artifact join its pytest slot
     (:func:`_with_consumer_tests`) — except when the diff's source is owned by
     no passed module (:func:`_source_owned_by_no_module`), which keeps every
-    module at its 'no files under prefix' run for the caller's full fan-out. *list_pkg_tests*
-    (same contract as :func:`reverse_dependent_test_targets`' seam: a module
-    prefix to the worktree-root-relative ``.py`` files under its tests tree,
-    collectable or not) is how the task-role floor enumerates a module's
-    whole-tree guard family; without it that floor stays the owning-module
-    full suite.
+    module at its 'no files under prefix' run for the caller's full fan-out. *list_py_under*
+    (a worktree-root-relative path to the root-relative ``.py`` files at or
+    under it, collectable or not) is how the task-role floor enumerates a
+    module's whole-tree guard family; without it that floor stays the
+    owning-module full suite.
 
     Fallback branch (*module_configs* empty): a single synthetic
     ``'__fallback__'`` module is derived from *config*'s global commands via
@@ -2186,7 +2185,7 @@ def derive_verify_plan(
                     _with_consumer_tests(
                         _derive_module_runs(
                             mc, existing_files, worktree_reader, role=role,
-                            list_pkg_tests=list_pkg_tests,
+                            list_py_under=list_py_under,
                         ),
                         mc, demand.get(mc.prefix), worktree_reader,
                     ),
