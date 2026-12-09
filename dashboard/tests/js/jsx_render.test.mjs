@@ -22,13 +22,16 @@ import {
   click,
   failureNotices,
   graphNode,
+  listFlat,
   mountInsideBoundary,
   noticeLines,
   openContainingWindow,
   openTab,
   openWindow,
+  orchTaskRow,
   settle,
   stubFetch,
+  taskDetailOf,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -89,31 +92,6 @@ function seedOneTask(window, task) {
   });
 }
 
-function orchTaskRow(window, container, task) {
-  const idText = window.DF_SHELL.taskId(task.id);
-  return [...container.querySelectorAll('tbody tr')].find(tr => tr.querySelector('td')?.textContent === idText);
-}
-
-// By PRD is the Tasks tab's default view, and it draws no graph until a lanes
-// row opens; a test that reads graph nodes lists the project flat first, as a
-// user who chose the list would have stored it.
-function listFlat(window) {
-  window.localStorage.setItem('df.tasksGroupByPrd', JSON.stringify({ [PROJECT]: 'flat' }));
-}
-
-// The Tasks tab's detail pane, opened on `task` by clicking its graph node;
-// undefined unless the pane names that task.
-function taskDetailOf(harness, task) {
-  listFlat(harness.window);
-  const { container } = harness.mount(harness.window.DF_TASKS.TasksTab, TAB_PROPS);
-  const node = graphNode(container, task);
-  assert.ok(node, 'the task never reached the graph, so it cannot be selected');
-  click(harness.window, node);
-  const detail = container.querySelector('.task-detail');
-  const idText = harness.window.DF_SHELL.taskId(task.id);
-  return detail?.querySelector('.sub')?.textContent.includes(idText) ? detail : undefined;
-}
-
 // Each site's options are the ones its call site passes, and `render` returns
 // the element the badge belongs in: the task's row, node or detail pane.
 const STRAND_SITES = [
@@ -129,7 +107,7 @@ const STRAND_SITES = [
     site: 'tab_tasks.jsx::TaskGraph renderNode',
     options: { compact: true },
     render(harness, task) {
-      listFlat(harness.window);
+      listFlat(harness.window, PROJECT);
       const { container } = harness.mount(harness.window.DF_TASKS.TasksTab, TAB_PROPS);
       return graphNode(container, task);
     },
@@ -137,7 +115,7 @@ const STRAND_SITES = [
   {
     site: 'tab_tasks.jsx::TaskDetail',
     options: undefined,
-    render: taskDetailOf,
+    render: (harness, task) => taskDetailOf(harness, task, TAB_PROPS),
   },
 ];
 
@@ -1326,7 +1304,7 @@ function viewButton(window, container, key) {
 function mountTasks(harness) {
   const task = inProgressTask(false);
   seedOneTask(harness.window, task);
-  listFlat(harness.window);
+  listFlat(harness.window, PROJECT);
   const handle = harness.mount(harness.window.DF_TASKS.TasksTab, TAB_PROPS);
   assert.ok(graphNode(handle.container, task), 'the seeded task never reached the graph');
   return handle;
@@ -1364,7 +1342,7 @@ test('tab_tasks.jsx::TasksTab stores none of its preferences while each is at it
 test('tab_tasks.jsx::TasksTab reports a preference it cannot store on console.warn, and the view still flips', t => {
   const harness = openWindow(t);
   const { window } = harness;
-  listFlat(window);
+  listFlat(window, PROJECT);
   const refusal = fillStorageToQuota(window.localStorage);
   assert.equal(refusal?.name, 'QuotaExceededError', 'the fill did not reach the storage quota');
   const warnings = [];
@@ -1581,7 +1559,7 @@ test("tab_tasks.jsx::TaskDetail draws the Module locks em-dash with locksCellSta
   const harness = openWindow(t);
   const task = inProgressTask(false);
   seedTaskWithScheduler(harness.window, task, schedulerSnapshot({ offlineProjects: [PROJECT] }));
-  const detail = taskDetailOf(harness, task);
+  const detail = taskDetailOf(harness, task, TAB_PROPS);
   assert.ok(detail, 'the detail pane never opened on the task');
 
   const expected = expectedLocksCell(harness.window, task);
@@ -1614,7 +1592,7 @@ test('tab_tasks.jsx::TaskDetail draws each lock chip in the class lockChipStateF
   const { window } = harness;
   const task = inProgressTask(false);
   seedTaskHoldingEveryLockClass(window, task);
-  const detail = taskDetailOf(harness, task);
+  const detail = taskDetailOf(harness, task, TAB_PROPS);
   assert.ok(detail, 'the detail pane never opened on the task');
 
   const lockInfo = window.DF_SCHED_UTILS.buildSchedLockInfo(task, window.DF_DATA.SCHEDULER);
@@ -1649,7 +1627,7 @@ test('tab_tasks.jsx::TaskDetail classifies every lock chip through window.DF_SCH
   seedTaskHoldingEveryLockClass(window, task);
   const { lockSet } = window.DF_SCHED_UTILS.buildSchedLockInfo(task, window.DF_DATA.SCHEDULER);
   window.DF_SCHED_UTILS = { ...window.DF_SCHED_UTILS, lockChipStateFor: () => ({ cls: 'lock-probe', ownerLabel: 'probe' }) };
-  const detail = taskDetailOf(harness, task);
+  const detail = taskDetailOf(harness, task, TAB_PROPS);
   assert.ok(detail, 'the detail pane never opened on the task');
 
   const section = moduleLocksSection(detail);
@@ -1666,7 +1644,7 @@ test('tab_tasks.jsx::TaskDetail draws no Module locks section for a task holding
   const harness = openWindow(t);
   const task = inProgressTask(false);
   seedTaskWithScheduler(harness.window, task, schedulerSnapshot());
-  const detail = taskDetailOf(harness, task);
+  const detail = taskDetailOf(harness, task, TAB_PROPS);
   assert.ok(detail, 'the detail pane never opened on the task, so the absent section proves nothing');
 
   assert.equal(expectedLocksCell(harness.window, task).placeholder, null, 'locksCellState reads this measured project as unknown');
@@ -2014,7 +1992,7 @@ for (const { name, task: buildTask, recorded } of FILED_CASES) {
     const harness = openWindow(t);
     const task = buildTask();
     seedOneTask(harness.window, task);
-    const detail = taskDetailOf(harness, task);
+    const detail = taskDetailOf(harness, task, TAB_PROPS);
     assert.ok(detail, 'the detail pane never opened on the task');
 
     const expected = harness.window.DF_TASK_ROW_CELLS.filedCellState(task);

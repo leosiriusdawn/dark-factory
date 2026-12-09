@@ -2,7 +2,8 @@
 // jsx_render_quality.test.mjs, render_app_shell.test.mjs): opening a dashboard
 // window that must stay console.error-free, or one whose contained throws the
 // test checks itself; clicking, switching the page's tab from its rail, and
-// finding a task's graph node; mounting a child inside a RenderFailureBoundary
+// finding a task's graph node, its Orchestrators-table row and its Tasks-tab
+// detail pane; mounting a child inside a RenderFailureBoundary
 // and reading render-failure notices; letting React's async act() run; and
 // answering on-demand fetches by url.
 import assert from 'node:assert/strict';
@@ -109,6 +110,32 @@ export function openTab(page, label) {
 // The Tasks tab's graph node for `task`, found by its title.
 export function graphNode(container, task) {
   return [...container.querySelectorAll('.node')].find(node => node.querySelector('.ttl')?.textContent === task.title);
+}
+
+// The Orchestrators table's row for `task`, found by its id cell.
+export function orchTaskRow(window, container, task) {
+  const idText = window.DF_SHELL.taskId(task.id);
+  return [...container.querySelectorAll('tbody tr')].find(tr => tr.querySelector('td')?.textContent === idText);
+}
+
+// By PRD is the Tasks tab's default view, and it draws no graph until a lanes
+// row opens; a test that reads graph nodes lists `project` flat first, as a
+// user who chose the list would have stored it.
+export function listFlat(window, project) {
+  window.localStorage.setItem('df.tasksGroupByPrd', JSON.stringify({ [project]: 'flat' }));
+}
+
+// The Tasks tab, mounted with `tabProps`, with its detail pane opened on `task`
+// by clicking its graph node; undefined unless the pane names that task.
+export function taskDetailOf(harness, task, tabProps) {
+  listFlat(harness.window, task.project);
+  const { container } = harness.mount(harness.window.DF_TASKS.TasksTab, tabProps);
+  const node = graphNode(container, task);
+  assert.ok(node, 'the task never reached the graph, so it cannot be selected');
+  click(harness.window, node);
+  const detail = container.querySelector('.task-detail');
+  const idText = harness.window.DF_SHELL.taskId(task.id);
+  return detail?.querySelector('.sub')?.textContent.includes(idText) ? detail : undefined;
 }
 
 export const UNIT_NOTICE_TESTID = 'unit-render-failure-banner';
