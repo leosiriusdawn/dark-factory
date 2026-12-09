@@ -208,7 +208,7 @@ class DefectRow:
 
 
 class AreaRule(Protocol):
-    """Contract §3's path-to-area rule (scripts/legibility/finding_area.py::AreaMap satisfies it)."""
+    """Contract §3's path-to-area rule (shared/src/shared/finding_area.py::AreaMap satisfies it)."""
 
     def area_of(self, anchor: str) -> str: ...
 

@@ -32,7 +32,6 @@ from legibility import (
     disposition,
     embeddings,
     filing_policy,
-    finding_area,
     invariants,
     landing_gate,
     prescreen,
@@ -44,6 +43,8 @@ from legibility import (
     unlanded,
 )
 from legibility import verdict as verdict_mod
+
+from shared import finding_area
 
 logger = logging.getLogger("legibility.census.run")
 
