@@ -657,7 +657,10 @@ class TestCompletionJudge:
         impl_env = stub.env_overrides_by_role.get('implementer') or {}
         assert impl_env.get('ANTHROPIC_BASE_URL') == 'http://127.0.0.1:9999'
         # Judge must NOT receive env_overrides — it always uses Claude API.
-        assert stub.env_overrides_by_role.get('judge') is None
+        # Its env may still carry the sandbox tool-cache redirect, so check
+        # that no config.env_overrides key reached it.
+        judge_env = stub.env_overrides_by_role.get('judge')
+        assert set(judge_cfg.env_overrides).isdisjoint(judge_env or {})
 
     async def test_implementer_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch

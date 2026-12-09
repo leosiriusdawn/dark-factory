@@ -377,11 +377,12 @@ class EvalMetrics:
     # The key is written unconditionally; see docs/eval-replay-frame.md.
     replay_frame: str | None = None
 
-    # What this cell's sandboxed agents ran under (evals/cell_sandbox.py::CellSandbox).
-    # None means an architect cell, whose agents are all unsandboxed roles, or a
-    # cell recorded before task 9849. Since that task an architect cell of a
-    # fixture from another project does run with that project's agent env
-    # (evals/fixture_agent_env.py).
+    # What this cell's sandboxed agents ran under (evals/cell_sandbox.py::CellSandbox),
+    # for an architect cell its architect (task 3262). None means a cell
+    # recorded before task 9849, an architect cell recorded before task 3262,
+    # or one whose config could not be built. Since task 9849 an architect
+    # cell of a fixture from another project runs with that project's agent
+    # env (evals/fixture_agent_env.py).
     sandbox_backend: CellSandbox | None = None
 
     # Per role, the distinct routes its invocations ran on. None means not

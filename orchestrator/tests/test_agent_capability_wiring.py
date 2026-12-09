@@ -167,13 +167,13 @@ class TestShippedRoleCapabilityDeclarations:
 
     # role_name -> (mcp_families, sandboxed)
     EXPECTED = {
-        'architect': (frozenset({'orchestrator', 'plan_tools'}), False),
+        'architect': (frozenset({'orchestrator', 'plan_tools'}), True),
         'implementer': (frozenset({'orchestrator', 'plan_tools'}), True),
         'debugger': (frozenset({'orchestrator', 'plan_tools'}), True),
         'merger': (frozenset({'orchestrator', 'verdict_tools'}), False),
-        'judge': (frozenset({'verdict_tools'}), False),
+        'judge': (frozenset({'verdict_tools'}), True),
         'simple_task': (frozenset({'orchestrator', 'plan_tools'}), True),
-        'reviewer_comprehensive': (frozenset({'verdict_tools'}), False),
+        'reviewer_comprehensive': (frozenset({'verdict_tools'}), True),
         'steward': (frozenset({'orchestrator'}), False),
         'deep_reviewer': (frozenset({'orchestrator'}), False),
     }
@@ -206,10 +206,27 @@ class TestShippedRoleCapabilityDeclarations:
 
         assert SIMPLE_TASK.mcp_families == frozenset({'orchestrator', 'plan_tools'})
 
-    def test_implementer_debugger_and_simple_task_are_sandboxed(self):
+    def test_sandboxed_role_set_is_exact(self):
+        # Exact-set equality, never a superset check: each sandbox-enabled
+        # project mirrors this set in its role_env_overrides tool-cache
+        # redirect, so adding a sandboxed role must be a visible edit here.
         sandboxed_names = {name for name, role in ROLES.items() if role.sandboxed}
 
-        assert sandboxed_names == {'implementer', 'debugger', 'simple_task'}
+        assert sandboxed_names == {
+            'implementer', 'debugger', 'simple_task',
+            'architect', 'reviewer_comprehensive', 'judge',
+        }
+
+    @pytest.mark.parametrize('briefing', list(ReviewBriefing))
+    def test_every_reviewer_in_every_roster_is_sandboxed(self, briefing):
+        # Confinement is a property of the reviewer role, so the review-briefing
+        # generation a project picks must not decide whether its reviewer can
+        # write outside the worktree.
+        unsandboxed = [role.name for role in reviewers_for(briefing) if not role.sandboxed]
+
+        assert unsandboxed == [], (
+            f'{briefing}: reviewer role(s) {unsandboxed} are not sandboxed.'
+        )
 
     @pytest.mark.parametrize(
         'role_name', ['reviewer_comprehensive', 'judge', 'merger'],
@@ -478,11 +495,14 @@ class TestInvokeDerivesGatingFromRole:
             f"(the full contract set), but got {call_kwargs.get('sandbox_extras')!r}."
         )
 
-    @pytest.mark.parametrize('role_name', ['implementer', 'debugger', 'simple_task'])
+    @pytest.mark.parametrize(
+        'role_name',
+        ['implementer', 'debugger', 'simple_task', 'architect', 'reviewer_comprehensive', 'judge'],
+    )
     async def test_shipped_sandboxed_roles_wire_full_contract_write_set(
         self, role_name, config, git_ops, task_assignment,
     ):
-        """Each shipped sandboxed role (implementer/debugger/simple_task) drives
+        """Each shipped sandboxed role drives
         _invoke's sandbox block to the whole-worktree wiring: sandbox_modules=[]
         (the sandbox-on gate) and sandbox_extras == the FULL contract write set
         (worktree root + carve-outs) from compute_write_set(cwd, task_id=...) — the single

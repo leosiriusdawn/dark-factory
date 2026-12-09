@@ -644,6 +644,30 @@ class TestVerdictToolsLaunchMetaRoot:
         assert '--meta-root' not in cfg['args']
 
 
+class TestVerdictToolsLaunchMarkupOutbox:
+    """verdict_tools_mcp_server(markup_outbox=True) tells a sandboxed reviewer
+    or judge launch to spool its markup escalation records under the task root,
+    on both launch forms (task 3262). The default emits no flag."""
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_flag_is_emitted_once(self, python_executable):
+        args = verdict_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'), role='judge',
+            python_executable=python_executable, markup_outbox=True,
+        )['args']
+
+        assert args.count('--markup-outbox') == 1
+
+    @pytest.mark.parametrize('python_executable', [None, '/venv/bin/python'], ids=['uv', 'direct'])
+    def test_the_default_emits_no_flag(self, python_executable):
+        args = verdict_tools_mcp_server(
+            orch_project_dir=Path('/orch'), worktree=Path('/wt'), role='judge',
+            python_executable=python_executable,
+        )['args']
+
+        assert '--markup-outbox' not in args
+
+
 # ---------------------------------------------------------------------------
 # Task 3155: plan-tools and verdict-tools launch with the task-lifetime root
 # ---------------------------------------------------------------------------
