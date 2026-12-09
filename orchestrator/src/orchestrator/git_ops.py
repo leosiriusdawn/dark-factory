@@ -11447,7 +11447,8 @@ class GitOps:
         Returns its restore point, or None when the member must be ejected:
         it could not be un-stacked from an earlier unlanded base, its tip
         could not be read before or after the rebase, or the rebase
-        conflicted.  A member ejected after its rebase keeps its stack-base
+        conflicted or its abort left it mid-rebase.  A member ejected after
+        its rebase keeps its stack-base
         record, so its solo merge un-stacks it.
         """
         member_branch = f'{self.config.branch_prefix}{member_id}'
@@ -11461,7 +11462,11 @@ class GitOps:
                 member_branch,
             )
             return None
-        if not await self.rebase_onto_main(wt_path, onto=onto_branch):
+        try:
+            if not await self.rebase_onto_main(wt_path, onto=onto_branch):
+                return None
+        except rebase_recovery.WedgedWorktreeError as wedged:
+            logger.warning('stack_train_branches: ejecting %s — %s', member_branch, wedged)
             return None
         await self._record_stack_base(member_branch, onto_branch)
         stacked_sha = await self.resolve_branch_sha(member_branch)
