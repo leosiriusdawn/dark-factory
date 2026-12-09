@@ -1016,6 +1016,23 @@ def _neutralize_verify_admission(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _no_stale_root_reap_on_leg_exit(monkeypatch, request):
+    """Stop every in-process verify leg from starting its stale-root reap, except in tests marked ``real_stale_root_reap``.
+
+    Since task 13270, a leg that ends starts its reap on a daemon thread that it
+    does not wait for. In a test, that thread reaps the host's shared
+    ``/tmp/dfpt-<uid>``, which can hold roots of several hundred thousand files,
+    and it keeps running into later tests on the same worker. Any of those tests
+    that patches ``os.rmdir`` breaks ``shutil.rmtree``'s identity check in that
+    thread, and the thread's failure lands in that test's ``caplog``.
+    Guard: ``test_pytest_temp_root.py::test_a_leg_in_an_unmarked_test_starts_no_stale_root_reap``.
+    """
+    if request.node.get_closest_marker('real_stale_root_reap'):
+        return
+    monkeypatch.setattr('orchestrator.pytest_temp_root._start_reaping', lambda roots_dir: None)
+
+
+@pytest.fixture(autouse=True)
 def _drain_async_mock_coroutines():
     """Fail this test if it called an AsyncMock without awaiting it, closing the orphan first.
 

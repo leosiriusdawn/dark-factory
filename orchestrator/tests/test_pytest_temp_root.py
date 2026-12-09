@@ -10,6 +10,7 @@ import os
 import secrets
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -322,6 +323,7 @@ def _private_roots_dir_as_a_leg_leaves_it() -> Path:
     return private_roots_dir()
 
 
+@pytest.mark.real_stale_root_reap
 async def test_a_leg_ending_reaps_roots_older_than_a_day_and_keeps_younger_ones(temp_dir: Path) -> None:
     _stale_empty_root()
     young = private_roots_dir() / 'young'
@@ -342,6 +344,24 @@ async def test_a_leg_ending_reaps_roots_older_than_a_day_and_keeps_younger_ones(
         await wait_responsive(task, timeout=LEG_STEP_TIMEOUT_SECS, label='the leg to end')
 
     assert [entry.name for entry in private_roots_dir().iterdir()] == ['young']
+
+
+async def test_a_leg_in_an_unmarked_test_starts_no_stale_root_reap(temp_dir: Path) -> None:
+    _stale_empty_root()
+    own_roots: list[Path] = []
+    threads_before = set(threading.enumerate())
+
+    with held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots):
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            own_roots.append(root.path)
+        started = [
+            thread for thread in set(threading.enumerate()) - threads_before
+            if thread.name == 'pytest-temp-root-reap'
+        ]
+
+    assert started == []
+    assert [entry.name for entry in private_roots_dir().iterdir()] == ['stale']
 
 
 async def test_reaping_never_follows_a_symlink_in_the_roots_dir(tmp_path: Path, temp_dir: Path) -> None:
@@ -405,6 +425,7 @@ async def test_a_stale_root_one_reap_has_claimed_is_left_to_that_reap(
     assert warnings() == []
 
 
+@pytest.mark.real_stale_root_reap
 async def test_a_leg_ending_does_not_wait_for_a_stale_roots_removal_and_the_removal_still_finishes(
     temp_dir: Path,
 ) -> None:
@@ -534,6 +555,7 @@ async def test_a_legacy_roots_dir_another_user_could_control_is_neither_reaped_n
     assert is_still_the_same_kind(legacy.lstat().st_mode)
 
 
+@pytest.mark.real_stale_root_reap
 async def test_the_legacy_roots_dir_retired_is_the_one_beside_the_legs_own_roots_dir(
     tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
