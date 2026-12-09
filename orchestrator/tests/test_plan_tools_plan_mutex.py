@@ -21,12 +21,14 @@ from _plan_model_helpers import read_model
 from _plan_mutex_race import HOLDER_MARKER_KEY, mark_holder, race_writer_against_held_mutex
 
 from orchestrator.artifacts import PlanMutexNotHeld, PlanState, TaskArtifacts
+from orchestrator.grant_edits import UnmadeGrantEdit, append_grant_steps
 from orchestrator.mcp import plan_markup_stamp
 from orchestrator.mcp.plan_tools import (
     _add_design_decision,
     _add_plan_step,
     _add_prerequisite,
     _add_reuse_item,
+    _close_grant_step_unchanged,
     _confirm_plan,
     _create_plan,
     _drop_plan_file,
@@ -113,6 +115,20 @@ def _decision_superseded(plan: dict, head: str) -> bool:
     ]
 
 
+_PROBE_GRANT = UnmadeGrantEdit(escalation_id='esc-probe-1', files=('b.py',), resolution='r')
+
+
+def _close_a_grant_confirmed_by_step_1(ta: TaskArtifacts, head: str) -> dict[str, Any]:
+    ta.update_step_status('step-1', 'done', head)
+    append_grant_steps(ta, [_PROBE_GRANT])
+    return _close_grant_step_unchanged(ta, _PROBE_GRANT.step_id, 'step-1', 'reason')
+
+
+def _grant_closed(plan: dict, head: str) -> bool:
+    grant = _step(plan, _PROBE_GRANT.step_id)
+    return plan['files'] == ['a.py'] and (grant['status'], grant['commit']) == ('done', head)
+
+
 @dataclass(frozen=True)
 class _Case:
     mutate: Callable[[TaskArtifacts, str], dict[str, Any]]
@@ -165,6 +181,11 @@ _CENSUS = [
         ),
         after_stamped=PlanState.STAMPED,
     ), id='drop_plan_file'),
+    pytest.param(_Case(
+        mutate=_close_a_grant_confirmed_by_step_1,
+        landed=_grant_closed,
+        after_stamped=PlanState.STAMPED,
+    ), id='close_grant_step_unchanged'),
     pytest.param(_Case(
         mutate=lambda ta, head: _mark_step_done(ta, 'step-1', head),
         landed=lambda plan, head: (

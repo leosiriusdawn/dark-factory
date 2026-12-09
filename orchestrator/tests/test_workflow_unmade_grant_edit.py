@@ -27,7 +27,7 @@ import pytest
 from _git_fixtures import LIB_VARIABLE_SEED, seed_repo
 from _info_l0_router_fixtures import TASK_ID, assignment
 from _recording_event_store import _RecordingEventStore
-from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_git_ops
+from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_git_ops, agent_side_artifacts
 from _workflow_run import WorkflowRun
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -39,12 +39,22 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.event_store import EventType
 from orchestrator.grant_edits import GRANT_STEP_ID_PREFIX
+from orchestrator.mcp.plan_tools import _close_grant_step_unchanged
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
 
 _RESOLUTION = 'Resume: add the history-leg assertion to lib.py; the merge gate needs it.'
+_CENSUS_STEP = 'step-census'
+_CENSUS_REASON = 'the census step found lib.py needs no change'
+
+
+def _empty_commit(worktree: Path, message: str) -> str:
+    subprocess.run(['git', 'commit', '-q', '--allow-empty', '-m', message], cwd=worktree, check=True)
+    return subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=worktree, capture_output=True, text=True, check=True,
+    ).stdout.strip()
 
 
 def _resolve_grant(queue: EscalationQueue, granted: str) -> str:
@@ -84,8 +94,8 @@ class _PlanRecordingBriefing(FakeBriefing):
 class _RecoveredRun:
     """Task 4669's redispatch: a finished plan recovered from disk, plan.files widened by a grant of lib.py."""
 
-    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.stub = AgentStub()
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stub: AgentStub | None = None) -> None:
+        self.stub = stub or AgentStub()
         self.briefing = _PlanRecordingBriefing()
         self.run = WorkflowRun(
             tmp_path, monkeypatch, self.stub, self.briefing, assignment(),
@@ -112,6 +122,27 @@ class _RecoveredRun:
         }
         self.run.workflow.initial_plan = copy.deepcopy(self.plan)
         return worktree
+
+    async def make_a_census_confirmed_dispatch(self) -> None:
+        """A passing test on the branch plus a done census step whose commit left lib.py alone."""
+        git_ops = self.run.workflow.git_ops
+        worktree = (await git_ops.create_worktree(TASK_ID)).path
+        (worktree / 'test_lib.py').write_text(
+            'from lib import greet\n\ndef test_greet_again():\n    assert greet("you") == "Hello, you"\n',
+        )
+        step_1_sha = await git_ops.commit(worktree, 'test: greet again')
+        assert step_1_sha
+        census_sha = _empty_commit(worktree, 'census: lib.py needs no change')
+        self.plan = {
+            **copy.deepcopy(PLAN), 'task_id': TASK_ID, 'files': ['test_lib.py', 'lib.py'],
+            'steps': [
+                {'id': 'step-1', 'type': 'test', 'description': 'Add a greet test',
+                 'status': 'done', 'commit': step_1_sha},
+                {'id': _CENSUS_STEP, 'type': 'impl', 'description': 'Census lib.py; edit only if needed',
+                 'status': 'done', 'commit': census_sha},
+            ],
+        }
+        self.run.workflow.initial_plan = copy.deepcopy(self.plan)
 
     def main_file(self, name: str) -> str:
         return subprocess.run(
@@ -172,6 +203,41 @@ class TestARecoveredRunMakesTheGrantedEdit:
         assert 'farewell' in scene.main_file('lib.py')
 
 
+class _ClosingAgentStub(AgentStub):
+    """An implementer that closes each pending grant step by citing the census step, editing nothing."""
+
+    async def _implementer(self, cwd: Path) -> AgentResult:
+        artifacts = agent_side_artifacts(cwd)
+        closed = [
+            _close_grant_step_unchanged(artifacts, step['id'], _CENSUS_STEP, _CENSUS_REASON)
+            for step in artifacts.get_pending_steps()
+            if step['id'].startswith(GRANT_STEP_ID_PREFIX)
+        ]
+        assert all(result['status'] == 'ok' for result in closed), closed
+        return AgentResult(success=True, output=f'Closed {len(closed)} grant step(s)')
+
+
+@pytest.mark.asyncio
+class TestARecoveredRunClosesACensusedGrant:
+    async def test_a_grant_the_census_found_unneeded_is_closed_and_the_branch_merges(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = _RecoveredRun(tmp_path, monkeypatch, stub=_ClosingAgentStub())
+        await scene.make_a_census_confirmed_dispatch()
+        seeded_lib = scene.main_file('lib.py')
+
+        assert await scene.run.run() == WorkflowOutcome.DONE
+
+        assert scene.stub.calls.count('architect') == 0
+        assert scene.implementer_turns_before_the_first_merge_submission() == 1
+        assert scene.main_file('lib.py') == seeded_lib
+        final_plan = agent_side_artifacts(scene.run.workflow.worktree).read_plan()
+        assert 'lib.py' not in final_plan['files']
+        assert [
+            (drop['path'], drop['confirmed_by_step'], drop['grant_step']) for drop in final_plan['dropped_files']
+        ] == [('lib.py', _CENSUS_STEP, scene.grant_step_id)]
+
+
 class _Scene:
     def __init__(self, workflow: TaskWorkflow, artifacts: TaskArtifacts, queue: EscalationQueue,
                  escalation_id: str, invoke: AsyncMock, build_prompt: AsyncMock) -> None:
@@ -197,10 +263,10 @@ class _Scene:
 
 async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False, branch_commits: bool = True,
                  step_2_done: bool = True, plan_files: tuple[str, ...] = ('red.py', 'impl.py', 'lib.py'),
-                 edits: dict[str, str] | None = None) -> _Scene:
+                 edits: dict[str, str] | None = None, census_step: bool = False) -> _Scene:
     """Task 42 with a granted lib.py; each implementer turn edits the file *edits* maps its first pending step to.
 
-    A grant step always edits lib.py.
+    A grant step always edits lib.py. *census_step* adds a done step whose commit leaves lib.py alone.
     """
     repo = seed_repo(tmp_path / 'repo', LIB_VARIABLE_SEED)
     config = OrchestratorConfig(
@@ -240,17 +306,22 @@ async def _scene(tmp_path: Path, *, touch_lib_on_branch: bool = False, branch_co
         assert all(step_shas)
     if touch_lib_on_branch:
         assert await _commit('lib.py', 'x = 3\n', 'feat: lib edit made by the resumed implementer')
+    census = [{'id': _CENSUS_STEP, 'type': 'impl', 'description': 'census lib.py', 'status': 'pending',
+               'commit': None}] if census_step else []
     artifacts.write_plan({
         'task_id': TASK_ID, 'title': 'X', 'analysis': 'A', 'files': ['red.py', 'impl.py'], 'prerequisites': [],
         'steps': [
             {'id': 'step-1', 'type': 'test', 'description': 'red', 'status': 'pending', 'commit': None},
             {'id': 'step-2', 'type': 'impl', 'description': 'green', 'status': 'pending', 'commit': None},
+            *census,
         ],
     })
     artifacts.stamp_plan_provenance(workflow.session_id)
     artifacts.update_step_status('step-1', 'done', step_shas[0])
     if step_2_done:
         artifacts.update_step_status('step-2', 'done', step_shas[1])
+    if census_step:
+        artifacts.update_step_status(_CENSUS_STEP, 'done', _empty_commit(worktree, 'census: lib.py needs no change'))
 
     escalation_id = _resolve_grant(queue, 'lib.py')
     artifacts.set_plan_files(list(plan_files), workflow.session_id)
@@ -337,6 +408,36 @@ class TestUnmadeGrantEditReachesTheImplementer:
 
         assert scene.artifacts.read_plan()['steps'] == steps_after_first_pass
         assert [step['status'] for step in scene.grant_steps()] == ['done']
+        assert scene.invoke.await_count == 1
+
+    async def test_the_implementer_closes_a_grant_step_a_census_step_confirmed(self, tmp_path: Path) -> None:
+        scene = await _scene(tmp_path, census_step=True)
+        census_commit = next(
+            step['commit'] for step in scene.artifacts.read_plan()['steps'] if step['id'] == _CENSUS_STEP
+        )
+
+        async def _close_instead_of_editing(_role, build, *_args, **_kwargs) -> AgentResult:
+            await build()
+            [step] = scene.artifacts.get_pending_steps()
+            result = _close_grant_step_unchanged(scene.artifacts, step['id'], _CENSUS_STEP, _CENSUS_REASON)
+            assert result['status'] == 'ok', result
+            return AgentResult(success=True, output='')
+
+        scene.invoke.side_effect = _close_instead_of_editing
+
+        outcome = await scene.workflow._execute_iterations()
+
+        assert outcome == WorkflowOutcome.DONE
+        assert scene.invoke.await_count == 1
+        [grant_step] = scene.grant_steps()
+        assert (grant_step['status'], grant_step['commit']) == ('done', census_commit)
+        assert [(drop['path'], drop['reason']) for drop in scene.artifacts.read_plan()['dropped_files']] == [
+            ('lib.py', _CENSUS_REASON),
+        ]
+
+        await scene.workflow._execute_iterations()
+
+        assert len(scene.grant_steps()) == 1
         assert scene.invoke.await_count == 1
 
     async def test_a_granted_file_dropped_from_plan_files_is_not_demanded(self, tmp_path: Path) -> None:
