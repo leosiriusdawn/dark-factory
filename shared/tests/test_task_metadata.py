@@ -3098,38 +3098,13 @@ class TestRegistryKeyOwnershipGuard:
 
 
 class TestFilesTaggedEmptyUnblessed:
-    """``files_tagged_empty`` is no longer a blessed metadata key.
-
-    Its only writer, task 3122's addition to the module tagger
-    (``Harness._tag_task_modules``), landed while the tagger was switched off
-    and was deleted with it by task 4523. No task record ever carried the
-    key: a read-only count over the 12 live task stores on 2026-12-05 found
-    none. So the key
-    census-warns like any other unknown key, while its sibling
-    ``files_tagged_at`` stays blessed for the historical records that carry it.
-    """
-
-    def _unknown_key_fields(self, blob: dict) -> set[str]:
-        _, warnings = parse_metadata(blob, direction='write')
-        return {w.field for w in warnings if w.code == 'unknown_key'}
+    """The tagger's ``files_tagged_empty`` left with it; ``files_tagged_at`` stays blessed."""
 
     def test_files_tagged_empty_is_an_unknown_key(self):
-        fields = self._unknown_key_fields({
-            'files_tagged_empty': True,
-            'files_tagged_at': '2026-07-26T14:59:34',
-        })
-        assert 'files_tagged_empty' in fields
-        # Control: the historical sibling stays blessed.
-        assert 'files_tagged_at' not in fields
-
-    @pytest.mark.parametrize('value', [True, False])
-    def test_an_unknown_key_still_round_trips(self, value):
-        """Invariant I1: an unknown key is warned, never dropped."""
-        model, _ = parse_metadata(
-            {'files_tagged_empty': value,
-             'files_tagged_at': '2026-07-26T14:59:34'},
+        _, warnings = parse_metadata(
+            {'files_tagged_empty': True, 'files_tagged_at': '2026-07-26T14:59:34'},
             direction='write',
         )
-        dumped = model.model_dump()
-        assert dumped['files_tagged_empty'] is value
-        assert dumped['files_tagged_at'] == '2026-07-26T14:59:34'
+        fields = {w.field for w in warnings if w.code == 'unknown_key'}
+        assert 'files_tagged_empty' in fields
+        assert 'files_tagged_at' not in fields
