@@ -649,7 +649,7 @@ class TestRunInflightVerifyHappyPath:
 
 
 # ---------------------------------------------------------------------------
-# step-7 RED: _run_inflight_verify abort-poll (abandon + operator halt)
+# _run_inflight_verify abort-poll (abandon + operator halt)
 # ---------------------------------------------------------------------------
 
 
@@ -657,7 +657,8 @@ class TestRunInflightVerifyHappyPath:
 class TestRunInflightVerifyAbortPoll:
     """_run_inflight_verify abort-poll: abandon → DROPPED, halt → REQUEUED.
 
-    RED until step-8 GREEN ports the abort-poll loop into _run_inflight_verify.
+    The gated runner is never released, so a run whose poll loop misses the
+    abandon or the halt fails at the wait bound instead of hanging.
     """
 
     async def _make_merged_item(
@@ -703,12 +704,7 @@ class TestRunInflightVerifyAbortPoll:
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
         """Sole-waiter abandon mid-verify → inner task cancelled, merge_wt cleaned,
-        returns status=DROPPED.
-
-        RED (step-6): current code has no poll loop — verify runs to completion
-        when gate is released, result.status is None.
-        GREEN (step-8): poll loop detects abandon before gate released → DROPPED.
-        """
+        returns status=DROPPED."""
         from orchestrator.verify_runner import HostLease
 
         gate_release = asyncio.Event()
@@ -772,11 +768,7 @@ class TestRunInflightVerifyAbortPoll:
     async def test_operator_halt_mid_verify_returns_requeued(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """Operator halt mid-verify → inner task cancelled, req re-queued, status=REQUEUED.
-
-        RED (step-6): current code has no poll loop — verify completes normally.
-        GREEN (step-8): poll loop detects halt, requeues req, returns REQUEUED.
-        """
+        """Operator halt mid-verify → inner task cancelled, req re-queued, status=REQUEUED."""
         from orchestrator.verify_runner import HostLease
 
         gate_release = asyncio.Event()
