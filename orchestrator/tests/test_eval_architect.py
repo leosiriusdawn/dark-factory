@@ -1481,21 +1481,30 @@ class TestPersistedScoringFieldsAreStable:
 # what the shadow isolation probe refuses as SANDBOX_OFF. architect_invocation
 # derives the cell's sandbox exactly as TaskWorkflow._invoke does for a
 # workflow cell: invocation_scope's gate, compute_write_set's full contract
-# set, the sandbox_tool_env redirect under the candidate's env, and plan-tools
-# launched with its markup outbox.
+# set, and plan-tools launched with its markup outbox. Its env takes three
+# layers in production's order (TaskWorkflow._build_agent_env): the
+# sandbox_tool_env redirect, then the candidate's env_overrides, then the
+# fixture project's role_env_overrides['architect'].
 # ---------------------------------------------------------------------------
 
 
 def _sandboxed_orch(
     project_root: Path, *, backend: Literal['auto', 'bwrap', 'landlock', 'none'] = 'landlock',
+    role_env_overrides: dict[str, dict[str, str]] | None = None,
 ) -> OrchestratorConfig:
     return OrchestratorConfig(
         project_root=project_root, sandbox=SandboxConfig(enabled=True, backend=backend),
+        role_env_overrides=role_env_overrides or {},
     )
 
 
-def _unsandboxed_orch(project_root: Path) -> OrchestratorConfig:
-    return OrchestratorConfig(project_root=project_root, sandbox=SandboxConfig(enabled=False))
+def _unsandboxed_orch(
+    project_root: Path, *, role_env_overrides: dict[str, dict[str, str]] | None = None,
+) -> OrchestratorConfig:
+    return OrchestratorConfig(
+        project_root=project_root, sandbox=SandboxConfig(enabled=False),
+        role_env_overrides=role_env_overrides or {},
+    )
 
 
 def _sandbox_task(project_root: Path) -> dict:
@@ -1556,6 +1565,52 @@ class TestArchitectInvocationSandbox:
         assert kwargs.get('sandbox_extras') is None
         assert kwargs['env_overrides'] is None
         assert '--markup-outbox' not in _plan_tools_args(kwargs)
+
+    @pytest.mark.medium
+    def test_the_fixture_projects_architect_env_wins_over_the_tool_cache_redirect(
+        self, tmp_path: Path,
+    ):
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        orch = _sandboxed_orch(checkout, role_env_overrides={
+            'architect': {'CARGO_HOME': '/tmp/fixture-cargo', 'npm_config_cache': '/tmp/fixture-npm'},
+            'implementer': {'IMPLEMENTER_ONLY': '1'},
+        })
+
+        kwargs = architect_invocation(
+            _sandbox_task(checkout), EvalConfig('probe', 'claude', 'sonnet', 'high'),
+            'P', worktree, orch,
+        )
+
+        env = kwargs['env_overrides']
+        assert env['CARGO_HOME'] == '/tmp/fixture-cargo'
+        assert env['npm_config_cache'] == '/tmp/fixture-npm'
+        assert 'IMPLEMENTER_ONLY' not in env
+
+    @pytest.mark.medium
+    def test_the_fixture_projects_architect_env_is_the_last_layer(self, tmp_path: Path):
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        candidate = EvalConfig(
+            'probe', 'claude', 'sonnet', 'high',
+            env_overrides={'EXTRA': '1', 'SHARED': 'candidate'},
+        )
+        orch = _sandboxed_orch(checkout, role_env_overrides={'architect': {'SHARED': 'project'}})
+
+        kwargs = architect_invocation(_sandbox_task(checkout), candidate, 'P', worktree, orch)
+
+        assert kwargs['env_overrides']['EXTRA'] == '1'
+        assert kwargs['env_overrides']['SHARED'] == 'project'
+
+    def test_the_fixture_projects_architect_env_applies_without_a_sandbox(self, tmp_path: Path):
+        orch = _unsandboxed_orch(
+            tmp_path, role_env_overrides={'architect': {'CARGO_HOME': '/tmp/fixture-cargo'}},
+        )
+
+        kwargs = architect_invocation(
+            _sandbox_task(tmp_path), EvalConfig('probe', 'claude', 'sonnet', 'high'),
+            'P', Path('/fake/wt'), orch,
+        )
+
+        assert kwargs['env_overrides'] == {'CARGO_HOME': '/tmp/fixture-cargo'}
 
 
 def _sandbox_cell_deps(tmp_path: Path, worktree: Path, invoke: AsyncMock) -> ArchitectEvalDeps:
