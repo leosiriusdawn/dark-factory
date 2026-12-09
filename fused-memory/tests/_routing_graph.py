@@ -4,17 +4,19 @@
 reach it through ``_graph_access_fake.FakeGraphAccess``, so a test over it sees
 exactly what the real backend read produced. ``backend_over`` and
 ``service_over`` wrap the conftest ``make_backend`` / ``build_memory_service``
-factories (pass those fixtures in). ``entity_edge`` builds the graphiti_core
-``EntityEdge`` a ``client.search`` double answers with.
+factories (pass those fixtures in). ``name_graph`` answers only the node-name
+read. ``entity_edge`` builds the graphiti_core ``EntityEdge`` a ``client.search``
+double answers with.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
 
 from _graph_access_fake import FakeGraphAccess
+from graphiti_core.edges import EntityEdge
 
 Rows = list[list[Any]]
 
@@ -51,6 +53,15 @@ class RoutingGraph:
         return [read for read in self.reads if needle in read[0]]
 
 
+def name_graph(names: Mapping[str, str]) -> RoutingGraph:
+    """A graph whose one route answers the node-name read with ``[uuid, name]`` for each known uuid."""
+    return RoutingGraph([
+        (NODE_NAME_READ, lambda params: [
+            [uuid, names[uuid]] for uuid in params['uuids'] if uuid in names
+        ]),
+    ])
+
+
 def entity_edge(
     uuid: str,
     source: str,
@@ -60,8 +71,6 @@ def entity_edge(
     fact: str | None = None,
     invalid_at: datetime | None = None,
 ):
-    from graphiti_core.edges import EntityEdge
-
     return EntityEdge(
         uuid=uuid, group_id=group, source_node_uuid=source, target_node_uuid=target,
         created_at=datetime(2026, 11, 1, tzinfo=UTC), name='RELATES',

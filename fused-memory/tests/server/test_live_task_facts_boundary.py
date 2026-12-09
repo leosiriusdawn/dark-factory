@@ -7,7 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from _routing_graph import NODE_NAME_READ, RoutingGraph, entity_edge, service_over
+from _routing_graph import RoutingGraph, entity_edge, name_graph, service_over
 from _task_facts_store import TaskFactsStore
 from mcp.server.fastmcp import FastMCP
 from orchestrator.agents.memory_recall import render_entity_block
@@ -25,14 +25,6 @@ pytestmark = [pytest.mark.whole_tree_guard]
 PROJECT = 'dark_factory'
 
 store = task_facts_store_fixture(PROJECT)
-
-
-def _name_graph(names: dict[str, str]) -> RoutingGraph:
-    return RoutingGraph([
-        (NODE_NAME_READ, lambda params: [
-            [uuid, names[uuid]] for uuid in params['uuids'] if uuid in names
-        ]),
-    ])
 
 
 async def _graph_search(
@@ -57,7 +49,7 @@ class TestSearchReplyOverTheGraph:
     ):
         task_id = await store.add('Wire the reply')
         store.merge(task_id, 'c0ffee1234')
-        graph = _name_graph({'n-task': f'Task {task_id}', 'n-r': 'Redis'})
+        graph = name_graph({'n-task': f'Task {task_id}', 'n-r': 'Redis'})
         hits = [entity_edge('e1', 'n-task', 'n-r', group=PROJECT, fact='Leo reviewed the wiring')]
 
         reply = await _graph_search(
@@ -78,7 +70,7 @@ class TestSearchReplyOverTheGraph:
     async def test_b5_an_unregistered_project_could_not_be_checked_and_a_missing_id_has_no_such_task(
         self, store: TaskFactsStore, mock_config, make_backend, build_memory_service,
     ):
-        graph = _name_graph({'n-far': 'nowhere:5', 'n-r': 'Redis', 'n-q': 'Queue'})
+        graph = name_graph({'n-far': 'nowhere:5', 'n-r': 'Redis', 'n-q': 'Queue'})
         hits = [
             entity_edge('e1', 'n-far', 'n-r', group=PROJECT, fact='Mirrors an upstream fix'),
             entity_edge('e2', 'n-r', 'n-q', group=PROJECT, fact='Task 999999 was filed'),

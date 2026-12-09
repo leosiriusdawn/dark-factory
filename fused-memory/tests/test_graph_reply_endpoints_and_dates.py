@@ -27,6 +27,7 @@ from _routing_graph import (
     Rows,
     backend_over,
     entity_edge,
+    name_graph,
     service_over,
 )
 
@@ -167,14 +168,6 @@ def _entity_edge(uuid: str, source: str, target: str, *, invalid_at: datetime | 
     return entity_edge(uuid, source, target, group=GROUP, invalid_at=invalid_at)
 
 
-def _name_graph() -> RoutingGraph:
-    return RoutingGraph([
-        (NODE_NAME_READ, lambda params: [
-            [uuid, _NODE_NAMES[uuid]] for uuid in params['uuids'] if uuid in _NODE_NAMES
-        ]),
-    ])
-
-
 async def _graph_search_results(
     mock_config, make_backend, build_memory_service, graph: RoutingGraph, hits: list,
 ):
@@ -196,7 +189,7 @@ class _NameReadDown(ConnectionError):
     pass
 
 
-def _failing_name_graph() -> RoutingGraph:
+def _failingname_graph(_NODE_NAMES) -> RoutingGraph:
     def refuse(_params: dict[str, Any]) -> Rows:
         raise _NameReadDown('node-name read refused')
 
@@ -208,7 +201,7 @@ class TestSearchHitsNameTheirEndpoints:
 
     @pytest.mark.asyncio
     async def test_a_hit_names_its_source_then_target(self, mock_config, make_backend, build_memory_service):
-        graph = _name_graph()
+        graph = name_graph(_NODE_NAMES)
 
         entities = await _graph_search(
             mock_config, make_backend, build_memory_service, graph, [_entity_edge('e1', 'n-42', 'n-r')],
@@ -220,7 +213,7 @@ class TestSearchHitsNameTheirEndpoints:
     async def test_hits_sharing_endpoints_are_named_by_one_read(
         self, mock_config, make_backend, build_memory_service,
     ):
-        graph = _name_graph()
+        graph = name_graph(_NODE_NAMES)
 
         entities = await _graph_search(mock_config, make_backend, build_memory_service, graph, [
             _entity_edge('e1', 'n-42', 'n-r'),
@@ -239,7 +232,7 @@ class TestSearchHitsNameTheirEndpoints:
 
     @pytest.mark.asyncio
     async def test_a_self_loop_names_its_node_once(self, mock_config, make_backend, build_memory_service):
-        graph = _name_graph()
+        graph = name_graph(_NODE_NAMES)
 
         entities = await _graph_search(
             mock_config, make_backend, build_memory_service, graph, [_entity_edge('e1', 'n-42', 'n-42')],
@@ -249,7 +242,7 @@ class TestSearchHitsNameTheirEndpoints:
 
     @pytest.mark.asyncio
     async def test_an_unnamed_endpoint_contributes_no_name(self, mock_config, make_backend, build_memory_service):
-        graph = _name_graph()
+        graph = name_graph(_NODE_NAMES)
 
         entities = await _graph_search(
             mock_config, make_backend, build_memory_service, graph, [_entity_edge('e1', 'n-42', 'n-gone')],
@@ -261,7 +254,7 @@ class TestSearchHitsNameTheirEndpoints:
     async def test_a_retired_hit_is_dropped_and_its_endpoints_are_not_read(
         self, mock_config, make_backend, build_memory_service,
     ):
-        graph = _name_graph()
+        graph = name_graph(_NODE_NAMES)
 
         entities = await _graph_search(mock_config, make_backend, build_memory_service, graph, [
             _entity_edge('e-old', 'n-old-a', 'n-old-b', invalid_at=datetime(2026, 11, 2, tzinfo=UTC)),
@@ -276,7 +269,7 @@ class TestSearchHitsNameTheirEndpoints:
     async def test_a_hit_without_endpoint_uuids_issues_no_name_read(
         self, mock_config, make_backend, build_memory_service,
     ):
-        graph = _name_graph()
+        graph = name_graph(_NODE_NAMES)
 
         entities = await _graph_search(
             mock_config, make_backend, build_memory_service, graph, [_entity_edge('e1', '', '')],
@@ -289,7 +282,7 @@ class TestSearchHitsNameTheirEndpoints:
     async def test_a_failing_name_read_fails_the_graph_leg(self, mock_config, make_backend, build_memory_service):
         from fused_memory.services.memory_service import SearchResults
 
-        graph = _failing_name_graph()
+        graph = _failingname_graph(_NODE_NAMES)
 
         results = await _graph_search_results(
             mock_config, make_backend, build_memory_service, graph, [_entity_edge('e1', 'n-42', 'n-r')],
