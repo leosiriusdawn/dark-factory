@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,7 +28,9 @@ from orchestrator.verify_cache.observation_store import (
     Observed,
     PassRecord,
     Pruned,
+    RunDirectory,
     StoreMissing,
+    open_run_directory,
     store_of,
 )
 
@@ -211,3 +215,90 @@ class TestPrune:
 
     def test_an_absent_store_prunes_nothing(self, store: ObservationStore) -> None:
         assert store.prune(_STARTED) == Pruned(removed=(), failed=())
+
+
+_MODULES = (
+    ModulePass('alpha', CpuTimes(2.0, 0.5), EndedBy.EXIT, True),
+    ModulePass('beta', CpuTimes(0.25, 0.125), EndedBy.TIMEOUT, False),
+)
+
+
+def _notes(run: RunDirectory) -> str:
+    return (run.path / 'store.log').read_text()
+
+
+@pytest.fixture
+def system_temp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The system temp dir, pointed inside tmp_path so a fallback run directory never lands in the host's."""
+    temp = tmp_path / 'system-temp'
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(temp))
+    return temp
+
+
+@pytest.mark.usefixtures('system_temp')
+class TestOpenRunDirectory:
+    def test_a_working_store_is_pruned_and_gives_a_new_empty_directory_in_it(self, store: ObservationStore) -> None:
+        old = store.root / 'old'
+        old.mkdir(parents=True)
+        _aged(old, _STARTED, RETENTION + timedelta(days=1))
+        run = open_run_directory(store, _STARTED)
+        assert not old.exists()
+        assert run.path.parent == store.root
+        assert list(run.path.iterdir()) == []
+        assert run.started_at == _STARTED
+
+    def test_a_missing_store_falls_back_to_the_system_temp_dir_and_notes_why(self, system_temp: Path) -> None:
+        run = open_run_directory(StoreMissing('no main checkout for /lane'), _STARTED)
+        assert run.path.parent == system_temp
+        assert 'no main checkout for /lane' in _notes(run)
+
+    def test_an_unusable_store_falls_back_and_notes_its_root_and_the_error(
+        self, tmp_path: Path, system_temp: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        blocked = tmp_path / 'blocked'
+        blocked.write_text('a file where the store root should be\n')
+        run = open_run_directory(ObservationStore(blocked), _STARTED)
+        assert run.path.parent == system_temp
+        notes = _notes(run)
+        assert str(blocked) in notes
+        assert 'FileExistsError' in notes
+        assert capsys.readouterr() == ('', '')
+
+
+@pytest.mark.usefixtures('system_temp')
+class TestRecordPass:
+    def test_a_pass_on_a_working_store_records_the_tree_s_head(self, tmp_path: Path, store: ObservationStore) -> None:
+        _, lane = main_checkout_with_lane(tmp_path)
+        head = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=lane, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        run = open_run_directory(store, _STARTED)
+        run.record_pass(lane, Observed.NO, _MODULES)
+        assert store.records() == (PassRecord(head, Observed.NO, _STARTED, _MODULES),)
+
+    def test_an_unreadable_head_writes_no_record_and_notes_why(
+        self, tmp_path: Path, store: ObservationStore, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        tree = tmp_path / 'not-a-checkout'
+        tree.mkdir()
+        run = open_run_directory(store, _STARTED)
+        run.record_pass(tree, Observed.NO, _MODULES)
+        assert store.records() == ()
+        notes = _notes(run)
+        assert 'no pass record written' in notes
+        assert str(tree) in notes
+        assert capsys.readouterr() == ('', '')
+
+    def test_a_fallback_run_writes_no_record_anywhere(self, tmp_path: Path) -> None:
+        _, lane = main_checkout_with_lane(tmp_path)
+        run = open_run_directory(StoreMissing('why'), _STARTED)
+        run.record_pass(lane, Observed.NO, _MODULES)
+        assert list(run.path.glob('*.json')) == []
+        assert not store_of(lane).root.exists()
+
+    def test_a_note_into_a_removed_directory_is_dropped_quietly(self, store: ObservationStore) -> None:
+        run = open_run_directory(store, _STARTED)
+        shutil.rmtree(run.path)
+        run.note('the run directory is gone')
+        assert not run.path.exists()
