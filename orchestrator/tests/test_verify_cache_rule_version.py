@@ -18,7 +18,7 @@ from orchestrator.verify_cache.graph_parts import PartStore
 from orchestrator.verify_cache.source_model import RULE_VERSION, fallback_places, model, to_wire
 
 RULE_HISTORY: dict[int, str] = {
-    1: '1e60108652ba6b0c51145347be4d065a3f428ad1f2c76936050de655f83f615f',
+    1: 'f4510ae0a531c5e0e500e735060a2b81dac7a799f2cbbcc39e2641b42b465fbc',
 }
 
 _CORPUS = dedent_source(
@@ -127,11 +127,15 @@ _TREE_FILES: dict[str, bytes] = {
     'tests/test_flow.py': dedent_source(
         '''
         import app.service
+        import app.side
         from app import api
+        from app.shadow import landings
 
         def test_flow():
             from app.lazy import thing
-            return app.service.run(), api.CALL, thing
+            import app.api
+            import app.local_side
+            return app.service.run(), api.CALL, thing, app.api.CALL, landings()
         '''
     ),
     'tests/conftest.py': b'from app.fixtures import fixture_value\nimport app.broken\n',
@@ -170,6 +174,27 @@ _TREE_FILES: dict[str, bytes] = {
     'app/plugins/__init__.py': b'',
     'app/plugins/hook.py': b'HOOK = 1\n',
     'app/wiring.py': b'import app.plugins.hook\n\ndef wire():\n    return inspect_members(app)\n',
+    'app/side.py': b'REGISTRY = []\nREGISTRY.append(1)\n',
+    'app/local_side.py': b'print(1)\n',
+    'app/shadow/__init__.py': b'from .landings import landings\nlandings = wrap(landings)\n',
+    'app/shadow/landings.py': b'def landings():\n    return 1\n',
+    'app/registrar.py': b'import app.hooks as hooks\n\ndef register_all():\n    return list(vars(hooks))\n',
+    'app/hooks.py': dedent_source(
+        '''
+        from dataclasses import dataclass
+
+        @dataclass
+        class Hook:
+            name: str = ''
+
+            def __post_init__(self):
+                from app.validators import check
+                check(self.name)
+
+        DEFAULT = Hook()
+        '''
+    ),
+    'app/validators.py': b'def check(v):\n    return v\n',
 }
 
 _START = StartSet(
@@ -177,10 +202,14 @@ _START = StartSet(
         'tests/test_flow.py': frozenset({'test_flow'}),
         'app/service.py': frozenset({'run'}),
         'app/wiring.py': frozenset({'wire'}),
+        'app/registrar.py': frozenset({'register_all'}),
     },
     whole=frozenset({'tests/test_flow.py', 'tests/conftest.py'}),
     loads_started=frozenset({'app/loaded.py'}),
-    ran_at_load={'app/models.py': frozenset({'Record.__post_init__'})},
+    ran_at_load={
+        'app/models.py': frozenset({'Record.__post_init__'}),
+        'app/hooks.py': frozenset({'Hook.__post_init__'}),
+    },
 )
 
 

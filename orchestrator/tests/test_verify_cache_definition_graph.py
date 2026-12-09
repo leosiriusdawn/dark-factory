@@ -234,6 +234,10 @@ _RESOLUTION_FILES: dict[str, bytes] = {
         '''
     ),
     'pkg/src/app/dotted.py': b'import svc.config\n',
+    'pkg/src/qs/__init__.py': b'from .landings import landings\nfrom . import helpers\n',
+    'pkg/src/qs/landings.py': b'def landings():\n    return 1\n',
+    'pkg/src/qs/helpers.py': b'H = 1\n',
+    'pkg/src/app/shadowed.py': b'from qs import landings\nimport qs\n',
     'shared_mod.py': b'R = 1\n',
     'helpers/shared_mod.py': b'R = 2\n',
     'helpers/helper_mod.py': b'H = 2\n',
@@ -317,6 +321,23 @@ class TestResolution:
         self, graph: DefinitionGraph, rest: tuple[str, ...], target: Target
     ) -> None:
         assert self._resolve(graph, 'pkg/src/app/dotted.py', 'svc', rest) == target
+
+    def test_a_from_import_reads_a_name_the_package_binds_before_its_same_named_submodule(
+        self, graph: DefinitionGraph
+    ) -> None:
+        assert self._resolve(graph, 'pkg/src/app/shadowed.py', 'landings') == Target('pkg/src/qs/__init__.py', 'landings')
+
+    def test_an_attribute_chain_reads_a_name_the_package_binds_before_its_same_named_submodule(
+        self, graph: DefinitionGraph
+    ) -> None:
+        resolved = self._resolve(graph, 'pkg/src/app/shadowed.py', 'qs', ('landings',))
+        assert resolved == Target('pkg/src/qs/__init__.py', 'landings')
+
+    def test_a_packages_own_from_import_of_its_submodule_resolves_to_the_submodule(
+        self, graph: DefinitionGraph
+    ) -> None:
+        assert self._resolve(graph, 'pkg/src/qs/__init__.py', 'helpers') == Target('pkg/src/qs/helpers.py', None)
+        assert self._resolve(graph, 'pkg/src/qs/__init__.py', 'landings') == Target('pkg/src/qs/landings.py', 'landings')
 
     @pytest.mark.parametrize('name', ['os', 'dumps'])
     def test_a_module_outside_the_tree_resolves_to_none(self, graph: DefinitionGraph, name: str) -> None:
@@ -459,6 +480,12 @@ _WHOLE_FILES: dict[str, bytes] = {
     'uses_broken.py': b'from broken import X\n\ndef f():\n    return X\n',
     'star_src.py': b'S = 1\n',
     'stars.py': b'from star_src import *\n\ndef f():\n    return 1\n',
+    'pkg/side.py': b'REG.append(1)\n',
+    'shares_root.py': b'import pkg.alpha\nimport pkg.side\n\ndef test_it():\n    return pkg.alpha.A\n',
+    'shares_root_local.py': b'def f():\n    import pkg.alpha\n    import pkg.side\n    return pkg.alpha.A\n',
+    'shadow/__init__.py': b'from .landings import landings\n',
+    'shadow/landings.py': b'def landings():\n    return 1\n',
+    'uses_shadow.py': b'from shadow import landings\n\ndef f():\n    return landings()\n',
 }
 
 
@@ -544,6 +571,38 @@ class TestClosureWholeFiles:
         assert 'pkg/other.py' in _whole_paths(result)
         assert 'pkg/__init__.py' in _whole_paths(result)
 
+    def test_a_dotted_import_sharing_its_root_name_with_a_used_import_keys_its_module_whole(
+        self, tmp_path: Path
+    ) -> None:
+        result = _whole_closure(tmp_path, StartSet(whole=frozenset({'shares_root.py'})))
+        assert 'pkg/side.py' in _whole_paths(result)
+
+    def test_an_edit_to_a_module_loaded_by_a_root_sharing_dotted_import_moves_the_key(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        start = StartSet(whole=frozenset({'shares_root.py'}))
+        tree = MemoryTree(_WHOLE_FILES)
+        before = closure(_build(tree, store), start)
+        after = closure(_build(tree.edited({'pkg/side.py': b'REG.append(2)\n'}), store), start)
+        assert before.items != after.items
+
+    def test_a_function_local_dotted_import_sharing_its_root_name_keys_its_module_whole(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'shares_root_local.py': frozenset({'f'})}))
+        assert 'pkg/side.py' in _whole_paths(result)
+        assert (ItemKind.DEFINITION, 'pkg/alpha.py', 'A') in _shape(result.items)
+
+    def test_a_from_import_of_a_name_the_package_rebinds_keys_the_rebinding(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        start = StartSet(executed={'uses_shadow.py': frozenset({'f'})})
+        tree = MemoryTree(_WHOLE_FILES)
+        before = closure(_build(tree, store), start)
+        assert {
+            (ItemKind.DEFINITION, 'shadow/__init__.py', 'landings'),
+            (ItemKind.DEFINITION, 'shadow/landings.py', 'landings'),
+        } <= _shape(before.items)
+        rebound = b'from .landings import landings\nlandings = wrap(landings)\n'
+        after = closure(_build(tree.edited({'shadow/__init__.py': rebound}), store), start)
+        assert _shape(before.items ^ after.items) == {(ItemKind.DEFINITION, 'shadow/__init__.py', 'landings')}
+
     def test_a_reference_to_the_file_itself_keys_nothing_extra(self, tmp_path: Path) -> None:
         result = _whole_closure(tmp_path, StartSet(executed={'selfref.py': frozenset({'f'})}))
         assert _whole_paths(result) == set()
@@ -619,6 +678,7 @@ _LOAD_FILES: dict[str, bytes] = {
     'y.py': b'Y = 1\nZ = 2\n',
     'x1.py': b'from y import Y\nimport y as a_mod\n\ndef f():\n    return Y, a_mod\n',
     'x2.py': b'from y import Y\nimport y as B_mod\n\ndef f():\n    return Y, B_mod\n',
+    'registers_models.py': b'import models\n\ndef f():\n    register(models)\n',
 }
 
 _POST_INIT = StartSet(ran_at_load={'models.py': frozenset({'C.__post_init__'})})
@@ -636,6 +696,29 @@ class TestClosureLoadTimeAndPlaces:
         assert (ItemKind.DEFINITION, 'models.py', 'check') in shape
         assert (ItemKind.DEFINITION, 'post_dep.py', 'FIELDS') in shape
         assert (ItemKind.FUNCTION_BODY, 'models.py', 'C.other') not in shape
+
+    def test_a_load_time_function_of_a_file_keyed_whole_follows_its_local_imports(self, tmp_path: Path) -> None:
+        start = StartSet(executed={'registers_models.py': frozenset({'f'})}, ran_at_load=_POST_INIT.ran_at_load)
+        result = _load_closure(tmp_path, start)
+        assert 'models.py' in {item.path for item in result.items if item.kind is ItemKind.WHOLE_FILE}
+        assert (ItemKind.DEFINITION, 'post_dep.py', 'FIELDS') in _shape(result.items)
+        assert Place('models.py', 'C.__post_init__', FallbackReason.COMPUTED_GETATTR) in result.places
+
+    @pytest.mark.parametrize(
+        'start',
+        [
+            StartSet(executed={'models.py': frozenset({'Plain'})}),
+            StartSet(executed={'models.py': frozenset({'<module>'})}),
+            StartSet(executed={'models.py': frozenset({'unrelated.<locals>.<lambda>'})}),
+            StartSet(loads_started=frozenset({'models.py'}), ran_at_load={'models.py': frozenset({'C'})}),
+        ],
+        ids=['executed-class-body', 'executed-module', 'executed-lambda', 'class-body-ran-at-load'],
+    )
+    def test_a_start_qualname_naming_a_scope_other_than_a_function_is_refused(
+        self, tmp_path: Path, start: StartSet
+    ) -> None:
+        with pytest.raises(GraphBuildError, match='models.py'):
+            _load_closure(tmp_path, start)
 
     def test_a_load_time_function_is_absent_when_nothing_reaches_its_name(self, tmp_path: Path) -> None:
         start = StartSet(executed={'lonely.py': frozenset({'g'})}, ran_at_load=_POST_INIT.ran_at_load)

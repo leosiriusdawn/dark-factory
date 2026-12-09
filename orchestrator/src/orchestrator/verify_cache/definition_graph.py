@@ -45,7 +45,8 @@ class TreeReader(Protocol):
 
 
 class GraphBuildError(RuntimeError):
-    """The graph could not be built or read: an unreadable tree, a missing blob, or a call on an event loop."""
+    """The graph could not be built or read: an unreadable tree, a missing blob, a call on an event loop, or a
+    start set naming a scope that is not a function."""
 
 
 @dataclass(frozen=True)
@@ -87,25 +88,32 @@ class DefinitionGraph:
     def locate(
         self, path: str, binding: ImportBinding, rest: tuple[str, ...]
     ) -> tuple[Target, tuple[str, ...]] | None:
-        """`resolve`'s target with the part of *rest* still to be read off the target's name."""
+        """`resolve`'s target with the part of *rest* still to be read off the target's name.
+
+        A name read off a package is the package's own binding when its file binds it, and its submodule only
+        otherwise, as CPython reads the attribute before importing the submodule.
+        """
         base = self._base(path, binding.module, binding.level)
         if base is None:
             return None
         if (bound_module := binding.bound_module) is not None:
             location = _join(base, *_parts(bound_module))
         elif binding.imported is not None:
-            statement_module = _join(base, *_parts(binding.module))
-            submodule = _join(statement_module, binding.imported)
-            if not self._is_module(submodule):
-                return self._located(statement_module, binding.imported, rest)
-            location = submodule
+            location = _join(base, *_parts(binding.module))
+            rest = (binding.imported, *rest)
         else:
             return None
         for index, component in enumerate(rest):
-            if not self._is_module(_join(location, component)):
+            submodule = _join(location, component)
+            if self._binds(location, component, besides=path) or not self._is_module(submodule):
                 return self._located(location, component, rest[index + 1 :])
-            location = _join(location, component)
+            location = submodule
         return self._located(location, None, ())
+
+    def _binds(self, location: str, name: str, *, besides: str) -> bool:
+        """Whether the module file at *location*, unless it is the file *besides* itself, binds top-level *name*."""
+        module_file = self._module_file(location)
+        return module_file not in (None, besides) and bool(self.files[module_file].model.binders(name))
 
     def _base(self, path: str, module: str, level: int) -> str | None:
         """The directory an import's own *module* is found under, or None when it is no module of the tree."""
@@ -363,9 +371,11 @@ class _Walk:
         return None if graph_file is None else graph_file.model
 
     def _key_function(self, path: str, qualname: str) -> None:
+        """Key a start-set function by body; a qualname the file no longer defines keys the file whole."""
         source = self._model(path)
         function = None if source is None else source.functions.get(qualname)
         if source is None or function is None:
+            _refuse_non_function_scope(path, qualname, source)
             self._pending.append(_KeyWhole(path))
             return
         self._items.add(ClosureItem(ItemKind.FUNCTION_BODY, path, qualname, function.body_digest))
@@ -373,7 +383,11 @@ class _Walk:
         self._pending.append(_Enter(path))
         for reference in function.references:
             self._reach(path, source, reference.root, reference.rest)
-        self._pending.extend(_Follow(path, binding, rest) for binding, rest in function.local_imports)
+        rests_by_binding: dict[ImportBinding, list[tuple[str, ...]]] = {}
+        for binding, rest in function.local_imports:
+            rests_by_binding.setdefault(binding, []).append(rest)
+        for binding, rests in rests_by_binding.items():
+            self._pending.extend(_import_follows(path, binding, rests))
         self._reach(path, source, function.top_level, ())
 
     def _reach(self, path: str, source: SourceModel, name: str, rest: tuple[str, ...]) -> None:
@@ -455,7 +469,8 @@ class _Walk:
         self._places.update(Place(path, q, reason) for q, reason in source.places if q in load_scopes)
 
     def _key_whole(self, path: str) -> None:
-        """Key the file by blob id and follow its runtime imports, each with every chain the file reads off it."""
+        """Key the file by blob id, follow its runtime imports, each with every chain the file reads off it, and
+        treat each of its load-time functions as reached, so their function-local imports are followed."""
         graph_file = self._graph.files.get(path)
         if graph_file is None:
             self._items.add(ClosureItem(ItemKind.ABSENT_FILE, path, '', ''))
@@ -463,6 +478,7 @@ class _Walk:
         self._items.add(ClosureItem(ItemKind.WHOLE_FILE, path, '', graph_file.oid))
         self._pending.append(_Enter(path))
         self._follow_runtime_imports(path, graph_file.model)
+        self._pending.extend(_KeyFunction(path, q) for q in sorted(self._start.ran_at_load.get(path, frozenset())))
 
     def _follow_runtime_imports(self, path: str, source: SourceModel) -> None:
         """Top-level imports and side-statement imports outside a TYPE_CHECKING guard; never function-local ones."""
@@ -470,7 +486,38 @@ class _Walk:
             for binding in statement.imports:
                 if not binding.type_checking:
                     rests = sorted(source.uses.get(binding.name) or {()})
-                    self._pending.extend(_Follow(path, binding, rest) for rest in rests)
+                    self._pending.extend(_import_follows(path, binding, rests))
+
+
+def _import_follows(path: str, binding: ImportBinding, rests: Iterable[tuple[str, ...]]) -> list[_Follow]:
+    """Follow *binding* along each chain in *rests*, and along the chain to the module it loads when none reaches it.
+
+    `uses` is keyed by bound name, so `import pkg.a` and `import pkg.b` share the chains read off `pkg`; one
+    that reads only `pkg.a.x` must still reach `pkg.b`, whose loading is that import's whole effect.
+    """
+    chains = list(rests)
+    follows = [_Follow(path, binding, rest) for rest in chains]
+    loaded = _loaded_chain(binding)
+    if loaded and not any(rest[: len(loaded)] == loaded for rest in chains):
+        follows.append(_Follow(path, binding, loaded))
+    return follows
+
+
+def _loaded_chain(binding: ImportBinding) -> tuple[str, ...]:
+    """The chain from the name an unaliased `import a.b.c` binds to the module it loads, ('b', 'c'); else ()."""
+    if binding.imported is not None or binding.alias:
+        return ()
+    return tuple(_parts(binding.module)[1:])
+
+
+def _refuse_non_function_scope(path: str, qualname: str, source: SourceModel | None) -> None:
+    """A start-set qualname must name a function: a class body, `<module>` or an anonymous scope is refused."""
+    scope = None if source is None else source.scope_of(qualname)
+    if scope is not None:
+        raise GraphBuildError(
+            f'start set names {qualname!r} in {path}, which runs in the {scope.kind.value} scope {scope.qualname!r}: '
+            'map observed code objects through SourceModel.scope_of and pass only function qualnames'
+        )
 
 
 def _module_getattr_places(path: str, source: SourceModel) -> set[Place]:
