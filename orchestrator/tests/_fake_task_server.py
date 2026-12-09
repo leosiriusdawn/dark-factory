@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import itertools
 import threading
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -44,6 +45,7 @@ class FakeTaskServer:
         self._tickets: dict[str, _Ticket] = {}
         self._scripts: dict[str, list[dict[str, Any]]] = {}
         self._refused_lookups: set[str] = set()
+        self._refusals: Counter[str] = Counter()
         self._calls: list[tuple[str, dict[str, Any]]] = []
         self._task_ids = itertools.count(1)
         self._ticket_ids = itertools.count(1)
@@ -71,6 +73,11 @@ class FakeTaskServer:
         """Answer find_tasks_by_metadata for *finding_key* with a tool error."""
         with self._lock:
             self._refused_lookups.add(finding_key)
+
+    def refuse_next(self, tool: str) -> None:
+        """Answer the next call of *tool* with a tool error; a second call refuses one more."""
+        with self._lock:
+            self._refusals[tool] += 1
 
     def task(self, task_id: str) -> dict[str, Any]:
         with self._lock:
@@ -111,6 +118,9 @@ class FakeTaskServer:
             tool = tools.get(name)
             if tool is None:
                 return {'error': f'the fake task server serves no tool {name!r}', 'error_type': 'ToolError'}
+            if self._refusals[name]:
+                self._refusals[name] -= 1
+                return {'error': f'scripted refusal of {name}', 'error_type': 'ToolError'}
             return tool(copy.deepcopy(dict(arguments)))
 
     def _find_tasks_by_metadata(self, arguments: dict[str, Any]) -> dict[str, Any]:

@@ -298,6 +298,7 @@ class TestRow45:
             filed = await _attempt(server.url, rows, run)
 
         by_key = {_key(row): row for row in rows}
+        assert len(filed.of(FilingState.FILED)) == CAP
         for outcome in filed.of(FilingState.FILED):
             assert outcome.task_id is not None
             task = fake.task(outcome.task_id)
@@ -342,7 +343,7 @@ class TestRow45:
         assert record.last_attempt is not None
         assert record.last_attempt.server_answered is True
         assert record.last_attempt.submitted == CAP
-        assert record.last_attempt.lookup_calls >= 40
+        assert record.last_attempt.lookup_calls == 40
 
 
 class TestRefusedBeforeAnyCall:
@@ -427,17 +428,80 @@ class TestTicketStatuses:
         assert second.counts()[FilingState.DROPPED] == 1
         assert len(fake.calls('submit_task')) == 1
 
+    @pytest.mark.parametrize('combine_step', ['get_task', 'update_task'])
     @pytest.mark.asyncio
-    async def test_a_server_restart_is_resubmitted_once_and_then_files(self, tmp_path: Path) -> None:
+    async def test_a_combine_whose_key_was_not_written_is_completed_at_the_next_attempt(
+        self, tmp_path: Path, combine_step: str,
+    ) -> None:
         fake = FakeTaskServer()
         row = self._row()
-        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'server_restart'})
+        target = fake.seed('pending', {'x_finding_key': ['fk-aaaaaaaaaaaa']})
+        fake.script_next_ticket(_key(row), {'status': 'combined', 'task_id': target})
+        fake.refuse_next(combine_step)
+
+        first, second, third = await self._attempts(fake, tmp_path, [row], 0, 1, 2)
+
+        [awaiting] = first.of(FilingState.AWAITING_TICKET)
+        [filed] = second.of(FilingState.FILED)
+        assert (filed.ticket, filed.task_id) == (awaiting.ticket, target)
+        assert fake.task(target)['metadata']['x_finding_key'] == ['fk-aaaaaaaaaaaa', _key(row)]
+        [keyed] = third.of(FilingState.ALREADY_KEYED)
+        assert keyed.task_id == target
+        assert len(fake.calls('resolve_ticket')) == 2
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_submission_that_gets_no_ticket_leaves_the_window_open(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.refuse_next('submit_task')
+
+        with fake.serve() as server:
+            first = await _attempt(server.url, [row], _run(tmp_path, T0))
+            after_first = read_run_record(tmp_path, Instrument.REPORT)
+            second = await _attempt(server.url, [row], _run(tmp_path, T0 + timedelta(hours=1)))
+
+        [unfiled] = first.of(FilingState.NOT_YET_FILED)
+        assert unfiled.reason is not None and 'ToolError' in unfiled.reason
+        assert after_first.last_filing_at is None
+        assert after_first.tickets == {}
+        assert second.counts()[FilingState.FILED] == 1
+        assert read_run_record(tmp_path, Instrument.REPORT).last_filing_at == T0 + timedelta(hours=1)
+        assert len(fake.calls('submit_task')) == 2
+
+    @pytest.mark.parametrize('reason', ['server_restart', 'unknown_ticket'])
+    @pytest.mark.asyncio
+    async def test_a_retryable_failure_is_resubmitted_once_and_then_files(
+        self, tmp_path: Path, reason: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': reason})
 
         first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
 
         assert first.counts()[FilingState.NOT_YET_FILED] == 1
         assert fake.submitted_keys() == (_key(row), _key(row))
         assert second.counts()[FilingState.FILED] == 1
+
+    @pytest.mark.asyncio
+    async def test_an_open_ticket_the_server_lost_is_resubmitted_when_the_window_opens(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(
+            _key(row), {'status': 'pending', 'reason': 'wait_timeout'},
+            {'status': 'failed', 'reason': 'unknown_ticket'},
+        )
+
+        first, second, third = await self._attempts(fake, tmp_path, [row], 0, 1, 25)
+
+        assert first.counts()[FilingState.AWAITING_TICKET] == 1
+        [unfiled] = second.of(FilingState.NOT_YET_FILED)
+        assert unfiled.ticket is None
+        assert len(fake.calls('submit_task')) == 2
+        assert third.counts()[FilingState.FILED] == 1
 
     @pytest.mark.asyncio
     async def test_a_second_server_restart_drops_the_key(self, tmp_path: Path) -> None:
@@ -605,7 +669,11 @@ class TestLookupFact:
     @pytest.mark.parametrize('text', [
         '{not json',
         '{"format": 99, "last_filing_at": null, "last_attempt": null, "tickets": {}, "dropped": {}}',
-    ], ids=['invalid-json', 'unknown-format'])
+        '{"format": 1, "last_filing_at": null, "tickets": {}, "dropped": {}}',
+        '{"format": 1, "last_filing_at": null, "last_attempt": null, "tickets": [], "dropped": {}}',
+        '{"format": 1, "last_filing_at": null, "last_attempt": null,'
+        ' "tickets": {"fk-aaaaaaaaaaaa": {"ticket": null, "submits": true}}, "dropped": {}}',
+    ], ids=['invalid-json', 'unknown-format', 'missing-field', 'wrong-type', 'boolean-count'])
     @pytest.mark.asyncio
     async def test_an_unreadable_run_record_stops_the_attempt_before_any_call(
         self, tmp_path: Path, text: str,
