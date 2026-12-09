@@ -366,6 +366,7 @@ from fused_memory.recon_state.recon_ledger import (
     nonnegative_int_from_payload,
 )
 from fused_memory.reconciliation.flag_identity import (
+    FamilyMatch,
     FlagSubject,
     FlagTypeFamily,
     canonical_flag_type_family,
@@ -2739,14 +2740,16 @@ async def filter_stale_bulk_get_statuses_flags(
 # Absence guard helpers
 # --------------------------------------------------------------------------- #
 
-#: Flag types that assert a task is absent or phantom.  Flags of these types
-#: must be validated by filter_false_absence_flags before Stage 2 can act on
-#: them, because delete_memory is irreversible.
-ABSENCE_FLAG_TYPES: frozenset[str] = frozenset({
-    'task_absent',
-    'phantom_task',
-    'orphaned_knowledge',
-})
+#: Flag types that assert a task is absent or phantom.  Stage 2 may act on a
+#: kept one with delete_memory, which is irreversible, so the family is EXACT:
+#: what it admits never widens past the measured spellings (PRD S13 D3,
+#: task 7388).
+TASK_ABSENCE_FAMILY = FlagTypeFamily(
+    name='task_absence',
+    spellings=frozenset({'task_absent', 'phantom_task', 'orphaned_knowledge'}),
+    drift_tokens=frozenset({'absent', 'phantom', 'orphan'}),
+    match=FamilyMatch.EXACT,
+)
 
 #: Phrase produced by the sqlite backend when a task ID is not found.
 #: Matched case-insensitively to tolerate minor message variations.
@@ -2760,10 +2763,10 @@ async def filter_false_absence_flags(
 ) -> list[dict[str, Any]]:
     """Drop absence-asserting flags that cannot be positively confirmed absent.
 
-    For each flag whose ``flag_type`` is in ``ABSENCE_FLAG_TYPES`` and that
-    carries a ``task_id``, calls ``taskmaster.get_task(task_id, project_root)``
-    and keeps the flag ONLY when ``confirm_task_absent`` returns ``True`` (task
-    positively absent).  Flags that are present, inconclusive, or whose lookup
+    For each flag whose ``flag_type`` is one of :data:`TASK_ABSENCE_FAMILY`'s
+    spellings, verbatim, and that carries a ``task_id``, calls
+    ``taskmaster.get_task(task_id, project_root)`` and keeps the flag ONLY when
+    ``confirm_task_absent`` returns ``True`` (task positively absent).  Flags that are present, inconclusive, or whose lookup
     raises are dropped — fail-closed, because delete_memory is irreversible.
 
     **Raised-exception path** (production RAW backend): The sqlite backend (and
@@ -2797,6 +2800,9 @@ async def filter_false_absence_flags(
     """
     if not taskmaster or not project_root:
         return list(flags)
+    TASK_ABSENCE_FAMILY.log_drift(
+        flags, log_event='reconciliation.false_absence_filter_possible_drift',
+    )
 
     async def _safe_get_task_for_root(task_id: Any) -> Any:
         """Fetch task with normalised exception handling, for THIS filter's root.
@@ -2818,7 +2824,7 @@ async def filter_false_absence_flags(
 
     for i, flag in enumerate(flags):
         flag_type = flag.get('flag_type')
-        if flag_type in ABSENCE_FLAG_TYPES and flag.get('task_id') is not None:
+        if TASK_ABSENCE_FAMILY.matches(flag_type) and flag.get('task_id') is not None:
             check_positions.append(i)
             check_task_ids.append(flag.get('task_id'))
 
