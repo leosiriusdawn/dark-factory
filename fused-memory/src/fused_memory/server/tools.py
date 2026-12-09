@@ -671,7 +671,9 @@ Conventions:
   allow_near_duplicate override, which is only for genuinely distinct content.
 - When a search result carries metadata.topic (a topic_anchored canonical is pinned first) and
   covers what you would write, write a peer stamped metadata={'topic': '<slug>'}, not a new
-  unstamped entry: unstamped re-emissions regrow the cluster.
+  unstamped entry: unstamped re-emissions regrow the cluster. add_memory numbers a topic peer
+  itself, stamping metadata.x_topic_ordinal and echoing it in the ack's topic_ordinal, so do
+  not self-number a peer in its text ("the fifth ..."); cite other peers by memory id.
 - Never write raw MCP envelope markup into a payload. EVERY tool rejects it in any string
   parameter. error_type=mcp_markup_detected carries a repaired_call: resubmit that verbatim
   rather than rewording. mcp_markup_unrepairable carries none: strip the fragment yourself
@@ -3644,6 +3646,16 @@ def create_mcp_server(
         record is marked with ``metadata.x_superseded_by=<the new id>``, which
         ``search`` and ``get_memory_by_id`` return, briefings render as
         ``superseded by <id>``, and the ack's ``supersession`` key reports.
+
+        A write whose ``metadata.topic`` is a valid slug, with an explicit
+        category that reaches Mem0, is numbered by the server: it is stamped
+        ``metadata.x_topic_ordinal``, greater than every live member's stamped
+        ordinal and than the topic's live member count, so it is unique among
+        live members and increasing, with gaps allowed. The ack's
+        ``topic_ordinal`` is ``{'topic', 'ordinal', 'members_before'}``, or
+        ``{'topic', 'unavailable'}`` when the membership read failed; the
+        write lands either way. A caller-supplied ``x_topic_ordinal`` is
+        discarded, so do not number a peer yourself.
 
         Optionally DECLARE what the memory is about with `entities`. A
         declaration outranks the referents scanned out of the content, so it is
