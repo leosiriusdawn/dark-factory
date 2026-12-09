@@ -335,6 +335,11 @@ def test_every_row_has_a_case() -> None:
     assert covered == set(Row), sorted(row.name for row in set(Row) - covered)
 
 
+def test_classify_refuses_a_value_that_is_no_access_naming_it() -> None:
+    with pytest.raises(TypeError, match="'/etc/passwd'"):
+        access_classes.classify('/etc/passwd', LAYOUT, PROCESS_TREE)
+
+
 PLATFORM_PATHS_LIST = governed_exceptions(
     'df_access_classes.PLATFORM_PATHS',
     'A path outside the checkout that the platform provides, ignored with everything beneath it because the '

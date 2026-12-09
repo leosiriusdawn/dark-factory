@@ -236,6 +236,8 @@ def classify(access: Access, layout: Layout, process_tree: ProcessTree) -> Row:
             return _classify_connection(access, process_tree)
         case UnixSocket():
             return _classify_unix_socket(access, layout)
+        case _:
+            raise TypeError(f'classify takes a PathAccess, Connection or UnixSocket, got {access!r}')
 
 
 def _classify_path(access: PathAccess, layout: Layout, process_tree: ProcessTree) -> Row:
