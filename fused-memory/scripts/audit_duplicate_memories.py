@@ -228,9 +228,8 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     # `test_no_liveness_member_is_ever_a_delete_candidate` and
     # `test_the_apply_gate_is_never_handed_a_liveness_group`) — and the report
     # is regenerated from scratch every run, so an over-long clause costs a
-    # reviewer one glance and is gone next cycle. Same fail-safe direction as
-    # the two soft-block write gates, which is why `STRICT_CLAUSE_BOUNDARY_RE`
-    # is the WRONG constant here: its narrow alphabet is precisely what
+    # reviewer one glance and is gone next cycle. That fail-safe direction is
+    # why `STRICT_CLAUSE_BOUNDARY_RE` is the WRONG constant here: its narrow alphabet is precisely what
     # returned the empty set on all four real records.
     #
     # Report-only bounds what `--apply` can DELETE, not what the metric
