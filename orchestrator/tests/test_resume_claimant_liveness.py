@@ -1068,9 +1068,8 @@ class TestGrantedFilesFoldOnRepend:
         """An ALL-directory grant widens plan.json and costs no metadata write.
 
         Sanitizing it leaves exactly what ``metadata.files`` already holds, so
-        there is nothing new to persist — matching ``_tag_task_modules``' rule
-        that "an all-directory prediction sanitizes to [] and is treated
-        exactly like an empty/omitted one (sentinel alone, no clobber)".  The
+        there is nothing new to persist, and an all-directory grant is treated
+        as exactly that rather than as a clobber.  The
         skip is the STRONGEST form of the two properties that actually matter
         here, both of which are asserted independently of it below: the guard
         is never handed a payload it would reject wholesale, and the existing

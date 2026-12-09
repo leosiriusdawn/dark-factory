@@ -2,8 +2,8 @@
 plans/adaptive-model-routing-prd.md).
 
 ``orchestrator.routing_dispatch.resolve_and_record_route`` centralizes, for
-the five out-of-band LLM dispatch sites (steward main + inner triage,
-deep_reviewer, module_tagger, unblock_auto), the same resolve → emit → mirror
+the four out-of-band LLM dispatch sites (steward main + inner triage,
+deep_reviewer, unblock_auto), the same resolve → emit → mirror
 telemetry that ``TaskWorkflow._invoke``/``_record_routing_decision`` do inline
 (workflow.py, task ε/γ — out of this task's locked scope). It:
 
@@ -351,14 +351,14 @@ class TestMirrorsMetadata:
         assert task['metadata']['routing']['latest']['model'] == 'haiku'
 
     async def test_no_scheduler_mirror_without_task_id(self) -> None:
-        """module_tagger's batch shape: scheduler present but task_id None → no mirror."""
+        """A project-level call: scheduler present but task_id None → no mirror."""
         cfg = _mk_cfg()
         fake = _fake_decision()
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
         with patch(f'{_HELPER}.resolve_route', return_value=fake):
             await resolve_and_record_route(
-                role_name='module_tagger',
+                role_name='deep_reviewer',
                 system_prompt=_SYSTEM_PROMPT,
                 role_defaults=_STEWARD_DEFAULTS,
                 config=cfg,

@@ -1394,9 +1394,8 @@ class TestInvocationsSchemaColumns:
         ``ALTER TABLE ... ADD COLUMN`` can only append, so a migrated runs.db
         necessarily carries them at the end.  Declaring them anywhere else in
         ``_SCHEMA`` would give a freshly-created DB a different physical column
-        ORDER — and ``orchestrator/tests/test_harness_module_tagger_cost.py``'s
-        ``SELECT * FROM invocations`` is a positional consumer that would then
-        disagree between a fresh and a migrated store.
+        ORDER, and any positional ``SELECT * FROM invocations`` reader would
+        then disagree between a fresh and a migrated store.
         """
         db = tmp_path / 'fresh.db'
         async with CostStore(db):
