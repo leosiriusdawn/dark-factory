@@ -21,6 +21,7 @@ from typing import Protocol
 from orchestrator.verify_cache.graph_parts import PartStore
 from orchestrator.verify_cache.source_model import (
     RULE_VERSION,
+    FallbackReason,
     ImportBinding,
     Place,
     SourceModel,
@@ -95,7 +96,7 @@ class DefinitionGraph:
             if not self._is_module(submodule):
                 return self._located(statement_module, binding.imported, rest)
             location = submodule
-        elif binding.alias:
+        elif binding.alias or not rest:
             location = statement_module
         else:
             location = _join(base, binding.module.split('.')[0])
@@ -119,6 +120,11 @@ class DefinitionGraph:
                 if found(_join(candidate, *parts)):
                     return candidate
         return None
+
+    def module_file(self, path: str, module: str, level: int) -> str | None:
+        """The file of *module* as an import in the file at *path* names it (a star import's target)."""
+        base = self._base(path, module, level)
+        return None if base is None else self._module_file(_join(base, *_parts(module)))
 
     def _own_directories(self, path: str) -> list[str]:
         """A file under no import root also imports from its own directory and each ancestor, nearest first."""
@@ -301,7 +307,12 @@ class _Enter:
     path: str
 
 
-_Task = _KeyFunction | _Define | _FollowName | _Follow | _Enter
+@dataclass(frozen=True)
+class _KeyWhole:
+    path: str
+
+
+_Task = _KeyFunction | _Define | _FollowName | _Follow | _Enter | _KeyWhole
 
 
 class _Walk:
@@ -318,12 +329,15 @@ class _Walk:
     def run(self) -> Closure:
         for path, qualnames in self._start.executed.items():
             self._pending.extend(_KeyFunction(path, qualname) for qualname in sorted(qualnames))
+        self._pending.extend(_KeyWhole(path) for path in sorted(self._start.whole))
         while self._pending:
             task = self._pending.pop()
             if task not in self._done:
                 self._done.add(task)
                 self._apply(task)
-        return Closure(rule_version=RULE_VERSION, items=frozenset(self._items), places=frozenset(self._places))
+        whole = {item.path for item in self._items if item.kind is ItemKind.WHOLE_FILE}
+        items = {item for item in self._items if not (item.path in whole and item.kind in _PER_NAME_KINDS)}
+        return Closure(rule_version=RULE_VERSION, items=frozenset(items), places=frozenset(self._places))
 
     def _apply(self, task: _Task) -> None:
         match task:
@@ -337,6 +351,8 @@ class _Walk:
                 self._follow(path, binding, rest)
             case _Enter(path):
                 self._enter(path)
+            case _KeyWhole(path):
+                self._key_whole(path)
 
     def _model(self, path: str) -> SourceModel | None:
         graph_file = self._graph.files.get(path)
@@ -346,6 +362,7 @@ class _Walk:
         source = self._model(path)
         function = None if source is None else source.functions.get(qualname)
         if source is None or function is None:
+            self._pending.append(_KeyWhole(path))
             return
         self._items.add(ClosureItem(ItemKind.FUNCTION_BODY, path, qualname, function.body_digest))
         self._places.update(Place(path, q, reason) for q, reason in source.places if q == qualname)
@@ -385,7 +402,14 @@ class _Walk:
             return
         target, remaining = located
         source = self._model(target.path)
-        if target.name is None or source is None or source.syntax_error or not source.binders(target.name):
+        if target.name is None:
+            if target.path != path:
+                self._pending.append(_KeyWhole(target.path))
+            return
+        if source is None or source.syntax_error or not source.binders(target.name):
+            self._pending.append(_KeyWhole(target.path))
+            if source is not None:
+                self._places.update(_module_getattr_places(target.path, source))
             return
         self._pending.extend([_Define(target.path, target.name), _FollowName(target.path, target.name, remaining)])
 
@@ -400,3 +424,31 @@ class _Walk:
         for statement in side:
             for reference in statement.references:
                 self._reach(path, source, reference.root, reference.rest)
+        self._places.update(_module_getattr_places(path, source))
+        for star in (star for statement in source.statements for star in statement.stars):
+            star_file = self._graph.module_file(path, star.module, star.level)
+            if star_file is not None and star_file != path:
+                self._pending.append(_KeyWhole(star_file))
+
+    def _key_whole(self, path: str) -> None:
+        """Key the file by blob id and follow its runtime imports, each with every chain the file reads off it."""
+        graph_file = self._graph.files.get(path)
+        if graph_file is None:
+            self._items.add(ClosureItem(ItemKind.ABSENT_FILE, path, '', ''))
+            return
+        self._items.add(ClosureItem(ItemKind.WHOLE_FILE, path, '', graph_file.oid))
+        self._pending.append(_Enter(path))
+        self._follow_runtime_imports(path, graph_file.model)
+
+    def _follow_runtime_imports(self, path: str, source: SourceModel) -> None:
+        """Top-level imports and side-statement imports outside a TYPE_CHECKING guard; never function-local ones."""
+        for statement in source.statements:
+            for binding in statement.imports:
+                if not binding.type_checking:
+                    rests = sorted(source.uses.get(binding.name) or {()})
+                    self._pending.extend(_Follow(path, binding, rest) for rest in rests)
+
+
+def _module_getattr_places(path: str, source: SourceModel) -> set[Place]:
+    reason = FallbackReason.MODULE_GETATTR
+    return {Place(path, qualname, reason) for qualname, found in source.places if found is reason}
