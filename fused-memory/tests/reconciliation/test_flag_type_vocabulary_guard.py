@@ -34,11 +34,12 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 import fused_memory.reconciliation
 from fused_memory.reconciliation.flag_identity import FlagTypeFamily
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 ViolationForm =Literal['compare', 'module_constant', 'any_loop', 'helper_call']
 
