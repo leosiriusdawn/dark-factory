@@ -30,6 +30,7 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('1c0-reserve-tiers', '_file_reserve_tier_names_escalation'),
     ('1c0', '_rehydrate_merge_halt'),
     ('1c0a', '_recover_pending_merges'),
+    ('1c0a1', '_reconcile_claimant_lease_at_startup'),
     ('1c0a2', '_reap_orphaned_merge_worktrees'),
     ('1c0a3', '_reconcile_landed_outbox'),
     ('1c0b', '_file_restored_pause_escalation'),
