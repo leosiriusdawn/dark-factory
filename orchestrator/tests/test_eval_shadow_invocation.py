@@ -368,6 +368,7 @@ async def test_run_shadow_architect_eval_asks_the_architect_for_a_shadow_fixture
 
     create_worktree.assert_awaited_once()
     invoke.assert_awaited_once()
+    assert invoke.await_args is not None
     assert invoke.await_args.kwargs['model'] == 'opus'
 
 

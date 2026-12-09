@@ -29,6 +29,7 @@ from _architect_plan_shapes import create_plan_stub, stub_with_steps, well_forme
 from _eval_refusal import REFUSAL_TEXT, refused_agent_result
 from shared.cli_invoke import AllAccountsCappedException
 
+from orchestrator.config import OrchestratorConfig
 from orchestrator.evals import runner
 from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.configs import EvalConfig
@@ -1146,7 +1147,7 @@ class TestArchitectCellPersistsTerminalKind:
         """
         result, _ = await run_architect_eval_hermetic(
             self._cfg(), produced_plan=well_formed_plan(),
-            orch_config_side_effect=RuntimeError('eval orch config exploded'),
+            open_artifacts_side_effect=RuntimeError('artifacts exploded'),
         )
 
         assert result.outcome == 'blocked'
@@ -1314,7 +1315,7 @@ _PERSISTED_FIELD_ROWS = [
     pytest.param(
         lambda: {
             'produced_plan': well_formed_plan(),
-            'orch_config_side_effect': RuntimeError('x'),
+            'open_artifacts_side_effect': RuntimeError('x'),
         },
         {
             **_ARCHITECT_CELL_STAMPS, **_NO_USAGE, **_UNSPENT_UNJUDGED,
@@ -1325,7 +1326,7 @@ _PERSISTED_FIELD_ROWS = [
             }],
             'plan_steps': 0, 'terminal_kind': 'none',
         },
-        id='harness-error-at-orch-config',
+        id='harness-error-at-open-artifacts',
     ),
     pytest.param(
         lambda: {
@@ -1483,15 +1484,23 @@ class _ArchitectCellRecorder:
         self.builder_calls: list[dict] = []
         self.refuse = refuse
 
-    def builder(self, config, task, base_config=None, memory_endpoint=None, **extra):
+    def builder(
+        self,
+        config: EvalConfig,
+        task: dict,
+        base_config: OrchestratorConfig | None = None,
+        memory_endpoint: str | None = None,
+        architect_config: EvalConfig | None = None,
+        judge_config: EvalConfig | None = None,
+    ) -> OrchestratorConfig:
         self.events.append('build')
         self.builder_calls.append({
             'config': config, 'task': task, 'base_config': base_config,
-            'memory_endpoint': memory_endpoint, **extra,
+            'memory_endpoint': memory_endpoint,
         })
         if self.refuse:
             raise _BuilderRefused
-        return object()
+        return OrchestratorConfig.model_construct()
 
     async def create_worktree(self, *_args, **_kwargs):
         self.events.append('create_worktree')
