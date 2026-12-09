@@ -407,11 +407,11 @@ class TestDeleteEpisode:
 
 
 class TestUpdateEdgeClearInvalidAt:
-    """Service update_edge must forward clear_invalid_at through to the backend."""
+    """GraphMutations.update_edge must forward clear_invalid_at through to the backend."""
 
     @pytest.mark.asyncio
     async def test_clear_invalid_at_forwards_to_backend(self, mutations, graphiti):
-        """service.update_edge(clear_invalid_at=True) calls backend with clear_invalid_at=True."""
+        """GraphMutations.update_edge(clear_invalid_at=True) calls backend with clear_invalid_at=True."""
         graphiti.update_edge = AsyncMock(
             return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
         )
