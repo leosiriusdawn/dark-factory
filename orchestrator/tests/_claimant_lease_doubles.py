@@ -1,0 +1,54 @@
+"""A dict-backed stand-in for the claim columns ClaimantLease reads and writes."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+_ABSENT: Any = object()
+
+RowHook = Callable[[str], Awaitable[None]]
+
+
+class FakeClaimantRows:
+    """Satisfies ``orchestrator.claimant_lease.ClaimantRows`` over in-memory rows.
+
+    ``writes`` records every ``set_task_claimant`` call as ``(task_id, fields)``
+    with only the columns the call named; ``rows`` holds the columns as applied.
+    A hook, when set, is awaited before the call answers, so a test can hold or
+    strand one task's call.
+    """
+
+    def __init__(self, statuses: dict[str, str] | None = None) -> None:
+        self.statuses: dict[str, str] = dict(statuses or {})
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.writes: list[tuple[str, dict[str, Any]]] = []
+        self.status_reads: list[str] = []
+        self.status_hook: RowHook | None = None
+        self.write_hook: RowHook | None = None
+
+    async def get_status(self, task_id: str) -> str | None:
+        self.status_reads.append(task_id)
+        if self.status_hook is not None:
+            await self.status_hook(task_id)
+        return self.statuses.get(task_id, 'in-progress')
+
+    async def set_task_claimant(
+        self,
+        task_id: str,
+        *,
+        claimant_run_id: str | None = _ABSENT,
+        heartbeat_at: str | None = _ABSENT,
+    ) -> None:
+        if self.write_hook is not None:
+            await self.write_hook(task_id)
+        fields: dict[str, Any] = {}
+        if claimant_run_id is not _ABSENT:
+            fields['claimant_run_id'] = claimant_run_id
+        if heartbeat_at is not _ABSENT:
+            fields['heartbeat_at'] = heartbeat_at
+        self.writes.append((task_id, fields))
+        self.rows.setdefault(task_id, {}).update(fields)
+
+    def writes_for(self, task_id: str) -> list[dict[str, Any]]:
+        return [fields for tid, fields in self.writes if tid == task_id]
