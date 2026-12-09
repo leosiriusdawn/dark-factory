@@ -31,6 +31,8 @@ from manifest_drift_fixtures import (
 )
 from shared.task_statuses import TERMINAL, TaskStatus
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # load_task_store_scan — ONE read of tasks.db feeds BOTH directions.
 #

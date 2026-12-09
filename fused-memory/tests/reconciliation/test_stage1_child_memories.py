@@ -23,6 +23,7 @@ from fused_memory.reconciliation.context_assembler import ContextAssembler
 from fused_memory.reconciliation.prompts.stage1 import CHILD_MEMORY_AUTHORITY_RULE
 from fused_memory.server.grouped_read import CHILD_KINDS, PARENT_ID_KEY
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import assemble
 
 _PARENT_ID = '11111111-2222-4333-8444-555555555555'
 _PARENT_BODY = 'Run uv sync before pytest in a fresh worktree.'
@@ -57,8 +58,9 @@ def _fixture_memories() -> list[dict]:
 async def _render_payload(memories: list[dict] | None = None) -> str:
     stage = make_consolidator()
     results = _fixture_memories() if memories is None else memories
-    stage.memory.mem0.get_all = AsyncMock(return_value={'results': results})
-    return await stage.assemble_payload(
+    stage.memory.list_memories = AsyncMock(return_value={'results': results})
+    return await assemble(
+        stage,
         events=[], watermark=Watermark(project_id='test_project'), prior_reports=[]
     )
 
@@ -91,6 +93,7 @@ async def _render_backlog_payload(memories: list[dict] | None = None) -> str:
         taskmaster=None,
         config=ReconciliationConfig(),
         project_root='/tmp/test',
+        known_projects={'test_project': '/tmp/test'},
     )
     event = ReconciliationEvent(
         id='backlog-event',
@@ -100,10 +103,10 @@ async def _render_backlog_payload(memories: list[dict] | None = None) -> str:
         timestamp=datetime.now(UTC),
         payload={'content_preview': 'uv sync before pytest', 'category': 'procedural_knowledge'},
     )
-    ap = await assembler.assemble([event], Watermark(project_id='test_project'), 'test_project')
-    stage = make_consolidator()
-    stage.assembled_payload = ap
-    return await stage.assemble_payload(
+    ap = await assembler.assemble([event], 'test_project')
+    stage = make_consolidator(assembled_payload=ap)
+    return await assemble(
+        stage,
         events=ap.events, watermark=Watermark(project_id='test_project'), prior_reports=[]
     )
 

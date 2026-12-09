@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
+from _graph_access_fake import FakeGraphAccess
+from _maintenance_stores_over import StoresDoubles, stores_over_doubles
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -21,6 +23,7 @@ from _store_mutation_preflight_contract import (
     neutralise_fixture,
 )
 
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'purge_knowlive_namespace.py'
@@ -52,6 +55,29 @@ def _make_graph_mock(rows: list[list] | None = None) -> MagicMock:
     graph.ro_query = AsyncMock(return_value=result)
     graph.query = AsyncMock(return_value=result)
     return graph
+
+
+def _mem0_double(members: list[dict], count: int | None = None) -> MagicMock:
+    """A Mem0 backend serving the no-filter collection APIs (``count`` /
+    ``get_all``); the metadata-filter APIs reject an empty filters dict, so
+    the script must never use them here."""
+    mem0 = MagicMock()
+    mem0.count = AsyncMock(return_value=len(members) if count is None else count)
+    mem0.get_all = AsyncMock(return_value={'results': members})
+    return mem0
+
+
+def _purge_doubles(graphiti, mem0, *, delete_side_effect=None) -> StoresDoubles:
+    """One run's stores over *graphiti* and *mem0*, beside a service double
+    with no backend attribute whose ``delete_memory`` and ``update_edge`` are
+    the two service writes the purge makes."""
+    service = MagicMock(spec=MemoryService)
+    service.delete_memory = (
+        AsyncMock(return_value=None) if delete_side_effect is None
+        else AsyncMock(side_effect=delete_side_effect)
+    )
+    service.update_edge = AsyncMock(return_value=None)
+    return stores_over_doubles(service=service, graphiti=graphiti, mem0=mem0)
 
 
 _neutralise = neutralise_fixture(
@@ -121,22 +147,20 @@ class TestEnumerateGraphitiNamespace:
     """Tests for async enumerate_graphiti_namespace(graphiti, namespace, *, limit)."""
 
     @pytest.mark.asyncio
-    async def test_calls_graph_for_with_namespace(self):
-        """graphiti._graph_for is called with the namespace argument."""
-        graphiti = MagicMock()
+    async def test_reads_the_graph_named_by_namespace(self, make_backend, mock_config):
+        """The read goes to the graph wired under the namespace; any other key is unwired."""
         graph = _make_graph_mock([])
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         await _mod.enumerate_graphiti_namespace(graphiti, 'knowlive', limit=1000)
 
-        graphiti._graph_for.assert_called_once_with('knowlive')
+        graph.ro_query.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_uses_ro_query_not_query(self):
+    async def test_uses_ro_query_not_query(self, make_backend, mock_config):
         """Enumeration is read-only: ro_query is used, .query is NEVER called."""
-        graphiti = MagicMock()
         graph = _make_graph_mock([])
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         await _mod.enumerate_graphiti_namespace(graphiti, 'knowlive', limit=1000)
 
@@ -144,16 +168,15 @@ class TestEnumerateGraphitiNamespace:
         graph.query.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_normalizes_rows_to_dicts(self):
+    async def test_normalizes_rows_to_dicts(self, make_backend, mock_config):
         """result_set rows [uuid, labels, name] are normalized to
         [{'uuid','labels','name'}, ...]."""
-        graphiti = MagicMock()
         rows = [
             ['uuid-1', ['Entity'], 'Node A'],
             ['uuid-2', ['Entity', 'Episodic'], 'Node B'],
         ]
         graph = _make_graph_mock(rows)
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         result = await _mod.enumerate_graphiti_namespace(graphiti, 'knowlive', limit=1000)
 
@@ -163,24 +186,22 @@ class TestEnumerateGraphitiNamespace:
         ]
 
     @pytest.mark.asyncio
-    async def test_empty_graph_returns_empty_list(self):
+    async def test_empty_graph_returns_empty_list(self, make_backend, mock_config):
         """An empty result_set returns an empty list, not an error."""
-        graphiti = MagicMock()
         graph = _make_graph_mock([])
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         result = await _mod.enumerate_graphiti_namespace(graphiti, 'knowlive', limit=1000)
 
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_warns_when_row_count_hits_limit(self, caplog):
+    async def test_warns_when_row_count_hits_limit(self, make_backend, mock_config, caplog):
         """No-silent-caps: hitting the limit logs a WARNING that enumeration
         may be incomplete."""
-        graphiti = MagicMock()
         rows = [[f'uuid-{i}', ['Entity'], f'Node {i}'] for i in range(3)]
         graph = _make_graph_mock(rows)
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         with caplog.at_level('WARNING'):
             await _mod.enumerate_graphiti_namespace(graphiti, 'knowlive', limit=3)
@@ -190,12 +211,11 @@ class TestEnumerateGraphitiNamespace:
         )
 
     @pytest.mark.asyncio
-    async def test_no_warning_when_under_limit(self, caplog):
+    async def test_no_warning_when_under_limit(self, make_backend, mock_config, caplog):
         """Row count below the limit does not log a WARNING."""
-        graphiti = MagicMock()
         rows = [['uuid-1', ['Entity'], 'Node A']]
         graph = _make_graph_mock(rows)
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         with caplog.at_level('WARNING'):
             await _mod.enumerate_graphiti_namespace(graphiti, 'knowlive', limit=1000)
@@ -208,46 +228,39 @@ class TestEnumerateGraphitiNamespace:
 # ===========================================================================
 
 class TestEnumerateMem0Namespace:
-    """Tests for async enumerate_mem0_namespace(memory_service, namespace, *, limit)."""
+    """Tests for async enumerate_mem0_namespace(mem0, namespace, *, limit)."""
 
     @staticmethod
-    def _make_memory_service(members: list[dict], count: int) -> AsyncMock:
-        """AsyncMock memory_service with mem0.count/get_all wired (the live
-        backend's no-filter collection APIs; the metadata-filter APIs reject
-        an empty filters dict, so the script must never use them here)."""
-        memory_service = AsyncMock()
-        memory_service.mem0 = MagicMock()
-        memory_service.mem0.count = AsyncMock(return_value=count)
-        memory_service.mem0.get_all = AsyncMock(return_value={'results': members})
-        return memory_service
+    def _make_mem0(members: list[dict], count: int) -> MagicMock:
+        return _mem0_double(members, count)
 
     @pytest.mark.asyncio
     async def test_calls_count_and_get_all_scoped_to_namespace(self):
         """Both mem0.count and mem0.get_all are called with a Scope for the
         namespace (deterministic collection enumeration, not semantic search
         and not the empty-filter metadata APIs the live backend rejects)."""
-        memory_service = self._make_memory_service(
+        mem0 = self._make_mem0(
             [_mem0_member('m1'), _mem0_member('m2')], count=2,
         )
-        memory_service.search = AsyncMock()
+        mem0.search = AsyncMock()
 
-        await _mod.enumerate_mem0_namespace(memory_service, 'knowlive', limit=1000)
+        await _mod.enumerate_mem0_namespace(mem0, 'knowlive', limit=1000)
 
-        memory_service.mem0.count.assert_called_once()
-        assert memory_service.mem0.count.call_args.args[0].project_id == 'knowlive'
-        memory_service.mem0.get_all.assert_called_once()
-        get_all_call = memory_service.mem0.get_all.call_args
+        mem0.count.assert_called_once()
+        assert mem0.count.call_args.args[0].project_id == 'knowlive'
+        mem0.get_all.assert_called_once()
+        get_all_call = mem0.get_all.call_args
         assert get_all_call.args[0].project_id == 'knowlive'
         assert get_all_call.kwargs.get('limit') == 1000
-        memory_service.search.assert_not_called()
+        mem0.search.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_returns_members_and_count_tuple(self):
         """Returns (members, count) -- the full list plus the authoritative count."""
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        memory_service = self._make_memory_service(members, count=2)
+        mem0 = self._make_mem0(members, count=2)
 
-        result = await _mod.enumerate_mem0_namespace(memory_service, 'knowlive', limit=1000)
+        result = await _mod.enumerate_mem0_namespace(mem0, 'knowlive', limit=1000)
 
         assert result == (members, 2)
 
@@ -255,12 +268,12 @@ class TestEnumerateMem0Namespace:
     async def test_warns_when_scroll_undercounts(self, caplog):
         """No-silent-caps: fewer enumerated members than the authoritative count
         logs a WARNING (scroll cap reached)."""
-        memory_service = self._make_memory_service(
+        mem0 = self._make_mem0(
             [_mem0_member('m1'), _mem0_member('m2')], count=5,
         )
 
         with caplog.at_level('WARNING'):
-            await _mod.enumerate_mem0_namespace(memory_service, 'knowlive', limit=2)
+            await _mod.enumerate_mem0_namespace(mem0, 'knowlive', limit=2)
 
         assert any('scroll' in rec.message.lower() or 'limit' in rec.message.lower()
                     for rec in caplog.records), (
@@ -270,12 +283,12 @@ class TestEnumerateMem0Namespace:
     @pytest.mark.asyncio
     async def test_no_warning_when_fully_enumerated(self, caplog):
         """member count == authoritative count -> no WARNING."""
-        memory_service = self._make_memory_service(
+        mem0 = self._make_mem0(
             [_mem0_member('m1'), _mem0_member('m2')], count=2,
         )
 
         with caplog.at_level('WARNING'):
-            await _mod.enumerate_mem0_namespace(memory_service, 'knowlive', limit=1000)
+            await _mod.enumerate_mem0_namespace(mem0, 'knowlive', limit=1000)
 
         assert caplog.records == []
 
@@ -283,14 +296,13 @@ class TestEnumerateMem0Namespace:
     async def test_malformed_get_all_treated_as_empty_with_warning(self, caplog):
         """A malformed/absent 'results' key from mem0.get_all is treated as an
         empty enumeration and logged, never raised."""
-        memory_service = AsyncMock()
-        memory_service.mem0 = MagicMock()
-        memory_service.mem0.count = AsyncMock(return_value=3)
-        memory_service.mem0.get_all = AsyncMock(return_value=None)
+        mem0 = MagicMock()
+        mem0.count = AsyncMock(return_value=3)
+        mem0.get_all = AsyncMock(return_value=None)
 
         with caplog.at_level('WARNING'):
             members, count = await _mod.enumerate_mem0_namespace(
-                memory_service, 'knowlive', limit=1000,
+                mem0, 'knowlive', limit=1000,
             )
 
         assert members == []
@@ -306,23 +318,22 @@ class TestPurgeGraphitiNamespace:
     """Tests for async purge_graphiti_namespace(graphiti, namespace)."""
 
     @pytest.mark.asyncio
-    async def test_calls_graph_for_with_namespace(self):
-        """graphiti._graph_for is called with the namespace argument."""
-        graphiti = MagicMock()
+    async def test_writes_to_the_graph_named_by_namespace(self, make_backend, mock_config):
+        """The purge goes to the graph wired under the namespace; any other key is unwired."""
         graph = _make_graph_mock([])
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
-        await _mod.purge_graphiti_namespace(graphiti, 'knowlive')
+        result = await _mod.purge_graphiti_namespace(graphiti, 'knowlive')
 
-        graphiti._graph_for.assert_called_once_with('knowlive')
+        assert result == {'ok': True, 'error': None}
+        graph.query.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_issues_detach_delete_write_query_not_ro_query(self):
+    async def test_issues_detach_delete_write_query_not_ro_query(self, make_backend, mock_config):
         """Purge is a WRITE: graph.query (NOT ro_query) is called with a
         'MATCH (n) DETACH DELETE n'-shaped Cypher statement."""
-        graphiti = MagicMock()
         graph = _make_graph_mock([])
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         await _mod.purge_graphiti_namespace(graphiti, 'knowlive')
 
@@ -332,26 +343,24 @@ class TestPurgeGraphitiNamespace:
         graph.ro_query.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_returns_ok_result_dict_on_success(self):
+    async def test_returns_ok_result_dict_on_success(self, make_backend, mock_config):
         """A successful purge returns a result dict with ok=True and no error."""
-        graphiti = MagicMock()
         graph = _make_graph_mock([])
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         result = await _mod.purge_graphiti_namespace(graphiti, 'knowlive')
 
         assert result == {'ok': True, 'error': None}
 
     @pytest.mark.asyncio
-    async def test_best_effort_raising_query_is_caught_not_raised(self):
+    async def test_best_effort_raising_query_is_caught_not_raised(self, make_backend, mock_config):
         """A raising graph.query is caught (best-effort): the exception does
         NOT propagate, and is instead recorded in the result via ok=False
         plus an error message."""
-        graphiti = MagicMock()
         graph = MagicMock()
         graph.query = AsyncMock(side_effect=RuntimeError('FalkorDB connection lost'))
         graph.ro_query = AsyncMock()
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({'knowlive': graph}))
 
         # Must not raise.
         result = await _mod.purge_graphiti_namespace(graphiti, 'knowlive')
@@ -502,7 +511,7 @@ class TestRetireStaleFlags:
 # ===========================================================================
 
 class TestRunDryRun:
-    """Tests for async run(args, memory_service, *, invalidation_time) in dry-run."""
+    """Tests for async run(args, stores, *, invalidation_time) in dry-run."""
 
     def _args(self, apply: bool = False, **overrides):
         import types as _types
@@ -510,65 +519,66 @@ class TestRunDryRun:
         base.update(overrides)
         return _types.SimpleNamespace(**base)
 
-    def _make_memory_service(
-        self, graphiti_rows: list[list] | None = None,
-        mem0_members: list[dict] | None = None,
-        mem0_count: int | None = None,
-    ):
-        """AsyncMock memory_service with a MagicMock .graphiti wired for
-        enumerate_graphiti_namespace / enumerate_mem0_namespace."""
-        memory_service = AsyncMock()
-        graph = _make_graph_mock(graphiti_rows or [])
-        graphiti = MagicMock()
-        graphiti._graph_for = MagicMock(return_value=graph)
-        memory_service.graphiti = graphiti
-        members = mem0_members or []
-        memory_service.mem0 = MagicMock()
-        memory_service.mem0.count = AsyncMock(
-            return_value=mem0_count if mem0_count is not None else len(members)
-        )
-        memory_service.mem0.get_all = AsyncMock(return_value={'results': members})
-        memory_service.delete_memory = AsyncMock(return_value=None)
-        memory_service.update_edge = AsyncMock(return_value=None)
-        return memory_service, graph
+    @pytest.fixture
+    def make_doubles(self, make_backend, mock_config):
+        def _factory(
+            graphiti_rows: list[list] | None = None,
+            mem0_members: list[dict] | None = None,
+            mem0_count: int | None = None,
+            delete_side_effect=None,
+        ):
+            """Doubles whose graphiti is a real backend over the LEGACY_NAMESPACE
+            graph alone (any other key raises KeyError) and whose mem0 serves
+            the no-filter count/get_all; returns them with that graph."""
+            graph = _make_graph_mock(graphiti_rows or [])
+            graphiti = make_backend(
+                mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
+            )
+            doubles = _purge_doubles(
+                graphiti, _mem0_double(mem0_members or [], mem0_count),
+                delete_side_effect=delete_side_effect,
+            )
+            return doubles, graph
+
+        return _factory
 
     @pytest.mark.asyncio
-    async def test_dry_run_does_not_mutate(self):
+    async def test_dry_run_does_not_mutate(self, make_doubles):
         """Dry-run (args.apply=False): no DETACH DELETE, no delete_memory,
         no update_edge -- nothing is mutated."""
         rows = [['uuid-1', ['Entity'], 'Node A']]
         members = [_mem0_member('m1')]
-        memory_service, graph = self._make_memory_service(
+        doubles, graph = make_doubles(
             graphiti_rows=rows, mem0_members=members,
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=False), memory_service,
+            self._args(apply=False), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
         graph.query.assert_not_called()
-        memory_service.delete_memory.assert_not_called()
-        memory_service.update_edge.assert_not_called()
+        doubles.service.delete_memory.assert_not_called()
+        doubles.service.update_edge.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_dry_run_report_shape(self):
+    async def test_dry_run_report_shape(self, make_doubles):
         """Dry-run report has dry_run=True, enumerated graphiti node_uuids +
         mem0 memory_ids, and the stale_flags uuids."""
         rows = [['uuid-1', ['Entity'], 'Node A'], ['uuid-2', ['Entity'], 'Node B']]
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        memory_service, _ = self._make_memory_service(
+        doubles, _ = make_doubles(
             graphiti_rows=rows, mem0_members=members,
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False), memory_service,
+            self._args(apply=False), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
-        assert report['namespace'] == 'knowlive'
+        assert report['namespace'] == _mod.LEGACY_NAMESPACE
         assert report['dry_run'] is True
         assert report['graphiti']['count'] == 2
         assert report['graphiti']['node_uuids'] == ['uuid-1', 'uuid-2']
@@ -577,68 +587,72 @@ class TestRunDryRun:
         assert report['stale_flags']['uuids'] == list(_mod.STALE_FLAG_EDGE_UUIDS)
 
     @pytest.mark.asyncio
-    async def test_dry_run_uses_default_namespace_when_unset(self):
+    async def test_dry_run_uses_default_namespace_when_unset(self, make_doubles):
         """With no args.namespace, LEGACY_NAMESPACE is used to enumerate both stores."""
-        memory_service, _ = self._make_memory_service()
+        doubles, graph = make_doubles()
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=False), memory_service,
+            self._args(apply=False), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
-        memory_service.graphiti._graph_for.assert_called_once_with(_mod.LEGACY_NAMESPACE)
-        memory_service.mem0.count.assert_called_once()
+        graph.ro_query.assert_awaited_once()
+        doubles.mem0.count.assert_called_once()
         assert (
-            memory_service.mem0.count.call_args.args[0].project_id
+            doubles.mem0.count.call_args.args[0].project_id
             == _mod.LEGACY_NAMESPACE
         )
 
     @pytest.mark.asyncio
-    async def test_reports_enumeration_capped_when_graphiti_limit_hit(self):
+    async def test_reports_enumeration_capped_when_graphiti_limit_hit(self, make_doubles):
         """The manifest self-documents an incomplete graphiti enumeration:
         report['graphiti']['enumeration_capped'] is True when the row count
         hits --limit, since --apply's DETACH DELETE is unbounded by limit and
         would silently delete nodes absent from this recovery record."""
         rows = [['uuid-1', ['Entity'], 'Node A'], ['uuid-2', ['Entity'], 'Node B']]
-        memory_service, _ = self._make_memory_service(graphiti_rows=rows)
+        doubles, _ = make_doubles(graphiti_rows=rows)
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False, limit=2), memory_service,
+            self._args(apply=False, limit=2), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
         assert report['graphiti']['enumeration_capped'] is True
 
     @pytest.mark.asyncio
-    async def test_reports_enumeration_not_capped_when_under_graphiti_limit(self):
+    async def test_reports_enumeration_not_capped_when_under_graphiti_limit(
+        self, make_doubles,
+    ):
         """Row count below --limit -> enumeration_capped=False."""
         rows = [['uuid-1', ['Entity'], 'Node A']]
-        memory_service, _ = self._make_memory_service(graphiti_rows=rows)
+        doubles, _ = make_doubles(graphiti_rows=rows)
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False, limit=1000), memory_service,
+            self._args(apply=False, limit=1000), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
         assert report['graphiti']['enumeration_capped'] is False
 
     @pytest.mark.asyncio
-    async def test_reports_authoritative_mem0_count_distinct_from_enumerated(self):
+    async def test_reports_authoritative_mem0_count_distinct_from_enumerated(
+        self, make_doubles,
+    ):
         """report['mem0']['count'] is the authoritative count_memories_by_metadata
         total, not len(memory_ids) -- a scroll-capped namespace must not be
         under-reported in the manifest. report['mem0']['enumerated'] carries the
         enumerated/deletable slice size separately."""
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        memory_service, _ = self._make_memory_service(
+        doubles, _ = make_doubles(
             mem0_members=members, mem0_count=5,
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False, limit=2), memory_service,
+            self._args(apply=False, limit=2), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -652,7 +666,7 @@ class TestRunDryRun:
 # ===========================================================================
 
 class TestRunApply:
-    """Tests for async run(args, memory_service, *, invalidation_time) in apply mode."""
+    """Tests for async run(args, stores, *, invalidation_time) in apply mode."""
 
     def _args(self, apply: bool = True, **overrides):
         import types as _types
@@ -660,107 +674,105 @@ class TestRunApply:
         base.update(overrides)
         return _types.SimpleNamespace(**base)
 
-    def _make_memory_service(
-        self, graphiti_rows: list[list] | None = None,
-        mem0_members: list[dict] | None = None,
-        mem0_count: int | None = None,
-        delete_side_effect=None,
-    ):
-        """AsyncMock memory_service with a MagicMock .graphiti wired for both
-        enumeration and purge calls (mirrors TestRunDryRun._make_memory_service)."""
-        memory_service = AsyncMock()
-        graph = _make_graph_mock(graphiti_rows or [])
-        graphiti = MagicMock()
-        graphiti._graph_for = MagicMock(return_value=graph)
-        memory_service.graphiti = graphiti
-        members = mem0_members or []
-        memory_service.mem0 = MagicMock()
-        memory_service.mem0.count = AsyncMock(
-            return_value=mem0_count if mem0_count is not None else len(members)
-        )
-        memory_service.mem0.get_all = AsyncMock(return_value={'results': members})
-        if delete_side_effect is not None:
-            memory_service.delete_memory = AsyncMock(side_effect=delete_side_effect)
-        else:
-            memory_service.delete_memory = AsyncMock(return_value=None)
-        memory_service.update_edge = AsyncMock(return_value=None)
-        return memory_service, graph
+    @pytest.fixture
+    def make_doubles(self, make_backend, mock_config):
+        def _factory(
+            graphiti_rows: list[list] | None = None,
+            mem0_members: list[dict] | None = None,
+            mem0_count: int | None = None,
+            delete_side_effect=None,
+        ):
+            """Doubles whose graphiti is a real backend over the LEGACY_NAMESPACE
+            graph alone (any other key raises KeyError) and whose mem0 serves
+            the no-filter count/get_all; returns them with that graph."""
+            graph = _make_graph_mock(graphiti_rows or [])
+            graphiti = make_backend(
+                mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
+            )
+            doubles = _purge_doubles(
+                graphiti, _mem0_double(mem0_members or [], mem0_count),
+                delete_side_effect=delete_side_effect,
+            )
+            return doubles, graph
+
+        return _factory
 
     @pytest.mark.asyncio
-    async def test_apply_purges_graphiti_and_never_targets_another_namespace(self):
-        """purge issues a DETACH DELETE write via _graph_for(namespace); EVERY
-        _graph_for call (enumerate, purge, after-recount) targets 'knowlive'
-        only -- never know_live/dark_factory (safety guard)."""
+    async def test_apply_purges_graphiti_and_never_targets_another_namespace(
+        self, make_doubles,
+    ):
+        """purge issues a DETACH DELETE write against the namespace graph; the
+        enumerate, the purge and the after-recount all reach LEGACY_NAMESPACE, the
+        only graph wired -- never know_live/dark_factory (safety guard)."""
         rows = [['uuid-1', ['Entity'], 'Node A']]
-        memory_service, graph = self._make_memory_service(graphiti_rows=rows)
+        doubles, graph = make_doubles(graphiti_rows=rows)
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
-        await _mod.run(
-            self._args(apply=True), memory_service,
+        report = await _mod.run(
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
-        assert len(memory_service.graphiti._graph_for.call_args_list) >= 2
-        for call in memory_service.graphiti._graph_for.call_args_list:
-            assert call.args == ('knowlive',), (
-                f'_graph_for called with unexpected namespace: {call}'
-            )
+        assert graph.ro_query.await_count == 2
+        assert report['graphiti']['purge'] == {'ok': True, 'error': None}
         assert graph.query.call_count == 1
         cypher = graph.query.call_args.args[0]
         assert 'DETACH DELETE' in cypher
 
     @pytest.mark.asyncio
-    async def test_apply_deletes_each_enumerated_mem0_member(self):
+    async def test_apply_deletes_each_enumerated_mem0_member(self, make_doubles):
         """delete_memory is called once per enumerated mem0 member."""
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        memory_service, _ = self._make_memory_service(mem0_members=members)
+        doubles, _ = make_doubles(mem0_members=members)
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=True), memory_service,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
-        assert memory_service.delete_memory.call_count == 2
+        assert doubles.service.delete_memory.call_count == 2
         called_ids = {
-            c.kwargs.get('memory_id') for c in memory_service.delete_memory.call_args_list
+            c.kwargs.get('memory_id') for c in doubles.service.delete_memory.call_args_list
         }
         assert called_ids == {'m1', 'm2'}
 
     @pytest.mark.asyncio
-    async def test_apply_invalidates_each_stale_flag_with_host_project_and_time(self):
+    async def test_apply_invalidates_each_stale_flag_with_host_project_and_time(
+        self, make_doubles,
+    ):
         """update_edge is called once per stale-flag uuid with
         project_id=FLAG_HOST_PROJECT and invalid_at=invalidation_time."""
-        memory_service, _ = self._make_memory_service()
+        doubles, _ = make_doubles()
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=True), memory_service,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
-        assert memory_service.update_edge.call_count == 2
+        assert doubles.service.update_edge.call_count == 2
         called_uuids = {
-            c.kwargs.get('edge_uuid') for c in memory_service.update_edge.call_args_list
+            c.kwargs.get('edge_uuid') for c in doubles.service.update_edge.call_args_list
         }
         assert called_uuids == set(_mod.STALE_FLAG_EDGE_UUIDS)
-        for c in memory_service.update_edge.call_args_list:
+        for c in doubles.service.update_edge.call_args_list:
             assert c.kwargs.get('project_id') == _mod.FLAG_HOST_PROJECT
             assert c.kwargs.get('invalid_at') == invalidation_time
 
     @pytest.mark.asyncio
-    async def test_apply_report_has_after_recounts_and_tallies(self):
+    async def test_apply_report_has_after_recounts_and_tallies(self, make_doubles):
         """Apply report has dry_run=False, deleted/invalidated tallies, empty
         failed lists on full success, and an 'after' recount block."""
         rows = [['uuid-1', ['Entity'], 'Node A']]
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        memory_service, _ = self._make_memory_service(
+        doubles, _ = make_doubles(
             graphiti_rows=rows, mem0_members=members,
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=True), memory_service,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -773,12 +785,12 @@ class TestRunApply:
         assert report['after'] == {'graphiti_count': 1, 'mem0_count': 2}
 
     @pytest.mark.asyncio
-    async def test_apply_tolerates_partial_mem0_delete_failure(self):
+    async def test_apply_tolerates_partial_mem0_delete_failure(self, make_doubles):
         """A single failing mem0 delete does not abort the run or raise;
         report['mem0_failed'] records it and the rest of the report still
         builds normally."""
         members = [_mem0_member('m1'), _mem0_member('m2')]
-        memory_service, _ = self._make_memory_service(
+        doubles, _ = make_doubles(
             mem0_members=members,
             delete_side_effect=[RuntimeError('Qdrant error'), None],
         )
@@ -786,7 +798,7 @@ class TestRunApply:
 
         # Must not raise.
         report = await _mod.run(
-            self._args(apply=True), memory_service,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -794,7 +806,7 @@ class TestRunApply:
         assert report['mem0_failed'] == ['m1']
 
     @pytest.mark.asyncio
-    async def test_apply_tolerates_graphiti_purge_failure(self):
+    async def test_apply_tolerates_graphiti_purge_failure(self, make_backend, mock_config):
         """A raising graph.query (Graphiti purge failure) does not abort run():
         report['graphiti']['purge'] surfaces ok=False + the error, and the rest
         of the apply path (mem0 deletes, flag invalidation, after-recounts)
@@ -806,22 +818,14 @@ class TestRunApply:
         graph = MagicMock()
         graph.ro_query = AsyncMock(return_value=result)
         graph.query = AsyncMock(side_effect=RuntimeError('FalkorDB connection lost'))
-        graphiti = MagicMock()
-        graphiti._graph_for = MagicMock(return_value=graph)
+        graphiti = make_backend(mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}))
 
-        memory_service = AsyncMock()
-        memory_service.graphiti = graphiti
-        members = [_mem0_member('m1')]
-        memory_service.mem0 = MagicMock()
-        memory_service.mem0.count = AsyncMock(return_value=len(members))
-        memory_service.mem0.get_all = AsyncMock(return_value={'results': members})
-        memory_service.delete_memory = AsyncMock(return_value=None)
-        memory_service.update_edge = AsyncMock(return_value=None)
+        doubles = _purge_doubles(graphiti, _mem0_double([_mem0_member('m1')]))
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         # Must not raise.
         report = await _mod.run(
-            self._args(apply=True), memory_service,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -833,25 +837,119 @@ class TestRunApply:
         assert report['after'] == {'graphiti_count': 1, 'mem0_count': 1}
 
     @pytest.mark.asyncio
-    async def test_apply_tolerates_partial_flag_invalidation_failure(self):
+    async def test_apply_tolerates_partial_flag_invalidation_failure(self, make_doubles):
         """A single failing update_edge does not abort run(): report['flags_failed']
         records the failed uuid and the rest of the report still builds normally
         -- retire_stale_flags's best-effort handling is exercised through run(),
         not just in isolation."""
-        memory_service, _ = self._make_memory_service()
-        memory_service.update_edge = AsyncMock(
+        doubles, _ = make_doubles()
+        doubles.service.update_edge = AsyncMock(
             side_effect=[RuntimeError('graph unavailable'), None]
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         # Must not raise.
         report = await _mod.run(
-            self._args(apply=True), memory_service,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
         assert report['invalidated'] == 1
         assert report['flags_failed'] == [_mod.STALE_FLAG_EDGE_UUIDS[0]]
+
+
+# ===========================================================================
+# Tests: the raw graph purge is journaled (task 9208, S26-5: B)
+# ===========================================================================
+
+_GRAPH_PURGE_OPERATION = 'purge_knowlive_namespace_graph_purge'
+
+
+def _journal_rows(write_journal) -> list[dict]:
+    return [call.kwargs for call in write_journal.log_write_op.await_args_list]
+
+
+class TestRunJournalsTheGraphPurge:
+    """The DETACH DELETE is a raw graph write with no MemoryService
+    counterpart, so an applied run leaves exactly one write_ops row for it."""
+
+    _INVALIDATION_TIME = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
+
+    def _args(self, apply: bool):
+        import types as _types
+        return _types.SimpleNamespace(apply=apply)
+
+    def _doubles(self, make_backend, mock_config, *, purge_error: Exception | None = None):
+        result = MagicMock()
+        result.result_set = [['uuid-1', ['Entity'], 'Node A']]
+        graph = MagicMock()
+        graph.ro_query = AsyncMock(return_value=result)
+        graph.query = AsyncMock(
+            return_value=result if purge_error is None else None, side_effect=purge_error,
+        )
+        graphiti = make_backend(
+            mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
+        )
+        return _purge_doubles(graphiti, _mem0_double([_mem0_member('m1')]))
+
+    @pytest.mark.asyncio
+    async def test_a_successful_purge_journals_one_success_row(self, make_backend, mock_config):
+        doubles = self._doubles(make_backend, mock_config)
+
+        report = await _mod.run(
+            self._args(apply=True), doubles.stores, invalidation_time=self._INVALIDATION_TIME,
+        )
+
+        assert report['graphiti']['purge'] == {'ok': True, 'error': None}
+        rows = _journal_rows(doubles.write_journal)
+        assert [
+            (row['operation'], row['params'], row['success'], row['source'], row['project_id'])
+            for row in rows
+        ] == [(
+            _GRAPH_PURGE_OPERATION, {'namespace': _mod.LEGACY_NAMESPACE}, True,
+            'maintenance', _mod.LEGACY_NAMESPACE,
+        )]
+        assert rows[0]['result_summary'] == {'ok': True, 'error': None}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_purge_journals_one_failure_row_and_still_reports_it(
+        self, make_backend, mock_config,
+    ):
+        doubles = self._doubles(
+            make_backend, mock_config, purge_error=RuntimeError('FalkorDB connection lost'),
+        )
+
+        report = await _mod.run(
+            self._args(apply=True), doubles.stores, invalidation_time=self._INVALIDATION_TIME,
+        )
+
+        assert report['graphiti']['purge']['ok'] is False, 'the report still says so'
+        rows = _journal_rows(doubles.write_journal)
+        assert [(row['operation'], row['success']) for row in rows] == [
+            (_GRAPH_PURGE_OPERATION, False),
+        ], 'a caught failure must not be journaled as a success'
+        assert 'FalkorDB connection lost' in rows[0]['error']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('apply, rows', [(False, 0), (True, 1)], ids=['dry-run', 'apply'])
+    async def test_only_an_applied_run_journals(self, make_backend, mock_config, apply, rows):
+        doubles = self._doubles(make_backend, mock_config)
+
+        await _mod.run(self._args(apply=apply), doubles.stores, invalidation_time=self._INVALIDATION_TIME)
+
+        assert len(_journal_rows(doubles.write_journal)) == rows
+
+    @pytest.mark.asyncio
+    async def test_the_after_count_reads_the_stores_mem0(self, make_backend, mock_config):
+        doubles = self._doubles(make_backend, mock_config)
+        doubles.mem0.count = AsyncMock(side_effect=[1, 0])
+
+        report = await _mod.run(
+            self._args(apply=True), doubles.stores, invalidation_time=self._INVALIDATION_TIME,
+        )
+
+        assert doubles.mem0.count.await_count == 2, 'once to enumerate, once after the purge'
+        assert report['after']['mem0_count'] == 0
 
 
 # ===========================================================================
@@ -881,28 +979,32 @@ class TestRunApplyStoreMutationPreflight:
         base.update(overrides)
         return _types.SimpleNamespace(**base)
 
-    def _make_memory_service(
-        self, graphiti_rows: list[list] | None = None,
-        mem0_members: list[dict] | None = None,
-    ):
-        """AsyncMock service wired for both enumerations and all three
-        mutations (mirrors TestRunApply._make_memory_service)."""
-        memory_service = AsyncMock()
-        graph = _make_graph_mock(graphiti_rows or [])
-        graphiti = MagicMock()
-        graphiti._graph_for = MagicMock(return_value=graph)
-        memory_service.graphiti = graphiti
-        members = mem0_members or []
-        memory_service.mem0 = MagicMock()
-        memory_service.mem0.count = AsyncMock(return_value=len(members))
-        memory_service.mem0.get_all = AsyncMock(return_value={'results': members})
-        memory_service.delete_memory = AsyncMock(return_value=None)
-        memory_service.update_edge = AsyncMock(return_value=None)
-        return memory_service, graph
+    @pytest.fixture
+    def make_doubles(self, make_backend, mock_config):
+        def _factory(
+            graphiti_rows: list[list] | None = None,
+            mem0_members: list[dict] | None = None,
+            mem0_count: int | None = None,
+            delete_side_effect=None,
+        ):
+            """Doubles whose graphiti is a real backend over the LEGACY_NAMESPACE
+            graph alone (any other key raises KeyError) and whose mem0 serves
+            the no-filter count/get_all; returns them with that graph."""
+            graph = _make_graph_mock(graphiti_rows or [])
+            graphiti = make_backend(
+                mock_config, graph_access=FakeGraphAccess({_mod.LEGACY_NAMESPACE: graph}),
+            )
+            doubles = _purge_doubles(
+                graphiti, _mem0_double(mem0_members or [], mem0_count),
+                delete_side_effect=delete_side_effect,
+            )
+            return doubles, graph
+
+        return _factory
 
     @pytest.mark.asyncio
     async def test_apply_performs_zero_mutations_when_the_store_is_unwritable(
-        self, monkeypatch
+        self, make_doubles, monkeypatch
     ):
         """The whole point: refuse to start rather than half-complete.
 
@@ -911,7 +1013,7 @@ class TestRunApplyStoreMutationPreflight:
         vacuous, and the Graphiti DETACH DELETE is the largest of them.
         """
         deny(_mod, monkeypatch)
-        memory_service, graph = self._make_memory_service(
+        doubles, graph = make_doubles(
             graphiti_rows=[['uuid-1', ['Entity'], 'Node A']],
             mem0_members=[_mem0_member('m1')],
         )
@@ -921,22 +1023,22 @@ class TestRunApplyStoreMutationPreflight:
             StoreMutationUnavailable, match=SENTINEL
         ):
             await _mod.run(
-                self._args(apply=True), memory_service,
+                self._args(apply=True), doubles.stores,
                 invalidation_time=invalidation_time,
             )
 
         graph.query.assert_not_awaited()          # MATCH (n) DETACH DELETE n
-        memory_service.delete_memory.assert_not_awaited()
-        memory_service.update_edge.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_the_guard_sits_before_both_enumerations(self, monkeypatch):
+    async def test_the_guard_sits_before_both_enumerations(self, make_doubles, monkeypatch):
         """It aborts without scanning either store -- two full-namespace scans
         (a FalkorDB ro_query plus a mem0 count+get_all, --limit 1000 each) are
         not paid for in an environment that was never going to be allowed to
         purge."""
         deny(_mod, monkeypatch)
-        memory_service, graph = self._make_memory_service(
+        doubles, graph = make_doubles(
             graphiti_rows=[['uuid-1', ['Entity'], 'Node A']],
             mem0_members=[_mem0_member('m1')],
         )
@@ -944,16 +1046,18 @@ class TestRunApplyStoreMutationPreflight:
 
         with pytest.raises(StoreMutationUnavailable):
             await _mod.run(
-                self._args(apply=True), memory_service,
+                self._args(apply=True), doubles.stores,
                 invalidation_time=invalidation_time,
             )
 
         graph.ro_query.assert_not_awaited()
-        memory_service.mem0.count.assert_not_awaited()
-        memory_service.mem0.get_all.assert_not_awaited()
+        doubles.mem0.count.assert_not_awaited()
+        doubles.mem0.get_all.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_dry_run_is_never_gated_on_write_capability(self, monkeypatch):
+    async def test_a_dry_run_is_never_gated_on_write_capability(
+        self, make_doubles, monkeypatch,
+    ):
         """A read-only run mutates nothing, so it must not require the ability
         to mutate.
 
@@ -962,14 +1066,14 @@ class TestRunApplyStoreMutationPreflight:
         is about to be deleted", and it stays obtainable from anywhere.
         """
         deny(_mod, monkeypatch)
-        memory_service, graph = self._make_memory_service(
+        doubles, graph = make_doubles(
             graphiti_rows=[['uuid-1', ['Entity'], 'Node A']],
             mem0_members=[_mem0_member('m1')],
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=False), memory_service,
+            self._args(apply=False), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -977,49 +1081,51 @@ class TestRunApplyStoreMutationPreflight:
         assert report['graphiti']['node_uuids'] == ['uuid-1']
         assert report['mem0']['memory_ids'] == ['m1']
         graph.ro_query.assert_called_once()
-        memory_service.mem0.get_all.assert_awaited_once()
+        doubles.mem0.get_all.assert_awaited_once()
         graph.query.assert_not_awaited()
-        memory_service.delete_memory.assert_not_awaited()
-        memory_service.update_edge.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_apply_is_unchanged_when_the_preflight_passes(self):
+    async def test_apply_is_unchanged_when_the_preflight_passes(self, make_doubles):
         """Happy path: a writable environment purges exactly as before -- all
         three mutations fire and the post-purge re-scan still runs."""
-        memory_service, graph = self._make_memory_service(
+        doubles, graph = make_doubles(
             graphiti_rows=[['uuid-1', ['Entity'], 'Node A']],
             mem0_members=[_mem0_member('m1')],
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         report = await _mod.run(
-            self._args(apply=True), memory_service,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
         graph.query.assert_called_once()
-        memory_service.delete_memory.assert_awaited_once()
-        assert memory_service.update_edge.await_count == len(_mod.STALE_FLAG_EDGE_UUIDS)
+        doubles.service.delete_memory.assert_awaited_once()
+        assert doubles.service.update_edge.await_count == len(_mod.STALE_FLAG_EDGE_UUIDS)
         assert report['dry_run'] is False
         assert report['deleted'] == 1
         assert report['graphiti']['purge'] == {'ok': True, 'error': None}
         assert 'after' in report
 
     @pytest.mark.asyncio
-    async def test_the_probe_names_the_operation_being_gated(self, monkeypatch):
+    async def test_the_probe_names_the_operation_being_gated(
+        self, make_doubles, monkeypatch,
+    ):
         """The refusal has to be attributable in a log, so the operation string
         identifies this script and its mutating mode."""
         calls: list[dict] = []
         monkeypatch.setattr(
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
-        memory_service, _ = self._make_memory_service(
+        doubles, _ = make_doubles(
             mem0_members=[_mem0_member('m1'), _mem0_member('m2')],
         )
         invalidation_time = datetime(2026, 6, 30, 21, 0, 0, tzinfo=UTC)
 
         await _mod.run(
-            self._args(apply=True), memory_service,
+            self._args(apply=True), doubles.stores,
             invalidation_time=invalidation_time,
         )
 
@@ -1028,7 +1134,7 @@ class TestRunApplyStoreMutationPreflight:
         assert '--apply' in calls[0]['operation']
 
     def test_the_refusal_escapes_main_and_is_never_a_zero_exit(
-        self, monkeypatch, caplog
+        self, make_doubles, monkeypatch, caplog
     ):
         """``main`` calls ``asyncio.run`` bare -- no try/except -- and otherwise
         returns 0 unconditionally, so the refusal must PROPAGATE and exit the
@@ -1043,7 +1149,7 @@ class TestRunApplyStoreMutationPreflight:
         operator and an unexplained traceback.
         """
         deny(_mod, monkeypatch)
-        memory_service, _ = self._make_memory_service(
+        doubles, _ = make_doubles(
             mem0_members=[_mem0_member('m1')],
         )
         monkeypatch.setattr(
@@ -1056,7 +1162,7 @@ class TestRunApplyStoreMutationPreflight:
             coro.close()  # never construct the live MemoryService
             return real_asyncio_run(
                 _mod.run(
-                    self._args(apply=True), memory_service,
+                    self._args(apply=True), doubles.stores,
                     invalidation_time=invalidation_time,
                 )
             )
@@ -1074,5 +1180,5 @@ class TestRunApplyStoreMutationPreflight:
             'the fail-closed diagnosis before raising; got: '
             f'{[rec.getMessage() for rec in caplog.records]}'
         )
-        memory_service.delete_memory.assert_not_awaited()
-        memory_service.update_edge.assert_not_awaited()
+        doubles.service.delete_memory.assert_not_awaited()
+        doubles.service.update_edge.assert_not_awaited()

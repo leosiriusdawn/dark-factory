@@ -53,12 +53,94 @@ is that repository maintenance no longer happens on its own.
 
 ## gc ownership is now out-of-band
 
-Because auto-gc no longer runs, packing/gc of an orchestrator-managed shared
-repo is the **operator's / orchestrator's** responsibility, scheduled
-out-of-band (e.g. a cron/systemd timer running `git gc` — or `git maintenance
-run` — while no task lane holds the narrow read-only write-set, i.e. against a
-repo with full write access). This is a deliberate ownership move, not an
-oversight.
+Because auto-gc no longer runs, packing an orchestrator-managed shared repo is
+the **operator's** responsibility, scheduled out-of-band. This is a deliberate
+ownership move, not an oversight. The job that carries it is a systemd user
+timer (task 8076):
+
+| Piece | Path |
+|---|---|
+| Units | `scripts/shared-repo-git-maintenance.service`, `scripts/shared-repo-git-maintenance.timer` (daily at 02:00) |
+| Wrapper | `scripts/shared-repo-git-maintenance.sh` |
+| Job | `scripts/shared_repo_git_maintenance.py` |
+| Installer | `scripts/install-shared-repo-git-maintenance-timer.sh` |
+
+**Installing.** Run `scripts/install-shared-repo-git-maintenance-timer.sh` on
+the host. An agent cannot: `~/.config/systemd/user/` is outside the sandbox
+write-set, so the deploy is task 8087. The units carry the same names as the
+2026-11-01 hand install, so the installer replaces it in place; after that
+`~/bin/shared-repo-git-maintenance.sh` is no longer referenced.
+
+**What it runs.** Per repo:
+
+```bash
+nice -n 19 ionice -c3 git repack -d -q -n \
+  && nice -n 19 ionice -c3 git commit-graph write --reachable
+```
+
+Every git call the job makes runs under the same `nice -n 19 ionice -c3`,
+including the `rev-parse` and the `count-objects -v` walks around the repack.
+
+Repos are maintained one at a time, under a per-user flock. Its path comes from
+the uid alone, never from the environment, so the timer, a cron job and a
+`sudo -u leo` shell all use the same file: `/run/user/<uid>/shared-repo-git-maintenance.lock`,
+or `/tmp/<uid>-shared-repo-git-maintenance.lock` on a host with no runtime dir
+for the user. A run that finds the lock held does nothing and exits 0.
+
+Each root first gets one of these outcomes:
+
+- `unresolved`: git could not resolve the root at all. It is missing, sits in
+  no repository, is refused as dubious ownership, or git itself is absent.
+  git's stderr, relayed above the record, says which.
+- `not-a-repo`: the root resolves, but inside an enclosing repository. It is
+  skipped, so git discovery can never walk up into that repo and repack it.
+- `busy`: a live gc or `git maintenance` run holds the repo, and it is left
+  alone. Liveness follows git gc's own rule (`builtin/gc.c::lock_repo_for_gc`).
+  A `gc.pid` or `objects/maintenance.lock` older than 12 h is stale. So is a
+  `gc.pid` that does not parse, or one naming a pid that is dead on this host.
+  A stale marker is logged and the repo is maintained anyway, so a crashed
+  by-hand gc cannot switch maintenance off for good.
+
+**The roster.** Every root an installed `orchestrator-*.service` runs, read by
+`scripts/orchestrator_projects.py::targets_from_args`. Those are exactly the
+repos whose auto-gc an orchestrator disabled. It is not
+`DASHBOARD_KNOWN_PROJECT_ROOTS`, which also names projects with no
+orchestrator. `--project-root` (repeatable) replaces the roster for a by-hand
+run.
+
+**Reading the journal.** `journalctl --user -u shared-repo-git-maintenance`
+shows one JSON record per repo (`root`, `outcome`, `loose_before`,
+`loose_after`, `repack_rc`, `commit_graph_rc`, `seconds`), then
+`shared-repo-git-maintenance: done (maintenance=<rc>)`. The wrapper always
+exits 0; `<rc>` is the job's own code:
+
+- 0: every repo was `maintained` or `busy`, or another run held the lock.
+- 1: some repo was not maintained. Its record says `failed`, `unresolved` or
+  `not-a-repo`.
+- 2: the roster was empty.
+
+### What the timer may and may not run
+
+- Plain `git repack -d` touches no refs (zero `reference-transaction` hook
+  calls), deletes only loose objects already in a pack, and takes no lock a
+  lane's git takes. `git commit-graph write` takes only
+  `objects/info/commit-graph.lock`. Verified 2026-11-01 by strace, a hook
+  trace, and a 146-round concurrent-commit stress.
+- **Never `git repack -a -d`.** It deletes packed unreachable objects outright,
+  and the evals' `git clone --shared` scratch clones (alternates) and the
+  git-ref ledger depend on them.
+  `scripts/tests/test_shared_repo_git_maintenance.py` pins this with a packed
+  unreachable commit that must survive a run.
+- A consolidating step, if one is ever wanted, is `git repack -A -d` or
+  `git repack --cruft -d`. On reify (~37 GB of packs) that is a full rewrite,
+  to be scheduled deliberately and never from this timer.
+- Plain repack packs only REACHABLE loose objects, so a high loose count after
+  a run is expected. Journal 2026-11-14: dark-factory went from 358346 loose
+  objects to 349305. Reclaiming the unreachable rest is the prune/cruft
+  decision tracked by task 8088.
+- `git gc` stays out of scope. It would fire each repo's
+  `hooks/reference-transaction` through `pack-refs`. Both hooks tolerate the
+  zero old oid (measured 2026-10-24), but nothing here needs gc.
 
 ## Verification
 
@@ -137,10 +219,80 @@ what rerere staged.
 `git check-attr merge -- orchestrator/tests/merge_lane_ratchet_baseline.json`
 prints `ratchet-baseline`.
 
+## Pseudo-refs a sandboxed git cannot delete
+
+**What.** On git 2.43, deleting any ref goes through the files backend, which
+takes `<common>/packed-refs.lock` for every deletion, pseudo-refs included.
+The sandbox write set keeps the common `.git` root read-only, so that lock
+cannot be taken. A replaying `git rebase`, a `git cherry-pick`, or a
+cherry-pick or revert finished with `--continue`, prints
+`error: Unable to create '<common>/packed-refs.lock': Permission denied`,
+exits 0 with its commits landed, and leaves `CHERRY_PICK_HEAD` or
+`REVERT_HEAD` in the per-worktree git dir (task 6852, measured under real
+Landlock with `compute_write_set`'s grants). A clean `git revert` leaves
+nothing.
+
+**Effects inside the session.** `git status` reports a cherry-pick or revert
+in progress. The next `git commit` exits 0 but takes its author name, email
+and date from the picked commit, and the marker survives that commit, because
+the commit's own deletion attempt fails the same way. `git merge` refuses with
+rc 128.
+
+**Effects on the harness.** Each of these reads the marker as "a pick
+stopped" or "an operation is in progress":
+
+- `orchestrator/src/orchestrator/own_work_replay.py::_range_to_replay`, through
+  `orchestrator/src/orchestrator/rebase_recovery.py::operation_still_in_progress`,
+  refuses the settle's replay;
+- `orchestrator/src/orchestrator/rebase_recovery.py::guarded_abort` logs a
+  false "STILL THERE" warning;
+- `orchestrator/src/orchestrator/rebase_recovery.py::quarantine_interrupted_operation`
+  moves the marker aside as a specimen at lane handover;
+- `orchestrator/src/orchestrator/merge_lane/unmeasured_delivery.py::_STOPPED_PICK_HEADS`
+  misdiagnoses a stopped pick.
+
+A leftover `AUTO_MERGE` is harmless, because the next commit unlinks it, and
+so is the `REBASE_HEAD` that `git rebase --apply` leaves, because nothing
+outside a rebase reads it.
+
+**Remedy.** `orchestrator/src/orchestrator/stale_pick_markers.py::clear_stale_pick_markers`
+deletes `CHERRY_PICK_HEAD` and `REVERT_HEAD` only when nothing is left to
+conclude: no `rebase-merge`, `rebase-apply` or `sequencer` dir in the
+per-worktree git dir, and `git diff-index --cached --quiet HEAD --` exits 0.
+A genuinely stopped pick always has unmerged entries, a staged resolution or
+one of those dirs, except a pick that stopped as empty, where clearing equals
+`git cherry-pick --skip`. A conflicted single cherry-pick creates no `sequencer`
+dir, so the index condition is what keeps its marker. Deletion is
+`git update-ref --no-deref -d <marker> <oid>`, a compare-and-swap in git's
+own ref API. The unsandboxed orchestrator runs it before every sandboxed
+invocation, and after each one that returns, from
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke`. It logs
+each clear as event `stale_pick_markers_cleared`, and a clear that git
+refused as a warning with event `stale_pick_markers_clear_refused`. Inside a session, nothing
+outside the agent can reach the marker, so the agent guidance in
+`orchestrator/src/orchestrator/agents/sandbox_git_guidance.py::SANDBOX_PICK_MARKER_GUIDANCE`
+tells it how to recognise a stale marker and remove it. `roles.py` splices
+that unit into the sandboxed roles.
+
+**Why not widen the sandbox.** Landlock create rights are directory-granular,
+so granting `packed-refs.lock` would mean granting the whole common `.git`
+root. `plans/os-sandbox-worktree-containment-prd.md`'s "agents never delete
+refs" did not account for git's implicit pseudo-ref deletion.
+
+**Retiring it.** Matrix row
+`orchestrator/tests/test_sandbox_enforcement_matrix.py::TestSandboxEnforcementMatrix::test_row28_sandboxed_rebase_marker_cleared_outside_sandbox`
+asserts that the marker is present before it asserts the clear. If that
+first assert fails after a host git upgrade, git no longer leaves the marker
+and the clear may be retirable.
+
 ## See also
 
 - `plans/os-sandbox-worktree-containment-prd.md` — task α5 (Shared-repo git
   maintenance discipline) and decision D2 (narrow shared-`.git` write-set).
+- `orchestrator/src/orchestrator/stale_pick_markers.py` — the stale
+  `CHERRY_PICK_HEAD`/`REVERT_HEAD` clear and its staleness rule (task 6852).
+- `orchestrator/src/orchestrator/agents/sandbox_git_guidance.py` — the
+  in-session guidance for the same markers.
 - `orchestrator/src/orchestrator/git_ops.py` —
   `GitOps.disable_shared_repo_auto_maintenance()` and its `create_worktree()`
   call site.
@@ -148,6 +300,11 @@ prints `ratchet-baseline`.
   call.
 - `scripts/merge_lane_ratchet_merge.py` — the ratchet-baseline merge driver,
   its rules and its `install` verb (task 7298).
+- `scripts/shared_repo_git_maintenance.py` — the nightly repack + commit-graph
+  job; `scripts/shared-repo-git-maintenance.sh`, its `.service` and `.timer`,
+  and `scripts/install-shared-repo-git-maintenance-timer.sh` (task 8076).
+- `scripts/git_env.py::scrubbed_git_env` — the ambient-redirection scrub every
+  git call of that job runs under.
 - `orchestrator/src/orchestrator/agents/sandbox_git_config.py` — the sandbox
-  git-config policy; `orchestrator/tests/test_landlock.py::TestLandlockSandboxedConflictedMerge`
+  git-config policy; `orchestrator/tests/test_sandbox_enforcement_matrix.py::TestLandlockSandboxedConflictedMerge`
   — its real-kernel regression test.

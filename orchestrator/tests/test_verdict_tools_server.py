@@ -8,8 +8,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _defect_ruling_fixtures import contract_ruling, parse_ref_message
 from _review_issue_fixtures import contract_issue, contract_issue_without
 from fastmcp import Client, FastMCP
+from shared.defects import IssueKind, RulingSubject
 from shared.mcp_markup_middleware import OUTCOMES as MARKUP_OUTCOMES
 
 from orchestrator.agents.roles import ALL_REVIEWERS
@@ -22,10 +24,9 @@ from orchestrator.mcp.verdict_tools import (
     _submit_completion_verdict,
     _submit_merge_disposition,
     _submit_review_verdict,
-    _submit_triage,
     create_server,
 )
-from orchestrator.review_issue_contract import IssueField
+from orchestrator.review_issue_contract import REQUIRED_ISSUE_FIELDS, IssueField
 
 
 @pytest.fixture()
@@ -39,7 +40,6 @@ def artifacts(tmp_path):
 _NO_ACTION_NOTE = {
     'escalation_id': 'esc-42-1', 'disposition': 'no_action', 'rationale': 'pure observation',
 }
-
 
 # ---------------------------------------------------------------------------
 # Standalone _impl tests (independent of the MCP tool/pydantic boundary)
@@ -185,6 +185,74 @@ class TestSubmitReviewVerdict:
         assert artifacts.read_verdict('test_analyst') is None
 
 
+    def test_defect_rulings_are_written_into_the_payload(self, artifacts):
+        result = _submit_review_verdict(
+            artifacts,
+            role='test_analyst',
+            session_id='s',
+            reviewer='test_analyst',
+            verdict='PASS',
+            issues=[],
+            summary='ok',
+            defect_rulings=[contract_ruling()],
+        )
+        assert result == {'status': 'ok', 'role': 'test_analyst'}
+
+        envelope = artifacts.read_verdict('test_analyst')
+        assert envelope is not None
+        assert envelope['verdict']['defect_rulings'] == [contract_ruling()]
+
+    def test_omitted_defect_rulings_leave_no_key_in_the_payload(self, artifacts):
+        _submit_review_verdict(
+            artifacts, role='test_analyst', session_id='s', reviewer='test_analyst',
+            verdict='PASS', issues=[], summary='ok',
+        )
+
+        envelope = artifacts.read_verdict('test_analyst')
+        assert envelope is not None
+        assert 'defect_rulings' not in envelope['verdict']
+
+    @pytest.mark.parametrize(
+        ('defect_rulings', 'named'),
+        [
+            pytest.param(
+                [contract_ruling(subject='closed')],
+                [repr(subject.value) for subject in RulingSubject],
+                id='unknown-subject',
+            ),
+            pytest.param(
+                [contract_ruling(ref='not-a-ref')],
+                [parse_ref_message('not-a-ref')],
+                id='malformed-ref',
+            ),
+            pytest.param(
+                [contract_ruling(accepted='yes')],
+                ["'yes'", 'true or false'],
+                id='non-bool-accepted',
+            ),
+            pytest.param(contract_ruling(), ['expected a list'], id='not-a-list'),
+        ],
+    )
+    def test_malformed_defect_rulings_return_error_and_write_nothing(
+        self, artifacts, defect_rulings, named,
+    ):
+        result = _submit_review_verdict(
+            artifacts,
+            role='test_analyst',
+            session_id='s',
+            reviewer='test_analyst',
+            verdict='PASS',
+            issues=[],
+            summary='x',
+            defect_rulings=defect_rulings,
+        )
+        assert result['status'] == 'error'
+        for name in named:
+            assert name in result['message']
+
+        assert artifacts.read_verdict('test_analyst') is None
+
+
 class TestSubmitCompletionVerdict:
     def test_writes_envelope_and_returns_ok(self, artifacts):
         result = _submit_completion_verdict(
@@ -207,40 +275,6 @@ class TestSubmitCompletionVerdict:
             'reasoning': 'done',
             'uncovered_plan_steps': [],
             'substantive_work': True,
-        }
-
-
-class TestSubmitTriage:
-    def test_writes_envelope_and_returns_ok(self, artifacts):
-        accepted = [{
-            'index': 0,
-            'suggestion': 'x',
-            'reason': 'r',
-            'files': ['a.py'],
-            'proposed_task_title': 't',
-        }]
-        proposed_task_groups = [{
-            'title': 'g',
-            'description': 'd',
-            'accepted_indices': [0],
-        }]
-        result = _submit_triage(
-            artifacts,
-            role='triage',
-            session_id='s',
-            accepted=accepted,
-            skipped=[],
-            proposed_task_groups=proposed_task_groups,
-        )
-        assert result == {'status': 'ok', 'role': 'triage'}
-
-        envelope = artifacts.read_verdict('triage')
-        assert envelope is not None
-        assert envelope['role'] == 'triage'
-        assert envelope['verdict'] == {
-            'accepted': accepted,
-            'skipped': [],
-            'proposed_task_groups': proposed_task_groups,
         }
 
 
@@ -284,7 +318,7 @@ class TestSubmitMergeDisposition:
 @pytest.mark.asyncio
 class TestCreateServer:
     """``create_server(artifacts, role)`` registers EXACTLY ONE tool,
-    selected by role: judge/triage/merger are singleton roles; any other
+    selected by role: judge/merger are singleton roles; any other
     role string is treated as a reviewer-panel member and gets
     ``submit_review_verdict``.
     """
@@ -293,7 +327,6 @@ class TestCreateServer:
         ('role', 'expected_tool'),
         [
             ('judge', 'submit_completion_verdict'),
-            ('triage', 'submit_triage'),
             ('merger', 'submit_merge_disposition'),
             ('test_analyst', 'submit_review_verdict'),
         ],
@@ -343,12 +376,58 @@ class TestCreateServer:
         assert 'note_dispositions' not in tool.parameters['required']
 
 
+    async def test_reviewer_tool_run_writes_defect_rulings(self, artifacts):
+        server = create_server(artifacts, 'test_analyst')
+        tool = await server.get_tool('submit_review_verdict')
+        assert tool is not None
+
+        await tool.run({
+            'reviewer': 'test_analyst',
+            'verdict': 'PASS',
+            'issues': [],
+            'summary': 's',
+            'defect_rulings': [contract_ruling()],
+        })
+
+        envelope = artifacts.read_verdict('test_analyst')
+        assert envelope is not None
+        assert envelope['verdict']['defect_rulings'] == [contract_ruling()]
+
+    async def test_reviewer_tool_defect_rulings_is_optional(self, artifacts):
+        server = create_server(artifacts, 'test_analyst')
+        tool = await server.get_tool('submit_review_verdict')
+        assert tool is not None
+
+        assert 'defect_rulings' in tool.parameters['properties']
+        assert 'defect_rulings' not in tool.parameters['required']
+
+
 def _journal_lines(root: Path) -> list[dict[str, Any]]:
     """Every verdict-tools fact journalled under *root*; an absent file is no lines."""
     path = markup_journal.journal_path(root, verdict_tools.MARKUP_SINK_SPEC.server_label)
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines()]
+
+
+def _review_server(artifacts: TaskArtifacts, journal_root: Path | None = None) -> FastMCP:
+    artifacts.write_plan({
+        'task_id': 'test-1', 'title': 'T', 'analysis': 'A',
+        'prerequisites': [], 'steps': [],
+    })
+    return create_server(
+        artifacts, 'test_analyst', resolve_project_root=lambda _wt: journal_root,
+    )
+
+
+def _review_arguments(issues: list[Any], **overrides: Any) -> dict[str, Any]:
+    return {
+        'reviewer': 'test_analyst',
+        'verdict': 'ISSUES_FOUND',
+        'issues': issues,
+        'summary': 'x',
+        **overrides,
+    }
 
 
 async def _call_review_tool(
@@ -359,22 +438,11 @@ async def _call_review_tool(
     **overrides: Any,
 ) -> dict[str, Any]:
     """Call the registered reviewer tool through an MCP client, as an agent does."""
-    artifacts.write_plan({
-        'task_id': 'test-1', 'title': 'T', 'analysis': 'A',
-        'prerequisites': [], 'steps': [],
-    })
-    server = create_server(
-        artifacts, 'test_analyst', resolve_project_root=lambda _wt: journal_root,
-    )
-    arguments = {
-        'reviewer': 'test_analyst',
-        'verdict': 'ISSUES_FOUND',
-        'issues': issues,
-        'summary': 'x',
-        **overrides,
-    }
+    server = _review_server(artifacts, journal_root)
     async with Client(server) as client:
-        result = await client.call_tool('submit_review_verdict', arguments)
+        result = await client.call_tool(
+            'submit_review_verdict', _review_arguments(issues, **overrides),
+        )
     return result.data
 
 
@@ -443,6 +511,52 @@ class TestSubmitReviewVerdictIssueIntake:
         assert result['issue_contract']['outcome'] == IssueIntakeOutcome.REFUSED
         assert artifacts.read_verdict('test_analyst') is None
 
+    @pytest.mark.parametrize(
+        'issue',
+        [contract_issue_without(IssueField.KIND), contract_issue(kind='bug')],
+        ids=['missing', 'unknown'],
+    )
+    async def test_issue_with_a_missing_or_unknown_kind_is_refused_naming_every_kind(
+        self, artifacts, issue,
+    ):
+        result = await _call_review_tool(artifacts, [issue])
+
+        assert result['status'] == 'error'
+        assert 'issues[0].kind' in result['message']
+        for kind in IssueKind:
+            assert repr(kind.value) in result['message']
+        assert result['issue_contract']['outcome'] == IssueIntakeOutcome.REFUSED
+        assert artifacts.read_verdict('test_analyst') is None
+
+    async def test_a_refusal_states_every_required_field(self, artifacts):
+        result = await _call_review_tool(
+            artifacts, [contract_issue_without(IssueField.DESCRIPTION)],
+        )
+
+        assert result['status'] == 'error'
+        assert IssueField.KIND in REQUIRED_ISSUE_FIELDS
+        for field in REQUIRED_ISSUE_FIELDS:
+            assert str(field) in result['message']
+
+    async def test_a_kind_refusal_is_retryable_in_the_same_session(self, artifacts):
+        corrected = contract_issue(kind=IssueKind.TEST_QUALITY.value)
+        server = _review_server(artifacts)
+
+        async with Client(server) as client:
+            refused = await client.call_tool(
+                'submit_review_verdict',
+                _review_arguments([contract_issue_without(IssueField.KIND)]),
+            )
+            landed = await client.call_tool(
+                'submit_review_verdict', _review_arguments([corrected]),
+            )
+
+        assert refused.data['status'] == 'error'
+        assert landed.data == {'status': 'ok', 'role': 'test_analyst'}
+        envelope = artifacts.read_verdict('test_analyst')
+        assert envelope is not None
+        assert envelope['verdict']['issues'] == [corrected]
+
     async def test_off_vocabulary_severity_alone_still_lands_the_verdict(self, artifacts):
         """INV-6: a repairable issue must not strand the review gate."""
         result = await _call_review_tool(artifacts, [contract_issue(severity='major')])
@@ -459,6 +573,16 @@ class TestSubmitReviewVerdictIssueIntake:
         envelope = artifacts.read_verdict('test_analyst')
         assert envelope is not None
         assert envelope['verdict']['issues'] == issues
+
+    async def test_a_malformed_ruling_with_on_contract_issues_is_refused(self, artifacts):
+        result = await _call_review_tool(
+            artifacts, [contract_issue()],
+            defect_rulings=[contract_ruling(subject='closed')],
+        )
+
+        assert result['status'] == 'error'
+        assert "'closed'" in result['message']
+        assert artifacts.read_verdict('test_analyst') is None
 
     @pytest.mark.parametrize(
         ('overrides', 'named'),
@@ -512,6 +636,16 @@ class TestIssueContractJournal:
         [line] = _journal_lines(tmp_path)
         assert line['outcome'] == IssueIntakeOutcome.REFUSED
         assert any(d.startswith('issues[0].description') for d in line['deviations'])
+
+    async def test_a_kind_refusal_is_journalled_once(self, artifacts, tmp_path):
+        result = await _call_review_tool(
+            artifacts, [contract_issue_without(IssueField.KIND)], journal_root=tmp_path,
+        )
+
+        assert result['status'] == 'error'
+        [line] = _journal_lines(tmp_path)
+        assert line['outcome'] == IssueIntakeOutcome.REFUSED
+        assert any(d.startswith('issues[0].kind') for d in line['deviations'])
 
     async def test_a_clean_intake_writes_no_journal_line(self, artifacts, tmp_path):
         result = await _call_review_tool(artifacts, [contract_issue()], journal_root=tmp_path)

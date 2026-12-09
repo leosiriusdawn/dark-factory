@@ -40,9 +40,13 @@ first mutation. Running ``--apply`` from an agent sandbox is therefore expected
 to be refused, loudly, having changed nothing. The dry run works anywhere.
 
 An operator shell is necessary but NOT sufficient: the row has to land in the
-ledger file the running server actually has open. Both halves of that path —
-``CONFIG_PATH`` and ``reconciliation.data_dir`` — are relative to the process
-CWD, and ``ReconLedgerStore.initialize()`` creates what it does not find, so a
+ledger file the running server actually has open. ``CONFIG_PATH``, when unset,
+is relative to the process CWD; a relative ``reconciliation.data_dir`` is
+anchored at this run's checkout (``CHECKOUT_ROOT``, the anchor the config
+applies at load). Either can still name a different data dir from the running
+server's — another checkout's interpreter, an ambient
+``RECONCILIATION_DATA_DIR``, a different ``--config`` — and
+``ReconLedgerStore.initialize()`` creates what it does not find, so a
 misdirected ``--apply`` would otherwise report a written row and exit 0 having
 seeded a fresh empty db nothing reads. :func:`assert_ledger_target_live` is the
 refusal that closes that, and every report names its ``ledger_db_path`` and
@@ -83,8 +87,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Protocol
 
+from fused_memory.config.checkout_anchor import CHECKOUT_ROOT, anchor_at_checkout
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     STATE_ACTIVE,
@@ -95,6 +100,9 @@ from fused_memory.reconciliation.standing_decision_writer import (
 )
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 from fused_memory.utils.validation import is_full_uuid
+
+if TYPE_CHECKING:
+    from fused_memory.recon_state.recon_ledger import ReconLedgerRecord
 
 logger = logging.getLogger(__name__)
 
@@ -487,7 +495,18 @@ WRITE_REASON = (
 ERROR_OUTCOMES = frozenset({'stamp_error'})
 
 
-async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
+class ActiveStandingDecisionReader(Protocol):
+    """The one ledger read the migration's idempotence check makes: is there
+    already an active standing decision for this entity?"""
+
+    async def get_active_entity_standing_decision(
+        self, project_id: str, entity_uuid: str
+    ) -> ReconLedgerRecord | None: ...
+
+
+async def run_backfill(
+    memory_service: Any, *, ledger: ActiveStandingDecisionReader | None, apply: bool
+) -> dict[str, Any]:
     """Read the live state, plan, then (when applying) write the row and stamps.
 
     ORDER IS LOAD-BEARING and NOT reversible: **the ledger row is written
@@ -507,7 +526,12 @@ async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
     rows in a report that otherwise reads as a completed sweep.
 
     Args:
-        memory_service: A live service with ``recon_ledger`` attached.
+        memory_service: The service the reads, the stamps and β's ``--apply``
+            write go through. β reads its own ``recon_ledger``, so an
+            ``--apply`` whose service ledger is not *ledger* raises
+            ``LedgerUnavailable`` before anything is read.
+        ledger: The reader the idempotence check consults. ``None`` raises
+            ``LedgerUnavailable`` before anything is read.
         apply: ``False`` (the default everywhere) rehearses every read and
             decision and withholds only the writes.
 
@@ -516,20 +540,30 @@ async def run_backfill(memory_service: Any, *, apply: bool) -> dict[str, Any]:
         (``would_write`` / ``written`` / ``already_migrated``) and one row per
         stamp target (``would_stamp`` / ``stamped`` / ``stamp_error``).
     """
-    # The ledger is read for the idempotence check BEFORE β ever sees the
-    # service, so an unwired one would surface here as an opaque
-    # ``AttributeError`` on ``None`` — precisely the failure β's typed
-    # LedgerUnavailable was introduced to replace for η's direct callers. Raise
-    # β's own error rather than minting a second one, so both the migration's
-    # read and its write report an unwired ledger identically (INV-5).
-    ledger = getattr(memory_service, 'recon_ledger', None)
+    # The handed ledger is read for the idempotence check BEFORE β ever sees
+    # the service, so a missing one would surface here as an opaque
+    # ``AttributeError`` on ``None``. Raise β's own typed error rather than
+    # minting a second one, so the migration's read and its write report a
+    # missing ledger identically (INV-5).
     if ledger is None:
         raise LedgerUnavailable(
-            'backfill_entity_standing_decision: no recon_ledger wired on '
-            f'memory_service for project {PROJECT_ID!r} — the migration cannot '
+            'backfill_entity_standing_decision: no recon ledger was handed to '
+            f'run_backfill for project {PROJECT_ID!r} — the migration cannot '
             'tell whether the row already exists, and must not guess; hint: '
-            'attach a ReconLedgerStore before calling (main() does this from '
-            'the configured reconciliation data_dir).'
+            'pass an opened ReconLedgerStore as `ledger` (main() opens one '
+            'from the configured reconciliation data_dir).'
+        )
+    # A reader that already holds the row skips β, and with it β's own guard:
+    # the stamps would then cite a row the service's ledger may not hold.
+    service_ledger = getattr(memory_service, 'recon_ledger', None)
+    if apply and ledger is not service_ledger:
+        raise LedgerUnavailable(
+            'backfill_entity_standing_decision: --apply was handed the reader '
+            f'{ledger!r} but the service writes through {service_ledger!r} — '
+            'the idempotence read and the write must reach the same ledger, or '
+            'an original could be stamped superseded by a row the written '
+            'ledger does not hold; hint: build the service with '
+            '`recon_ledger=` the same store handed as `ledger`.'
         )
 
     source_record = await memory_service.get_memory_by_id(PROJECT_ID, SOURCE_MEMORY_ID)
@@ -705,15 +739,9 @@ class LedgerTargetUnusable(RuntimeError):
 
 
 def resolve_ledger_db_path(config: Any) -> Path:
-    """Absolutize the recon-ledger file this run would open.
-
-    ABSOLUTE, and resolved exactly once: ``reconciliation.data_dir`` defaults
-    to the relative ``./data/reconciliation``, so the bare configured value
-    names a different file from every directory. The absolute form is what the
-    refusal below quotes and what the report carries, so the artifact says
-    which file the run meant rather than which suffix it was configured with.
-    """
-    return (Path(config.reconciliation.data_dir) / LEDGER_DB_FILENAME).resolve()
+    """The recon-ledger file this run would open: absolute, anchored by the
+    same function the config uses, so the CWD never picks the file."""
+    return Path(anchor_at_checkout(config.reconciliation.data_dir)) / LEDGER_DB_FILENAME
 
 
 def classify_ledger_target(db_path: Path) -> LedgerTargetState:
@@ -769,15 +797,16 @@ def assert_ledger_target_live(
     Hook-A filter and δ's Hook-B annotation never see, every one of which
     otherwise exits 0:
 
-    * the deployment has the ledger switched OFF. ``server/main.py`` calls
-      ``memory_service.set_recon_ledger`` only inside
+    * the deployment has the ledger switched OFF. ``server/main.py`` builds
+      the ledger it constructs ``MemoryService`` with only inside
       ``if config.reconciliation.recon_ledger_enabled``, so on such a host the
       row's only consumer is not wired at all;
-    * the run was launched from the wrong directory (MISSING). ``data_dir`` is
-      relative to the CWD and ``ReconLedgerStore.initialize()`` does
-      ``mkdir(parents=True)`` plus ``CREATE TABLE IF NOT EXISTS`` — so a
-      misdirected run does not fail, it CREATES a fresh empty ledger and writes
-      the row into that;
+    * the run names a different data dir from the running server's (MISSING):
+      its checkout (a relative ``data_dir`` is anchored at ``CHECKOUT_ROOT``),
+      ``RECONCILIATION_DATA_DIR`` or ``--config`` differs from the deployment's,
+      and ``ReconLedgerStore.initialize()`` does ``mkdir(parents=True)`` plus
+      ``CREATE TABLE IF NOT EXISTS`` — so a misdirected run does not fail, it
+      CREATES a fresh empty ledger and writes the row into that;
     * the resolved path holds a file that is not a seeded ledger (NO_SCHEMA).
       Identical outcome to the case above and reached the same way, because
       ``initialize()`` would add the schema to it — which is exactly why
@@ -822,13 +851,16 @@ def assert_ledger_target_live(
     if state is LedgerTargetState.MISSING:
         raise LedgerTargetUnusable(
             f'Refusing --apply: no recon ledger exists at {str(db_path)!r}. '
-            'reconciliation.data_dir is resolved against this process CWD '
-            f'({os.getcwd()!r}), so a run launched from the wrong directory '
-            'would not fail — it would CREATE an empty ledger there, write the '
-            'ACTIVE row into it and exit 0 while the running server kept '
-            "seeing nothing; hint: re-run from the fused-memory server's own "
-            f'working directory — the one whose {LEDGER_DB_FILENAME} the '
-            'server has open — or point --config at that deployment.'
+            "A relative reconciliation.data_dir is anchored at this run's "
+            f'checkout ({str(CHECKOUT_ROOT)!r}), so this run\'s checkout, '
+            'RECONCILIATION_DATA_DIR or --config names a different data dir '
+            "from the running server's — and such a run would not fail: it "
+            'would CREATE an empty ledger there, write the ACTIVE row into it '
+            'and exit 0 while the running server kept seeing nothing; hint: '
+            "run with the deployment checkout's interpreter, set "
+            'RECONCILIATION_DATA_DIR to the data dir whose '
+            f'{LEDGER_DB_FILENAME} the server has open, or point --config at '
+            'that deployment.'
         )
     if state is LedgerTargetState.NO_SCHEMA:
         raise LedgerTargetUnusable(
@@ -841,8 +873,9 @@ def assert_ledger_target_live(
             'every dry run of this script BEFORE task 2900 hardened it left '
             'exactly such a file behind, so one here is likely litter from an '
             f'earlier rehearsal; hint: delete {str(db_path)!r} if that is what '
-            "it is, and re-run from the fused-memory server's own working "
-            'directory — or point --config at that deployment.'
+            "it is, then run with the deployment checkout's interpreter, set "
+            "RECONCILIATION_DATA_DIR to the server's data dir, or point "
+            '--config at that deployment.'
         )
 
 
@@ -887,29 +920,30 @@ def warn_unreadable_ledger_target(state: LedgerTargetState, db_path: Path) -> No
         return
     logger.warning(
         'backfill_entity_standing_decision: DRY RUN against an unusable recon '
-        'ledger target %s (state=%s) — %s. reconciliation.data_dir is resolved '
-        'against this process CWD (%r); re-run from the fused-memory server\'s '
-        'own working directory, or point --config at that deployment, before '
-        '--apply — which refuses this target rather than seeding it.',
-        str(db_path), str(state), reason, os.getcwd(),
+        'ledger target %s (state=%s) — %s. A relative reconciliation.data_dir '
+        'is anchored at this run\'s checkout (%r); if this run\'s checkout, '
+        'RECONCILIATION_DATA_DIR or --config names a different data dir from '
+        'the running server\'s, run with the deployment checkout\'s '
+        'interpreter, set RECONCILIATION_DATA_DIR to the server\'s data dir, '
+        'or point --config at that deployment before --apply — which refuses '
+        'this target rather than seeding it.',
+        str(db_path), str(state), reason, str(CHECKOUT_ROOT),
     )
 
 
 class _AbsentLedger:
-    """The ledger of a database that is not there, for a rehearsal to read.
+    """The reader a rehearsal hands :func:`run_backfill` when nothing readable
+    is at the target.
 
     NOT a test stub standing in for the real thing: ``None`` is the CORRECT
     answer to "is there an active standing decision for this entity" when the
     file that would hold the rows does not exist or was never seeded. Serving
     that answer from here rather than from a ``ReconLedgerStore`` is what makes
-    a dry run non-creating, and it leaves :func:`run_backfill` and its
-    ``LedgerUnavailable`` guard completely untouched — what that guard refuses
-    is an UNWIRED ledger (the attribute is ``None``), which this is not.
+    a dry run non-creating. The service itself is built with no ledger at all,
+    so ``MemoryService``'s own ledger consumers take their unwired branch.
 
-    ONE method, because ``run_backfill`` consults exactly one. If it ever
-    consults a second, this raises ``AttributeError`` rather than answering —
-    the right direction for a rehearsal, whose entire value is that its report
-    is trustworthy.
+    It satisfies :class:`ActiveStandingDecisionReader` and nothing more: it is
+    deliberately NOT a ``ReconLedgerStore``, and is never wired onto a service.
     """
 
     async def get_active_entity_standing_decision(
@@ -934,8 +968,10 @@ def build_parser() -> argparse.ArgumentParser:
              'nothing at all — not the records, not the ledger row, and not '
              'the ledger FILE, so rehearsing against a wrong target cannot '
              'make the --apply that follows it look legitimate. Must be run '
-             "from the fused-memory MCP server host AND from that server's own "
-             'working directory: an in-sandbox --apply is refused by the '
+             'from the fused-memory MCP server host AND against that '
+             "server's data dir (the deployment checkout's interpreter, its "
+             'RECONCILIATION_DATA_DIR, or --config naming that deployment): '
+             'an in-sandbox --apply is refused by the '
              'store-mutation preflight, and one aimed at a ledger the server '
              'does not read is refused by assert_ledger_target_live.',
     )
@@ -990,11 +1026,11 @@ def main(argv: list[str] | None = None) -> int:
     async def _run_live() -> dict[str, Any]:
         # Deferred so importing this module — which the tests do, by path —
         # never constructs a backend.
-        from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-        from fused_memory.reconciliation.recon_ledger import (  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig
+        from fused_memory.maintenance._utils import maintenance_service
+        from fused_memory.recon_state.recon_ledger import (
             ReconLedgerStore,
         )
-        from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
 
         config = FusedMemoryConfig()
         db_path = resolve_ledger_db_path(config)
@@ -1015,7 +1051,6 @@ def main(argv: list[str] | None = None) -> int:
             # the one an operator learns to skip.
             warn_unreadable_ledger_target(state, db_path)
 
-        memory = MemoryService(config)
         # A rehearsal must not CREATE the ledger whose absence the gate refuses.
         # ``ReconLedgerStore.initialize()`` mkdirs and runs CREATE TABLE IF NOT
         # EXISTS, so a dry run that opened one would hand the --apply after it a
@@ -1024,17 +1059,11 @@ def main(argv: list[str] | None = None) -> int:
         # read; elsewhere the answer is known without opening anything.
         store = ReconLedgerStore(db_path) if state in READABLE_LEDGER_STATES else None
         try:
-            await memory.initialize()
             if store is not None:
                 await store.initialize()
-            # ``_AbsentLedger`` is deliberately NOT a ``ReconLedgerStore`` (see its
-            # docstring), so the setter's annotation rejects it. Suppressed at this
-            # one call site rather than widened on ``MemoryService``, which would
-            # license every OTHER caller to wire a partial ledger — the stand-in is
-            # sound only because ``run_backfill`` consults exactly one method.
-            ledger = store if store is not None else _AbsentLedger()
-            memory.set_recon_ledger(ledger)  # pyright: ignore[reportArgumentType]
-            report = await run_backfill(memory, apply=args.apply)
+            reader = store if store is not None else _AbsentLedger()
+            async with maintenance_service(config=config, recon_ledger=store) as (_, memory):
+                report = await run_backfill(memory, ledger=reader, apply=args.apply)
             # Which file, what was at it, and whether anything reads it —
             # carried in the ARTIFACT, on every run. A report that named none of
             # these could not tell a landed migration from one that seeded an
@@ -1047,8 +1076,6 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             if store is not None:
                 await store.close()
-            if hasattr(memory, 'close'):
-                await memory.close()
 
     report = asyncio.run(_run_live())
 

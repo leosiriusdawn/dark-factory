@@ -22,6 +22,8 @@ from shared.task_metadata import BeforeDone
 from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
 from fused_memory.server.tools import create_mcp_server
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = 'scripts/check.sh'
 
 

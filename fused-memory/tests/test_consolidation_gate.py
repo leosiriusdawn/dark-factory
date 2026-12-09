@@ -28,6 +28,7 @@ from _fused_memory_tool_surface import (
     denied_fused_memory_tool_names,
     fused_memory_tool_names_mentioned,
 )
+from df_pytest_child_env import workspace_child_env
 from shared.task_metadata import HUMAN_CURATOR_ADJUDICATED_AT_KEY, HUMAN_CURATOR_GATE_KEY
 
 from fused_memory import memory_metadata
@@ -49,6 +50,8 @@ from fused_memory.reconciliation.consolidation_gate import (
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
 )
+
+pytestmark = pytest.mark.medium
 
 
 class TestRenderEndStateBrief:
@@ -1249,7 +1252,7 @@ class TestUnstampedProbeBudget:
         """A partial probe that said nothing would read as \'no strays\'.  The
         WARNING is the disclosure, and it is emitted HERE — in the one shared
         derivation — so the CLI and the seam cannot disclose differently."""
-        import logging  # noqa: PLC0415
+        import logging
 
         limit = consolidation_gate._UNSTAMPED_PROBE_LIMIT
         strays = self._strays(limit + 1)
@@ -1274,7 +1277,7 @@ class TestUnstampedProbeBudget:
     async def test_under_the_cap_says_nothing(self, caplog):
         """The measured corpus is 2-6 observed members: the common path must
         not emit an operational warning."""
-        import logging  # noqa: PLC0415
+        import logging
 
         with caplog.at_level(logging.WARNING, logger=consolidation_gate.__name__):
             await consolidation_gate.resolve_unstamped_live_ids(
@@ -1561,7 +1564,8 @@ class TestImportLeafAndSingleHomes:
     @staticmethod
     def _probe(body: str):
         return subprocess.run(
-            [sys.executable, '-c', body], capture_output=True, text=True, timeout=300
+            [sys.executable, '-c', body],
+            capture_output=True, text=True, timeout=300, env=workspace_child_env(),
         )
 
     def test_imports_with_the_interceptor_first(self):

@@ -26,6 +26,8 @@ from fused_memory.server.manifest_stamping import (
     stamping_action_required,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # Hand-written rather than built from _mechanical_sidecar_yaml below: this
 # fixture mixes grep + script + manual capabilities on a single label, and
 # test_happy_path_stamps_file_and_copies_mechanical_checks asserts exact
@@ -484,7 +486,7 @@ async def test_external_producer_label_is_reported_and_its_siblings_still_stamp(
 
 
 @pytest.mark.asyncio
-async def test_sidecar_missing_on_disk_returns_none(tmp_path):
+async def test_sidecar_missing_on_disk_is_reported_not_found(tmp_path):
     """prd_path/prd_task_label are present but the derived sidecar file doesn't exist."""
     task_interceptor = AsyncMock()
     ids = ['1']
@@ -505,7 +507,16 @@ async def test_sidecar_missing_on_disk_returns_none(tmp_path):
         task_interceptor=task_interceptor,
     )
 
-    assert result is None
+    assert result == {
+        'path': None,
+        'stamped': [],
+        'missing_labels': [],
+        'errors': [],
+        'sidecar_not_found': {
+            'root': str(tmp_path.resolve()),
+            'paths': ['plans/foo-prd.capability-manifest.yaml'],
+        },
+    }
     task_interceptor.update_task.assert_not_called()
 
 
@@ -729,7 +740,7 @@ async def test_concurrent_stamps_of_one_sidecar_both_land(tmp_path, monkeypatch)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('traversal_style', ['relative_dotdot', 'absolute'])
 async def test_containment_refuses_traversal_prd_path(tmp_path, caplog, traversal_style):
-    """A derived sidecar path that resolves outside project_root must be
+    """A derived sidecar path that resolves outside the sidecar root must be
     refused by the containment guard — both a relative '../' escape and an
     absolute prd_path reach the guard (via different pathlib routes) and
     must both be blocked. With no safe candidate surviving, the call
@@ -783,7 +794,7 @@ async def test_containment_refuses_traversal_prd_path(tmp_path, caplog, traversa
         f'{[r.getMessage() for r in warning_records]}'
     )
     message = warning_records[0].getMessage()
-    assert 'resolve outside project_root' in message
+    assert f'resolve outside the sidecar root {project_root.resolve()}' in message
     assert 'evil-prd.capability-manifest.yaml' in message
 
 
@@ -835,7 +846,7 @@ async def test_containment_refusal_is_reported_when_a_safe_sidecar_also_exists(t
 
     assert len(report['errors']) == 1
     error_entry = report['errors'][0]
-    assert 'resolved outside project_root, refused' in error_entry
+    assert f'resolved outside the sidecar root {project_root.resolve()}, refused' in error_entry
     assert '../outside/evil-prd.capability-manifest.yaml' in error_entry
 
     # The escaping file was never read or written back...
@@ -1321,6 +1332,55 @@ async def test_stamper_non_git_root_copies_everything_and_logs(tmp_path, caplog)
         'an unevaluable check must be loudly recorded, not silently passed; '
         f'got {[r.getMessage() for r in caplog.records]}'
     )
+
+
+@pytest.mark.asyncio
+async def test_stamper_copies_a_sidecar_premise_verbatim(tmp_path):
+    """A dated premise rides the sidecar->metadata copy (task 4700).
+
+    The absent check names a path the seed tree holds, so the polarity lint
+    accepts it; the premise-less sibling's entry carries no premise key at all.
+    """
+    premise = {'stated': f'{_POL_SEED_REL} still exists', 'as_of': '2026-08-24'}
+    sidecar = {
+        'prd': 'plans/dated-prd.md',
+        'schema_version': 1,
+        'tasks': [{
+            'label': 'alpha',
+            'task_id': None,
+            'title': 'Premise fixture alpha',
+            'capabilities': [
+                {
+                    'name': 'seed_retired',
+                    'binding': 'premise fixture seed_retired',
+                    'verdict': 'PASS',
+                    'delivered_check': {
+                        'kind': 'path', 'expect': 'absent', 'paths': [_POL_SEED_REL],
+                        'premise': premise,
+                    },
+                },
+                {
+                    'name': 'future_symbol',
+                    'binding': 'premise fixture future_symbol',
+                    'verdict': 'PASS',
+                    'delivered_check': {
+                        'kind': 'grep', 'pattern': _POL_FUTURE, 'expect': 'present',
+                        'paths': [_POL_SEED_REL],
+                    },
+                },
+            ],
+        }],
+    }
+    root = _polarity_git_repo(tmp_path / 'proj')
+    report, interceptor, _ = await _stamp_polarity(
+        root, yaml.safe_dump(sidecar, sort_keys=False),
+        prd_stem='dated', label='alpha', files=[_POL_SEED_REL],
+    )
+
+    assert report['errors'] == []
+    copied = {c['name']: c for c in _copied_checks(interceptor)}
+    assert copied['seed_retired']['premise'] == premise
+    assert 'premise' not in copied['future_symbol']
 
 
 # ---------------------------------------------------------------------------

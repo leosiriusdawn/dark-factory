@@ -50,7 +50,9 @@ import tomllib
 from collections.abc import Callable
 from typing import Any
 
+import pytest
 from orchestrator.config import ModuleConfig
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_command_invariants import (
     PYRIGHT,
     anchor_split,
@@ -58,6 +60,8 @@ from verify_command_invariants import (
     positional_targets,
     required_segment,
 )
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -252,15 +252,17 @@ class WarmLanePool:
 
     # ── Mutating operations ────────────────────────────────────────────────
 
-    async def try_acquire(self) -> Path | None:
-        """Return the first FREE lane (ASSIGNED) or None on exhaustion.
+    async def try_acquire(self, exclude: Collection[Path] = ()) -> Path | None:
+        """Return the first FREE lane not in *exclude* (ASSIGNED) or None.
 
         Thread/coroutine-safe: runs under the pool lock so two concurrent
-        calls never receive the same lane.
+        calls never receive the same lane.  Callers pass the lanes they
+        already tried as *exclude*, so a retry never re-draws them.
         """
+        skipped = frozenset(exclude)
         async with self._lock:
             for lane, state in self._lanes.items():
-                if state == LaneState.FREE:
+                if state == LaneState.FREE and lane not in skipped:
                     self._lanes[lane] = LaneState.ASSIGNED
                     return lane
             return None

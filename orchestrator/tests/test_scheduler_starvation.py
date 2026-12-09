@@ -22,11 +22,17 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.psi import PsiSample
 
-from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
+from orchestrator.config import (
+    OrchestratorConfig,
+    PsiAdmissionConfig,
+    StarvationWatchdogConfig,
+    apply_reload,
+)
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
+from orchestrator.starvation_state import StarvationStateStore, WatchdogPin, WatchdogState
 from orchestrator.starvation_watchdog import AUTO_PIN_CAP_SENTINEL, STARVATION_WATCHDOG_ROLE
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
@@ -61,6 +67,9 @@ class _Rig:
     overrides: OverrideStore
     live_status: dict[str, str]
     status_faults: list[Exception]
+    # Seconds both clocks advance after each task read: the phases that delay the watchdog.
+    read_lag: list[float]
+    live_holders: set[str] = field(default_factory=set)
     _low_seq: list[int] = field(default_factory=lambda: [1000])
 
     def advance(self, secs: float) -> None:
@@ -70,18 +79,34 @@ class _Rig:
     def set_tasks(self, tasks: list[dict]) -> None:
         self.tasks[:] = tasks
 
+    def slow_ticks_past_the_claimant_ttl(self) -> None:
+        """From now on the watchdog runs a claimant TTL and a second after each task read."""
+        self.read_lag[0] = self.scheduler.config.claimant_liveness_ttl_secs + 1
+
     def fresh_low(self, **metadata: Any) -> dict:
         self._low_seq[0] += 1
         n = self._low_seq[0]
         return _task(str(n), 'low', f'free/{n}.py', **metadata)
 
-    async def tick(self) -> TaskAssignment | None:
+    def _heartbeat(self) -> None:
+        """Each running live holder's workflow stamps its claimant heartbeat, as every tick."""
+        for task in self.tasks:
+            tid = str(task['id'])
+            if tid in self.live_holders and task['status'] == 'in-progress':
+                task['claimant_run_id'] = f'run-{tid}'
+                task['heartbeat_at'] = self.wall[0].isoformat()
+
+    async def tick(self, *, claim: bool = True) -> TaskAssignment | None:
+        """One scheduler tick; *claim* False leaves a dispatched task pending and unclaimed."""
+        self._heartbeat()
         assignment = await self.scheduler.acquire_next()
-        if assignment is not None:
-            for task in self.tasks:
-                if str(task['id']) == assignment.task_id:
-                    task['status'] = 'in-progress'
+        if assignment is not None and claim:
+            self.claim(assignment.task_id)
         return assignment
+
+    def claim(self, task_id: str) -> None:
+        """The dispatched workflow's in-progress claim; only a live holder then heartbeats."""
+        self.set_status(task_id, 'in-progress')
 
     async def tick_id(self) -> str | None:
         assignment = await self.tick()
@@ -155,6 +180,7 @@ def _rig(
     config.fairness.skip_threshold = 9999
     wall = wall if wall is not None else [T0]
     mono = [0.0]
+    read_lag = [0.0]
     warn, resolve = AsyncMock(), AsyncMock()
     task_list: list[dict] = tasks if tasks is not None else []
     events_db = tmp_path / 'runs.db'
@@ -173,7 +199,10 @@ def _rig(
 
     async def get_tasks(*, statuses: Any = None, **_: Any) -> list[dict]:
         wanted = None if statuses is None else set(statuses)
-        return [dict(t) for t in task_list if wanted is None or t['status'] in wanted]
+        snapshot = [dict(t) for t in task_list if wanted is None or t['status'] in wanted]
+        wall[0] += timedelta(seconds=read_lag[0])
+        mono[0] += read_lag[0]
+        return snapshot
 
     live_status: dict[str, str] = {}
     status_faults: list[Exception] = []
@@ -195,7 +224,7 @@ def _rig(
     scheduler.finish_startup()
     return _Rig(
         scheduler, task_list, wall, mono, warn, resolve, events_db, overrides,
-        live_status, status_faults,
+        live_status, status_faults, read_lag,
     )
 
 
@@ -470,21 +499,53 @@ async def test_an_operator_row_is_never_touched(tmp_path: Path, override: dict) 
     assert rig.warned_ids() == ['2']
 
 
+_COHORT_SCANS = 4
+CAP_OF_TWO: dict[str, Any] = {'auto_pin_max_concurrent': 2, 'auto_pin_ttl_secs': 10 * FLOOR}
+
+
 async def _three_starve_behind_a_cap_of_two(rig: _Rig, *extra: dict) -> EscalationQueue:
-    """S1 and S2 starve first and take both watchdog pins; the cap turns S3 away."""
+    """S1 and S2 starve first and take both watchdog pins; the cap turns S3 away.
+
+    S3 depends on the seed for the first minute, so it becomes a candidate
+    later than S1 and S2 while staying pending (and keeping its refusals).
+    The young high '1' is the top candidate, so S1-S3 accrue refusals but no
+    top-skips; it waits on S3's module, so its own later firing is no news.
+    """
     queue = EscalationQueue(rig.scheduler.config.project_root / 'esc')
     rig.scheduler.escalation_queue = queue
-    seed = _task('0', 'critical', 'hot/a.py', 'hot/b.py', 'hot/c.py', 'hot/d.py')
-    rig.set_tasks([seed, _task('S1', 'medium', 'hot/b.py'), _task('S2', 'medium', 'hot/c.py')])
+    seed = _task('0', 'critical', 'hot/a.py', 'hot/b.py', 'hot/c.py', 'hot/d.py', 'hot/e.py')
+    s3 = _task('S3', 'medium', 'hot/d.py')
+    s3['dependencies'] = ['0']
+    rig.set_tasks([
+        seed, _task('S1', 'medium', 'hot/b.py'), _task('S2', 'medium', 'hot/c.py'), s3,
+    ])
     assert await rig.tick_id() == '0'
     rig.advance(60)
-    rig.tasks.append(_task('S3', 'medium', 'hot/d.py'))
+    s3['dependencies'] = []
     assert await rig.tick() is None
     rig.advance(FLOOR)
-    rig.tasks.extend([_task('1', 'high', 'hot/a.py'), *extra])
-    for _ in range(4):
+    rig.tasks.extend([_task('1', 'high', 'hot/d.py'), *extra])
+    for _ in range(_COHORT_SCANS):
         await rig.tick_with_low_winner()
     return queue
+
+
+def _prior_cohort_refusals(tmp_path: Path, skip_threshold: int) -> None:
+    """Refusals a previous process left for S1-S3, so the cohort forms in the usual scans.
+
+    A scan is one tick, and accruing a production-sized threshold one tick at
+    a time costs minutes on a loaded host; the durable state is the seam a
+    previous process writes anyway.  The store adds one refusal per listed
+    id, so every prior scan lands in one transaction.
+    """
+    scans = skip_threshold - (_COHORT_SCANS - 1)
+    StarvationStateStore(tmp_path / 'scheduler_eligibility.db').increment_refusals(
+        str(tmp_path), ['S1', 'S2', 'S3'] * scans,
+    )
+
+
+def _open_cap_l1s(queue: EscalationQueue) -> list[Escalation]:
+    return queue.get_by_task(AUTO_PIN_CAP_SENTINEL, status='pending', level=1)
 
 
 @pytest.mark.asyncio
@@ -788,3 +849,588 @@ async def test_leaving_pending_resolves_the_escalation(tmp_path: Path, status: s
     await rig.tick()
 
     assert [str(c.args[0]) for c in rig.resolve.call_args_list] == ['2']
+
+
+# ---------------------------------------------------------------------------
+# Restart safety (task 9636): the watchdog's inputs and announcements are durable
+# ---------------------------------------------------------------------------
+
+
+def _restart(
+    rig: _Rig, tmp_path: Path, queue: EscalationQueue | None = None, **settings: Any,
+) -> _Rig:
+    """A second process on the same stores and task list, built with *settings*.
+
+    Its lock table starts empty, so the seed is put back to pending and pinned
+    at the head of the pin queue (a surviving watchdog pin would otherwise
+    outrank it), which makes the seed the first dispatch and the holder again.
+    """
+    rig.set_status('0', 'pending')
+    rig.overrides.set_override(rig.root, '0', pinned=True)
+    pinned = [tid for tid, _ in rig.overrides.get_pin_queue(rig.root) if tid != '0']
+    rig.overrides.reorder_pin_queue(rig.root, ['0', *pinned])
+    second = _rig(tmp_path, tasks=rig.tasks, wall=rig.wall, **settings)
+    second.scheduler.escalation_queue = queue
+    return second
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('skip_threshold', [50, 150])
+async def test_a_closed_cap_l1_is_not_refiled_after_a_restart(
+    tmp_path: Path, skip_threshold: int,
+) -> None:
+    settings = {'skip_threshold': skip_threshold, **CAP_OF_TWO}
+    _prior_cohort_refusals(tmp_path, skip_threshold)
+    rig = _rig(tmp_path, **settings)
+    queue = await _three_starve_behind_a_cap_of_two(rig)
+    [cap_l1] = _open_cap_l1s(queue)
+    queue.resolve(cap_l1.id, 'wait', resolved_by='human')
+
+    second = _restart(rig, tmp_path, queue, **settings)
+    assert await second.tick_id() == '0'
+    for _ in range(_COHORT_SCANS):
+        await second.tick_with_low_winner()
+
+    assert _open_cap_l1s(queue) == []
+    assert len(second.detected('S3')) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('skip_threshold', [50, 150])
+async def test_an_open_cap_l1_stays_open_across_a_restart(
+    tmp_path: Path, skip_threshold: int,
+) -> None:
+    settings = {'skip_threshold': skip_threshold, **CAP_OF_TWO}
+    _prior_cohort_refusals(tmp_path, skip_threshold)
+    rig = _rig(tmp_path, **settings)
+    queue = await _three_starve_behind_a_cap_of_two(rig)
+    [filed] = _open_cap_l1s(queue)
+
+    second = _restart(rig, tmp_path, queue, **settings)
+    assert await second.tick_id() == '0'
+    assert [e.id for e in _open_cap_l1s(queue)] == [filed.id], (
+        'an empty lock table before the holder re-dispatches explains nothing'
+    )
+    for _ in range(_COHORT_SCANS):
+        await second.tick_with_low_winner()
+
+    assert [e.id for e in _open_cap_l1s(queue)] == [filed.id]
+    assert [e.status for e in queue.get_by_task(AUTO_PIN_CAP_SENTINEL)] == ['pending']
+
+
+@pytest.mark.asyncio
+async def test_lock_refusals_survive_a_restart(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    rig.set_tasks([_seed(), _task('2', 'medium', 'hot/b.py')])
+    assert await rig.tick_id() == '0'
+    rig.advance(FLOOR)
+    rig.tasks.append(_task('1', 'high', 'hot/a.py'))
+    for _ in range(2):
+        await rig.tick_with_low_winner()
+
+    second = _restart(rig, tmp_path)
+    assert await second.tick_id() == '0'
+    await second.tick_with_low_winner()
+    assert second.detected('2') == []
+    await second.tick()
+
+    [event] = second.detected('2')
+    assert event['gate'] == 'lock_refused'
+    assert event['lock_refusals'] == 3
+
+
+@pytest.mark.asyncio
+async def test_an_announced_task_is_not_reannounced_after_a_restart(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    # A boost, not a pin: a pinned task leaves the scored scan and accrues no refusals.
+    rig.overrides.set_override(rig.root, '2', boost_tier='high')
+    await rig.tick_with_low_winner()
+    assert rig.warned_ids() == ['2']
+
+    second = _restart(rig, tmp_path)
+    assert await second.tick_id() == '0'
+    for _ in range(4):
+        await second.tick_with_low_winner()
+
+    assert '2' not in second.warned_ids()
+    assert len(second.detected('2')) == 1
+
+
+# ---------------------------------------------------------------------------
+# A lapsed watchdog pin can be pinned again (task 12331)
+# ---------------------------------------------------------------------------
+
+
+async def _pinned_then_lapsed(rig: _Rig) -> None:
+    """'2' is pinned by the watchdog, stays pending behind the seed, and its pin's TTL runs out."""
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_pin_that_lapses_unstarted_lets_the_watchdog_pin_the_task_again(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['2']
+    ttl = rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs
+    assert rig.override_rows()['2'].ttl_until == rig.wall[0] + timedelta(seconds=ttl)
+    assert [e['disposition'] for e in rig.detected('2')] == ['auto_pinned', 'auto_pinned']
+
+
+@pytest.mark.asyncio
+async def test_a_repin_files_no_new_per_task_escalation(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['2']
+    assert rig.warned_ids() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_repinned_task_is_not_redelivered_while_its_pin_stands(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    await rig.tick_with_low_winner()
+    assert len(rig.detected('2')) == 2
+
+    for _ in range(3):
+        rig.advance(60)
+        await rig.tick_with_low_winner()
+
+    assert len(rig.detected('2')) == 2
+    assert rig.watchdog_pins() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_lapse_with_an_operator_row_standing_is_not_repinned(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    await rig.tick_with_low_winner()
+    assert '2' not in rig.override_rows()
+    rig.overrides.set_override(rig.root, '2', boost_tier='high')
+    before = rig.override_rows()['2']
+
+    for _ in range(3):
+        await rig.tick_with_low_winner()
+
+    assert len(rig.detected('2')) == 1
+    assert rig.override_rows()['2'] == before
+    assert rig.watchdog_pins() == []
+
+
+@pytest.mark.asyncio
+async def test_a_task_that_started_during_its_pin_is_unaffected(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.scheduler.release('0')
+    assert await rig.tick_id() == '2'
+    assert '2' not in rig.override_rows()
+
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+    await rig.tick()
+
+    assert len(rig.detected('2')) == 1
+    assert rig.warned_ids() == ['2']
+    state = WatchdogState.load_from(tmp_path / 'scheduler_eligibility.db', rig.root)
+    assert state.pin('2') is None
+
+
+@pytest.mark.asyncio
+async def test_an_operator_unpin_of_a_watchdog_pin_is_not_undone_when_its_ttl_passes(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['2']
+    rig.overrides.clear_override(rig.root, '2', field='pinned')
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == []
+
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+    await rig.tick_with_low_winner()
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == []
+    assert [e['disposition'] for e in rig.detected('2')] == ['auto_pinned']
+    assert rig.warned_ids() == ['2']
+
+
+class _ProcessDied(BaseException):
+    """The process ends here: nothing after the raise runs."""
+
+
+@pytest.mark.asyncio
+async def test_a_lapse_survives_the_process_dying_once_the_ttl_sweep_deleted_its_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = _rig(tmp_path)
+    await _pinned_then_lapsed(rig)
+    sweep = rig.overrides.clear_expired
+
+    def sweep_then_die(project_root: str, now: datetime | None = None) -> list[str]:
+        sweep(project_root, now)
+        raise _ProcessDied
+
+    monkeypatch.setattr(rig.overrides, 'clear_expired', sweep_then_die)
+    with pytest.raises(_ProcessDied):
+        await rig.tick()
+    assert '2' not in rig.override_rows()
+
+    second = _restart(rig, tmp_path)
+    assert await second.tick_id() == '0'
+    await second.tick_with_low_winner()
+
+    assert second.watchdog_pins() == ['2']
+
+
+def test_announced_tasks_found_when_pin_history_begins_lapse_on_the_scheduler_wall_clock(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / 'scheduler_eligibility.db'
+    StarvationStateStore(db)
+    conn = sqlite3.connect(str(db))
+    with conn:
+        conn.execute('DROP TABLE watchdog_pins')
+        conn.execute(
+            'INSERT INTO watchdog_announced (project_root, task_id) VALUES (?, ?)',
+            (str(tmp_path), '2'),
+        )
+    conn.close()
+
+    rig = _rig(tmp_path)
+
+    assert WatchdogState.load_from(db, rig.root).pin('2') == WatchdogPin(pinned_at=T0, lapsed=True)
+
+
+CAP_OF_THREE: dict[str, Any] = {'auto_pin_max_concurrent': 3, 'auto_pin_ttl_secs': FLOOR / 4}
+
+
+async def _four_starve_behind_a_cap_of_three(rig: _Rig) -> EscalationQueue:
+    """S1-S3 starve and take all three watchdog pins; the cap turns S4 away into the cohort.
+
+    S2, S3 and S4 depend on the seed until a minute apart, each released in a
+    tick a fresh critical task wins, so none is skipped or refused there and
+    oldest first is S1, S2, S3, S4.  The young high '1' is then the top
+    candidate, so they accrue refusals but no top-skips.
+    """
+    queue = EscalationQueue(rig.scheduler.config.project_root / 'esc')
+    rig.scheduler.escalation_queue = queue
+    seed = _task('0', 'critical', *(f'hot/{m}.py' for m in 'abcdef'))
+    starving = [_task(f'S{n}', 'medium', f'hot/{m}.py') for n, m in enumerate('bcde', start=1)]
+    for task in starving[1:]:
+        task['dependencies'] = ['0']
+    rig.set_tasks([seed, *starving])
+    assert await rig.tick_id() == '0'
+    for n, task in enumerate(starving[1:], start=1):
+        rig.advance(60)
+        task['dependencies'] = []
+        winner = _task(f'C{n}', 'critical', f'free/c{n}.py')
+        rig.tasks.append(winner)
+        assert await rig.tick_id() == winner['id']
+    rig.advance(FLOOR)
+    rig.tasks.append(_task('1', 'high', 'hot/a.py'))
+    for _ in range(_COHORT_SCANS):
+        await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == ['S1', 'S2', 'S3']
+    [capped] = rig.detected('S4')
+    assert capped['disposition'] == 'cap_reached'
+    return queue
+
+
+def _past_the_pin_ttl(rig: _Rig) -> None:
+    rig.advance(rig.scheduler.config.starvation_watchdog.auto_pin_ttl_secs + 1)
+
+
+@pytest.mark.asyncio
+async def test_a_never_pinned_waiter_takes_a_freed_slot_before_any_lapsed_task(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    await _four_starve_behind_a_cap_of_three(rig)
+    first_firing = len(rig.detected())
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S4', 'S1', 'S2']
+    assert [(e['task_id'], e['disposition']) for e in rig.detected()[first_firing:]] == [
+        ('S4', 'auto_pinned'), ('S1', 'auto_pinned'), ('S2', 'auto_pinned'),
+    ]
+    assert [e['disposition'] for e in rig.detected('S3')] == ['auto_pinned']
+
+
+@pytest.mark.asyncio
+async def test_after_the_next_lapse_the_least_recently_pinned_goes_first(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    await _four_starve_behind_a_cap_of_three(rig)
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S3', 'S1', 'S2']
+
+
+@pytest.mark.asyncio
+async def test_a_repin_files_no_escalation_and_never_joins_the_cap_cohort(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    queue = await _four_starve_behind_a_cap_of_three(rig)
+    [cap_l1] = _open_cap_l1s(queue)
+    assert 'task S4' in cap_l1.detail
+
+    _past_the_pin_ttl(rig)
+    await rig.tick_with_low_winner()
+
+    assert sorted(rig.warned_ids()) == ['S1', 'S2', 'S3', 'S4']
+    assert _open_cap_l1s(queue) == []
+    assert all('task S3' not in e.detail for e in queue.get_by_task(AUTO_PIN_CAP_SENTINEL))
+    state = WatchdogState.load_from(tmp_path / 'scheduler_eligibility.db', rig.root)
+    assert dict(state.waiting()) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restart', [False, True], ids=['same-process', 'across-restart'])
+async def test_a_lapse_then_a_restart_keeps_the_pin_order(tmp_path: Path, restart: bool) -> None:
+    rig = _rig(tmp_path, **CAP_OF_THREE)
+    queue = await _four_starve_behind_a_cap_of_three(rig)
+    _past_the_pin_ttl(rig)
+    rig.status_faults.append(RuntimeError('fused-memory unreachable'))
+    await rig.tick_with_low_winner()
+    assert rig.watchdog_pins() == []
+
+    if restart:
+        rig = _restart(rig, tmp_path, queue, **CAP_OF_THREE)
+        assert await rig.tick_id() == '0'
+    else:
+        await rig.tick_with_low_winner()
+
+    assert rig.watchdog_pins() == ['S4', 'S1', 'S2']
+
+
+# ---------------------------------------------------------------------------
+# The cap L1 reports a change, and only behind a non-live holder (task 9636)
+# ---------------------------------------------------------------------------
+
+
+async def _capped_after_a_human_close(rig: _Rig, late: dict) -> EscalationQueue:
+    """The cohort's L1 is filed and closed by a human; then *late* starves onto the full cap."""
+    queue = await _three_starve_behind_a_cap_of_two(rig, late)
+    [cap_l1] = _open_cap_l1s(queue)
+    queue.resolve(cap_l1.id, 'wait', resolved_by='human')
+    rig.advance(FLOOR)
+    await rig.tick_with_low_winner()
+    [capped] = rig.detected(str(late['id']))
+    assert capped['disposition'] == 'cap_reached'
+    return queue
+
+
+@pytest.mark.asyncio
+async def test_a_new_first_blocker_module_files_a_new_cap_l1(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    queue = await _capped_after_a_human_close(rig, _task('S5', 'medium', 'hot/e.py'))
+
+    [cap_l1] = _open_cap_l1s(queue)
+    assert cap_l1.agent_role == STARVATION_WATCHDOG_ROLE
+    assert 'task S5' in cap_l1.detail
+    assert 'hot/e.py' in cap_l1.detail
+
+
+@pytest.mark.asyncio
+async def test_a_standing_cohort_files_nothing_after_a_human_close(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    queue = await _capped_after_a_human_close(rig, _task('S4', 'medium', 'hot/d.py'))
+
+    assert _open_cap_l1s(queue) == []
+
+
+@pytest.mark.asyncio
+async def test_a_live_holder_taking_a_member_module_files_nothing_after_a_human_close(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    queue = await _capped_after_a_human_close(rig, _task('S4', 'medium', 'aa/z.py', 'hot/d.py'))
+    rig.tasks.append(_task('L', 'high', 'aa/z.py'))
+    rig.live_holders.add('L')
+
+    assert await rig.tick_id() == 'L'
+    await rig.tick_with_low_winner()
+
+    assert _open_cap_l1s(queue) == []
+
+
+@pytest.mark.asyncio
+async def test_the_open_cap_l1_is_refreshed_in_place_as_the_cohort_changes(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    queue = await _three_starve_behind_a_cap_of_two(rig, _task('S4', 'medium', 'hot/d.py'))
+    [filed] = _open_cap_l1s(queue)
+
+    rig.advance(FLOOR)
+    await rig.tick_with_low_winner()
+
+    [grown] = _open_cap_l1s(queue)
+    assert grown.id == filed.id
+    assert grown.dedupe_count == 1
+    assert 'task S3' in grown.detail
+    assert 'task S4' in grown.detail
+
+    rig.set_status('S1', 'blocked')
+    await rig.tick()
+
+    assert 'S3' in rig.watchdog_pins()
+    [shrunk] = _open_cap_l1s(queue)
+    assert shrunk.id == filed.id
+    assert 'task S3' not in shrunk.detail
+    assert 'task S4' in shrunk.detail
+
+
+def _reloaded(rig: _Rig, **watchdog: Any) -> None:
+    live = rig.scheduler.config
+    fresh = live.model_copy(
+        update={'starvation_watchdog': live.starvation_watchdog.model_copy(update=watchdog)},
+    )
+    report = apply_reload(live, fresh)
+    assert report['reloaded'], report
+    assert {f'starvation_watchdog.{key}' for key in watchdog} <= set(report['applied'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reload', ['skip_threshold', 'enabled', 'idle_only_secs'])
+@pytest.mark.parametrize('skip_threshold', [50, 150])
+async def test_a_reload_that_stops_the_cohort_firing_resolves_the_cap_l1(
+    tmp_path: Path, skip_threshold: int, reload: str,
+) -> None:
+    _prior_cohort_refusals(tmp_path, skip_threshold)
+    rig = _rig(tmp_path, skip_threshold=skip_threshold, **CAP_OF_TWO)
+    queue = await _three_starve_behind_a_cap_of_two(rig)
+    [cap_l1] = _open_cap_l1s(queue)
+
+    _reloaded(rig, **{
+        'skip_threshold': {'skip_threshold': 3 * skip_threshold},
+        'enabled': {'enabled': False},
+        'idle_only_secs': {'idle_only_secs': 10 * FLOOR},
+    }[reload])
+    await rig.tick_with_low_winner()
+
+    assert _open_cap_l1s(queue) == []
+    resolved = queue.get(cap_l1.id)
+    assert resolved is not None
+    assert resolved.resolved_by == STARVATION_WATCHDOG_ROLE
+
+    rig.set_status('S1', 'blocked')
+    await rig.tick()
+    await rig.tick()
+
+    assert 'S3' not in rig.watchdog_pins()
+    assert len(rig.detected('S3')) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_live_holder_caps_the_cohort_without_an_l1(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    rig.live_holders.add('0')
+    queue = await _three_starve_behind_a_cap_of_two(rig)
+
+    [capped] = rig.detected('S3')
+    assert capped['disposition'] == 'cap_reached'
+    assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeating_holder_reads_live_however_long_the_tick_runs_after_its_task_read(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    rig.live_holders.add('0')
+    queue = await _three_starve_behind_a_cap_of_two(rig)
+    assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []
+
+    rig.slow_ticks_past_the_claimant_ttl()
+    await rig.tick_with_low_winner()
+    await rig.tick_with_low_winner()
+
+    assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('slow_ticks', [False, True], ids=['prompt-ticks', 'slow-ticks'])
+async def test_a_holder_that_stops_heartbeating_files_one_cap_l1(
+    tmp_path: Path, slow_ticks: bool,
+) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    rig.live_holders.add('0')
+    queue = await _three_starve_behind_a_cap_of_two(rig)
+    assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []
+
+    if slow_ticks:
+        rig.slow_ticks_past_the_claimant_ttl()
+    rig.live_holders.discard('0')
+    rig.advance(rig.scheduler.config.claimant_liveness_ttl_secs + 1)
+    await rig.tick_with_low_winner()
+    await rig.tick_with_low_winner()
+
+    [cap_l1] = _open_cap_l1s(queue)
+    for text in (cap_l1.summary, cap_l1.detail):
+        assert 'task 0' in text
+        assert 'no_live_claimant' in text
+
+
+async def _capped_behind_a_live_holder(rig: _Rig) -> EscalationQueue:
+    """The live seed caps the cohort without an L1; S4 waits on its hot/d.py and on hot/x.py."""
+    rig.live_holders.add('0')
+    queue = await _three_starve_behind_a_cap_of_two(
+        rig, _task('S4', 'medium', 'hot/d.py', 'hot/x.py'),
+    )
+    rig.advance(FLOOR)
+    await rig.tick_with_low_winner()
+    [capped] = rig.detected('S4')
+    assert capped['disposition'] == 'cap_reached'
+    assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []
+    return queue
+
+
+@pytest.mark.asyncio
+async def test_a_holder_dispatched_but_not_yet_claimed_files_no_cap_l1(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    queue = await _capped_behind_a_live_holder(rig)
+
+    rig.tasks.append(_task('D', 'low', 'hot/x.py'))
+    dispatched = await rig.tick(claim=False)
+    assert dispatched is not None
+    assert dispatched.task_id == 'D'
+    await rig.tick()
+
+    assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []
+
+    rig.claim('D')
+    await rig.tick()
+
+    [cap_l1] = _open_cap_l1s(queue)
+    assert 'task D' in cap_l1.detail
+    assert 'no_live_claimant' in cap_l1.detail
+
+
+@pytest.mark.asyncio
+async def test_a_finished_holder_still_holding_its_locks_files_no_cap_l1(tmp_path: Path) -> None:
+    rig = _rig(tmp_path, **CAP_OF_TWO)
+    queue = await _capped_behind_a_live_holder(rig)
+
+    rig.set_status('0', 'done')
+    await rig.tick()
+    await rig.tick()
+
+    assert queue.get_by_task(AUTO_PIN_CAP_SENTINEL) == []

@@ -18,7 +18,7 @@ from _git_fixtures import seed_repo
 from _merge_lane_fakes import FakeVerifier, VerifyScript, fails, lane_scene_config, passes
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _orch_helpers import wait_responsive
-from test_merge_queue_concurrent_verify import _gated_runner, _GatedVerifier
+from test_merge_queue_concurrent_verify import _gated_runner
 from test_merge_queue_rebased_landing_dead_base import (
     _land_foreign_commit,
     _running_lane,
@@ -27,10 +27,12 @@ from test_merge_queue_rebased_landing_dead_base import (
 )
 from test_merge_speculation import _LateArrivalFakeEventStore
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
+
+pytestmark = pytest.mark.medium
 
 _SETTLE_TIMEOUT = 30.0
 
@@ -58,8 +60,15 @@ def git_ops(git_config: GitConfig, git_repo: Path) -> GitOps:
 
 @pytest.fixture
 def config(git_repo: Path, git_config: GitConfig) -> OrchestratorConfig:
-    """Policy pinned so the operational yaml's ``verify_host_policy`` cannot leak in."""
-    return lane_scene_config(git_repo, git_config, verify_host_policy='prefer_local')
+    """Policy pinned so the operational yaml's ``verify_host_policy`` cannot leak in.
+
+    Deep chains off (task 8527), so a follower is its own dispatch rather than a
+    link of a head alone in the verify frontier.
+    """
+    return lane_scene_config(
+        git_repo, git_config, verify_host_policy='prefer_local',
+        merge_deep=MergeDeepConfig(chain_cap=0),
+    )
 
 
 def _rows(store: _LateArrivalFakeEventStore, kind: EventType, task_id: str) -> list[dict]:
@@ -148,7 +157,7 @@ class TestOrdinaryDispatchFacts:
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
 class TestGateReverifyDispatchFacts:
 
-    async def test_a_rebased_head_gates_on_its_own_local_host_against_main(
+    async def test_a_rebased_head_is_dispatched_by_the_host_policy_against_main(
         self, git_ops: GitOps, git_repo: Path, git_config: GitConfig,
     ) -> None:
         config = lane_scene_config(
@@ -172,8 +181,9 @@ class TestGateReverifyDispatchFacts:
         assert outcome.status == 'done', outcome
         verified, gated = [row['merge_sha'] for row in _rows(store, EventType.merge_verify, 'gt-a')]
         assert verified != gated == outcome.merge_sha, 'precondition: A lands rebased'
+        # The gate re-verify is a dispatch of the rebased head (task 8525).
         assert _dispatch_facts(store, 'gt-a') == [
-            ('prefer_local_free', 'main'), ('gate_on_head_host', 'main'),
+            ('prefer_local_free', 'main'), ('prefer_local_free', 'main'),
         ]
 
 
@@ -189,14 +199,14 @@ async def _cascade(
 
     With *b_finishes_first* B's verify completes before A fails, so the
     cascade tears down a finished verify rather than cancelling a running one.
+    Main moves before B's verdict there, so B's green adopts nothing ahead of
+    it (task 10995) and A still fails on its own verdict.
     """
     a_release, a_entered = asyncio.Event(), asyncio.Event()
-    verifier = _GatedVerifier(
-        entered={None: a_entered},
-        first=dataclasses.replace(
-            fails(category='test_failure', summary='test_failure'), release=a_release,
-        ),
-    )
+    verifier = FakeVerifier(sequence=[dataclasses.replace(
+        fails(category='test_failure', summary='test_failure'),
+        release=a_release, entered=a_entered,
+    )])
     b_release, b_entered = asyncio.Event(), asyncio.Event()
     store = _LateArrivalFakeEventStore()
     laptop = _gated_runner(b_release, b_entered, name='laptop')
@@ -211,9 +221,10 @@ async def _cascade(
         await wait_responsive(a_entered.wait(), label=f'{prefix}-a to enter its verify')
         await wait_responsive(b_entered.wait(), label=f'{prefix}-b to enter its verify')
         if b_finishes_first:
+            await _land_foreign_commit(git_ops.project_root, f'{prefix} before B passes')
             b_release.set()
             await _until(
-                lambda: _lease_activity(lane, f'{prefix}-b') == 'finished',
+                lambda: _lease_activity(lane, f'{prefix}-b') == 'verified_pending_landing',
                 what=f'{prefix}-b verify to finish',
             )
         a_release.set()
@@ -240,7 +251,7 @@ async def _halted_mid_verify(
     store = _LateArrivalFakeEventStore()
 
     async with _running_lane(git_ops, verifier=verifier, event_store=store) as (lane, queue):
-        lane.VERIFY_ABANDON_POLL_SECS = 0.02
+        lane.verify_dispatch.VERIFY_ABANDON_POLL_SECS = 0.02
         if warm_up is not None:
             warm = await _submitted(git_ops, config, warm_up)
             await queue.put(warm)

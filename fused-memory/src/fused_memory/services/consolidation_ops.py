@@ -56,6 +56,7 @@ from fused_memory.models.memory import Mem0WriteState
 from fused_memory.server.consolidation import build_consolidation_result
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
 from fused_memory.services.topic_anchor import select_canonical_payload
+from fused_memory.topic_marker import is_stamped_with_other_topic
 
 if TYPE_CHECKING:
     from fused_memory.services.memory_service import MemoryService
@@ -96,7 +97,7 @@ class TopicClosure:
 
     ``members`` are the RAW scroll rows, because the tool's topic-guard seed
     (step 7c) reads each row's text through
-    ``services/memory_service.py::metadata_row_text``; the envelope projects
+    ``services/store_records.py::metadata_row_text``; the envelope projects
     them, in ``server/consolidation.py::build_consolidation_result``.
     """
 
@@ -166,7 +167,7 @@ async def patch_memory_metadata(
     patch a consolidation makes — the retain tag, the child reparent, the
     supersedes narrowing. MemoryNotFound and authorization refusals are
     RETURNED as ``{'error_type': ...}``; every other failure is RAISED
-    through ``_journaled_backend_call``. Both collapse to one normalized
+    through ``services/journaled_ops.py::journaled_backend_call``. Both collapse to one normalized
     ``{'error', 'error_type'}`` dict, which each caller decorates with its
     own keys. Guarding only one shape would record a refusal as a success,
     or let one Qdrant timeout flatten an envelope describing records that
@@ -396,8 +397,8 @@ async def apply_retain_arm(
     # boundary in front of it, such as the auto-consolidation executor.
     #
     # The LIVE `memory_service` goes in, positionally. Binding
-    # `memory_service.config` or any leaf of it to a local would make the
-    # five green-tier `mem0_update.*` leaves restart-only in disguise
+    # `memory_service.config` or any leaf of it to a local would make
+    # every green-tier `mem0_update.*` leaf restart-only in disguise
     # (PRD C4).
     decision = resolve_mem0_update_authorization(
         memory_service,
@@ -513,7 +514,7 @@ async def apply_retain_arm(
     # it).
     #
     # Task 3523 is the live seam here: `update_memory` does not run
-    # `_apply_memory_metadata_validation`, so this slug is not
+    # `memory_metadata_policy.py::apply_memory_metadata_validation`, so this slug is not
     # re-validated at the patch seam. It is validated at op entry
     # instead, which bounds the hole for this caller without closing it.
     #
@@ -568,7 +569,8 @@ async def apply_retain_arm(
         # A peer that does not resolve is NOT refused here: it falls
         # through to `update_memory`, which reports MemoryNotFound in the
         # structured shape below. One vocabulary for one condition.
-        if is_canonical((peer_record or {}).get('metadata')):
+        peer_meta = (peer_record or {}).get('metadata')
+        if is_canonical(peer_meta):
             retain_failures.append({
                 'id': retain_id,
                 'error': (
@@ -578,6 +580,24 @@ async def apply_retain_arm(
                     'topic — supersede it instead of retaining it'
                 ),
                 'error_type': 'RetainedPeerIsCanonical',
+            })
+            continue
+        # The automatic path refuses the same write as member_different_topic;
+        # both ask fused_memory.topic_marker::is_stamped_with_other_topic.
+        if is_stamped_with_other_topic(peer_meta, topic):
+            current_topic = peer_meta.get('topic')
+            retain_failures.append({
+                'id': retain_id,
+                'error': (
+                    f'refused to tag {retain_id}: it already belongs to topic '
+                    f'{current_topic!r}, and tagging it with {topic!r} would '
+                    "silently move it off that topic's scroll. If it genuinely "
+                    'belongs here, re-home it deliberately with one '
+                    'update_memory metadata_patch, not by re-running this op, '
+                    'which would mint a second canonical'
+                ),
+                'error_type': 'RetainedPeerInOtherTopic',
+                'current_topic': current_topic,
             })
             continue
         # The topic patch, through the shared classifier above: a raise and a

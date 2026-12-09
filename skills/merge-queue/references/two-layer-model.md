@@ -107,13 +107,16 @@ The breaker itself is a pure read/decide component; the Harness pass owns all si
 
 `hosts` is what makes an under-full `verifying N/M hosts` line diagnosable — it
 has five possible causes, each with its own discriminator: **RU-quarantine**
-(`quarantine_class == 'ru'` — auto-recovers via `_reprobe_quarantined_hosts`);
+(`quarantine_class == 'ru'` — auto-recovers via `merge_lane/host_quarantine.py::HostQuarantine._reprobe_quarantined_hosts`);
 **divergence-quarantine** (`quarantine_class == 'divergence'` — held for verdict
 parity, operator-cleared only); **untracked PARK** (`slot_state == 'parked'`
 with `quarantine_class == null` — a cancel failed and its probe gave up;
 auto-recovers via `HostAllocator.reprobe_parked_slots` once the host probes
 clean); **leaked slot** (`slot_state == 'busy'` with no matching
-`occupancy.inflight_by_host` occupant); and **free and never asked for**
+`occupancy.inflight_by_host` occupant — but not while a `merging` entry lands
+outside its inline verify: a docs-lane landing holds `local` from its merge
+through its settle, post-advance gates included, and a coalesce train holds its
+slot through its CAS advance); and **free and never asked for**
 (`slot_state == 'free'`, `quarantined == false`). `unavailable_since`
 / `unavailable_secs` / `streak` / `reason` are populated whenever the host is
 RU-tracked, independent of quarantine, so a host accumulating failures below the
@@ -133,7 +136,10 @@ in the steady state.
 The `occupancy` block: `hosts_busy` is the count of **distinct busy hosts**, NOT
 the number of verifies in flight — read `inflight_total` for that.
 `inflight_by_host` is the authoritative lossless `{host: [task_id, ...]}` view
-(finalize head first, then `_inflight` order); `by_host` is the
+(finalize head first, then `_inflight` order, then any verify the merger runs
+inline, such as a coalesce train or a docs-lane landing, as one `verifying` row on
+the host it runs on; task 5245). `verify_in_progress` falls back to that inline
+verify when no in-flight entry is verifying. `by_host` is the
 retained-for-compatibility lossy `{host: task_id}` map, which keeps only the last
 occupant when two entries share a host. All four are **lease** occupancy, and a
 lease is never evidence that its host is reachable: a finished verify holds its
@@ -210,7 +216,7 @@ exports the public subset.
 | `MergedOk` | merge_lane/types.py | `classify_and_merge`'s REAL-arm return value (mirrors `SpeculativeItem`'s REAL/DECIDED split): `merge_result` + `merge_wt` + `branch_tip` for a merge that actually happened (MQ-refactor task κ, task 1995) |
 | `Decided` | merge_lane/types.py | `classify_and_merge`'s DECIDED-arm return value: a terminal `MergeOutcome` (+ the failed `MergeResult`, when one was attempted) (MQ-refactor task κ, task 1995) |
 | `InflightEntry` | merge_lane/types.py | An in-flight verify entry held in `SpeculativeMergeWorker._inflight` |
-| `InflightVerifyResult` | merge_lane/types.py | Result returned by `SpeculativeMergeWorker._run_inflight_verify` |
+| `InflightVerifyResult` | merge_lane/types.py | Result returned by `merge_lane/verify_dispatch.py::VerifyDispatcher.run_inflight_verify` |
 | `SoloVerifyResult` | merge_lane/types.py | Result of verifying a single train member's delta in isolation |
 | `WaiterRecord` | merge_lane/types.py | Server-side durable-intent waiter record keyed by `request_id` |
 | `MergeDispatchResult` | merge_lane/types.py | Structured return value from `coalesce_or_enqueue_merge_request` |
@@ -234,10 +240,12 @@ Also here since task 5036 (formerly worker-resident): `AUTO_CHAIN_GENERATIONS_EN
 `_run_unscoped_typechecks` + `_POST_MERGE_PYRIGHT_MAX_DETAIL`, `_emit_merge_attempt`,
 `_elapsed_ms` and `_MAX_EVENT_EVIDENCE_ITEMS`.
 
-**Open Q1 (resolved NO):** verify *execution* — `_run_post_merge_verify`, `_ensure_verify_disk_space`,
-`_classify_main_health_red`, `_verify_hit_enospc` — stays in `merge_lane/worker.py`. This module
-owns gate *policy* only, and never imports the worker: where a gate needs a worker function the
-worker injects it — the re-verify through `_reverify_rebased_tree`'s `run_post_merge_verify`
+**Open Q1 (resolved NO):** verify *execution* stays out of this module, which owns gate *policy*
+only. Since task 5040 (§7.9) it lives in `merge_lane/post_merge_verify.py::run_post_merge_verify`,
+`merge_lane/main_health_probe.py::classify_main_health_red` and
+`merge_lane/verify_failure_outcome.py::verify_hit_enospc`; `_ensure_verify_disk_space` is still
+`merge_lane/worker.py::_ensure_verify_disk_space`, handed to the verify as its disk guard. This
+module never imports the worker: where a gate needs a worker function the worker injects it — the re-verify through `_reverify_rebased_tree`'s `run_post_merge_verify`
 parameter, the γ2 auto-chain through `_GenerationChainContext`.
 
 | Symbol | Location | Description |
@@ -247,24 +255,32 @@ parameter, the γ2 auto-chain through `_GenerationChainContext`.
 | `POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX` | merge_lane/gates.py | Reason prefix: post-merge Decision-2 content-equivalence gate failed |
 | `POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX` | merge_lane/gates.py | Reason prefix: post-merge unscoped type-check found a cross-PR union break |
 | `DropGuardResult` | merge_lane/gates.py | Structured return value from `_check_plan_targets_in_tree` |
-| `PlanFilesTouchedResult` | merge_lane/gates.py | Structured return value from `_check_plan_files_touched_in_branch` |
+| `PlanFilesTouchedResult` | merge_lane/gates.py | Structured return value from `_check_plan_files_touched_in_branch`; `touched_set_error` set means the branch history was unreadable, so every declared entry is listed unmeasured (task 3918) |
 | `PostMergePyrightResult` | merge_lane/gates.py | Structured return value from `_check_post_merge_pyright` / `_run_unscoped_typechecks` |
 | `_GenerationChainContext` | merge_lane/gates.py | Bundle passed into `_finalize_advanced_merge` for γ2 auto-chaining (queue + counters + retention) |
 | `_OVERLAP_GIT_ERROR_SENTINEL` | merge_lane/gates.py | Fail-CLOSED sentinel returned by `_rebase_delta_touched_overlap` on a git error |
 | `_check_plan_targets_in_tree()` | merge_lane/gates.py | Drop-guard: files on task HEAD but dropped from the merge commit |
 | `_normalize_plan_path()` | merge_lane/gates.py | Git-canonical form of a declared plan path (helper of the plan-files-touched gate) |
 | `_check_plan_files_touched_in_branch()` | merge_lane/gates.py | Pre-merge Decision-1: every declared plan file must be touched on the branch |
+| `PLAN_DELIVERY_UNMEASURED_REASON_PREFIX` | merge_lane/unmeasured_delivery.py | Reason prefix: the Decision-1 range never measured the task's own work, so no non-delivery is claimed (task 3918) |
+| `UnmeasuredCause` | merge_lane/unmeasured_delivery.py | Why a not-touched verdict measured nothing: unreadable history, a stopped rebase, merge, cherry-pick or revert, uncommitted declared edits, work on a sibling ref; one policy table maps each to its `suggested_action` and remedy |
+| `UnmeasuredDelivery` | merge_lane/unmeasured_delivery.py | Frozen finding: the cause, the entries it explains, the rest still not touched, `block_reason()` |
+| `diagnose_unmeasured_branch()` | merge_lane/unmeasured_delivery.py | Never-raises in-branch diagnosis (unreadable history, a stopped rebase, merge, cherry-pick or revert, uncommitted declared edits) on the gate's failing arm; runs BEFORE the already-landed carve-out, since a mid-rebase HEAD invalidates its empty-range signal, and again on the re-check after narrowing |
+| `find_work_on_sibling_ref()` | merge_lane/unmeasured_delivery.py | Never-raises probe for declared work on a `task/<id>-*` ref, offered only when the measured HEAD has no commit beyond main; runs AFTER the already-landed carve-out declines and before narrowing, and skips any ref `recut_ruling.py::RecutSupersession` says an executed re-cut ruling superseded |
 | `_check_post_merge_equivalence()` | merge_lane/gates.py | Post-merge Decision-2: branch-touched paths must match the advanced main tree |
 | `_rebase_delta_touched_overlap()` | merge_lane/gates.py | Intersection of branch-touched and intervening-rebase-delta files (fail-closed) |
-| `_reverify_rebased_tree()` | merge_lane/gates.py | Disjoint-delta re-verify gate; records each decision as a `merge_reverify_gate` event and, when it fires, delegates to `_run_post_merge_verify` (forwarding `event_store`). On a same tree that declares a history leg, it passes that leg as `history_leg_command`, so only the leg runs through `_run_post_merge_verify` |
+| `_reverify_rebased_tree()` | merge_lane/gates.py | Disjoint-delta re-verify gate; records each decision as a `merge_reverify_gate` event and, when it fires, delegates to `merge_lane/post_merge_verify.py::run_post_merge_verify` (forwarding `event_store`). On a same tree that declares a history leg, it passes that leg as `history_leg_command`, so only the leg runs through `run_post_merge_verify` |
 | `_decide_reverify_gate()` | merge_lane/gates.py | Classifies a rebased tree into a `ReverifyGateDecision` (same tree, same tree with a history leg, disjoint, untrusted disjoint, overlap, unknown overlap) without verifying |
 | `_log_reverify_gate_decision()` | merge_lane/gates.py | One log line per gate decision: INFO for a skip, WARNING for a fire |
 | `GateClearance` | merge_lane/reverify_gate_decision.py | Why a rebased tree cleared the gate: `same_tree`, `disjoint`, `reverified` (task 6647; moved from gates.py by task 5064) or `history_leg` (task 7248) |
 | `ReverifyGateReason` | merge_lane/reverify_gate_decision.py | Every way the gate decides; its `_SKIP_CLEARANCE` map is the one home of skip-vs-fire |
 | `ReverifyGateDecision` | merge_lane/reverify_gate_decision.py | The facts one gate decision was made on; `event_data()` is the `merge_reverify_gate` payload |
 | `emit_reverify_gate_decision()` | merge_lane/reverify_gate_decision.py | Writes a decision as a `merge_reverify_gate` event (no-op without a store) |
-| `HistoryLegRunner` | merge_lane/history_leg.py | A `VerifyRunner` that runs only the project's `merge_gate_history_test_command`; `_run_post_merge_verify` selects it by `history_leg_command` (task 7248) |
-| `_check_post_merge_pyright()` | merge_lane/gates.py | Post-merge Decision-3: unscoped package-wide type-check against the advanced main SHA |
+| `HistoryLegRunner` | merge_lane/history_leg.py | A `VerifyRunner` that runs only the project's `merge_gate_history_test_command`; `run_post_merge_verify` selects it by `history_leg_command` (task 7248) |
+| `_check_post_merge_pyright()` | merge_lane/gates.py | Post-merge Decision-3: unscoped package-wide type-check against the advanced main SHA; skipped when a passed merge verify's type gate covers the landing (task 10998) |
+| `PostLandingTypecheck` | merge_lane/typecheck_coverage.py | What a landing did about the post-landing type-check: `ran`, `skipped_tree_verified` or `skipped_vouched`; the done `merge_attempt` row's `post_landing_typecheck` key (task 10998) |
+| `TypecheckCoverage` | merge_lane/typecheck_coverage.py | A passed merge verify's type gate: the commit it was dispatched on and the tree its fail-closed unscoped type gate passed on; travels from the verify to `_finalize_advanced_merge` (task 10998) |
+| `post_landing_typecheck()` | merge_lane/typecheck_coverage.py | The pure decision: no coverage runs the check; the gate's tree skips it as tree verified; a landing below the gated commit whose own tree is the gate's skips it as vouched (task 10998) |
 | `_resolve_second_parent()` | merge_lane/gates.py | Second parent (`sha^2`) of a `--no-ff` merge commit, for equivalence-gate tip resolution |
 | `_commit_is_linear()` | merge_lane/gates.py | True iff a commit has ≤1 parent (task-1928 worktree-HEAD-fallback fail-safe gate) |
 | `_finalize_advanced_merge()` | merge_lane/gates.py | Post-advance success block: runs the equivalence + pyright gates, returns `MergeOutcome` |
@@ -313,21 +329,22 @@ The module imports the verify-pool cluster (`build_merge_verify_spec` / `VerifyR
 
 The Lever-C drift-check runner and its land-hook cadence gate live in
 `orchestrator/src/orchestrator/merge_lane/drift.py` (task γ; moved from `merge_drift.py` by task
-5036), together with the module-level `_build_remote_runners` legacy-pool builder (formerly in the
-worker).
+5036; reshaped around `DriftCheck` by task 11001), and the owed check's persisted record in
+`orchestrator/src/orchestrator/merge_lane/drift_state.py`.
 
 **Correction to the step-3 plan prose:** despite both being off-serial-lane detective controls
-spawned from the same `'done'`-land hook, `_run_drift_check` does **not** call
+spawned from the same `'done'`-land hook, the drift check does **not** call
 `_run_cold_shadow_verify` / `_run_shadow_compare` — drift-check and shadow-compare are
 independent sibling detectives, not caller/callee. Both modules import the verify-pool cluster
 (`build_merge_verify_spec` / `VerifyRunnerPool` / `LocalRunner`, from `orchestrator/verify_runner.py`)
-directly; the worker is imported only under `TYPE_CHECKING`.
+directly. `shadow.py` imports the worker only under `TYPE_CHECKING`; `drift.py` imports no worker
+at all and reaches the lane only through `DriftCheckPorts`.
 
 | Symbol | Location | Description |
 |--------|----------|--------------|
-| `_run_drift_check()` | merge_lane/drift.py | Drift detective: `DriftDetector.check` in a throwaway worktree against a 2-host (local + remote) pool |
-| `_maybe_run_drift_check()` | merge_lane/drift.py | Cadence gate + off-serial-lane spawn, called immediately after `_maybe_schedule_shadow_compare` |
-| `_build_remote_runners()` | merge_lane/drift.py | Builds the remote-only `RemoteRunner` list from operator config (Lever C); moved out of the worker, task 5036 |
+| `DriftCheck.note_landing()` | merge_lane/drift.py | Cadence gate (owes one check every Nth counted landing) and sampler (the next landing resting on a remote host's merge verify whose commit is on main); called after `_maybe_schedule_shadow_compare` and for each landed chain link (task 11001) |
+| `DriftCheck.resume()` | merge_lane/drift.py | Runs the legs a persisted sample still owes, at startup; each leg claims its host's next free slot and runs `DriftDetector.check` (task 11001) |
+| `DriftStateStore` | merge_lane/drift_state.py | Persists `DriftCheckState` (landing count, whether a check is owed, its `DriftSample` and each leg's recorded result), so a restart resumes the same commit (task 11001) |
 
 ### 7.5 merge_lane/liveness.py — startup liveness margin, verify-host alarms, persistent-worktree guards (MQ-refactor task γ)
 
@@ -426,7 +443,7 @@ production or anywhere under `orchestrator/tests`.
 
 The shared pipeline pieces the serial worker used were never worker-specific, and remain:
 `classify_and_merge()` (§7, task κ/1995), `_do_train_merge()` with its `_TrainMergeHost`
-Protocol (the narrow statement of what the train pipeline touches), `_run_post_merge_verify()`,
+Protocol (the narrow statement of what the train pipeline touches), `merge_lane/post_merge_verify.py::run_post_merge_verify` (moved by task 5040, §7.9),
 `_finalize_advanced_merge()`, `_map_advance_failure()`, `_emit_merge_queued()` (now in
 `merge_lane/intake.py`), `_HALT_ADVANCE_RESULTS` and the lane halt state, now `HaltState` in
 `merge_lane/halt.py`, which the worker composes (task 5305).
@@ -455,7 +472,7 @@ API as one-statement delegators.
 |--------|----------|--------------|
 | `enqueue_merge_request()` / `register_and_enqueue_merge_request()` | merge_lane/intake.py | Enqueue a request and emit `merge_queued`; the workflow-path variant first registers the branch in the in-flight registry |
 | `coalesce_or_enqueue_merge_request()` | merge_lane/intake.py | De-dup gate for the `merge_request` MCP chokepoint, decomposed into named steps (registry fast path, C3 submit gate, disk scan, enqueue); façade-exported |
-| `MERGE_LANES` / `normalize_lane()` | merge_lane/intake.py | Lane pick order (high → normal) and lane-name normalization |
+| `MERGE_LANES` / `normalize_lane()` | merge_lane/intake.py | Lane pick order (high → docs → normal; `docs` is queue-assigned, task 10996) and lane-name normalization |
 | `_emit_merge_queued()` / `emit_merge_coalesced()` | merge_lane/intake.py | `merge_queued` / `merge_coalesced` event emitters |
 | `select_train_members()` / `line_ranges_stackable()` | merge_lane/train_selection.py | Select a mutually-stackable train subset, capped at `max_members` (moved from `workflow.py`) |
 | `MergeIntake` | merge_lane/intake_buffers.py | Sole writer of the lane buffers, the redispatch park and the `SuffixConflictTracker` |
@@ -471,6 +488,36 @@ API as one-statement delegators.
 | `AttachAction` / `decide_attach_action()` / `resolve_attach_action()` | merge_lane/tip_relation.py | What a new submission for an already in-flight branch does (COALESCE / RESNAPSHOT / ATTACH_AND_CHAIN / ATTACH_CONTAINMENT) |
 | `C3SubmitAction` / `decide_c3_submit_action()` | merge_lane/tip_relation.py | The SHA-sensitive `merge_request` submit-gate action (COALESCE / REPLACE / REJECT; PRD §4 C3) |
 | `select_recovery_winner()` | merge_lane/tip_relation.py | Pick the descendant-most snapshot tip for recovery dedup |
+
+### 7.9 The verify modules — hosts, post-merge verify, in-flight verify and the dispatcher (merge-lane-quality κ, task 5040)
+
+Task 5040 moved the lane's verify execution out of `merge_lane/worker.py` into nine modules, and
+none imports the worker. The concerns the dispatcher does not own reach it through the ports of
+`dispatch_ports.py`, one concern each, built by the worker as callables that re-read its live
+members.
+
+| Module | Purpose |
+|--------|---------|
+| `merge_lane/host_quarantine.py` | `HostQuarantine`: which remote verify hosts are benched (RunnerUnavailable or verdict divergence), the re-probe that readmits them, and the operator clear. Sole owner of `_runner_unavailable` and `_runner_quarantine` |
+| `merge_lane/main_health_probe.py` | Does a red verify fail the same way on bare main? `classify_main_health_red`, the deferred probe and its `preexisting_main_break` escalation |
+| `merge_lane/retry_verify_env.py` | The narrowed env a failed-only infra-transient retry runs under |
+| `merge_lane/post_merge_verify.py` | `run_post_merge_verify`: run one merge's verify and decide whether it may land |
+| `merge_lane/verify_cross_check.py` | The land-time cross-check of a remote green on the local trust anchor; divergence quarantines the host and escalates |
+| `merge_lane/verify_failure_outcome.py` | Turn a red post-merge verify into the blocked `MergeOutcome` it earns (`red_verify_outcome`, `verify_hit_enospc`) |
+| `merge_lane/inflight_verify.py` | `InflightVerifyRun`: one dispatched item's verify on its held lease, polled for a verdict or one of the three mid-run abandonments (the interrupts live here), then settled |
+| `merge_lane/verify_dispatch.py` | `VerifyDispatcher`: dispatch a merged item onto a free host, launch its in-flight verify, bind every post-merge verify to the lane context, run a parked gate's history leg; owns the verify tuning, attempt counts and the chain-invalidation flag |
+| `merge_lane/dispatch_ports.py` | Request and entry custody `DispatchCustody` and the verify frontier `VerifyFrontier` (toward μ); `ChainPlanning`, `SpeculationPermits`, `DispatchRemerge` and `MainTip` (λ); the INV-3 dead-base ledger `DeadBases`; the merger's held base `MergerAnchor`; `DispatchWorktrees` (ν); `LeaseContention` (ξ); `LaneVerifyContext`, `VerifyRetryBudgets` |
+
+Former worker symbols and their homes:
+
+| Was | Now |
+|-----|-----|
+| `_run_post_merge_verify` | `merge_lane/post_merge_verify.py::run_post_merge_verify` |
+| `_run_inflight_verify` | `merge_lane/verify_dispatch.py::VerifyDispatcher.run_inflight_verify`, running `merge_lane/inflight_verify.py::InflightVerifyRun` |
+| `_dispatch_item` | `merge_lane/verify_dispatch.py::VerifyDispatcher.dispatch` |
+| `_reprobe_quarantined_hosts` | `merge_lane/host_quarantine.py::HostQuarantine._reprobe_quarantined_hosts` |
+| `_classify_main_health_red` | `merge_lane/main_health_probe.py::classify_main_health_red` |
+| `_verify_hit_enospc` | `merge_lane/verify_failure_outcome.py::verify_hit_enospc` |
 
 ---
 

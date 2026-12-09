@@ -24,11 +24,13 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _offline_graphiti import connect_offline
 from graphiti_core import Graphiti
 from graphiti_core.cross_encoder.client import CrossEncoderClient
+from graphiti_core.driver.falkordb_driver import FalkorDriver
 
 import fused_memory.backends.graphiti_client as graphiti_client_module
-from fused_memory.backends.graphiti_client import GraphitiBackend, _MultiTenantFalkorDriver
+from fused_memory.backends.graphiti_client import GraphitiBackend
 
 # ---------------------------------------------------------------------------
 # step-1/2: GraphitiBackend.initialize() hoists shared sub-clients
@@ -50,12 +52,9 @@ class TestInitializeHoistsSharedSubClients:
         cross_encoder_sentinel = MagicMock(spec=CrossEncoderClient)
         mock_reranker_cls = MagicMock(return_value=cross_encoder_sentinel)
 
-        mock_driver_cls = MagicMock()
-        mock_driver_cls.return_value.client.list_graphs = AsyncMock(return_value=[])
-
+        connect_offline(monkeypatch)
         monkeypatch.setattr(graphiti_client_module, 'Graphiti', fake_graphiti)
         monkeypatch.setattr(graphiti_client_module, 'OpenAIRerankerClient', mock_reranker_cls)
-        monkeypatch.setattr(graphiti_client_module, '_MultiTenantFalkorDriver', mock_driver_cls)
         monkeypatch.setattr(graphiti_client_module, 'check_openai_responses_api', lambda: None)
 
         backend = GraphitiBackend(mock_config)
@@ -280,7 +279,7 @@ class TestCloseAccountsForGroupClients:
     ):
         base = MagicMock()
         base.close = AsyncMock()
-        cloned = MagicMock(spec=_MultiTenantFalkorDriver)
+        cloned = MagicMock(spec=FalkorDriver)
         cloned.close = AsyncMock()
         base.clone.return_value = cloned
         backend = make_wired_backend(mock_config, base).backend

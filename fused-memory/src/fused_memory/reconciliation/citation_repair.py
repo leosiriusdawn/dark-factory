@@ -74,7 +74,12 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from fused_memory.models.reconciliation import RunStatus, StageReport
+from fused_memory.models.reconciliation import StageReport
+from fused_memory.recon_state.journal import (
+    CITATION_REPAIRS_KEY,
+    REPAIRABLE_RUN_STATUS_VALUES,
+    flagged_findings_by_id,
+)
 
 # Imported, not re-declared. The one shape GATE for a memory id is
 # ``utils.validation.is_full_uuid`` (task 3132, INV-5), which
@@ -92,15 +97,10 @@ from fused_memory.models.reconciliation import RunStatus, StageReport
 # candidate it extracts back through the gate, so the shape authority stays
 # single-sourced.
 from fused_memory.reconciliation.citation_verifier import is_concrete_memory_id
-from fused_memory.reconciliation.journal import (
-    CITATION_REPAIRS_KEY,
-    REPAIRABLE_RUN_STATUS_VALUES,
-    flagged_findings_by_id,
-)
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['build_citation_repair_record', 'repair_memory_citation']
+__all__ = ['build_citation_repair_record', 'is_citation_of', 'repair_memory_citation']
 
 # The only store this path can corroborate against. ``get_memory_by_id`` is a
 # Mem0/Qdrant point read, so a graphiti id would resolve to None and be
@@ -259,11 +259,11 @@ _ERR_CONCURRENT_MODIFICATION: dict[str, str] = {
 # find THIS repair in the durable blob. The terminal-status allowlist cannot see
 # a writer that lands after this call, because the row already reads terminal.
 # The run owner's trailing rewrite is no longer one — it carries persisted repairs
-# forward (``fused-memory/src/fused_memory/reconciliation/journal.py::ReconciliationJournal.update_run_stage_reports``)
+# forward (``fused-memory/src/fused_memory/recon_state/journal.py::ReconciliationJournal.update_run_stage_reports``)
 # — so this verdict is the backstop for a writer that bypasses that path.
 # Returning ``repaired`` for a repair that was overwritten is the precise "worse
 # than a clean refusal" outcome the allowlist's own comment
-# (``fused-memory/src/fused_memory/reconciliation/journal.py::REPAIRABLE_RUN_STATUSES``)
+# (``fused-memory/src/fused_memory/recon_state/journal.py::REPAIRABLE_RUN_STATUSES``)
 # exists to prevent.
 #
 # DIVISION OF LABOUR with ``_ERR_CONCURRENT_MODIFICATION``: the compare-and-set
@@ -456,7 +456,7 @@ def _repair_is_persisted(
 
     A BACKSTOP, not the guarantee. The run owner's trailing rewrite carries
     persisted repairs forward
-    (``fused-memory/src/fused_memory/reconciliation/journal.py::ReconciliationJournal.update_run_stage_reports``),
+    (``fused-memory/src/fused_memory/recon_state/journal.py::ReconciliationJournal.update_run_stage_reports``),
     so the harness no longer clobbers a repair; this check catches a writer that
     bypasses that path. For such a writer it is a detector only: the sequence
     is write → re-read → compare, so a clobber landing AFTER the re-read still
@@ -480,10 +480,10 @@ def _repair_is_persisted(
         return False
     _stage, _report, finding = located
     cited = finding.get('cited_memories') or []
-    if any(_is_citation_of(entry, memory_id) for entry in cited):
+    if any(is_citation_of(entry, memory_id) for entry in cited):
         return False
     if replacement_memory_id is not None and not any(
-        _is_citation_of(entry, replacement_memory_id) for entry in cited
+        is_citation_of(entry, replacement_memory_id) for entry in cited
     ):
         return False
     records = finding.get(CITATION_REPAIRS_KEY)
@@ -514,7 +514,7 @@ def _verification_error(memory_id: str, role: str, exc: BaseException) -> dict[s
     }
 
 
-def _is_citation_of(entry: Any, memory_id: str) -> bool:
+def is_citation_of(entry: Any, memory_id: str) -> bool:
     """True when ``entry`` is a mem0 citation of ``memory_id``.
 
     Case-insensitive on the id for the same reason
@@ -549,11 +549,6 @@ def _run_still_live_hint(
             'rewritten wholesale from a writer\'s own loaded copy at each stage '
             'end, so a journal-side repair would be silently clobbered.'
         )
-        if status_value == RunStatus.interrupted.value:
-            parts.append(
-                "'interrupted' is a legacy status that the next fused-memory "
-                "startup converts to 'failed'; retry after that."
-            )
     if in_process:
         parts.append(
             f'run {target_run_id} holds at least one IN-PROGRESS stage entry in '
@@ -639,7 +634,7 @@ async def repair_memory_citation(
                 ),
             }
 
-    # Compared case-insensitively for ``_is_citation_of``'s documented reason:
+    # Compared case-insensitively for ``is_citation_of``'s documented reason:
     # neither backend normalises UUID case on read-back, so a case-differing
     # spelling is the SAME citation, and a gate using a stricter comparison than
     # the matcher would have a hole exactly where the matcher does not.
@@ -770,7 +765,7 @@ async def repair_memory_citation(
     stage_name, _report, finding = located
 
     if not any(
-        _is_citation_of(entry, memory_id)
+        is_citation_of(entry, memory_id)
         for entry in finding.get('cited_memories') or []
     ):
         # Also the idempotency verdict: a second identical repair lands here
@@ -891,11 +886,11 @@ async def repair_memory_citation(
     # reported, and complete()'s cached response and the judge's stat
     # verification cannot be invalidated after the fact.
     cited = finding.get('cited_memories') or []
-    kept = [entry for entry in cited if not _is_citation_of(entry, memory_id)]
+    kept = [entry for entry in cited if not is_citation_of(entry, memory_id)]
     removed_count = len(cited) - len(kept)
     deduped = False
     if replacement_memory_id is not None:
-        if any(_is_citation_of(entry, replacement_memory_id) for entry in kept):
+        if any(is_citation_of(entry, replacement_memory_id) for entry in kept):
             # Already cited — appending again would leave the finding claiming
             # the same evidence twice. The repair is still real: the
             # defective entry is gone.

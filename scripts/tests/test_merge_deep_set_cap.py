@@ -45,6 +45,8 @@ from config_reload_script_fakes import (
 )
 from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean, deploy_tmpdir_env
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT = Path(__file__).parent.parent / "merge-deep-set-cap.sh"
 KNOB = "merge_deep.chain_cap"
 CONFIG = "dark-factory-orchestrator.yaml"

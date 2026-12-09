@@ -10,7 +10,7 @@ const { useState: uS_T, useEffect: uE_T, useRef: uR_T, useLayoutEffect: uLE_T, u
 const { computeNeighborhood, focusGroupView, layoutSignature, taskGraphLayout } = window.DF_GRAPH_LAYOUT;
 const { ProjectPrdLanes, PrdContentionLine } = window.DF_PRD_LANES;
 const { projectPrdView, projectPrdContention } = window.DF_PRD_LANES_VIEW;
-const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum } = window.DF_TASK_ROW_CELLS;
+const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, filedCellState, titledDeps } = window.DF_TASK_ROW_CELLS;
 const { rtCell, rtAge, rtProbe, rtProbeSummary } = window.DF_RUNTIME_FMT;
 const { tasksBannerNoticesFor } = window.DF_TASKS_OFFLINE_BANNER;
 const { invariantChipFor, chainChipFor } = window.DF_INVARIANT_CHIP;
@@ -371,7 +371,7 @@ function TaskDetail({ task, allTasks }) {
   if (!task) {
     return <div className="placeholder">Click a task in the graph to see its full description, dependencies, and locks.</div>;
   }
-  const deps = task.deps || [];
+  const deps = titledDeps(task, new Map(allTasks.map(t => [t.id, t])));
   const dependents = allTasks.filter(t => (t.deps || []).some(d => d.id === task.id));
   // Why the runtime cells below are dashed. Three separable cases the operator
   // must not confuse: the orchestrator is unreachable, OUR probe deadline fired
@@ -391,6 +391,7 @@ function TaskDetail({ task, allTasks }) {
               columns; deliberately INDEPENDENT of `agent` below, which is only
               worktree presence and stays truthy after the agent dies. */}
           {(() => { const sb = strandBadgeState(task); return sb && <span className={sb.cls} style={{ marginLeft: sb.marginLeft }} title={sb.title}>{sb.label}</span>; })()}</span>
+        <span className="k">filed</span>{(() => { const fc = filedCellState(task); return <span style={{ fontFamily: 'var(--mono)', fontSize: 11 }} title={fc.title}>{fc.text}</span>; })()}
         {deferralCellState(task) && (
           <React.Fragment>
             <span className="k">hold</span>

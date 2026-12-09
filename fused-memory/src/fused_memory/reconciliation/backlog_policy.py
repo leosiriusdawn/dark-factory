@@ -31,6 +31,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 from urllib.parse import quote
 
@@ -40,7 +41,7 @@ from shared.safe_io import atomic_write_text
 from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.event_buffer import EventBuffer
+    from fused_memory.recon_state.event_buffer import EventBuffer
 
 # The escalation package is a declared workspace dependency, but keep the
 # import guarded exactly as targeted.py / ticket_janitor.py do so a minimal
@@ -327,6 +328,18 @@ class BacklogPolicy:
         state = self._state.get(project_id)
         return state.project_root if state else None
 
+    def known_project_roots(self) -> Mapping[str, str]:
+        """Every project whose root is known, seeded or observed, as a read-only snapshot.
+
+        The accessor the cancel-children gate enumerates cross-project dependents through
+        (plans/cancel-with-children-prd.md §4.3); its only other accessor is project_root_for.
+        """
+        return MappingProxyType({
+            project_id: state.project_root
+            for project_id, state in self._state.items()
+            if state.project_root
+        })
+
     def _queue_pressure(self) -> int:
         """Global (un-sharded) queue depth + retries in flight."""
         if self._event_queue is None:
@@ -486,6 +499,7 @@ class BacklogPolicy:
                         f'(unhalt_reconciliation / auto-unhalt-after-cooldown).'
                     ),
                     resolved_by='fused-memory-judge-unhalt',
+                    resolution_class='benign',
                 )
                 # resolve() returns None when the id cannot be located (its
                 # `id` key disagrees with the filename, or the `or path.stem`

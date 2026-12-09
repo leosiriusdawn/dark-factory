@@ -25,7 +25,7 @@ The split exists because on any healthy branch `merge-base(main, HEAD)` is
 main's tip and no redux asset is modified, so a base-relative rule is
 VACUOUSLY green against the real repo.  A genuine RED for this guard can only
 be constructed, never observed here — the same shape `test_jsx_source_helpers.py`
-uses to pin `_dashboard_helpers` against synthetic sources.
+uses to pin `_jsx_source_helpers` against synthetic sources.
 """
 
 from __future__ import annotations
@@ -43,6 +43,8 @@ from _cache_buster_helpers import (
     resolve_redux_base_state,
     sole_cache_buster_version,
 )
+
+pytestmark = pytest.mark.medium
 
 _CHARTS = 'dashboard/src/dashboard/static/redux/charts.jsx'
 

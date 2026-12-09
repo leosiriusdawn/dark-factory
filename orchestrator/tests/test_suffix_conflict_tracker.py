@@ -25,11 +25,13 @@ from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
 
 import orchestrator.suffix_graph as suffix_graph
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, _run
+from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.types import MergeBounceRegistry, QueuedBranch
 from orchestrator.merge_lane.worker import (
@@ -46,26 +48,24 @@ from orchestrator.suffix_graph import (
     SuffixConflictTracker,
 )
 
+pytestmark = pytest.mark.medium
+
 # ── fixtures (mirrors test_merge_queue_conflict_graph.py) ──────────────────────
 
 
-async def _setup_repo(repo: Path) -> None:
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    (repo / 'shared.txt').write_text('line1\nline2\nline3\n')
-    (repo / 'disjoint.txt').write_text('aaa\nbbb\nccc\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
+_REPO_SEED = RepoSeed(
+    files=(
+        ('README.md', '# Test\n'),
+        ('shared.txt', 'line1\nline2\nline3\n'),
+        ('disjoint.txt', 'aaa\nbbb\nccc\n'),
+    ),
+    message='Initial commit',
+)
 
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo', _REPO_SEED)
 
 
 @pytest.fixture
@@ -109,6 +109,13 @@ def _make_req(
     )
 
 
+
+def _lane_buffers(normal=()):
+    """One deque per lane, as MergeIntake holds them, with *normal* queued."""
+    buffers = {lane: collections.deque() for lane in MERGE_LANES}
+    buffers['normal'].extend(normal)
+    return buffers
+
 def _make_tracker(
     git_ops: GitOps,
     *,
@@ -116,6 +123,7 @@ def _make_tracker(
     frozen_requests=None,
     frozen_prefix_tip=None,
     retire_item=None,
+    is_reserved=None,
 ) -> SuffixConflictTracker:
     """Build a bare SuffixConflictTracker with trivial default callables.
 
@@ -128,9 +136,7 @@ def _make_tracker(
     caller's live GitOps object).
     """
     if lane_buffers is None:
-        def _default_lane_buffers():
-            return {'high': collections.deque(), 'normal': collections.deque()}
-        lane_buffers = _default_lane_buffers
+        lane_buffers = _lane_buffers
     if frozen_requests is None:
         def _default_frozen_requests():
             return ()
@@ -143,12 +149,17 @@ def _make_tracker(
         def _default_retire_item(rid):
             return None
         retire_item = _default_retire_item
+    if is_reserved is None:
+        def _default_is_reserved(rid):
+            return False
+        is_reserved = _default_is_reserved
     return SuffixConflictTracker(
         git_ops=lambda: git_ops,
         lane_buffers=lane_buffers,
         frozen_requests=frozen_requests,
         frozen_prefix_tip=frozen_prefix_tip,
         retire_item=retire_item,
+        is_reserved=is_reserved,
     )
 
 
@@ -281,10 +292,7 @@ class TestTrackerRecomputeWithoutWorker:
         req_a = _make_req('task-a', 'branch-a', config, git_repo)
         req_b = _make_req('task-b', 'branch-b', config, git_repo)
         req_c = _make_req('task-c', 'branch-c', config, git_repo)
-        buffers = {
-            'high': collections.deque(),
-            'normal': collections.deque([req_a, req_b, req_c]),
-        }
+        buffers = _lane_buffers([req_a, req_b, req_c])
         tracker = _make_tracker(git_ops, lane_buffers=lambda: buffers)
 
         await tracker.recompute()
@@ -310,7 +318,7 @@ class TestTrackerRecomputeWithoutWorker:
         unchanged suffix short-circuits (same graph object returned)."""
         await _create_branch_editing(git_repo, 'task/branch-deb', 'README.md', 'debounce\n')
         req = _make_req('task-deb', 'branch-deb', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers([req])
         tracker = _make_tracker(git_ops, lane_buffers=lambda: buffers)
 
         await tracker.recompute()
@@ -328,7 +336,7 @@ class TestTrackerRecomputeWithoutWorker:
 
     async def test_recompute_empty_suffix_yields_sentinel(self, git_ops, config, git_repo):
         """Empty suffix -> graph is the EMPTY_SUFFIX_CONFLICT_GRAPH sentinel."""
-        buffers = {'high': collections.deque(), 'normal': collections.deque()}
+        buffers = _lane_buffers()
         tracker = _make_tracker(git_ops, lane_buffers=lambda: buffers)
 
         await tracker.recompute()
@@ -341,7 +349,7 @@ class TestTrackerRecomputeWithoutWorker:
         """get_main_sha() raising -> recompute() returns without raising and
         leaves the graph untouched."""
         req = _make_req('task-fo', 'branch-that-does-not-exist', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers([req])
         tracker = _make_tracker(git_ops, lane_buffers=lambda: buffers)
         original_graph = tracker.graph
 
@@ -408,7 +416,7 @@ class TestTrackerBounceWithoutWorker:
         """Clean rebase -> item stays in the lane buffer, req.result is left
         untouched, and the debounce signature is invalidated (set to None)."""
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers([req])
         main_sha = 'deadbeef0000'
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
@@ -446,7 +454,7 @@ class TestTrackerBounceWithoutWorker:
         """Real rebase conflict -> item removed from the lane buffer and
         req.result resolved 'blocked' with NEEDS_REBASE_REASON_PREFIX."""
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers([req])
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
             frozen_prefix_tip=lambda s: 'FROZENTIP',
@@ -481,7 +489,7 @@ class TestTrackerBounceWithoutWorker:
     async def test_cap_exceeded_escalates_without_rebase(self, git_ops, config, git_repo):
         """Bounce cap already exceeded -> escalate WITHOUT calling rebase_onto_main."""
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers([req])
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
             frozen_prefix_tip=lambda s: 'FROZENTIP',
@@ -522,7 +530,7 @@ class TestTrackerBounceWithoutWorker:
         """With signature set, bounce must reuse signature[1] as main_sha and
         must NOT call get_main_sha() (TOCTOU protection)."""
         req = _make_req('591', '591', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers([req])
         main_sha = 'deadbeef0000'
         seen_main_shas: list[str] = []
 
@@ -555,7 +563,7 @@ class TestTrackerBounceWithoutWorker:
         """A GroupMergeRequest in conflicts_with_main must NOT be bounced —
         trains keep their existing TRAIN_REBASE_CONFLICT path."""
         grp_req = _make_group_req(config, git_repo, branch='tip-task')
-        buffers = {'high': collections.deque(), 'normal': collections.deque([grp_req])}
+        buffers = _lane_buffers([grp_req])
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
             frozen_prefix_tip=lambda s: 'FROZENTIP',
@@ -578,6 +586,40 @@ class TestTrackerBounceWithoutWorker:
             'GroupMergeRequest future was resolved — trains must NOT be '
             'escalated by bounce_conflicting_suffix_items().'
         )
+
+    async def test_reserved_request_is_neither_rebased_nor_escalated(
+        self, git_ops, config, git_repo,
+    ):
+        """A deep chain's reserved link is under a tip verify (task 7720): the
+        bounce leaves it alone, while an unreserved conflicting peer is still
+        bounced."""
+        reserved = _make_req('591', '591', config, git_repo)
+        reserved.worktree = git_repo / 'reserved-wt'
+        peer = _make_req('592', '592', config, git_repo)
+        buffers = _lane_buffers([reserved, peer])
+        tracker = _make_tracker(
+            git_ops, lane_buffers=lambda: buffers,
+            frozen_prefix_tip=lambda s: 'FROZENTIP',
+            is_reserved=lambda rid: rid == reserved.request_id,
+        )
+        tracker.graph = SuffixConflictGraph(
+            nodes=(reserved.request_id, peer.request_id),
+            textual_edges=frozenset(),
+            footprint_edges=frozenset(),
+            conflicts_with_main=frozenset({reserved.request_id, peer.request_id}),
+        )
+        tracker.signature = ((reserved.request_id, peer.request_id), 'deadbeef0000')
+        git_ops.rebase_onto_main = AsyncMock(return_value=False)
+
+        await tracker.bounce_conflicting_suffix_items()
+
+        rebased = [call.args[0] for call in git_ops.rebase_onto_main.await_args_list]
+        assert rebased == [peer.worktree]
+        assert list(buffers['normal']) == [reserved]
+        assert not reserved.result.done()
+        assert tracker.bounce_registry.count('591') == 0
+        assert peer.result.done()
+        assert peer.result.result().status == 'blocked'
 
     async def test_empty_conflicts_with_main_is_a_noop(self, git_ops, config, git_repo):
         """Empty conflicts_with_main -> return immediately; signature untouched."""
@@ -696,7 +738,7 @@ class TestBounceRecordsItsConflict:
         )
         frozen_req = _make_req('frozen-task', 'frozen', config, git_repo)
         suffix_req = _make_req('suffix-task', 'suffix', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([suffix_req])}
+        buffers = _lane_buffers([suffix_req])
         tracker = _make_tracker(
             git_ops, lane_buffers=lambda: buffers,
             frozen_requests=lambda: (frozen_req,),
@@ -730,7 +772,7 @@ class TestBounceRecordsItsConflict:
         req_a = _make_req('frozen-a', 'frozen-a', config, git_repo)
         req_b = _make_req('frozen-b', 'frozen-b', config, git_repo)
         suffix_req = _make_req('suffix-task', 'suffix', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([suffix_req])}
+        buffers = _lane_buffers([suffix_req])
         before, after = {
             'grows_from_empty': ({'requests': (), 'tip': None},
                                  {'requests': (req_b,), 'tip': frozen_sha}),
@@ -765,7 +807,7 @@ class TestBounceRecordsItsConflict:
             git_repo, 'task/suffix', 'shared.txt', 'SUFFIX\nline2\nline3\n',
         )
         req = _make_req('suffix-task', 'suffix', config, git_repo)
-        buffers = {'high': collections.deque(), 'normal': collections.deque([req])}
+        buffers = _lane_buffers([req])
         tracker = _make_tracker(git_ops, lane_buffers=lambda: buffers)
         git_ops.merge_tree_conflicts = AsyncMock(side_effect=RuntimeError('probe failed'))
         git_ops.rebase_onto_main = AsyncMock(return_value=False)

@@ -6,8 +6,9 @@ Background
 ----------
 Graphiti node f02a32ea-0efd-4865-94b4-97a412d8ffda (name 'orchestrator',
 group_id='reify') has been observed present in three separate FalkorDB
-graphs: 'reify', 'dark_factory', and 'know_live'. ``GraphitiBackend._driver_for``
-/ ``_graph_for`` (fused_memory/backends/graphiti_client.py) use ``group_id``
+graphs: 'reify', 'dark_factory', and 'know_live'.
+``fused_memory/backends/graphiti_client.py::GraphitiBackend._driver_for`` and
+``fused_memory/backends/graph_access.py::FalkorGraphAccess.graph`` use ``group_id``
 VERBATIM as the FalkorDB graph name, with NO canonicalization applied. By
 contrast, ``resolve_project_id`` (fused_memory/models/scope.py) -- which
 lowercases a project root's basename and maps hyphens to underscores -- IS
@@ -41,15 +42,19 @@ Usage
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from shared.cli_boundary import LoudArgumentParser, run_cli
 
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.utils.validation import is_path_shaped_name
+
+if TYPE_CHECKING:
+    from fused_memory.backends.graphiti_client import GraphitiBackend
 
 # ---------------------------------------------------------------------------
 # Module-level constants
@@ -103,7 +108,7 @@ def detect_collision_groups(graph_names: list[str]) -> dict:
 # ---------------------------------------------------------------------------
 
 async def probe_node_across_graphs(
-    graphiti: Any,
+    graphiti: GraphitiBackend,
     uuid: str,
     graph_names: list[str],
     errors: list[dict] | None = None,
@@ -121,11 +126,12 @@ async def probe_node_across_graphs(
     """
     entries: list[dict] = []
     for name in graph_names:
-        graph = graphiti._graph_for(name)
+        graph = graphiti.graph_access.graph(name)
         try:
             result = await graph.ro_query(
                 'MATCH (n {uuid: $uuid}) RETURN n.uuid, n.name, n.group_id',
                 {'uuid': uuid},
+                op='probe_node_across_graphs',
             )
         except Exception as e:
             logger.warning(
@@ -232,15 +238,15 @@ def build_investigation_report(
 # Orchestration
 # ---------------------------------------------------------------------------
 
-async def run(args: Any, memory_service: Any) -> dict:
+async def run(args: Any, graphiti: GraphitiBackend) -> dict:
     """Enumerate GRAPH.LIST, detect collisions, probe the target uuid, and
-    build the investigation report. Strictly read-only: never issues a
-    mutating graph query, memory delete, or edge update."""
-    graphs = await memory_service.graphiti.list_graphs()
+    build the investigation report. Strictly read-only: it holds only the
+    graph backend, and issues no mutating graph query."""
+    graphs = await graphiti.list_graphs()
     collision_result = detect_collision_groups(graphs)
     uuid = getattr(args, 'uuid', None) or TARGET_NODE_UUID
     errors: list[dict] = []
-    presence = await probe_node_across_graphs(memory_service.graphiti, uuid, graphs, errors=errors)
+    presence = await probe_node_across_graphs(graphiti, uuid, graphs, errors=errors)
     verdict = classify_config_routing(collision_result, presence)
     return build_investigation_report(uuid, graphs, presence, collision_result, verdict, errors=errors)
 
@@ -250,7 +256,7 @@ async def run(args: Any, memory_service: Any) -> dict:
 # ---------------------------------------------------------------------------
 
 def main() -> int:
-    """Parse CLI args, build a live MemoryService, and run the investigation."""
+    """Parse CLI args, open the live stores read-only, and run the investigation."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(name)s %(levelname)s %(message)s',
@@ -272,18 +278,19 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.config:
-        import os  # noqa: PLC0415
+        import os
         os.environ['CONFIG_PATH'] = str(args.config)
 
     async def _run_live() -> int:
-        from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-        from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig
+        from fused_memory.maintenance._utils import ServiceOpen, maintenance_stores
 
         config = FusedMemoryConfig()
-        memory = MemoryService(config)
-        try:
+        async with contextlib.AsyncExitStack() as stack:
             try:
-                await memory.initialize()
+                stores = await stack.enter_async_context(
+                    maintenance_stores(config=config, open_as=ServiceOpen.READS),
+                )
             except OSError as exc:
                 # Only the store open is converted; see
                 # shared/src/shared/cli_boundary.py::run_cli.
@@ -292,10 +299,7 @@ def main() -> int:
                     type(exc).__name__, exc,
                 )
                 return EXIT_RUN_FAILED
-            report = await run(args, memory)
-        finally:
-            if hasattr(memory, 'close'):
-                await memory.close()
+            report = await run(args, stores.graphiti)
         print(json.dumps(report, indent=2, default=str))
         return 0
 

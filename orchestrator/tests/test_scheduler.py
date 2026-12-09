@@ -3,15 +3,21 @@
 
 import asyncio
 import dataclasses
+import json
 import logging
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from _orch_helpers import HermeticMcpSession
+from _paging_statuses_session import PagingStatusesSession, numbered_statuses
 from _recording_event_store import _RecordingEventStore
+from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
+from shared.mcp_envelope import resolver_failed
+from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
 from shared.task_metadata_wire import coerce_task_metadata
 
 from orchestrator.already_landed_tick_view import AlreadyLandedTickView
@@ -21,16 +27,16 @@ from orchestrator.config import (
     FairnessConfig,
     ModuleConfig,
     OrchestratorConfig,
+    apply_reload,
 )
 from orchestrator.evals.runner import _StubMcpSession
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.lock_table import ModuleLockTable
+from orchestrator.module_charter import derive_modules
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
-    PausePolicy,
-    policy_for,
 )
 from orchestrator.scheduler import (
     BlastRadiusResult,
@@ -1401,7 +1407,7 @@ class TestGetModulesWriteThroughCache:
         }
         result = scheduler._get_modules(task)
         assert result != ['task-50']
-        assert scheduler._module_cache['50'] == result
+        assert list(scheduler._module_cache['50'].modules) == result
 
     def test_cache_parity_across_metadata_update(self, scheduler: Scheduler):
         """Derive v1 -> cache matches; evict (mirrors the terminal/redispatch
@@ -1410,7 +1416,7 @@ class TestGetModulesWriteThroughCache:
         """
         task_v1 = {'id': '51', 'metadata': {'files': ['backend/app.py']}}
         result_v1 = scheduler._get_modules(task_v1)
-        assert scheduler._module_cache['51'] == result_v1
+        assert list(scheduler._module_cache['51'].modules) == result_v1
 
         # Mirror the terminal/redispatch eviction sweep (.pop(), not an assignment).
         scheduler._module_cache.pop('51', None)
@@ -1421,7 +1427,7 @@ class TestGetModulesWriteThroughCache:
             f'Expected the re-derive to reflect the updated metadata, got the '
             f'same modules {result_v2} for both v1 and v2 files'
         )
-        assert scheduler._module_cache['51'] == result_v2, (
+        assert list(scheduler._module_cache['51'].modules) == result_v2, (
             'Cache must track the fresh derive, not the stale v1 value'
         )
 
@@ -1442,63 +1448,167 @@ class TestGetModulesWriteThroughCache:
         assert '53' not in scheduler._module_cache
 
 
-class TestSeedModules:
-    """Scheduler.seed_modules is the harness's public entry point for
-    deriving-and-caching modules from freshly-tagged files (task 2122
-    step-7/8) — it must route through derive_modules + the single
-    _write_module_cache seam, matching the harness's pre-migration
-    ``if derived:`` skip-when-empty guard.
+class TestLockKeysFollowDeclaredFiles:
+    """A lock-free pending task's lock keys follow its row's metadata.files:
+    a write that lands after the first derivation is honoured on the next
+    tick, exactly as a restart would honour it, while a task holding locks
+    keeps the keys the lock table holds for it.
     """
 
     @pytest.fixture
     def scheduler(self) -> Scheduler:
-        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        scheduler = Scheduler(config)
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
         scheduler.finish_startup()
         return scheduler
 
-    def test_seed_modules_caches_derived_modules_for_real_files(
+    @staticmethod
+    def _row(task_id: str, files: list[str]) -> dict:
+        return {
+            'id': task_id,
+            'title': f'Task {task_id}',
+            'status': 'pending',
+            'dependencies': [],
+            'metadata': {'files': files},
+        }
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_lock_free_task_next_tick_acquires_keys_of_rewritten_files(
         self, scheduler: Scheduler
     ):
-        """A real file-level charter derives and caches at the configured depth."""
-        result = scheduler.seed_modules('60', ['src/config/schema.py'])
-        assert result == ['src/config']
-        assert scheduler._module_cache['60'] == ['src/config']
+        row = self._row('70', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assert scheduler.lock_table.try_acquire('holder', ['backend'])
 
-    def test_seed_modules_all_directory_returns_empty_and_is_not_cached(
-        self, scheduler: Scheduler
-    ):
-        """An all-directory charter derives to [] and must NOT enter the
-        cache (parity with the harness's pre-migration ``if derived:`` guard).
-        """
-        result = scheduler.seed_modules('61', ['crates/reify-eval/src'])
-        assert result == []
-        assert '61' not in scheduler._module_cache
+        assert await scheduler.acquire_next() is None
 
-    def test_seed_modules_routes_through_write_module_cache_seam(
-        self, scheduler: Scheduler
-    ):
-        """The write must go through the single seam: called for the
-        real-file case, NOT called for the all-directory case.
-        """
-        calls: list[tuple[str, list[str]]] = []
-        original_write = scheduler._write_module_cache
+        row['metadata'] = {'files': ['frontend/app.tsx']}
+        assignment = await scheduler.acquire_next()
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
-            calls.append((task_id, modules))
-            return original_write(task_id, modules)
-
-        scheduler._write_module_cache = spy  # type: ignore[method-assign]
-
-        scheduler.seed_modules('62', ['src/config/schema.py'])
-        assert calls == [('62', ['src/config'])]
-
-        calls.clear()
-        scheduler.seed_modules('63', ['crates/reify-eval/src'])
-        assert calls == [], (
-            f'Expected _write_module_cache NOT called for an all-directory '
-            f'charter; got {calls}'
+        expected = derive_modules(
+            ['frontend/app.tsx'], scheduler.config.lock_depth, task_id='70'
         )
+        assert assignment is not None and assignment.task_id == '70'
+        assert assignment.modules == expected
+        assert scheduler.lock_table.held_modules('70') == frozenset(expected)
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_rewrite_to_files_deriving_no_key_takes_the_task_id_fallback(
+        self, scheduler: Scheduler
+    ):
+        row = self._row('71', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assert scheduler.lock_table.try_acquire('holder', ['backend'])
+
+        assert await scheduler.acquire_next() is None
+
+        row['metadata'] = {'files': []}
+        assignment = await scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == '71'
+        assert assignment.modules == ['task-71']
+
+    @pytest.mark.asyncio
+    async def test_lock_holding_task_keeps_cached_keys_after_its_files_change(self):
+        wall = [datetime(2026, 8, 1, tzinfo=UTC)]
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1, backfill_min_samples=1),
+            wall_time_source=lambda: wall[0],
+        )
+        scheduler.finish_startup()
+        earlier_row = self._row('h', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[earlier_row])
+        earlier = await scheduler.acquire_next()
+        assert earlier is not None and earlier.task_id == 'h'
+        wall[0] += timedelta(seconds=100)
+        scheduler.release('h')
+        earlier_row['status'] = 'done'
+
+        row = self._row('72', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[earlier_row, row])
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == '72'
+
+        row['metadata'] = {'files': ['frontend/app.tsx']}
+
+        assert scheduler.predicted_hold(row) == pytest.approx(100.0)
+
+    _NEEDED_FILE = 'crates/b/src/mod.rs'
+
+    @staticmethod
+    def _scheduler_on_clock(clock: list[float]) -> Scheduler:
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1),
+            event_store=_RecordingEventStore(),
+            time_source=lambda: clock[0],
+        )
+        scheduler.finish_startup()
+        return scheduler
+
+    async def _requeue_onto_a_held_file(
+        self, scheduler: Scheduler, row: dict, clock: list[float]
+    ) -> None:
+        """Dispatch *row*'s task, then requeue it by widening onto a file 'other' holds."""
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == row['id']
+
+        needed_key = normalize_lock(self._NEEDED_FILE, scheduler.config.lock_depth)
+        assert scheduler.lock_table.try_acquire('other', [needed_key])
+        scheduler.get_task = AsyncMock(return_value=row)
+        scheduler.set_task_status = AsyncMock(return_value=None)
+
+        result = await scheduler.handle_blast_radius_expansion(
+            row['id'],
+            current=assignment.modules,
+            needed=[self._NEEDED_FILE],
+            persist_files=[self._NEEDED_FILE],
+        )
+        assert result.applied is False
+        clock[0] += scheduler.config.requeue_cooldown_secs + 1.0
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_requeued_task_with_persisted_files_follows_a_later_files_rewrite(
+        self,
+    ):
+        clock = [1000.0]
+        scheduler = self._scheduler_on_clock(clock)
+        row = self._row('936', ['crates/a/src/lib.rs'])
+
+        async def record_metadata(task_id: str, metadata: dict) -> bool:
+            row['metadata'] = dict(metadata)
+            return True
+
+        scheduler.update_task = AsyncMock(side_effect=record_metadata)
+        await self._requeue_onto_a_held_file(scheduler, row, clock)
+        assert row['metadata']['files'] == [self._NEEDED_FILE]
+
+        row['metadata'] = {'files': ['crates/c/src/new.rs']}
+        assignment = await scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == '936'
+        assert assignment.modules == derive_modules(
+            ['crates/c/src/new.rs'], scheduler.config.lock_depth, task_id='936'
+        )
+        assert scheduler.lock_table.is_held('other')
+
+    @pytest.mark.asyncio
+    async def test_widened_keys_survive_a_failed_persist(self):
+        clock = [1000.0]
+        scheduler = self._scheduler_on_clock(clock)
+        row = self._row('936', ['crates/a/src/lib.rs'])
+        scheduler.update_task = AsyncMock(return_value=False)
+        await self._requeue_onto_a_held_file(scheduler, row, clock)
+        assert row['metadata'] == {'files': ['crates/a/src/lib.rs']}
+
+        scheduler.release('other')
+        assignment = await scheduler.acquire_next()
+
+        depth = scheduler.config.lock_depth
+        assert assignment is not None and assignment.task_id == '936'
+        assert assignment.modules == sorted({normalize_lock(self._NEEDED_FILE, depth)})
 
 
 class TestUpdateTaskMetadataSerialization:
@@ -2175,7 +2285,8 @@ class TestRequeueCooldown:
     async def test_requeue_cooldown_expires(self, monkeypatch, task_response):
         """After cooldown expires, task should be acquirable again."""
         config = OrchestratorConfig(max_per_module=1, requeue_cooldown_secs=30.0)
-        scheduler = Scheduler(config)
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(config, time_source=lambda: clock['t'])
         scheduler.finish_startup()
 
         mock = AsyncMock(return_value=task_response)
@@ -2187,11 +2298,7 @@ class TestRequeueCooldown:
 
         scheduler.release('99', requeued=True)
 
-        # Fast-forward time past cooldown
-        import time
-        original_monotonic = time.monotonic
-        offset = 31.0  # past the 30s cooldown
-        monkeypatch.setattr(time, 'monotonic', lambda: original_monotonic() + offset)
+        clock['t'] += 31.0  # past the 30s cooldown
 
         a2 = await scheduler.acquire_next()
         assert a2 is not None and a2.task_id == '99'
@@ -2511,7 +2618,7 @@ class TestDispatchCooldownGate:
 
         # Prime both dicts as if task '42' has been scheduled before
         scheduler._skip_count['42'] = 5
-        scheduler._module_cache['42'] = ['somemod']
+        scheduler._write_module_cache('42', ['somemod'], source_files=None)
 
         monkeypatch.setattr(
             'orchestrator.scheduler.mcp_call', AsyncMock(return_value=task_response)
@@ -2829,62 +2936,6 @@ class TestDispatchCooldownGate:
             'Dict reopen_reason with "steward" key must not arm the cooldown gate'
         )
 
-    @pytest.mark.asyncio
-    async def test_signal_evaluated_once_per_dispatch_with_primed_cooldown(
-        self, monkeypatch
-    ):
-        """_dispatch_cooldown_signal is called at most once per task per acquire_next.
-
-        Scenario: ``_last_dispatch_at`` is primed (simulating a prior signal-bearing
-        dispatch whose signal has since cleared).  The candidate task carries no
-        cooldown markers so ``_dispatch_cooldown_signal`` returns ``None`` and the
-        gate is open.  The signal helper must be called exactly once (during the
-        filter loop) and its result reused at the arm site rather than re-evaluated.
-
-        Pre-fix this counter is 2:
-        - once inside ``_dispatch_cooldown_active`` (filter path, because
-          ``_last_dispatch_at`` is set and elapsed < cooldown window), and
-        - once at the arm site (``if self._dispatch_cooldown_signal(task) is not None``).
-
-        Post-fix the counter is 1 (filter only; arm site reads the cached value from
-        ``candidate_signals``).
-        """
-        task = self._pending_task_with({'files': ['backend']})
-        task_response = self._make_task_response(task)
-
-        config = OrchestratorConfig(max_per_module=1, dispatch_cooldown_secs=1800.0)
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
-
-        mock = AsyncMock(return_value=task_response)
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-
-        # Prime _last_dispatch_at to simulate a prior signal-bearing dispatch whose
-        # signal has since cleared (e.g. recon_reset_count was removed from metadata).
-        scheduler._last_dispatch_at['99'] = time.monotonic()
-
-        # Wrap the signal helper with a call counter.  Instance-attribute assignment
-        # shadows the bound class method for this scheduler instance only; no module-
-        # level patching needed since the instance is local to this test.
-        counts = [0]
-        real_signal = scheduler._dispatch_cooldown_signal  # bound method
-
-        def counting_signal(task):
-            counts[0] += 1
-            return real_signal(task)
-
-        scheduler._dispatch_cooldown_signal = counting_signal
-
-        # Dispatch must succeed: gate is open (no signal → cooldown inactive).
-        result = await scheduler.acquire_next()
-        assert result is not None and result.task_id == '99', (
-            'Dispatch must succeed when cooldown window is primed but signal has cleared'
-        )
-        assert counts[0] == 1, (
-            f'_dispatch_cooldown_signal must be called exactly once per dispatch '
-            f'(got {counts[0]}); pre-fix it is called twice (filter + arm)'
-        )
-
 
 class TestFairness:
     """Scheduler anti-starvation (Mode-2 cross-module race) fairness.
@@ -2948,6 +2999,15 @@ class TestFairness:
         """OrchestratorConfig tuned for quick fairness testing."""
         config = OrchestratorConfig(max_per_module=1, lock_depth=2)
         config.fairness.skip_threshold = 3
+        return config
+
+    @pytest.fixture
+    def per_tier_config(self) -> OrchestratorConfig:
+        """OrchestratorConfig with per-tier thresholds; high parks on its first skip."""
+        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
+        config.fairness.skip_threshold = {
+            'critical': 0, 'high': 1, 'medium': 2, 'low': 4, 'polish': 9999,
+        }
         return config
 
     @staticmethod
@@ -3103,15 +3163,13 @@ class TestFairness:
     # ---- skip-threshold / unconditional park tests ----
 
     @pytest.mark.asyncio
-    async def test_parks_install_unconditionally_without_v2_flag(self):
-        """Parks install after the per-tier threshold with default config.
+    async def test_parks_install_unconditionally_without_v2_flag(self, per_tier_config):
+        """Parks install after the per-tier threshold with no flag set.
 
-        Regression guard: no flag is needed.  Default high-tier threshold=1,
+        Regression guard: no flag is needed.  High-tier threshold=1,
         so one skip is enough.
         """
-        # Default config — no flag assignment needed.
-        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        scheduler = Scheduler(config)
+        scheduler = Scheduler(per_tier_config)
         scheduler.finish_startup()
 
         # Seed compiler/src so A (high priority) is forced to skip.
@@ -3130,16 +3188,14 @@ class TestFairness:
         assert scheduler.lock_table.has_parks('A')
 
     @pytest.mark.asyncio
-    async def test_eager_park_full_module_set(self):
+    async def test_eager_park_full_module_set(self, per_tier_config):
         """Parks install on ALL of A's modules at once (eager, full coverage).
 
         Even modules not currently held by another task are covered — this
         prevents racing lower-priority tasks from grabbing a free module
         while A waits for a blocked one.
         """
-        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        # Per-tier defaults: high -> threshold=1.
-        scheduler = Scheduler(config)
+        scheduler = Scheduler(per_tier_config)
         scheduler.finish_startup()
 
         # B holds compiler/src; C holds eval/src; tools/src is FREE.
@@ -3167,7 +3223,7 @@ class TestFairness:
         assert not scheduler.lock_table.try_acquire('D', ['tools/src'])
 
     @pytest.mark.asyncio
-    async def test_cross_tier_preemption(self):
+    async def test_cross_tier_preemption(self, per_tier_config):
         """A high-tier skip-bump SHADOWS (not destroys) an overlapping low-tier park.
 
         Setup: low-priority L is already parked on m1+m2 with skip_count=3.
@@ -3179,7 +3235,7 @@ class TestFairness:
         (L shadowed on m1).  ZERO reservation_evicted events — the old destructive
         eviction is no longer emitted on preemption.
         """
-        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
+        config = per_tier_config
         event_store = _RecordingEventStore()
         scheduler = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
         scheduler.finish_startup()
@@ -4627,51 +4683,6 @@ class TestScoreFunction:
         assert huge < TIER_BASE['medium']
 
 
-class TestAgeAnchor:
-    """Age anchor resets on cancellation → pending resurrection."""
-
-    def test_cancelled_resurrection_no_age_jump(self):
-        """A previously-cancelled task re-pended scores no higher than brand-new medium."""
-        filed, reopened = '2026-10-01T00:00:00+00:00', '2026-10-05T00:00:00+00:00'
-
-        def stamped(task_id: str, status: str, pending_since: str) -> dict:
-            task = _pending_task(task_id, status=status)
-            task['metadata']['pending_since'] = pending_since
-            return task
-
-        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
-        scheduler.finish_startup()
-        # Tick 1: task 1 and task 100 are pending.
-        scheduler._update_age_anchors(
-            [stamped('1', 'pending', filed), stamped('100', 'pending', filed)], max_id=100,
-        )
-        age_100_t1 = scheduler._compute_age('100', max_id=100)
-        # Tick 2: task 1 is cancelled; its stamp is unchanged.
-        scheduler._update_age_anchors(
-            [stamped('1', 'cancelled', filed), stamped('100', 'pending', filed)], max_id=100,
-        )
-        # Tick 3: task 1 is reinstated, which D3 marks with a new stamp.
-        tasks_tick3 = [stamped('1', 'pending', reopened), stamped('100', 'pending', filed)]
-        scheduler._update_age_anchors(tasks_tick3, max_id=100)
-        age_1 = scheduler._compute_age('1', max_id=100)
-        age_100 = scheduler._compute_age('100', max_id=100)
-        # Resurrected 1 must not leapfrog brand-new 100.
-        assert age_1 <= age_100
-        # Brand-new-pending baseline is 0.
-        assert age_100_t1 == 0
-        assert age_100 == 0
-        assert age_1 == 0
-
-    def test_old_pending_accumulates_age(self):
-        """Continuously-pending old tasks accumulate age from their creation id."""
-        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
-        scheduler.finish_startup()
-        # First-ever tick sees task 5 as pending — anchor to task_id.
-        scheduler._update_age_anchors([_pending_task('5')], max_id=100)
-        age = scheduler._compute_age('5', max_id=100)
-        assert age == 95
-
-
 class TestPerTierSkipThreshold:
     """Fix 2: skip_threshold dict unlocks per-tier parking behaviour."""
 
@@ -5537,7 +5548,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         assert event_store is not None
         real_emit = event_store.emit
 
-        def _spy_emit(event_type, **kwargs) -> None:
+        def _spy_emit(event_type, **kwargs) -> int | None:
             if str(event_type) == str(EventType.lock_released):
                 order.append('release')
             return real_emit(event_type, **kwargs)
@@ -5641,9 +5652,11 @@ class TestBlastRadiusModuleCacheSeam:
         calls: list[tuple[str, list[str]]] = []
         original_write = scheduler._write_module_cache
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
+        def spy(
+            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
+        ) -> list[str]:
             calls.append((task_id, modules))
-            return original_write(task_id, modules)
+            return original_write(task_id, modules, source_files=source_files)
 
         scheduler._write_module_cache = spy  # type: ignore[method-assign]
 
@@ -5662,7 +5675,7 @@ class TestBlastRadiusModuleCacheSeam:
             f'Expected exactly one _write_module_cache(936, {expected}) call; '
             f'got {calls}'
         )
-        assert scheduler._module_cache['936'] == expected
+        assert list(scheduler._module_cache['936'].modules) == expected
 
     @pytest.mark.asyncio
     async def test_acquire_failure_persists_sanitized_files(
@@ -5719,7 +5732,9 @@ class TestBlastRadiusModuleCacheSeam:
         # Seed the cache with the PRE-refinement (wider) module set, mirroring
         # what _get_modules' write-through would already have populated on an
         # earlier dispatch-scoring read.
-        scheduler._write_module_cache('936', ['crates/reify-compiler/src/lib.rs'])
+        scheduler._write_module_cache(
+            '936', ['crates/reify-compiler/src/lib.rs'], source_files=None
+        )
         scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
             return_value={'id': '936', 'metadata': {}}
         )
@@ -5728,9 +5743,11 @@ class TestBlastRadiusModuleCacheSeam:
         calls: list[tuple[str, list[str]]] = []
         original_write = scheduler._write_module_cache
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
+        def spy(
+            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
+        ) -> list[str]:
             calls.append((task_id, modules))
-            return original_write(task_id, modules)
+            return original_write(task_id, modules, source_files=source_files)
 
         scheduler._write_module_cache = spy  # type: ignore[method-assign]
 
@@ -5746,7 +5763,7 @@ class TestBlastRadiusModuleCacheSeam:
             f'Expected _write_module_cache(936, {expected}) call on the '
             f'success path; got {calls}'
         )
-        assert scheduler._module_cache['936'] == expected, (
+        assert list(scheduler._module_cache['936'].modules) == expected, (
             f'_module_cache must be updated to the narrowed set after a '
             f"successful refinement; got {scheduler._module_cache.get('936')}"
         )
@@ -6163,6 +6180,93 @@ class TestGetStatusesFailsLoud:
         stat_ok, err_ok = await scheduler.get_statuses()
         assert err_ok is None
         assert stat_ok == {'1': 'done'}
+
+
+# ---------------------------------------------------------------------------
+# TestGetStatusesPaging (task 3396)
+# ---------------------------------------------------------------------------
+
+class TestGetStatusesPaging:
+    """``Scheduler.get_statuses`` walks a paged answer to the whole map, or fails (task 3396).
+
+    A truncated first reply read as complete would come back as
+    ``(partial, None)``: ``resolver_failed`` would be False, and a harness
+    caller would read every missing id as deleted.  So a paged reply is
+    walked to completion through ``shared.status_paging``, and any failure
+    mid-walk is ``({}, err)``, never a partial map.
+    """
+
+    @staticmethod
+    def _scheduler(session: PagingStatusesSession) -> Scheduler:
+        return Scheduler(OrchestratorConfig(), mcp_session=session)
+
+    @pytest.mark.asyncio
+    async def test_a_truncated_answer_is_walked_to_the_whole_map(self):
+        population = numbered_statuses(10)
+        session = PagingStatusesSession(population, cap=3)
+
+        assert await self._scheduler(session).get_statuses() == (population, None)
+
+        first, *continuations = session.requests
+        assert 'page_size' not in first and 'offset' not in first, first
+        assert [request['page_size'] for request in continuations] == [STATUSES_SAFE_PAGE_SIZE] * 3
+        assert [request['offset'] for request in continuations] == [3, 6, 9], (
+            'each continuation must start at the previous offset plus what that page served'
+        )
+
+    @pytest.mark.asyncio
+    async def test_every_continuation_keeps_the_ids_filter_and_project_root(self):
+        population = numbered_statuses(10)
+        named = ['2', '4', '6', '8', '10']
+        session = PagingStatusesSession(population, cap=2)
+
+        statuses, err = await self._scheduler(session).get_statuses(ids=named)
+
+        assert err is None
+        assert statuses == {tid: population[tid] for tid in named}
+        assert len(session.requests) == 3, session.requests
+        first_root = session.requests[0]['project_root']
+        for request in session.requests:
+            assert request['ids'] == named, request
+            assert request['project_root'] == first_root, request
+
+    @pytest.mark.asyncio
+    async def test_a_transport_failure_mid_walk_is_an_error_not_a_partial_map(self):
+        session = PagingStatusesSession(numbered_statuses(10), cap=3, fail_at_offset=3)
+
+        statuses, err = await self._scheduler(session).get_statuses()
+
+        assert statuses == {}
+        assert isinstance(err, OSError)
+        assert resolver_failed(statuses, err)
+
+    @pytest.mark.asyncio
+    async def test_an_envelope_that_miscounts_its_page_is_refused(self):
+        session = PagingStatusesSession(
+            numbered_statuses(10), cap=3, first_page_claims_returned=2,
+        )
+
+        statuses, err = await self._scheduler(session).get_statuses()
+
+        assert statuses == {}
+        assert isinstance(err, StatusPagingError), repr(err)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cap', [pytest.param(None, id='no-cap'), pytest.param(10, id='within-cap')])
+    @pytest.mark.parametrize('ids', [pytest.param(None, id='all'), pytest.param(['1', '7'], id='by-ids')])
+    async def test_a_complete_answer_costs_one_unpaged_call(self, cap, ids):
+        population = numbered_statuses(10)
+        session = PagingStatusesSession(population, cap=cap)
+
+        statuses, err = await self._scheduler(session).get_statuses(ids=ids)
+
+        expected = population if ids is None else {tid: population[tid] for tid in ids}
+        assert (statuses, err) == (expected, None)
+        assert len(session.requests) == 1, session.requests
+        expected_keys = {'project_root'} if ids is None else {'project_root', 'ids'}
+        assert set(session.requests[0]) == expected_keys, session.requests[0]
+        if ids is not None:
+            assert session.requests[0]['ids'] == ids
 
 
 class TestFairnessConfigSchema:
@@ -6853,7 +6957,10 @@ class TestOverrideEventEmission:
         event_store = _RecordingEventStore()
         store = OverrideStore(tmp_path / 'o.db')
 
-        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
+        scheduler = Scheduler(
+            config, override_store=store, event_store=event_store,
+            mcp_session=HermeticMcpSession(),
+        )
         scheduler.finish_startup()
         scheduler._project_root = '/proj'
 
@@ -7565,6 +7672,13 @@ class TestDeferredWatchDispatchGate:
 # Milestone time-gate (task 2335 β — docs/prds/milestone-tasks.md §6.2)
 # ---------------------------------------------------------------------------
 
+def _delayed_milestone_metadata(after_secs: object, anchor: object) -> dict:
+    return {
+        'milestone': {'mode': 'delayed', 'after_secs': after_secs},
+        'milestone_deps_satisfied_at': anchor,
+    }
+
+
 class TestMilestoneTimeGate:
     """Unit tests for the pure predicate Scheduler._milestone_time_gated.
 
@@ -7685,6 +7799,71 @@ class TestMilestoneTimeGate:
             task, datetime(2026, 9, 1, tzinfo=UTC)
         ) is False
 
+    def test_tz_naive_anchor_is_treated_as_utc(self):
+        naive_anchor = datetime(2026, 7, 25, 9, 0, 0)  # no tzinfo
+        task = self._task_with({
+            'milestone': {'mode': 'delayed', 'after_secs': 3600},
+            'milestone_deps_satisfied_at': naive_anchor.isoformat(),
+        })
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
+
+        assert scheduler._milestone_time_gated(
+            task, datetime(2026, 7, 25, 9, 59, tzinfo=UTC)
+        ) is True
+        assert scheduler._milestone_time_gated(
+            task, datetime(2026, 7, 25, 10, 0, tzinfo=UTC)
+        ) is False
+
+    def test_delayed_without_anchor_withholds_silently(self, caplog):
+        """An unset anchor means 'not due yet', not 'malformed': no WARNING."""
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
+        task = self._task_with({'milestone': {'mode': 'delayed', 'after_secs': 60}})
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            assert scheduler._milestone_time_gated(task, datetime.now(UTC)) is True
+
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+    @pytest.mark.parametrize('metadata', [
+        pytest.param(_delayed_milestone_metadata(60, 12345), id='non_str_anchor'),
+        pytest.param(_delayed_milestone_metadata(60, 0), id='falsy_non_str_anchor'),
+        pytest.param(
+            _delayed_milestone_metadata(60, 'not-a-timestamp'), id='unparseable_anchor'
+        ),
+        pytest.param(
+            _delayed_milestone_metadata(10**12, '2026-11-01T00:00:00+00:00'),
+            id='deadline_overflow_1e12',
+        ),
+        pytest.param(
+            _delayed_milestone_metadata(10**15, '2026-11-01T00:00:00+00:00'),
+            id='deadline_overflow_1e15',
+        ),
+        pytest.param(
+            _delayed_milestone_metadata(0, '2026-11-01T00:00:00+00:00'),
+            id='milestone_rejects_zero_after_secs',
+        ),
+        pytest.param(
+            {'milestone': {
+                'mode': 'dated', 'at': '2026-11-01T00:00:00+00:00', 'after_secs': 60,
+            }},
+            id='milestone_rejects_dated_with_after_secs',
+        ),
+    ])
+    def test_malformed_input_fails_safe_and_warns_once(self, metadata, caplog):
+        """``now`` is after every anchor and ``at``, so a lenient read would dispatch."""
+        now = datetime(2026, 11, 13, tzinfo=UTC)
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
+        task = self._task_with(metadata)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            for _ in range(3):
+                assert scheduler._milestone_time_gated(task, now) is True
+
+        warnings = [
+            r for r in caplog.records if 'malformed metadata.milestone' in r.getMessage()
+        ]
+        assert len(warnings) == 1
+
     def test_malformed_milestone_warning_deduped_per_task_and_cause(self, caplog):
         """reviewer_comprehensive observability finding (task 2335 β
         amendment): _milestone_time_gated is invoked once per candidate loop
@@ -7718,7 +7897,7 @@ class TestMilestoneTimeGate:
             assert scheduler._milestone_time_gated(task_changed, datetime.now(UTC)) is True
 
         unknown_mode_warnings = [
-            r for r in caplog.records if 'unknown mode' in r.getMessage()
+            r for r in caplog.records if 'malformed metadata.milestone' in r.getMessage()
         ]
         assert len(unknown_mode_warnings) == 1, (
             f'Expected a fresh WARNING when the malformed cause changes; '
@@ -7867,6 +8046,45 @@ class TestMilestoneEligibilityGate:
         assert result_after is not None and result_after.task_id == '4005', (
             'Milestone must dispatch once now_wall >= at'
         )
+
+    @pytest.mark.asyncio
+    async def test_acquire_next_withholds_milestone_rejected_spec_and_warns_once(
+        self, monkeypatch, caplog
+    ):
+        """A delayed spec Milestone rejects (after_secs=0) whose anchor is long
+        past is withheld tick after tick, with exactly one WARNING."""
+        now = datetime(2026, 8, 1, tzinfo=UTC)
+        task = {
+            'id': '4008',
+            'title': 'Milestone-rejected delayed task',
+            'status': 'pending',
+            'dependencies': [],
+            'metadata': _delayed_milestone_metadata(
+                0, (now - timedelta(days=1)).isoformat()
+            ),
+        }
+        task_response = {
+            'result': {
+                'content': [{'type': 'text', 'text': json.dumps({'tasks': [task]})}]
+            }
+        }
+
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1), wall_time_source=lambda: now
+        )
+        scheduler.finish_startup()
+        monkeypatch.setattr(
+            'orchestrator.scheduler.mcp_call', AsyncMock(return_value=task_response)
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            for _ in range(3):
+                assert await scheduler.acquire_next() is None
+
+        warnings = [
+            r for r in caplog.records if 'malformed metadata.milestone' in r.getMessage()
+        ]
+        assert len(warnings) == 1
 
 
 class TestClaimantLivenessDispatchGate:
@@ -8284,12 +8502,12 @@ class TestSchedulerPause:
         return scheduler
 
     def test_pause_sets_is_paused_and_reason(self, scheduler: Scheduler):
-        scheduler.pause('parked-threshold', PauseClass.PARK_STOP)
+        scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
         assert scheduler.is_paused is True
-        assert scheduler.pause_reason == 'parked-threshold'
+        assert scheduler.pause_reason == 'watcher-crashloop'
 
     def test_resume_clears_pause(self, scheduler: Scheduler):
-        scheduler.pause('parked-threshold', PauseClass.PARK_STOP)
+        scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
         scheduler.resume()
         assert scheduler.is_paused is False
         assert scheduler.pause_reason is None
@@ -8316,31 +8534,19 @@ class TestSchedulerPause:
         scheduler.resume()
         assert scheduler.get_state_snapshot().pause_class is None
 
-    @staticmethod
-    def _refusing_ewa_rate(pause_class: PauseClass) -> PausePolicy:
-        policy = policy_for(pause_class)
-        if pause_class is PauseClass.EWA_RATE:
-            return dataclasses.replace(policy, may_halt=False)
-        return policy
+    @pytest.mark.parametrize('refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP])
+    def test_a_class_the_policy_refuses_is_never_held(self, refused: PauseClass):
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
 
-    def test_a_class_the_policy_refuses_is_never_held(self):
-        scheduler = Scheduler(
-            OrchestratorConfig(max_per_module=1),
-            pause_policy_lookup=self._refusing_ewa_rate,
-        )
-
-        with pytest.raises(HaltNotPermittedError, match='ewa_rate'):
-            scheduler.pause('digest halt', PauseClass.EWA_RATE)
+        with pytest.raises(HaltNotPermittedError, match=refused.value):
+            scheduler.pause('automatic halt', refused)
 
         assert scheduler.is_paused is False
         assert scheduler.pause_reason is None
         assert scheduler.pause_class is None
 
     def test_a_refused_class_is_refused_even_over_an_existing_hold(self):
-        scheduler = Scheduler(
-            OrchestratorConfig(max_per_module=1),
-            pause_policy_lookup=self._refusing_ewa_rate,
-        )
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
         scheduler.pause('operator halt', PauseClass.OPERATOR)
 
         with pytest.raises(HaltNotPermittedError):
@@ -8386,7 +8592,7 @@ class TestSchedulerPause:
         """get_state_snapshot() reflects the current pause state.
 
         - Fresh scheduler: is_paused=False, pause_reason=None.
-        - After pause('park-stop: test reason'): is_paused=True, pause_reason=='park-stop: test reason'.
+        - After pause('watcher_crashloop: test reason'): is_paused=True, pause_reason=='watcher_crashloop: test reason'.
         - After resume(): is_paused=False, pause_reason=None.
         """
         # Fresh scheduler — not paused.
@@ -8399,8 +8605,8 @@ class TestSchedulerPause:
         )
 
         # After pause — snapshot must reflect the paused state.
-        reason = 'park-stop: 3 tasks parked in 1h'
-        scheduler.pause(reason, PauseClass.PARK_STOP)
+        reason = 'watcher_crashloop: 3 restarts in 1h'
+        scheduler.pause(reason, PauseClass.WATCHER_GUARD)
         snap_paused = scheduler.get_state_snapshot()
         assert snap_paused.is_paused is True, (
             f"Expected is_paused=True after pause; got {snap_paused.is_paused!r}"
@@ -8595,234 +8801,172 @@ class TestSetTaskStatusBlockedRecording:
         )
 
 
+def _park_stop_config(
+    *, enabled: bool = True, threshold: int = 3, window_hours: float = 1.0,
+) -> OrchestratorConfig:
+    return OrchestratorConfig(
+        park_stop_enabled=enabled,  # pin: the yaml must not disarm the control
+        max_per_module=1,
+        park_stop_parked_threshold=threshold,
+        park_stop_parked_window_hours=window_hours,
+    )
+
+
+def _park_stop_scheduler(
+    *,
+    enabled: bool = True,
+    threshold: int = 3,
+    clock: Callable[[], float] | None = None,
+    on_trip: Callable[[ParkStopTripFacts], None] | None = None,
+) -> tuple[Scheduler, list[ParkStopTripFacts]]:
+    trips: list[ParkStopTripFacts] = []
+    scheduler = Scheduler(
+        _park_stop_config(enabled=enabled, threshold=threshold),
+        callbacks=SchedulerCallbacks(on_park_stop_trip=on_trip or trips.append),
+        monotonic_clock_source=clock,
+    )
+    scheduler.finish_startup()
+    return scheduler, trips
+
+
+async def _block(scheduler: Scheduler, *task_ids: str) -> None:
+    for task_id in task_ids:
+        await scheduler.set_task_status(task_id, 'blocked')
+
+
 class TestParkStopTrip:
-    """Tests for the park-stop trip detection and callback invocation."""
+    """The park-stop trip reports its facts once per window of evidence and never pauses.
+
+    plans/scheduler-pause-halt-retirement-prd.md decision 3 (task 4688).
+    """
+
+    @pytest.fixture(autouse=True)
+    def _mcp(self, monkeypatch):
+        monkeypatch.setattr('orchestrator.scheduler.mcp_call', AsyncMock(return_value={}))
 
     @pytest.mark.asyncio
-    async def test_trip_fires_callback_at_threshold(self, monkeypatch):
-        """Callback is invoked exactly once when threshold is reached."""
-        import re
+    async def test_trip_reports_facts_at_threshold_and_never_pauses(self):
+        scheduler, trips = _park_stop_scheduler()
 
-        config = OrchestratorConfig(
-            park_stop_enabled=True,  # pin: these tests are about the trip, not the default
-            max_per_module=1,
-            park_stop_parked_threshold=3,
-            park_stop_parked_window_hours=1.0,
-        )
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
+        await _block(scheduler, '1', '2')
+        assert trips == [], 'control: two of three must not trip'
 
-        callback_args: list[tuple[str, PauseClass]] = []
+        await _block(scheduler, '3')
 
-        async def recording_callback(reason: str, pause_class: PauseClass) -> None:
-            callback_args.append((reason, pause_class))
-
-        scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_park_stop_trip=recording_callback)
-        mock = AsyncMock(return_value={})
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-
-        await scheduler.set_task_status('1', 'blocked')
-        await scheduler.set_task_status('2', 'blocked')
-        await scheduler.set_task_status('3', 'blocked')
-        # Yield to the event loop so the ensure_future'd callback can execute.
-        await asyncio.sleep(0)
-
-        assert len(callback_args) == 1, (
-            f'Expected callback called once; got {len(callback_args)}'
-        )
-        assert scheduler.pause_class is PauseClass.PARK_STOP
-        reason, pause_class = callback_args[0]
-        assert pause_class is PauseClass.PARK_STOP
-        # Reason must reference the trip parameters.
-        assert re.search(r'3', reason), f'Reason must mention threshold count: {reason!r}'
-        assert re.search(r'1\.0', reason), f'Reason must mention window hours: {reason!r}'
-
-    @pytest.mark.asyncio
-    async def test_trip_does_not_re_fire_when_paused(self, monkeypatch):
-        """Once paused, additional blocked transitions must not fire the callback again."""
-        config = OrchestratorConfig(
-            max_per_module=1,
-            park_stop_enabled=True,  # pinned: the yaml must not disarm the control
-            park_stop_parked_threshold=3,
-            park_stop_parked_window_hours=1.0,
-        )
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
-
-        callback_count = [0]
-
-        async def counting_callback(reason: str, pause_class: PauseClass) -> None:
-            callback_count[0] += 1
-
-        scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_park_stop_trip=counting_callback)
-        mock = AsyncMock(return_value={})
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-
-        # Pause manually before the third transition reaches the threshold.
-        await scheduler.set_task_status('1', 'blocked')
-        await scheduler.set_task_status('2', 'blocked')
-        scheduler.pause('manual', PauseClass.OPERATOR)  # already paused; trip check should be suppressed
-        await scheduler.set_task_status('3', 'blocked')
-        await asyncio.sleep(0)
-
-        assert callback_count[0] == 0, (
-            f'Callback must not fire while already paused; fired {callback_count[0]} time(s)'
-        )
-
-        scheduler.resume()
-        for task_id in ('4', '5', '6'):
-            await scheduler.set_task_status(task_id, 'blocked')
-        await asyncio.sleep(0)
-
-        assert callback_count[0] == 1, (
-            f'control: once resumed, three fresh transitions must trip, else the '
-            f'zero above proves nothing; fired {callback_count[0]} time(s)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_trip_below_threshold_does_not_fire(self, monkeypatch):
-        """Below-threshold transitions must never invoke the callback."""
-        config = OrchestratorConfig(
-            max_per_module=1,
-            park_stop_enabled=True,  # pinned: the yaml must not disarm the control
-            park_stop_parked_threshold=5,
-            park_stop_parked_window_hours=1.0,
-        )
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
-
-        callback_count = [0]
-
-        async def counting_callback(reason: str, pause_class: PauseClass) -> None:
-            callback_count[0] += 1
-
-        scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_park_stop_trip=counting_callback)
-        mock = AsyncMock(return_value={})
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-
-        for i in range(4):
-            await scheduler.set_task_status(str(i), 'blocked')
-        await asyncio.sleep(0)
-
-        assert callback_count[0] == 0, (
-            f'Expected 0 callback invocations (only 4 of 5 threshold); got {callback_count[0]}'
-        )
-
-        await scheduler.set_task_status('4', 'blocked')
-        await asyncio.sleep(0)
-
-        assert callback_count[0] == 1, (
-            f'control: the 5th transition must trip, else the zero above proves '
-            f'nothing; fired {callback_count[0]} time(s)'
-        )
-
-
-    @pytest.mark.asyncio
-    async def test_trip_does_not_re_fire_under_concurrent_transitions(self, monkeypatch):
-        """Regression test: concurrent blocked transitions must not cause duplicate callbacks.
-
-        Without the synchronous latch fix in _maybe_fire_park_stop_trip, coroutines
-        3..N all observe self._paused=False (the async callback hasn't set it yet) and
-        each schedule a duplicate ensure_future — so callback_args ends up with length 4+.
-        After the fix, the synchronous pause() call inside _maybe_fire_park_stop_trip
-        immediately sets _paused=True, so any concurrent coroutine that has already
-        reached the guard returns early.
-        """
-        config = OrchestratorConfig(
-            park_stop_enabled=True,  # pin: these tests are about the trip, not the default
-            max_per_module=1,
-            park_stop_parked_threshold=3,
-            park_stop_parked_window_hours=1.0,
-        )
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
-
-        callback_args: list[str] = []
-
-        async def recording_callback(reason: str, pause_class: PauseClass) -> None:
-            # Mirror harness.pause_scheduler shape: call scheduler.pause()
-            # so any concurrent guard check sees _paused=True immediately.
-            scheduler.pause(reason, pause_class)
-            callback_args.append(reason)
-
-        scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_park_stop_trip=recording_callback)
-        mock = AsyncMock(return_value={})
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-
-        # Fire 6 concurrent blocked transitions (threshold=3, so calls 3-6 all
-        # observe n >= threshold if _paused is not set synchronously first).
-        await asyncio.gather(
-            *[scheduler.set_task_status(str(i), 'blocked') for i in range(6)]
-        )
-        # Yield so any ensure_future'd callbacks have a chance to run.
-        await asyncio.sleep(0)
-
-        assert len(callback_args) == 1, (
-            f'Callback must fire exactly once (synchronous latch prevents duplicates); '
-            f'got {len(callback_args)}: {callback_args!r}'
-        )
-        assert scheduler.is_paused, 'Scheduler must be paused after trip'
-        assert scheduler.pause_reason == callback_args[0], (
-            'pause_reason must equal the reason passed to the callback'
-        )
-
-
-    @pytest.mark.asyncio
-    async def test_resume_clears_blocked_transitions_deque(self, monkeypatch):
-        """Regression: resume() must clear the rolling _blocked_transitions deque.
-
-        Without this, the wall-clock 1h window can still hold ≥ threshold stale
-        timestamps after a human resume, so the very next blocked transition
-        (e.g. an in-flight workflow finishing shortly after resume) would
-        immediately re-trip the park-stop pause and silently undo the operator
-        action.  The flow: trip → resume → record one new blocked transition →
-        is_paused must still be False.
-        """
-        config = OrchestratorConfig(
-            park_stop_enabled=True,  # pin: these tests are about the trip, not the default
-            max_per_module=1,
-            park_stop_parked_threshold=3,
-            park_stop_parked_window_hours=1.0,
-        )
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
-
-        callback_count = [0]
-
-        async def trip_callback(reason: str, pause_class: PauseClass) -> None:
-            callback_count[0] += 1
-            # Mirror harness.pause_scheduler — scheduler.pause is idempotent
-            # because the synchronous latch already set _paused=True.
-            scheduler.pause(reason, pause_class)
-
-        scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_park_stop_trip=trip_callback)
-        mock = AsyncMock(return_value={})
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-
-        # Trip the park-stop by marking threshold tasks blocked.
-        for i in range(3):
-            await scheduler.set_task_status(str(i), 'blocked')
-        await asyncio.sleep(0)  # let ensure_future callbacks settle
-        assert scheduler.is_paused, 'Trip must have fired and paused scheduler'
-        assert callback_count[0] == 1
-
-        # Operator resumes.
-        scheduler.resume()
+        assert trips == [{'blocked_in_window': 3, 'window_secs': 3600.0, 'threshold': 3}]
         assert scheduler.is_paused is False
+        assert scheduler.pause_class is None
         assert scheduler.pause_reason is None
 
-        # One new blocked transition arrives (e.g. an in-flight workflow
-        # finishing shortly after resume).  With the deque cleared on resume,
-        # the new count (=1) is far below threshold and must NOT re-trip.
-        await scheduler.set_task_status('post-resume', 'blocked')
-        await asyncio.sleep(0)
-        assert scheduler.is_paused is False, (
-            'Park-stop must not re-trip on a single post-resume transition '
-            '(deque should have been cleared on resume)'
+    @pytest.mark.asyncio
+    async def test_one_trip_per_crossing_then_rearms_once_the_window_drains(self):
+        clock = [1_000_000.0]
+        scheduler, trips = _park_stop_scheduler(clock=lambda: clock[0])
+
+        await _block(scheduler, '1', '2', '3')
+        assert len(trips) == 1
+
+        await _block(scheduler, '4')
+        assert len(trips) == 1, 'a write still at or above threshold must not trip again'
+
+        clock[0] += 3601.0
+        await _block(scheduler, '5')
+        assert len(trips) == 1, 'the evicting write re-arms but is below threshold'
+
+        await _block(scheduler, '6', '7')
+        assert len(trips) == 2
+        assert trips[1] == {'blocked_in_window': 3, 'window_secs': 3600.0, 'threshold': 3}
+
+    @pytest.mark.asyncio
+    async def test_rearms_at_threshold_one_once_the_trip_evidence_ages_out(self):
+        clock = [1_000_000.0]
+        scheduler, trips = _park_stop_scheduler(threshold=1, clock=lambda: clock[0])
+
+        await _block(scheduler, '1')
+        clock[0] += 3601.0
+        await _block(scheduler, '2')
+
+        assert len(trips) == 2, f'each burst a window apart must trip; got {trips!r}'
+
+    @pytest.mark.asyncio
+    async def test_a_sustained_storm_trips_once_per_window(self):
+        clock = [1_000_000.0]
+        scheduler, trips = _park_stop_scheduler(clock=lambda: clock[0])
+
+        for task_id in range(12):
+            await _block(scheduler, str(task_id))
+            clock[0] += 1200.0
+
+        assert len(trips) == 4, f'a steady three-per-window stream: got {trips!r}'
+
+    @pytest.mark.asyncio
+    async def test_trips_while_another_class_holds_and_leaves_the_hold_alone(self):
+        scheduler, trips = _park_stop_scheduler()
+        scheduler.pause('watcher', PauseClass.WATCHER_GUARD)
+
+        await _block(scheduler, '1', '2', '3')
+
+        assert len(trips) == 1
+        assert scheduler.pause_class is PauseClass.WATCHER_GUARD
+        assert scheduler.pause_reason == 'watcher'
+
+    @pytest.mark.asyncio
+    async def test_concurrent_transitions_trip_once(self):
+        scheduler, trips = _park_stop_scheduler()
+
+        await asyncio.gather(*[scheduler.set_task_status(str(i), 'blocked') for i in range(6)])
+
+        assert len(trips) == 1, f'expected one trip, got {trips!r}'
+
+    @pytest.mark.asyncio
+    async def test_a_raising_callback_never_fails_the_status_write(self, caplog):
+        def exploding(facts: ParkStopTripFacts) -> None:
+            raise RuntimeError('reporting broke')
+
+        scheduler, _ = _park_stop_scheduler(on_trip=exploding)
+
+        with caplog.at_level(logging.ERROR, logger='orchestrator.scheduler'):
+            await _block(scheduler, '1', '2', '3')
+
+        assert scheduler.is_paused is False
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any('park-stop trip' in r.getMessage().lower() for r in errors), (
+            f'expected an ERROR naming the park-stop trip; got {[r.getMessage() for r in errors]!r}'
         )
-        assert callback_count[0] == 1, (
-            f'Callback must not fire a second time; fired {callback_count[0]}'
-        )
+
+    @pytest.mark.asyncio
+    async def test_resume_keeps_the_window(self):
+        scheduler, trips = _park_stop_scheduler()
+        await _block(scheduler, '1', '2', '3')
+        assert len(trips) == 1
+
+        scheduler.pause('watcher', PauseClass.WATCHER_GUARD)
+        scheduler.resume()
+
+        assert scheduler.parked_window_churn_count == 3
+
+    @pytest.mark.asyncio
+    async def test_a_reloaded_threshold_applies_to_the_next_blocked_write(self):
+        scheduler, trips = _park_stop_scheduler(threshold=4)
+        await _block(scheduler, '1', '2')
+
+        apply_reload(scheduler.config, _park_stop_config(threshold=3))
+        await _block(scheduler, '3')
+
+        assert trips == [{'blocked_in_window': 3, 'window_secs': 3600.0, 'threshold': 3}]
+
+    @pytest.mark.asyncio
+    async def test_a_reloaded_window_applies_to_the_next_eviction(self):
+        clock = [1_000_000.0]
+        scheduler, trips = _park_stop_scheduler(clock=lambda: clock[0])
+        await _block(scheduler, '1', '2')
+
+        apply_reload(scheduler.config, _park_stop_config(window_hours=0.5))
+        clock[0] += 1801.0
+        await _block(scheduler, '3')
+        await _block(scheduler, '4', '5')
+
+        assert trips == [{'blocked_in_window': 3, 'window_secs': 1800.0, 'threshold': 3}]
 
 
 class TestParkStopDisabled:
@@ -8830,39 +8974,15 @@ class TestParkStopDisabled:
 
     @pytest.mark.asyncio
     async def test_park_stop_disabled_suppresses_trip(self, monkeypatch):
-        """When park_stop_enabled=False the callback must NOT be invoked, but
-        _blocked_transitions must still accumulate entries (so a live-enable
-        picks up accurate state immediately)."""
-        config = OrchestratorConfig(
-            max_per_module=1,
-            park_stop_enabled=False,
-            park_stop_parked_threshold=3,
-        )
-        scheduler = Scheduler(config)
-        scheduler.finish_startup()
+        monkeypatch.setattr('orchestrator.scheduler.mcp_call', AsyncMock(return_value={}))
+        scheduler, trips = _park_stop_scheduler(enabled=False)
 
-        callback_count = [0]
+        await _block(scheduler, '1', '2', '3')
 
-        async def recording_callback(reason: str, pause_class: PauseClass) -> None:
-            callback_count[0] += 1
-
-        scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_park_stop_trip=recording_callback)
-        mock = AsyncMock(return_value={})
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock)
-
-        await scheduler.set_task_status('1', 'blocked')
-        await scheduler.set_task_status('2', 'blocked')
-        await scheduler.set_task_status('3', 'blocked')
-        await asyncio.sleep(0)
-
-        # Transitions are recorded even when disabled.
-        assert len(scheduler._blocked_transitions) == 3, (
+        assert scheduler.parked_window_churn_count == 3, (
             'Blocked transitions must be recorded even when park_stop_enabled=False'
         )
-        # Trip must be suppressed.
-        assert callback_count[0] == 0, (
-            f'Callback must not fire when park_stop_enabled=False; fired {callback_count[0]} time(s)'
-        )
+        assert trips == []
 
 
 class TestDepsSatisfiedTrainAware:
@@ -11467,17 +11587,17 @@ class TestAcquireNextBookkeepingPurgesAbsentTasks:
     async def test_bookkeeping_purged_for_absent_task(self, scheduler: Scheduler):
         """Bookkeeping entries for a task absent from the active fetch must be purged.
 
-        Includes _pending_anchor: a task that went pending → terminal without
-        ever being dispatched would leak its anchor entry permanently under
-        active-only filtering because _update_age_anchors only iterates the
+        Includes the age anchors: a task that went pending → terminal without
+        ever being dispatched would leak its held anchor permanently under
+        active-only filtering because AgeAnchors.observe only iterates the
         fetched tasks list (and terminal tasks are absent from it).
         """
         # Seed bookkeeping for task 'X' that is now completed/absent.
         scheduler._skip_count['X'] = 3
         scheduler._last_dispatch_at['X'] = 123.0
-        scheduler._module_cache['X'] = ['backend/module_x']
-        # Seed _pending_anchor as if X was pending once and assigned an anchor.
-        scheduler._pending_anchor['X'] = 5
+        scheduler._write_module_cache('X', ['backend/module_x'], source_files=None)
+        # X was pending once: a non-numeric id anchors at max_id 5.
+        scheduler.age_anchors.observe([_pending_task('X')], max_id=5)
 
         # Unrelated pending task (not X); X is terminal → excluded from active fetch.
         other_task = {
@@ -11502,13 +11622,11 @@ class TestAcquireNextBookkeepingPurgesAbsentTasks:
         assert 'X' not in scheduler._module_cache, (
             f"Expected 'X' purged from _module_cache but it's still there: {scheduler._module_cache}"
         )
-        # _pending_anchor must also be purged so the dict stays bounded.
-        assert 'X' not in scheduler._pending_anchor, (
-            f"Expected 'X' purged from _pending_anchor but it's still there: {scheduler._pending_anchor}"
-        )
+        # The held age anchor must also be purged so the holding stays bounded.
+        assert 'X' not in scheduler.age_anchors.tracked_ids()
         # Absence is not a cancellation (D3): X returns with the anchor it left with.
-        scheduler._update_age_anchors([_pending_task('X')], max_id=100)
-        assert scheduler._compute_age('X', 100) == 95
+        scheduler.age_anchors.observe([_pending_task('X')], max_id=100)
+        assert scheduler.age_anchors.age('X', 100) == 95
 
 
 class TestOrchestratorStatusSetsMatchShared:
@@ -12723,10 +12841,10 @@ class TestStreakRegistryMigration:
         never touch 'probe').
 
         NOTE: the spine entry uses ``_skip_count`` rather than
-        ``_pending_anchor`` — ``_update_age_anchors`` (called earlier in the
-        same tick, before the stale-id sweep) never anchors a tid observed
-        with a terminal status, so a task reported as already-'done' in its
-        very first observed tick never enters ``_pending_anchor`` and so
+        ``age_anchors.tracked_ids()`` — ``AgeAnchors.observe`` (called earlier
+        in the same tick, before the stale-id sweep) never anchors a tid
+        observed with a terminal status, so a task reported as already-'done'
+        in its very first observed tick never enters ``tracked_ids()`` and so
         never reaches the stale-id sweep through it.  ``_skip_count`` has no such early-pop and is one of
         the four ``_all_tracked`` spine dicts, so it reliably lands 'T' in
         ``_stale_ids`` for this single-tick repro.
@@ -13240,11 +13358,11 @@ class TestExternalDepEscalationSurvivesTransientAbsence:
 
         async def _tick(*, present: bool) -> None:
             if present:
-                # Model the real tick's _update_age_anchors: the pending-age
+                # Model the real tick's AgeAnchors.observe: the pending-age
                 # anchor is stamped every tick the dependent appears in the
                 # fetch, so the ONE absent tick exercises the stale_sweep
                 # absence-GC path under test.
-                scheduler._pending_anchor['10'] = 10
+                scheduler.age_anchors.observe([task], max_id=10)
                 ctx = TickContext(
                     tasks=[task],
                     status_map={'10': 'pending'},
@@ -13294,7 +13412,7 @@ class TestExternalDepEscalationSurvivesTransientAbsence:
 
         async def _tick(*, present: bool) -> None:
             if present:
-                scheduler._pending_anchor['10'] = 10
+                scheduler.age_anchors.observe([task], max_id=10)
                 ctx = TickContext(
                     tasks=[task],
                     status_map={'10': 'pending'},

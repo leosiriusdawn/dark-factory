@@ -35,6 +35,8 @@ The subcommand also records its verify worktree beside the pgid file
 (:func:`write_worktree_path`).  A cancel SIGKILLs the tree and so skips the
 subcommand's own ``finally``; the record is what lets :func:`cancel_request`
 reap that worktree instead (PRD plans/remote-task-leg-verify-prd.md §4.2).
+The reap first waits, within :data:`KILLED_RUN_LOCK_RELEASE_SECS`, for the
+killed root to drop the worktree's lane flock.
 Only a cancel that swept a real pgid reaps it.  A corrupt pgid file, or a
 watchdog ``os._exit`` that beats that ``finally``, leaves the record and its
 worktree to the age-keyed sweep
@@ -78,6 +80,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import math
 import os
 import re
 import select
@@ -259,7 +262,16 @@ def collect_descendants(root: int, ppid_map: dict[int, int]) -> set[int]:
 
 # ---------------------------------------------------------------------------
 # Cancellation
+#
+# The reap's lane-flock wait reads lane_lock_path / lane_lock_holder_pids from
+# the "Flock guard" section below.
 # ---------------------------------------------------------------------------
+
+#: How long a cancel waits for the run it SIGKILLed to drop its worktree's
+#: lane flock before reaping.
+KILLED_RUN_LOCK_RELEASE_SECS: float = 10.0
+
+_LOCK_RELEASE_POLL_SECS: float = 0.05
 
 
 def kill_process_tree(
@@ -319,6 +331,8 @@ def cancel_request(
     failed_pids_out: list | None = None,
     killed_pgid_out: list[int] | None = None,
     remove_worktree: Callable[[Path], None] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> int:
     """Cancel the verify-merge or verify-task identified by the pgid file at *path*.
 
@@ -340,7 +354,9 @@ def cancel_request(
     3. If any live process could not be killed → return 1 and **retain** the
        pgid file (lets a retry or β's quarantine probe act on it).
        Otherwise remove the file, reap the recorded worktree (below), report
-       *pgid* on *killed_pgid_out*, and return 0.
+       *pgid* on *killed_pgid_out*, and return 0.  The reap first waits,
+       within :data:`KILLED_RUN_LOCK_RELEASE_SECS`, for the killed root to
+       drop the worktree's lane flock.
 
     Parameters
     ----------
@@ -362,6 +378,9 @@ def cancel_request(
         the swept-and-returned-0 path, after the pgid file is gone.  ``None``
         retains the record.  Injected because this module cannot import
         ``git_ops`` (which imports it).
+    monotonic / sleep:
+        The clock of that lane-flock wait (default ``time.monotonic`` /
+        ``time.sleep``), injectable so tests run it on a virtual clock.
 
     Return value
     ------------
@@ -472,7 +491,9 @@ def cancel_request(
         # caller was about to declare free.
         return 1
     remove_pgid_file(path)
-    _reap_recorded_worktree(path, remove_worktree)
+    _reap_recorded_worktree(
+        path, remove_worktree, killed_pid=pgid, monotonic=monotonic, sleep=sleep,
+    )
     # The ONLY path that both swept a real pgid and returned 0 — see the
     # docstring's "0 does NOT mean something was killed" note.
     if killed_pgid_out is not None:
@@ -480,14 +501,49 @@ def cancel_request(
     return 0
 
 
+def _wait_for_lock_release(
+    lock_path: Path,
+    holder_pid: int,
+    *,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> bool:
+    """Wait, within the bound, until *holder_pid* no longer holds *lock_path*; True if it let go.
+
+    Reads the lock table, not process liveness: a SIGKILLed multithreaded
+    leader can read as a zombie while a sibling thread still holds the fd table.
+    """
+    deadline = monotonic() + KILLED_RUN_LOCK_RELEASE_SECS
+    while holder_pid in lane_lock_holder_pids(lock_path):
+        if monotonic() >= deadline:
+            return False
+        sleep(_LOCK_RELEASE_POLL_SECS)
+    return True
+
+
 def _reap_recorded_worktree(
-    pgid_path: Path, remove_worktree: Callable[[Path], None] | None,
+    pgid_path: Path,
+    remove_worktree: Callable[[Path], None] | None,
+    *,
+    killed_pid: int,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
 ) -> None:
     """Hand the killed run's recorded worktree to *remove_worktree*, then drop the record."""
     if remove_worktree is None:
         return
     worktree = read_worktree_path(pgid_path)
     if worktree is not None:
+        lock_path = lane_lock_path(worktree)
+        if not _wait_for_lock_release(
+            lock_path, killed_pid, monotonic=monotonic, sleep=sleep,
+        ):
+            print(
+                f'cancel-verify: killed pid {killed_pid} still holds {lock_path} '
+                f'after {KILLED_RUN_LOCK_RELEASE_SECS}s; '
+                'the worktree may be left for the merge reaper',
+                file=sys.stderr,
+            )
         remove_worktree(worktree)
     remove_worktree_path(pgid_path)
 
@@ -964,22 +1020,40 @@ HEARTBEAT_INTERVAL_SECS: float = 5.0
 #: builds had been healthy.  The derived 90.0s is 18 heartbeat periods wide
 #: where the old value was 2.
 #:
-#: PER-HOST OVERRIDE — leo-laptop does not run this value, and retuning either input
-#: above will not move it: its /usr/local/bin/orchestrator shim exports
-#: ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS="${ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS:-600}"
-#: (ssh read-only 2026-09-18, still live 09-20), and ``cli.py::_env_float`` lets that env
-#: var displace this constant outright — proof, not re-argued here:
+#: PER-HOST OVERRIDE — a remote verify reads :data:`WATCHDOG_HEARTBEAT_TIMEOUT_ENV`
+#: through ``cli.py::_env_float``, which displaces this constant outright — proof:
 #: ``orchestrator/tests/test_verify_merge_env_overrides.py::test_watchdog_timeout_env_override_fires_fast_without_heartbeat``
+#: The variable never crosses ssh from the dispatcher's own environment.  A host gets it
+#: from its wrapper's ``wrapper_env`` default (the verify-host roster; shape in
+#: ``config/verify-hosts.example.yaml``) or, per dispatch and winning over that default,
+#: from ``config.py::VerifyRunnerConfig.watchdog_heartbeat_timeout_secs``, which
+#: ``verify_runner.py::RemoteRunner`` sends.
 #: Unclamped by choice: a ``max(env, derived)`` clamp reddens that file's 60s wedge
-#: detector, and the override is an operator's only mid-incident lever.  Nothing here
-#: observes that host's value.  It is HELD on purpose (task 5577, ruled 2026-09-21): 90.0s
-#: ran there 2026-09-14 and the first dispatch under it (req 42ef0d6b) still died at 901s;
-#: no 90.0s sample since.  Do NOT delete the export because the numbers agree — they do
-#: not; reversal is gated on that host's leftover-pgid rate at 90.0s.  That sample needs
-#: no shim edit: the ``:-`` defers to whatever the dispatch env already sets.
+#: detector, and the override is an operator's only mid-incident lever.
+#: A host's held override is a roster value (task 5577, ruled 2026-09-21).  Reversing it
+#: is gated on task 5764's 90 s measurement, which sets the runner leaf, not the host.
 WATCHDOG_HEARTBEAT_TIMEOUT_SECS: float = (
     WATCHDOG_TRANSPORT_HEADROOM * SSH_TRANSPORT_DEAD_PEER_SECS
 )
+
+#: The environment variable a remote verify reads its watchdog window from.
+WATCHDOG_HEARTBEAT_TIMEOUT_ENV: str = 'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS'
+
+#: The narrowest window a runner may be configured to send (``config.py::VerifyRunnerConfig``,
+#: ``verify_runner.py::RemoteRunner``): two heartbeat periods.  The remote reader is
+#: unclamped; see :data:`WATCHDOG_HEARTBEAT_TIMEOUT_SECS`.
+WATCHDOG_HEARTBEAT_TIMEOUT_FLOOR_SECS: float = 2 * HEARTBEAT_INTERVAL_SECS
+
+
+def check_watchdog_heartbeat_timeout(owner: str, value: float) -> None:
+    """Refuse a watchdog window that is not finite or narrower than two beats."""
+    if not math.isfinite(value) or value < WATCHDOG_HEARTBEAT_TIMEOUT_FLOOR_SECS:
+        raise ValueError(
+            f'{owner}: watchdog heartbeat timeout is {value!r} s, expected a finite value of at '
+            f'least {WATCHDOG_HEARTBEAT_TIMEOUT_FLOOR_SECS!r} s (two {HEARTBEAT_INTERVAL_SECS!r} s '
+            'heartbeat periods); a narrower window starves between the dispatcher\'s beats and '
+            'kills a healthy verify'
+        )
 
 #: Grace period between the SIGTERM and SIGKILL passes when the watchdog
 #: fires and kills the build subtree (see :func:`fire_watchdog_kill`).

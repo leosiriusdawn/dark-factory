@@ -303,6 +303,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _git_fixtures import seed_repo
 from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT
 from _merge_lane_fakes import (
     FakeVerifier,
@@ -331,6 +332,7 @@ from orchestrator.merge_lane.types import (
     TerminalOutcomeRetention,
 )
 from orchestrator.merge_lane.worker import PRODUCTION_CLOCK
+from orchestrator.quarantine_provenance import NOT_RELOCATED
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import (
     acquire_merge_verify_flock,
@@ -339,6 +341,8 @@ from orchestrator.verify_cancel import (
     remove_lock_holder_pgid,
     write_lock_holder_pgid,
 )
+
+pytestmark = pytest.mark.medium
 
 #: A pgid guaranteed to be dead: os.killpg on this must raise
 #: ProcessLookupError (Linux pid_max is nowhere near 2**31-1). Mirrors
@@ -368,16 +372,6 @@ def _git_ops_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-async def _setup_repo(repo: Path) -> None:
-    """Initialise a git repo with a single commit (README.md) on main."""
-    await _run(['git', 'init', '-b', 'main'], cwd=repo)
-    await _run(['git', 'config', 'user.email', 'test@test.com'], cwd=repo)
-    await _run(['git', 'config', 'user.name', 'Test'], cwd=repo)
-    (repo / 'README.md').write_text('# Test\n')
-    await _run(['git', 'add', '-A'], cwd=repo)
-    await _run(['git', 'commit', '-m', 'Initial commit'], cwd=repo)
-
-
 async def _head_sha(repo: Path) -> str:
     rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=repo)
     assert rc == 0
@@ -386,10 +380,7 @@ async def _head_sha(repo: Path) -> str:
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    asyncio.run(_setup_repo(repo))
-    return repo
+    return seed_repo(tmp_path / 'repo')
 
 
 @pytest.fixture
@@ -470,7 +461,7 @@ def _build_recovery_harness(mock_orch_config: MagicMock, git_repo: Path) -> Harn
     h.git_ops = GitOps(recovery_git_config, git_repo)
     h.git_ops.mark_pool_storage_present()
     h.git_ops.cleanup_worktree = AsyncMock()
-    h.git_ops.quarantine_worktree = AsyncMock(return_value=None)
+    h.git_ops.quarantine_worktree = AsyncMock(return_value=NOT_RELOCATED)
     h.event_store = MagicMock()
 
     return h
@@ -1521,7 +1512,7 @@ class _RetireSpy:
         self.removed: list[tuple[Path, str]] = []
         self.find_calls = 0
 
-    async def find_inflight_merge_worktree(self, branch: str) -> Path | None:  # noqa: ARG002
+    async def find_inflight_merge_worktree(self, branch: str) -> Path | None:
         self.find_calls += 1
         if self._scratch is not None and self._scratch.exists():
             return self._scratch

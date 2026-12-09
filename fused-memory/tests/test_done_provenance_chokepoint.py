@@ -21,7 +21,9 @@ from shared.task_metadata import DoneProvenance
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 DECLARED_KINDS = get_args(DoneProvenance.model_fields['kind'].annotation)
 CALLER_REFUSAL = 'DeterministicProvenanceCallerNotPermitted'

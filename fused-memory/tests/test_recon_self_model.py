@@ -161,7 +161,7 @@ class TestMarkerLifecycle:
         task id, so it is registered in MARKER_LIFECYCLE ONLY — MARKER_LIFECYCLE
         is a SUPERSET of the record_kind vocabulary, not a mirror of it.
         """
-        from fused_memory.reconciliation.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
+        from fused_memory.recon_state.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
 
         assert 'mem0_tombstone' not in LEDGER_GC_KINDS
         assert 'mem0_tombstone' not in m.MARKER_KINDS
@@ -169,7 +169,7 @@ class TestMarkerLifecycle:
     def test_ledger_gc_kinds_is_subset_of_marker_kinds(self):
         """recon_ledger.MARKER_KINDS (the GC-on-terminal marker subset) is a
         subset of the full record_kind vocabulary."""
-        from fused_memory.reconciliation.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
+        from fused_memory.recon_state.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
 
         assert set(LEDGER_GC_KINDS) <= set(m.MARKER_KINDS)
 
@@ -178,7 +178,7 @@ class TestMarkerLifecycle:
         recon_ledger.MARKER_KINDS exactly — i.e. exactly stage1_flag_marker,
         stage2_persistence_marker, and flag_for_stage2 are GC'd on terminal
         task; stage1_flag_suppression and cycle_summary are NOT."""
-        from fused_memory.reconciliation.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
+        from fused_memory.recon_state.recon_ledger import MARKER_KINDS as LEDGER_GC_KINDS
 
         gc_kinds = {
             kind
@@ -223,11 +223,12 @@ class TestMem0TombstoneDeleters:
         )
 
     def test_mem0_tombstone_deleters_match_live_delete_sites(self):
-        """Drift ratchet: MEM0_TOMBSTONE_DELETERS must equal the six live
-        deleter tags used by the three production call sites of
+        """Drift ratchet: MEM0_TOMBSTONE_DELETERS must equal the seven live
+        deleter tags used by the four production call sites of
         mem0_tombstone.record_mem0_deletion_tombstones (summary_pool.
         enforce_summary_pool_cap, task_knowledge_sync._sweep_stale_mem0_pool,
-        server.tools.consolidate_memories).
+        server.tools.consolidate_memories, and the MCP delete_memory tool via
+        server/delete_tombstone.py).
 
         KNOWN LIMIT of this ratchet: it catches a RENAMED or REMOVED deleter
         tag (the live import breaks or the set comparison fails), but a
@@ -238,12 +239,13 @@ class TestMem0TombstoneDeleters:
 
         Imports the stage modules lazily, inside the test body (costs ~20s
         cold) rather than at module scope, matching this file's existing
-        `from fused_memory.reconciliation.recon_ledger import MARKER_KINDS`
+        `from fused_memory.recon_state.recon_ledger import MARKER_KINDS`
         idiom (see test_mem0_tombstone_is_in_neither_marker_kinds_constant
         above) — recon_self_model itself must stay import-light.
         """
         from fused_memory.reconciliation.stages import memory_consolidator as mc
         from fused_memory.reconciliation.stages import task_knowledge_sync as tks
+        from fused_memory.server import delete_tombstone
         from fused_memory.server import tools as srv_tools
 
         expected = {
@@ -253,8 +255,11 @@ class TestMem0TombstoneDeleters:
             tks._STAGE2_CYCLE_SUMMARY_TRIM_SOURCE,
             mc._STAGE1_CYCLE_SUMMARY_TRIM_SOURCE,
             srv_tools._CONSOLIDATE_SOURCE,
+            delete_tombstone.MCP_DELETE_MEMORY_DELETER,
         }
         assert set(m.MEM0_TOMBSTONE_DELETERS) == expected
+        assert m.MCP_DELETE_MEMORY_DELETER == delete_tombstone.MCP_DELETE_MEMORY_DELETER
+        assert m.MCP_DELETE_MEMORY_DELETER in m.MEM0_TOMBSTONE_DELETERS
 
 
 class TestFormatMem0TombstoneDeleters:
@@ -292,10 +297,12 @@ def _sole_swept_id_flag() -> dict:
 
 
 class TestSweepDeletionGuardBenignSetIsTheDeleterTuple:
-    """sweep_deletion_guard's benign-deleter set IS MEM0_TOMBSTONE_DELETERS
-    (task 5271): every documented deleter clears a flag, and a deleter outside
-    the tuple does not.  Imports the guard lazily, per this file's import-light
-    idiom."""
+    """sweep_deletion_guard's documented-deleter set IS MEM0_TOMBSTONE_DELETERS
+    (task 5271): every documented deleter clears a flag for an ORDINARY
+    victim, and a deleter outside the tuple does not.  The one exception, an
+    MCP delete of a protected mirror, is pinned in
+    tests/reconciliation/test_sweep_deletion_guard.py.  Imports the guard
+    lazily, per this file's import-light idiom."""
 
     @pytest.mark.parametrize('deleter', m.MEM0_TOMBSTONE_DELETERS)
     @pytest.mark.asyncio

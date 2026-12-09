@@ -6,16 +6,28 @@ A plain module rather than conftest.py, for the reason ``_fm_helpers.py`` gives.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+import contextlib
+import json
+import logging
+import os
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fm_helpers import make_insufficient_quota_error
+from qdrant_client import AsyncQdrantClient
 from shared.cli_invoke import AgentResult
 
+from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.backends.task_backend_types import MetadataLookupResult
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig
+from fused_memory.middleware import curator_types
 from fused_memory.middleware.curator_types import (
+    EMBEDDING_INPUT_CLIPPED_EVENT,
     CandidateTask,
     CuratorDecision,
     PoolEntry,
@@ -24,7 +36,28 @@ from fused_memory.middleware.curator_types import (
     empty_pool_sizes,
     is_combine_eligible_status,
 )
+from fused_memory.middleware.task_curator import CorpusEmbedder, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
+
+
+def capture_embedding_cuts(caplog: pytest.LogCaptureFixture) -> None:
+    """Make *caplog* capture the curator_types INFO line clip_for_embedding emits per cut input."""
+    caplog.set_level(logging.INFO, logger=curator_types.logger.name)
+
+
+def embedding_cuts(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Every captured embedding-input cut fact, in emission order."""
+    return [
+        record
+        for record in caplog.records
+        if record.name == curator_types.logger.name
+        and record.getMessage().startswith(EMBEDDING_INPUT_CLIPPED_EVENT)
+    ]
+
+
+def embedding_cut_subjects(caplog: pytest.LogCaptureFixture) -> list[str | None]:
+    """The subject each captured embedding-input cut fact names, in emission order."""
+    return [record.__dict__['subject'] for record in embedding_cuts(caplog)]
 
 
 def make_config() -> FusedMemoryConfig:
@@ -117,6 +150,21 @@ def candidate_titles(prompt: str) -> list[str]:
     ]
 
 
+_POOL_ENTRY_HEADER = re.compile(r'^\[Task (?P<task_id>\S+)\] status=\S+ priority=\S+ source=(?P<stream>\S+) ')
+
+
+def pooled_task_ids(prompt: str) -> dict[str, str]:
+    """Each task id a curator *prompt* pools, mapped to the stream that pooled it.
+
+    Reads the header line ``curator_types.PoolEntry.render`` writes for each pool entry.
+    """
+    return {
+        found['task_id']: found['stream']
+        for found in map(_POOL_ENTRY_HEADER.match, prompt.splitlines())
+        if found is not None
+    }
+
+
 InvokeArm = AgentResult | BaseException | Callable[[dict[str, Any]], AgentResult]
 
 
@@ -162,9 +210,151 @@ def invoke_by_role(*, single: InvokeArm, batch: InvokeArm) -> AsyncMock:
     return AsyncMock(side_effect=invoke)
 
 
+@dataclass
+class CuratorLlm:
+    """The curator's scripted LLM boundary: every curator stage before the call runs for real.
+
+    ``single`` holds single-call verdicts and ``batch`` batch verdicts (``{'decisions': [...]}``),
+    each consumed first in, first out. An empty ``single`` answers create, and an empty ``batch``
+    creates every candidate the call carries. ``invoke`` is the ``invoke_with_cap_retry`` stand-in
+    to inject, and it records every call it answers.
+    """
+
+    single: list[dict[str, Any]] = field(default_factory=list)
+    batch: list[dict[str, Any]] = field(default_factory=list)
+    invoke: AsyncMock = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.invoke = invoke_by_role(single=self._single_verdict, batch=self._batch_verdict)
+
+    def _single_verdict(self, _call: dict[str, Any]) -> AgentResult:
+        if self.single:
+            return agent_result(self.single.pop(0))
+        return agent_result({'action': 'create', 'justification': 'CuratorLlm default: create'})
+
+    def _batch_verdict(self, call: dict[str, Any]) -> AgentResult:
+        if self.batch:
+            return agent_result(self.batch.pop(0))
+        return batch_create_result(candidates_in(call['prompt']))
+
+    def prompts(self, role: str) -> list[str]:
+        """The prompt of every recorded call of ledger *role*, in call order."""
+        return [call.kwargs['prompt'] for call in self.invoke.call_args_list if call.kwargs.get('role') == role]
+
+
+def combine_audit_records() -> list[dict[str, Any]]:
+    """Every record of the combine audit, oldest first; none when no combine has been audited.
+
+    Reads where ``TaskInterceptor`` appends it: ``combine_audit.jsonl`` under
+    ``DARK_FACTORY_DATA_DIR``, which ``conftest.py`` pins under each test's tmp_path.
+    """
+    path = Path(os.environ['DARK_FACTORY_DATA_DIR']) / 'combine_audit.jsonl'
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 def must_not_invoke() -> AsyncMock:
     """An ``invoke_with_cap_retry`` stand-in for paths that must never reach the LLM."""
     return AsyncMock(side_effect=tripwire('the curator must not call the LLM'))
+
+
+class ExhaustibleEmbedder:
+    """A corpus embedder that embeds every input to one unit vector until :meth:`exhaust`.
+
+    After that each call raises the credits-exhausted ``openai.RateLimitError``
+    of :func:`_fm_helpers.make_insufficient_quota_error`.
+    """
+
+    def __init__(self, dimensions: int) -> None:
+        self._vector = [1.0] + [0.0] * (dimensions - 1)
+        self._exhausted = False
+
+    def exhaust(self) -> None:
+        self._exhausted = True
+
+    async def create(self, input_data: str) -> list[float]:
+        if self._exhausted:
+            raise make_insufficient_quota_error()
+        return self._vector
+
+
+def exhaustible_embedder() -> ExhaustibleEmbedder:
+    """An :class:`ExhaustibleEmbedder` sized to :func:`make_config`'s embedder."""
+    return ExhaustibleEmbedder(make_config().embedder.dimensions)
+
+
+class KeyedEmbedder:
+    """A corpus embedder that embeds an input to the vector of the first keyword it contains.
+
+    Each direction is zero-padded to *dimensions*. An input naming no keyword
+    raises AssertionError, and after :meth:`exhaust` each call raises as
+    :class:`ExhaustibleEmbedder`'s does. ``TaskCurator.record_task`` logs and
+    swallows either, leaving that task without a vector rather than failing the
+    test, so a test that needs the vector asserts on it.
+    """
+
+    def __init__(self, dimensions: int, directions: Mapping[str, Sequence[float]]) -> None:
+        self._vectors = {
+            keyword: [*direction, *([0.0] * (dimensions - len(direction)))]
+            for keyword, direction in directions.items()
+        }
+        self._exhausted = False
+
+    def exhaust(self) -> None:
+        self._exhausted = True
+
+    async def create(self, input_data: str) -> list[float]:
+        if self._exhausted:
+            raise make_insufficient_quota_error()
+        for keyword, vector in self._vectors.items():
+            if keyword in input_data:
+                return vector
+        raise AssertionError(f'KeyedEmbedder: no keyword of {list(self._vectors)} in {input_data!r}')
+
+
+def keyed_embedder(directions: Mapping[str, Sequence[float]]) -> KeyedEmbedder:
+    """A :class:`KeyedEmbedder` sized to :func:`make_config`'s embedder."""
+    return KeyedEmbedder(make_config().embedder.dimensions, directions)
+
+
+def in_memory_corpus_curator(
+    embedder: CorpusEmbedder,
+    config: FusedMemoryConfig | None = None,
+    *,
+    taskmaster: TaskBackendProtocol | None = None,
+    qdrant_client: AsyncQdrantClient | None = None,
+    invoke: AsyncMock | None = None,
+    cwd: Path | None = None,
+) -> TaskCurator:
+    """A real TaskCurator over an in-memory Qdrant corpus embedded by *embedder*.
+
+    Its corpus also reads *taskmaster*'s store when one is given. *invoke* is
+    its LLM boundary, :func:`must_not_invoke` by default. *qdrant_client*
+    replaces the fresh in-memory client, for a test that records or refuses
+    corpus writes. *cwd* is the root its guard registries and premise probes
+    resolve against. The caller awaits ``curator.close()``, or enters
+    :func:`closing_curator`.
+    """
+    return TaskCurator(
+        config=config or make_config(),
+        taskmaster=taskmaster,
+        cwd=cwd,
+        invoke=must_not_invoke() if invoke is None else invoke,
+        embedder=embedder,
+        qdrant_client=(
+            AsyncQdrantClient(location=':memory:') if qdrant_client is None else qdrant_client
+        ),
+    )
+
+
+@contextlib.asynccontextmanager
+async def closing_curator(curator: TaskCurator) -> AsyncIterator[TaskCurator]:
+    """Yield *curator*, then await its ``close()`` whether or not the body raised."""
+    try:
+        yield curator
+    finally:
+        await curator.close()
 
 
 def zot_agent_result() -> AgentResult:
@@ -209,22 +399,55 @@ def answer_each_with(
     curator.curate_prepared = AsyncMock(side_effect=curate_prepared)
 
 
+def curator_double() -> MagicMock:
+    """An inert curator double for ``TaskInterceptor(curator=...)``; no verdict is wired.
+
+    Its post-create, re-embed, evict and close calls do nothing. ``close`` is
+    awaitable because ``TaskInterceptor.close()`` awaits it.
+    """
+    curator = MagicMock()
+    curator.note_created = MagicMock()
+    curator.record_task = AsyncMock(return_value=None)
+    curator.reembed_task = AsyncMock(return_value=None)
+    curator.evict_task = AsyncMock(return_value=None)
+    curator.close = AsyncMock(return_value=None)
+    return curator
+
+
+def curator_judging(
+    verdict: Callable[[CandidateTask], Awaitable[CuratorDecision]],
+) -> MagicMock:
+    """A curator double for ``TaskInterceptor(curator=...)`` that judges each candidate with *verdict*.
+
+    Its ``curate`` AsyncMock wraps *verdict* and is the per-candidate verdict,
+    so a test can count the candidates judged.
+    """
+    curator = curator_double()
+    curator.curate = AsyncMock(side_effect=verdict)
+    answer_each_with(curator, curator.curate)
+    return curator
+
+
+def curator_always(decision: CuratorDecision) -> MagicMock:
+    """A :func:`curator_judging` double that answers every candidate with *decision*."""
+    async def always(_candidate: CandidateTask) -> CuratorDecision:
+        return decision
+
+    return curator_judging(always)
+
+
 def curator_returning(*decisions: CuratorDecision) -> MagicMock:
     """A curator double for ``TaskInterceptor(curator=...)``.
 
     Its ``curate_prepared`` hands out *decisions* in order, one per bundle.
     """
-    curator = MagicMock()
+    curator = curator_double()
     answers = iter(decisions)
 
     async def next_decision(_candidate: CandidateTask) -> CuratorDecision:
         return next(answers)
 
     answer_each_with(curator, next_decision)
-    curator.note_created = MagicMock()
-    curator.record_task = AsyncMock()
-    curator.reembed_task = AsyncMock(return_value=None)
-    curator.close = AsyncMock()
     return curator
 
 
@@ -271,16 +494,16 @@ def hold_first_prepare(curator: Any) -> asyncio.Event:
     return release
 
 
-async def submit_as_one_batch(
-    interceptor: TaskInterceptor,
-    curator: Any,
-    submissions: Sequence[Mapping[str, Any]],
-    *,
-    project_root: str = '/project',
-) -> list[str]:
-    """Submit every entry of *submissions* so the curator worker judges them in one batch.
+SubmitStep = Callable[[Mapping[str, Any]], Awaitable[Mapping[str, Any]]]
 
-    The worker drains its queue only after the first ticket's prepare step
+
+async def file_as_one_batch(
+    curator: Any, submissions: Sequence[Mapping[str, Any]], submit: SubmitStep,
+) -> list[str]:
+    """File every entry of *submissions* through *submit* so *curator*'s worker judges them in one batch.
+
+    *submit* files one submission and returns the submit_task answer. The
+    worker drains its queue only after the first ticket's prepare step
     returns, and that step is held until every submission is queued. The
     first submission must therefore carry a title, so that its prepare step
     reaches ``curator.prepare_candidate``. Returns the ticket ids in
@@ -290,9 +513,22 @@ async def submit_as_one_batch(
     ticket_ids: list[str] = []
     try:
         for submission in submissions:
-            response = await interceptor.submit_task(project_root, **submission)
+            response = await submit(submission)
             assert 'ticket' in response, f'submit_task returned no ticket: {response!r}'
             ticket_ids.append(response['ticket'])
     finally:
         release.set()
     return ticket_ids
+
+
+async def submit_as_one_batch(
+    interceptor: TaskInterceptor,
+    curator: Any,
+    submissions: Sequence[Mapping[str, Any]],
+    *,
+    project_root: str = '/project',
+) -> list[str]:
+    """:func:`file_as_one_batch` through ``interceptor.submit_task`` at *project_root*."""
+    return await file_as_one_batch(
+        curator, submissions, lambda submission: interceptor.submit_task(project_root, **submission),
+    )

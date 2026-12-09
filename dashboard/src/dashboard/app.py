@@ -27,7 +27,7 @@ from typing import NamedTuple, cast
 import aiosqlite
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from shared.asyncio_tasks import abandon_task, track_task
 
@@ -38,10 +38,19 @@ from dashboard.api import memory as api_memory_routes
 from dashboard.api import merge_queue as api_merge_queue_routes
 from dashboard.api import orchestrators as api_orchestrators_routes
 from dashboard.api import prds as api_prds_routes
+from dashboard.api import quality as api_quality_routes
 from dashboard.api import task_prose as api_task_prose_routes
 from dashboard.api import tasks as api_tasks_routes
 from dashboard.api.clock import app_clock, install_clock, live_clock
 from dashboard.api.window import _parse_window, with_window
+from dashboard.asset_build import (
+    AssetBuild,
+    AssetBuildHeaders,
+    app_asset_build,
+    inject_page_build,
+    install_asset_build,
+)
+from dashboard.background_loops import PRODUCTION_LOOPS, BackgroundLoops
 from dashboard.config import DashboardConfig
 from dashboard.data import memory as memory_data
 from dashboard.data import redux_api
@@ -100,19 +109,11 @@ from dashboard.data.reconciliation import (
     partition_burst_state,
 )
 from dashboard.data.scheduler import get_scheduler_snapshot
-from dashboard.data.task_snapshot import ROW_READ_STATUSES
+from dashboard.data.task_snapshot import ROW_READ_FIELDS, ROW_READ_STATUSES
 from dashboard.data.tasks import fetch_task_page
 from dashboard.data.utils import safe_gather_result
 from dashboard.data.write_journal import MEMORY_OPS_FRESHNESS_BOUND_SECONDS, get_memory_ops
-from dashboard.http_pool import reaper_loop
-from dashboard.loops import (
-    _burndown_loop,
-    _BurndownStore,
-    _metrics_loop,
-    _MetricsStore,
-    _quality_loop,
-    _QualityStore,
-)
+from dashboard.loops import _BurndownStore, _MetricsStore, _QualityStore
 from dashboard.project_dbs import _cost_dbs, _cost_sources
 
 _pkg_dir = Path(__file__).parent
@@ -291,8 +292,11 @@ async def _close_each(*closers: Callable[[], Awaitable[object]]) -> None:
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI, *, loops: BackgroundLoops = PRODUCTION_LOOPS):
     """Manage shared resources: HTTP client, DB connection pool.
+
+    ``loops`` is the seam for a test to observe or replace the background
+    loops this starts; production takes ``PRODUCTION_LOOPS``.
 
     **Shutdown closes the objects THIS lifespan opened, held in locals — never
     whatever ``app.state`` happens to point at by then** (task 3466).
@@ -320,7 +324,8 @@ async def lifespan(app: FastAPI):
     this lifespan would wire its stores and loops to a config it never built.
     ``app.state`` assignment is retained purely for request handlers (which
     read ``request.app.state.config``) and for the tests that swap it.
-    ``_metrics_loop``'s docstring above states the resulting invariant in full;
+    ``dashboard/src/dashboard/loops.py::_metrics_loop``'s docstring states the
+    resulting invariant in full;
     ``dashboard/tests/test_lifespan_resource_binding.py`` pins it.
 
     **Shutdown also reaps detached cache refreshes**, which are the one thing
@@ -352,6 +357,7 @@ async def lifespan(app: FastAPI):
     config = DashboardConfig.from_env()
     app.state.config = config
     install_clock(app, live_clock)
+    install_asset_build(app, AssetBuild.at_start(_redux_dir))
     http_client = httpx.AsyncClient(
         follow_redirects=True,
         limits=_build_http_limits(config),
@@ -390,19 +396,20 @@ async def lifespan(app: FastAPI):
     # The reaper reclaims pool connections a cancelled request orphaned, which
     # httpcore itself cannot: dashboard/src/dashboard/http_pool.py states the
     # mechanism. It takes the LOCAL http_client — never app.state.http_client —
-    # for the reason _metrics_loop's docstring gives in full (task 3771).
+    # for the reason dashboard/src/dashboard/loops.py::_metrics_loop's docstring
+    # gives in full (task 3771).
     samplers = (
         (
-            asyncio.create_task(_burndown_loop(burndown_store, config, http_client)),
+            asyncio.create_task(loops.burndown(burndown_store, config, http_client)),
             asyncio.create_task(
-                _metrics_loop(metrics_store, app, pool=pool, http_client=http_client)
+                loops.metrics(metrics_store, app, pool=pool, http_client=http_client)
             ),
-            asyncio.create_task(_quality_loop(quality_store, config)),
+            asyncio.create_task(loops.quality(quality_store, config)),
         )
         if config.samplers_enabled
         else ()
     )
-    reaper_task = asyncio.create_task(reaper_loop(http_client))
+    reaper_task = asyncio.create_task(loops.reaper(http_client))
     background = (*samplers, reaper_task)
 
     yield
@@ -435,6 +442,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title='Dark Factory Dashboard', lifespan=lifespan)
+app.add_middleware(AssetBuildHeaders)
 app.mount('/static', StaticFiles(directory=str(_pkg_dir / 'static')), name='static')
 
 # Route table for the handlers extracted out of this file (task 5586). Each
@@ -449,6 +457,7 @@ app.include_router(api_escalations_routes.router)
 app.include_router(api_task_prose_routes.router)
 app.include_router(api_invariants_routes.router)
 app.include_router(api_prds_routes.router)
+app.include_router(api_quality_routes.router)
 
 
 # ---------------------------------------------------------------------------
@@ -457,9 +466,11 @@ app.include_router(api_prds_routes.router)
 
 
 @app.get('/')
-async def index() -> FileResponse:
-    """Serve the React SPA entry point."""
-    return FileResponse(_redux_dir / 'index.html', media_type='text/html')
+async def index(request: Request) -> HTMLResponse:
+    """Serve the React SPA entry point, carrying the asset build it boots with."""
+    build = app_asset_build(request.app)
+    html = (_redux_dir / 'index.html').read_text(encoding='utf-8')
+    return HTMLResponse(inject_page_build(html, build.on_disk() if build else None))
 
 
 @app.get('/api/health')
@@ -688,6 +699,7 @@ async def _fanout_probe_completion(
     await fetch_task_page(
         client, config, config.project_root,
         statuses=sorted(ROW_READ_STATUSES), page_size=1, offset=0,
+        fields=ROW_READ_FIELDS,
     )
     return asyncio.get_running_loop().time()
 
@@ -882,7 +894,7 @@ async def healthz(request: Request) -> JSONResponse:
     #     kills (plans/dashboard-availability-prd.md task epsilon,
     #     Resolved-decision 1).
     #  3. Task 4789 has since bounded the refresh latch
-    #     (mcp_fanout._LOCK_ACQUIRE_TIMEOUT_SECONDS = 15.0, plus a tracked
+    #     (mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS = 15.0, plus a tracked
     #     self-healing bypass), so the specific unbounded wedge a restart once
     #     cleared can no longer persist. The residual is a slow or hung MCP
     #     SUBSTRATE, which is not in this process -- restarting the dashboard
@@ -1100,6 +1112,13 @@ def _fused_memory_unreachable_response(errors: list[str]) -> JSONResponse:
     )
 
 
+def _fused_memory_outcome_unknown_response(errors: list[str]) -> JSONResponse:
+    return JSONResponse(
+        {'error': 'fused_memory_outcome_unknown', 'detail': '; '.join(errors)},
+        status_code=502,
+    )
+
+
 async def _mcp_write_proxy(
     http_client: httpx.AsyncClient,
     config: DashboardConfig,
@@ -1111,9 +1130,14 @@ async def _mcp_write_proxy(
     """The single MCP-write proxy behind the curator-cancel and scheduler write routes.
 
     Validation and argument construction stay in the calling route handler.
-    This fans *tool_name* out over all fused_memory_urls and returns the first
-    success, rendering transport errors, mapping not_found to 404 when
-    *treat_not_found_as_404*, and answering 502 when every URL fails.
+    This calls *tool_name* on fused_memory_urls in order, rendering transport
+    errors and mapping not_found to 404 when *treat_not_found_as_404*. It fails
+    over to the next URL only when the failure proves the request never reached
+    the server, answering 502 ``fused_memory_unreachable`` when every URL fails
+    that way. Any other failure answers 502 ``fused_memory_outcome_unknown``
+    without trying another URL, because every URL reaches the same store and
+    none of these tools is idempotent (DESIGN.md "Curator Tickets & Routing
+    Invariant").
     """
 
     async def _call(url: str) -> JSONResponse:
@@ -1141,6 +1165,7 @@ async def _mcp_write_proxy(
         # stays quiet and the failure is reported exactly once.
         log_failures=False,
         offline_result=_fused_memory_unreachable_response,
+        ambiguous_result=_fused_memory_outcome_unknown_response,
     )
 
 
@@ -1467,7 +1492,13 @@ async def api_scheduler_override(request: Request) -> JSONResponse:
 
 @app.post('/api/v2/dashboard/scheduler/clear-override')
 async def api_scheduler_clear_override(request: Request) -> JSONResponse:
-    """Proxy POST /scheduler/clear-override → clear_task_priority_override MCP tool."""
+    """Proxy POST /scheduler/clear-override → clear_task_priority_override MCP tool.
+
+    Without ``fields`` the whole override row is cleared. With ``fields`` each
+    named field is cleared by its own call, because the tool clears one
+    ``field`` per call; the first response that is not a 200 is returned, else
+    the last one.
+    """
     try:
         body = await request.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -1486,9 +1517,10 @@ async def api_scheduler_clear_override(request: Request) -> JSONResponse:
 
     fields = body.get('fields')
     if fields is not None:
-        if not isinstance(fields, list):
+        if not isinstance(fields, list) or not fields:
             return JSONResponse(
-                {'error': 'invalid_fields', 'detail': 'fields must be a list'}, status_code=400
+                {'error': 'invalid_fields', 'detail': 'fields must be a non-empty list'},
+                status_code=400,
             )
         invalid = [f for f in fields if f not in _VALID_CLEAR_FIELDS]
         if invalid:
@@ -1497,15 +1529,25 @@ async def api_scheduler_clear_override(request: Request) -> JSONResponse:
                 status_code=400,
             )
 
-    args: dict = {'task_id': task_id, 'project_root': project_root}
-    if fields is not None:
-        # Translate 'ttl_until' → 'ttl': the dashboard boundary speaks 'ttl_until'
-        # (matching the row shape), but the MCP tool's wire format uses 'ttl'.
-        args['fields'] = ['ttl' if f == 'ttl_until' else f for f in fields]
-
     config: DashboardConfig = request.app.state.config
     http_client: httpx.AsyncClient = request.app.state.http_client
-    return await _mcp_write_proxy(http_client, config, 'clear_task_priority_override', args)
+    row = {'task_id': task_id, 'project_root': project_root}
+
+    async def clear(args: dict) -> JSONResponse:
+        return await _mcp_write_proxy(http_client, config, 'clear_task_priority_override', args)
+
+    if fields is None:
+        return await clear(row)
+    for field_name in fields[:-1]:
+        response = await clear({**row, 'field': _mcp_clear_field(field_name)})
+        if response.status_code != 200:
+            return response
+    return await clear({**row, 'field': _mcp_clear_field(fields[-1])})
+
+
+def _mcp_clear_field(field_name: str) -> str:
+    """The dashboard boundary speaks 'ttl_until' (the row shape); the tool's field is 'ttl'."""
+    return 'ttl' if field_name == 'ttl_until' else field_name
 
 
 @app.post('/api/v2/dashboard/scheduler/reorder-pin-queue')
@@ -1551,7 +1593,7 @@ async def api_scheduler_reorder_pin_queue(request: Request) -> JSONResponse:
         http_client,
         config,
         'reorder_pin_queue',
-        {'task_ids': task_ids, 'project_root': project_root},
+        {'ordered_task_ids': task_ids, 'project_root': project_root},
         treat_not_found_as_404=False,
     )
 

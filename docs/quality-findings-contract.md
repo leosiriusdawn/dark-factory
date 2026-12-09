@@ -18,8 +18,9 @@ disposition lives; and how one run schedules the next.
 A finding is a claim that a specific part of the code raises the cost or
 risk of the next change, in the sense of `docs/code-quality.md`, located
 precisely enough that another agent can re-verify it at a later commit.
-Everything else a run learns (counts, trends, caveats, method notes) is
-report prose, not a finding.
+A live correctness defect (§6) is recorded as a finding too. Everything
+else a run learns (counts, trends, caveats, method notes) is report
+prose, not a finding.
 
 Every finding carries these fields, in the instrument's committed artefact:
 
@@ -83,6 +84,9 @@ key in `area`, so keys join across instruments. One rule maps a path to an
 area — the project's `review/briefing.yaml` subproject whose member
 directory contains the path, with the project's `/review-all` overlay
 naming the rule for paths under no member — and every instrument uses it.
+One implementation applies it: `shared/src/shared/finding_area.py`, whose
+`load_area_map(project_root)` returns an `AreaMap` whose `area_of(anchor)`
+gives the area.
 A project whose briefing omits a workspace member has a briefing defect,
 fixed with `/review-briefing`, not a new area list.
 
@@ -141,6 +145,16 @@ Two routes, chosen by the finding's class, recorded on the finding:
   deliberation with the human, then a program doc, then `/prd`, which files
   tasks under `planning_mode` and stamps the finding keys (§8) on them.
 
+A live correctness defect (wrong behaviour in landed code today) never
+waits for deliberation, whatever the class of the finding that exposed
+it: the instrument records the defect as its own mechanical finding (its
+anchor, the behaviour, the fix that stops it) and files it by the
+mechanical route. Any structural finding behind it still goes to
+deliberation, citing the defect's key in its `statement`. `/prd` stamps
+only the structural finding's key on the tasks it files, never the
+defect's, so a §8 key lookup on the defect finds only the defect's own
+task.
+
 A finding whose proposal is "split this file" or "reduce this number" is
 structural by definition; heuristic 14's measurement protocol in
 `docs/code-quality.md` applies before any split is proposed.
@@ -175,7 +189,27 @@ metadata.x_finding_run   = "<run_id>"         # the run that filed it
 metadata.x_supersedes_task = <task id>        # only when §8 step 1c applies
 metadata.x_acceptance_reason = "<text>"       # only on an accepting task (§7), set when it is cancelled
 metadata.source          = "<instrument>"     # existing convention
+metadata.finding_set_hold = {ruling: "<who, when, which finding>"}
+                                              # only on a cleanup set a ruling says is not
+                                              # scheduled individually; holds it
 ```
+
+`finding_set_hold` is not Tier-C: it is a registered submodel
+(`shared/src/shared/followup_hold_records.py::FindingSetHold`), validated at
+the write boundary. Stamped on every member of a low cleanup set, it holds
+the set behind its project's follow-up holder on either filing path, the
+ticket path or `planning_mode` (`plans/follow-up-filing-shape-prd.md` §3
+decision 9). The instrument confirms the hold on every member it files. A
+`planning_mode` answer carries `held_by` when the member was held. On the
+ticket path `resolve_ticket` does not return it, so read the task's
+`metadata.followup_hold` with `get_task`. The ruling is not enforced on a
+member left unheld. The fused-memory log carries a WARNING naming the task
+and why, for example a priority above `low`. The report records the member
+as unheld rather than assuming it was held.
+
+<!-- findings-defect-pointer:begin  mirrored in docs/quality-findings-contract.md §8 and the three filing skills; pinned by tests/scripts/test_findings_defect_pointer_mirror.py -->
+Correctness findings declare `metadata.defects` with `origin = review_instrument` and `ref = finding:<fk-key>`; maintainability findings never do. The entry's shape and the filing recipe are in `docs/task-authoring.md` §8, "Defect keys".
+<!-- findings-defect-pointer:end -->
 
 Before filing, in this order, and the report records the step that
 decided each finding:
@@ -184,7 +218,15 @@ decided each finding:
    value=<key>)` (fused-memory MCP), which matches a list-valued
    `x_finding_key` by membership.
    a. A task in `pending`, `in-progress`, `blocked`, `deferred` or
-      `merge-deferred` → disposition `filed:<id>`; do not file.
+      `merge-deferred` → disposition `filed:<id>`; do not file. If that
+      task is held (it depends on its project's follow-up holder,
+      `docs/task-authoring.md` §3.4), append the finding key to its
+      `x_finding_key` with `update_task(metadata_mode='additive')`. That
+      promotes it with `by=citation` (`ref` = the key), so it dispatches.
+      A held task carrying `finding_set_hold` is not appended to: it stays
+      held as a set, and an append would not promote it anyway (the
+      citation is deferred, `plans/follow-up-filing-shape-prd.md` §3
+      decision 14).
    b. A `cancelled` task carrying `x_acceptance_reason` → `accepted:<id>`;
       do not file. A `cancelled` task without it was abandoned, not
       accepted: treat as absent and continue to step 2.
@@ -193,12 +235,24 @@ decided each finding:
 2. **Semantic lookup.** `search_tasks` with a paraphrase of the statement at
    `score_threshold ≥ 0.6`; its corpus excludes `deferred` tasks, which is
    why step 1 runs first. A plausible match is read with `get_task` before
-   deciding.
+   deciding. A plausible match on a held task gets the same append as in
+   step 1a, with the same exception for a task carrying `finding_set_hold`,
+   and is recorded as `filed:<id>`.
 3. **Curator.** The ticket path's own `candidate_key` dedup is the last net,
    never the first.
 
 A run that cannot perform step 1 (store unreachable) files nothing and
-says so in its report.
+says so in its report. A `search_tasks` reply carrying `degraded: true`
+reports an embedder or Qdrant outage, which also blinds the curator's own
+semantic dedup and leaves only its `candidate_key` net, so it holds the
+finding: it is not filed this run, the report records the hold against it,
+and the next run retries it. Any other `search_tasks` reply carrying `error` (a transport
+failure, or a refusal of that one query) means step 2 was not performed,
+never "no match": the finding goes on to step 3, since holding on a
+deterministic refusal would strand it on every run, and the report records
+against that finding that step 2 did not run.
+
+The lane instruments of §13 follow this protocol with the departures listed there.
 
 ## 9. Consumption between instruments
 
@@ -302,3 +356,99 @@ measurements and claims; a defence of a decision made in deliberation
 goes in the program doc or the task record; rationale that must outlive
 the run goes in `docs/` with a pointer from the code. A report is never
 the home of a rule.
+
+## 13. Lane instruments: the verify cache's stage-1 report and the test-environment census
+
+Two lane commands file findings with no human in the run.
+`verify-cache-report` (`orchestrator verify-cache report`) files its table 1,
+"Depends on what it should not", and its table 3, "Fails only under
+observation", once a test has been flagged in three observed passes running.
+`verify-cache-env-census` files a test that fails in two censuses running,
+per switch. Both file through one helper,
+`orchestrator/src/orchestrator/verify_cache/defect_filing.py::file_rows`. A
+row is one site, and one task is filed per site. The report's tables 2 and 4
+are structural and file nothing (§6). The spec is
+`plans/verify-result-cache-prd-a7-per-test.md` A7.4 and A7.20.
+
+They follow §8 with three departures:
+
+1. **No step 2.** A semantic match needs a reader. Step 1 runs, then step 3.
+2. **The run record is a file under the main checkout's `data/`**,
+   `data/verify_cache/defect_filing/<lane command>.json`, not a committed
+   report, because a lane command cannot commit. It records, for each
+   attempt, whether the task server answered the key lookup.
+3. **A task that carries the key is never filed again**, whatever its
+   status: open, `done`, or `cancelled` with or without
+   `x_acceptance_reason`. This replaces steps 1b and 1c for these
+   instruments.
+
+**Anchor.** A frame or a module takes §1's `path::Type.method` or `path`
+form. A file a child process reads is anchored `child:<program>:<path>`
+(open question 16 of the spec). The program is written repo-relative when
+it is tracked and by its file name otherwise. The path is written `~/…`
+under the user's home, repo-relative inside the checkout and absolute
+otherwise. So the key is reproducible from the row and the same on every
+host. The helper refuses an absolute program and a path in the home not
+written `~/…`. An anchor is already in §2's normal form; the helper refuses one that
+is not (a pytest node id `path::Class::test` is written `path::Class.test`).
+The area is §3's rule applied to the anchor. A `child:` anchor lies
+under no member and takes `repo`.
+
+**Primary tags**, one per table:
+
+| Lane command | Table | Primary tag |
+|---|---|---|
+| `verify-cache-report` | 1, Depends on what it should not | `kind:depends-on-what-it-should-not` |
+| `verify-cache-report` | 3, Fails only under observation | `kind:fails-only-under-observation` |
+| `verify-cache-env-census` | the working-directory list (`--check working-directory`) | `kind:census-working-directory` |
+| `verify-cache-env-census` | the home-and-git list (`--check home-and-git`) | `kind:census-home-and-git` |
+
+**Severity** (open question 10). A band by the row's summed test time:
+`high` at 300 s or more, `medium` at 30 s or more, `low` below. The band is
+raised to a floor per table: table 1 `low`, table 3 `medium`, both census
+lists `high`, because each failing test holds its switch's predicate.
+
+**Metadata.** §8's `x_finding_key` (a list), `x_finding_run` (the attempt's
+run id) and `source` (the lane command's name). Never `metadata.defects`:
+these are test-quality findings, not correctness defects.
+
+**The cap and the hold.** An instrument makes at most `cap` submissions in
+any window of its filing interval, by a last-filing stamp in the run record.
+Every submission counts, a resubmission included. Rows are taken largest
+summed test time first, and rows over the cap are counted "not yet filed".
+Rows the caller holds are not filed: the report holds rows under the user's
+home until the home switch (H2) has landed.
+
+**Tickets**, by `skills/_shared/ticket-failure-handling.md`, with two
+departures, marked below, because a lane command runs again and again with
+no reader to hand a ticket to:
+
+- `created`: filed.
+- `combined`: the key is added to the target task's `x_finding_key`. The
+  union is written with `update_task(metadata_mode='merge')`, because
+  `additive` keeps an old scalar value.
+- `refused` or `cancelled`: dropped in the run record and never submitted
+  again.
+- `failed`: `server_restart` or `unknown_ticket` is resubmitted once, so a
+  key is submitted at most twice. Any other reason is dropped. Departure:
+  `unknown_ticket` is resubmitted at any resolve, not only when a second
+  resolve of an open ticket returns it.
+- `pending` or `awaiting_curation`: resolved again at the next attempt,
+  never resubmitted. Departure: an open ticket is resolved at every attempt
+  until it is decided, not at most twice.
+
+A submitted key stays in the run record until a lookup finds it on a task.
+A key waiting to be resubmitted holds no ticket, so it also leaves once its
+row is gone.
+
+**The lookup.** Every attempt looks up the keys of all its rows, held ones
+included, and of every ticket in its run record. It calls the task server
+even when it has nothing to file. An attempt whose lookup was not answered
+in full files and resolves nothing, and records that it was not answered
+and how many of its lookups were.
+
+**One attempt at a time.** An attempt holds an exclusive lock on its run
+record's `.lock` sibling from reading the record to writing it. An attempt
+by the same lane command that begins meanwhile, say a hand-run report
+during the lane's own pass, raises `FilingInProgress` before any call and
+files nothing, so two attempts cannot both find the window open.

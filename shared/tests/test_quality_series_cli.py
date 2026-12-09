@@ -20,6 +20,8 @@ from quality_series_fixtures import (
 
 from shared.quality_series import cli, landings, rows_for, summary
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _SRC = Path(__file__).resolve().parent.parent / 'src'
 POST_MERGE = 'post_merge_verify'
 

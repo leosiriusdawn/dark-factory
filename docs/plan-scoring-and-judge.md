@@ -258,7 +258,7 @@ worktree, and return a structured JSON verdict.
 You MUST output ONLY valid JSON matching the schema provided by the
 --json-schema flag. No markdown fences, no prose outside the JSON.
 """,
-    allowed_tools=[*_ANALYSIS_TOOLS, *_JCODEMUNCH_TOOLS],
+    allowed_tools=[*_ANALYSIS_TOOLS],
     disallowed_tools=['Edit', 'Write'],
     default_model='sonnet',
     default_budget=0.50,
@@ -860,8 +860,11 @@ collection, no new predicate:
 
 ```
 plan_rate     = (n_admitted - no_plan) / n_admitted
-cost_per_plan = (spend over ADMITTED plan-only cells) / (n_admitted - no_plan)
+cost_per_plan = (candidate spend over ADMITTED plan-only cells) / (n_admitted - no_plan)
 ```
+
+Candidate spend is defined in "A plan-only cell's cost is its candidate's
+spend (task 3848)" under "The composite report (task 3099)" below.
 
 | Figure | Composite row key | θ aggregate key | Rendered column |
 |---|---|---|---|
@@ -1071,6 +1074,166 @@ unrecognised stage or cause loads as `(architect, legacy_unclassified, <raw
 string>)`, and a tainted legacy cell with no string gets `(architect,
 legacy_unclassified, '')`. A live run never produces `legacy_unclassified`.
 
+### Workflow cells: refusals and the outcome gate (task 9919)
+
+Code: `orchestrator/src/orchestrator/workflow.py::WorkflowMetrics.record_invocation`
+and `::FailedInvocation`; under `orchestrator/src/orchestrator/evals/`,
+`measurement.py::workflow_invocation_errors`, `metrics.py::workflow_taint_stamps`
+and `::reached_done`, `runner.py::collect_metrics`,
+`cell_admission.py::is_unmeasurable` and
+`composite_report.py::build_composite_report`.
+
+Before task 9919 only the architect cell recorded refusals. A workflow cell
+whose debugger the provider refused with HTTP 429 persisted `cap_tainted:
+false` and `invocation_errors: null`, and a blocked cell whose tree verified
+persisted a composite of 0.85, outranking a done one.
+
+**Recording.** `WorkflowMetrics.record_invocation`, the one place every
+returned invocation is folded, keeps each unsuccessful one as a
+`FailedInvocation`: the role, the backend it ran on and the `AgentResult`.
+These are raw facts; the workflow learns no eval vocabulary.
+
+**Classifying.** `measurement.py::workflow_invocation_errors` runs each one
+through `classify_unmeasured`, the ladder above, and keeps only the transport
+refusals. A record has stage `workflow` and names the role in its reason:
+
+```json
+"invocation_errors": [
+  {"stage": "workflow", "cause": "api_error", "reason": "debugger: HTTP 429"}
+]
+```
+
+There is one stage rather than one per role, because role names are
+open-ended (`reviewer_<name>` comes from config). An ordinary content failure,
+such as a debugger that ran and did not fix the tests, yields no record.
+
+**Stamping.** `metrics.py::workflow_taint_stamps` turns the records into
+`invocation_errors` (the records, or `None`) and `cap_tainted`.
+`collect_metrics` stamps the pair and logs one WARNING for a tainted cell. The
+failed-collection fallback in `runner.py::_cell_metrics` stamps the same pair,
+or neither when the record is unreadable, so an unreadable record reads as
+not recorded, never as untainted.
+
+**Any returned refusal taints the whole cell.** Once the provider refuses one
+role, the rest of the trajectory (extra debug cycles, an early block) measures
+its quota window, not the candidate: task 3118's invariant, one role over. So
+`cell_admission.py::is_unmeasurable` drops a tainted workflow cell from every
+measured pool of the composite report (composite, quality, cost, latency, CI,
+`tests_pass_rate` and the efficiency floors), and the row counts it in
+`workflow_cap_excluded`, rendered as the trailing `wf_excluded` column. That
+count is disjoint from `plan_quality_cap_excluded`, which stays architect-only.
+
+Only an invocation that returns is recorded. When every Claude account stays
+capped past the cap-wait bound, `invoke_with_cap_retry` raises
+`AllAccountsCappedException` out of `TaskWorkflow._invoke` instead. The cell
+then blocks with `cap_wait_exceeded_sanity_bound` and persists untainted, so it
+stays in the measured pools at composite 0.0.
+
+The cell's wall-clock `timeout` outcome is not a refusal and is not recorded:
+as above, it is candidate-attributable. A single invocation is judged on its
+own `AgentResult`, by the ladder above. One that timed out with zero transcript
+turns is a `wedge`, and one whose provider answered 5xx is a `server_error`,
+whether or not it also timed out. Either is a refusal and taints the cell.
+
+**The outcome gate.** `metrics.py::reached_done` is the one predicate. Only
+`done` is a finished run; `blocked`, `cancelled`, `timeout` and any unknown
+string are unfinished. An unfinished workflow cell produced no finished
+answer, so:
+
+- `collect_metrics` persists `composite_score = 0.0` for it, whatever its
+  tree's verify says.
+- `build_composite_report` passes `unfinished=True` to `blend_composite`, a
+  hard gate beside `no_plan`. The read-time gate is needed because the corpus
+  on disk already holds non-done cells with non-zero composites. Zeroing the
+  quality axis alone would not do: the 0.4 of cost and latency credit would
+  still let such a cell outrank a done one, the hole `no_plan` closed in task
+  3302.
+- An unfinished trial does not count as passed for the efficiency floor: it is
+  cheap and fast because it stopped.
+
+A plan-only cell is exempt. An architect cell's outcome says only that the
+architect ran, and its plan score is the measurement.
+
+**ZCode refusals carry their status.** A ZCode run the provider refused exits
+1 with empty stdout and a JavaScript error dump on stderr.
+`agents/zcode_backend.py::_failure` lifts the dump's last `responseStatus: NNN`
+into `AgentResult.api_error_status`, as `agents/mimo_backend.py::_api_error_status`
+does for MiMo, so the classifier sees the 429.
+
+### Workflow cells: per-role usage (task 9968)
+
+Code: `orchestrator/src/orchestrator/workflow.py::InvocationUsage` and
+`::WorkflowMetrics.record_invocation`; under `orchestrator/src/orchestrator/evals/`,
+`metrics.py::role_usage`, `::role_cli_cost_untrusted`, `::candidate_usage` and
+`::CANDIDATE_WORKFLOW_ROLES`, and `runner.py::collect_metrics`.
+
+Before task 9968 a workflow cell's token, turn and cost figures summed every
+role, and `collect_metrics` priced all of the tokens at
+`config.models.implementer` under one cell-wide CLI trust flag. A proxied
+candidate cell therefore priced its native Claude judge and reviewer at the
+candidate's rate, or at `FALLBACK_PRICE` when the candidate was unlisted, and
+no per-arm check could tell the candidate's cache writes from the reviewer's.
+
+**Recording.** `record_invocation` keeps one `InvocationUsage` per returned
+invocation, failed or not: the route it ran on, its four token counts, its
+turns and its CLI cost figure. Like `FailedInvocation` it is a raw fact.
+`WorkflowMetrics.dispatched_routes` is derived from these records.
+
+**Pricing.** `role_usage` groups the records by role and by the model the
+route ran on, and prices each group through `resolve_cost_usd` at that model.
+Routing can move a role off its seat, so each model's share is priced at that
+model's own entry. A role's CLI figure is untrusted only when the env it ran
+under reached a proxied `ANTHROPIC_BASE_URL`: `env_overrides` reach the
+`config.py::ENV_OVERRIDE_ROLES` roles (implementer and debugger), and
+`role_env_overrides[role]` merges last, as in
+`workflow.py::TaskWorkflow._build_agent_env`. So a proxied cell prices a
+listed candidate from the price table and its native Claude roles at their
+own CLI figures (`cli`), never at `unpriced_proxy`.
+
+**The cell's figures.** `cost_usd` keeps its meaning, the cell's whole spend.
+It is the sum of every role's cost, labelled by
+`metrics.py::summarize_cost_sources`, so it reads `mixed` when the roles'
+sources differ, as on a proxied cell whose Claude roles take the CLI figure.
+A native cell on an unlisted (Claude) model resolves every role to `cli`, so
+its figures are unchanged. A native cell on a listed model does change: the
+codex and gemini models are in the default `OrchestratorConfig.prices`
+table, and such a cell used to price every role's tokens, its Claude judge
+and reviewer included, at the candidate's rate. It now prices the candidate
+from the table and its Claude roles at their CLI figures, so its `cost_usd`
+moves and its `cost_source` reads `mixed`. Its `cost_usd` is therefore not
+comparable with a cell of the same config written before task 9968, and a
+fixture group mixing the two vintages compares unlike figures. The token and
+turn fields stay whole-workflow totals.
+
+**The breakdowns.** `role_usage` holds, per role, the invocations, turns, the
+four token counts, `cost_usd` and `cost_source`. `candidate_usage` is their
+sum over `CANDIDATE_WORKFLOW_ROLES[role_under_test]`: implementer and debugger
+for an implementer cell, the judge for a judge cell, the architect for an
+architect cell, and all three for an end-to-end cell. This candidate axis is
+deliberately separate from the trust axis. A judge cell's `env_overrides` are
+the pinned implementer's, so summing the env roles would label the pinned
+implementer's spend as the judge candidate's.
+
+**The composite cost axis is unchanged.** It still reads `cost_usd` through
+`cell_admission.py::candidate_cost_usd`: per task 3848 (see "The composite
+report (task 3099)" below), a workflow cell keeps its completion-judge spend.
+Moving that axis to `candidate_usage` would need its own decision. The row's
+`cost_source` label does read the candidate: a cell's
+`candidate_usage['cost_source']` where recorded, else its `cost_source`
+(`composite_report.py::_candidate_cost_source`). Otherwise the pinned Claude
+roles' `cli` would turn every listed or proxied candidate's row into `mixed`,
+and a candidate priced at `unpriced_proxy` would never show on the report.
+`compare.py`'s cost line still prints the cell-wide label.
+`judge_cost_usd` keeps its source, the workflow's CLI figure. The eval judge
+seats an unlisted Claude model, so that figure equals the judge's
+`role_usage` cost.
+
+**Not recorded reads null.** A cell written before task 9968, an architect
+cell and a cell whose collection raised all read `role_usage` and
+`candidate_usage` as `null`. The failed-collection fallback in
+`runner.py::_cell_metrics` stamps no cost-bearing field, so a breakdown never
+sits beside a missing cell total.
+
 ### Scoring instruments: unmeasured, never a tie or zero (task 6736)
 
 Code: `reviewer_trial/scorer.py::match_issues`, `judge.py::run_judge` and
@@ -1139,9 +1302,16 @@ Code: `reviewer_trial/runner.py::PanelRunKey`, `::run_panel_cached`,
 `orchestrator/src/orchestrator/evals/`).
 
 **One keyed panel cache.** `run_panel_cached` is the only panel cache, and
-`run_panel` stamps every result with a `PanelRunKey`. That key holds three
+`run_panel` stamps every result with a `PanelRunKey`. That key holds five
 things: a sha256 of the price table the caller passed (None when the call was
-unpriced), whether a usage gate was offered, and the diff cap. Each key has
+unpriced), whether a usage gate was offered, the diff cap, the reviewer turn
+cap, and each reviewer's USD budget, in panel order. The turn cap is
+production's `max_turns.reviewer` unless the caller overrides it
+(`reviewer_trial/variants.py::trial_reviewer_max_turns`). A reviewer's budget
+is its arm's pinned budget, or production's `budgets.reviewer` for an arm that
+pins none (`variant_a`, `variant_a_xhigh`), through
+`reviewer_trial/variants.py::trial_reviewer_budget`. `campaign
+--production-budget` overrides production's value. Each key has
 its own file, `<results_dir>/<variant>__<diff>__<key digest>.json`, written
 atomically. A stored panel is reused only when it records the requested
 variant and diff and an equal key. So an entry written by `smoke` or
@@ -1163,13 +1333,30 @@ table.
 
 **Backfill (INV-13).** Panel entries written before this task carry no
 `run_key` and sit at the bare `<variant>__<diff>.json`. One is honoured as a
-cache hit for any key whose own file is absent, and it is not migrated. This
-mirrors the task-6736 rule for score files above. Each hit is logged at INFO
-naming the file, and `run_trial` logs one WARNING per call counting the legacy
-panels it reused and naming the directory. The packaged results directory and
-finished campaign directories hold such entries, and treating them as misses
-would re-spend every one of them. To re-measure one, delete it or rerun into a
-fresh `--results-dir`.
+cache hit only for a key whose turn cap is 30, whose budgets are the ones it
+ran at, and whose own file is absent, and it is not migrated. This mirrors the
+task-6736 rule for score files above. Every keyless panel ran at the fixed 30
+turns the trial role used until task 11728 (code:
+`reviewer_trial/runner.py::LEGACY_PANEL_MAX_TURNS`), and at its arm's pinned
+budget. An arm that now takes production's budget ran at
+`reviewer_trial/runner.py::LEGACY_PRODUCTION_BUDGET_USD` ($5).
+An arm added after the run key (task 6741), such as `variant_fable52_solo`,
+has no keyless panels, so this rule never applies to it. The rule's one
+home is `reviewer_trial/runner.py::_ran_like_legacy`. At any other cap or
+budget, production's defaults included, the panel is re-run into the keyed
+file and the legacy one is left in place. Each hit and each pass-over is
+logged at INFO naming the file. `run_trial` also logs one WARNING per call
+naming the directory. When its cap and budgets match the legacy ones, it
+counts the legacy panels it reused. Otherwise it counts, before any reviewer
+runs, the legacy panels that cap or budget passes over, and names each of the
+two that differs from its legacy value. The packaged results
+directory and finished campaign directories hold such entries. Only `campaign`
+takes `--max-turns` and `--production-budget`: `smoke`, `calibrate`,
+`corpus-sanity`, `full`, `sweep` and `refresh` run at production's cap and
+budget, so each one re-spends every packaged legacy panel it meets. To
+re-measure one at 30 turns, delete it or rerun into a fresh `--results-dir`.
+Keyed panels written before task 11912 carry no budgets, so their key digest
+differs and they are not reused.
 
 **One score loop.** `run_and_score` runs `run_trial`'s panels and then scores
 each one through `scorer.py::score_panel_run`, under the same usage gate as
@@ -1184,10 +1371,23 @@ stored, so a rerun measures that cell again.
 **Resuming a campaign.** Each trial directory's panels and scores are keyed by
 the invocation that wrote them. Resumed with the options it was started with,
 a campaign only reduces what is on disk. Resumed with a different
-`--pool`/`--no-pool` or `--diff-cap`, it runs and scores new panels beside the
-old ones, and the report reads only the new ones. A campaign whose panels
-predate the key only reduces, whatever options it is resumed with, because a
-legacy panel is reused under every key (see Backfill above).
+`--pool`/`--no-pool`, `--diff-cap`, `--max-turns` or `--production-budget`, it
+runs and scores new panels beside the old ones, and the report reads only the
+new ones. A campaign whose panels predate the key only reduces when resumed
+with `--max-turns 30 --production-budget 5`. Under any other cap or budget its
+panels are re-run beside the legacy ones (see Backfill above). Keyed panels
+written before the turn cap joined the key (task 11728) ran at the old fixed
+30 turns and are not reused, because their key digest differs: rerun into a
+fresh `--results-dir`, or pass `--max-turns 30` and accept the re-run. Keyed
+panels written before the budgets joined the key (task 11912) are not reused
+either, for the same reason.
+
+**Ceiling kills.** Each panel records `PanelRunResult.ceiling_kills`. For each
+reviewer it holds the `shared.cli_invoke.classify_cap_kill` verdict (a
+`shared.cost_store.CapReason`: budget or turns) for every attempt a configured
+ceiling ended, in attempt order, retried successes included. A reviewer no
+ceiling ended is absent. Panels written before task 11912 record none, so a
+budget-cap kill among them cannot be counted.
 
 ### Terminal outcome (`terminal_kind`, task 4760)
 
@@ -1320,8 +1520,8 @@ with a small-sample 95% CI (Open-Q3 / decision 10).
 trials.** `role_group` is `plan_only` for an architect trial and `workflow`
 otherwise. A trial's cost and latency scores are `best / value` against the
 minimum positive cost and latency of its own group, taken over the trials that
-*passed*: `tests_pass` for a workflow trial, a plan-quality score and a plan
-for a plan-only one. A cheap run that was wrong, or that could not be
+*passed*: `tests_pass` and a `done` outcome for a workflow trial, a
+plan-quality score and a plan for a plan-only one. A cheap run that was wrong, or that could not be
 measured, must not set the floor and deflate the runs that were measured. A
 group in which nothing passed falls back to the minima over all its measurable
 trials, so its denominator stays defined. An unmeasurable trial seeds neither
@@ -1340,6 +1540,33 @@ and fast precisely because it failed. That closes only the intra-group route.
 The cross-group route needs the composite hard gate. Both are set out in "The
 plan-production predicate (task 3302)" above.
 
+**A plan-only cell's cost is its candidate's spend (task 3848).** Every cost
+figure on a row reads `cell_admission.py::candidate_cost_usd`: both floors, the
+cost ratio, `cost_usd` and `ci95.cost`, and the `cost_per_plan` numerator. For a
+plan-only cell that is `cost_usd - judge_cost_usd`. The plan judge is a fixed
+opus / `effort='max'` OFAT pin (`judge.py::judge_plan_quality`), identical for
+every architect candidate. Folding its spend in compresses the spread the
+composite ranks on, and lets a cell written before task 3629 set a floor that
+later cells pay the judge against. Those older cells persisted
+`judge_cost_usd = 0.0` beside an architect-only `cost_usd`, so the subtraction
+measures the same thing on both vintages without a vintage marker. The latency
+axis already excluded the judge, so the two efficiency axes now agree.
+
+- The judge's spend stays on the row's `judge.cost_usd`, a SUM over every
+  trial (unmeasurable ones included); `cost_usd` is a per-trial MEAN over the
+  measured trials, so the two do not add. A plan-only row's measured spend is
+  `cost_usd × ci95.cost.n + judge.cost_usd` when no unmeasurable trial carries
+  judge spend. Compose a judge-inclusive figure, such as D11's $/usable-plan
+  (`plans/fable-architect-trial-v2-prd.md`), that way or from the cells.
+- A workflow cell keeps its completion-judge spend: that judge's verdict
+  changes the run's own course, and that path has no vintage split.
+- A plan-only `cost_source` of `mixed` still names the persisted
+  two-component sum (`metrics.py::compose_cost_source`), since nothing
+  persisted says which non-CLI source the architect component had.
+- A judge spend above the cell's `cost_usd` breaks the subset invariant
+  `metrics.py::EvalMetrics` declares, and raises a `ValueError` naming the
+  cell rather than clamping it to a free run.
+
 **One admission decision for every measured pool.** An unmeasurable plan-only
 trial (`cell_admission.py::is_unmeasurable`) leaves the plan-quality, composite,
 quality, cost and latency pools, the efficiency floors and the `cost_source`
@@ -1354,7 +1581,9 @@ and 0 ms of a run that never happened, so averaging them in *rewarded* the cap
 window: a config read "2x cheaper and 2x faster" than an identically priced
 sibling because one of its trials was refused. `trials`, `fixtures` and the
 `judge` spend totals still count every trial, and `plan_quality_cap_excluded`
-counts the skipped ones.
+counts the skipped ones. A refused workflow trial is unmeasurable too, counted
+in `workflow_cap_excluded`, and a workflow trial that never reached `done` is
+hard-gated: see "Workflow cells: refusals and the outcome gate (task 9919)".
 
 **An empty pool is `None`, never `0.0`.** A config with no measured trial
 reports `None`, rendered `-`, for every value taken over its measured pools.
@@ -1370,7 +1599,8 @@ they are empty together or not at all.
 its absent `tests_pass`. `quality` reports the axis that fed the composite;
 otherwise every architect row would render `quality 0.0000` beside a non-zero
 composite. An all-plan-only config's `tests_pass_rate` is `None`: no test ran,
-so there is no pass rate, not a 0% one.
+so there is no pass rate, not a 0% one. Any other config's rate is taken over
+its measured trials.
 
 **`cost_source` labels the mean actually taken.** `cost_usd` is a mean over
 the measured trials, so when they carry more than one distinct source the row
@@ -1387,7 +1617,8 @@ through. That was defensible only while it was a diagnostic echo, and stopped
 being so when `select_survivors` began ranking on it.
 `plan_quality_cap_excluded` counts architect trials only, so it agrees exactly
 with that table's `cap_excluded`. A tainted non-architect trial has no
-plan-quality score to exclude, and neither surface counts it.
+plan-quality score to exclude, so it is counted in `workflow_cap_excluded`
+instead.
 
 **The ranking surface carries every count that qualifies `plan_quality`.**
 `format_composite_table` is the table `select_survivors` ranks on, and the one
@@ -1692,7 +1923,7 @@ would become the floor for full-workflow cells, and it would fabricate a 100%
 Code: `orchestrator/src/orchestrator/evals/eval_gate.py`
 (`build_eval_usage_gate`, `owned_usage_gate`, `campaign_usage_gate`,
 `GATE_UNSET`, `InjectedGate`). Consumers:
-`runner.py`'s three executors and stage fan-outs, `cli.py::_run_single_eval`
+`runner.py`'s three executors and stage fan-outs, `evals/cli.py::_run_single_eval`
 and `reviewer_trial/__main__.py::campaign`.
 
 **Why an eval invoke is gated at all (eval-revival φ).** Ungated, a capped
@@ -1777,7 +2008,7 @@ build, yield and teardown have one implementation. It builds from
 `EVAL_PROFILE` nor the update dict mentioning `usage_cap`. The leaf is
 inherited verbatim and the campaign gate is identical to the one each cell
 would have built. That equivalence is emergent across two files, so
-`test_eval_architect.py::TestCampaignGatePremise` pins it as a tripwire. A
+`test_eval_architect_usage_gate.py::TestCampaignGatePremise` pins it as a tripwire. A
 `None` base config yields `None` without building: there is nothing to build
 from, and every stage function defaults it. A `None` yield, from that or from
 a degraded build, must be threaded to cells as an explicit `usage_gate=None`,

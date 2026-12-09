@@ -17,7 +17,7 @@ precedent — would silently skip the other. Importing the helpers out of the
 Stage-1 test module instead is the reach-into-a-test-module smell that
 ``consolidator_fixtures.py`` documents and moved away from.
 
-Follows the ``plural_enum_shapes.py`` / ``consolidator_fixtures.py`` precedent:
+Follows the ``consolidator_fixtures.py`` precedent:
 a plain non-test module (never collected), imported as ``from
 reconciliation.payload_section_parity import …``, with PUBLIC names because it
 exists to be imported. What each guard's predicate selects and rejects in its

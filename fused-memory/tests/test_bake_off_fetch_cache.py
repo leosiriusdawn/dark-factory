@@ -115,6 +115,8 @@ import hashlib  # noqa: E402
 
 import pytest  # noqa: E402
 
+pytestmark = pytest.mark.medium
+
 # Lease-dir isolation (task 4775), autouse for every test in this module:
 # see _fm_helpers.py::lease_dir_fixture.
 from _fm_helpers import lease_dir_fixture  # noqa: E402,F401
@@ -137,7 +139,7 @@ class TestTheScriptIsLoadedOnceNotReExecuted:
     """
 
     def test_the_script_is_loaded_once_not_re_executed(self):
-        import sys  # noqa: PLC0415
+        import sys
 
         first = _load_module()
         second = _load_module()
@@ -543,7 +545,7 @@ class TestFetchCacheRoundTrip:
         doc['arms']['c_peers']['queries']['q1'].append(['rec-nope', 0.1])
         path.write_text(json.dumps(doc), encoding='utf-8')
 
-        with pytest.raises(Exception) as excinfo:  # noqa: PT011 — typed in step-3
+        with pytest.raises(Exception) as excinfo:  # typed in step-3
             mod.load_fetches(path, {'c_peers': seeded})
         assert 'rec-nope' in str(excinfo.value)
 
@@ -1229,8 +1231,10 @@ class _FakeConfig(_types.SimpleNamespace):
         return copy.deepcopy(self) if deep else copy.copy(self)
 
 
-def _driver_config() -> _FakeConfig:
+def _driver_config(recon_dir: Path) -> _FakeConfig:
     return _FakeConfig(
+        reconciliation=_types.SimpleNamespace(data_dir=str(recon_dir)),
+        taskmaster=None,
         mem0=_types.SimpleNamespace(
             collection_prefix='fused', qdrant_url='http://localhost:6333',
         ),
@@ -1273,11 +1277,14 @@ class _FakeMem0:
 
 
 class _FakeMemoryService:
+    """Like the real service it exposes no backend: the driver reaches the
+    Mem0 double through the stores ``maintenance_stores`` yields."""
+
     instances: list = []
 
-    def __init__(self, config):
+    def __init__(self, config, *, write_journal, **_collaborators):
         self.config = config
-        self.mem0 = _FakeMem0()
+        self.write_journal = write_journal
         self.initialized = False
         self.closed = False
         type(self).instances.append(self)
@@ -1287,6 +1294,7 @@ class _FakeMemoryService:
 
     async def close(self):
         self.closed = True
+        await self.write_journal.close()
 
 
 class _DropRecorder:
@@ -1301,7 +1309,7 @@ class _DropRecorder:
         return {name for call in self.calls for name in call}
 
 
-def _install_driver_doubles(monkeypatch):
+def _install_driver_doubles(monkeypatch, tmp_path):
     """Patch the three seams the driver reaches through, at their source.
 
     The driver imports ``FusedMemoryConfig`` and ``MemoryService``
@@ -1310,12 +1318,16 @@ def _install_driver_doubles(monkeypatch):
     ``drop_collections`` is patched on the script itself because it is the
     script's own qdrant seam.
     """
-    import fused_memory.config.schema as schema_mod  # noqa: PLC0415
-    import fused_memory.services.memory_service as service_mod  # noqa: PLC0415
+    import fused_memory.config.schema as schema_mod
+    import fused_memory.services.memory_service as service_mod
 
     _FakeMemoryService.instances = []
-    monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', _driver_config)
+    monkeypatch.setattr(schema_mod, 'FusedMemoryConfig', lambda: _driver_config(tmp_path / 'recon'))
     monkeypatch.setattr(service_mod, 'MemoryService', _FakeMemoryService)
+    # maintenance_stores builds the backends it injects and yields them as the
+    # stores, so the Mem0 double is built there.
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: _FakeMem0())
     drops = _DropRecorder()
     monkeypatch.setattr(_mod(), 'drop_collections', drops)
     return drops
@@ -1370,15 +1382,15 @@ def _record_cli_legs(directory: Path) -> _CliLegs:
     cache = directory / 'cache.json'
     reaper = mod.load_cleanup_script()
     with lease_isolated_monkeypatch(reaper, directory / 'leases') as (mp, lease_dirs):
-        _install_driver_doubles(mp)
+        _install_driver_doubles(mp, directory)
         assert mod.main(_argv(directory, 'plain')) == 0
 
-        _install_driver_doubles(mp)
+        _install_driver_doubles(mp, directory)
         assert mod.main(_argv(directory, 'live', '--dump-fetches', str(cache))) == 0
 
         # The counter goes in AFTER the live leg: only the REPLAY's parses
         # are being measured.
-        drops = _install_driver_doubles(mp)
+        drops = _install_driver_doubles(mp, directory)
         reads = _count_cache_reads(mp, mod)
         assert mod.main(_argv(directory, 'replay', '--replay-fetches', str(cache))) == 0
         replay_services_constructed = len(_FakeMemoryService.instances)
@@ -1591,7 +1603,7 @@ class TestReplayFetchesFlag:
         doc['provenance']['corpus_fingerprints']['c_peers'] = 'deadbeef' * 8
         cache.write_text(json.dumps(doc), encoding='utf-8')
 
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         assert mod.main(_argv(
             tmp_path, 'replay', '--replay-fetches', str(cache),
         )) != 0
@@ -1619,7 +1631,7 @@ class TestReplayFetchesFlag:
         row['sha256'] = 'deadbeef' * 8
         cache.write_text(json.dumps(doc), encoding='utf-8')
 
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         assert mod.main(_argv(
             tmp_path, 'replay', '--replay-fetches', str(cache),
         )) != 0
@@ -1638,7 +1650,7 @@ class TestReplayFetchesFlag:
         mod = _mod()
         cache = tmp_path / 'cache.json'
         registry = _fixture_copy(tmp_path, mod.DEFAULT_REGISTRY_PATH.name)
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         assert mod.main(_argv(
             tmp_path, 'live', '--registry', str(registry),
             '--dump-fetches', str(cache),
@@ -1663,7 +1675,7 @@ class TestReplayFetchesFlag:
             cid: t.topic for cid, t in mod.load_registry_topics(registry).items()
         } == topics_before
 
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         assert mod.main(_argv(
             tmp_path, 'replay', '--registry', str(registry),
             '--replay-fetches', str(cache),
@@ -1702,7 +1714,7 @@ class TestReplayFetchesFlag:
 
         cluster_id = self._delete_probe_cluster(cache, list(mod.ARM_SHAPES))
 
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         assert mod.main(_argv(
             tmp_path, 'replay', '--replay-fetches', str(cache),
         )) == 3
@@ -1730,7 +1742,7 @@ class TestReplayFetchesFlag:
             cache, [mod.regrowth_pass_key(mode) for mode in mod.REGROWTH_MODES],
         )
 
-        _install_driver_doubles(monkeypatch)
+        _install_driver_doubles(monkeypatch, tmp_path)
         assert mod.main(_argv(
             tmp_path, 'replay', '--replay-fetches', str(cache),
         )) == 3
@@ -1802,7 +1814,7 @@ def test_a_live_dump_replays_offline_and_agrees_cell_for_cell(
     Deliberately NOT asserting any metric VALUE (G6): what is pinned is that
     live and replayed agree, and that the replay acquired nothing.
     """
-    from qdrant_client import QdrantClient  # noqa: PLC0415
+    from qdrant_client import QdrantClient
 
     mod = _mod()
     cache = tmp_path / 'live_cache.json'
@@ -1830,7 +1842,7 @@ def test_a_live_dump_replays_offline_and_agrees_cell_for_cell(
     assert surviving.isdisjoint(collections)
 
     # Now booby-trap every seam the live path reached through, and replay.
-    import fused_memory.services.memory_service as service_mod  # noqa: PLC0415
+    import fused_memory.services.memory_service as service_mod
 
     monkeypatch.setattr(service_mod, 'MemoryService', _RefusesToBeConstructed)
     dropped = _DropRecorder()

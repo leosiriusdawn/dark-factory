@@ -75,6 +75,8 @@ from audit_combine_gate_marker_loss import (
 )
 from shared.project_id import project_id_for_root
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # load_combine_targets — the combine-target population.
 #

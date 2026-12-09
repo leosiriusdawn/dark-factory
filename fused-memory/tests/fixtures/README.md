@@ -1499,3 +1499,80 @@ These are hand-checkable plain JSONL (< 4 KB each). Edit them directly. A
 change to a record type, its order, a tool name or the `StructuredOutput`
 key set changes what the fixture is evidence of: re-measure it against the
 source, and update the table above in the same commit.
+
+---
+
+## `combine_audit_2951.json`
+
+The recorded combine of a curator candidate into task 2951 while 2951 was
+already `in-progress`: the incident PRD
+`plans/task-amendment-delivery-prd.md` §2.5 measures and §10 row 15 replays.
+Consumed by `fused-memory/tests/test_amendment_delivery_boundary.py` (task
+4037, η), which seeds a target with the recorded `old` text, submits a
+candidate with the recorded `new` text, and stages the same race against the
+live store: the target moves to `in-progress` between the curator's snapshot
+and the combine's execution.
+
+### Record schema
+
+One JSON object with two keys:
+
+| key | meaning |
+|---|---|
+| `provenance` | where `record` was copied from, and when |
+| `record` | the combine-audit line, **verbatim**: `ts`, `project_id`, `target_id`, `curator_decision_id`, `old` (`title`, `description_truncated`, `status`), `new` (`title`, `description_truncated`), `justification_truncated` |
+
+### Provenance
+
+`record` is line 455 of `/home/leo/src/dark-factory/data/combine_audit.jsonl`,
+the only record whose `target_id` is `"2951"` (ts
+`2026-07-22T16:56:08.933690+00:00`), read on 2026-12-01. Its `old.status` is
+`in-progress`, while its `justification_truncated` asserts that "Task 2951 is
+pending, high priority, and combine_eligible=True". That contradiction inside
+one record is the evidence: the curator's snapshot said `pending`, and the
+live target had moved on.
+
+The descriptions are the audit's own truncations, not the task's full text.
+A test that seeds a target from `old.description_truncated` is replaying the
+recorded prefix, which is all the audit kept.
+
+### Regenerating
+
+Do not regenerate. The source line is an append-only audit record of one
+incident. Edit nothing under `record`; a change there would make the fixture
+evidence of something that did not happen.
+
+---
+
+## `reify_dead_letter_55091_content.txt`
+
+The verbatim `content` of `reify` durable-queue item 55091 (operation
+`add_memory_graphiti`, write_op `06565bc6-065f-4cec-8cb8-e92a41544ae3`):
+the heuristic-14 decision reify task 10977 recorded. It is 2,276 characters
+(2,278 bytes of UTF-8, no trailing newline), sha256 prefix `6dbe3dda2918a9c9`.
+It is not long, but it is entity-dense: about 40 module, file and task
+identifiers, so Graphiti's extraction and resolution pipeline for it runs
+past a fixed 120 s budget.
+
+Consumed by `fused-memory/tests/test_add_memory_long_graphiti_write.py`
+(task 12974), which replays it through `MemoryService.add_memory` against a
+Graphiti double slower than the queue's first-attempt budget. Tests read it
+with `Path.read_text(encoding='utf-8')`.
+
+### Provenance
+
+Extracted read-only on 2026-12-06 from
+`/home/leo/src/dark-factory/data/queue/write_queue.db`, as
+`json.loads(payload)['content']` of the row `id = 55091`. The item was
+dead-lettered twice on 2026-12-04, each time after 12 attempts that failed
+with `TimeoutError: `. `write_journal.backend_ops` shows every Graphiti
+`add_episode` attempt cancelled at about 120 s by the queue's attempt budget.
+The dead letter was filed as escalation `esc-durable-write-dead-letter-180`
+and as task 12974.
+
+### Regenerating
+
+Do not edit or re-wrap the file. If it is lost, re-extract it over a
+read-only connection
+(`sqlite3.connect('file:/home/leo/src/dark-factory/data/queue/write_queue.db?mode=ro', uri=True)`).
+Never replay or delete that row from a test or a fixture script.

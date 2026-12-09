@@ -1,8 +1,9 @@
 """The INV-4 mint-storm alarm (task 4932): `emit_entity_mint_storm_escalation`.
 
 The FIRE half of the storm escape whose counter half is
-`MemoryService._entity_mint_storm_counters`, a per-`agent_id`
-`shared.storm_counter.StormCounter` recording one event per MINT.
+`services/graph_mutations.py::GraphMutations._entity_mint_storm_counters`, an `AgentProjectStormCounters`:
+one `shared.storm_counter.StormCounter` per `(agent_id, project_id)`, recording
+one event per MINT.
 
 WHY THIS FILE EXISTS AT ALL. The service-side suite
 (`tests/test_entity_mint_service.py`) monkeypatches this symbol out entirely, on
@@ -77,7 +78,7 @@ class TestTheFiledEscalation:
     def test_lands_in_the_affected_projects_own_queue(self, tmp_path):
         """`project_root` is an explicit argument for exactly this reason.
 
-        The caller (`MemoryService._record_entity_mint`) resolves it from
+        The caller (`services/graph_mutations.py::GraphMutations._record_entity_mint`) resolves it from
         `_known_projects` and NEVER defaults it to the server cwd, where no
         operator watches; this module simply honours whatever root it is given.
         """

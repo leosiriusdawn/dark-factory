@@ -36,7 +36,7 @@ legitimately get rewritten.
 
 The rc=1 arm's replacement remedy points the steward at
 `mcp__escalation__merge_status`. Every role passes its own `allowed_tools`
-to the SDK as an allowlist (`steward.py` for STEWARD/TRIAGE, `workflow.py`'s
+to the SDK as an allowlist (`steward.py` for STEWARD, `workflow.py`'s
 `_invoke` for the rest), so a prompt that prescribes a tool the role does
 not hold leaves that role with a permission denial and no path at all --
 for STEWARD's rc=1 arm, with the fetch fallback already forbidden. That
@@ -44,7 +44,7 @@ capability↔prompt coupling IS runtime behaviour (unlike the wording), so
 `test_role_holds_every_mcp_tool_its_prompt_names` pins it, generically:
 parametrized over every role in `ROLES` (not just STEWARD, since any role's
 prompt can name a tool its allowlist doesn't grant), and wildcard-aware (a
-role granting `mcp__<family>__*` -- e.g. jcodemunch, verdict-tools --
+role granting `mcp__<family>__*` -- e.g. verdict-tools --
 satisfies any prompt mention of a specific tool in that family). It asserts
 on tool GRANTS, not on wording, so any rephrasing that keeps naming a tool
 still passes, and dropping the tool from the allowlist (or naming a new
@@ -61,6 +61,8 @@ import pytest
 from _roles_helpers import tool_is_granted
 
 from orchestrator.agents.roles import ROLES
+
+pytestmark = pytest.mark.medium
 
 _MCP_TOOL_RE = re.compile(r'mcp__[a-z0-9-]+__[a-z0-9_]+')
 

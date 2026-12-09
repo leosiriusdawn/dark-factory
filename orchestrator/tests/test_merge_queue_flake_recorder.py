@@ -1,7 +1,7 @@
 """Boundary row B3, end-to-end on the DISPATCHER (PRD task ε).
 
 `plans/flake-ledger-prd.md` §5.8.  The discriminator runs wherever the
-worktree is; the recorder runs in ``merge_queue._run_post_merge_verify``, the one
+worktree is; the recorder runs in ``merge_queue.run_post_merge_verify``, the one
 scope where a local OR remote ``VerifyResult`` sits alongside ``event_store``,
 ``escalation_queue``, ``project_root``, ``merge_sha`` and ``task_id`` at once.
 
@@ -10,7 +10,7 @@ BY CONSTRUCTION rather than dependent on which host ran the verify.  Before ε a
 REMOTE merge verify landed ZERO of the three — no ledger row (there was no ledger
 call anywhere), no ``merge_flake_suppressed`` fact (the remote host has no event
 store), and a storm streak that reset with the remote process.  These tests drive
-the REAL ``_run_post_merge_verify`` over both hosts and assert the outcome is
+the REAL ``run_post_merge_verify`` over both hosts and assert the outcome is
 identical.
 
 Modelled on test_merge_boundary_effective_module_configs.py, which already drives
@@ -27,8 +27,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _flake_golden import merge_gate_deflake_description
+from _flake_ledger_fakes import FakeLedgerTaskClient
+from _flake_verify_answers import REMOTE, chronic_warning_line, over_the_wire, remote_runner
 from escalation.queue import EscalationQueue
-from test_flake_debt_drain import _FakeLedgerTaskClient
 from test_merge_boundary_effective_module_configs import (
     _ALPHA_TEST,
     _BETA_FAILING_ID,
@@ -54,21 +55,19 @@ from orchestrator.flake_ledger import (
     FlakeVerdict,
     ledger_db_path,
     list_open_debt,
+    open_debt,
     read_debt,
     read_due_items,
     read_occurrences,
 )
+from orchestrator.flake_report import build_configured_report, render_report
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.ports import ProductionVerifier, VerifyPort
-from orchestrator.merge_lane.worker import (
-    PRODUCTION_VERIFIER,
-    _run_post_merge_verify,
-)
+from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
+from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_runner import VerifyRunner, result_from_json, result_to_json
 
 _MERGE_SHA = 'd' * 40
-_REMOTE = 'remote-lab-1'
 
 
 @pytest.fixture(autouse=True)
@@ -102,15 +101,6 @@ def _suppression(
     )
 
 
-def _wired(result: VerifyResult) -> VerifyResult:
-    """Round-trip through the REAL runner codec, as the remote path does.
-
-    Not decoration: this is what makes the recorder's ``==``-not-``is`` verdict
-    comparison load-bearing, since JSON hands ``verdict`` back as a plain ``str``.
-    """
-    return result_from_json(result_to_json(result))
-
-
 def _suppressed_pass(s: FlakeSuppression) -> VerifyResult:
     """The shape ``apply_merge_flake_suppression`` returns on a suppression."""
     return VerifyResult(
@@ -136,14 +126,14 @@ class _ScriptedRed:
 
     ``ProductionVerifier`` holds one zero-argument RESOLVER per leg, so
     replacing ``scoped`` and ``unscoped`` states this file's scene through the
-    port ``_run_post_merge_verify`` already takes — and no wider.  That pair is
+    port ``run_post_merge_verify`` already takes — and no wider.  That pair is
     leg-for-leg what the two ``orchestrator.merge_lane.worker`` patches
     (``run_scoped_verification``, ``_run_unscoped_typechecks``) did before the
     port existed, so the other five legs — the disk guard, post-merge pyright,
     post-merge equivalence, cold shadow and dry-run — stay genuinely
     production here, exactly as they were then.  A blanket fake port would
     answer all seven clean and silently narrow what this file exercises
-    ``_run_post_merge_verify`` on, which no row here asks for.
+    ``run_post_merge_verify`` on, which no row here asks for.
 
     The scripted red is the boundary's INPUT, not its answer: it carries
     ``flake_suppression=None``, so every observation these tests assert on is
@@ -176,15 +166,6 @@ class _ScriptedRed:
         )
 
 
-def _remote_runner(*results: VerifyResult) -> MagicMock:
-    """A fake REMOTE runner returning *results* in order (one per dispatch)."""
-    r = MagicMock(spec=VerifyRunner)
-    r.name = _REMOTE
-    r.is_local = False
-    r.run_merge_verify = AsyncMock(side_effect=list(results))
-    return r
-
-
 async def _drive(
     tmp_path: Path,
     *,
@@ -196,8 +177,9 @@ async def _drive(
     rerun_passes: bool = True,
     max_enospc: int = 1,
     verifier: VerifyPort | None = None,
+    chronic_markers: bool = False,
 ):
-    """Drive the REAL ``_run_post_merge_verify``.
+    """Drive the REAL ``run_post_merge_verify``.
 
     On the LOCAL path (*runner* None) the boundary builds its own ``LocalRunner``
     over the INJECTED ``VerifyPort``, so *verifier*'s scoped leg answers the red
@@ -213,12 +195,14 @@ async def _drive(
 
     ``verify_cross_check_remote_green`` is OFF by default so the dispatched
     verdict's recording is measured on its own; the one case that needs the
-    cross-check turns it on explicitly.
+    cross-check turns it on explicitly.  *chronic_markers* sets
+    ``chronic_flake.enabled`` explicitly for the same reason.
     """
     config = _make_config(tmp_path, merge_verify_breadth='full')
     mc_alpha, mc_beta = _module_config('alpha'), _module_config('beta')
     config._module_configs = {'alpha': mc_alpha, 'beta': mc_beta}
     config.verify_cross_check_remote_green = cross_check
+    config.chronic_flake = config.chronic_flake.model_copy(update={'enabled': chronic_markers})
 
     git_ops = _make_git_ops(tmp_path)
     task_wt = tmp_path / f'task-wt-{task_id}'
@@ -240,7 +224,7 @@ async def _drive(
             else _failing_scoped_result(_BETA_FAILING_ID),
         ),
     ):
-        return await _run_post_merge_verify(
+        return await run_post_merge_verify(
             git_ops, req, merge_wt,
             timeouts={},
             enospc_retries={},
@@ -281,7 +265,7 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='b3-remote',
-            runner=_remote_runner(_wired(_suppressed_pass(_suppression()))),
+            runner=remote_runner(over_the_wire(_suppressed_pass(_suppression()))),
             event_store=store, escalation_queue=queue,
         )
 
@@ -299,7 +283,7 @@ class TestDispatcherRecordsTheFlakeObservation:
         assert rows[0].test_id == _BETA_FAILING_ID
         assert rows[0].verdict == 'passes_in_isolation'
         assert rows[0].call_site == 'merge_gate'
-        assert rows[0].runner == _REMOTE
+        assert rows[0].runner == REMOTE
         assert rows[0].merge_sha == _MERGE_SHA
         assert rows[0].task_id == 'b3-remote'
 
@@ -364,7 +348,7 @@ class TestDispatcherRecordsTheFlakeObservation:
         assert green.flake_suppression is None
 
         outcome = await _drive(
-            tmp_path, task_id='b13', runner=_remote_runner(_wired(green)),
+            tmp_path, task_id='b13', runner=remote_runner(over_the_wire(green)),
             event_store=store, escalation_queue=queue,
         )
 
@@ -390,7 +374,7 @@ class TestDispatcherRecordsTheFlakeObservation:
         )
 
         outcome = await _drive(
-            tmp_path, task_id='unconf', runner=_remote_runner(_wired(_still_failing(s))),
+            tmp_path, task_id='unconf', runner=remote_runner(over_the_wire(_still_failing(s))),
             event_store=store, escalation_queue=queue,
         )
 
@@ -417,7 +401,7 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='xcheck',
-            runner=_remote_runner(_wired(_passing_result())),
+            runner=remote_runner(over_the_wire(_passing_result())),
             event_store=store, escalation_queue=queue,
             cross_check=True,
         )
@@ -456,7 +440,7 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='xcheck2',
-            runner=_remote_runner(_wired(_suppressed_pass(_suppression()))),
+            runner=remote_runner(over_the_wire(_suppressed_pass(_suppression()))),
             event_store=store, escalation_queue=queue,
             cross_check=True,
         )
@@ -466,7 +450,7 @@ class TestDispatcherRecordsTheFlakeObservation:
         assert len(rows) == 2, f'one row per OBSERVATION, not per merge; got {rows}'
         assert {r.verdict for r in rows} == {'passes_in_isolation'}
         # The remote's row is re-stamped by dispatch; the cross-check ran locally.
-        assert sorted(r.runner or '' for r in rows) == ['local', _REMOTE], rows
+        assert sorted(r.runner or '' for r in rows) == ['local', REMOTE], rows
         assert len(_suppression_events(store)) == 2, store.emits
         assert flake_recorder._merge_flake_suppression_streak == 2
 
@@ -492,8 +476,8 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='retry',
-            runner=_remote_runner(
-                _wired(transient), _wired(_suppressed_pass(_suppression())),
+            runner=remote_runner(
+                over_the_wire(transient), over_the_wire(_suppressed_pass(_suppression())),
             ),
             event_store=store, escalation_queue=queue,
         )
@@ -534,8 +518,8 @@ class TestDispatcherRecordsTheFlakeObservation:
 
         outcome = await _drive(
             tmp_path, task_id='superseded',
-            runner=_remote_runner(
-                _wired(suppressed_then_broke), _wired(_passing_result()),
+            runner=remote_runner(
+                over_the_wire(suppressed_then_broke), over_the_wire(_passing_result()),
             ),
             event_store=store, escalation_queue=queue,
         )
@@ -570,7 +554,7 @@ class TestDispatcherEnqueuesDebt:
 
     The merge path files nothing: the de-flake task is the drain's job, afterwards.
     That the debt appears only once the drain runs is this task's user-observable
-    signal, so it is asserted through the REAL ``_run_post_merge_verify`` and the REAL
+    signal, so it is asserted through the REAL ``run_post_merge_verify`` and the REAL
     ``run_drain_pass``, not at the recorder's own seam.
     """
 
@@ -606,7 +590,7 @@ class TestDispatcherEnqueuesDebt:
 
         outcome = await _drive(
             tmp_path, task_id='debt-remote',
-            runner=_remote_runner(_wired(_suppressed_pass(_suppression()))),
+            runner=remote_runner(over_the_wire(_suppressed_pass(_suppression()))),
             event_store=store, escalation_queue=queue,
         )
 
@@ -630,7 +614,7 @@ class TestDispatcherEnqueuesDebt:
 
         outcome = await _drive(
             tmp_path, task_id='debt-unconf',
-            runner=_remote_runner(_wired(_still_failing(s))),
+            runner=remote_runner(over_the_wire(_still_failing(s))),
             event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
         )
 
@@ -654,7 +638,7 @@ class TestDispatcherEnqueuesDebt:
             )
             outcome = await _drive(
                 tmp_path, task_id=f'storm-{n}',
-                runner=_remote_runner(_wired(_suppressed_pass(observed))),
+                runner=remote_runner(over_the_wire(_suppressed_pass(observed))),
                 event_store=store, escalation_queue=queue,
             )
             assert outcome is None, f'suppression {n} must still land; got {outcome!r}'
@@ -663,7 +647,7 @@ class TestDispatcherEnqueuesDebt:
         assert sorted(r.task_id or '' for r in rows) == [f'storm-{n}' for n in range(5)], rows
         for r in rows:
             assert (r.test_id, r.verdict, r.call_site, r.runner, r.merge_sha, r.detail) == (
-                _BETA_FAILING_ID, 'passes_in_isolation', 'merge_gate', _REMOTE, _MERGE_SHA, '{}',
+                _BETA_FAILING_ID, 'passes_in_isolation', 'merge_gate', REMOTE, _MERGE_SHA, '{}',
             )
         assert len(_due_items(tmp_path)) == 5
         assert _debt(tmp_path) == [], 'nothing is filed before the drain runs'
@@ -671,11 +655,11 @@ class TestDispatcherEnqueuesDebt:
         assert (storm.category, storm.severity, storm.summary) == (
             'merge_flake_suppression_storm',
             'critical',
-            'Merge-verify flake-suppression storm: the isolated-rerun-confirm gate has '
-            'suppressed 5 merge-verify reds since the last reset',
+            'Flake-suppression storm: isolated re-runs have suppressed 5 reds since the '
+            'last reset (merge_gate: merge-verify reds)',
         )
 
-        client = _FakeLedgerTaskClient()
+        client = FakeLedgerTaskClient()
         report = await run_drain_pass(
             ledger_db_path(tmp_path),
             _make_config(tmp_path).fused_memory.project_id,
@@ -702,3 +686,138 @@ class TestDispatcherEnqueuesDebt:
             'flake_debt_opened_at': row.opened_at,
         }
         assert (block['priority'], block['planning_mode']) == ('medium', True)
+
+
+_CHRONIC = 'test_reify_member.sh'
+_RETIRED_JSONL = 'data/verify-logs/flaky-ledger.jsonl'
+
+
+def _green_with_marker() -> VerifyResult:
+    """A PASSING verify whose output carries reify's chronic-flaky WARNING line: reify's
+    own retry-once absorbed the red, so the merge gate had nothing to suppress."""
+    return dataclasses.replace(
+        _passing_result(), test_output=f'running tests/infra/run_all.sh\n{chronic_warning_line(_CHRONIC)}\n',
+    )
+
+
+def _marker_red_on_local() -> _ScriptedRed:
+    """The LOCAL path's port, answering the marked green on the scoped leg."""
+    verifier = _ScriptedRed()
+    verifier.result = _green_with_marker()
+    return verifier
+
+
+@pytest.mark.asyncio
+class TestChronicMarkerFeedsTheLedger:
+    """Boundary row B14 end-to-end: a reify chronic-flaky WARNING line in merge-verify
+    output, with no JSONL ledger present, becomes a ``chronic_marker`` occurrence that
+    the report shows and the drain owns, and never a second de-flake task
+    (plans/flake-ledger-prd.md §5.10, §9 B14).
+
+    Driven through the REAL ``run_post_merge_verify``, the REAL ``run_drain_pass`` and
+    the REAL report, on both hosts.
+    """
+
+    @pytest.mark.parametrize('host', ['remote', 'local'])
+    async def test_the_marker_lands_one_chronic_marker_row(
+        self, tmp_path: Path, host: str,
+    ) -> None:
+        store, queue = _FakeEventStore(), _FakeEscalationQueue()
+        verifier = _marker_red_on_local()
+        runner = remote_runner(over_the_wire(_green_with_marker())) if host == 'remote' else None
+
+        outcome = await _drive(
+            tmp_path, task_id=f'b14-{host}', runner=runner,
+            event_store=store, escalation_queue=queue,
+            verifier=verifier.port, chronic_markers=True,
+        )
+
+        assert outcome is None, f'a green verify must land; got {outcome!r}'
+        rows = _rows(tmp_path)
+        assert [(r.test_id, r.call_site, r.verdict, r.merge_sha, r.task_id) for r in rows] == [
+            (_CHRONIC, 'chronic_marker', 'passes_in_isolation', _MERGE_SHA, f'b14-{host}'),
+        ]
+        assert _suppression_events(store) == [], 'the merge gate suppressed nothing'
+        assert not (tmp_path / _RETIRED_JSONL).exists()
+
+    async def test_a_test_with_a_live_owner_gets_no_second_task(self, tmp_path: Path) -> None:
+        db = ledger_db_path(tmp_path)
+        project_id = _make_config(tmp_path).fused_memory.project_id
+        client = FakeLedgerTaskClient()
+        seeded = await open_debt(db, project_id, _CHRONIC, task_client=client)
+        assert seeded is not None and seeded.owner_task_id, seeded
+        assert len(client.submit_calls) == 1
+
+        outcome = await _drive(
+            tmp_path, task_id='b14-owned', runner=remote_runner(over_the_wire(_green_with_marker())),
+            event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
+            chronic_markers=True,
+        )
+        assert [i.call_site for i in _due_items(tmp_path)] == ['chronic_marker']
+        await run_drain_pass(
+            db, project_id,
+            task_client=client, git=None, escalation_queue=EscalationQueue(tmp_path / 'queue'),
+        )
+
+        assert outcome is None
+        assert [r.call_site for r in _rows(tmp_path)] == ['chronic_marker']
+        assert len(client.submit_calls) == 1, client.submit_calls
+        row = read_debt(db, _CHRONIC)
+        assert row is not None
+        assert (row.owner_task_id, row.open_count) == (seeded.owner_task_id, 1)
+        assert _due_items(tmp_path) == []
+
+    async def test_a_first_marker_files_one_task_worded_for_reify(self, tmp_path: Path) -> None:
+        project_id = _make_config(tmp_path).fused_memory.project_id
+        client = FakeLedgerTaskClient()
+
+        await _drive(
+            tmp_path, task_id='b14-first', runner=remote_runner(over_the_wire(_green_with_marker())),
+            event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
+            chronic_markers=True,
+        )
+        await run_drain_pass(
+            ledger_db_path(tmp_path), project_id,
+            task_client=client, git=None, escalation_queue=EscalationQueue(tmp_path / 'queue'),
+        )
+
+        (block,) = client.submit_calls
+        assert block['title'] == (
+            'Flake debt: test_reify_member.sh — reported chronic by reify run_all.sh, cycle 1'
+        )
+        assert block['metadata']['flake_debt_call_site'] == 'chronic_marker'
+
+    async def test_the_report_shows_the_chronic_marker_on_the_tests_chain(
+        self, tmp_path: Path,
+    ) -> None:
+        config = _make_config(tmp_path)
+
+        await _drive(
+            tmp_path, task_id='b14-report', runner=remote_runner(over_the_wire(_green_with_marker())),
+            event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
+            chronic_markers=True,
+        )
+        report = build_configured_report(ledger_db_path(tmp_path), config.flake_ledger)
+
+        (chain,) = [c for c in report.chains if c.test_id == _CHRONIC]
+        assert chain.call_site_counts == {'chronic_marker': 1}, chain
+        assert 'chronic_marker=1' in render_report(report)
+
+    async def test_a_superseded_attempts_marker_is_still_recorded(self, tmp_path: Path) -> None:
+        """reify emits the line only for THIS run's flaky members, so an attempt that is
+        then retried on an infra-transient red still observed a real chronic member."""
+        marked_then_broke = dataclasses.replace(
+            _green_with_marker(), passed=False, summary='disk full', category='disk_full',
+        )
+
+        outcome = await _drive(
+            tmp_path, task_id='b14-superseded',
+            runner=remote_runner(over_the_wire(marked_then_broke), over_the_wire(_passing_result())),
+            event_store=_FakeEventStore(), escalation_queue=_FakeEscalationQueue(),
+            chronic_markers=True,
+        )
+
+        assert outcome is None, f'the retry was green; expected a land, got {outcome!r}'
+        assert [(r.test_id, r.call_site) for r in _rows(tmp_path)] == [
+            (_CHRONIC, 'chronic_marker'),
+        ]

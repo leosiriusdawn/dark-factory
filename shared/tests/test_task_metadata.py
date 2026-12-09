@@ -43,6 +43,8 @@ from shared.task_metadata import (
     validate_model_overrides,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 
 def _assert_only_test_owned_registry_keys(added: set[str]) -> None:
     """Fail if a test registered a metadata key it does not own.
@@ -733,6 +735,23 @@ class TestMilestoneFired:
         with pytest.raises(ValueError):
             self._delayed().fired('not-a-timestamp', self.NOW)
 
+    @pytest.mark.parametrize('anchor', [12345, 0], ids=['int', 'falsy_int'])
+    def test_delayed_non_string_anchor_raises_value_error(self, anchor):
+        with pytest.raises(ValueError):
+            self._delayed().fired(anchor, self.NOW)
+
+    @pytest.mark.parametrize(
+        ('after_secs', 'anchor'),
+        [
+            pytest.param(10**12, '2026-11-01T00:00:00+00:00', id='date_out_of_range'),
+            pytest.param(10**15, '2026-11-01T00:00:00+00:00', id='int_too_large_for_c'),
+            pytest.param(1, '9999-12-31T23:59:59', id='anchor_at_datetime_max'),
+        ],
+    )
+    def test_delayed_unrepresentable_deadline_raises_value_error(self, after_secs, anchor):
+        with pytest.raises(ValueError):
+            self._delayed(after_secs).fired(anchor, self.NOW)
+
 
 class TestRecurrence:
     """``metadata.recurrence`` — the recurring-chain link spec (task 4676).
@@ -936,6 +955,15 @@ class TestModelOverridesShapeAuthority:
         with pytest.raises(ValueError, match='bogus_role'):
             validate_model_overrides({'bogus_role': 'haiku'})
 
+    def test_retired_triage_role_is_rejected(self):
+        with pytest.raises(ValueError, match='triage'):
+            validate_model_overrides({'triage': 'haiku'})
+
+    def test_retired_module_tagger_pin_still_validates(self):
+        """Old pins are re-carried by metadata amendments
+        (plans/module-tagger-retirement-prd.md decision 5)."""
+        assert validate_model_overrides({'module_tagger': 'haiku'}) is None
+
     def test_non_string_value_raises(self):
         with pytest.raises(ValueError):
             validate_model_overrides({'implementer': 123})
@@ -955,6 +983,9 @@ class TestModelOverridesShapeAuthority:
             'simple_task',
         ):
             assert role in KNOWN_ROLE_NAMES
+
+    def test_resettled_adjudicator_model_is_pinnable(self):
+        assert validate_model_overrides({'resettled_adjudicator': 'sonnet'}) is None
 
 
 class TestModelOverridesField:
@@ -1613,8 +1644,7 @@ class TestMigrations:
         assert upgraded['memory_hints'] == {'entities': ['E'], 'queries': ['Q']}
 
     def test_missing_schema_version_treated_as_v0_and_stamped_to_2(self):
-        # Chains v0->v1->v2 (no legacy retry-ledger counters present, so the
-        # v1->v2 step is a no-op beyond the version stamp).
+        # Chains v0->v1->v2.
         upgraded = apply_migrations({})
         assert upgraded['schema_version'] == 2
 
@@ -1632,17 +1662,16 @@ class TestMigrations:
         assert blob == original
 
 
-class TestRetryLedgerCounterMigration:
-    """v1->v2 migration: lift legacy top-level infra-resume counters into retry_ledger.
+class TestV1ToV2IsStampOnly:
+    """v1->v2 only stamps ``schema_version=2``.
 
-    ``consecutive_infra_resume_failures`` / ``last_infra_resume_iteration_count``
-    are :class:`RetryLedger` fields, but some legacy blobs (pre-2172
-    placement) still carry them as TOP-LEVEL metadata keys. RED: no v1->v2
-    migration exists yet, so the counters stay top-level (surfacing as
-    unknown_key warnings) and a v1 blob never reaches schema_version 2.
+    The lift of the legacy top-level infra-resume counters into
+    ``retry_ledger`` that this step once carried was retired by task 7135
+    after the stored blobs were migrated, so a top-level counter is now an
+    ordinary unknown key.
     """
 
-    def test_v1_blob_with_top_level_counters_lifted_into_retry_ledger(self):
+    def test_top_level_counters_stay_top_level(self):
         blob = {
             'schema_version': 1,
             'consecutive_infra_resume_failures': 4,
@@ -1650,88 +1679,23 @@ class TestRetryLedgerCounterMigration:
         }
         upgraded = apply_migrations(blob)
         assert upgraded['schema_version'] == 2
-        assert 'consecutive_infra_resume_failures' not in upgraded
-        assert 'last_infra_resume_iteration_count' not in upgraded
-        assert upgraded['retry_ledger'] == {
-            'consecutive_infra_resume_failures': 4,
-            'last_infra_resume_iteration_count': 9,
-        }
-
-    def test_v0_blob_chains_through_v1_to_v2_and_lifts_counters(self):
-        # No schema_version key at all -- chains v0->v1 (stamps 1) -> v1->v2
-        # (lifts the counters, stamps 2) in one apply_migrations call.
-        blob = {
-            'consecutive_infra_resume_failures': 2,
-            'last_infra_resume_iteration_count': 3,
-        }
-        upgraded = apply_migrations(blob)
-        assert upgraded['schema_version'] == 2
-        assert 'consecutive_infra_resume_failures' not in upgraded
-        assert 'last_infra_resume_iteration_count' not in upgraded
-        assert upgraded['retry_ledger'] == {
-            'consecutive_infra_resume_failures': 2,
-            'last_infra_resume_iteration_count': 3,
-        }
-
-    def test_nested_retry_ledger_value_wins_on_conflict(self):
-        blob = {
-            'schema_version': 1,
-            'consecutive_infra_resume_failures': 4,
-            'last_infra_resume_iteration_count': 9,
-            'retry_ledger': {'consecutive_infra_resume_failures': 99},
-        }
-        upgraded = apply_migrations(blob)
-        assert upgraded['schema_version'] == 2
-        assert 'consecutive_infra_resume_failures' not in upgraded
-        assert 'last_infra_resume_iteration_count' not in upgraded
-        assert upgraded['retry_ledger'] == {
-            'consecutive_infra_resume_failures': 99,
-            'last_infra_resume_iteration_count': 9,
-        }
-
-    def test_non_dict_retry_ledger_left_untouched_no_lift(self):
-        blob = {
-            'schema_version': 1,
-            'consecutive_infra_resume_failures': 4,
-            'last_infra_resume_iteration_count': 9,
-            'retry_ledger': 'oops',
-        }
-        upgraded = apply_migrations(blob)
-        assert upgraded['schema_version'] == 2
-        assert upgraded['retry_ledger'] == 'oops'
         assert upgraded['consecutive_infra_resume_failures'] == 4
         assert upgraded['last_infra_resume_iteration_count'] == 9
+        assert 'retry_ledger' not in upgraded
 
-    def test_non_dict_retry_ledger_with_counters_warning_set_is_locked(self):
-        # apply_migrations alone (above) has no warnings to inspect -- this
-        # goes through parse_metadata to pin the resulting CENSUS signal for
-        # this corner. Because the malformed retry_ledger blocks the lift,
-        # the legacy counters stay top-level and unblessed, so they surface
-        # their own unknown_key warnings *in addition to* the invalid_field
-        # warning for the malformed retry_ledger value itself. This double
-        # signal is intentional (malformed data should be loud, not silently
-        # swallowed) -- this test locks it down as such.
+    def test_dict_retry_ledger_left_as_is_beside_top_level_counters(self):
+        ledger = {'consecutive_infra_resume_failures': 99, 'consecutive_no_plan_failures': 1}
         blob = {
             'schema_version': 1,
             'consecutive_infra_resume_failures': 4,
             'last_infra_resume_iteration_count': 9,
-            'retry_ledger': 'oops',
+            'retry_ledger': dict(ledger),
         }
-        model, warnings = parse_metadata(blob, direction='read')
-
-        by_code: dict[str, set[str]] = {}
-        for w in warnings:
-            by_code.setdefault(w.code, set()).add(w.field)
-
-        assert by_code.get('invalid_field') == {'retry_ledger'}
-        assert by_code.get('unknown_key') == {
-            'consecutive_infra_resume_failures',
-            'last_infra_resume_iteration_count',
-        }
-        dumped = model.model_dump()
-        assert dumped['retry_ledger'] == 'oops'
-        assert dumped['consecutive_infra_resume_failures'] == 4
-        assert dumped['last_infra_resume_iteration_count'] == 9
+        upgraded = apply_migrations(blob)
+        assert upgraded['schema_version'] == 2
+        assert upgraded['retry_ledger'] == ledger
+        assert upgraded['consecutive_infra_resume_failures'] == 4
+        assert upgraded['last_infra_resume_iteration_count'] == 9
 
     def test_v1_blob_with_no_counters_still_upgraded_to_v2(self):
         blob = {'schema_version': 1, 'files': ['a.py']}
@@ -1739,36 +1703,7 @@ class TestRetryLedgerCounterMigration:
         assert upgraded['schema_version'] == 2
         assert upgraded['files'] == ['a.py']
 
-    def test_does_not_mutate_caller_input(self):
-        blob = {
-            'schema_version': 1,
-            'consecutive_infra_resume_failures': 4,
-            'retry_ledger': {'consecutive_no_plan_failures': 1},
-        }
-        original = copy.deepcopy(blob)
-        upgraded = apply_migrations(blob)
-        assert blob == original
-        # Mutating the *returned* nested dict must not reach back into the
-        # caller's blob -- the ledger sub-dict is copied, not shared.
-        upgraded['retry_ledger']['consecutive_no_plan_failures'] = 999
-        assert blob['retry_ledger']['consecutive_no_plan_failures'] == 1
-
-    def test_does_not_mutate_caller_input_when_no_counters_to_lift(self):
-        # No top-level legacy counters at all -- there is nothing to lift,
-        # but an existing dict retry_ledger must still be copied (never the
-        # same object as blob['retry_ledger']), not just when a lift occurs.
-        blob = {
-            'schema_version': 1,
-            'retry_ledger': {'consecutive_no_plan_failures': 1},
-        }
-        original = copy.deepcopy(blob)
-        upgraded = apply_migrations(blob)
-        assert blob == original
-        assert upgraded['retry_ledger'] is not blob['retry_ledger']
-        upgraded['retry_ledger']['consecutive_no_plan_failures'] = 999
-        assert blob['retry_ledger']['consecutive_no_plan_failures'] == 1
-
-    def test_parse_metadata_suppresses_legacy_counter_unknown_key_warnings(self):
+    def test_parse_metadata_reports_top_level_counters_as_unknown_keys(self):
         model, warnings = parse_metadata(
             {
                 'consecutive_infra_resume_failures': 5,
@@ -1777,11 +1712,9 @@ class TestRetryLedgerCounterMigration:
             direction='read',
         )
         unknown_key_fields = {w.field for w in warnings if w.code == 'unknown_key'}
-        assert 'consecutive_infra_resume_failures' not in unknown_key_fields
-        assert 'last_infra_resume_iteration_count' not in unknown_key_fields
-        assert model.retry_ledger is not None
-        assert model.retry_ledger.consecutive_infra_resume_failures == 5
-        assert model.retry_ledger.last_infra_resume_iteration_count == 2
+        assert 'consecutive_infra_resume_failures' in unknown_key_fields
+        assert 'last_infra_resume_iteration_count' in unknown_key_fields
+        assert model.retry_ledger is None
 
 
 class TestParseMetadataCore:
@@ -2140,12 +2073,12 @@ class TestParseMetadataFailurePolicy:
     def test_files_tagged_at_metadata_key_is_blessed(self):
         """The module tagger's tagged-at sentinel must not census-warn (task 2561).
 
-        files_tagged_at is a new *_at timestamp sentinel (alongside
-        gate_escalated_at / before_done_ran_at / combined_at) written by
-        Harness._tag_task_modules on every tagging pass, including
-        empty-prediction and omitted-task writes. Unblessed, every real
-        tagger write would emit a code=unknown_key census line. RED until
-        'files_tagged_at' is added to _BLESSED_METADATA_KEYS.
+        files_tagged_at is a *_at timestamp sentinel (alongside
+        gate_escalated_at / before_done_ran_at / combined_at). Its writer,
+        the module tagger, was deleted by task 4523, so the key stays
+        blessed for historical records only: hundreds of existing task
+        records carry it, and unblessed, every read of one would emit a
+        code=unknown_key census line.
         """
         _, warnings = parse_metadata(
             {'files_tagged_at': '2026-07-16T00:00:00+00:00'}, direction='read'
@@ -2345,6 +2278,27 @@ class TestParseMetadataFailurePolicy:
         assert offending == [], (
             f'Expected no unknown_key warning for last_blocked_at; got: {offending}'
         )
+
+    @pytest.mark.parametrize(
+        ('key', 'value'),
+        [
+            ('merge_first_enqueued_at', 1751800000.25),
+            ('merge_phase_liveness', {'entered_at': '2026-11-15T00:00:00+00:00'}),
+        ],
+    )
+    def test_merge_lane_stamp_metadata_key_is_blessed(self, key, value):
+        """Merge-lane machine stamps are blessed rather than x_-renamed (task 5281).
+
+        Their census and rationale have one copy, the `_BLESSED_METADATA_KEYS`
+        comment in shared/src/shared/task_metadata.py.
+        """
+        model, warnings = parse_metadata({key: value}, direction='read')
+        offending = [w for w in warnings if w.code == 'unknown_key' and w.field == key]
+        assert offending == [], f'Expected no unknown_key warning for {key}; got: {offending}'
+        assert (model.model_extra or {})[key] == value
+
+        _, write_warnings = parse_metadata({key: value}, direction='write', enforce=True)
+        assert [w for w in write_warnings if w.field == key] == []
 
     def test_pending_since_metadata_keys_are_blessed(self):
         """The scheduler's pending-wait anchor must not census-warn (task 3816).
@@ -3143,57 +3097,14 @@ class TestRegistryKeyOwnershipGuard:
         )
 
 
-class TestFilesTaggedEmptyBlessed:
-    """Task 3122: the module tagger's affirmative "no local file" verdict.
+class TestFilesTaggedEmptyUnblessed:
+    """The tagger's ``files_tagged_empty`` left with it; ``files_tagged_at`` stays blessed."""
 
-    Written unconditionally as a bool on every tagged task by
-    ``Harness._tag_task_modules``, in the SAME payload and by the same line
-    of code as its already-blessed ``files_tagged_at`` sibling.
-
-    That write path is INERT today — ``harness._MODULE_TAGGER_ENABLED`` is
-    False (task 4523) — so this pins the blessing, not live traffic. The
-    blessing lands per plans/module-tagger-retirement-prd.md decision 4's
-    ratified ordering (3122 first, then 4523 deletes the write path); see
-    the comment beside the key in ``shared/src/shared/task_metadata.py``.
-    """
-
-    def _unknown_key_fields(self, blob: dict) -> set[str]:
-        _, warnings = parse_metadata(blob, direction='write')
-        return {w.field for w in warnings if w.code == 'unknown_key'}
-
-    def test_no_unknown_key_warning_for_the_pair(self):
-        fields = self._unknown_key_fields({
-            'files_tagged_empty': True,
-            'files_tagged_at': '2026-07-26T14:59:34',
-        })
-        assert 'files_tagged_empty' not in fields
-        # Control: the already-blessed sibling stays clean too.
-        assert 'files_tagged_at' not in fields
-
-    @pytest.mark.parametrize('value', [True, False])
-    def test_both_bool_values_are_accepted(self, value):
-        """False is the COMMON case — the key is written unconditionally."""
-        assert 'files_tagged_empty' not in self._unknown_key_fields(
-            {'files_tagged_empty': value},
-        )
-
-    @pytest.mark.parametrize('value', [True, False])
-    def test_round_trips_through_the_model(self, value):
-        """Invariant I1: a blessed key survives parse -> dump unchanged."""
-        model, _ = parse_metadata(
-            {'files_tagged_empty': value,
-             'files_tagged_at': '2026-07-26T14:59:34'},
+    def test_files_tagged_empty_is_an_unknown_key(self):
+        _, warnings = parse_metadata(
+            {'files_tagged_empty': True, 'files_tagged_at': '2026-07-26T14:59:34'},
             direction='write',
         )
-        dumped = model.model_dump()
-        assert dumped['files_tagged_empty'] is value
-        assert dumped['files_tagged_at'] == '2026-07-26T14:59:34'
-
-    def test_an_adjacent_unblessed_key_still_warns(self):
-        """Negative control: the parser is not vacuously permissive."""
-        fields = self._unknown_key_fields({
-            'files_tagged_empty': True,
-            'files_tagged_nonsense': True,
-        })
-        assert 'files_tagged_nonsense' in fields
-        assert 'files_tagged_empty' not in fields
+        fields = {w.field for w in warnings if w.code == 'unknown_key'}
+        assert 'files_tagged_empty' in fields
+        assert 'files_tagged_at' not in fields

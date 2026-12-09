@@ -21,15 +21,20 @@ import pytest_asyncio
 
 from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.flag_dedup import (
     acknowledge_resolved_flags,
-    compute_content_fingerprint_signature,
-    compute_marker_signature,
     dedup_flags,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+from fused_memory.reconciliation.flag_identity import (
+    compute_content_fingerprint_signature,
+    compute_marker_signature,
+)
 from fused_memory.reconciliation.stages.base import BaseStage
 from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 RUNNING = 'dark_factory'
 FT = 'some_recurring_gap'
@@ -335,10 +340,9 @@ class TestConsolidatorAcknowledgesByMarkerIdentity:
         await _seed_marker(ledger, suppressed_sig[0], project_id=self.PROJECT_ID, flag_type=self.ST)
         await _seed_marker(ledger, '777', project_id=self.PROJECT_ID, flag_type=self.ST)
 
-        stage = make_consolidator(project_root=self.PROJECT_ROOT)
+        stage = make_consolidator(project_root=self.PROJECT_ROOT, known_projects={'reify': self.FOREIGN_ROOT})
         assert stage.memory is not None and stage.taskmaster is not None
         stage.memory.recon_ledger = ledger
-        stage.known_projects = {'reify': self.FOREIGN_ROOT}
         stage.taskmaster.get_task = AsyncMock(side_effect=self._get_task)
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -349,7 +353,8 @@ class TestConsolidatorAcknowledgesByMarkerIdentity:
         )
 
         with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 events=[],
                 watermark=Watermark(project_id=self.PROJECT_ID),
                 prior_reports=[],

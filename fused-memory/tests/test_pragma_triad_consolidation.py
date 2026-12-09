@@ -21,8 +21,8 @@ import pytest
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.services.durable_queue import DurableWriteQueue
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.write_journal import WriteJournal
@@ -32,7 +32,7 @@ from fused_memory.services.write_journal import WriteJournal
 # ---------------------------------------------------------------------------
 
 
-async def _std_lifecycle(store, tmp_path: Path) -> None:  # noqa: ARG001
+async def _std_lifecycle(store, tmp_path: Path) -> None:
     """Standard initialize() lifecycle used by all stores except SqliteTaskBackend."""
     await store.initialize()
 
@@ -74,18 +74,18 @@ _DELEGATION_CASES = [
     ),
     pytest.param(
         'fused_memory.backends.sqlite_task_backend.apply_full_durability_pragmas',
-        lambda tmp: SqliteTaskBackend(),  # noqa: ARG005
+        lambda tmp: SqliteTaskBackend(),
         _backend_lifecycle,
         id='SqliteTaskBackend',
     ),
     pytest.param(
-        'fused_memory.reconciliation.event_buffer.apply_full_durability_pragmas',
+        'fused_memory.recon_state.event_buffer.apply_full_durability_pragmas',
         lambda tmp: EventBuffer(db_path=tmp / 'eb.db'),
         _std_lifecycle,
         id='EventBuffer',
     ),
     pytest.param(
-        'fused_memory.reconciliation.journal.apply_full_durability_pragmas',
+        'fused_memory.recon_state.journal.apply_full_durability_pragmas',
         lambda tmp: ReconciliationJournal(data_dir=tmp / 'journal'),
         _std_lifecycle,
         id='ReconciliationJournal',
@@ -170,7 +170,7 @@ class TestEventBufferMemoryFallback:
     @pytest.mark.asyncio
     async def test_initialize_with_memory_db_skips_helper(self) -> None:
         with patch(
-            'fused_memory.reconciliation.event_buffer.apply_full_durability_pragmas',
+            'fused_memory.recon_state.event_buffer.apply_full_durability_pragmas',
             new_callable=AsyncMock,
             create=True,
         ) as mock_helper:

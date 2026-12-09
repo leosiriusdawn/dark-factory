@@ -43,6 +43,8 @@ from orchestrator.verify_scope_registry import (
     scope_run,
 )
 
+pytestmark = pytest.mark.medium
+
 _REGISTRY_LOGGER = 'orchestrator.verify_scope_registry'
 
 

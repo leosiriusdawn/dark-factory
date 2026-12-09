@@ -32,6 +32,8 @@ from fused_memory.reconciliation.predicate_contradiction import (
 from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
 from fused_memory.reconciliation.recon_self_model import EXECUTION_CLASSES
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # --- Shared fixtures for the builder tests ---------------------------------- #
 _CONTRADICTION = (
     "Memory claims tests/test_x.py::test_y passes on main, but finding 9cfd4de9 "

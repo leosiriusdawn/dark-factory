@@ -7,7 +7,7 @@ misattached.  Between them sits a durable SQLite queue: the write boundary that
 knows the content and metadata is not the code that talks to Graphiti.  So the
 resolved set rides the identical channel `temporal_context` and
 `unverified_claim` already ride (task 3142) — one additional key on the
-existing `add_episode` / `add_memory_graphiti` payloads, popped by the executor.
+existing `add_episode` / `add_memory_graphiti` values, read by the executor.
 
 No `payload_version` and no migration: an old consumer ignores one unknown key,
 and a new consumer reading an old row finds it absent and treats it as "no
@@ -27,16 +27,26 @@ import pytest
 import pytest_asyncio
 from _fm_helpers import MockNode
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
+from _queued_write_fixtures import enqueued, queued
 from graphiti_core.nodes import EpisodeType
 
+from fused_memory.backends.graphiti_entity_types import entity_types_for
 from fused_memory.services.durable_queue import DurableWriteQueue
-from fused_memory.services.memory_service import MemoryService
+from fused_memory.services.episode_identity import ReconcileStats
+from fused_memory.services.queued_writes import (
+    DecodedReferents,
+    QueueCallback,
+    QueuedEpisodeWrite,
+    QueuedGraphitiMemoryWrite,
+    QueuedWrite,
+)
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_resolution import ReferentResolution
 
 
 @pytest.fixture
-def service(mock_config):
+def service(mock_config, build_memory_service):
     """MemoryService with fully-mocked backends and durable queue.
 
     Copied from tests/test_unverified_claim_tag_propagation.py, the structural
@@ -47,14 +57,12 @@ def service(mock_config):
     """
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(mock_config)
-    svc.graphiti = MagicMock()
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti._require_client = MagicMock()
-    install_identity_mocks(svc.graphiti)
+    svc = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
+    injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+    injected_backends(svc).graphiti._require_client = MagicMock()
+    install_identity_mocks(injected_backends(svc).graphiti)
 
-    svc.mem0 = MagicMock()
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
@@ -76,485 +84,18 @@ def _graphiti_payload(**overrides):
     return payload
 
 
-class TestReferentWireCodec:
-    """The happy-path round trip: resolution -> JSON-safe blob -> resolution."""
+def _graphiti_value(**overrides):
+    return queued('add_episode', _graphiti_payload(**overrides))
 
-    def test_encode_emits_plain_json_scalars(self):
-        from fused_memory.services.memory_service import _encode_referents
 
-        blob = _encode_referents(ReferentResolution(
-            source='derived',
-            referents=(
-                Referent(number='3127'),
-                Referent(number='2500', project_id='reify'),
-            ),
-            ambiguous=(Referent(number='6379', project_id='reify'),),
-        ))
+def _stamped(svc):
+    """The Graphiti-bound value the most recent producer call enqueued."""
+    return _graphiti_bound(enqueued(svc.durable_queue.enqueue)[-1][0])
 
-        assert blob == {
-            'source': 'derived',
-            'refs': [
-                {'kind': 'task', 'project_id': '', 'number': '3127'},
-                {'kind': 'task', 'project_id': 'reify', 'number': '2500'},
-            ],
-            'ambiguous': [
-                {'kind': 'task', 'project_id': 'reify', 'number': '6379'},
-            ],
-        }
 
-    def test_encoded_blob_survives_a_json_round_trip(self):
-        """The durable queue persists payloads as JSON TEXT in SQLite, so a
-        non-JSON-safe value here would only ever fail in production."""
-        from fused_memory.services.memory_service import _encode_referents
-
-        blob = _encode_referents(ReferentResolution(
-            source='metadata', referents=(Referent(number='3129'),),
-        ))
-
-        assert json.loads(json.dumps(blob)) == blob
-
-    def test_empty_resolution_encodes_to_an_explicit_empty_set(self):
-        from fused_memory.services.memory_service import _encode_referents
-
-        assert _encode_referents(ReferentResolution(source='none')) == {
-            'source': 'none', 'refs': [], 'ambiguous': [],
-        }
-
-    def test_ambiguity_is_threaded(self):
-        """`.ambiguous` RIDES the wire; `.conflicts` still does not.
-
-        This is task 3670's `test_ambiguity_is_deliberately_not_threaded`,
-        rewritten rather than repaired — it was written to go red exactly here,
-        routing this author through `_encode_referents`' docstring instead of
-        past it.
-
-        WHY IT CHANGED. Gamma excludes ambiguous referents from `.referents` on
-        purpose ("recorded, not guessed"), so a consumer reading only `refs`
-        sees an ambiguous endpoint as a plain non-member — indistinguishable
-        from a genuine conflation, which leaf eta would repair by destructively
-        repointing the edge. Zeta used to recover the set by RE-DERIVING it from
-        `payload['content']`/`payload['group_id']`; that is a second scan site,
-        the INV-5 lockstep duplication canonical_labels exists to prevent, and
-        it desynchronizes the moment the producer scans with a project registry
-        the consumer no longer has. Threading the producer's actual set makes
-        the two INCAPABLE of disagreeing.
-
-        `.conflicts` STAYS DROPPED, and that is not an oversight either: a
-        conflict is a property of what the CALLER DECLARED versus what the prose
-        says — it is reported to the caller at resolution time and has no
-        consumer downstream of the queue. Zeta asks "did this edge land on
-        something the write was about"; a conflict answers a different question.
-        """
-        from fused_memory.services.memory_service import _encode_referents
-
-        blob = _encode_referents(ReferentResolution(
-            source='derived',
-            referents=(Referent(number='3127'),),
-            ambiguous=(Referent(number='9'),),
-            conflicts=(Referent(number='42'),),
-        ))
-
-        assert set(blob) == {'source', 'refs', 'ambiguous'}
-        assert blob['refs'] == [{'kind': 'task', 'project_id': '', 'number': '3127'}]
-        assert blob['ambiguous'] == [
-            {'kind': 'task', 'project_id': '', 'number': '9'},
-        ]
-        assert 'conflicts' not in blob
-
-    def test_decode_rebuilds_the_exact_referent_tuple(self):
-        from fused_memory.services.memory_service import (
-            _decode_referents,
-            _encode_referents,
-        )
-
-        resolution = ReferentResolution(
-            source='derived',
-            referents=(
-                Referent(number='3127'),
-                Referent(number='2500', project_id='reify'),
-            ),
-            ambiguous=(
-                Referent(number='6379'),
-                Referent(number='4242', project_id='reify'),
-            ),
-        )
-        payload = {'referents': _encode_referents(resolution)}
-
-        assert _decode_referents(payload) == (
-            (Referent(number='3127'), Referent(number='2500', project_id='reify')),
-            'derived',
-            (Referent(number='6379'), Referent(number='4242', project_id='reify')),
-        )
-
-    def test_digits_survive_verbatim(self):
-        """'0132' is a DIFFERENT referent from '132' (Referent's own contract);
-        a wire codec that int-normalized would silently retarget the node."""
-        from fused_memory.services.memory_service import (
-            _decode_referents,
-            _encode_referents,
-        )
-
-        blob = _encode_referents(ReferentResolution(
-            source='declared', referents=(Referent(number='0132'),),
-        ))
-        assert blob['refs'][0]['number'] == '0132'
-
-        referents, source, ambiguous = _decode_referents({'referents': blob})
-        assert referents == (Referent(number='0132'),)
-        assert referents[0].number == '0132'
-        assert source == 'declared'
-        assert ambiguous == ()
-
-    def test_decode_pops_the_key(self):
-        """Matches how `_execute_graphiti_write` already treats
-        temporal_context / unverified_claim / reference_time."""
-        from fused_memory.services.memory_service import (
-            _decode_referents,
-            _encode_referents,
-        )
-
-        payload = {'referents': _encode_referents(
-            ReferentResolution(source='derived', referents=(Referent(number='7'),)),
-        )}
-
-        _decode_referents(payload)
-
-        assert 'referents' not in payload
-
-
-#: Every way the wire value can be unreadable.  Each must decode to exactly
-#: ``((), 'none')`` — never a partial set.
-_UNREADABLE_PAYLOADS = [
-    pytest.param({}, id='key-absent'),
-    pytest.param({'referents': None}, id='explicit-none'),
-    pytest.param({'referents': 'garbage'}, id='non-dict'),
-    pytest.param({'referents': ['derived']}, id='list-not-dict'),
-    pytest.param(
-        {'referents': {'refs': []}}, id='source-missing',
-    ),
-    pytest.param(
-        {'referents': {'source': 'declared_v2', 'refs': []}},
-        id='source-outside-vocabulary',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': 'not-a-list'}},
-        id='refs-not-a-list',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': ['3127']}},
-        id='entry-not-a-dict',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [{'kind': 'task'}]}},
-        id='entry-lacks-number',
-    ),
-    # `Referent.__post_init__` validates `kind` ONLY — `number`/`project_id`
-    # take any object at all, so the constructor alone does not harden them and
-    # each of these would otherwise mint a bogus referent rather than degrade.
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [
-            {'kind': 'task', 'number': 3127},
-        ]}},
-        id='int-number-compares-unequal-to-its-str-twin',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [
-            {'kind': 'task', 'number': None},
-        ]}},
-        id='none-number-would-name-the-node-Task-None',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [
-            {'kind': 'task', 'number': ['3127']},
-        ]}},
-        id='unhashable-number-would-raise-inside-a-consumer-set',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [
-            {'kind': 'task', 'number': '3127', 'project_id': None},
-        ]}},
-        id='none-project-id',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [
-            {'kind': 'task', 'number': '3127', 'project_id': 7},
-        ]}},
-        id='int-project-id',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [
-            {'kind': 'task', 'number': '3127'},
-            {'kind': 'task', 'number': 9},
-        ]}},
-        id='partially-mistyped-set',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [
-            {'kind': 'task', 'number': '3127'},
-            {'kind': 'unregistered_kind', 'number': '9'},
-        ]}},
-        id='partially-malformed-set',
-    ),
-    # The `'ambiguous'` key is decoded through the SAME validation as `refs`,
-    # so every shape above has a twin here. All-or-nothing spans BOTH lists:
-    # a good `refs` beside an unreadable `ambiguous` is the half-decoded blob
-    # `_decode_referents`' docstring argues is worse than no blob at all —
-    # zeta would then read a genuinely ambiguous endpoint as a conflation and
-    # eta would repoint the edge, which is precisely what threading the key
-    # exists to prevent.
-    pytest.param(
-        {'referents': {
-            'source': 'derived', 'refs': [], 'ambiguous': 'not-a-list',
-        }},
-        id='ambiguous-not-a-list',
-    ),
-    # JSON `null` is the one non-list shape that could pass for the LEGACY
-    # blob, because a plain `.get('ambiguous')` answers `None` for both. It
-    # must not: this row's `refs` came from a NARROWED producer, so answering
-    # it with the legacy permissive re-derivation would hand zeta an ambiguity
-    # set the producer never computed — quietly, with readable refs attached.
-    pytest.param(
-        {'referents': {
-            'source': 'derived',
-            'refs': [{'kind': 'task', 'number': '3127'}],
-            'ambiguous': None,
-        }},
-        id='ambiguous-explicit-null',
-    ),
-    pytest.param(
-        {'referents': {
-            'source': 'derived', 'refs': [], 'ambiguous': ['6379'],
-        }},
-        id='ambiguous-entry-not-a-dict',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [], 'ambiguous': [
-            {'kind': 'task', 'number': 6379},
-        ]}},
-        id='ambiguous-int-number',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [], 'ambiguous': [
-            {'kind': 'task', 'number': '6379', 'project_id': 7},
-        ]}},
-        id='ambiguous-int-project-id',
-    ),
-    pytest.param(
-        {'referents': {'source': 'derived', 'refs': [], 'ambiguous': [
-            {'kind': 'unregistered_kind', 'number': '6379'},
-        ]}},
-        id='ambiguous-unregistered-kind',
-    ),
-    pytest.param(
-        {'referents': {
-            'source': 'derived',
-            'refs': [{'kind': 'task', 'number': '3127'}],
-            'ambiguous': [{'kind': 'unregistered_kind', 'number': '6379'}],
-        }},
-        id='good-refs-beside-a-malformed-ambiguous',
-    ),
-]
-
-
-class TestReferentWireCodecDegradation:
-    """ONE degradation story: every unreadable blob decodes to exactly
-    ``((), 'none')``, never a partial set.
-
-    A partial set is WORSE than no set for the consumer this exists to serve.
-    Leaf zeta reads "endpoint not in the referent set" as a conflation and leaf
-    eta repairs it by repointing the edge — so a referent silently dropped by a
-    lenient decoder would manufacture a false conflation and drive destructive
-    edge surgery onto the wrong node, the precise failure this PRD exists to
-    prevent.  Hence the `partially-malformed-set` case: the one salvageable
-    referent must NOT survive.
-
-    Degrading rather than raising is equally deliberate: raising inside the
-    queue executor would route the item to `_handle_failure` and eventually
-    dead-letter it, LOSING the memory.  Degradation is safe here only because
-    the 'none' bucket makes it loud (INV-4).
-    """
-
-    @pytest.mark.parametrize('payload', _UNREADABLE_PAYLOADS)
-    def test_unreadable_blob_degrades_to_the_empty_set(self, payload):
-        from fused_memory.services.memory_service import _decode_referents
-
-        assert _decode_referents(dict(payload)) == ((), 'none', None)
-
-    @pytest.mark.parametrize('payload', _UNREADABLE_PAYLOADS)
-    def test_key_is_popped_in_every_case(self, payload):
-        from fused_memory.services.memory_service import _decode_referents
-
-        mutable = dict(payload)
-
-        _decode_referents(mutable)
-
-        assert 'referents' not in mutable
-
-    @pytest.mark.parametrize(
-        'payload',
-        [p for p in _UNREADABLE_PAYLOADS if p.id not in ('key-absent', 'explicit-none')],
-    )
-    def test_malformed_blob_warns(self, payload, caplog):
-        """Mirrors the invalid-`reference_time` WARNING-and-degrade arm already
-        in `_execute_graphiti_write`: degradation is loud, not silent."""
-        from fused_memory.services.memory_service import _decode_referents
-
-        with caplog.at_level('WARNING'):
-            _decode_referents(dict(payload))
-
-        assert any(
-            rec.levelname == 'WARNING' and 'referents' in rec.getMessage()
-            for rec in caplog.records
-        ), f'no WARNING naming the payload key; got {[r.getMessage() for r in caplog.records]}'
-
-    def test_absent_key_does_not_warn(self, caplog):
-        """The old-format row is the LOAD-BEARING back-compat case, not an
-        anomaly — warning on it would drown the log during a drain of a queue
-        written before this feature."""
-        from fused_memory.services.memory_service import _decode_referents
-
-        with caplog.at_level('WARNING'):
-            _decode_referents({})
-
-        assert not caplog.records
-
-    def test_a_legacy_two_key_blob_decodes_its_refs_and_answers_None(self):
-        """A row written before `'ambiguous'` was threaded: `refs` decode
-        normally, and the third value is `None` — NOT `()`.
-
-        `None` is the load-bearing sentinel and the two are NOT
-        interchangeable. `None` means "the producer did not tell us", which is
-        the only state in which a consumer may re-derive the set; `()` means
-        "the producer told us: nothing was ambiguous", which it must believe.
-        Collapsing the distinction to a truthiness test would make an honest
-        empty answer trigger a spurious re-scan — reopening the producer /
-        consumer drift that threading the key closes, and doing it silently.
-        """
-        from fused_memory.services.memory_service import _decode_referents
-
-        referents, source, ambiguous = _decode_referents({'referents': {
-            'source': 'derived', 'refs': [{'kind': 'task', 'number': '3127'}],
-        }})
-
-        assert referents == (Referent(number='3127'),)
-        assert source == 'derived'
-        assert ambiguous is None
-
-    def test_a_legacy_two_key_blob_does_not_warn(self, caplog):
-        """The same argument as the absent key one register down: a two-key
-        blob is every row enqueued before this change, not an anomaly. It is
-        READABLE — its refs are used — so warning would be both wrong and
-        loud."""
-        from fused_memory.services.memory_service import _decode_referents
-
-        with caplog.at_level('WARNING'):
-            _decode_referents({'referents': {
-                'source': 'derived', 'refs': [{'kind': 'task', 'number': '3127'}],
-            }})
-
-        assert not caplog.records
-
-    def test_an_explicitly_empty_ambiguous_is_not_None(self):
-        """The other side of the sentinel: a post-change producer that found
-        nothing ambiguous sends `[]`, and that must decode to `()`."""
-        from fused_memory.services.memory_service import _decode_referents
-
-        _, _, ambiguous = _decode_referents({'referents': {
-            'source': 'derived',
-            'refs': [{'kind': 'task', 'number': '3127'}],
-            'ambiguous': [],
-        }})
-
-        assert ambiguous == ()
-        assert ambiguous is not None
-
-    def test_an_explicitly_null_ambiguous_is_not_the_legacy_blob(self, caplog):
-        """The third state, named separately because it is the one that LOOKS
-        like the first.
-
-        `test_a_legacy_two_key_blob_decodes_its_refs_and_answers_None` above
-        shows the absent key keeping its refs and answering `None` in silence.
-        A key present as JSON `null` decodes to `None` through a plain
-        `.get(...)` too, so without the `_ABSENT` sentinel it would take that
-        same arm — a corrupt row wearing the back-compat path's clothes,
-        handing the consumer a permissive re-derivation over refs a NARROWED
-        producer wrote, with nothing in the log to say so. It is a malformed
-        field, so it warns and takes the refs down with it like every other.
-        """
-        from fused_memory.services.memory_service import _decode_referents
-
-        with caplog.at_level('WARNING'):
-            decoded = _decode_referents({'referents': {
-                'source': 'derived',
-                'refs': [{'kind': 'task', 'number': '3127'}],
-                'ambiguous': None,
-            }})
-
-        assert decoded == ((), 'none', None)
-        assert caplog.records
-
-    def test_a_malformed_ambiguous_takes_the_good_refs_down_with_it(self):
-        """Named separately from the parametrized sweep for the same reason
-        `test_the_one_salvageable_referent_does_not_escape` is: all-or-nothing
-        spans BOTH lists, and a readable `refs` beside an unreadable
-        `ambiguous` is the exact half-decode that would let zeta read an
-        ambiguous endpoint as a conflation."""
-        from fused_memory.services.memory_service import _decode_referents
-
-        referents, source, ambiguous = _decode_referents({'referents': {
-            'source': 'derived',
-            'refs': [{'kind': 'task', 'number': '3127'}],
-            'ambiguous': [{'kind': 'unregistered_kind', 'number': '6379'}],
-        }})
-
-        assert referents == ()
-        assert source == 'none'
-        assert ambiguous is None
-
-    def test_the_one_salvageable_referent_does_not_escape(self):
-        """Named separately from the parametrized sweep because it is the whole
-        reason the decode is all-or-nothing."""
-        from fused_memory.services.memory_service import _decode_referents
-
-        referents, source, ambiguous = _decode_referents({'referents': {
-            'source': 'derived',
-            'refs': [
-                {'kind': 'task', 'number': '3127'},
-                {'kind': 'unregistered_kind', 'number': '9'},
-            ],
-        }})
-
-        assert referents == ()
-        assert source == 'none'
-        assert ambiguous is None
-        assert Referent(number='3127') not in referents
-
-    @pytest.mark.parametrize('payload', _UNREADABLE_PAYLOADS)
-    def test_no_decoded_referent_is_ever_unhashable(self, payload):
-        """`Referent` validates `kind` only, so an unhashable wire `number`
-        would mint a Referent that raises TypeError the moment leaf zeta puts
-        it in a set — a raise INSIDE the queue executor, i.e. the
-        dead-letter-and-lose-the-memory outcome the decoder's
-        degrade-rather-than-raise design exists to prevent."""
-        from fused_memory.services.memory_service import _decode_referents
-
-        referents, _, _ = _decode_referents(dict(payload))
-
-        assert set(referents) == set()
-
-    def test_a_mistyped_number_is_not_silently_coerced(self):
-        """An int `number` must NOT decode to `Referent(number='3127')` either:
-        coercing would hide a producer writing the wrong type, and the value it
-        would produce is indistinguishable from a correctly-encoded row."""
-        from fused_memory.services.memory_service import _decode_referents
-
-        referents, source, ambiguous = _decode_referents({'referents': {
-            'source': 'derived', 'refs': [{'kind': 'task', 'number': 3127}],
-        }})
-
-        assert referents == ()
-        assert source == 'none'
-        assert ambiguous is None
+def _graphiti_bound(value: QueuedWrite) -> QueuedEpisodeWrite | QueuedGraphitiMemoryWrite:
+    assert isinstance(value, QueuedEpisodeWrite | QueuedGraphitiMemoryWrite)
+    return value
 
 
 class TestAddMemoryStampsReferents:
@@ -572,8 +113,8 @@ class TestAddMemoryStampsReferents:
             project_id='dark_factory',
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {
+        value = _stamped(service)
+        assert value.referents.to_wire() == {
             'source': 'derived',
             'refs': [{'kind': 'task', 'project_id': '', 'number': '3127'}],
             'ambiguous': [],
@@ -583,7 +124,7 @@ class TestAddMemoryStampsReferents:
     async def test_metadata_task_id_outranks_the_derived_scan(self, service):
         """Same prose naming 3127, but ambient metadata says 3129. The bridge
         wins — and reading an INT proves the resolver sees `meta` AFTER
-        `_normalize_task_id_metadata` has coerced it to a str."""
+        `memory_metadata_policy.py::normalize_task_id_metadata` has coerced it to a str."""
         await service.add_memory(
             content='the fix for Task 3127 landed',
             category='decisions_and_rationale',
@@ -591,8 +132,8 @@ class TestAddMemoryStampsReferents:
             metadata={'task_id': 3129},
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {
+        value = _stamped(service)
+        assert value.referents.to_wire() == {
             'source': 'metadata',
             'refs': [{'kind': 'task', 'project_id': '', 'number': '3129'}],
             'ambiguous': [],
@@ -608,8 +149,8 @@ class TestAddMemoryStampsReferents:
             project_id='dark_factory',
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {'source': 'none', 'refs': [], 'ambiguous': []}
+        value = _stamped(service)
+        assert value.referents.to_wire() == {'source': 'none', 'refs': [], 'ambiguous': []}
 
     @pytest.mark.asyncio
     async def test_mem0_only_write_never_enqueues_at_all(self, service):
@@ -632,8 +173,8 @@ class TestAddMemoryStampsReferents:
             project_id='dark_factory',
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert json.loads(json.dumps(payload['referents'])) == payload['referents']
+        value = _stamped(service)
+        assert json.loads(json.dumps(value.referents.to_wire())) == value.referents.to_wire()
 
     @pytest.mark.asyncio
     async def test_preexisting_payload_keys_are_untouched(self, service):
@@ -644,13 +185,15 @@ class TestAddMemoryStampsReferents:
             project_id='dark_factory',
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['name'] == 'memory_decisions_and_rationale'
-        assert payload['content'] == 'the fix for Task 3127 landed'
-        assert payload['source'] == 'text'
-        assert payload['source_description'] == 'add_memory:decisions_and_rationale'
-        assert '_causation_id' in payload
-        assert '_write_op_id' in payload
+        value = _stamped(service)
+        wire = json.loads(value.to_json())
+        assert wire['name'] == 'memory_decisions_and_rationale'
+        assert wire['content'] == 'the fix for Task 3127 landed'
+        assert wire['source'] == 'text'
+        assert wire['source_description'] == 'add_memory:decisions_and_rationale'
+        assert '_causation_id' in wire
+        assert '_write_op_id' in wire
+        assert value.envelope.write_op_id is not None
 
 
 class TestAddMemoryStampsDeclaredReferents:
@@ -676,8 +219,8 @@ class TestAddMemoryStampsDeclaredReferents:
             declared_referents=[{'kind': 'task', 'id': 3129}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {
+        value = _stamped(service)
+        assert value.referents.to_wire() == {
             'source': 'declared',
             'refs': [{'kind': 'task', 'project_id': '', 'number': '3129'}],
             'ambiguous': [],
@@ -697,8 +240,8 @@ class TestAddMemoryStampsDeclaredReferents:
             declared_referents=[{'kind': 'task', 'id': 3127}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {
+        value = _stamped(service)
+        assert value.referents.to_wire() == {
             'source': 'declared',
             'refs': [{'kind': 'task', 'project_id': '', 'number': '3127'}],
             'ambiguous': [],
@@ -717,8 +260,8 @@ class TestAddMemoryStampsDeclaredReferents:
             declared_referents=[],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {'source': 'declared', 'refs': [], 'ambiguous': []}
+        value = _stamped(service)
+        assert value.referents.to_wire() == {'source': 'declared', 'refs': [], 'ambiguous': []}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('omit', [True, False], ids=['omitted', 'explicit-None'])
@@ -741,14 +284,14 @@ class TestAddMemoryStampsDeclaredReferents:
                 **extra,
                 **kwargs,
             )
-            payload = service.durable_queue.enqueue.call_args[1]['payload']
-            assert payload['referents'] == {
+            value = _stamped(service)
+            assert value.referents.to_wire() == {
                 'source': source,
                 'refs': [
                     {'kind': 'task', 'project_id': '', 'number': n} for n in numbers
                 ],
                 'ambiguous': [],
-            }, f'{extra!r}: {payload["referents"]!r}'
+            }, f'{extra!r}: {value.referents.to_wire()!r}'
 
         service.durable_queue.enqueue.reset_mock()
         await service.add_memory(
@@ -757,8 +300,8 @@ class TestAddMemoryStampsDeclaredReferents:
             project_id='dark_factory',
             **kwargs,
         )
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {'source': 'none', 'refs': [], 'ambiguous': []}
+        value = _stamped(service)
+        assert value.referents.to_wire() == {'source': 'none', 'refs': [], 'ambiguous': []}
 
     @pytest.mark.asyncio
     async def test_declared_digits_are_verbatim(self, service):
@@ -771,8 +314,8 @@ class TestAddMemoryStampsDeclaredReferents:
             declared_referents=[{'id': '0132'}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents']['refs'][0]['number'] == '0132'
+        value = _stamped(service)
+        assert value.referents.to_wire()['refs'][0]['number'] == '0132'
 
     @pytest.mark.asyncio
     async def test_the_declared_blob_is_json_safe(self, service):
@@ -783,8 +326,8 @@ class TestAddMemoryStampsDeclaredReferents:
             declared_referents=[{'kind': 'task', 'id': 3129}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert json.loads(json.dumps(payload['referents'])) == payload['referents']
+        value = _stamped(service)
+        assert json.loads(json.dumps(value.referents.to_wire())) == value.referents.to_wire()
 
 
 class TestADeclarationIsScopedToTheGraphitiLeg:
@@ -820,7 +363,7 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
     async def test_a_declaration_on_a_mem0_primary_write_is_discarded(
         self, service, category
     ):
-        before = service.referent_source_counts()
+        before = service.identity.counts.referent_sources
 
         await service.add_memory(
             content='the fix for Task 3127 landed',
@@ -833,7 +376,7 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
         # No queue row, so nothing carries the declaration...
         service.durable_queue.enqueue.assert_not_called()
         # ...and the 'declared' bucket leaf iota reads never moves.
-        assert service.referent_source_counts() == before
+        assert service.identity.counts.referent_sources == before
 
     @pytest.mark.asyncio
     async def test_the_declaration_is_indistinguishable_from_its_absence_there(
@@ -850,7 +393,7 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
             declared_referents=[{'kind': 'task', 'id': 3129}],
         )
         declared_calls = service.durable_queue.enqueue.call_args_list[:]
-        declared_counts = service.referent_source_counts()
+        declared_counts = service.identity.counts.referent_sources
 
         service.durable_queue.enqueue.reset_mock()
 
@@ -861,7 +404,7 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
         )
 
         assert service.durable_queue.enqueue.call_args_list == declared_calls == []
-        assert service.referent_source_counts() == declared_counts
+        assert service.identity.counts.referent_sources == declared_counts
 
     @pytest.mark.asyncio
     async def test_dual_write_is_the_documented_way_to_get_it_recorded(self, service):
@@ -877,8 +420,8 @@ class TestADeclarationIsScopedToTheGraphitiLeg:
             declared_referents=[{'kind': 'task', 'id': 3129}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {
+        value = _stamped(service)
+        assert value.referents.to_wire() == {
             'source': 'declared',
             'refs': [{'kind': 'task', 'project_id': '', 'number': '3129'}],
             'ambiguous': [],
@@ -897,8 +440,8 @@ class TestAddEpisodeStampsReferents:
             content='Task 3127 was merged', project_id='dark_factory',
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {
+        value = _stamped(service)
+        assert value.referents.to_wire() == {
             'source': 'derived',
             'refs': [{'kind': 'task', 'project_id': '', 'number': '3127'}],
             'ambiguous': [],
@@ -910,8 +453,8 @@ class TestAddEpisodeStampsReferents:
             content='the merge-lane hardening work', project_id='dark_factory',
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {'source': 'none', 'refs': [], 'ambiguous': []}
+        value = _stamped(service)
+        assert value.referents.to_wire() == {'source': 'none', 'refs': [], 'ambiguous': []}
 
     @pytest.mark.asyncio
     async def test_never_reaches_the_metadata_source(self, service):
@@ -933,9 +476,9 @@ class TestAddEpisodeStampsReferents:
             service.durable_queue.enqueue.reset_mock()
             await service.add_episode(content=content, project_id='dark_factory')
 
-            payload = service.durable_queue.enqueue.call_args[1]['payload']
-            assert payload['referents']['source'] == expected_source, (
-                f'{content!r} resolved to {payload["referents"]["source"]!r}, '
+            value = _stamped(service)
+            assert value.referents.to_wire()['source'] == expected_source, (
+                f'{content!r} resolved to {value.referents.to_wire()["source"]!r}, '
                 f'expected {expected_source!r}'
             )
 
@@ -953,7 +496,8 @@ class TestAddEpisodeStampsReferents:
             unverified_claim=True,
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
+        value = _stamped(service)
+        wire = json.loads(value.to_json())
         # 'uuid' is deliberately absent: task 3561 removed it from the enqueue
         # payload (a fresh uuid means "load this node" to graphiti_core).
         for key in (
@@ -961,17 +505,17 @@ class TestAddEpisodeStampsReferents:
             'project_id', 'agent_id', 'session_id', '_causation_id', '_write_op_id',
             'temporal_context', 'unverified_claim', 'reference_time',
         ):
-            assert key in payload, f'{key} was dropped from the payload'
-        assert payload['content'] == 'Task 3127 was merged'
-        assert payload['source'] == 'text'
-        assert payload['source_description'] == 'notes'
-        assert payload['project_id'] == 'dark_factory'
-        assert payload['agent_id'] == 'a1'
-        assert payload['session_id'] == 's1'
-        assert payload['_causation_id'] == 'c1'
-        assert payload['temporal_context'] == 'planning'
-        assert payload['unverified_claim'] is True
-        assert payload['reference_time'] is None
+            assert key in wire, f'{key} was dropped from the payload'
+        assert wire['content'] == 'Task 3127 was merged'
+        assert wire['source'] == 'text'
+        assert wire['source_description'] == 'notes'
+        assert wire['project_id'] == 'dark_factory'
+        assert wire['agent_id'] == 'a1'
+        assert wire['session_id'] == 's1'
+        assert wire['_causation_id'] == 'c1'
+        assert wire['temporal_context'] == 'planning'
+        assert wire['unverified_claim'] is True
+        assert wire['reference_time'] is None
 
     @pytest.mark.asyncio
     async def test_the_stamped_blob_is_json_safe(self, service):
@@ -979,8 +523,8 @@ class TestAddEpisodeStampsReferents:
             content='Task 3127 was merged', project_id='dark_factory',
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert json.loads(json.dumps(payload['referents'])) == payload['referents']
+        value = _stamped(service)
+        assert json.loads(json.dumps(value.referents.to_wire())) == value.referents.to_wire()
 
 
 class TestAddEpisodeStampsDeclaredReferents:
@@ -1001,8 +545,8 @@ class TestAddEpisodeStampsDeclaredReferents:
             declared_referents=[{'kind': 'task', 'id': 3129}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {
+        value = _stamped(service)
+        assert value.referents.to_wire() == {
             'source': 'declared',
             'refs': [{'kind': 'task', 'project_id': '', 'number': '3129'}],
             'ambiguous': [],
@@ -1019,8 +563,8 @@ class TestAddEpisodeStampsDeclaredReferents:
             declared_referents=[],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents'] == {'source': 'declared', 'refs': [], 'ambiguous': []}
+        value = _stamped(service)
+        assert value.referents.to_wire() == {'source': 'declared', 'refs': [], 'ambiguous': []}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('omit', [True, False], ids=['omitted', 'explicit-None'])
@@ -1038,14 +582,14 @@ class TestAddEpisodeStampsDeclaredReferents:
             await service.add_episode(
                 content=content, project_id='dark_factory', **kwargs,
             )
-            payload = service.durable_queue.enqueue.call_args[1]['payload']
-            assert payload['referents'] == {
+            value = _stamped(service)
+            assert value.referents.to_wire() == {
                 'source': source,
                 'refs': [
                     {'kind': 'task', 'project_id': '', 'number': n} for n in numbers
                 ],
                 'ambiguous': [],
-            }, f'{content!r}: {payload["referents"]!r}'
+            }, f'{content!r}: {value.referents.to_wire()!r}'
 
     @pytest.mark.asyncio
     async def test_the_metadata_rung_stays_structurally_unreachable(self, service):
@@ -1095,7 +639,8 @@ class TestAddEpisodeStampsDeclaredReferents:
             declared_referents=[{'kind': 'task', 'id': 3129}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
+        value = _stamped(service)
+        wire = json.loads(value.to_json())
         # 'uuid' is deliberately absent: task 3561 removed it from the enqueue
         # payload (a fresh uuid means "load this node" to graphiti_core).
         for key in (
@@ -1103,11 +648,11 @@ class TestAddEpisodeStampsDeclaredReferents:
             'project_id', 'agent_id', 'session_id', '_causation_id', '_write_op_id',
             'temporal_context', 'unverified_claim', 'reference_time',
         ):
-            assert key in payload, f'{key} was dropped from the payload'
-        assert payload['temporal_context'] == 'planning'
-        assert payload['unverified_claim'] is True
-        assert payload['reference_time'] is None
-        assert payload['referents']['source'] == 'declared'
+            assert key in wire, f'{key} was dropped from the payload'
+        assert wire['temporal_context'] == 'planning'
+        assert wire['unverified_claim'] is True
+        assert wire['reference_time'] is None
+        assert value.referents.to_wire()['source'] == 'declared'
 
     @pytest.mark.asyncio
     async def test_declared_digits_are_verbatim(self, service):
@@ -1117,8 +662,8 @@ class TestAddEpisodeStampsDeclaredReferents:
             declared_referents=[{'id': '0132'}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert payload['referents']['refs'][0]['number'] == '0132'
+        value = _stamped(service)
+        assert value.referents.to_wire()['refs'][0]['number'] == '0132'
 
     @pytest.mark.asyncio
     async def test_the_declared_blob_is_json_safe(self, service):
@@ -1128,20 +673,20 @@ class TestAddEpisodeStampsDeclaredReferents:
             declared_referents=[{'kind': 'task', 'id': 3129}],
         )
 
-        payload = service.durable_queue.enqueue.call_args[1]['payload']
-        assert json.loads(json.dumps(payload['referents'])) == payload['referents']
+        value = _stamped(service)
+        assert json.loads(json.dumps(value.referents.to_wire())) == value.referents.to_wire()
 
 
 def _encoded(source, *referents, ambiguous=()):
-    from fused_memory.services.memory_service import _encode_referents
-
-    return _encode_referents(ReferentResolution(
+    return DecodedReferents.from_resolution(ReferentResolution(
         source=source, referents=tuple(referents), ambiguous=tuple(ambiguous),
-    ))
+    )).to_wire()
 
 
-#: The exact kwargs `_execute_graphiti_write` hands the backend today, for
-#: `_graphiti_payload()`. Epsilon must not change ANY of them.
+#: The exact kwargs `_execute_graphiti_write` hands the backend for a
+#: referent-free `_graphiti_payload()` row. Epsilon (task 3670) changed none of
+#: them; task 4876 added `entity_types`, which is None here and carries the Task
+#: entity type only when the decoded referent set is non-empty.
 #: `uuid` is None rather than absent: task 3561 made the executor pass
 #: `uuid=None` unconditionally, so None is what the backend actually receives
 #: and this dict stays an exact pin rather than a subset check.
@@ -1154,69 +699,80 @@ _TODAYS_BACKEND_KWARGS = {
     'temporal_context': None,
     'reference_time': None,
     'unverified_claim': False,
+    'extraction_category': None,
+    'entity_types': None,
 }
 
 
 class TestExecuteGraphitiWriteConsumesReferents:
-    """The executor decodes the blob and stops there — epsilon's job ends at
-    making the set a live local. The backend signature is untouched."""
+    """The executor decodes the blob once. The set itself never reaches the
+    backend; what does is its one consequence for graphiti (task 4876): a
+    referent-free row reaches the backend with `entity_types=None`, and a row
+    whose decoded set is non-empty carries the Task entity type."""
 
     @pytest.mark.asyncio
-    async def test_old_format_row_executes_byte_identically(self, service):
+    async def test_old_format_row_executes_byte_identically(self, service, monkeypatch):
         """The load-bearing back-compat signal: a row written before task 3670
         reaches Graphiti with exactly today's kwargs."""
-        service._reconcile_episode_identity = AsyncMock(return_value={})
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(return_value=ReconcileStats()))
 
-        await service._execute_graphiti_write('add_episode', _graphiti_payload())
+        await service._execute_graphiti_write(
+            _graphiti_value())
 
-        assert service.graphiti.add_episode.call_count == 1
-        assert service.graphiti.add_episode.call_args[1] == {
+        assert injected_backends(service).graphiti.add_episode.call_count == 1
+        assert injected_backends(service).graphiti.add_episode.call_args[1] == {
             **_TODAYS_BACKEND_KWARGS, 'source': EpisodeType.text,
         }
-        service._reconcile_episode_identity.assert_awaited_once()
+        service.identity.run.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_backend_is_never_handed_a_referents_kwarg(self, service):
         """Epsilon stops at the executor. Handing the set to the backend is
         leaf zeta's business, not this leaf's."""
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded('derived', Referent(number='3127'))),
+            _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
-        assert 'referents' not in service.graphiti.add_episode.call_args[1]
+        assert 'referents' not in injected_backends(service).graphiti.add_episode.call_args[1]
 
     @pytest.mark.asyncio
-    async def test_new_format_row_executes_with_the_same_backend_kwargs(self, service):
+    async def test_a_row_naming_a_task_adds_only_the_task_entity_type(self, service):
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded('derived', Referent(number='3127'))),
+            _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
-        assert service.graphiti.add_episode.call_args[1] == {
+        assert injected_backends(service).graphiti.add_episode.call_args[1] == {
             **_TODAYS_BACKEND_KWARGS, 'source': EpisodeType.text,
+            'entity_types': entity_types_for((Referent(number='3127'),)),
         }
 
     @pytest.mark.asyncio
-    async def test_the_key_is_popped_off_the_payload(self, service):
-        """The observable proof the executor CONSUMED the blob rather than
-        passing it through to the backend."""
-        payload = _graphiti_payload(
-            referents=_encoded('derived', Referent(number='3127')),
+    async def test_a_row_whose_referents_decode_empty_passes_no_entity_types(self, service):
+        await service._execute_graphiti_write(
+            _graphiti_value(referents=_encoded('derived')),
         )
 
-        await service._execute_graphiti_write('add_episode', payload)
+        assert injected_backends(service).graphiti.add_episode.call_args[1]['entity_types'] is None
 
-        assert 'referents' not in payload
+    @pytest.mark.asyncio
+    async def test_a_declared_row_naming_a_task_passes_the_task_entity_type(self, service):
+        await service._execute_graphiti_write(
+            _graphiti_value(referents=_encoded('declared', Referent(number='605', project_id='reify'))),
+        )
+
+        assert injected_backends(service).graphiti.add_episode.call_args[1]['entity_types'] == entity_types_for(
+            (Referent(number='605', project_id='reify'),),
+        )
 
     @pytest.mark.asyncio
     async def test_a_malformed_blob_still_completes_the_write(self, service):
         """Never dead-letters: a telemetry field must not cost a memory."""
         await service._execute_graphiti_write(
-            'add_episode', _graphiti_payload(referents='garbage'),
+            _graphiti_value(referents='garbage'),
         )
 
-        assert service.graphiti.add_episode.call_count == 1
+        assert injected_backends(service).graphiti.add_episode.call_count == 1
+        assert injected_backends(service).graphiti.add_episode.call_args[1]['entity_types'] is None
 
 
 class TestReferentSourceCounter:
@@ -1238,15 +794,16 @@ class TestReferentSourceCounter:
         cannot silently escape the counter."""
         from fused_memory.utils.referent_resolution import REFERENT_SOURCES
 
-        assert service.referent_source_counts() == dict.fromkeys(REFERENT_SOURCES, 0)
+        assert service.identity.counts.referent_sources == dict.fromkeys(REFERENT_SOURCES, 0)
 
     @pytest.mark.asyncio
     async def test_an_old_format_row_increments_only_none(self, service):
         """The explicit INV-4 requirement: the absent path is COUNTED, never a
         silent fallthrough."""
-        await service._execute_graphiti_write('add_episode', _graphiti_payload())
+        await service._execute_graphiti_write(
+            _graphiti_value())
 
-        counts = service.referent_source_counts()
+        counts = service.identity.counts.referent_sources
         assert counts['none'] == 1
         assert counts['derived'] == 0
         assert counts['metadata'] == 0
@@ -1256,10 +813,10 @@ class TestReferentSourceCounter:
     async def test_a_malformed_blob_lands_in_none(self, service):
         """Degrading is only safe because the anomaly is loud somewhere."""
         await service._execute_graphiti_write(
-            'add_episode', _graphiti_payload(referents={'source': 'derived', 'refs': 3}),
+            _graphiti_value(referents={'source': 'derived', 'refs': 3}),
         )
 
-        assert service.referent_source_counts()['none'] == 1
+        assert service.identity.counts.referent_sources['none'] == 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('source', ['declared', 'metadata', 'derived'])
@@ -1267,82 +824,55 @@ class TestReferentSourceCounter:
         """Bucketing every source is what gives leaf iota a DENOMINATOR, so it
         can compute a rate rather than only see an absolute none-count."""
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded(source, Referent(number='3127'))),
+            _graphiti_value(referents=_encoded(source, Referent(number='3127'))),
         )
 
-        counts = service.referent_source_counts()
+        counts = service.identity.counts.referent_sources
         assert counts[source] == 1
         assert counts['none'] == 0
 
     @pytest.mark.asyncio
-    async def test_the_accessor_returns_a_copy(self, service):
-        """A caller mutating the returned dict must not corrupt the escape
-        hatch's own state."""
-        await service._execute_graphiti_write('add_episode', _graphiti_payload())
+    async def test_each_write_counts_and_a_held_snapshot_stays_put(self, service):
+        """Every write moves the live count; a snapshot already held does not move."""
+        await service._execute_graphiti_write(
+            _graphiti_value())
 
-        snapshot = service.referent_source_counts()
-        snapshot['none'] = 9999
-
-        assert service.referent_source_counts()['none'] == 1
-
-        await service._execute_graphiti_write('add_episode', _graphiti_payload())
-
-        assert service.referent_source_counts()['none'] == 2
-
-    @pytest.mark.asyncio
-    async def test_the_counter_increments_with_no_write_journal(self, service):
-        """The escape hatch is UNCONDITIONAL in-process state, so it can never
-        itself be silently absent — unlike the journal channel, which is None
-        in exactly the degraded configurations where an unnoticed regression is
-        least likely to be caught any other way."""
-        service._write_journal = None
+        snapshot = service.identity.counts.referent_sources
+        assert snapshot['none'] == 1
 
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded('derived', Referent(number='3127'))),
-        )
-        await service._execute_graphiti_write('add_episode', _graphiti_payload())
+            _graphiti_value())
 
-        counts = service.referent_source_counts()
-        assert counts['derived'] == 1
-        assert counts['none'] == 1
+        assert service.identity.counts.referent_sources['none'] == 2
+        assert snapshot['none'] == 1
 
     @pytest.mark.asyncio
     async def test_a_failed_write_is_still_counted(self, service):
         """The buckets count write ATTEMPTS, not completed writes, and that is
         deliberate: `DurableWriteQueue._process_item` re-invokes this executor
-        on every RETRY with a freshly parsed payload, so retries land in the
+        on every RETRY with the decoded value, so retries land in the
         buckets and an item that eventually dead-letters is still counted.
 
         Counting only successes would instead make the escape go dark during a
         backend outage — exactly when a referent-less write storm is least
         likely to be noticed any other way. Pinned here so nobody 'fixes' the
         attempt-vs-write skew by moving the increment past the backend call
-        without re-reading `referent_source_counts`' docstring.
+        without re-reading `EpisodeIdentityReconciler.counts`' field doc.
         """
-        service.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('backend down'))
-        payload = _graphiti_payload(
+        injected_backends(service).graphiti.add_episode = AsyncMock(side_effect=RuntimeError('backend down'))
+        value = _graphiti_value(
             referents=_encoded('derived', Referent(number='3127')),
         )
 
         for _ in range(3):  # the same item, retried
             with pytest.raises(RuntimeError):
-                await service._execute_graphiti_write('add_episode', dict(payload))
+                await service._execute_graphiti_write(value)
 
-        assert service.referent_source_counts()['derived'] == 3
-
-
-@pytest.fixture
-def journaling_service(service):
-    """`service`, plus a write journal whose backend-op rows are observable."""
-    service._write_journal = MagicMock()
-    service._write_journal.log_backend_op = AsyncMock()
-    return service
+        assert service.identity.counts.referent_sources['derived'] == 3
 
 
 def _backend_op_payload(svc):
-    return svc._write_journal.log_backend_op.call_args[1]['payload']
+    return svc.write_journal.log_backend_op.call_args[1]['payload']
 
 
 class TestReferentSourceIsJournaled:
@@ -1355,54 +885,52 @@ class TestReferentSourceIsJournaled:
     """
 
     @pytest.mark.asyncio
-    async def test_a_new_format_row_journals_its_source_and_count(self, journaling_service):
-        await journaling_service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded(
+    async def test_a_new_format_row_journals_its_source_and_count(self, service):
+        await service._execute_graphiti_write(
+            _graphiti_value(referents=_encoded(
                 'derived', Referent(number='3127'), Referent(number='2500'),
             )),
         )
 
-        payload = _backend_op_payload(journaling_service)
+        payload = _backend_op_payload(service)
         assert payload['referent_source'] == 'derived'
         assert payload['referent_count'] == 2
 
     @pytest.mark.asyncio
-    async def test_an_old_format_row_journals_none_and_zero(self, journaling_service):
-        await journaling_service._execute_graphiti_write(
-            'add_episode', _graphiti_payload(),
+    async def test_an_old_format_row_journals_none_and_zero(self, service):
+        await service._execute_graphiti_write(
+            _graphiti_value(),
         )
 
-        payload = _backend_op_payload(journaling_service)
+        payload = _backend_op_payload(service)
         assert payload['referent_source'] == 'none'
         assert payload['referent_count'] == 0
 
     @pytest.mark.asyncio
-    async def test_a_malformed_blob_journals_none_and_zero(self, journaling_service):
+    async def test_a_malformed_blob_journals_none_and_zero(self, service):
         """The durable channel and the in-process counter agree because both
         read the same decode — a malformed blob is 'none' in both."""
-        await journaling_service._execute_graphiti_write(
-            'add_episode', _graphiti_payload(referents='garbage'),
+        await service._execute_graphiti_write(
+            _graphiti_value(referents='garbage'),
         )
 
-        payload = _backend_op_payload(journaling_service)
+        payload = _backend_op_payload(service)
         assert payload['referent_source'] == 'none'
         assert payload['referent_count'] == 0
-        assert journaling_service.referent_source_counts()['none'] == 1
+        assert service.identity.counts.referent_sources['none'] == 1
 
     @pytest.mark.asyncio
-    async def test_the_existing_journal_keys_are_unchanged(self, journaling_service):
+    async def test_the_existing_journal_keys_are_unchanged(self, service):
         """Additive: content stays truncated to 200 and group_id stays put."""
-        await journaling_service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(
+        await service._execute_graphiti_write(
+            _graphiti_value(
                 content='x' * 500,
                 group_id='dark_factory',
                 referents=_encoded('metadata', Referent(number='3129')),
             ),
         )
 
-        payload = _backend_op_payload(journaling_service)
+        payload = _backend_op_payload(service)
         assert payload['content'] == 'x' * 200
         assert payload['group_id'] == 'dark_factory'
         assert payload['referent_source'] == 'metadata'
@@ -1420,7 +948,7 @@ class TestReplayFromStoreStampsReferents:
 
     @staticmethod
     def _stub_memories(service, memories):
-        service.mem0.get_all = AsyncMock(return_value={'results': memories})
+        injected_backends(service).mem0.get_all = AsyncMock(return_value={'results': memories})
 
     @pytest.mark.asyncio
     async def test_every_replayed_row_carries_a_referent_blob(self, service):
@@ -1433,9 +961,9 @@ class TestReplayFromStoreStampsReferents:
         count = await service.replay_from_store('dark_factory')
 
         assert count == 3
-        batch = service.durable_queue.enqueue_batch.call_args[0][0]
+        batch = enqueued(service.durable_queue.enqueue_batch)
         assert len(batch) == 3
-        assert all('referents' in item['payload'] for item in batch)
+        assert all('referents' in json.loads(value.to_json()) for value, _ in batch)
 
     @pytest.mark.asyncio
     async def test_task_naming_rows_resolve_derived(self, service):
@@ -1448,8 +976,8 @@ class TestReplayFromStoreStampsReferents:
         await service.replay_from_store('dark_factory')
 
         blobs = [
-            item['payload']['referents']
-            for item in service.durable_queue.enqueue_batch.call_args[0][0]
+            _graphiti_bound(value).referents.to_wire()
+            for value, _ in enqueued(service.durable_queue.enqueue_batch)
         ]
         assert blobs[0] == {
             'source': 'derived',
@@ -1474,7 +1002,7 @@ class TestReplayFromStoreStampsReferents:
 
         await service.replay_from_store('dark_factory')
 
-        blob = service.durable_queue.enqueue_batch.call_args[0][0][0]['payload']['referents']
+        blob = _graphiti_bound(enqueued(service.durable_queue.enqueue_batch)[0][0]).referents.to_wire()
         assert blob == {
             'source': 'metadata',
             'refs': [{'kind': 'task', 'project_id': '', 'number': '3129'}],
@@ -1498,11 +1026,11 @@ class TestReplayFromStoreStampsReferents:
             count = await service.replay_from_store('dark_factory')
 
         assert count == 2
-        batch = service.durable_queue.enqueue_batch.call_args[0][0]
-        assert [item['payload']['content'] for item in batch] == [
+        batch = enqueued(service.durable_queue.enqueue_batch)
+        assert [_graphiti_bound(value).content for value, _ in batch] == [
             'Task 3127 landed', 'Task 2500 landed',
         ]
-        assert all(item['payload']['referents']['source'] == 'derived' for item in batch)
+        assert all(_graphiti_bound(value).referents.source == 'derived' for value, _ in batch)
         assert sum(
             'not a string' in rec.getMessage() for rec in caplog.records
         ) == 2, f'expected one WARNING per skipped record; got {[r.getMessage() for r in caplog.records]}'
@@ -1515,16 +1043,16 @@ class TestReplayFromStoreStampsReferents:
 
         await service.replay_from_store('dark_factory')
 
-        item = service.durable_queue.enqueue_batch.call_args[0][0][0]
-        assert item['group_id'] == 'dark_factory'
-        assert item['operation'] == 'add_memory_graphiti'
-        assert item['callback_type'] == 'refresh_entity_summaries'
-        assert item['payload']['name'] == 'replay_temporal_facts'
-        assert item['payload']['content'] == 'Task 3127 landed'
-        assert item['payload']['source'] == 'text'
-        assert item['payload']['group_id'] == 'dark_factory'
-        assert item['payload']['source_description'] == 'replay_from_mem0:temporal_facts'
-        assert json.loads(json.dumps(item['payload'])) == item['payload']
+        value, callback = enqueued(service.durable_queue.enqueue_batch)[0]
+        assert value.envelope.group_id == 'dark_factory'
+        assert value.operation.value == 'add_memory_graphiti'
+        assert callback == QueueCallback.REFRESH_ENTITY_SUMMARIES
+        wire = json.loads(value.to_json())
+        assert wire['name'] == 'replay_temporal_facts'
+        assert wire['content'] == 'Task 3127 landed'
+        assert wire['source'] == 'text'
+        assert wire['group_id'] == 'dark_factory'
+        assert wire['source_description'] == 'replay_from_mem0:temporal_facts'
 
 
 async def _completed_count_is(queue, expected: int) -> bool:
@@ -1554,6 +1082,7 @@ class TestReferentsSurviveTheRealQueue:
             write_timeout_seconds=5.0,
         )
         await q.initialize()
+        await q.start()
         service.durable_queue = q
         yield q
         await q.close()
@@ -1563,9 +1092,7 @@ class TestReferentsSurviveTheRealQueue:
         self, real_queue, service,
     ):
         await real_queue.enqueue(
-            group_id='dark_factory',
-            operation='add_episode',
-            payload=_graphiti_payload(
+            _graphiti_value(
                 group_id='dark_factory',
                 referents=_encoded(
                     'derived', Referent(number='3127'), Referent(number='2500'),
@@ -1574,10 +1101,10 @@ class TestReferentsSurviveTheRealQueue:
         )
 
         await poll_until(
-            lambda: service.referent_source_counts()['derived'] == 1,
+            lambda: service.identity.counts.referent_sources['derived'] == 1,
             message='the derived bucket never incremented',
         )
-        assert service.graphiti.add_episode.call_count == 1
+        assert injected_backends(service).graphiti.add_episode.call_count == 1
         await poll_until(
             lambda: _completed_count_is(real_queue, 1),
             message="the row never reached 'completed'",
@@ -1590,16 +1117,14 @@ class TestReferentsSurviveTheRealQueue:
         """The load-bearing back-compat signal, all the way through: a row
         written before task 3670 drains to 'completed' and counts only 'none'."""
         await real_queue.enqueue(
-            group_id='dark_factory',
-            operation='add_episode',
-            payload=_graphiti_payload(group_id='dark_factory'),
+            _graphiti_value(group_id='dark_factory'),
         )
 
         await poll_until(
-            lambda: service.referent_source_counts()['none'] == 1,
+            lambda: service.identity.counts.referent_sources['none'] == 1,
             message='the none bucket never incremented',
         )
-        counts = service.referent_source_counts()
+        counts = service.identity.counts.referent_sources
         assert counts['derived'] == 0
         await poll_until(
             lambda: _completed_count_is(real_queue, 1),
@@ -1627,9 +1152,10 @@ class TestReferentsSurviveTheRealQueue:
         a chain that produced NO finding at all (a silently failed sub-pass)
         cannot pass by leaving both at zero.
         """
-        from test_referent_verification import _edge, _episode
+        from _episode_identity_fixtures import edge as _edge
+        from _episode_identity_fixtures import episode_result as _episode
 
-        service.graphiti.add_episode = AsyncMock(return_value=_episode(
+        injected_backends(service).graphiti.add_episode = AsyncMock(return_value=_episode(
             edges=[_edge('e1', fact='the mirror was reconciled',
                          source='n-end', target='n-mirror')],
             nodes=[MockNode(name='Task 6379', uuid='n-end'),
@@ -1637,9 +1163,7 @@ class TestReferentsSurviveTheRealQueue:
         ))
 
         await real_queue.enqueue(
-            group_id='dark_factory',
-            operation='add_episode',
-            payload=_graphiti_payload(
+            _graphiti_value(
                 group_id='dark_factory',
                 referents=_encoded(
                     'derived', Referent(number='3127'),
@@ -1649,39 +1173,13 @@ class TestReferentsSurviveTheRealQueue:
         )
 
         await poll_until(
-            lambda: service.referent_finding_counts()['set-membership'] == 1,
+            lambda: service.identity.counts.findings['set-membership'] == 1,
             message='the chain produced no set-membership finding at all',
         )
-        assert service.referent_finding_counts()['unresolvable'] == 1, (
+        assert service.identity.counts.findings['unresolvable'] == 1, (
             'the finding came out RESOLVABLE, so the producer ambiguity set was '
             'lost somewhere between enqueue and zeta'
         )
-
-    @pytest.mark.asyncio
-    async def test_the_callback_still_sees_the_key_the_executor_popped(
-        self, real_queue, service,
-    ):
-        """Pins the durable_queue._process_item contract that makes popping
-        safe: the executor gets one parsed_payload() and the callback a SECOND,
-        FRESH one.  A future queue refactor that reused one dict would silently
-        starve _dual_write_callback, and only this test would notice."""
-        seen: list[dict] = []
-
-        async def _spy(callback_type, result, payload):
-            seen.append(payload)
-
-        real_queue.register_callback('dual_write_episode', _spy)
-        blob = _encoded('derived', Referent(number='3127'))
-
-        await real_queue.enqueue(
-            group_id='dark_factory',
-            operation='add_episode',
-            payload=_graphiti_payload(group_id='dark_factory', referents=blob),
-            callback_type='dual_write_episode',
-        )
-
-        await poll_until(lambda: seen, message='the callback never fired')
-        assert seen[0]['referents'] == blob
 
 
 class TestExecuteGraphitiWriteHandsReferentsToZeta:
@@ -1691,45 +1189,44 @@ class TestExecuteGraphitiWriteHandsReferentsToZeta:
 
     @pytest.mark.asyncio
     async def test_a_new_format_row_reaches_the_reconcile_with_the_decoded_set(
-        self, service,
+        self, service, monkeypatch,
     ):
         """The decoded ReferentSet, not the wire blob."""
-        service._reconcile_episode_identity = AsyncMock(return_value={})
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(return_value=ReconcileStats()))
 
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded('derived', Referent(number='3127'))),
+            _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
-        assert service._reconcile_episode_identity.call_args[1]['referents'] == (
+        assert service.identity.run.call_args[1]['referents'] == (
             Referent(number='3127'),
         )
 
     @pytest.mark.asyncio
-    async def test_an_old_format_row_reaches_it_with_an_empty_set(self, service):
+    async def test_an_old_format_row_reaches_it_with_an_empty_set(self, service, monkeypatch):
         """The load-bearing back-compat path, still executing unchanged."""
-        service._reconcile_episode_identity = AsyncMock(return_value={})
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(return_value=ReconcileStats()))
 
-        await service._execute_graphiti_write('add_episode', _graphiti_payload())
+        await service._execute_graphiti_write(
+            _graphiti_value())
 
-        assert service._reconcile_episode_identity.call_args[1]['referents'] == ()
+        assert service.identity.run.call_args[1]['referents'] == ()
 
     @pytest.mark.asyncio
-    async def test_a_degraded_blob_reaches_it_as_an_empty_set(self, service):
+    async def test_a_degraded_blob_reaches_it_as_an_empty_set(self, service, monkeypatch):
         """`_decode_referents` is all-or-nothing precisely because a PARTIAL set
         would read as a conflation to zeta and drive eta's edge surgery onto the
         wrong node. An empty set no-ops the pass instead."""
-        service._reconcile_episode_identity = AsyncMock(return_value={})
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(return_value=ReconcileStats()))
 
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents={'source': 'derived', 'refs': 'not-a-list'}),
+            _graphiti_value(referents={'source': 'derived', 'refs': 'not-a-list'}),
         )
 
-        assert service._reconcile_episode_identity.call_args[1]['referents'] == ()
+        assert service.identity.run.call_args[1]['referents'] == ()
 
     @pytest.mark.asyncio
-    async def test_a_populated_ambiguity_set_reaches_it_intact(self, service):
+    async def test_a_populated_ambiguity_set_reaches_it_intact(self, service, monkeypatch):
         """The one value that makes zeta's VETO 1 actually FIRE.
 
         Every other assertion at this seam is `()` or `None` — the two values
@@ -1741,48 +1238,48 @@ class TestExecuteGraphitiWriteHandsReferentsToZeta:
         and dropping it hands eta an AMBIGUOUS endpoint as a destructive repair
         instruction — the failure threading the key exists to close.
         """
-        service._reconcile_episode_identity = AsyncMock(return_value={})
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(return_value=ReconcileStats()))
 
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded(
+            _graphiti_value(referents=_encoded(
                 'derived', Referent(number='3127'),
                 ambiguous=(Referent(number='6379'),),
             )),
         )
 
-        kwargs = service._reconcile_episode_identity.call_args[1]
+        kwargs = service.identity.run.call_args[1]
         assert kwargs['ambiguous'] == (Referent(number='6379'),)
         # Asserted together: the two lists are decoded by one helper, so a
         # defect that crossed them would otherwise read as a pass here.
         assert kwargs['referents'] == (Referent(number='3127'),)
 
     @pytest.mark.asyncio
-    async def test_the_backend_kwargs_are_still_untouched(self, service):
-        """zeta reads the set AFTER the write; the backend never sees it."""
-        service._reconcile_episode_identity = AsyncMock(return_value={})
+    async def test_the_backend_sees_only_the_task_entity_type_never_the_set(self, service, monkeypatch):
+        """zeta reads the set AFTER the write; the backend never sees it, only
+        the Task entity type the set gates (task 4876)."""
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(return_value=ReconcileStats()))
 
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded('derived', Referent(number='3127'))),
+            _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
-        assert service.graphiti.add_episode.call_args[1] == {
+        assert injected_backends(service).graphiti.add_episode.call_args[1] == {
             **_TODAYS_BACKEND_KWARGS, 'source': EpisodeType.text,
+            'entity_types': entity_types_for((Referent(number='3127'),)),
         }
 
     @pytest.mark.asyncio
-    async def test_the_verification_runs_while_the_identity_lock_is_held(self, service):
+    async def test_the_verification_runs_while_the_identity_lock_is_held(self, service, monkeypatch):
         """No wrongly-attached state may be externally visible between the write
         and its verification, so zeta must run INSIDE the critical section —
         mirrors the TestWriteTimeIdentityGate probe in test_memory_service.py."""
-        lock = service.graphiti._identity_lock_for('test')
+        lock = injected_backends(service).graphiti._identity_lock_for('test')
         observed = {}
 
         async def _probe(result, *, group_id, referents, content, referent_source,
                          ambiguous):
             observed['locked'] = lock.locked()
-            observed['same_lock'] = service.graphiti._identity_lock_for(group_id) is lock
+            observed['same_lock'] = injected_backends(service).graphiti._identity_lock_for(group_id) is lock
             observed['referents'] = referents
             # zeta reads the producer's ambiguity set off the wire, falls back to
             # the FULL episode body for a legacy row, and reads the source to
@@ -1792,13 +1289,12 @@ class TestExecuteGraphitiWriteHandsReferentsToZeta:
             observed['ambiguous'] = ambiguous
             observed['content'] = content
             observed['referent_source'] = referent_source
-            return {}
+            return ReconcileStats()
 
-        service._reconcile_episode_identity = AsyncMock(side_effect=_probe)
+        monkeypatch.setattr(service.identity, 'run', AsyncMock(side_effect=_probe))
 
         await service._execute_graphiti_write(
-            'add_episode',
-            _graphiti_payload(referents=_encoded('derived', Referent(number='3127'))),
+            _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
         assert observed['locked'] is True
@@ -1851,7 +1347,7 @@ class TestDeclaredReferentsEndToEnd:
 
     @staticmethod
     def _referents(service) -> dict:
-        return service.durable_queue.enqueue.call_args[1]['payload']['referents']
+        return _stamped(service).referents.to_wire()
 
     @pytest.mark.asyncio
     async def test_declared_and_corroborated_lands_as_declared(self, server, service):

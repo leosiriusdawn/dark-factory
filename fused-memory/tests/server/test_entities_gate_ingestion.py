@@ -9,13 +9,13 @@ declaration reaches the service.
 return-value assertion cannot see, so every rejection case here pairs the
 error-dict assertion with `assert_not_called()`.
 
-Harness copied from `test_add_memory_snapshot_gate.py` / its siblings: an
+Harness: an
 `AsyncMock` memory service wired through `create_mcp_server`, invoked via
 `server._tool_manager.call_tool(...)`. Two inherited shapes that bite if copied
-carelessly — `mock_service.add_memory` must return an explicit `MagicMock` with
-`model_dump` configured (otherwise `result.model_dump()` is an unawaited
-coroutine), and an unspecced `AsyncMock`'s attribute chain auto-generates a
-truthy `Mock` for every config hop.
+carelessly — `mock_service.add_memory`'s result must dump to a plain dict (see
+`tests/server/write_triage_harness.py::configure_pass_through_add_memory`), and
+an unspecced `AsyncMock`'s attribute chain auto-generates a truthy `Mock` for
+every config hop.
 
 (The MCP-markup boundary guard task 4458 added is installed in `server/main.py`,
 NOT in `create_mcp_server`, so this harness does not run through it and the
@@ -27,17 +27,11 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _task_facts_rows import task_facts_rows
 
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.utils.referent_resolution import _DECLARED_REFERENT_HINT
-
-# The malformed-shape corpus, IMPORTED rather than re-spelled. The unit tests
-# pin what the pure gate answers for each shape; this module pins what an agent
-# actually receives for the same shape. Two copies of the list would let those
-# two claims drift — a shape added to one and not the other is silently
-# unchecked at the seam that matters — which is the whole point of the
-# single-list amendment (see `_MALFORMED_SHAPES`' own comment).
-from server.test_entities_gate import _MALFORMED_SHAPES
+from server.entities_declaration_shapes import MALFORMED_SHAPES
 
 # The shared write-triage harness, imported rather than re-derived: reaching
 # `add_memory`'s SECOND service call site needs write triage enabled with a
@@ -47,7 +41,11 @@ from server.test_entities_gate import _MALFORMED_SHAPES
 # tests/server/ is a package (see the same note in
 # test_add_memory_near_duplicate_gate.py, which imports test_config_schema the
 # same way).
-from server.write_triage_harness import configure_triage_config, search_candidate
+from server.write_triage_harness import (
+    configure_pass_through_add_memory,
+    configure_triage_config,
+    search_candidate,
+)
 
 _PROJECT_ID = 'dark_factory'
 
@@ -60,14 +58,6 @@ _CONFLICTING = [{'kind': 'task', 'id': 3129}]
 _CORROBORATING = [{'kind': 'task', 'id': 3127}]
 #: Structurally invalid — gamma raises InputValidationError on a non-digit id.
 _MALFORMED = [{'id': 'abc'}]
-
-
-def _pass_through(mock_service: AsyncMock, dump: dict | None = None) -> MagicMock:
-    """Configure ``mock_service.add_memory`` to return a dict-dumpable result."""
-    mem_result = MagicMock()
-    mem_result.model_dump.return_value = dump if dump is not None else {'id': 'ok'}
-    mock_service.add_memory.return_value = mem_result
-    return mem_result
 
 
 async def _call(server, **overrides) -> dict:
@@ -88,7 +78,7 @@ class TestAddMemoryEntitiesGate:
     async def test_a_conflicting_declaration_rejects_and_does_not_write(self):
         """The PRD's user-observable signal, end to end at the boundary."""
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server, entities=_CONFLICTING)
@@ -108,7 +98,7 @@ class TestAddMemoryEntitiesGate:
         """The control. Absence is never a rejection, so the ONLY difference
         between this and the case above is the declaration."""
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server)
@@ -119,7 +109,7 @@ class TestAddMemoryEntitiesGate:
     @pytest.mark.asyncio
     async def test_a_corroborating_declaration_writes(self):
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server, entities=_CORROBORATING)
@@ -132,7 +122,7 @@ class TestAddMemoryEntitiesGate:
         """Tri-state arm 2 — "considered, none apply" — is not a rejection,
         even though the scan DID find a referent the declaration omits."""
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server, entities=[])
@@ -143,7 +133,7 @@ class TestAddMemoryEntitiesGate:
     @pytest.mark.asyncio
     async def test_a_malformed_declaration_rejects_and_does_not_write(self):
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server, entities=_MALFORMED)
@@ -166,7 +156,7 @@ class TestAddMemoryEntitiesGate:
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = []
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server, category=category, dual_write=False, entities=_CONFLICTING)
@@ -177,7 +167,7 @@ class TestAddMemoryEntitiesGate:
     @pytest.mark.asyncio
     async def test_dual_write_still_rejects(self):
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(
@@ -193,7 +183,7 @@ class TestAddMemoryEntitiesGate:
         cannot know the destination without running the classifier twice
         (INV-5)."""
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server, category=None, entities=_CONFLICTING)
@@ -204,7 +194,7 @@ class TestAddMemoryEntitiesGate:
     @pytest.mark.asyncio
     async def test_a_mem0_primary_write_still_rejects_a_malformed_declaration(self):
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server, category='observations_and_summaries', entities=_MALFORMED)
@@ -226,7 +216,7 @@ class TestAddMemoryEntitiesGate:
         the ordering claim would be vacuous.
         """
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         await _call(
@@ -236,7 +226,7 @@ class TestAddMemoryEntitiesGate:
         mock_service.search.assert_not_called()
 
         control = AsyncMock()
-        _pass_through(control)
+        configure_pass_through_add_memory(control)
         control_server = create_mcp_server(control)
 
         await _call(control_server, category='procedural_knowledge', dual_write=True)
@@ -259,7 +249,7 @@ class TestAddMemoryForwardsTheDeclaration:
     @pytest.mark.asyncio
     async def test_the_caller_list_is_forwarded_verbatim(self):
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         await _call(server, entities=_CORROBORATING)
@@ -280,7 +270,7 @@ class TestAddMemoryForwardsTheDeclaration:
         source='declared' to 'derived'/'none' and corrupt the very counter
         leaf iota reads."""
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         kwargs = {} if entities is None else {'entities': entities}
@@ -346,19 +336,22 @@ class TestAddMemoryForwardsTheDeclaration:
 # statement about tier 2, not about the tier-1 declaration these tests pin.
 # ---------------------------------------------------------------------------
 
-#: Recon-stage content that DOES reach the live task-status authority — the
-#: byte-identical fixture test_recon_premature_completion_gate.py uses, so the
-#: ordering control below is anchored to a claim we know fires that lookup.
+#: Content naming a task, so a stored write's reply reads that task's live
+#: facts: the ordering control below is anchored to a write we know fires
+#: that read.
 _COMPLETION_CONTENT = 'task 5252 has landed and now enforces the manifest gate'
+_LIVE_TASK_FACTS = task_facts_rows({'5252': 'in-progress'})
 _KNOWN_PROJECTS = {'dark_factory': '/root'}
 
 
 def _pass_through_episode(mock_service: AsyncMock, dump: dict | None = None) -> MagicMock:
     """Configure ``mock_service.add_episode`` to return a dict-dumpable result.
 
-    Same shape trap as `_pass_through`: `add_episode` ends in
-    `result.model_dump()`, so a bare AsyncMock return would make the tool's
-    final expression an unawaited coroutine rather than a dict.
+    Same shape trap as
+    `tests/server/write_triage_harness.py::configure_pass_through_add_memory`:
+    `add_episode` ends in `result.model_dump()`, so a bare AsyncMock return
+    would make the tool's final expression an unawaited coroutine rather than
+    a dict.
     """
     ep_result = MagicMock()
     ep_result.model_dump.return_value = dump if dump is not None else {'id': 'ep'}
@@ -435,20 +428,18 @@ class TestAddEpisodeEntitiesGate:
         """Gate ORDERING: the declaration is checked ahead of every gate that
         does live authority I/O.
 
-        `add_episode`'s chain is far more expensive than `add_memory`'s once a
-        recon-stage agent is writing a completion claim: the 2824
-        premature-completion gate reads live task statuses, and
-        `_completion_claim_gate` reads statuses / tickets / git after it. A
-        structurally self-contradictory declaration should pay for none of
-        them.
+        A write naming a task pays for live reads: `_completion_claim_gate`
+        reads tickets / git, and the reply's `task_facts` reads the task
+        store. A structurally self-contradictory declaration should pay for
+        none of them.
 
         The control is load-bearing for the same reason as add_memory's: with
-        no call that DOES reach `get_statuses`, "get_statuses was not called"
-        would also pass if this input could never reach it, and the ordering
-        claim would be vacuous.
+        no call that DOES reach `get_task_facts`, "get_task_facts was not
+        awaited" would also pass if this input could never reach it, and the
+        ordering claim would be vacuous.
         """
         task_interceptor = MagicMock()
-        task_interceptor.get_statuses = AsyncMock(return_value={'5252': 'in-progress'})
+        task_interceptor.get_task_facts = AsyncMock(return_value=_LIVE_TASK_FACTS)
         mock_service = AsyncMock()
         _pass_through_episode(mock_service)
         server = create_mcp_server(
@@ -465,11 +456,11 @@ class TestAddEpisodeEntitiesGate:
         )
 
         assert result.get('error_type') == 'DeclaredReferentConflictRejected', f'{result!r}'
-        task_interceptor.get_statuses.assert_not_called()
-        mock_service.add_episode.assert_not_called()
+        task_interceptor.get_task_facts.assert_not_awaited()
+        mock_service.add_episode.assert_not_awaited()
 
         control_interceptor = MagicMock()
-        control_interceptor.get_statuses = AsyncMock(return_value={'5252': 'in-progress'})
+        control_interceptor.get_task_facts = AsyncMock(return_value=_LIVE_TASK_FACTS)
         control_service = AsyncMock()
         _pass_through_episode(control_service)
         control_server = create_mcp_server(
@@ -484,8 +475,8 @@ class TestAddEpisodeEntitiesGate:
             agent_id='recon-stage-task_knowledge_sync',
         )
 
-        assert control_interceptor.get_statuses.call_count, (
-            'the control never reached the live task-status lookup, so the '
+        assert control_interceptor.get_task_facts.await_count, (
+            'the control never reached the live task-facts read, so the '
             'ordering assertion above proves nothing'
         )
 
@@ -577,10 +568,10 @@ class TestEveryMalformedShapeReachesTheGate:
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('declared', _MALFORMED_SHAPES)
+    @pytest.mark.parametrize('declared', MALFORMED_SHAPES)
     async def test_add_memory_answers_with_the_hinted_block(self, declared):
         mock_service = AsyncMock()
-        _pass_through(mock_service)
+        configure_pass_through_add_memory(mock_service)
         server = create_mcp_server(mock_service)
 
         result = await _call(server, entities=declared)
@@ -592,7 +583,7 @@ class TestEveryMalformedShapeReachesTheGate:
         mock_service.add_memory.assert_not_called()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('declared', _MALFORMED_SHAPES)
+    @pytest.mark.parametrize('declared', MALFORMED_SHAPES)
     async def test_add_episode_answers_with_the_hinted_block(self, declared):
         mock_service = AsyncMock()
         _pass_through_episode(mock_service)

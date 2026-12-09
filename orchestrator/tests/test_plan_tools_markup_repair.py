@@ -40,12 +40,14 @@ import inspect
 import json
 import logging
 import stat
+import subprocess
 import tempfile
 import textwrap
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
+from _git_fixtures import RepoSeed, copy_repo, seed_repo
 from _markup_helpers import (
     INVOKE_CLOSER,
     closer,
@@ -56,7 +58,6 @@ from _plan_markup_fixtures import (
     corrupt_plan,
     isolate_the_refusal_memo,  # noqa: F401 — autouse; pytest resolves it by name
     on_disk,
-    plan_artifacts,  # noqa: F401 — a fixture, requested by test parameter name
 )
 from shared.plan_deviation import DEVIATION_KINDS
 from shared.toolcall_markup import detect
@@ -66,7 +67,9 @@ from orchestrator.artifacts import (
     ArtifactWriteError,
     TaskArtifacts,
 )
-from orchestrator.mcp import plan_tools
+from orchestrator.mcp import plan_markup_repair, plan_tools
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # The four REAL specimen shapes, measured on the 28 corrupted live plans.
@@ -178,9 +181,9 @@ _COLLECTION_SCHEMA_TOOL_NAME = {
 }
 
 #: The ``TaskArtifacts`` plan-mutating methods that plan-tools impls call:
-#: ``artifacts.py::TaskArtifacts.write_plan``, ``::update_step_status``,
-#: ``::mark_step_committed`` and ``::append_step_deviation`` each write
-#: ``artifact_path('plan.json')``, the last two via a call to ``self.write_plan``.
+#: ``artifacts.py::TaskArtifacts.write_plan_model`` is plan.json's only writer;
+#: ``::write_plan`` (its dict adapter), ``::update_step_status``,
+#: ``::mark_step_committed`` and ``::append_step_deviation`` each reach it.
 #: ``_plan_writing_tool_names()`` below keys its live-module walk on this set
 #: to derive the candidate set for "could this plan-tools entry point write a
 #: ``_REPAIRABLE_PLAN_FIELDS`` cell?".
@@ -191,6 +194,7 @@ _COLLECTION_SCHEMA_TOOL_NAME = {
 #: own separate artifact file and never touches plan.json, so admitting one
 #: here would wrongly pull the whole ``report_*`` family into the sweep.
 _PLAN_MUTATING_ARTIFACT_METHODS = frozenset({
+    'write_plan_model',
     'write_plan',
     'update_step_status',
     'mark_step_committed',
@@ -290,11 +294,10 @@ def _plan_writing_tool_names(registered: frozenset[str] | None = None) -> tuple[
     survivor's own body, never a substring scan of the source text. A text
     scan would be actively WRONG here: this module's own comments and
     docstrings mention these method names in prose repeatedly — including this
-    very docstring. Measured on plan_tools, ``_repair_one_field`` discusses
-    ``write_plan`` and ``create_server`` discusses ``mark_step_committed``,
-    neither calling the method it names; a substring match would classify both
-    as writers. Other guards happen to exclude those two as well, which is
-    exactly the point — the AST walk is what makes the classification CORRECT
+    very docstring. Measured on plan_tools, ``create_server`` discusses
+    ``mark_step_committed`` without calling it; a substring match would
+    classify it as a writer. Other guards happen to exclude it as well, which
+    is exactly the point — the AST walk is what makes the classification CORRECT
     rather than accidentally correct, and it is the guard that survives a
     future helper that is artifacts-first, ``_``-prefixed, and merely
     discusses a write.
@@ -332,6 +335,16 @@ def _plan_writing_tool_names(registered: frozenset[str] | None = None) -> tuple[
     return tuple(sorted(names))
 
 
+#: A repo that ignores the artifacts dir, so ``.task/`` never lands in a commit.
+_TASK_IGNORING_SEED = RepoSeed(files=(('.gitignore', '.task/\n'),), message='Initial')
+
+
+def _head_sha(repo: Path) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
 def _seed_plan_through_real_writers(root) -> TaskArtifacts:
     """Build a plan by calling the five REAL writer tools; return its artifacts.
 
@@ -344,7 +357,11 @@ def _seed_plan_through_real_writers(root) -> TaskArtifacts:
     Seeds THREE files, not one, so ``_drop_plan_file``'s never-narrow-to-empty
     guard does not fire — neither for the seeding drop below, nor for a probe
     that drops a second entry.
+
+    *root* is made a real git repo first, so a writer guarded on a sha being
+    on the branch is probed with :func:`_head_sha` rather than a stubbed guard.
     """
+    seed_repo(root, _TASK_IGNORING_SEED)
     artifacts = TaskArtifacts(root)
     artifacts.init('test-1', 'Test task', 'A test')
     plan_tools._create_plan(
@@ -380,7 +397,7 @@ def _observed_plan_keys(root) -> dict[str | None, set[str]]:
 
 
 def _alternate_writer_changed_the_cell(
-    root, collection: str | None, field: str, tool_name: str
+    seeded_root: Path, root, collection: str | None, field: str, tool_name: str
 ) -> tuple[bool, Mapping[str, object] | None]:
     """(changed, refusal) for calling *tool_name* on a plan seeded through the
     real writers, addressed at the (*collection*, *field*) cell.
@@ -413,10 +430,13 @@ def _alternate_writer_changed_the_cell(
     without ever taking a ``description`` argument at all. Proving the write
     behaviourally is the invariant the signature proxy was standing in for.
 
-    Seeds via :func:`_seed_plan_through_real_writers` (same five real writers
-    as :func:`_observed_plan_keys`), snapshots the addressed cell, invokes
-    *tool_name* with arguments synthesized from ITS OWN live signature — never
-    a hardcoded call. A parameter name this synthesis does not recognise
+    Runs on a COPY, at *root*, of *seeded_root* — a root
+    :func:`_seed_plan_through_real_writers` already seeded (same five real
+    writers as :func:`_observed_plan_keys`) — so every probe starts from the
+    same pristine real-writer plan; the seeding's durable, fsync'd writes are
+    invariant across probes, so a sweep pays them once rather than per probe.
+    It snapshots the addressed cell, then invokes *tool_name* with arguments
+    synthesized from ITS OWN live signature — never a hardcoded call. A parameter name this synthesis does not recognise
     raises loudly rather than being silently left unset, so a probe can never
     pass by having quietly called the alternate with a hole in its arguments.
 
@@ -425,12 +445,12 @@ def _alternate_writer_changed_the_cell(
     than by id, since there is no id to look up; probing one of their rows
     used to raise a bare ``KeyError`` before this existed.
 
-    An alternate whose guard depends on state this fixture cannot supply
-    (currently only ``mark_step_committed``, via ``_sha_exists_on_branch`` —
-    ``root`` here is not a git repository) is the CALLER's responsibility to
-    satisfy first, e.g. via ``monkeypatch``.
+    A sha parameter gets the seeded repo's HEAD, so ``mark_step_committed``'s
+    on-branch guard (``orchestrator/mcp/branch_probes.py::sha_exists_on_branch``)
+    passes for real.
     """
-    artifacts = _seed_plan_through_real_writers(root)
+    copy_repo(seeded_root, root)
+    artifacts = TaskArtifacts(root)
 
     seeded_id = None
     address_by_index = False
@@ -470,12 +490,14 @@ def _alternate_writer_changed_the_cell(
             kwargs[name] = seeded_id
         elif name == 'step_type':
             kwargs[name] = 'test'
+        elif name == 'decision_index':
+            kwargs[name] = 0
         elif name == 'kind':
             kwargs[name] = sorted(DEVIATION_KINDS)[0]
         elif name == 'prose_only':
             kwargs[name] = False
         elif name in ('sha', 'commit_sha', 'commit'):
-            kwargs[name] = 'a' * 40
+            kwargs[name] = _head_sha(artifacts.worktree)
         elif name == 'disposition':
             kwargs[name] = 'orphan'
         elif name == 'authority':
@@ -492,6 +514,7 @@ def _alternate_writer_changed_the_cell(
             'description', 'analysis', 'title', 'decision', 'rationale',
             'what', 'where', 'how', 'reason',
             'observed', 'expected', 'action_taken', 'note',
+            'premise', 'evidence', 'correction', 'corrected_task_title',
         ):
             kwargs[name] = f'Probe marker for {tool_name}.{name}.'
         else:
@@ -520,7 +543,7 @@ def _alternate_writer_changed_the_cell(
 
 
 def _undeclared_alternates(
-    tmp_path, monkeypatch, registered: frozenset[str] | None = None
+    tmp_path, registered: frozenset[str] | None = None
 ) -> set[tuple[str, str | None, str]]:
     """Every (tool, collection, field) triple OBSERVED writing a cell while
     declared neither as that row's schema owner nor in its ``also_written_by``.
@@ -550,14 +573,16 @@ def _undeclared_alternates(
     see its docstring for why the candidate set is intersected with the
     server's own registered tool surface.
     """
-    monkeypatch.setattr(plan_tools, '_sha_exists_on_branch', lambda *_a, **_k: True)
     # Derived ONCE, not once per row: the module walk (a `vars(plan_tools)`
     # scan plus an `inspect.getsource`/`ast.parse` per artifacts-first private
     # function) cannot change while this loop runs, and paying it per row made
-    # its cost grow as rows x plan-tools surface. Deliberately hoisted rather
-    # than `lru_cache`d — the completeness tests monkeypatch new writers onto
-    # the module BETWEEN calls, and a cache would hide them.
+    # its cost grow as rows x plan-tools surface; likewise the seeded root,
+    # whose fsync'd real-writer plan every probe copies rather than re-seeds.
+    # Deliberately hoisted rather than `lru_cache`d — the completeness tests
+    # monkeypatch new writers onto the module BETWEEN calls, and a cache would
+    # hide them.
     candidates = _plan_writing_tool_names(registered)
+    seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
     undeclared: set[tuple[str, str | None, str]] = set()
     for record in plan_tools._REPAIRABLE_PLAN_FIELDS:
         owner = _COLLECTION_SCHEMA_TOOL_NAME[record.collection]
@@ -566,7 +591,7 @@ def _undeclared_alternates(
                 continue  # already reported as `tool`, not an "alternate"
             root = tmp_path / f'{record.collection}-{record.field}-{tool_name}'
             changed, _refusal = _alternate_writer_changed_the_cell(
-                root, record.collection, record.field, tool_name
+                seeded_root, root, record.collection, record.field, tool_name
             )
             if not changed:
                 continue
@@ -711,7 +736,7 @@ class TestRepairableFieldTable:
             assert record.field in record.target_keys
             assert record.target_keys[record.field] == record.field
 
-    def test_every_alternate_writer_really_writes_that_field(self, tmp_path, monkeypatch):
+    def test_every_alternate_writer_really_writes_that_field(self, tmp_path):
         """``also_written_by`` must name real call sites that ACTUALLY write the field.
 
         The fact's ``tool`` is the collection's SCHEMA OWNER, which is not always
@@ -735,7 +760,7 @@ class TestRepairableFieldTable:
         AND one that names a real entry point that simply does not write the
         field (which the signature proxy could not).
         """
-        monkeypatch.setattr(plan_tools, '_sha_exists_on_branch', lambda *_a, **_k: True)
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         for record in plan_tools._REPAIRABLE_PLAN_FIELDS:
             assert isinstance(record.also_written_by, tuple)
             owner = _COLLECTION_SCHEMA_TOOL_NAME[record.collection]
@@ -747,7 +772,7 @@ class TestRepairableFieldTable:
                 )
                 root = tmp_path / f'{record.collection}-{record.field}-{name}'
                 changed, refusal = _alternate_writer_changed_the_cell(
-                    root, record.collection, record.field, name
+                    seeded_root, root, record.collection, record.field, name
                 )
                 assert changed, (
                     f'{name!r} refused the probe call: {refusal!r} — the probe '
@@ -758,7 +783,7 @@ class TestRepairableFieldTable:
                     'that cell — it cannot actually write that field'
                 )
 
-    def test_no_plan_writing_tool_is_an_undeclared_alternate(self, tmp_path, monkeypatch):
+    def test_no_plan_writing_tool_is_an_undeclared_alternate(self, tmp_path):
         """Completeness half of ``also_written_by``: nothing UNDECLARED writes a cell.
 
         The soundness check above only proves every DECLARED alternate really
@@ -788,7 +813,7 @@ class TestRepairableFieldTable:
         row's schema owner, that row's current ``also_written_by``, and the
         one-word remedy.
         """
-        undeclared = _undeclared_alternates(tmp_path, monkeypatch)
+        undeclared = _undeclared_alternates(tmp_path)
         rows = {(r.collection, r.field): r for r in plan_tools._REPAIRABLE_PLAN_FIELDS}
         findings = []
         for tool_name, collection, field in sorted(
@@ -822,9 +847,7 @@ class TestRepairableFieldTable:
                 f'recovery targets {sorted(illegal)}'
             )
 
-    def test_a_tag_prepending_writer_is_declared_like_any_other(
-        self, tmp_path, monkeypatch
-    ):
+    def test_a_tag_prepending_writer_is_declared_like_any_other(self, tmp_path):
         """S3 (task 3982): ``mark_step_committed`` belongs in ``also_written_by``.
 
         It prepends a ``[COMMITTED <sha12>]`` provenance tag to ``description``
@@ -833,11 +856,11 @@ class TestRepairableFieldTable:
         first (the probe below), THEN assert the declaration — half (c) is the
         invariant; the table is only a restatement of it.
         """
-        monkeypatch.setattr(plan_tools, '_sha_exists_on_branch', lambda *_a, **_k: True)
-
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         for collection in ('steps', 'prerequisites'):
             changed, refusal = _alternate_writer_changed_the_cell(
-                tmp_path / collection, collection, 'description', 'mark_step_committed'
+                seeded_root, tmp_path / collection, collection, 'description',
+                'mark_step_committed',
             )
             assert changed, (
                 f'mark_step_committed refused the probe call: {refusal!r} — the '
@@ -987,8 +1010,8 @@ class TestRepairableFieldTable:
         assert derived, 'the derived candidate set must not be empty'
 
         floor = {n for n in _registered_plan_tool_names() if not n.startswith('report_')}
-        floor.update(plan_tools._COLLECTION_SCHEMA_TOOL.values())
         for record in plan_tools._REPAIRABLE_PLAN_FIELDS:
+            floor.add(record.tool)
             floor.update(record.also_written_by)
 
         assert floor <= derived, (
@@ -1112,9 +1135,10 @@ class TestRepairableFieldTable:
             plan_tools, '_tuple_returning_writer', _tuple_returning_writer, raising=False
         )
 
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         with pytest.raises(AssertionError) as exc_info:
             _alternate_writer_changed_the_cell(
-                tmp_path, 'steps', 'description', 'tuple_returning_writer'
+                seeded_root, tmp_path / 'probe', 'steps', 'description', 'tuple_returning_writer'
             )
         assert 'tuple_returning_writer' in str(exc_info.value)
 
@@ -1153,7 +1177,7 @@ class TestRepairableFieldTable:
         staged = _registered_plan_tool_names() | {'probe_writer', 'probe_flavoured'}
 
         undeclared = _undeclared_alternates(
-            tmp_path / 'completeness', monkeypatch, registered=staged
+            tmp_path / 'completeness', registered=staged
         )
         assert ('probe_writer', 'steps', 'description') in undeclared
 
@@ -1168,16 +1192,56 @@ class TestRepairableFieldTable:
 
         with pytest.raises(AssertionError) as exc_info:
             _undeclared_alternates(
-                tmp_path / 'unknown-param', monkeypatch, registered=staged
+                tmp_path / 'unknown-param', registered=staged
             )
         message = str(exc_info.value)
         assert 'probe_flavoured' in message
         assert 'flavour' in message
 
+    def test_a_sweep_seeds_through_the_real_writers_once_not_per_probe(
+        self, tmp_path, monkeypatch,
+    ):
+        seedings: list[Path] = []
+        real_init = TaskArtifacts.init
+
+        def counting_init(self, *args, **kwargs):
+            seedings.append(self.worktree)
+            return real_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(TaskArtifacts, 'init', counting_init)
+
+        _undeclared_alternates(
+            tmp_path, registered=frozenset({'replace_plan_step', 'update_plan_metadata'}),
+        )
+
+        assert len(seedings) == 1, (
+            f'the sweep seeded through the real writers {len(seedings)} times '
+            f'({[root.name for root in seedings]}); it must seed once and probe '
+            "copies, since every extra seeding re-pays seven fsync'd artifact "
+            'writes per probe'
+        )
+
+    def test_a_probe_works_on_a_copy_and_leaves_the_seed_untouched(self, tmp_path):
+        seeded_artifacts = _seed_plan_through_real_writers(tmp_path / 'seeded')
+        seeded_plan = seeded_artifacts.artifact_path('plan.json').read_bytes()
+
+        for probe_root in (tmp_path / 'probe-1', tmp_path / 'probe-2'):
+            assert _alternate_writer_changed_the_cell(
+                seeded_artifacts.worktree, probe_root, 'steps', 'description', 'replace_plan_step',
+            ) == (True, None)
+
+        assert seeded_artifacts.artifact_path('plan.json').read_bytes() == seeded_plan
+
 
 # ---------------------------------------------------------------------------
 # step-3 — the pure repair pass over the DOMINANT trailing-residue shape.
 # ---------------------------------------------------------------------------
+
+
+def _repair_under_server_table(plan: dict) -> tuple[dict, list[dict]]:
+    """The repair pass under plan-tools' own field table."""
+    return plan_markup_repair.repair_plan_fields(plan, plan_tools._REPAIRABLE_PLAN_FIELDS)
+
 
 #: The trailing shape on a step/prerequisite ``description``. Built here rather
 #: than in the specimen block because the same field name serves two tools.
@@ -1242,7 +1306,7 @@ class TestRepairPlanFieldsTrailing:
         plan = corrupt_plan()
         plan['design_decisions'][0]['rationale'] = TRAILING_RATIONALE
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         decision = repaired['design_decisions'][0]
         assert decision['rationale'] == _RATIONALE_PROSE
@@ -1252,10 +1316,10 @@ class TestRepairPlanFieldsTrailing:
         assert facts == [
             {
                 'tool': 'add_design_decision',
-                # add_design_decision is the ONLY writer of this field, so the
-                # fact claims no alternates. Where a field has more than one
-                # writer the fact says so rather than overstating its precision.
-                'also_written_by': [],
+                # supersede_design_decision rewrites this field in place too
+                # (task 3865), so the fact names it rather than overstating
+                # its precision.
+                'also_written_by': ['supersede_design_decision'],
                 'param': 'rationale',
                 'pattern': closer('rationale'),
                 'misclose': closer('rationale'),
@@ -1272,7 +1336,7 @@ class TestRepairPlanFieldsTrailing:
         plan = corrupt_plan()
         plan['design_decisions'][0]['rationale'] = TRAILING_RATIONALE
 
-        repaired, _facts = plan_tools._repair_plan_fields(plan)
+        repaired, _facts = _repair_under_server_table(plan)
 
         assert plan['design_decisions'][0]['rationale'] == TRAILING_RATIONALE, (
             'the caller\'s dict must not be mutated in place — the write-back '
@@ -1285,7 +1349,7 @@ class TestRepairPlanFieldsTrailing:
         plan = corrupt_plan()
         plan['reuse'][1]['how'] = TRAILING_HOW
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert repaired['reuse'][1]['how'] == _HOW_PROSE
         assert repaired['reuse'][0]['how'] == 'Clean reuse prose.'
@@ -1318,7 +1382,7 @@ class TestRepairPlanFieldsTrailing:
         plan = corrupt_plan()
         plan[collection][index][field] = poisoned
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert repaired[collection][index][field] == clean
         assert detect(repaired[collection][index][field]) is None
@@ -1332,7 +1396,7 @@ class TestRepairPlanFieldsTrailing:
     def test_top_level_field_reports_collection_and_index_none(self):
         plan = corrupt_plan(analysis=_TRAILING_ANALYSIS)
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert repaired['analysis'] == 'Clean analysis prose describing the approach.'
         assert len(facts) == 1
@@ -1350,7 +1414,7 @@ class TestRepairPlanFieldsTrailing:
         plan = corrupt_plan(design_decisions=decisions)
         before = dict(_all_strings(plan))
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert len(facts) == 4
         assert [f['index'] for f in facts] == [0, 1, 2, 3]
@@ -1369,7 +1433,7 @@ class TestRepairPlanFieldsTrailing:
     def test_clean_plan_is_returned_unchanged_with_no_facts(self):
         plan = corrupt_plan()
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert facts == []
         assert repaired == plan
@@ -1387,12 +1451,12 @@ class TestRepairPlanFieldsTrailing:
         copies: list = []
         real_deepcopy = copy.deepcopy
         monkeypatch.setattr(
-            plan_tools.copy,
+            copy,
             'deepcopy',
             lambda obj, *a, **kw: (copies.append(obj), real_deepcopy(obj, *a, **kw))[1],
         )
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert facts == []
         assert copies == [], 'a clean plan was deep-copied for nothing'
@@ -1408,12 +1472,12 @@ class TestRepairPlanFieldsTrailing:
         copies: list = []
         real_deepcopy = copy.deepcopy
         monkeypatch.setattr(
-            plan_tools.copy,
+            copy,
             'deepcopy',
             lambda obj, *a, **kw: (copies.append(obj), real_deepcopy(obj, *a, **kw))[1],
         )
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert len(facts) == 1
         assert copies == [plan]
@@ -1435,7 +1499,7 @@ class TestRepairPlanFieldsTrailing:
         plan = corrupt_plan()
         plan[collection][index][field] = poisoned
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         new_value = repaired[collection][index][field]
         assert poisoned.startswith(new_value)
@@ -1450,7 +1514,7 @@ class TestRepairPlanFieldsTrailing:
         plan['steps'][0]['description'] = _TRAILING_DESCRIPTION
         plan['analysis'] = _TRAILING_ANALYSIS
 
-        _repaired, facts = plan_tools._repair_plan_fields(plan)
+        _repaired, facts = _repair_under_server_table(plan)
 
         assert len(facts) == 4
         for fact in facts:
@@ -1490,7 +1554,7 @@ class TestRepairPlanFieldsRefuses:
         plan = corrupt_plan()
         plan['design_decisions'][0]['decision'] = PROSE_QUOTED
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert repaired['design_decisions'][0]['decision'] == PROSE_QUOTED
         # Nothing was shaved off the end: all three quoted sentinels survive.
@@ -1512,7 +1576,7 @@ class TestRepairPlanFieldsRefuses:
         plan = corrupt_plan()
         plan['reuse'][0]['how'] = _DOUBLY_CORRUPT_HOW
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert repaired['reuse'][0]['how'] == _DOUBLY_CORRUPT_HOW
         assert len(facts) == 1
@@ -1534,7 +1598,7 @@ class TestRepairPlanFieldsRefuses:
         plan['design_decisions'][0]['decision'] = PROSE_QUOTED
         before = dict(_all_strings(plan))
 
-        repaired, _facts = plan_tools._repair_plan_fields(plan)
+        repaired, _facts = _repair_under_server_table(plan)
 
         assert dict(_all_strings(repaired)) == before
 
@@ -1548,8 +1612,8 @@ class TestRepairPlanFieldsRefuses:
         return plan
 
     def test_is_deterministic_across_repeated_runs(self):
-        first_plan, first_facts = plan_tools._repair_plan_fields(self._mixed_plan())
-        second_plan, second_facts = plan_tools._repair_plan_fields(self._mixed_plan())
+        first_plan, first_facts = _repair_under_server_table(self._mixed_plan())
+        second_plan, second_facts = _repair_under_server_table(self._mixed_plan())
 
         assert first_plan == second_plan
         assert first_facts == second_facts
@@ -1562,8 +1626,8 @@ class TestRepairPlanFieldsRefuses:
         (zero further 'repaired' facts) while still reporting the residue that
         was, and remains, unrepairable.
         """
-        once, first_facts = plan_tools._repair_plan_fields(self._mixed_plan())
-        twice, second_facts = plan_tools._repair_plan_fields(once)
+        once, first_facts = _repair_under_server_table(self._mixed_plan())
+        twice, second_facts = _repair_under_server_table(once)
 
         assert twice == once
         assert [f for f in second_facts if f['outcome'] == 'repaired'] == []
@@ -1577,7 +1641,7 @@ class TestRepairPlanFieldsRefuses:
         plan = corrupt_plan()
         plan['design_decisions'][0]['rationale'] = value
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert facts == []
         assert repaired['design_decisions'][0]['rationale'] == value
@@ -1589,7 +1653,7 @@ class TestRepairPlanFieldsRefuses:
         plan['reuse'].append('not a dict at all')
         plan['steps'] = 'not a list at all'
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert facts == []
         assert 'rationale' not in repaired['design_decisions'][0]
@@ -1630,7 +1694,7 @@ class TestRepairPlanFieldsAbsorbedSibling:
     def test_recovers_into_an_empty_sibling(self):
         plan = _absorbed_decision(rationale='')
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert item['decision'] == DECISION_PROSE
@@ -1650,7 +1714,7 @@ class TestRepairPlanFieldsAbsorbedSibling:
         plan = _absorbed_decision()
         assert 'rationale' not in plan['design_decisions'][0]
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert item['decision'] == DECISION_PROSE
@@ -1662,7 +1726,7 @@ class TestRepairPlanFieldsAbsorbedSibling:
     def test_whitespace_only_sibling_counts_as_a_hole(self):
         plan = _absorbed_decision(rationale='   \n\t  ')
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert item['decision'] == DECISION_PROSE
@@ -1693,7 +1757,7 @@ class TestRepairPlanFieldsAbsorbedSibling:
             }],
         )
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert item['rationale'] == authored, (
@@ -1731,7 +1795,7 @@ class TestRepairPlanFieldsAbsorbedSibling:
             }],
         )
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert item['rationale'] == authored, (
@@ -1765,7 +1829,7 @@ class TestRepairPlanFieldsAbsorbedSibling:
             }],
         )
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert item['rationale'] == authored
@@ -1782,7 +1846,7 @@ class TestRepairPlanFieldsAbsorbedSibling:
         """
         plan = _absorbed_decision(rationale=_AUTHORED_RATIONALE)
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert item['rationale'] == _AUTHORED_RATIONALE
@@ -1798,7 +1862,7 @@ class TestRepairPlanFieldsAbsorbedSibling:
     def test_recovered_value_is_always_a_slice_of_the_original(self, sibling):
         plan = _absorbed_decision(rationale=sibling)
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert facts[0]['outcome'] == 'repaired'
@@ -1853,7 +1917,7 @@ class TestRecoveryTargetsAreRealPlanKeys:
         """Measured before the fix: ``plan['files']`` came back a ``str``."""
         plan = corrupt_plan(title=_ABSORBED_FILES_TITLE, files=[])
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert isinstance(repaired['files'], list), (
             'a recovered path string replaced the files LIST — the lock charter '
@@ -1870,7 +1934,7 @@ class TestRecoveryTargetsAreRealPlanKeys:
         original = ['orchestrator/src/orchestrator/mcp/plan_tools.py']
         plan = corrupt_plan(title=_ABSORBED_FILES_TITLE, files=list(original))
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert repaired['files'] == original
         assert repaired['title'] == _ABSORBED_FILES_TITLE
@@ -1892,7 +1956,7 @@ class TestRecoveryTargetsAreRealPlanKeys:
         }
         plan = corrupt_plan(steps=[step])
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['steps'][0]
         assert 'step_type' not in item, f'junk key written: {sorted(item)}'
@@ -1912,7 +1976,7 @@ class TestRecoveryTargetsAreRealPlanKeys:
         }
         plan = corrupt_plan(prerequisites=[prereq])
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['prerequisites'][0]
         assert 'prereq_id' not in item, f'junk key written: {sorted(item)}'
@@ -1957,7 +2021,7 @@ class TestRecoveryTargetsAreRealPlanKeys:
             design_decisions=decisions,
         )
 
-        repaired, _facts = plan_tools._repair_plan_fields(plan)
+        repaired, _facts = _repair_under_server_table(plan)
 
         assert set(repaired) <= observed[None], (
             f'top-level junk keys: {sorted(set(repaired) - observed[None])}'
@@ -1980,7 +2044,7 @@ class TestRecoveryTargetsAreRealPlanKeys:
         plan['steps'][0]['description'] = _TRAILING_DESCRIPTION
         plan['analysis'] = _TRAILING_ANALYSIS
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         assert [f['outcome'] for f in facts] == ['repaired'] * 4
         assert all(f['recovered_params'] == [] for f in facts)
@@ -1993,7 +2057,7 @@ class TestRecoveryTargetsAreRealPlanKeys:
         """``rationale`` IS a declared target, so step-7's recovery is intact."""
         plan = _absorbed_decision(rationale='')
 
-        repaired, facts = plan_tools._repair_plan_fields(plan)
+        repaired, facts = _repair_under_server_table(plan)
 
         item = repaired['design_decisions'][0]
         assert item['decision'] == DECISION_PROSE
@@ -2109,7 +2173,7 @@ def _fact_payloads(caplog) -> list[dict]:
     """
     payloads = []
     for record in caplog.records:
-        if record.name != plan_tools.__name__ or record.levelno < logging.WARNING:
+        if record.name != plan_markup_repair.__name__ or record.levelno < logging.WARNING:
             continue
         payloads.append(json.loads(record.getMessage()))
     return payloads
@@ -2183,13 +2247,13 @@ class TestReadPlanRepaired:
         before_mtime = plan_path.stat().st_mtime_ns
 
         writes: list = []
-        real_write_plan = TaskArtifacts.write_plan
+        real_write_plan_model = TaskArtifacts.write_plan_model
 
-        def spy(self, plan):
+        def spy(self, plan, **kwargs):
             writes.append(plan)
-            return real_write_plan(self, plan)
+            return real_write_plan_model(self, plan, **kwargs)
 
-        monkeypatch.setattr(TaskArtifacts, 'write_plan', spy)
+        monkeypatch.setattr(TaskArtifacts, 'write_plan_model', spy)
 
         second, facts = plan_tools._read_plan_repaired(plan_artifacts)
 
@@ -2205,7 +2269,7 @@ class TestReadPlanRepaired:
         before_mtime = plan_path.stat().st_mtime_ns
         writes: list = []
         monkeypatch.setattr(
-            TaskArtifacts, 'write_plan', lambda self, plan: writes.append(plan)
+            TaskArtifacts, 'write_plan_model', lambda self, plan, **kwargs: writes.append(plan)
         )
 
         plan, facts = plan_tools._read_plan_repaired(plan_artifacts)
@@ -2225,7 +2289,7 @@ class TestReadPlanRepaired:
         before_bytes = plan_path.read_bytes()
         writes: list = []
         monkeypatch.setattr(
-            TaskArtifacts, 'write_plan', lambda self, plan: writes.append(plan)
+            TaskArtifacts, 'write_plan_model', lambda self, plan, **kwargs: writes.append(plan)
         )
 
         _, facts = plan_tools._read_plan_repaired(plan_artifacts)
@@ -2250,7 +2314,7 @@ class TestReadPlanRepaired:
         plan['design_decisions'][0]['decision'] = PROSE_QUOTED
         plan_artifacts.write_plan(plan)
 
-        with caplog.at_level(logging.DEBUG, logger=plan_tools.__name__):
+        with caplog.at_level(logging.DEBUG, logger=plan_markup_repair.__name__):
             _, first = plan_tools._read_plan_repaired(plan_artifacts)
             first_warnings = len(_fact_payloads(caplog))
             _, second = plan_tools._read_plan_repaired(plan_artifacts)
@@ -2266,7 +2330,7 @@ class TestReadPlanRepaired:
         debug_payloads = [
             json.loads(r.getMessage())
             for r in caplog.records
-            if r.name == plan_tools.__name__ and r.levelno == logging.DEBUG
+            if r.name == plan_markup_repair.__name__ and r.levelno == logging.DEBUG
         ]
         assert [p['field'] for p in debug_payloads] == ['decision']
 
@@ -2313,7 +2377,7 @@ class TestReadPlanRepaired:
         risk hiding a field that got RE-corrupted between calls.
         """
         _seed_mixed_plan(plan_artifacts)
-        with caplog.at_level(logging.WARNING, logger=plan_tools.__name__):
+        with caplog.at_level(logging.WARNING, logger=plan_markup_repair.__name__):
             _, first = plan_tools._read_plan_repaired(plan_artifacts)
         assert sorted(f['outcome'] for f in first) == ['repaired', 'unrepairable']
 
@@ -2333,7 +2397,7 @@ class TestReadPlanRepaired:
     ):
         _seed_mixed_plan(plan_artifacts)
 
-        with caplog.at_level(logging.WARNING, logger=plan_tools.__name__):
+        with caplog.at_level(logging.WARNING, logger=plan_markup_repair.__name__):
             _, facts = plan_tools._read_plan_repaired(plan_artifacts)
 
         payloads = _fact_payloads(caplog)
@@ -2351,7 +2415,7 @@ class TestReadPlanRepaired:
         plan['reuse'][1]['how'] = TRAILING_HOW
         plan_artifacts.write_plan(plan)
 
-        with caplog.at_level(logging.WARNING, logger=plan_tools.__name__):
+        with caplog.at_level(logging.WARNING, logger=plan_markup_repair.__name__):
             plan_tools._read_plan_repaired(plan_artifacts)
 
         payload = _fact_payloads(caplog)[0]
@@ -2367,11 +2431,11 @@ class TestReadPlanRepaired:
         """One fact per log record — never a multi-line blob to reassemble."""
         _seed_mixed_plan(plan_artifacts)
 
-        with caplog.at_level(logging.WARNING, logger=plan_tools.__name__):
+        with caplog.at_level(logging.WARNING, logger=plan_markup_repair.__name__):
             plan_tools._read_plan_repaired(plan_artifacts)
 
         messages = [
-            r.getMessage() for r in caplog.records if r.name == plan_tools.__name__
+            r.getMessage() for r in caplog.records if r.name == plan_markup_repair.__name__
         ]
         assert messages
         for message in messages:
@@ -2388,7 +2452,7 @@ class TestReadPlanRepaired:
         assert plan_artifacts.read_plan() == {}
         writes: list = []
         monkeypatch.setattr(
-            TaskArtifacts, 'write_plan', lambda self, plan: writes.append(plan)
+            TaskArtifacts, 'write_plan_model', lambda self, plan, **kwargs: writes.append(plan)
         )
 
         plan, facts = plan_tools._read_plan_repaired(plan_artifacts)
@@ -2408,7 +2472,7 @@ class TestReadPlanRepaired:
             plan_artifacts.read_plan()
         writes: list = []
         monkeypatch.setattr(
-            TaskArtifacts, 'write_plan', lambda self, plan: writes.append(plan)
+            TaskArtifacts, 'write_plan_model', lambda self, plan, **kwargs: writes.append(plan)
         )
 
         with pytest.raises(json.JSONDecodeError):
@@ -2429,18 +2493,18 @@ class TestReadPlanRepaired:
 
         # Patched at the writer plan-tools now delegates to, so the contract
         # is still exercised after the module's own writer was retired.
-        def boom(self, plan):
+        def boom(self, plan, **kwargs):
             raise ArtifactWriteError('disk on fire')
 
-        monkeypatch.setattr(TaskArtifacts, 'write_plan', boom)
+        monkeypatch.setattr(TaskArtifacts, 'write_plan_model', boom)
 
-        with caplog.at_level(logging.WARNING, logger=plan_tools.__name__):
+        with caplog.at_level(logging.WARNING, logger=plan_markup_repair.__name__):
             plan, facts = plan_tools._read_plan_repaired(plan_artifacts)
 
         assert plan['design_decisions'][0]['rationale'] == _RATIONALE_PROSE
         assert any(f['outcome'] == 'repaired' for f in facts)
         assert 'disk on fire' in caplog.text, 'the write failure must be LOUD'
-        assert plan_tools._MARKUP_WRITE_FAILED_EVENT in caplog.text, (
+        assert plan_markup_repair.MARKUP_WRITE_FAILED_EVENT in caplog.text, (
             'the failure must be a STRUCTURED fact, not just prose'
         )
 
@@ -2495,22 +2559,19 @@ class TestUnresolvableLocatorIsNeverMemoized:
         fact = _unresolvable_refusal_fact()
         plan_path = tmp_path / 'plan.json'
 
-        with caplog.at_level(logging.DEBUG, logger=plan_tools.__name__):
-            first = plan_tools._report_markup_facts(plan_path, plan, [fact])
-            second = plan_tools._report_markup_facts(plan_path, plan, [fact])
+        with caplog.at_level(logging.DEBUG, logger=plan_markup_repair.__name__):
+            first = plan_markup_repair._report_markup_facts(plan_path, plan, [fact])
+            second = plan_markup_repair._report_markup_facts(plan_path, plan, [fact])
 
         assert first == [fact]
         assert second == [fact], (
             'an unresolvable locator must be reported every time, not '
             'suppressed on the second call'
         )
-        assert set() == plan_tools._REPORTED_REFUSALS, (
-            'no key that means nothing may ever be recorded'
-        )
         assert len(_fact_payloads(caplog)) == 2, 'both calls must log at WARNING'
         debug_records = [
             r for r in caplog.records
-            if r.name == plan_tools.__name__ and r.levelno == logging.DEBUG
+            if r.name == plan_markup_repair.__name__ and r.levelno == logging.DEBUG
         ]
         assert debug_records == [], (
             'an unresolvable refusal must never be suppressed to DEBUG'
@@ -2533,24 +2594,20 @@ class TestUnresolvableLocatorIsNeverMemoized:
         fact = _unresolvable_refusal_fact(index=0, field='not_a_real_field')
         plan_path = tmp_path / 'plan.json'
 
-        with caplog.at_level(logging.DEBUG, logger=plan_tools.__name__):
-            first = plan_tools._report_markup_facts(plan_path, plan, [fact])
-            second = plan_tools._report_markup_facts(plan_path, plan, [fact])
+        with caplog.at_level(logging.DEBUG, logger=plan_markup_repair.__name__):
+            first = plan_markup_repair._report_markup_facts(plan_path, plan, [fact])
+            second = plan_markup_repair._report_markup_facts(plan_path, plan, [fact])
 
         assert first == [fact]
         assert second == [], (
             'a resolvable locator whose field is legitimately absent must '
             'still converge to silence on repeat, unlike a broken locator'
         )
-        assert len(plan_tools._REPORTED_REFUSALS) == 1
 
 
 # ---------------------------------------------------------------------------
 # step-15 — EVERY read path repairs, and the triggering tool reports it.
 # ---------------------------------------------------------------------------
-
-_NEW_SHA = 'a' * 40
-
 
 def _seed_corrupt(artifacts) -> None:
     """Put a corrupted-but-otherwise-valid plan on disk for a tool to open."""
@@ -2559,69 +2616,85 @@ def _seed_corrupt(artifacts) -> None:
     artifacts.write_plan(plan)
 
 
-def _added_step(plan: dict) -> None:
+def _added_step(plan: dict, _sha: str) -> None:
     assert [s['id'] for s in plan['steps']] == ['step-1', 'step-2', 'step-9']
 
 
-def _added_prereq(plan: dict) -> None:
+def _added_prereq(plan: dict, _sha: str) -> None:
     assert [p['id'] for p in plan['prerequisites']] == ['pre-1', 'pre-9']
 
 
-def _added_decision(plan: dict) -> None:
+def _added_decision(plan: dict, _sha: str) -> None:
     assert plan['design_decisions'][2] == {
         'decision': 'A newly added decision.',
         'rationale': 'A newly added rationale.',
     }
 
 
-def _added_reuse(plan: dict) -> None:
+def _decision_superseded(plan: dict, _sha: str) -> None:
+    entry = plan['design_decisions'][1]
+    for version in entry['superseded_versions']:
+        assert isinstance(version.pop('superseded_at'), str)
+    assert entry == {
+        'decision': 'A superseding decision.',
+        'rationale': 'A superseding rationale.',
+        'superseded_versions': [{
+            'decision': 'A second clean decision.',
+            'rationale': 'A second clean rationale.',
+            'reason': 'The second rationale proved wrong.',
+        }],
+    }
+
+
+def _added_reuse(plan: dict, _sha: str) -> None:
     assert plan['reuse'][2]['what'] == 'A newly reused thing'
 
 
-def _step_marked_done(plan: dict) -> None:
+def _step_marked_done(plan: dict, sha: str) -> None:
     assert plan['steps'][0]['status'] == 'done'
-    assert plan['steps'][0]['commit'] == _NEW_SHA
+    assert plan['steps'][0]['commit'] == sha
 
 
-def _step_pre_committed(plan: dict) -> None:
+def _step_pre_committed(plan: dict, sha: str) -> None:
     assert plan['steps'][0]['status'] == 'done'
-    assert plan['steps'][0]['commit'] == _NEW_SHA
-    assert plan['steps'][0]['description'].startswith(f'[COMMITTED {_NEW_SHA[:12]}]')
+    assert plan['steps'][0]['commit'] == sha
+    assert plan['steps'][0]['description'].startswith(f'[COMMITTED {sha[:12]}]')
 
 
-def _metadata_updated(plan: dict) -> None:
+def _metadata_updated(plan: dict, _sha: str) -> None:
     assert plan['files'] == ['orchestrator/src/orchestrator/artifacts.py']
     assert plan['analysis'] == 'A newly written analysis.'
 
 
-def _step_removed(plan: dict) -> None:
+def _step_removed(plan: dict, _sha: str) -> None:
     assert [s['id'] for s in plan['steps']] == ['step-1']
 
 
-def _step_replaced(plan: dict) -> None:
+def _step_replaced(plan: dict, _sha: str) -> None:
     assert plan['steps'][1]['type'] == 'impl'
     assert plan['steps'][1]['description'] == 'A newly written step description.'
 
 
-def _plan_finalized(plan: dict) -> None:
+def _plan_finalized(plan: dict, _sha: str) -> None:
     assert plan['_finalized_at']
     assert plan['_revalidated_at']
 
 
-def _deviation_recorded(plan: dict) -> None:
+def _deviation_recorded(plan: dict, _sha: str) -> None:
     assert plan['steps'][0]['deviations'][0]['kind'] == 'other'
     assert plan['steps'][0]['status'] == 'pending'
 
 
-def _descope_recorded(plan: dict) -> None:
+def _descope_recorded(plan: dict, sha: str) -> None:
     assert [(d['step_id'], d['commit']) for d in plan['_descoped_steps']] == [
-        ('step-1', _NEW_SHA),
+        ('step-1', sha),
     ]
     assert plan['_rescoped_note'] == 'Descoped.'
 
 
 #: ``(id, call, expected-response-subset, on-disk-mutation-check)`` for every
-#: plan-tools entry point that OPENS an existing plan. ``_create_plan`` is
+#: plan-tools entry point that OPENS an existing plan. Each of the last three
+#: also takes the sha :func:`on_branch` committed, for the rows that record one. ``_create_plan`` is
 #: absent on purpose: it overwrites the document wholesale, so it has no read to
 #: repair — guarding its INBOUND arguments belongs to the write-time middleware.
 #:
@@ -2637,90 +2710,105 @@ def _descope_recorded(plan: dict) -> None:
 READ_PATH_CASES = [
     (
         'add_plan_step',
-        lambda a: plan_tools._add_plan_step(a, 'step-9', 'impl', 'A newly added step.'),
-        {'status': 'ok', 'step_id': 'step-9', 'total_steps': 3},
+        lambda a, _sha: plan_tools._add_plan_step(a, 'step-9', 'impl', 'A newly added step.'),
+        lambda _sha: {'status': 'ok', 'step_id': 'step-9', 'total_steps': 3},
         _added_step,
     ),
     (
         'add_prerequisite',
-        lambda a: plan_tools._add_prerequisite(a, 'pre-9', 'A newly added prerequisite.'),
-        {'status': 'ok', 'prereq_id': 'pre-9'},
+        lambda a, _sha: plan_tools._add_prerequisite(a, 'pre-9', 'A newly added prerequisite.'),
+        lambda _sha: {'status': 'ok', 'prereq_id': 'pre-9'},
         _added_prereq,
     ),
     (
         'add_design_decision',
-        lambda a: plan_tools._add_design_decision(
+        lambda a, _sha: plan_tools._add_design_decision(
             a, 'A newly added decision.', 'A newly added rationale.'
         ),
-        {'status': 'ok', 'total_decisions': 3},
+        lambda _sha: {'status': 'ok', 'total_decisions': 3},
         _added_decision,
     ),
     (
+        # Index 1, so index 0's repaired rationale stays the observable cell.
+        'supersede_design_decision',
+        lambda a, _sha: plan_tools._supersede_design_decision(
+            a, 1, 'A superseding decision.', 'A superseding rationale.',
+            'The second rationale proved wrong.',
+        ),
+        lambda _sha: {
+            'status': 'ok',
+            'decision_index': 1,
+            'superseded_decision': 'A second clean decision.',
+            'superseded_versions': 1,
+        },
+        _decision_superseded,
+    ),
+    (
         'add_reuse_item',
-        lambda a: plan_tools._add_reuse_item(
+        lambda a, _sha: plan_tools._add_reuse_item(
             a, 'A newly reused thing', 'somewhere.py', 'By importing it.'
         ),
-        {'status': 'ok', 'total_reuse': 3},
+        lambda _sha: {'status': 'ok', 'total_reuse': 3},
         _added_reuse,
     ),
     (
         'mark_step_done',
-        lambda a: plan_tools._mark_step_done(a, 'step-1', _NEW_SHA),
-        {'status': 'ok', 'step_id': 'step-1', 'new_status': 'done', 'commit': _NEW_SHA},
+        lambda a, sha: plan_tools._mark_step_done(a, 'step-1', sha),
+        lambda sha: {'status': 'ok', 'step_id': 'step-1', 'new_status': 'done', 'commit': sha},
         _step_marked_done,
     ),
     (
         'record_step_deviation',
-        lambda a: plan_tools._record_step_deviation(
+        lambda a, _sha: plan_tools._record_step_deviation(
             a, 'step-1', 'other', 'Observed.', 'Expected.', 'Acted.'
         ),
-        {'status': 'ok', 'step_id': 'step-1', 'deviations': 1},
+        lambda _sha: {'status': 'ok', 'step_id': 'step-1', 'deviations': 1},
         _deviation_recorded,
     ),
     (
         'record_descoped_step',
-        lambda a: plan_tools._record_descoped_step(
-            a, 'step-1', _NEW_SHA, 'orphan', 'esc-probe', 'Descoped.'
+        lambda a, sha: plan_tools._record_descoped_step(
+            a, 'step-1', sha, 'orphan', 'esc-probe', 'Descoped.'
         ),
-        {'status': 'ok', 'step_id': 'step-1', 'commit': _NEW_SHA, 'descoped_steps': 1},
+        lambda sha: {'status': 'ok', 'step_id': 'step-1', 'commit': sha, 'descoped_steps': 1},
         _descope_recorded,
     ),
     (
         # Contract A1's DELIBERATELY divergent envelope — ``ok`` plus ``status``
         # meaning the step's NEW status. Adding markup_repairs must not disturb it.
         'mark_step_committed',
-        lambda a: plan_tools._mark_step_committed(a, 'step-1', _NEW_SHA),
-        {'ok': True, 'step_id': 'step-1', 'status': 'done'},
+        lambda a, sha: plan_tools._mark_step_committed(a, 'step-1', sha),
+        lambda _sha: {'ok': True, 'step_id': 'step-1', 'status': 'done'},
         _step_pre_committed,
     ),
     (
         'update_plan_metadata',
-        lambda a: plan_tools._update_plan_metadata(
+        lambda a, _sha: plan_tools._update_plan_metadata(
             a,
             files=['orchestrator/src/orchestrator/artifacts.py'],
             analysis='A newly written analysis.',
         ),
-        {'status': 'ok', 'files': 1},
+        lambda _sha: {'status': 'ok', 'files': 1},
         _metadata_updated,
     ),
     (
         'remove_plan_step',
-        lambda a: plan_tools._remove_plan_step(a, 'step-2'),
-        {'status': 'ok', 'removed': 'step-2', 'collection': 'steps'},
+        lambda a, _sha: plan_tools._remove_plan_step(a, 'step-2'),
+        lambda _sha: {'status': 'ok', 'removed': 'step-2', 'collection': 'steps'},
         _step_removed,
     ),
     (
         'replace_plan_step',
-        lambda a: plan_tools._replace_plan_step(
+        lambda a, _sha: plan_tools._replace_plan_step(
             a, 'step-2', 'impl', 'A newly written step description.'
         ),
-        {'status': 'ok', 'replaced': 'step-2'},
+        lambda _sha: {'status': 'ok', 'replaced': 'step-2'},
         _step_replaced,
     ),
     (
         'confirm_plan',
-        lambda a: plan_tools._confirm_plan(a),
-        {'status': 'ok', 'finalized': True, 'steps': 2, 'files': 1},
+        lambda a, _sha: plan_tools._confirm_plan(a),
+        lambda _sha: {'status': 'ok', 'finalized': True, 'steps': 2, 'files': 1},
         _plan_finalized,
     ),
 ]
@@ -2729,13 +2817,14 @@ READ_PATH_IDS = [case[0] for case in READ_PATH_CASES]
 
 
 @pytest.fixture()
-def on_branch(monkeypatch):
-    """``mark_step_committed``'s reachability guard, satisfied.
+def on_branch(plan_artifacts):
+    """*plan_artifacts*' worktree made a real repo; returns its HEAD sha.
 
-    Stubbed rather than staged as a real commit: this module tests the repair
-    surface, and the guard itself is covered by ``test_plan_tools_server``.
+    In a real repo a fabricated sha is unreachable, so a row that records a sha
+    takes this one and every on-branch guard passes for real.
     """
-    monkeypatch.setattr(plan_tools, '_sha_exists_on_branch', lambda worktree, sha: True)
+    seed_repo(plan_artifacts.worktree, _TASK_IGNORING_SEED)
+    return _head_sha(plan_artifacts.worktree)
 
 
 @pytest.mark.parametrize(
@@ -2756,9 +2845,9 @@ class TestPlanToolsReadPathsRepair:
     ):
         _seed_corrupt(plan_artifacts)
 
-        response = call(plan_artifacts)
+        response = call(plan_artifacts, on_branch)
 
-        for key, value in expected_response.items():
+        for key, value in expected_response(on_branch).items():
             assert response[key] == value, f'{key!r} changed shape'
 
     def test_the_on_disk_plan_is_repaired(
@@ -2766,7 +2855,7 @@ class TestPlanToolsReadPathsRepair:
     ):
         _seed_corrupt(plan_artifacts)
 
-        call(plan_artifacts)
+        call(plan_artifacts, on_branch)
 
         rationale = on_disk(plan_artifacts)['design_decisions'][0]['rationale']
         assert rationale == _RATIONALE_PROSE
@@ -2782,10 +2871,10 @@ class TestPlanToolsReadPathsRepair:
         """
         _seed_corrupt(plan_artifacts)
 
-        call(plan_artifacts)
+        call(plan_artifacts, on_branch)
 
         plan = on_disk(plan_artifacts)
-        check_mutation(plan)
+        check_mutation(plan, on_branch)
         assert plan['design_decisions'][0]['rationale'] == _RATIONALE_PROSE
 
     def test_the_response_reports_what_was_repaired(
@@ -2794,7 +2883,7 @@ class TestPlanToolsReadPathsRepair:
         """The agent that opened the plan must SEE what changed under it."""
         _seed_corrupt(plan_artifacts)
 
-        response = call(plan_artifacts)
+        response = call(plan_artifacts, on_branch)
 
         repairs = response['markup_repairs']
         assert isinstance(repairs, list)
@@ -2814,7 +2903,7 @@ class TestPlanToolsReadPathsRepair:
         """
         plan_artifacts.write_plan(corrupt_plan())
 
-        response = call(plan_artifacts)
+        response = call(plan_artifacts, on_branch)
 
         assert 'markup_repairs' not in response
 
@@ -2869,7 +2958,7 @@ class TestCreatePlanIsDeliberatelyNotHooked:
 
 
 class TestRepairWriteBackDelegatesToTaskArtifacts:
-    """`TaskArtifacts.write_plan` is the SINGLE owner of the plan.json write.
+    """`TaskArtifacts.write_plan_model` is the SINGLE owner of the plan.json write.
 
     plan-tools used to carry `_atomic_write_plan` — a parallel implementation
     of the same byte format and the same durability contract, kept only
@@ -2879,7 +2968,7 @@ class TestRepairWriteBackDelegatesToTaskArtifacts:
     """
 
     @staticmethod
-    def _spy_on_write_plan(monkeypatch) -> list[dict]:
+    def _spy_on_write_plan_model(monkeypatch) -> list[dict]:
         """A DELEGATING spy: records the call, then performs the real write.
 
         Delegating rather than stubbing is what keeps the on-disk assertions
@@ -2887,26 +2976,26 @@ class TestRepairWriteBackDelegatesToTaskArtifacts:
         turning every "and the bytes landed" check vacuous.
         """
         calls: list[dict] = []
-        real_write_plan = TaskArtifacts.write_plan
+        real_write_plan_model = TaskArtifacts.write_plan_model
 
-        def spy(self, plan):
-            calls.append(plan)
-            return real_write_plan(self, plan)
+        def spy(self, plan, **kwargs):
+            calls.append(plan.to_json())
+            return real_write_plan_model(self, plan, **kwargs)
 
-        monkeypatch.setattr(TaskArtifacts, 'write_plan', spy)
+        monkeypatch.setattr(TaskArtifacts, 'write_plan_model', spy)
         return calls
 
-    def test_repair_write_back_goes_through_task_artifacts_write_plan(
+    def test_repair_write_back_goes_through_task_artifacts_write_plan_model(
         self, plan_artifacts, monkeypatch
     ):
         _seed_mixed_plan(plan_artifacts)
-        calls = self._spy_on_write_plan(monkeypatch)
+        calls = self._spy_on_write_plan_model(monkeypatch)
 
         repaired, facts = plan_tools._read_plan_repaired(plan_artifacts)
 
         assert any(f['outcome'] == 'repaired' for f in facts)
         assert len(calls) == 1, (
-            f'expected exactly one write_plan call, got {len(calls)} — the '
+            f'expected exactly one write_plan_model call, got {len(calls)} — the '
             'repair write-back must go through TaskArtifacts'
         )
         assert calls[0] == repaired
@@ -2916,7 +3005,7 @@ class TestRepairWriteBackDelegatesToTaskArtifacts:
     def test_a_clean_plan_still_writes_nothing(self, plan_artifacts, monkeypatch):
         """Consolidating the writer must not convert a read into a write."""
         plan_artifacts.write_plan(corrupt_plan())
-        calls = self._spy_on_write_plan(monkeypatch)
+        calls = self._spy_on_write_plan_model(monkeypatch)
 
         _, facts = plan_tools._read_plan_repaired(plan_artifacts)
 
@@ -2931,7 +3020,7 @@ class TestRepairWriteBackDelegatesToTaskArtifacts:
         plan['design_decisions'][0]['decision'] = PROSE_QUOTED
         plan_artifacts.write_plan(plan)
         before_bytes = plan_artifacts.artifact_path('plan.json').read_bytes()
-        calls = self._spy_on_write_plan(monkeypatch)
+        calls = self._spy_on_write_plan_model(monkeypatch)
 
         _, facts = plan_tools._read_plan_repaired(plan_artifacts)
 

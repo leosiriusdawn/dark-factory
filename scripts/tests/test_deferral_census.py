@@ -38,6 +38,8 @@ from shared.task_deferral import (
 )
 from shared.task_statuses import TaskStatus
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 NOW = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
 DAY = timedelta(days=1)
 HOLDER = ProcessIdentity(pid=4242, start_ticks=99, boot_id='boot-a', host='factory-host')

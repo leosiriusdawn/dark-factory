@@ -27,6 +27,8 @@ import pytest
 import yaml
 from legibility import nightly, trickle_state
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 _PROJECT_ID = 'proj_streak'
 _RUN_ID = 'census-proj_streak-20260601'
 _FIRST_NIGHT = date(2026, 7, 13)

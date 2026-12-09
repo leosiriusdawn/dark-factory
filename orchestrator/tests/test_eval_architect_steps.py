@@ -33,7 +33,7 @@ from shared.config_models import AccountConfig
 from shared.testing import make_gate_mock
 
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals import eval_gate, runner, snapshots
 from orchestrator.evals.architect_eval import (
     ArchitectAttempt,
@@ -61,9 +61,11 @@ from orchestrator.evals.measurement import (
     Unmeasured,
     UnmeasuredCause,
 )
-from orchestrator.evals.metrics import DECLINE_KINDS, DECLINE_READERS, RoleUnderTest
+from orchestrator.evals.metrics import DECLINE_KINDS, DECLINE_READERS, EndpointKind, RoleUnderTest
 from orchestrator.evals.replay_frame import REPLAY_FRAME_ID
 from orchestrator.evals.results import CellName, ResultStore
+
+pytestmark = pytest.mark.medium
 
 _STEPS_LOGGER = 'orchestrator.evals.architect_eval'
 
@@ -92,6 +94,7 @@ def _attempt(**over) -> ArchitectAttempt:
         'outcome': 'done',
         'plan': {},
         'declines': dict.fromkeys(DECLINE_KINDS),
+        'endpoint_kind': EndpointKind.NATIVE_ANTHROPIC,
     }
     return ArchitectAttempt(**(fields | over))
 
@@ -318,6 +321,12 @@ class TestAssembleMetrics:
         assert metrics.replay_frame == REPLAY_FRAME_ID
         assert metrics.tests_pass is None
 
+    @pytest.mark.parametrize('backend', ['landlock', 'none', 'refused', None])
+    def test_the_cell_records_what_its_architect_ran_under(self, backend):
+        metrics = assemble_metrics(_attempt(sandbox_backend=backend), PlanScoring.FLOORED, None)
+
+        assert metrics.sandbox_backend == backend
+
     def test_plan_steps_tolerates_a_null_steps_list(self):
         metrics = assemble_metrics(
             _attempt(plan={'steps': None}), PlanScoring.FLOORED, None,
@@ -327,7 +336,7 @@ class TestAssembleMetrics:
 
     def test_usage_is_copied_from_the_attempt(self):
         attempt = _attempt(
-            plan=_scorable_plan(), is_local_model=True,
+            plan=_scorable_plan(), cli_cost_untrusted=True,
             usage=ArchitectUsage(
                 input_tokens=12_000, output_tokens=3_000, cache_read_tokens=48_000,
                 cache_create_tokens=6_000, turns=9, duration_ms=4567,
@@ -344,8 +353,15 @@ class TestAssembleMetrics:
         assert metrics.cache_create_tokens == 6_000
         assert metrics.turns_used == 9
         assert metrics.workflow_duration_ms == 4567
-        assert metrics.is_local_model is True
+        assert metrics.cli_cost_untrusted is True
         assert metrics.tokens_per_second == round(3_000 / (4567 / 1000), 2)
+
+    def test_the_endpoint_kind_is_copied_from_the_attempt(self):
+        metrics = assemble_metrics(
+            _attempt(endpoint_kind=EndpointKind.SELF_HOSTED_VLLM), PlanScoring.FLOORED, None,
+        )
+
+        assert metrics.endpoint_kind is EndpointKind.SELF_HOSTED_VLLM
 
     def test_a_zero_duration_attempt_reports_zero_tokens_per_second(self):
         metrics = assemble_metrics(
@@ -570,9 +586,12 @@ class _Cell:
         return _arch_task(project_root=str(self.project_root))
 
     def orch_config(self) -> OrchestratorConfig:
-        return runner.build_eval_orch_config(
-            _CFG, self.task, eval_base_config(self.project_root),
+        # The worktree is a bare tmp dir, not a linked worktree, so the sandbox
+        # write set cannot be derived; these cells are not about the sandbox.
+        base = eval_base_config(self.project_root).model_copy(
+            update={'sandbox': SandboxConfig(enabled=False)},
         )
+        return runner.build_eval_orch_config(_CFG, self.task, base)
 
 
 def _cell(
@@ -626,12 +645,13 @@ def _cell(
 async def _invoke(
     cell: _Cell,
     *,
+    config: EvalConfig = _CFG,
     build_orch_config: Callable[[], OrchestratorConfig] | None = None,
     timeout_minutes: float = 60,
     usage_gate: eval_gate.InjectedGate = eval_gate.GATE_UNSET,
 ) -> ArchitectAttempt:
     return await invoke_architect(
-        cell.task, _CFG, cell.deps,
+        cell.task, config, cell.deps,
         build_orch_config=build_orch_config or cell.orch_config,
         usage_gate=usage_gate,
         timeout_minutes=timeout_minutes,
@@ -666,9 +686,18 @@ class TestInvokeArchitectExits:
             cache_create_tokens=6_000, turns=9, duration_ms=4567,
         )
         assert (attempt.cost_usd, attempt.cost_source) == (pytest.approx(1.23), 'cli')
-        assert attempt.is_local_model is False
+        assert attempt.cli_cost_untrusted is False
         assert attempt.address == CellName('df_task_2605', _CFG.name, 'run-abc')
         assert attempt.worktree == cell.worktree
+        assert attempt.endpoint_kind is EndpointKind.NATIVE_ANTHROPIC
+
+    async def test_the_attempt_carries_the_endpoint_kind_its_config_declared(self, tmp_path: Path):
+        cell = _cell(tmp_path, plan=_scorable_plan())
+        vendor = dataclasses.replace(_CFG, endpoint_kind=EndpointKind.VENDOR_CLOUD)
+
+        attempt = await _invoke(cell, config=vendor)
+
+        assert attempt.endpoint_kind is EndpointKind.VENDOR_CLOUD
 
     async def test_the_artifacts_are_opened_at_the_worktree_for_the_task(
         self, tmp_path: Path,

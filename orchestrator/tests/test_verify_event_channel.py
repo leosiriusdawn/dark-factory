@@ -9,13 +9,23 @@ Every present channel is composed the way production writes it: DF's own
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import shutil
+import stat
 import sys
+import tempfile
+import threading
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 
 import pytest
+from _audit_stall import AuditStall, stalling_first_audit_event
+from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
+from _poll_responsive import poll_responsive
 
-from orchestrator.verify_categories import FailureCategory
+from orchestrator.verify_categories import FailureCategory, IncompleteRunCause
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind
 from orchestrator.verify_event_channel import (
@@ -23,6 +33,7 @@ from orchestrator.verify_event_channel import (
     VerifyEventChannel,
     VerifyEventLog,
     allocate_verify_event_log,
+    allocate_verify_event_log_off_loop,
     encode_channel_open,
     parse_verify_event_channel,
     read_verify_event_channel,
@@ -286,6 +297,110 @@ def test_complete_run_with_no_failures_gives_empty() -> None:
     assert parse(header('V') + producer).failed_run_all_members() == []
 
 
+# (h) did the run_all run complete? -------------------------------------------
+
+
+def member_finish(member: str, rc: int, attempt: int = 1) -> bytes:
+    verdict = 'PASS' if rc == 0 else 'FAIL'
+    return record(
+        event='member_finish', member=member, attempt=attempt, rc=rc, verdict=verdict,
+        duration_ms=1, fail_detail=[], fail_detail_omitted=0,
+    )
+
+
+@pytest.mark.parametrize('rc', [124, 137], ids=['term', 'kill'])
+def test_every_failed_member_killed_is_member_killed(rc: int) -> None:
+    producer = (
+        run_start() + member_finish('a.sh', rc) + member_finish('b.sh', 0)
+        + run_finish(failed=['a.sh'])
+    )
+
+    assert parse(header('V') + producer).incomplete_run_cause() is (
+        IncompleteRunCause.MEMBER_KILLED
+    )
+
+
+def test_one_completed_failure_beside_a_killed_member_is_a_verdict() -> None:
+    producer = (
+        run_start() + member_finish('a.sh', 124) + member_finish('b.sh', 1)
+        + run_finish(failed=['a.sh', 'b.sh'])
+    )
+
+    assert parse(header('V') + producer).incomplete_run_cause() is None
+
+
+@pytest.mark.defect('followup:11000:esc-11000-3-member-killed-truncated')
+@pytest.mark.parametrize(
+    'producer',
+    [
+        pytest.param(
+            run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], names_omitted=1),
+            id='names-omitted',
+        ),
+        pytest.param(
+            run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], interrupted=None),
+            id='interrupted-null',
+        ),
+        pytest.param(
+            run_start() + member_finish('a.sh', 124) + run_finish(failed=['a.sh'])
+            + run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh'], names_omitted=1),
+            id='one-of-two-runs-truncated',
+        ),
+        pytest.param(
+            member_finish('a.sh', 124) + run_finish(failed=['a.sh']),
+            id='run-finish-without-start',
+        ),
+    ],
+)
+def test_a_truncated_failed_list_never_claims_member_killed(producer: bytes) -> None:
+    assert parse(header('V') + producer).incomplete_run_cause() is None
+
+
+def test_the_last_attempt_decides_whether_a_member_finished() -> None:
+    producer = (
+        run_start()
+        + member_finish('a.sh', 124, attempt=1) + member_finish('a.sh', 1, attempt=2)
+        + run_finish(failed=['a.sh'])
+    )
+
+    assert parse(header('V') + producer).incomplete_run_cause() is None
+
+
+@pytest.mark.parametrize(
+    'producer',
+    [
+        pytest.param(run_start(), id='run-start-without-finish'),
+        pytest.param(run_start() + run_finish(interrupted=True), id='interrupted-finish'),
+    ],
+)
+def test_an_unfinished_or_interrupted_run_is_run_interrupted(producer: bytes) -> None:
+    assert parse(header('V') + producer).incomplete_run_cause() is (
+        IncompleteRunCause.RUN_INTERRUPTED
+    )
+
+
+@pytest.mark.parametrize(
+    'data',
+    [
+        pytest.param(
+            header('V') + run_start() + member_finish('a.sh', 1) + run_finish(failed=['a.sh']),
+            id='failures-all-exited-1',
+        ),
+        pytest.param(header('V'), id='no-run_all-records'),
+        pytest.param(
+            header('OTHER') + run_start() + member_finish('a.sh', 124)
+            + run_finish(failed=['a.sh']),
+            id='absent-channel',
+        ),
+    ],
+)
+def test_a_completed_or_absent_run_has_no_incomplete_cause(data: bytes) -> None:
+    assert parse(data).incomplete_run_cause() is None
+
+
 # allocator: VerifyEventLog / allocate_verify_event_log -----------------------
 
 
@@ -395,6 +510,239 @@ def test_failed_allocation_runs_the_leg_with_no_exception_in_flight(tmp_path: Pa
 
     assert in_flight == (None, None, None)
     assert raised.value.__context__ is None
+
+
+@pytest.fixture
+def shared_temp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    shared = tmp_path / 'shared'
+    shared.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(shared))
+    return shared
+
+
+def test_default_allocations_share_one_private_directory_under_the_temp_dir(
+    shared_temp_dir: Path,
+) -> None:
+    with (
+        allocate_verify_event_log(role='task') as a,
+        allocate_verify_event_log(role='merge') as b,
+    ):
+        assert a.path is not None and b.path is not None
+        assert a.path != b.path
+        [entry] = list(shared_temp_dir.iterdir())
+        assert entry.is_dir()
+        assert stat.S_IMODE(entry.stat().st_mode) == 0o700
+        assert a.path.parent == b.path.parent == entry
+        assert a.read().present and b.read().present
+        channel_dir = entry
+
+    assert list(channel_dir.iterdir()) == []
+    assert list(shared_temp_dir.iterdir()) == [channel_dir]
+    with allocate_verify_event_log(role='task') as c:
+        assert c.path is not None
+        assert c.path.parent == channel_dir
+
+
+def test_a_removed_channel_directory_is_recreated_on_the_next_allocation(
+    shared_temp_dir: Path,
+) -> None:
+    with allocate_verify_event_log(role='task') as first:
+        assert first.path is not None
+        first_dir = first.path.parent
+    shutil.rmtree(first_dir)
+
+    with allocate_verify_event_log(role='task') as log:
+        assert log.path is not None
+        assert log.path.parent == first_dir
+        assert stat.S_IMODE(first_dir.stat().st_mode) == 0o700
+        assert list(shared_temp_dir.iterdir()) == [first_dir]
+        assert log.read().present
+
+
+def _make_world_writable(channel_dir: Path, tmp_path: Path) -> None:
+    channel_dir.chmod(0o777)
+
+
+def _replace_with_a_symlink_to_a_private_dir(channel_dir: Path, tmp_path: Path) -> None:
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir(mode=0o700)
+    channel_dir.rmdir()
+    channel_dir.symlink_to(elsewhere)
+
+
+@pytest.mark.parametrize(
+    'squat', [_make_world_writable, _replace_with_a_symlink_to_a_private_dir],
+)
+def test_a_channel_directory_not_private_to_this_user_fails_open_without_writing_into_it(
+    shared_temp_dir: Path, tmp_path: Path, squat: Callable[[Path, Path], None],
+) -> None:
+    with allocate_verify_event_log(role='task') as first:
+        assert first.path is not None
+        channel_dir = first.path.parent
+    squat(channel_dir, tmp_path)
+
+    with allocate_verify_event_log(role='task') as log:
+        assert log.path is None
+        assert log.export_into({VERIFY_EVENT_LOG_ENV: 'ambient'})[VERIFY_EVENT_LOG_ENV] == ''
+        assert list(channel_dir.iterdir()) == []
+
+
+def test_a_missing_temp_dir_fails_open_to_a_masked_channel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path / 'missing'))
+
+    with allocate_verify_event_log(role='task') as log:
+        assert log.path is None
+        assert log.export_into({VERIFY_EVENT_LOG_ENV: 'ambient'})[VERIFY_EVENT_LOG_ENV] == ''
+
+
+# allocate_verify_event_log_off_loop: every channel filesystem op off the event loop
+
+CHANNEL_FILE_FRAGMENT = 'df-verify-events-'
+
+
+async def _create(directory: Path, arm: Callable[[], None]) -> None:
+    arm()
+    async with allocate_verify_event_log_off_loop(role='task', directory=directory):
+        pass
+
+
+async def _read(directory: Path, arm: Callable[[], None]) -> None:
+    async with allocate_verify_event_log_off_loop(role='task', directory=directory) as log:
+        arm()
+        await log.read_off_loop()
+
+
+async def _remove(directory: Path, arm: Callable[[], None]) -> None:
+    async with allocate_verify_event_log_off_loop(role='task', directory=directory):
+        arm()
+
+
+@pytest.mark.parametrize(
+    ('event', 'leg'),
+    [('tempfile.mkstemp', _create), ('open', _read), ('os.remove', _remove)],
+    ids=['create', 'read', 'remove'],
+)
+@pytest.mark.asyncio
+async def test_each_channel_filesystem_op_runs_off_the_event_loop(
+    tmp_path: Path, event: str, leg: Callable[[Path, Callable[[], None]], Coroutine[None, None, None]],
+) -> None:
+    loop_thread = threading.get_ident()
+    armed: list[AuditStall] = []
+    with contextlib.ExitStack() as stalls:
+        def arm() -> None:
+            armed.append(stalls.enter_context(stalling_first_audit_event(
+                event, path_fragment=CHANNEL_FILE_FRAGMENT, loop_thread=loop_thread,
+            )))
+
+        task = asyncio.create_task(leg(tmp_path, arm))
+        await poll_responsive(
+            lambda: bool(armed) and armed[0].reached(),
+            timeout=MERGE_RESULT_TIMEOUT, label=f'the channel {event} to be reached',
+        )
+        [stall] = armed
+        assert not stall.blocked_loop, f'the channel {event} ran on the event loop thread'
+        stall.release()
+        await wait_responsive(task, timeout=MERGE_RESULT_TIMEOUT, label=f'the leg to end once its {event} is released')
+
+
+async def _yield_to_the_loop(times: int) -> None:
+    for _ in range(times):
+        await asyncio.sleep(0)
+
+
+def _channel_files(directory: Path) -> list[Path]:
+    return list(directory.glob(f'{CHANNEL_FILE_FRAGMENT}*'))
+
+
+@pytest.mark.asyncio
+async def test_a_leg_cancelled_while_its_channel_is_being_created_leaves_no_channel(
+    tmp_path: Path,
+) -> None:
+    async def leg() -> None:
+        async with allocate_verify_event_log_off_loop(role='task', directory=tmp_path):
+            pytest.fail('the leg body ran although the leg was cancelled while its channel was being created')
+
+    with stalling_first_audit_event(
+        'tempfile.mkstemp', path_fragment=CHANNEL_FILE_FRAGMENT, loop_thread=threading.get_ident(),
+    ) as stall:
+        task = asyncio.create_task(leg())
+        await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the channel create to be reached')
+        assert not stall.blocked_loop, 'the channel create ran on the event loop thread'
+        task.cancel()
+        await _yield_to_the_loop(5)
+
+        assert not task.done(), 'the leg ended while its channel was still being created'
+        stall.release()
+        await wait_responsive(asyncio.wait([task]), timeout=MERGE_RESULT_TIMEOUT, label='the cancelled leg to end')
+
+    assert task.cancelled()
+    assert _channel_files(tmp_path) == []
+
+
+@pytest.mark.asyncio
+async def test_a_leg_cancelled_again_while_its_channel_is_being_removed_ends_only_once_it_is_gone(
+    tmp_path: Path,
+) -> None:
+    paths: list[Path] = []
+    in_body = asyncio.Event()
+
+    async def leg() -> None:
+        async with allocate_verify_event_log_off_loop(role='task', directory=tmp_path) as log:
+            assert log.path is not None
+            paths.append(log.path)
+            in_body.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(leg())
+    await wait_responsive(in_body.wait(), timeout=MERGE_RESULT_TIMEOUT, label='the leg to reach its body')
+    with stalling_first_audit_event(
+        'os.remove', path_fragment=CHANNEL_FILE_FRAGMENT, loop_thread=threading.get_ident(),
+    ) as stall:
+        task.cancel()
+        await poll_responsive(stall.reached, timeout=MERGE_RESULT_TIMEOUT, label='the channel remove to be reached')
+        assert not stall.blocked_loop, 'the channel remove ran on the event loop thread'
+        task.cancel()
+        await _yield_to_the_loop(5)
+
+        assert not task.done(), 'the leg ended while its channel was still being removed'
+        stall.release()
+        await wait_responsive(asyncio.wait([task]), timeout=MERGE_RESULT_TIMEOUT, label='the leg to end once its channel is removed')
+
+    assert task.cancelled()
+    [path] = paths
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_the_off_loop_allocator_yields_a_headed_channel_and_removes_it_on_exit(
+    tmp_path: Path,
+) -> None:
+    async with allocate_verify_event_log_off_loop(role='merge', directory=tmp_path) as log:
+        assert isinstance(log, VerifyEventLog)
+        assert log.path is not None
+        path = log.path
+        assert path.parent == tmp_path
+        [line] = path.read_bytes().splitlines()
+        written = json.loads(line)
+        assert written['event'] == 'channel_open'
+        assert written['role'] == 'merge'
+        assert written['verify_id'] == log.verify_id
+        assert (await log.read_off_loop()).present is True
+        assert log.export_into({'A': '1'}) == {'A': '1', VERIFY_EVENT_LOG_ENV: str(path)}
+
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_the_off_loop_allocator_fails_open_to_a_masked_channel(tmp_path: Path) -> None:
+    async with allocate_verify_event_log_off_loop(role='task', directory=tmp_path / 'missing') as log:
+        assert log.path is None
+        assert log.export_into({VERIFY_EVENT_LOG_ENV: '/tmp/x', 'A': '1'}) == {
+            'A': '1', VERIFY_EVENT_LOG_ENV: '',
+        }
+        assert await log.read_off_loop() == VerifyEventChannel()
 
 
 # classify_failure: C3 rule 4 (present channel decides SEMAPHORE_TIMEOUT) and

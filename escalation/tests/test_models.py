@@ -34,7 +34,11 @@ from escalation.models import (
     IndexHealthState,
     LateResolution,
     ParkStopTripFacts,
+    RetryCapTripFacts,
+    ReviewDueState,
+    TaskMetaGcFailureFacts,
     TrainState,
+    VerifyFailure,
     max_severity,
     normalised_severity,
 )
@@ -560,6 +564,150 @@ class TestEscalationDeliveredCheckOwnerField:
         assert restored.delivered_check_owner is None
 
 
+class TestEscalationVerifyFailureField:
+    """Escalation carries the red verify's structured identity (task 8795).
+
+    Same additive zero-migration contract as `delivered_check_owner`.
+    """
+
+    _FAILURE: VerifyFailure = {
+        'category': 'test_failure',
+        'cause_hint': 'tests/x.py::test_y',
+    }
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-42-1',
+            'task_id': '42',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'post_merge_verify',
+            'summary': 'post-merge verify failed',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_default_is_none_and_surfaces_in_to_dict(self):
+        esc = self._make_base_esc()
+        assert esc.verify_failure is None
+        assert esc.to_dict()['verify_failure'] is None
+
+    def test_round_trip_via_to_dict_from_dict(self):
+        esc = self._make_base_esc(verify_failure=self._FAILURE)
+        restored = Escalation.from_dict(esc.to_dict())
+        assert restored.verify_failure == self._FAILURE
+
+    def test_legacy_json_without_the_key_deserialises_to_none(self):
+        payload = self._make_base_esc().to_dict()
+        del payload['verify_failure']
+        restored = Escalation.from_json(json.dumps(payload))
+        assert restored.verify_failure is None
+
+
+class TestEscalationRuledByHumanField:
+    """Escalation carries the caller's human-ruling assertion (plans/instruments-honesty-prd.md decision 9).
+
+    Same additive zero-migration contract as `delivered_check_owner`.
+    """
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-8562-0001',
+            'task_id': '8562',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'scope_violation',
+            'summary': 'test escalation for ruled_by_human',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_default_is_none_and_surfaces_in_to_dict(self):
+        esc = self._make_base_esc()
+        assert esc.ruled_by_human is None
+        assert esc.to_dict()['ruled_by_human'] is None
+
+    @pytest.mark.parametrize('flag', [True, False])
+    def test_round_trip_via_to_dict_from_dict_keeps_the_bool(self, flag):
+        esc = self._make_base_esc(ruled_by_human=flag)
+        restored = Escalation.from_dict(esc.to_dict())
+        assert restored.ruled_by_human is flag
+
+    @pytest.mark.parametrize('flag', [True, False])
+    def test_round_trip_via_to_json_from_json_keeps_the_bool(self, flag):
+        esc = self._make_base_esc(ruled_by_human=flag)
+        restored = Escalation.from_json(esc.to_json())
+        assert restored.ruled_by_human is flag
+        assert restored.to_json() == esc.to_json()
+
+    def test_legacy_json_without_the_key_deserialises_to_none(self):
+        payload = self._make_base_esc().to_dict()
+        del payload['ruled_by_human']
+        restored = Escalation.from_json(json.dumps(payload))
+        assert restored.ruled_by_human is None
+
+
+class TestReviewDueField:
+    """Escalation carries the human gate's review_due payload (PRD
+    completion-driven-triggers C4). Same additive zero-migration contract as
+    `index_health`."""
+
+    _FINAL: ReviewDueState = {
+        'skill': 'review',
+        'project_id': 'dark_factory',
+        'project_root': '/home/leo/src/dark-factory',
+        'run_id': 'review-dark_factory-20261004',
+        'human_gate_task_id': '42',
+        'completion_gate_task_id': '41',
+        'verdict': {'verdict': 'pass', 'share': 0.75, 'by_priority': {'high': [3, 1, 0]}},
+        'fired_at': '2026-10-05T00:00:00+00:00',
+        'launched_from': 'esc-42-1',
+    }
+    _INTERIM: ReviewDueState = {
+        **_FINAL,
+        'completion_gate_task_id': None,
+        'verdict': None,
+    }
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-42-1',
+            'task_id': '42',
+            'agent_role': 'orchestrator-deterministic',
+            'severity': 'critical',
+            'category': 'review_due',
+            'summary': 'Run /review on dark_factory (review-dark_factory-20261004 landed)',
+            'level': 2,
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_default_is_none_and_surfaces_in_to_dict(self):
+        esc = self._make_base_esc()
+        assert esc.review_due is None
+        d = esc.to_dict()
+        assert 'review_due' in d
+        assert d['review_due'] is None
+
+    @pytest.mark.parametrize('payload', [_FINAL, _INTERIM], ids=['final', 'interim'])
+    def test_round_trip_via_to_dict_from_dict(self, payload):
+        esc = self._make_base_esc(review_due=payload)
+        restored = Escalation.from_dict(esc.to_dict())
+        assert restored.review_due == payload
+
+    @pytest.mark.parametrize('payload', [_FINAL, _INTERIM], ids=['final', 'interim'])
+    def test_round_trip_via_to_json_from_json(self, payload):
+        esc = self._make_base_esc(review_due=payload)
+        restored = Escalation.from_json(esc.to_json())
+        assert restored.review_due == payload
+        assert restored.to_json() == esc.to_json()
+
+    def test_legacy_json_without_the_key_deserialises_to_none(self):
+        payload = self._make_base_esc().to_dict()
+        del payload['review_due']
+        restored = Escalation.from_json(json.dumps(payload))
+        assert restored.review_due is None
+
 _EWA_RATE_TRIP: EwaRateTripFacts = {
     'ewa': 73.59,
     'threshold': 24.6,
@@ -567,6 +715,22 @@ _EWA_RATE_TRIP: EwaRateTripFacts = {
     'window_secs': 3600.0,
     'dones_in_window': 1,
     'submissions_in_step': 82,
+    'dominant_category': {
+        'category': 'retry_cap_exhausted',
+        'count': 22,
+        'total': 29,
+        'top_cause': {'cause': 'warm_lane_steal_failed', 'count': 22},
+    },
+}
+
+_EWA_RATE_TRIP_EMPTY_WINDOW: EwaRateTripFacts = {
+    'ewa': 30.5,
+    'threshold': 24.6,
+    'ratio': 30.0,
+    'window_secs': 600.0,
+    'dones_in_window': 0,
+    'submissions_in_step': 30,
+    'dominant_category': None,
 }
 
 _PARK_STOP_TRIP: ParkStopTripFacts = {
@@ -616,6 +780,15 @@ class TestEscalationTripFactsFields:
         assert type(restored.ewa_rate_trip['window_secs']) is float
         assert type(restored.ewa_rate_trip['ewa']) is float
 
+    @pytest.mark.parametrize(
+        'facts', [_EWA_RATE_TRIP, _EWA_RATE_TRIP_EMPTY_WINDOW],
+        ids=['dominant-category', 'empty-window'],
+    )
+    def test_ewa_rate_trip_round_trips_its_dominant_category(self, facts):
+        esc = self._make_base_esc(ewa_rate_trip=facts)
+
+        assert Escalation.from_json(esc.to_json()).ewa_rate_trip == facts
+
     def test_park_stop_trip_round_trips_with_numeric_types(self):
         esc = self._make_base_esc(park_stop_trip=_PARK_STOP_TRIP)
 
@@ -636,6 +809,116 @@ class TestEscalationTripFactsFields:
 
         assert restored.ewa_rate_trip is None
         assert restored.park_stop_trip is None
+
+
+_TASK_META_GC_FAILURE: TaskMetaGcFailureFacts = {
+    'reclaimed': 3,
+    'consecutive_failed_passes': 2,
+    'threshold': 2,
+    'failed_total': 2,
+    'failed': [
+        {
+            'kind': 'remove',
+            'path': '/b/.task-meta/task-5/reviews',
+            'errno': 13,
+            'reason': 'Permission denied',
+        },
+        {'kind': 'status_read', 'path': '/b/.task-meta/task-6', 'errno': None, 'reason': 'fm down'},
+    ],
+}
+
+
+class TestEscalationTaskMetaGcFailureField:
+    """The task-meta GC sweep's failure escalation carries its facts as a field (INV-2)."""
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-__task_meta_gc__-0001',
+            'task_id': '__task_meta_gc__',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'infra_issue',
+            'summary': 'task-meta gc: 2 consecutive passes failed',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_defaults_to_none_and_serialises_as_none(self):
+        esc = self._make_base_esc()
+
+        assert esc.task_meta_gc_failure is None
+        assert esc.to_dict()['task_meta_gc_failure'] is None
+
+    def test_round_trips_with_errno_types(self):
+        esc = self._make_base_esc(task_meta_gc_failure=_TASK_META_GC_FAILURE)
+
+        restored = Escalation.from_json(esc.to_json())
+
+        assert restored.task_meta_gc_failure == _TASK_META_GC_FAILURE
+        assert restored.task_meta_gc_failure is not None
+        failed = restored.task_meta_gc_failure['failed']
+        assert type(failed[0]['errno']) is int
+        assert failed[1]['errno'] is None
+
+    def test_legacy_json_without_the_key_reads_none(self):
+        legacy = self._make_base_esc().to_dict()
+        del legacy['task_meta_gc_failure']
+
+        restored = Escalation.from_json(json.dumps(legacy))
+
+        assert restored.task_meta_gc_failure is None
+
+
+_RETRY_CAP_TRIP: RetryCapTripFacts = {
+    'requeue_cause': 'warm_lane_steal_failed',
+    'cap': 3,
+    'requeue_count': 3,
+}
+
+
+class TestRetryCapTripFactsField:
+    """A retry_cap_exhausted escalation carries the cap trip's facts as fields.
+
+    INV-2: the requeue cause that tripped the cap is a structured value, so the
+    EWA storm annotation never scrapes the summary prose for it.
+    """
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-t1-0001',
+            'task_id': 't1',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'retry_cap_exhausted',
+            'summary': 'retry cap exhausted',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_defaults_to_none_and_serialises_as_none(self):
+        esc = self._make_base_esc()
+
+        assert esc.retry_cap_trip is None
+        assert esc.to_dict()['retry_cap_trip'] is None
+
+    def test_round_trips_with_field_types(self):
+        esc = self._make_base_esc(retry_cap_trip=_RETRY_CAP_TRIP)
+
+        restored = Escalation.from_json(esc.to_json())
+
+        assert restored.retry_cap_trip == _RETRY_CAP_TRIP
+        assert restored.retry_cap_trip is not None
+        assert type(restored.retry_cap_trip['cap']) is int
+        assert type(restored.retry_cap_trip['requeue_count']) is int
+        assert type(restored.retry_cap_trip['requeue_cause']) is str
+
+    def test_legacy_json_without_the_key_reads_none(self):
+        legacy = self._make_base_esc().to_dict()
+        del legacy['retry_cap_trip']
+
+        restored = Escalation.from_json(json.dumps(legacy))
+
+        assert restored.retry_cap_trip is None
 
 
 _CANCEL_PARENT = 5869
@@ -878,7 +1161,7 @@ class TestEscalationResolutionClass:
     def test_resolution_classes_contains_exactly_the_legal_values(self):
         """RESOLUTION_CLASSES contains exactly {'benign', 'actionable',
         'moot-terminal-subject', 'stale-strand', 'addressed', 'observation-consumed',
-        'converted', 'status-info', 'note-to-file'} — no extras.
+        'converted', 'status-info', 'note-to-file', 'stale-premise'} — no extras.
 
         'moot-terminal-subject' is the distinct, non-benign stamp the task-2724
         revalidation sweep writes.
@@ -895,17 +1178,21 @@ class TestEscalationResolutionClass:
 
         'note-to-file' is the filer-declared note-to-file class of
         plans/plan-deviation-recording-prd.md D2.
+
+        'stale-premise' is the class the task-3048 sweep stamps when it dismisses a
+        dependency_capability record whose cited-dependency premise was withdrawn.
         """
         assert (
             frozenset({
                 'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
                 'addressed', 'observation-consumed', 'converted', 'status-info',
-                'note-to-file',
+                'note-to-file', 'stale-premise',
             })
             == RESOLUTION_CLASSES
         )
         assert 'moot-terminal-subject' in RESOLUTION_CLASSES
         assert 'stale-strand' in RESOLUTION_CLASSES
+        assert 'stale-premise' in RESOLUTION_CLASSES
 
     # --- (c) round-trip to_dict/from_dict and to_json/from_json ---
 

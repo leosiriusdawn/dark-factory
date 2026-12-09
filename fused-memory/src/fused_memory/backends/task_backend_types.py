@@ -103,6 +103,16 @@ class GetTasksResult(TypedDict):
     tasks: list[dict]
 
 
+class TaskPageResult(TypedDict):
+    """DTO for ``get_task_page`` — one id-ordered window of ``get_tasks`` rows.
+
+    ``total`` counts every task the statuses filter admits, not just this page.
+    """
+
+    tasks: list[dict]
+    total: int
+
+
 class MetadataLookupRow(TypedDict):
     """One task carrying the looked-up metadata key; ``task_id`` is an int."""
 
@@ -112,6 +122,8 @@ class MetadataLookupRow(TypedDict):
     priority: str
     updated_at: str
     matched_value: NotRequired[Any]
+    metadata: NotRequired[dict[str, Any]]
+    dependencies: NotRequired[list[int]]
 
 
 class MetadataLookupResult(TypedDict):
@@ -127,10 +139,28 @@ class MetadataLookupResult(TypedDict):
     malformed_metadata_ids: list[int]
 
 
+class DependencyFact(TypedDict):
+    """One local dependency of a task; ``status`` is ``None`` when it names no task."""
+
+    id: str
+    status: str | None
+
+
+class TaskFactsRow(TypedDict):
+    """One task in ``get_task_facts``' reply; see plans/live-task-facts-at-recall-prd.md C1."""
+
+    status: str
+    title: str
+    dependencies: list[DependencyFact]
+    done_provenance_kind: str | None
+    done_provenance_commit: str | None
+
+
 __all__ = [
     'AddTaskResult',
     'AmendmentAdvisory',
     'DefectWriteResult',
+    'DependencyFact',
     'DependencyResult',
     'GetTasksResult',
     'MetadataLookupResult',
@@ -138,6 +168,8 @@ __all__ = [
     'RemoveTaskResult',
     'SetTaskStatusResult',
     'StatusWriteNotPersistedResult',
+    'TaskFactsRow',
+    'TaskPageResult',
     'UpdateTaskResult',
     'ValidateDependenciesResult',
 ]

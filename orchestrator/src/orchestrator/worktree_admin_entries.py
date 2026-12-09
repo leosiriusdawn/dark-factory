@@ -1,4 +1,9 @@
-"""Reclaim git worktree admin entries that git itself will never prune.
+"""Reclaim git worktree admin entries that git itself leaves behind.
+
+Two jobs: unlock a dangling locked entry so prune can reclaim it, and drop a
+vanished tree's own entry when git's scoped ``git worktree remove`` left it
+because git died reading a sibling's half-written ``commondir`` during a
+concurrent ``git worktree add`` (task 13382).
 
 ``git worktree prune`` skips an entry whose ``locked`` marker exists, however
 long its tree has been gone. Nothing in this repo locks a worktree (liveness
@@ -18,7 +23,10 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import shutil
 from pathlib import Path
+
+from orchestrator.teardown import path_confirmed_absent
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +62,7 @@ def _dangling_locked_worktree(admin_entry: Path, worktree_base: Path) -> Path | 
     try:
         if not (admin_entry / 'locked').exists():
             return None
-        gitdir = admin_entry / (admin_entry / 'gitdir').read_text().strip()
+        gitdir = _named_gitfile(admin_entry)
         if gitdir.name != '.git':
             return None
         worktree = gitdir.parent
@@ -63,6 +71,38 @@ def _dangling_locked_worktree(admin_entry: Path, worktree_base: Path) -> Path | 
         return worktree
     except OSError:
         return None
+
+
+def deregister_vanished_worktree(git_dir: Path, worktree: Path, context: str) -> bool:
+    """Remove *worktree*'s own admin entry ``<git_dir>/worktrees/<name>``; True when removed.
+
+    Only when *worktree* is confirmed absent and the entry's ``gitdir`` names
+    ``<worktree>/.git``; any other entry, and any tree that may still exist,
+    is left alone. Never raises ``OSError``.
+    """
+    entry = git_dir / 'worktrees' / worktree.name
+    if not path_confirmed_absent(worktree):
+        return False
+    try:
+        if _named_gitfile(entry).resolve() != (worktree / '.git').resolve():
+            return False
+    except OSError:
+        return False
+    try:
+        shutil.rmtree(entry)
+    except OSError as exc:
+        logger.warning(
+            '%s: could not remove admin entry %s of vanished %s: %s',
+            context, entry, worktree, exc,
+        )
+        return False
+    logger.info('%s: removed admin entry %s of vanished %s', context, entry.name, worktree)
+    return True
+
+
+def _named_gitfile(admin_entry: Path) -> Path:
+    """The worktree ``.git`` file named by *admin_entry*'s ``gitdir``; raises ``OSError`` when unreadable."""
+    return admin_entry / (admin_entry / 'gitdir').read_text().strip()
 
 
 def _unlock(admin_entry: Path, worktree: Path, context: str) -> None:

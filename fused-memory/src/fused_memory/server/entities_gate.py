@@ -21,7 +21,7 @@ does not retry — ``/reflect`` at session end is the named case — so the
 undeclared majority flows through untouched and pays for no scan at all.
 
 This module counts nothing.  PRD leaf iota owns the declaration-rate telemetry
-surface end to end (``write_ops.params`` plus ``_referent_source_counts``), and
+surface end to end (``write_ops.params`` plus ``EpisodeIdentityReconciler.counts.referent_sources``), and
 standing up a second counter here would fork that surface before iota has
 chosen its shape — the same INV-5 pressure that produced beta and gamma.  The
 structured block returned to the caller already satisfies INV-2
@@ -110,7 +110,7 @@ def entities_gate(
     does not exist and invite a future reader to "fix" a divergence between the
     tool's raw metadata and the service's ``cleaned_meta`` (post
     ``_extract_causation`` / ``strip_markup_override`` /
-    ``_normalize_task_id_metadata``) that has no observable effect.  The
+    ``memory_metadata_policy.py::normalize_task_id_metadata``) that has no observable effect.  The
     metadata bridge stays exactly where leaf epsilon put it: inside
     ``MemoryService``, on the write that actually enqueues.
 

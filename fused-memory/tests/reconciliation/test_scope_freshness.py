@@ -24,14 +24,28 @@ the FIRST amendment round's own fixes):
 
 - TestPrecheckCreatedAtTypeSafety     (max() sort-key non-str created_at)
 - TestPrecheckReinvestigatedExactCount (reinvestigated == len(to_reinvestigate))
+
+Task 10086 (plans/live-task-facts-at-recall-prd.md C5):
+
+- TestPrecheckWritesLinkTheirSubject  (both writes declare the subject task, name no status)
+
+Task 9734 (PRD S13 γ):
+
+- TestPrecheckLogsCrossProjectDrift   (CROSS_PROJECT_SCOPE_FAMILY's drift log)
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _code_writer_links import assert_writes_c5, subject_task
+
+from fused_memory.reconciliation.flag_identity import FamilyMatch
+
+_FOREIGN_CITE = {'project_id': 'dark_factory', 'task_id': '2405', 'title': 'x'}
 
 
 class TestIsCrossProjectScopeCorrection:
@@ -162,6 +176,71 @@ class TestIsCrossProjectScopeCorrection:
         }
         assert is_cross_project_scope_correction(finding, 'autopilot_video') is True
 
+    def test_the_cross_project_vocabulary_is_a_canonical_family(self):
+        from fused_memory.reconciliation.scope_freshness import CROSS_PROJECT_SCOPE_FAMILY
+
+        assert CROSS_PROJECT_SCOPE_FAMILY.match is FamilyMatch.CANONICAL
+
+    @pytest.mark.parametrize('respelled', ['Cross-Project', 'project_cross', 'CROSS PROJECT'])
+    def test_a_respelled_cross_project_flag_type_is_a_member(self, respelled):
+        from fused_memory.reconciliation.scope_freshness import (
+            is_cross_project_scope_correction,
+        )
+
+        finding = {'flag_type': respelled, 'cited_tasks': [_FOREIGN_CITE]}
+        assert is_cross_project_scope_correction(finding, 'autopilot_video') is True
+
+    def test_a_spelling_outside_the_family_is_not_a_member(self):
+        from fused_memory.reconciliation.scope_freshness import (
+            is_cross_project_scope_correction,
+        )
+
+        finding = {'flag_type': 'cross_project_scope_mismatch', 'cited_tasks': [_FOREIGN_CITE]}
+        assert is_cross_project_scope_correction(finding, 'autopilot_video') is False
+
+
+class TestPrecheckLogsCrossProjectDrift:
+    """precheck_scope_correction_freshness logs a cross_project spelling miss."""
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_the_outside_spelling(self, caplog):
+        from fused_memory.reconciliation.scope_freshness import (
+            precheck_scope_correction_freshness,
+        )
+
+        memory_service = AsyncMock()
+        memory_service.get_memories_by_metadata.return_value = []
+        outside = {
+            'flag_type': 'cross_project_scope_mismatch',
+            'description': 'scope correction thread',
+            'cited_tasks': [_FOREIGN_CITE],
+        }
+        findings: list[Any] = [outside, 'not-a-finding']
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await precheck_scope_correction_freshness(
+                memory_service=memory_service,
+                taskmaster=AsyncMock(),
+                project_id='autopilot_video',
+                resolve_project_root=lambda pid: f'/roots/{pid}',
+                run_id='run-1',
+                findings=findings,
+            )
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'scope_freshness_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith('reconciliation.scope_freshness_filter_possible_drift ')
+        assert 'family=cross_project' in drift[0]
+        assert "unmatched_flag_types=['cross_project_scope_mismatch']" in drift[0]
+        assert result.to_reinvestigate == findings
+        assert result.stats['scope_freshness_reinvestigated'] == 2, (
+            'a non-dict finding must not push the batch onto the catastrophic fallback'
+        )
+
 
 class TestScopeSignature:
     """Tests for select_primary_subject(finding, project_id) -> tuple[str, str] | None
@@ -271,10 +350,10 @@ class TestBuildScopeSnapshotMetadata:
         return build_scope_snapshot_metadata(**kwargs)
 
     def test_returns_canonical_payload(self):
+        from fused_memory.reconciliation.flag_identity import content_fingerprint
         from fused_memory.reconciliation.scope_freshness import (
             CONSOLIDATED_SCOPE_KIND,
             SCOPE_FRESHNESS_SOURCE,
-            _content_fingerprint,
         )
 
         metadata = self._build()
@@ -287,7 +366,7 @@ class TestBuildScopeSnapshotMetadata:
         assert metadata['subject_task_id'] == '2405'
         assert metadata['subject_status'] == 'pending'
         assert metadata['subject_updated_at'] == '2026-07-10T10:00:00Z'
-        assert metadata['subject_description_fingerprint'] == _content_fingerprint(
+        assert metadata['subject_description_fingerprint'] == content_fingerprint(
             'Some description text.',
         )
         assert metadata['run_id'] == 'run-1'
@@ -547,7 +626,7 @@ class TestPrecheckFreshSkip:
             task_id='2405', project_root='/roots/dark_factory',
         )
 
-        # A lightweight 'still blocked, no change' marker was written.
+        # A lightweight 'no change' marker was written.
         memory_service.add_memory.assert_awaited_once()
         _, add_kwargs = memory_service.add_memory.await_args
         assert add_kwargs['metadata']['kind'] == CONSOLIDATED_SCOPE_KIND
@@ -1319,3 +1398,84 @@ class TestPrecheckReinvestigatedExactCount:
         assert len(result.to_reinvestigate) == 3
         assert result.stats['scope_freshness_reinvestigated'] == 3
         assert result.stats['scope_freshness_skipped'] == len(result.skipped) == 0
+
+
+class TestPrecheckWritesLinkTheirSubject:
+    """C5: the snapshot and the 'no change' marker declare their subject task
+    and name no task status. The live task's fields are status-neutral except
+    its status, which only metadata may carry."""
+
+    WRITING_PROJECT = 'autopilot_video'
+    LIVE_TASK = {
+        'id': 2405, 'status': 'blocked', 'updatedAt': '2026-07-10T10:00:00Z',
+        'description': 'd', 'metadata': {},
+    }
+
+    @staticmethod
+    def _finding(subject_project_id: str) -> dict[str, Any]:
+        return {
+            'flag_type': 'cross_project',
+            'description': 'scope correction thread',
+            'cited_tasks': [{'project_id': subject_project_id, 'task_id': '2405', 'title': 'x'}],
+        }
+
+    async def _precheck(self, memory_service, subject_project_id: str):
+        from fused_memory.reconciliation.scope_freshness import precheck_scope_correction_freshness
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task.return_value = dict(self.LIVE_TASK)
+        return await precheck_scope_correction_freshness(
+            memory_service=memory_service,
+            taskmaster=taskmaster,
+            project_id=self.WRITING_PROJECT,
+            resolve_project_root=lambda pid: f'/roots/{pid}',
+            run_id='run-2',
+            findings=[self._finding(subject_project_id)],
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'subject_project_id', ['dark_factory', 'autopilot-video'], ids=['foreign', 'own-project'],
+    )
+    async def test_the_first_sight_snapshot_declares_its_subject(self, subject_project_id):
+        memory_service = AsyncMock()
+        memory_service.get_memories_by_metadata.return_value = []
+
+        await self._precheck(memory_service, subject_project_id)
+
+        memory_service.add_memory.assert_awaited_once()
+        assert_writes_c5(
+            memory_service.add_memory.await_args.kwargs,
+            project_id=self.WRITING_PROJECT,
+            subject=subject_task(subject_project_id, '2405'),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'subject_project_id', ['dark_factory', 'autopilot-video'], ids=['foreign', 'own-project'],
+    )
+    async def test_the_no_change_marker_declares_its_subject(self, subject_project_id):
+        from fused_memory.reconciliation.scope_freshness import build_scope_snapshot_metadata
+
+        prior_metadata = build_scope_snapshot_metadata(
+            task_ref=f'{subject_project_id}:2405', flag_key='cross_project',
+            subject_project_id=subject_project_id, subject_task_id='2405',
+            status='blocked', updated_at='2026-07-10T10:00:00Z', description='d',
+            run_id='run-1', snapshot_at='2026-07-10T14:29:33Z', skip_streak=1,
+        )
+        memory_service = AsyncMock()
+        memory_service.get_memories_by_metadata.return_value = [
+            {'id': 'a4ed9cad', 'created_at': '2026-07-10T14:29:33Z', 'metadata': prior_metadata},
+        ]
+
+        result = await self._precheck(memory_service, subject_project_id)
+
+        assert result.stats['scope_freshness_skipped'] == 1
+        written = memory_service.add_memory.await_args.kwargs
+        assert written['metadata']['no_change'] is True
+        assert written['metadata']['skip_streak'] == 2
+        assert_writes_c5(
+            written,
+            project_id=self.WRITING_PROJECT,
+            subject=subject_task(subject_project_id, '2405'),
+        )

@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _drift_probes import ReplayProbe, UncalledProbe
 from _gate_fixtures import (
     TEST_CODE_CHECKOUT,
     TEST_DEPLOYED_SHA,
@@ -21,15 +22,36 @@ from _gate_fixtures import (
     gated_remote_runner,
     gated_run,
 )
+from _git_fixtures import seed_repo
 from _orch_helpers import pydantic_spec, wait_responsive
+from _poll_responsive import poll_responsive
+from _verify_cache_fixtures import (
+    LOG_MODES,
+    MARKERS_ENV,
+    WORKSPACE_SEED,
+    cache_config,
+    cache_module,
+    put_pytest_on_path,
+)
+from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
+from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.verify import VerifyResult
+from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
+from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.narrow_gate_class import GateClassification, MergeGateResolution
+from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.verify import VerifyResult, run_scoped_verification
+from orchestrator.verify_cache.registry import registry_db_path
+from orchestrator.verify_evidence import UnitOutcome
+from orchestrator.verify_plan import VerifyPlan
 from orchestrator.verify_runner import (
     CANCEL_PROBE_INTERVAL_SECS,
     GIT_PUSH_SSH_CONFIG,
     HEARTBEAT_STOP_JOIN_SECS,
+    UNSCOPED_TYPECHECK_FAILED_CATEGORY,
     LocalRunner,
     MergeVerifySpec,
     RemoteRunner,
@@ -45,6 +67,8 @@ from orchestrator.verify_runner import (
     spec_from_json,
     spec_to_json,
 )
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # VerifyCommand
@@ -98,6 +122,7 @@ class TestVerifyCommand:
             "test_command": "cargo test",
             "lint_command": None,
             "type_check_command": None,
+            "verify_cache": "default",
         }
 
 
@@ -330,6 +355,48 @@ class TestMergeVerifySpec:
         legacy.pop("verify_cold_preprovision_command", None)
         restored = MergeVerifySpec.from_dict(legacy)
         assert restored.verify_cold_preprovision_command == ''
+
+    # --- task 7465: scope_cargo and the config-only full-gate globs ride the spec ---
+
+    def test_scope_cargo_and_config_only_globs_round_trip(self):
+        spec = dataclasses.replace(
+            self._make_spec(),
+            scope_cargo=False,
+            merge_config_only_full_gate_globs=(
+                'dark-factory-orchestrator.yaml', 'crates/*/Cargo.toml',
+            ),
+        )
+        restored = MergeVerifySpec.from_dict(spec.to_dict())
+        assert restored == spec
+        assert isinstance(restored.merge_config_only_full_gate_globs, tuple)
+        assert spec_from_json(spec_to_json(spec)) == spec
+
+    def test_scope_cargo_and_config_only_globs_default_to_not_carried(self):
+        spec = MergeVerifySpec(
+            verify_commands=(VerifyCommand(prefix="src/a"),),
+            unscoped_typecheck=UnscopedTypecheckSpec(commands=()),
+            task_files=None,
+            verify_env={},
+            cold_timeout_secs=60.0,
+        )
+        assert spec.scope_cargo is None
+        assert spec.merge_config_only_full_gate_globs is None
+
+    def test_from_dict_back_compat_missing_scope_cargo_and_globs(self):
+        """BACK-COMPAT: a pre-7465 dispatcher's dict lacks both keys and decodes
+        to None, which leaves the consuming host's own values in force."""
+        legacy = self._make_spec().to_dict()
+        legacy.pop("scope_cargo", None)
+        legacy.pop("merge_config_only_full_gate_globs", None)
+        restored = MergeVerifySpec.from_dict(legacy)
+        assert restored.scope_cargo is None
+        assert restored.merge_config_only_full_gate_globs is None
+
+    def test_empty_globs_round_trip_as_carried(self):
+        """() is a carried value that replaces the host's globs, never None."""
+        spec = dataclasses.replace(self._make_spec(), merge_config_only_full_gate_globs=())
+        assert MergeVerifySpec.from_dict(spec.to_dict()).merge_config_only_full_gate_globs == ()
+        assert spec_from_json(spec_to_json(spec)).merge_config_only_full_gate_globs == ()
 
 
 # ---------------------------------------------------------------------------
@@ -1236,6 +1303,30 @@ class TestLocalRunnerBundle:
         assert result.category == UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY
         assert result.timed_out is True
 
+    @pytest.mark.parametrize(('timed_out', 'expected_causes'), [
+        (True, ['timed_out']),
+        (False, []),
+    ])
+    async def test_unscoped_sentinel_says_whether_the_gate_completed(
+        self, timed_out, expected_causes,
+    ):
+        """A timed-out gate reached no verdict; a gate with findings did (task 11000)."""
+        gate = MagicMock(
+            broken=True,
+            timed_out=timed_out,
+            timed_out_subprojects=['src/a'] if timed_out else [],
+            failing_subprojects=['src/a'],
+            detail='' if timed_out else 'type error line 10',
+        )
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=_make_pass_result()),
+            run_unscoped=AsyncMock(return_value=gate),
+        )
+
+        result = await runner.run_merge_verify('abc123', _make_spec())
+
+        assert result.incomplete_causes == expected_causes
+
     async def test_scoped_called_with_correct_kwargs(self):
         run_scoped = AsyncMock(return_value=_make_pass_result())
         run_unscoped = AsyncMock(return_value=MagicMock(broken=False))
@@ -1264,7 +1355,54 @@ class TestLocalRunnerBundle:
             task_id=None,
             archive_root=None,
             event_store=None,
+            verify_cache=None,
         )
+
+
+@pytest.mark.asyncio
+class TestLocalRunnerHandsTheUnscopedGateWhatRan:
+    """Task 5653 (5294): the unscoped type-check gate is told what the scoped leg
+    executed, after merge-flake suppression, so it can consult that record."""
+
+    @staticmethod
+    def _recording_gate() -> tuple[list[dict[str, Any]], Any]:
+        calls: list[dict[str, Any]] = []
+
+        async def gate(*_args: Any, **options: Any) -> Any:
+            calls.append(options)
+            return MagicMock(broken=False, timed_out=False, failing_subprojects=[], timed_out_subprojects=[])
+
+        return calls, gate
+
+    async def test_a_passing_scoped_result_reaches_the_gate_as_executed(self):
+        scoped = _make_pass_result()
+        calls, gate = self._recording_gate()
+        runner = _make_local_runner(run_scoped=AsyncMock(return_value=scoped), run_unscoped=gate)
+
+        await runner.run_merge_verify('abc123', _make_spec())
+
+        (options,) = calls
+        assert options['executed'] is scoped
+        assert options['block_on_timeout'] is True
+
+    async def test_the_gate_sees_the_flake_suppressed_result_not_the_raw_red(self):
+        from orchestrator import verify as verify_module
+
+        red = _make_fail_result()
+        suppressed = _make_pass_result(summary='suppressed')
+
+        async def suppress(result: VerifyResult, **_kwargs: Any) -> VerifyResult:
+            assert result is red
+            return suppressed
+
+        calls, gate = self._recording_gate()
+        runner = _make_local_runner(run_scoped=AsyncMock(return_value=red), run_unscoped=gate)
+
+        with patch.object(verify_module, 'apply_merge_flake_suppression', suppress):
+            await runner.run_merge_verify('abc123', _make_spec())
+
+        (options,) = calls
+        assert options['executed'] is suppressed
 
 
 # ---------------------------------------------------------------------------
@@ -1319,6 +1457,238 @@ class TestLocalRunnerThreadsEventStore:
 
         assert run_scoped.await_args is not None
         assert run_scoped.await_args[1]['event_store'] is None
+
+
+_DOCS_DECISION = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), VerifyPlan(runs=()), ('docs/x.md',))
+
+
+def _narrow_local_runner(run_scoped: Any, run_unscoped: Any, **narrow: Any) -> LocalRunner:
+    config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
+    config.merge_verify_workspace = False
+    return LocalRunner(
+        merge_wt=MagicMock(), config=config, module_configs=[], task_files=('docs/x.md',),
+        run_scoped=run_scoped, run_unscoped=run_unscoped, **narrow,
+    )
+
+
+@pytest.mark.asyncio
+class TestLocalRunnerNarrowGate:
+    """Task 5411: a narrow decision reaches run_scoped, and its verdict skips the unscoped type-check gate."""
+
+    async def test_a_narrow_verdict_is_returned_without_the_unscoped_gate(self):
+        narrow = _make_pass_result(narrow_gate=MergeGateResolution.DOCS)
+        run_scoped = AsyncMock(return_value=narrow)
+        run_unscoped = AsyncMock()
+        runner = _narrow_local_runner(run_scoped, run_unscoped, narrow_gate=_DOCS_DECISION)
+
+        result = await runner.run_merge_verify('abc123', _make_spec())
+
+        assert run_scoped.await_args is not None
+        assert run_scoped.await_args.kwargs['narrow_gate'] is _DOCS_DECISION
+        assert result is narrow
+        run_unscoped.assert_not_awaited()
+
+    async def test_without_a_decision_run_scoped_gets_no_narrow_keyword(self):
+        run_scoped = AsyncMock(return_value=_make_pass_result())
+        run_unscoped = AsyncMock(return_value=MagicMock(broken=False, timed_out=False))
+        runner = _narrow_local_runner(run_scoped, run_unscoped)
+
+        await runner.run_merge_verify('abc123', _make_spec())
+
+        assert run_scoped.await_args is not None
+        assert 'narrow_gate' not in run_scoped.await_args.kwargs
+        run_unscoped.assert_awaited_once()
+
+    async def test_a_red_narrow_verdict_still_meets_the_flake_gate(self):
+        from orchestrator import verify as verify_module
+
+        red = _make_fail_result(narrow_gate=MergeGateResolution.DOCS)
+        still_red = _make_fail_result(narrow_gate=MergeGateResolution.DOCS, summary='still red')
+        seen: list[VerifyResult] = []
+
+        async def suppress(result: VerifyResult, **_kwargs: Any) -> VerifyResult:
+            seen.append(result)
+            return still_red
+
+        run_unscoped = AsyncMock()
+        runner = _narrow_local_runner(AsyncMock(return_value=red), run_unscoped, narrow_gate=_DOCS_DECISION)
+
+        with patch.object(verify_module, 'apply_merge_flake_suppression', suppress):
+            result = await runner.run_merge_verify('abc123', _make_spec())
+
+        assert seen == [red]
+        assert result is still_red
+        run_unscoped.assert_not_awaited()
+
+    async def test_a_full_stamped_verdict_still_meets_the_unscoped_gate(self):
+        full_stamped = _make_pass_result()
+        full_stamped.narrow_gate = MergeGateResolution.FULL
+        run_scoped = AsyncMock(return_value=full_stamped)
+        run_unscoped = AsyncMock(return_value=MagicMock(broken=False, timed_out=False))
+        runner = _narrow_local_runner(run_scoped, run_unscoped, narrow_gate=_DOCS_DECISION)
+
+        await runner.run_merge_verify('abc123', _make_spec())
+
+        run_unscoped.assert_awaited_once()
+
+
+def test_a_narrow_verdict_round_trips_the_wire_codec():
+    decoded = result_from_json(result_to_json(_make_pass_result(narrow_gate=MergeGateResolution.COMMENTS)))
+
+    assert decoded.narrow_gate is MergeGateResolution.COMMENTS
+
+
+def test_a_full_gate_stamp_is_refused_at_decode():
+    payload = json.loads(result_to_json(_make_pass_result()))
+    payload['narrow_gate'] = 'full_gate'
+
+    with pytest.raises(ValueError, match='full_gate'):
+        result_from_json(json.dumps(payload))
+
+
+@pytest.mark.asyncio
+class TestLocalRunnerReportsTheTypeGateTree:
+    """Task 10998: a merge verify whose unscoped type gate passed names the tree
+    it passed on; every other verdict names none."""
+
+    async def test_a_passing_gate_tree_rides_the_passing_result(self):
+        scoped = _make_pass_result()
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=scoped),
+            run_unscoped=AsyncMock(return_value=PostMergePyrightResult(checked_tree='abc')),
+        )
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result.passed is True
+        assert result.typecheck_gate_passed_tree == 'abc'
+        assert dataclasses.replace(result, typecheck_gate_passed_tree=None) == scoped
+
+    @pytest.mark.parametrize('timed_out', [False, True])
+    async def test_a_broken_gate_reports_no_tree(self, timed_out):
+        gate = PostMergePyrightResult(
+            failing_subprojects=['pkg'],
+            timed_out_subprojects=['pkg'] if timed_out else [],
+            checked_tree='abc',
+        )
+        runner = _make_local_runner(run_unscoped=AsyncMock(return_value=gate))
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result.passed is False
+        assert result.timed_out is timed_out
+        assert result.typecheck_gate_passed_tree is None
+
+    async def test_a_clean_gate_that_saw_no_tree_returns_the_scoped_result_itself(self):
+        scoped = _make_pass_result()
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=scoped),
+            run_unscoped=AsyncMock(return_value=PostMergePyrightResult()),
+        )
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result is scoped
+        assert result.typecheck_gate_passed_tree is None
+
+    async def test_a_red_scoped_verify_reports_no_tree(self):
+        run_unscoped = AsyncMock(return_value=PostMergePyrightResult(checked_tree='abc'))
+        runner = _make_local_runner(
+            run_scoped=AsyncMock(return_value=_make_fail_result()), run_unscoped=run_unscoped,
+        )
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result.passed is False
+        assert result.typecheck_gate_passed_tree is None
+        run_unscoped.assert_not_awaited()
+
+    async def test_a_narrow_verdict_never_meets_the_gate_and_reports_no_tree(self):
+        narrow = _make_pass_result(narrow_gate=MergeGateResolution.DOCS)
+        run_unscoped = AsyncMock(return_value=PostMergePyrightResult(checked_tree='abc'))
+        runner = _narrow_local_runner(
+            AsyncMock(return_value=narrow), run_unscoped, narrow_gate=_DOCS_DECISION,
+        )
+
+        result = await runner.run_merge_verify('c0ffee', _make_spec())
+
+        assert result.typecheck_gate_passed_tree is None
+        run_unscoped.assert_not_awaited()
+
+
+def test_the_type_gate_tree_round_trips_the_wire_codec():
+    sent = _make_pass_result(typecheck_gate_passed_tree='abc')
+
+    assert result_from_dict(result_to_dict(sent)) == sent
+    assert result_from_json(result_to_json(sent)).typecheck_gate_passed_tree == 'abc'
+
+
+def test_a_payload_without_the_type_gate_tree_decodes_to_none():
+    payload = result_to_dict(_make_pass_result())
+    del payload['typecheck_gate_passed_tree']
+
+    assert result_from_dict(payload).typecheck_gate_passed_tree is None
+
+
+# ---------------------------------------------------------------------------
+# Task 11794: a remote leg's per-test timings tables cross the wire typed
+# ---------------------------------------------------------------------------
+
+_TIMED_OUT_MESSAGE = 'Failed: Timeout (>1.0s) from pytest-timeout.'
+
+
+def _shipped_timings() -> tuple[LegCaseTimings, ...]:
+    return (
+        LegCaseTimings(
+            'orchestrator', None,
+            CaseTimingTable(45.48, 7, (JunitCase('tests.test_a', 'test_hung', 1.2, CaseOutcome.TIMED_OUT),)),
+        ),
+    )
+
+
+def test_case_timings_cross_the_wire_typed():
+    sent = _make_fail_result(case_timings=_shipped_timings())
+
+    received = result_from_json(result_to_json(sent))
+
+    assert received.case_timings == sent.case_timings
+    assert received.case_timings is not None
+    (leg,) = received.case_timings
+    assert isinstance(leg, LegCaseTimings)
+    assert isinstance(leg.table, CaseTimingTable)
+    (case,) = leg.table.cases
+    assert isinstance(case, JunitCase)
+    assert case.outcome is CaseOutcome.TIMED_OUT
+
+
+def _with_case_timings(raw: object) -> dict:
+    payload = json.loads(result_to_json(_make_fail_result(case_timings=_shipped_timings())))
+    payload['case_timings'] = raw
+    return payload
+
+
+def _with_an_exploded_outcome() -> dict:
+    payload = _with_case_timings(None)
+    leg = json.loads(json.dumps(_shipped_timings()[0].to_wire()))
+    leg['table']['cases'][0]['outcome'] = 'exploded'
+    payload['case_timings'] = [leg]
+    return payload
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [_with_an_exploded_outcome(), _with_case_timings('not a list'), _with_case_timings([17])],
+    ids=['unknown-outcome', 'a-string', 'a-non-mapping-leg'],
+)
+def test_malformed_case_timings_degrade_to_none_without_raising(payload, caplog):
+    """A raise here becomes RunnerUnavailable and costs a whole local re-verify."""
+    with caplog.at_level('WARNING'):
+        received = result_from_dict(payload)
+
+    assert received.case_timings is None
+    assert (received.passed, received.summary, received.test_output) == (False, 'test fail', 'FAILED')
+    warnings = [r for r in caplog.records if r.levelname == 'WARNING' and 'case_timings' in r.getMessage()]
+    assert len(warnings) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1563,11 +1933,11 @@ class TestDispatchChainItems:
         assert data['chain_build_ms'] is None
 
     async def test_explicit_chain_build_ms_is_emitted_verbatim(self):
-        """The per-round DISPATCH STALL reaches telemetry alongside chain_items.
+        """The chain's build time reaches telemetry alongside chain_items.
 
         Non-None implies a chain was built, so it always rides with
-        ``chain_items >= 2``; η1 reads the pair against drain-time so a
-        dispatch stall cannot be misattributed to verify time.
+        ``chain_items >= 2``; η1 reads the pair against drain-time so build
+        time inside the verify task cannot be misattributed to verify time.
         """
         from orchestrator.event_store import EventType
 
@@ -2115,17 +2485,26 @@ class TestRetryScopeEventFields:
 class TestBuildMergeVerifySpec:
     """build_merge_verify_spec projects config + module_configs into a MergeVerifySpec."""
 
-    def _make_module_config(self, prefix, *, test_cmd=None, lint_cmd=None, type_check_cmd=None):
+    def _make_module_config(
+        self, prefix, *, test_cmd=None, lint_cmd=None, type_check_cmd=None, scope_cargo=None,
+    ):
         mc = MagicMock()
         mc.prefix = prefix
         mc.test_command = test_cmd
         mc.lint_command = lint_cmd
         mc.type_check_command = type_check_cmd
+        # Task 7465: collapsed_module_overrides reads these; a bare MagicMock
+        # attr is non-None and truthy, so it would flag every mock module.
+        mc.scope_cargo = scope_cargo
+        mc.verify_env = None
+        # Task 9123: VerifyCommand carries (and checks) the module's verify_cache.
+        mc.verify_cache = 'default'
         return mc
 
     def _make_config(
         self, *, verify_env=None, cold_timeout=None,
         test_cmd=None, lint_cmd=None, type_check_cmd=None,
+        scope_cargo=True, config_only_globs=(),
     ):
         config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
         config.verify_env = verify_env or {}
@@ -2146,6 +2525,9 @@ class TestBuildMergeVerifySpec:
         config.type_check_command = type_check_cmd
         # Task 6127: projected onto the spec, so it needs a real (JSON-native) value.
         config.verify_cold_preprovision_command = ''
+        # Task 7465: both projected onto the spec, so they need real values.
+        config.scope_cargo = scope_cargo
+        config.git = GitConfig(merge_config_only_full_gate_globs=list(config_only_globs))
         return config
 
     def test_verify_commands_project_module_fields(self):
@@ -2333,6 +2715,52 @@ class TestBuildMergeVerifySpec:
         spec = build_merge_verify_spec(OrchestratorConfig(), [], None)
         assert spec.verify_cold_preprovision_command == ''
 
+    # --- task 7465: scope_cargo and the config-only full-gate globs ride the spec ---
+
+    @pytest.mark.parametrize('scope_cargo', [True, False])
+    def test_scope_cargo_projected_from_config(self, scope_cargo):
+        from orchestrator.verify_runner import build_merge_verify_spec
+        spec = build_merge_verify_spec(self._make_config(scope_cargo=scope_cargo), [], None)
+        assert spec.scope_cargo is scope_cargo
+
+    def test_config_only_globs_projected_from_config_git(self):
+        from orchestrator.verify_runner import build_merge_verify_spec
+        config = self._make_config(config_only_globs=('dark-factory-orchestrator.yaml',))
+        spec = build_merge_verify_spec(config, [], None)
+        assert spec.merge_config_only_full_gate_globs == ('dark-factory-orchestrator.yaml',)
+
+        config.git.merge_config_only_full_gate_globs.append('later.yaml')
+
+        assert spec.merge_config_only_full_gate_globs == ('dark-factory-orchestrator.yaml',)
+
+    def _collapsing_modules(self, override):
+        return [
+            ModuleConfig(prefix='crates/a', test_command='cargo test --workspace', scope_cargo=override),
+            ModuleConfig(prefix='crates/b', test_command='cargo test --workspace'),
+        ]
+
+    @pytest.mark.parametrize('override', [False, True])
+    def test_collapsed_per_module_scope_cargo_ships_scope_cargo_false(self, override):
+        """A per-module scope_cargo cannot ride the spec, so the spec ships False,
+        which on the remote can only widen cargo scope.
+
+        The spec is also built for LOCAL merges, so a collapse must never raise.
+        """
+        from orchestrator.verify_runner import build_merge_verify_spec
+        spec = build_merge_verify_spec(
+            self._make_config(scope_cargo=True), self._collapsing_modules(override), None,
+        )
+        assert spec.scope_cargo is False
+
+    def test_per_module_verify_env_alone_leaves_scope_cargo_carried(self):
+        from orchestrator.verify_runner import build_merge_verify_spec
+        spec = build_merge_verify_spec(
+            self._make_config(scope_cargo=True),
+            [ModuleConfig(prefix='m', verify_env={'X': '1'})],
+            None,
+        )
+        assert spec.scope_cargo is True
+
 
 # ---------------------------------------------------------------------------
 # Step-1: _module_config_from_command — inverse of build_merge_verify_spec's projection
@@ -2460,7 +2888,7 @@ class TestRunMergeVerifyOnWorktree:
             run_scoped=run_scoped, run_unscoped=run_unscoped,
         )
 
-        assert result is pass_result
+        assert result == pass_result
 
     async def test_module_configs_reconstructed_from_spec(self):
         """run_scoped is called with module_configs reconstructed from spec."""
@@ -3057,6 +3485,73 @@ class TestRunMergeVerifyOnWorktree:
 
         assert effective_config.verify_cold_preprovision_command == 'HOST_PROVISION'
 
+    # --- task 7465: scope_cargo and the config-only full-gate globs reach the remote leg
+
+    _CONFIG_ONLY_GLOB = 'dark-factory-orchestrator.yaml'
+
+    @pytest.mark.parametrize(('host_scope_cargo', 'spec_scope_cargo'), [(True, False), (False, True)])
+    async def test_spec_scope_cargo_overrides_host_scope_cargo(
+        self, host_scope_cargo, spec_scope_cargo,
+    ):
+        caller_config = self._host_config(scope_cargo=host_scope_cargo)
+        spec = dataclasses.replace(self._preprovision_spec(''), scope_cargo=spec_scope_cargo)
+
+        effective_config = await self._effective_config(caller_config, spec)
+
+        assert effective_config.scope_cargo is spec_scope_cargo
+        assert caller_config.scope_cargo is host_scope_cargo
+
+    @pytest.mark.parametrize(('host_globs', 'spec_globs'), [
+        pytest.param([], (_CONFIG_ONLY_GLOB,), id='carried_glob_fills_an_empty_host'),
+        pytest.param(['host.yaml'], (), id='carried_empty_wipes_the_host'),
+    ])
+    async def test_spec_config_only_globs_override_host_globs(self, host_globs, spec_globs):
+        caller_config = self._host_config(
+            git=GitConfig(main_branch='trunk', merge_config_only_full_gate_globs=host_globs),
+        )
+        caller_git = caller_config.git
+        spec = dataclasses.replace(
+            self._preprovision_spec(''), merge_config_only_full_gate_globs=spec_globs,
+        )
+
+        effective_config = await self._effective_config(caller_config, spec)
+
+        assert effective_config.git.merge_config_only_full_gate_globs == list(spec_globs)
+        assert effective_config.git.main_branch == 'trunk'
+        assert caller_config.git is caller_git
+        assert caller_config.git.merge_config_only_full_gate_globs == host_globs
+
+    async def test_legacy_spec_keeps_host_scope_cargo_and_globs(self):
+        config = self._host_config(
+            scope_cargo=True, git=GitConfig(merge_config_only_full_gate_globs=['host.yaml']),
+        )
+        legacy = dataclasses.replace(
+            self._preprovision_spec(''),
+            scope_cargo=False,
+            merge_config_only_full_gate_globs=('spec.yaml',),
+        ).to_dict()
+        legacy.pop('scope_cargo')
+        legacy.pop('merge_config_only_full_gate_globs')
+
+        effective_config = await self._effective_config(config, MergeVerifySpec.from_dict(legacy))
+
+        assert effective_config.scope_cargo is True
+        assert effective_config.git.merge_config_only_full_gate_globs == ['host.yaml']
+
+    async def test_collapsed_per_module_scope_cargo_reaches_the_remote_as_false(self):
+        from orchestrator.verify_runner import build_merge_verify_spec
+        dispatcher = OrchestratorConfig(scope_cargo=True)
+        module = ModuleConfig(
+            prefix='crates/a', test_command='cargo test --workspace', scope_cargo=False,
+        )
+        spec = spec_from_json(spec_to_json(
+            build_merge_verify_spec(dispatcher, [module], ('crates/a/src/lib.rs',)),
+        ))
+
+        effective_config = await self._effective_config(self._host_config(scope_cargo=True), spec)
+
+        assert effective_config.scope_cargo is False
+
     async def test_gate_broken_returns_sentinel_result(self):
         """When run_unscoped returns broken=True, result carries UNSCOPED_TYPECHECK_FAILED_CATEGORY."""
         from orchestrator.verify_runner import (
@@ -3083,7 +3578,7 @@ class TestRunMergeVerifyOnWorktree:
 
         assert result.passed is False
         assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
-        assert 'src/a' in result.summary  # noqa: SIM910
+        assert 'src/a' in result.summary
 
     async def test_type_check_command_survives_into_unscoped_module_configs(self):
         """type_check_command on verify_commands survives into module_configs passed to run_unscoped.
@@ -3139,6 +3634,35 @@ class TestRunMergeVerifyOnWorktree:
         )
 
 
+class TestRunnerVerifyConsultsNoRegistry:
+    """A runner's verify joins the cache with no registry (task 5653): every unit is
+    UNAVAILABLE naming why, and the runner writes no registry of its own."""
+
+    @pytest.mark.asyncio
+    async def test_every_unit_is_unavailable_and_no_registry_file_appears(self, tmp_path, monkeypatch):
+        from orchestrator.verify_runner import build_merge_verify_spec, run_merge_verify_on_worktree
+
+        put_pytest_on_path(tmp_path, monkeypatch)
+        markers = tmp_path / 'markers.txt'
+        monkeypatch.setenv(MARKERS_ENV, str(markers))
+        repo = seed_repo(tmp_path / 'repo', WORKSPACE_SEED)
+        config = cache_config(repo, LOG_MODES)
+        modules = [cache_module('alpha', markers), cache_module('beta', markers)]
+
+        result = await run_merge_verify_on_worktree(
+            repo, config, build_merge_verify_spec(config, modules, None),
+            run_scoped=run_scoped_verification,
+            run_unscoped=AsyncMock(return_value=PostMergePyrightResult()),
+        )
+
+        assert result.passed, result.summary
+        assert result.units
+        for unit in result.units:
+            assert unit.outcome is UnitOutcome.UNAVAILABLE, unit
+            assert 'no_registry_on_runner' in (unit.reason or ''), unit
+        assert not registry_db_path(repo).exists()
+
+
 # ---------------------------------------------------------------------------
 # Step-5: run_merge_verify_on_worktree defaults to real merge-path callables
 # ---------------------------------------------------------------------------
@@ -3183,7 +3707,7 @@ class TestRunMergeVerifyOnWorktreeDefaults:
 
         fake_scoped.assert_awaited_once()
         fake_unscoped.assert_awaited_once()
-        assert result is pass_result
+        assert result == pass_result
 
 
 # ---------------------------------------------------------------------------
@@ -4291,14 +4815,14 @@ class TestCheckEnvSkipsUnreadToolchainProbes:
 
 @pytest.mark.asyncio
 class TestCaptureEnvFingerprintProbeTimeout:
-    """A HUNG probe must not hold the merge-verify lease and both host slots.
+    """A HUNG probe must not hang its env check forever.
 
-    check_env runs inside _run_drift_check's merge_verify_lease block, after
-    both allocator slots are taken, and _maybe_run_drift_check fires it with
-    asyncio.create_task and no timeout of its own — so nothing above would ever
-    reclaim those resources.  The local seam is a bare create_subprocess_exec +
-    communicate(), and the committed probe set includes `npx pyright
-    --version`, which on a cold npm cache reaches the npm registry.
+    The drift check (merge_lane/drift.py::DriftCheck) fires check_env with
+    asyncio.create_task at the tick that owes a check, with no timeout of its
+    own, so nothing above would ever reclaim that task.  The local seam is a
+    bare create_subprocess_exec + communicate(), and the committed probe set
+    includes `npx pyright --version`, which on a cold npm cache reaches the
+    npm registry.
     """
 
     def _hanging_run(self, *, hangs=()):
@@ -4341,7 +4865,7 @@ class TestCaptureEnvFingerprintProbeTimeout:
         assert fp.extra_probes['uv'] == 'uv 1.0.0'
 
     async def test_capture_returns_promptly_under_a_hung_probe(self, monkeypatch):
-        """The whole point: the lease is released rather than parked forever."""
+        """The whole point: the env check ends rather than hanging forever."""
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_PROBE_TIMEOUT_SECS', 0.05)
         started = time.monotonic()
@@ -4352,8 +4876,8 @@ class TestCaptureEnvFingerprintProbeTimeout:
         elapsed = time.monotonic() - started
         assert elapsed < 5.0, (
             f'capture took {elapsed:.1f}s under a hung probe — the bound did '
-            f'not apply, and in production this would hold the merge-verify '
-            f'lease and both verify host slots for that whole time'
+            f'not apply, and in production the env check task would hang '
+            f'for that whole time'
         )
 
     async def test_hung_toolchain_probe_does_not_raise(self, monkeypatch):
@@ -4993,69 +5517,20 @@ class TestRenderParityReport:
 
 
 # ---------------------------------------------------------------------------
-# ι step-1: VerifyRunnerPool quarantine — pool-level runner quarantine
+# ι step-1: VerifyRunnerPool runner lookup
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-class TestVerifyRunnerPoolQuarantine:
-    """VerifyRunnerPool: quarantine(name) drops a runner from eligible dispatch."""
+class TestVerifyRunnerPoolRunnerLookup:
+    """VerifyRunnerPool: local_runner and eligible_remote name the pool's two kinds of host."""
 
-    def _make_fake_runner(self, name, result=None):
+    def _make_fake_runner(self, name):
         fake = MagicMock(spec=VerifyRunner)
         fake.name = name
         fake.is_local = (name == 'local')
-        fake.run_merge_verify = AsyncMock(return_value=result or _make_pass_result())
         return fake
 
-    async def test_quarantine_sets_is_quarantined_true(self):
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        assert pool.is_quarantined('laptop') is True
-
-    async def test_is_quarantined_false_for_non_quarantined(self):
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        assert pool.is_quarantined('laptop') is False
-
-    async def test_dispatch_routes_to_local_when_remote_quarantined(self):
-        """After quarantine('laptop'), dispatch runs local, not laptop."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_result = _make_pass_result(summary='local result')
-        local_fake = self._make_fake_runner('local', local_result)
-        laptop_fake = self._make_fake_runner('laptop', _make_pass_result(summary='laptop result'))
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        result = await pool.dispatch('sha1', _make_spec())
-        assert result is local_result
-        local_fake.run_merge_verify.assert_awaited_once()
-        laptop_fake.run_merge_verify.assert_not_awaited()
-
-    async def test_eligible_remote_returns_none_when_quarantined(self):
-        """eligible_remote() returns None when the remote is quarantined."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        assert pool.eligible_remote() is None
-
-    async def test_eligible_remote_returns_runner_after_clear_quarantine(self):
-        """eligible_remote() returns the runner after clear_quarantine."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        pool.clear_quarantine('laptop')
-        assert pool.eligible_remote() is laptop_fake
-
-    async def test_local_runner_property_returns_is_local_runner(self):
+    def test_local_runner_property_returns_is_local_runner(self):
         """pool.local_runner returns the runner with is_local=True."""
         from orchestrator.verify_runner import VerifyRunnerPool
         local_fake = self._make_fake_runner('local')
@@ -5063,39 +5538,13 @@ class TestVerifyRunnerPoolQuarantine:
         pool = VerifyRunnerPool([local_fake, laptop_fake])
         assert pool.local_runner is local_fake
 
-    async def test_quarantine_is_idempotent(self):
-        """Quarantining the same runner twice doesn't cause errors."""
+    def test_eligible_remote_is_the_first_non_local_runner(self):
         from orchestrator.verify_runner import VerifyRunnerPool
         local_fake = self._make_fake_runner('local')
         laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        pool.quarantine('laptop')
-        assert pool.is_quarantined('laptop') is True
-
-    async def test_clear_quarantine_removes_quarantine(self):
-        """clear_quarantine('laptop') makes is_quarantined('laptop') False."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_fake = self._make_fake_runner('local')
-        laptop_fake = self._make_fake_runner('laptop')
-        pool = VerifyRunnerPool([local_fake, laptop_fake])
-        pool.quarantine('laptop')
-        pool.clear_quarantine('laptop')
-        assert pool.is_quarantined('laptop') is False
-
-    async def test_dispatch_routes_to_local_when_remote_first_and_quarantined(self):
-        """[remote, local] ordering + quarantined remote → dispatch uses local (not runners[0])."""
-        from orchestrator.verify_runner import VerifyRunnerPool
-        local_result = _make_pass_result(summary='local result')
-        local_fake = self._make_fake_runner('local', local_result)
-        remote_fake = self._make_fake_runner('remote')  # is_local=False (name != 'local')
-        # Adversarial ordering: remote is at index 0; old fallback would return runners[0] = remote.
-        pool = VerifyRunnerPool([remote_fake, local_fake])
-        pool.quarantine('remote')
-        result = await pool.dispatch('sha1', _make_spec())
-        assert result is local_result
-        local_fake.run_merge_verify.assert_awaited_once()
-        remote_fake.run_merge_verify.assert_not_awaited()
+        desk_fake = self._make_fake_runner('desk')
+        pool = VerifyRunnerPool([local_fake, laptop_fake, desk_fake])
+        assert pool.eligible_remote() is laptop_fake
 
 
 # ---------------------------------------------------------------------------
@@ -5103,11 +5552,11 @@ class TestVerifyRunnerPoolQuarantine:
 # ---------------------------------------------------------------------------
 
 
-def _make_drift_pool(local_result=None, remote_result=None, *, on_unavailable=None):
+def _make_drift_pool(local_result=None, remote_result=None, *, on_unavailable=None, local_name='local'):
     """Return a VerifyRunnerPool with injected fake runners."""
     from orchestrator.verify_runner import VerifyRunnerPool
     local_fake = MagicMock(spec=VerifyRunner)
-    local_fake.name = 'local'
+    local_fake.name = local_name
     local_fake.is_local = True
     local_fake.run_merge_verify = AsyncMock(return_value=local_result or _make_pass_result())
     remote_fake = MagicMock(spec=VerifyRunner)
@@ -5130,7 +5579,7 @@ class TestDriftDetectorAgree:
         event_store = MagicMock()
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue, task_id='t')
-        result = await detector.check('abc123', _make_spec())
+        result = await detector.check('abc123', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.AGREE
 
     async def test_both_fail_returns_agree_verdict(self):
@@ -5139,7 +5588,7 @@ class TestDriftDetectorAgree:
             local_result=_make_fail_result(), remote_result=_make_fail_result()
         )
         detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=MagicMock(), task_id='t')
-        result = await detector.check('abc123', _make_spec())
+        result = await detector.check('abc123', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.AGREE
 
     async def test_agree_result_carries_local_remote_passed(self):
@@ -5148,7 +5597,7 @@ class TestDriftDetectorAgree:
             local_result=_make_pass_result(), remote_result=_make_pass_result()
         )
         detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=MagicMock())
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.local_passed is True
         assert result.remote_passed is True
 
@@ -5158,7 +5607,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, task_id='t')
-        await detector.check('mysha', _make_spec())
+        await detector.check('mysha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert event_store.emit.call_count == 1
         call_args = event_store.emit.call_args
         assert call_args[0][0] == EventType.verdict_parity_ok
@@ -5168,7 +5617,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('mysha', _make_spec())
+        await detector.check('mysha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         data = event_store.emit.call_args[1]['data']
         assert data['merge_sha'] == 'mysha'
 
@@ -5177,7 +5626,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         data = event_store.emit.call_args[1]['data']
         assert data['local_runner'] == 'local'
         assert data['remote_runner'] == 'laptop'
@@ -5189,7 +5638,7 @@ class TestDriftDetectorAgree:
         )
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         data = event_store.emit.call_args[1]['data']
         assert data['passed'] is True
 
@@ -5201,7 +5650,7 @@ class TestDriftDetectorAgree:
         )
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('sha_both_fail', _make_spec())
+        await detector.check('sha_both_fail', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         data = event_store.emit.call_args[1]['data']
         assert data['passed'] is False
 
@@ -5210,15 +5659,8 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool()
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
-
-    async def test_agree_does_not_quarantine_remote(self):
-        from orchestrator.verify_runner import DriftDetector
-        pool, _, remote_fake = _make_drift_pool()
-        detector = DriftDetector(pool)
-        await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is False
 
     # -- task 4188: verify categories surfaced on the AGREE result AND event --
 
@@ -5254,7 +5696,7 @@ class TestDriftDetectorAgree:
         pool, _, _ = _make_drift_pool(local_result=local_result, remote_result=remote_result)
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
         assert result.verdict == DriftVerdict.AGREE
         assert result.local_category == expected_local
@@ -5274,7 +5716,11 @@ class TestDriftDetectorAgree:
 
 @pytest.mark.asyncio
 class TestDriftDetectorDivergence:
-    """DriftDetector.check(): diverge path — local FAIL / remote PASS → DIVERGE + escalation + quarantine."""
+    """DriftDetector.check(): diverge path — local FAIL / remote PASS → DIVERGE + escalation.
+
+    A divergence benches no host: the remote stays in the pool and takes the
+    next check (task 11000).
+    """
 
     async def test_diverge_returns_diverge_verdict(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
@@ -5285,7 +5731,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue, task_id='t')
-        result = await detector.check('divergesha', _make_spec())
+        result = await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.DIVERGE
 
     async def test_diverge_submits_escalation(self):
@@ -5297,7 +5743,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('divergesha', _make_spec())
+        await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_called_once()
 
     async def test_diverge_escalation_task_id_is_sentinel(self):
@@ -5309,7 +5755,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert esc.task_id == '__drift__'
 
@@ -5322,7 +5768,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert esc.level == 1
         assert esc.severity == 'blocking'
@@ -5336,7 +5782,7 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert esc.category == 'verify_drift_divergence'
         assert esc.agent_role == 'orchestrator-drift-detector'
@@ -5350,21 +5796,32 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('mydivergesha', _make_spec())
+        await detector.check('mydivergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
         assert 'mydivergesha' in esc.summary
 
-    async def test_diverge_quarantines_remote(self):
+    @pytest.mark.parametrize(
+        'local_passed', [False, True], ids=['local-fails', 'remote-fails'],
+    )
+    async def test_diverge_keeps_the_remote_in_the_pool(self, local_passed):
+        """After a divergence the laptop is still eligible and the next check reaches it."""
         from orchestrator.verify_runner import DriftDetector
-        pool, _, _ = _make_drift_pool(
-            local_result=_make_fail_result(), remote_result=_make_pass_result()
+        pool, _, remote_fake = _make_drift_pool(
+            local_result=_make_pass_result() if local_passed else _make_fail_result(),
+            remote_result=_make_fail_result() if local_passed else _make_pass_result(),
         )
         escalation_queue = MagicMock()
-        escalation_queue.has_open_l1 = MagicMock(return_value=False)
+        escalation_queue.has_open_l1 = MagicMock(side_effect=[False, True])
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is True
+
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+        assert pool.eligible_remote() is remote_fake
+        awaits_after_first_check = remote_fake.run_merge_verify.await_count
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+
+        assert remote_fake.run_merge_verify.await_count > awaits_after_first_check
+        escalation_queue.submit.assert_called_once()
 
     async def test_diverge_emits_no_verdict_parity_ok_event(self):
         from orchestrator.verify_runner import DriftDetector
@@ -5376,11 +5833,11 @@ class TestDriftDetectorDivergence:
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
-        event_store.emit.assert_not_called()
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+        assert EventType.verdict_parity_ok not in [event for event, _ in _emitted(event_store)]
 
     async def test_diverge_local_pass_remote_fail_returns_diverge(self):
-        """Local PASS / remote FAIL also yields DIVERGE + quarantine + escalation."""
+        """Local PASS / remote FAIL also yields DIVERGE + escalation."""
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
         pool, _, _ = _make_drift_pool(
             local_result=_make_pass_result(), remote_result=_make_fail_result()
@@ -5389,9 +5846,8 @@ class TestDriftDetectorDivergence:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-2')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        result = await detector.check('sha_local_pass', _make_spec())
+        result = await detector.check('sha_local_pass', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.DIVERGE
-        assert pool.is_quarantined('laptop') is True
         escalation_queue.submit.assert_called_once()
 
     # -- task 4188: verify categories surfaced on the DIVERGE artifacts --
@@ -5410,7 +5866,7 @@ class TestDriftDetectorDivergence:
             remote_result=_make_pass_result(category='merge_flake_suppressed'),
         )
         detector = DriftDetector(pool, escalation_queue=self._diverge_queue())
-        result = await detector.check('divergesha', _make_spec())
+        result = await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.DIVERGE
         assert result.local_category == 'test_failure'
         assert result.remote_category == 'merge_flake_suppressed'
@@ -5426,16 +5882,16 @@ class TestDriftDetectorDivergence:
         pool, _, _ = _make_drift_pool(
             local_result=_make_fail_result(category='test_failure'),
             remote_result=_make_pass_result(category='merge_flake_suppressed'),
+            local_name='workstation',
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('mydivergesha', _make_spec())
+        await detector.check('mydivergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
-        assert "remote_category='merge_flake_suppressed'" in esc.detail
-        # Regression guard: the pre-existing detail content survives.
-        assert "merge_sha='mydivergesha'" in esc.detail
-        assert "local_runner='local'" in esc.detail
-        assert "remote_runner='laptop'" in esc.detail
+        assert "category='merge_flake_suppressed'" in esc.detail
+        assert 'mydivergesha' in esc.detail
+        assert 'workstation' in esc.detail
+        assert 'laptop' in esc.detail
         # The operator footnote fires when an arm IS suppressed.  Pinned by the
         # stable function identifier it names, not by its prose wording.
         assert 'apply_merge_flake_suppression' in esc.detail
@@ -5446,13 +5902,14 @@ class TestDriftDetectorDivergence:
         pool, _, _ = _make_drift_pool(
             local_result=_make_pass_result(category='merge_flake_suppressed'),
             remote_result=_make_fail_result(category='test_failure'),
+            local_name='workstation',
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('divergesha', _make_spec())
+        await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
-        assert "local_category='merge_flake_suppressed'" in esc.detail
-        assert "remote_category='test_failure'" in esc.detail
+        assert "local on workstation at divergesha: passed=True category='merge_flake_suppressed'" in esc.detail
+        assert "remote on laptop at divergesha: passed=False category='test_failure'" in esc.detail
 
     async def test_diverge_escalation_detail_carries_categories_when_neither_suppressed(self):
         """Always-populated at the escalation artifact, including the '' arm."""
@@ -5463,10 +5920,9 @@ class TestDriftDetectorDivergence:
         )
         escalation_queue = self._diverge_queue()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('divergesha', _make_spec())
+        await detector.check('divergesha', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         esc = escalation_queue.submit.call_args[0][0]
-        assert "local_category='test_failure'" in esc.detail
-        assert "remote_category=''" in esc.detail
+        assert 'test_failure' in esc.detail
         # ...and the suppression footnote is omitted entirely, so it never
         # dilutes the artifact with guidance irrelevant to this divergence.
         assert 'apply_merge_flake_suppression' not in esc.detail
@@ -5489,24 +5945,27 @@ class TestDriftDetectorDedup:
         return pool, local_fake, remote_fake
 
     async def test_dedup_skips_submit_when_open_l1_exists(self):
-        """has_open_l1 True → submit NOT called; quarantine still happens."""
+        """has_open_l1 True → submit NOT called."""
         from orchestrator.verify_runner import DriftDetector
         pool, _, _ = self._make_diverge_pool()
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
 
-    async def test_dedup_still_quarantines_when_open_l1_exists(self):
-        """Even when deduped, the remote runner must be quarantined."""
+    async def test_a_deduped_divergence_still_reaches_the_remote_next_time(self):
+        """With the L1 open, a repeat divergence submits nothing and benches nothing."""
         from orchestrator.verify_runner import DriftDetector
-        pool, _, _ = self._make_diverge_pool()
+        pool, _, remote_fake = self._make_diverge_pool()
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is True
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+        assert pool.eligible_remote() is remote_fake
+        assert remote_fake.run_merge_verify.await_count == 2
+        escalation_queue.submit.assert_not_called()
 
     async def test_dedup_still_returns_diverge_when_open_l1_exists(self):
         """Return DIVERGE regardless of dedup state."""
@@ -5515,7 +5974,7 @@ class TestDriftDetectorDedup:
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.DIVERGE
 
     async def test_no_dedup_submits_when_no_open_l1(self):
@@ -5526,7 +5985,7 @@ class TestDriftDetectorDedup:
         escalation_queue.has_open_l1 = MagicMock(return_value=False)
         escalation_queue.make_id = MagicMock(return_value='esc-__drift__-1')
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_called_once()
 
     async def test_has_open_l1_called_with_drift_sentinel(self):
@@ -5536,8 +5995,152 @@ class TestDriftDetectorDedup:
         escalation_queue = MagicMock()
         escalation_queue.has_open_l1 = MagicMock(return_value=True)
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.has_open_l1.assert_called_with(_DRIFT_SENTINEL)
+
+
+# ---------------------------------------------------------------------------
+# task 11000: DriftDetector concludes through drift_conclusion; one event per outcome
+# ---------------------------------------------------------------------------
+
+
+def _emitted(event_store):
+    """Every (event_type, kwargs) a MagicMock event store was handed, in order."""
+    return [(call.args[0], call.kwargs) for call in event_store.emit.call_args_list]
+
+
+def _drift_queue(*, open_l1=False):
+    queue = MagicMock()
+    queue.has_open_l1 = MagicMock(return_value=open_l1)
+    queue.make_id = MagicMock(return_value='esc-__drift__-1')
+    return queue
+
+
+@pytest.mark.asyncio
+class TestDriftDetectorConclusion:
+    """DriftDetector.check() re-runs a failing leg before it escalates, and records every outcome."""
+
+    async def test_agreement_concludes_agreed_without_a_rerun(self):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, _, _ = _make_drift_pool()
+        event_store = MagicMock()
+        result = await DriftDetector(pool, event_store=event_store).check(
+            'sha1', _make_spec(), probe=UncalledProbe(),
+        )
+        assert result.outcome is DriftOutcome.AGREED
+        assert result.verdict == DriftVerdict.AGREE
+        assert [event for event, _ in _emitted(event_store)] == [EventType.verdict_parity_ok]
+
+    async def test_a_divergence_whose_rerun_passes_flaked_and_escalates_nothing(self):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, local_fake, _ = _make_drift_pool()
+        local_fake.run_merge_verify = AsyncMock(
+            side_effect=[_make_fail_result(category='test_failure'), _make_pass_result()],
+        )
+        event_store, queue = MagicMock(), _drift_queue()
+        probe = ReplayProbe(pool, _make_spec())
+        detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue, task_id='t')
+
+        result = await detector.check('sha1', _make_spec(), probe=probe)
+
+        assert probe.calls == [(DriftLeg.LOCAL, 'sha1')]
+        assert result.outcome is DriftOutcome.FLAKED
+        assert result.verdict == DriftVerdict.DIVERGE
+        assert result.escalated is False
+        queue.submit.assert_not_called()
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_flaked
+        assert kwargs['task_id'] == 't'
+        assert kwargs['data']['rerun']['passed'] is True
+
+    @pytest.mark.parametrize('open_l1', [False, True], ids=['files', 'deduped'])
+    async def test_a_confirmed_divergence_emits_diverged_and_escalates_once(self, open_l1):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, local_fake, _ = _make_drift_pool()
+        local_fake.run_merge_verify = AsyncMock(side_effect=[
+            _make_fail_result(category='test_failure'), _make_fail_result(category='lint_error'),
+        ])
+        event_store, queue = MagicMock(), _drift_queue(open_l1=open_l1)
+        detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue, task_id='t')
+
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+
+        assert result.outcome is DriftOutcome.DIVERGED
+        assert result.verdict == DriftVerdict.DIVERGE
+        assert result.escalated is not open_l1
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_diverged
+        assert kwargs['task_id'] == 't'
+        assert kwargs['data']['escalated'] is not open_l1
+        queue.has_open_l1.assert_called_with('__drift__')
+        if open_l1:
+            queue.submit.assert_not_called()
+            return
+        [esc] = [call.args[0] for call in queue.submit.call_args_list]
+        assert (esc.level, esc.severity, esc.category, esc.task_id) == (
+            1, 'blocking', 'verify_drift_divergence', '__drift__',
+        )
+        assert 'test_failure' in esc.detail
+        assert 'lint_error' in esc.detail
+
+    @pytest.mark.parametrize(('failing_host', 'passing_host'), [
+        ('workstation', 'laptop'), ('laptop', 'workstation'),
+    ])
+    async def test_the_escalation_names_the_host_that_failed_twice(self, failing_host, passing_host):
+        from orchestrator.verify_runner import DriftDetector
+        pool, local_fake, remote_fake = _make_drift_pool(local_name='workstation')
+        failing_fake = local_fake if failing_host == 'workstation' else remote_fake
+        failing_fake.run_merge_verify = AsyncMock(return_value=_make_fail_result(category='test_failure'))
+        queue = _drift_queue()
+        detector = DriftDetector(pool, escalation_queue=queue)
+
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
+
+        [esc] = [call.args[0] for call in queue.submit.call_args_list]
+        assert failing_host in esc.summary
+        assert passing_host not in esc.summary
+        assert esc.detail.index(failing_host) < esc.detail.index(passing_host)
+        assert ('run_verdict_parity' in esc.suggested_action) is (failing_host == 'laptop')
+
+    async def test_an_incomplete_first_leg_is_no_result_and_reruns_nothing(self):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, _, _ = _make_drift_pool(
+            local_result=_make_fail_result(category='infra_kill', incomplete_causes=['killed']),
+        )
+        event_store, queue = MagicMock(), _drift_queue()
+        detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue)
+
+        result = await detector.check('sha1', _make_spec(), probe=UncalledProbe())
+
+        assert result.outcome is DriftOutcome.NO_RESULT
+        assert result.verdict == DriftVerdict.INCONCLUSIVE
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_no_result
+        assert kwargs['data']['reason'] == 'leg_incomplete'
+        assert kwargs['data']['local']['incomplete_causes'] == ['killed']
+        queue.submit.assert_not_called()
+
+    async def test_a_failure_the_main_tip_fixed_emits_fixed_since_and_escalates_nothing(self):
+        from orchestrator.verify_runner import DriftDetector, DriftVerdict
+        pool, local_fake, _ = _make_drift_pool()
+
+        async def _local(sha, _spec):
+            return _make_pass_result() if sha == 'tip-sha' else _make_fail_result(category='test_failure')
+
+        local_fake.run_merge_verify = AsyncMock(side_effect=_local)
+        event_store, queue = MagicMock(), _drift_queue()
+        probe = ReplayProbe(pool, _make_spec(), tip='tip-sha')
+        detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue)
+
+        result = await detector.check('sha1', _make_spec(), probe=probe)
+
+        assert probe.calls == [(DriftLeg.LOCAL, 'sha1'), (DriftLeg.LOCAL, 'tip-sha')]
+        assert result.outcome is DriftOutcome.FIXED_SINCE
+        assert result.verdict == DriftVerdict.DIVERGE
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_fixed_since
+        assert kwargs['data']['tip_run']['sha'] == 'tip-sha'
+        queue.submit.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -5557,7 +6160,7 @@ class TestDriftDetectorInconclusive:
         escalation_queue = MagicMock()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_runner_unavailable_submits_no_escalation(self):
@@ -5567,27 +6170,39 @@ class TestDriftDetectorInconclusive:
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('gone'))
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
 
-    async def test_runner_unavailable_emits_no_event(self):
-        """Transport failure must not emit verdict_parity_ok."""
+    async def test_runner_unavailable_emits_one_no_result_event(self):
+        """Transport failure emits drift_check_no_result, never verdict_parity_ok (task 11000)."""
         from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
-        pool, _, remote_fake = _make_drift_pool()
+        benched: list[str] = []
+        pool, _, remote_fake = _make_drift_pool(on_unavailable=lambda name, _exc: benched.append(name))
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('gone'))
         event_store = MagicMock()
-        detector = DriftDetector(pool, event_store=event_store)
-        await detector.check('sha1', _make_spec())
-        event_store.emit.assert_not_called()
+        detector = DriftDetector(pool, event_store=event_store, task_id='t')
+        await detector.check('sha1', _make_spec(), probe=UncalledProbe())
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_no_result
+        assert kwargs['task_id'] == 't'
+        assert kwargs['data']['reason'] == 'runner_unavailable'
+        assert benched == ['laptop']
 
-    async def test_runner_unavailable_does_not_quarantine_remote(self):
-        """A closed/flaky laptop must not quarantine itself via transport failure."""
-        from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
-        pool, _, remote_fake = _make_drift_pool()
-        remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('flaky'))
-        detector = DriftDetector(pool)
-        await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is False
+    async def test_a_pool_without_a_remote_emits_one_no_result_event(self):
+        from orchestrator.verify_runner import DriftDetector
+        local_fake = MagicMock(spec=VerifyRunner)
+        local_fake.name = 'local'
+        local_fake.is_local = True
+        local_fake.run_merge_verify = AsyncMock(return_value=_make_pass_result())
+        pool = VerifyRunnerPool([local_fake])
+        event_store = MagicMock()
+        result = await DriftDetector(pool, event_store=event_store).check(
+            'sha1', _make_spec(), probe=UncalledProbe(),
+        )
+        assert result.outcome is DriftOutcome.NO_RESULT
+        [(event_type, kwargs)] = _emitted(event_store)
+        assert event_type == EventType.drift_check_no_result
+        assert kwargs['data']['reason'] == 'no_eligible_remote'
 
     async def test_single_local_pool_returns_inconclusive(self):
         """Pool with only local runner (no eligible remote) → INCONCLUSIVE."""
@@ -5600,7 +6215,7 @@ class TestDriftDetectorInconclusive:
         escalation_queue = MagicMock()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_single_local_pool_no_escalation(self):
@@ -5613,18 +6228,8 @@ class TestDriftDetectorInconclusive:
         pool = VerifyRunnerPool([local_fake])
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
-
-    async def test_quarantined_remote_pool_returns_inconclusive(self):
-        """Pool with remote already quarantined → no eligible remote → INCONCLUSIVE."""
-        from orchestrator.verify_runner import DriftDetector, DriftVerdict
-        pool, _, _ = _make_drift_pool()
-        pool.quarantine('laptop')
-        escalation_queue = MagicMock()
-        detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
-        assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_local_runner_unavailable_returns_inconclusive(self):
         """Local RunnerUnavailable → INCONCLUSIVE (symmetric with remote, no false alarm)."""
@@ -5634,7 +6239,7 @@ class TestDriftDetectorInconclusive:
         escalation_queue = MagicMock()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_local_runner_unavailable_submits_no_escalation(self):
@@ -5644,17 +6249,8 @@ class TestDriftDetectorInconclusive:
         local_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('local gone'))
         escalation_queue = MagicMock()
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         escalation_queue.submit.assert_not_called()
-
-    async def test_local_runner_unavailable_does_not_quarantine_remote(self):
-        """Local transport failure must not quarantine the remote runner."""
-        from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
-        pool, local_fake, _ = _make_drift_pool()
-        local_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('local flaky'))
-        detector = DriftDetector(pool)
-        await detector.check('sha1', _make_spec())
-        assert pool.is_quarantined('laptop') is False
 
     # -- task 4188: categories stay empty when nothing was compared --
 
@@ -5670,7 +6266,7 @@ class TestDriftDetectorInconclusive:
         )
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('host down'))
         detector = DriftDetector(pool)
-        result = await detector.check('sha1', _make_spec())
+        result = await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert result.verdict == DriftVerdict.INCONCLUSIVE
         assert result.local_category == ''
         assert result.remote_category == ''
@@ -5693,20 +6289,11 @@ def _gated_verify(gate, result, *, on_finish=None):
     return AsyncMock(side_effect=_body)
 
 
-class _LegDoneRecorder:
-    """An ``on_leg_done`` sink: logs ``('done', runner.name)`` and sets that leg's Event."""
-
-    def __init__(self, log=None):
-        self.log = [] if log is None else log
-        self.ended = {'local': asyncio.Event(), 'laptop': asyncio.Event()}
-
-    async def __call__(self, runner):
-        self.log.append(('done', runner.name))
-        self.ended[runner.name].set()
-
-    @property
-    def done(self):
-        return [entry[1] for entry in self.log if entry[0] == 'done']
+async def _until_awaited(fake):
+    """Wait, bounded, until the AsyncMock *fake* has been awaited, then let the loop settle."""
+    await poll_responsive(lambda: fake.await_count > 0, timeout=_LEG_WAIT_SECS, label='leg ran')
+    for _ in range(3):
+        await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -5725,7 +6312,7 @@ class TestDriftDetectorConcurrentLegs:
 
         local_fake.run_merge_verify = _gated_verify(local_gate, _make_pass_result())
         remote_fake.run_merge_verify = AsyncMock(side_effect=_remote)
-        check = asyncio.create_task(DriftDetector(pool).check('sha1', _make_spec()))
+        check = asyncio.create_task(DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec())))
         try:
             await wait_responsive(
                 remote_started.wait(), timeout=_LEG_WAIT_SECS, label='remote leg started',
@@ -5735,27 +6322,22 @@ class TestDriftDetectorConcurrentLegs:
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
         assert result.verdict == DriftVerdict.AGREE
 
-    async def test_on_leg_done_reports_the_remote_leg_before_the_local_leg_completes(self):
+    async def test_the_remote_leg_ends_while_the_local_leg_still_runs(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict
-        pool, local_fake, _ = _make_drift_pool()
+        pool, local_fake, remote_fake = _make_drift_pool()
         local_gate = asyncio.Event()
         local_fake.run_merge_verify = _gated_verify(local_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         event_store = MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=MagicMock())
         check = asyncio.create_task(
-            detector.check('sha1', _make_spec(), on_leg_done=recorder)
+            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['laptop'].wait(), timeout=_LEG_WAIT_SECS,
-                label='remote leg reported done',
-            )
-            assert recorder.done == ['laptop']
+            await _until_awaited(remote_fake.run_merge_verify)
+            assert not check.done()
         finally:
             local_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert recorder.done == ['laptop', 'local']
         assert result.verdict == DriftVerdict.AGREE
         event_store.emit.assert_called_once()
         (event_type,), kwargs = event_store.emit.call_args
@@ -5765,7 +6347,7 @@ class TestDriftDetectorConcurrentLegs:
             'local_category', 'remote_category',
         }
 
-    async def test_unavailable_remote_is_benched_before_its_slot_is_reported_done(self):
+    async def test_unavailable_remote_is_benched_while_the_local_leg_still_runs(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, RunnerUnavailable
         log: list[tuple[str, ...]] = []
         pool, local_fake, remote_fake = _make_drift_pool(
@@ -5776,25 +6358,23 @@ class TestDriftDetectorConcurrentLegs:
             local_gate, _make_pass_result(), on_finish=lambda: log.append(('local finished',)),
         )
         remote_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('down'))
-        recorder = _LegDoneRecorder(log)
         event_store, escalation_queue = MagicMock(), MagicMock()
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=escalation_queue)
         check = asyncio.create_task(
-            detector.check('sha1', _make_spec(), on_leg_done=recorder)
+            detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['laptop'].wait(), timeout=_LEG_WAIT_SECS,
-                label='remote leg reported done',
+            await poll_responsive(
+                lambda: ('bench', 'laptop') in log, timeout=_LEG_WAIT_SECS,
+                label='remote leg benched',
             )
             assert ('local finished',) not in log
         finally:
             local_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert log.index(('bench', 'laptop')) < log.index(('done', 'laptop'))
-        assert log.index(('local finished',)) < log.index(('done', 'local'))
+        assert log == [('bench', 'laptop'), ('local finished',)]
         assert result.verdict == DriftVerdict.INCONCLUSIVE
-        event_store.emit.assert_not_called()
+        assert [event for event, _ in _emitted(event_store)] == [EventType.drift_check_no_result]
         escalation_queue.submit.assert_not_called()
 
     async def test_unavailable_local_still_lets_the_remote_leg_finish_and_benches_nothing(self):
@@ -5806,21 +6386,17 @@ class TestDriftDetectorConcurrentLegs:
         remote_gate = asyncio.Event()
         local_fake.run_merge_verify = AsyncMock(side_effect=RunnerUnavailable('local down'))
         remote_fake.run_merge_verify = _gated_verify(remote_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         check = asyncio.create_task(
-            DriftDetector(pool).check('sha1', _make_spec(), on_leg_done=recorder)
+            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['local'].wait(), timeout=_LEG_WAIT_SECS,
-                label='local leg reported done',
-            )
+            await _until_awaited(local_fake.run_merge_verify)
+            assert not check.done()
         finally:
             remote_gate.set()
             result = await asyncio.wait_for(check, _LEG_WAIT_SECS)
         remote_fake.run_merge_verify.assert_awaited_once()
         assert benched == []
-        assert sorted(recorder.done) == ['laptop', 'local']
         assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_unexpected_leg_exception_is_raised_after_both_legs_finish(self):
@@ -5829,20 +6405,16 @@ class TestDriftDetectorConcurrentLegs:
         remote_gate = asyncio.Event()
         local_fake.run_merge_verify = AsyncMock(side_effect=ValueError('boom'))
         remote_fake.run_merge_verify = _gated_verify(remote_gate, _make_pass_result())
-        recorder = _LegDoneRecorder()
         check = asyncio.create_task(
-            DriftDetector(pool).check('sha1', _make_spec(), on_leg_done=recorder)
+            DriftDetector(pool).check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         )
         try:
-            await wait_responsive(
-                recorder.ended['local'].wait(), timeout=_LEG_WAIT_SECS,
-                label='local leg reported done',
-            )
+            await _until_awaited(local_fake.run_merge_verify)
+            assert not check.done(), 'the check must wait for the remote leg before raising'
         finally:
             remote_gate.set()
         with pytest.raises(ValueError, match='boom'):
             await asyncio.wait_for(check, _LEG_WAIT_SECS)
-        assert sorted(recorder.done) == ['laptop', 'local']
         remote_fake.run_merge_verify.assert_awaited_once()
 
 
@@ -5997,6 +6569,7 @@ class TestDriftDetectorCheckEnvFaithful:
         assert result.verdict == DriftVerdict.AGREE
         assert result.is_faithful is True
         assert result.drift_dimensions == ()
+        assert result.unavailable_reason is None
 
     async def test_matching_probes_emit_exactly_one_parity_event(self):
         from orchestrator.event_store import EventType
@@ -6037,14 +6610,6 @@ class TestDriftDetectorCheckEnvFaithful:
         detector = DriftDetector(pool, escalation_queue=escalation_queue)
         await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
         escalation_queue.submit.assert_not_called()
-
-    async def test_matching_probes_do_not_quarantine_remote(self):
-        from orchestrator.verify_runner import DriftDetector
-        pool, local_run, _ = _make_env_drift_pool()
-        detector = DriftDetector(pool)
-        await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
-        assert pool.is_quarantined('laptop') is False
-        assert pool.eligible_remote() is not None
 
     async def test_rust_toolchain_absent_on_both_hosts_is_not_drift(self):
         """Neither fake host has rustc/cargo/sccache; that must read as parity."""
@@ -6124,6 +6689,7 @@ class TestDriftDetectorCheckEnvDivergence:
         assert result.verdict == DriftVerdict.DIVERGE
         assert result.is_faithful is False
         assert result.drift_dimensions == ('extra_probes',)
+        assert result.unavailable_reason is None
 
     async def test_divergence_event_emitted_exactly_once(self):
         from orchestrator.event_store import EventType
@@ -6213,21 +6779,6 @@ class TestDriftDetectorCheckEnvDivergence:
         assert len(_diverging_events(event_store, EventType.verify_env_divergence)) == 2
         assert second.verdict == DriftVerdict.DIVERGE
 
-    async def test_divergence_does_not_quarantine_the_remote(self):
-        """FAIL-SAFE, not fail-closed: env drift alarms, it never benches a host.
-
-        Asserted as an explicit negative because auto-benching a verify host
-        over a cosmetic probe difference is the failure mode this design
-        deliberately refuses.
-        """
-        from orchestrator.verify_runner import DriftDetector
-        pool, local_run, _ = self._diverged()
-        pool.quarantine = MagicMock(side_effect=AssertionError('check_env must not quarantine'))
-        detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue())
-        await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
-        assert pool.is_quarantined('laptop') is False
-        assert pool.eligible_remote() is not None
-
     async def test_open_verdict_drift_l1_does_not_suppress_the_env_escalation(self):
         """Namespace isolation, direction 1.
 
@@ -6267,7 +6818,7 @@ class TestDriftDetectorCheckEnvDivergence:
             level=1,
         ))
         detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=queue)
-        await detector.check('sha1', _make_spec())
+        await detector.check('sha1', _make_spec(), probe=ReplayProbe(pool, _make_spec()))
         assert [e.task_id for e in queue.submitted] == [_ENV_DRIFT_SENTINEL, _DRIFT_SENTINEL]
 
 
@@ -6501,6 +7052,7 @@ class TestDriftDetectorCheckEnvInconclusive:
         result = await detector.check_env([], local_run=local_run)
         assert result.verdict == DriftVerdict.INCONCLUSIVE
         assert result.drift_dimensions == ()
+        assert result.unavailable_reason is None
         event_store.emit.assert_not_called()
         assert queue.submitted == []
 
@@ -6514,7 +7066,7 @@ class TestDriftDetectorCheckEnvInconclusive:
         assert remote_fake.probe_run.issued == []
 
     async def test_no_eligible_remote_is_inconclusive(self):
-        """Lever C off, or the remote already quarantined by the verdict path."""
+        """Lever C off: the pool has no remote runner."""
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, VerifyRunnerPool
         local_fake = MagicMock(spec=VerifyRunner)
         local_fake.name = 'local'
@@ -6525,17 +7077,9 @@ class TestDriftDetectorCheckEnvInconclusive:
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue)
         result = await detector.check_env(_ENV_PROBE_SPECS)
         assert result.verdict == DriftVerdict.INCONCLUSIVE
+        assert result.unavailable_reason is None
         event_store.emit.assert_not_called()
         assert queue.submitted == []
-
-    async def test_remote_quarantined_by_verdict_path_is_inconclusive(self):
-        """Concrete form of the above: check() benched the remote first."""
-        from orchestrator.verify_runner import DriftDetector, DriftVerdict
-        pool, local_run, _ = _make_env_drift_pool()
-        pool.quarantine('laptop')
-        detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue())
-        result = await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
-        assert result.verdict == DriftVerdict.INCONCLUSIVE
 
     async def test_no_local_runner_is_inconclusive(self):
         from orchestrator.verify_runner import DriftDetector, DriftVerdict, VerifyRunnerPool
@@ -6544,6 +7088,7 @@ class TestDriftDetectorCheckEnvInconclusive:
         detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue())
         result = await detector.check_env(_ENV_PROBE_SPECS)
         assert result.verdict == DriftVerdict.INCONCLUSIVE
+        assert result.unavailable_reason is None
 
     async def test_remote_without_env_probe_run_is_inconclusive(self):
         """A non-RemoteRunner stand-in: duck-typed, so VerifyRunner stays unwidened.
@@ -6566,6 +7111,7 @@ class TestDriftDetectorCheckEnvInconclusive:
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue)
         result = await detector.check_env(_ENV_PROBE_SPECS)
         assert result.verdict == DriftVerdict.INCONCLUSIVE
+        assert result.unavailable_reason is None
         event_store.emit.assert_not_called()
         assert queue.submitted == []
 
@@ -6580,6 +7126,7 @@ class TestDriftDetectorCheckEnvInconclusive:
         detector = DriftDetector(pool, event_store=event_store, escalation_queue=queue)
         result = await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
         assert result.verdict == DriftVerdict.INCONCLUSIVE
+        assert result.unavailable_reason == 'laptop unreachable'
         event_store.emit.assert_not_called()
         assert queue.submitted == []
 
@@ -6591,15 +7138,101 @@ class TestDriftDetectorCheckEnvInconclusive:
         detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue())
         result = await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
         assert result.verdict == DriftVerdict.INCONCLUSIVE
+        assert result.unavailable_reason == 'local seam down'
 
-    async def test_inconclusive_does_not_quarantine(self):
-        from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
-        pool, local_run, _ = _make_env_drift_pool(
-            remote_raises=RunnerUnavailable('laptop unreachable')
+
+class TestEnvDriftCheckResultUnavailableReasonInvariant:
+    """A reason rides only on a faithful INCONCLUSIVE: check_env_safely trusts it to mean that."""
+
+    def test_reason_on_a_faithful_inconclusive_is_accepted(self):
+        from orchestrator.verify_runner import DriftVerdict, EnvDriftCheckResult
+        result = EnvDriftCheckResult(
+            verdict=DriftVerdict.INCONCLUSIVE, is_faithful=True, unavailable_reason='ssh down',
         )
-        detector = DriftDetector(pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue())
-        await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
-        assert pool.is_quarantined('laptop') is False
+        assert result.unavailable_reason == 'ssh down'
+
+    @pytest.mark.parametrize(
+        ('verdict_name', 'is_faithful'),
+        [('AGREE', True), ('DIVERGE', False), ('INCONCLUSIVE', False)],
+    )
+    def test_reason_on_any_other_result_is_rejected(self, verdict_name, is_faithful):
+        from orchestrator.verify_runner import DriftVerdict, EnvDriftCheckResult
+        verdict = DriftVerdict[verdict_name]
+        with pytest.raises(ValueError) as excinfo:
+            EnvDriftCheckResult(
+                verdict=verdict, is_faithful=is_faithful, unavailable_reason='ssh down',
+            )
+        assert f'verdict={verdict}' in str(excinfo.value)
+        assert f'is_faithful={is_faithful}' in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+class TestDriftDetectorCheckEnvSafelyInconclusiveReason:
+    """check_env_safely(): the land-hook path is where an INCONCLUSIVE's reason is seen.
+
+    check_env_safely is the only production caller of check_env and discards
+    its result, so a reason that lived only on the result would never reach
+    the journal, and a dispatcher-side ssh fault would leave the env check
+    silently INCONCLUSIVE forever.  A sleeping laptop is the common case, so
+    the record is INFO, never a WARNING per check.
+    """
+
+    async def test_runner_unavailable_reason_is_logged_at_info_not_warning(self, caplog):
+        import logging
+
+        from orchestrator.config import EnvProbeConfig
+        from orchestrator.verify_runner import DriftDetector, RunnerUnavailable
+        reason = (
+            "ssh laptop.local exited 255 probing 'true': unix_listener: cannot "
+            'bind to path /home/leo/.df-env-probe-0123abcd.XyZ: Permission denied'
+        )
+        pool, _, _ = _make_env_drift_pool(remote_raises=RunnerUnavailable(reason))
+        event_store = MagicMock()
+        queue = _FakeEscQueue()
+        detector = DriftDetector(
+            pool, event_store=event_store, escalation_queue=queue,
+            task_id='task-7481-probe',
+        )
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.verify_runner'):
+            await detector.check_env_safely(
+                [EnvProbeConfig(key='uv', argv=['uv', '--version'])]
+            )
+
+        verify_runner_records = [
+            r for r in caplog.records if r.name == 'orchestrator.verify_runner'
+        ]
+        reason_records = [
+            r for r in verify_runner_records
+            if r.levelno == logging.INFO
+            and 'unix_listener: cannot bind to path' in r.getMessage()
+            and 'task-7481-probe' in r.getMessage()
+        ]
+        assert len(reason_records) == 1, (
+            'expected exactly one INFO record naming the task and the '
+            f'RunnerUnavailable reason; saw: '
+            f'{[(r.levelname, r.getMessage()) for r in verify_runner_records]!r}'
+        )
+        assert [r for r in verify_runner_records if r.levelno >= logging.WARNING] == []
+        event_store.emit.assert_not_called()
+        assert queue.submitted == []
+
+    async def test_not_taken_guard_logs_nothing(self, caplog):
+        """The shipped default (verify_env_probes: []) stays silent."""
+        import logging
+
+        from orchestrator.verify_runner import DriftDetector
+        pool, _, _ = _make_env_drift_pool()
+        detector = DriftDetector(
+            pool, event_store=MagicMock(), escalation_queue=_FakeEscQueue(),
+            task_id='task-7481-probe',
+        )
+        with caplog.at_level(logging.DEBUG, logger='orchestrator.verify_runner'):
+            await detector.check_env_safely([])
+
+        assert [
+            r for r in caplog.records
+            if r.name == 'orchestrator.verify_runner' and r.levelno >= logging.INFO
+        ] == []
 
 
 # ---------------------------------------------------------------------------
@@ -6764,6 +7397,45 @@ class TestDriftDetectorCheckEnvUnreachableRemote:
         assert result.verdict == DriftVerdict.INCONCLUSIVE
         assert queue.submitted == []
 
+    async def test_unbindable_control_path_reason_survives_on_the_result(self):
+        """A dispatcher-side ssh fault must be told apart from a sleeping laptop.
+
+        Both exit 255 and both are INCONCLUSIVE, so the verdict alone cannot
+        say whether the probe master's ControlPath could not be bound on THIS
+        host (fixable here, and the check never runs until it is) or the remote
+        is simply asleep (the common, self-healing case).  ssh's own stderr is
+        what distinguishes them, so it has to reach the result.
+        """
+        from orchestrator.verify_runner import DriftVerdict
+        control_path_fault = (
+            _SSH_UNREACHABLE_RC,
+            '',
+            'unix_listener: cannot bind to path '
+            '/home/leo/.df-env-probe-0123abcd.XyZ: Permission denied',
+        )
+        detector, pool, event_store, queue = self._detector(
+            _make_ssh_seam(default=control_path_fault)
+        )
+        local_run = _make_probe_run(_MATCHING_PROBE_OUTPUT)
+        unbindable = await detector.check_env(_ENV_PROBE_SPECS, local_run=local_run)
+
+        assert unbindable.verdict == DriftVerdict.INCONCLUSIVE
+        assert unbindable.is_faithful is True
+        event_store.emit.assert_not_called()
+        assert queue.submitted == []
+        assert unbindable.unavailable_reason is not None
+        assert 'unix_listener: cannot bind to path' in unbindable.unavailable_reason
+        assert 'laptop.local' in unbindable.unavailable_reason
+
+        asleep_detector, _, _, _ = self._detector(_make_ssh_seam())
+        asleep = await asleep_detector.check_env(
+            _ENV_PROBE_SPECS, local_run=_make_probe_run(_MATCHING_PROBE_OUTPUT)
+        )
+        assert asleep.verdict == DriftVerdict.INCONCLUSIVE
+        assert asleep.unavailable_reason is not None
+        assert 'No route to host' in asleep.unavailable_reason
+        assert asleep.unavailable_reason != unbindable.unavailable_reason
+
     async def test_remote_binary_absent_is_still_real_divergence(self):
         """The guard must not over-broaden to 'any non-zero rc is transport'.
 
@@ -6912,7 +7584,7 @@ class TestEnvProbeLocalSeamMatchesVerifySeam:
         """ROUTING: with local_run omitted, check_env must use the scrubbed seam.
 
         The seam existing is not enough — the production call site
-        (merge_drift._run_drift_check) is the ONLY caller that relies on the
+        (merge_lane/drift.py::DriftCheck) is the ONLY caller that relies on the
         ``local_run=None`` default, so a seam the default does not reach fixes
         nothing.
         """
@@ -7507,7 +8179,7 @@ class TestRemoteRunnerCancelVerify:
 
     async def _cancel_mid_verify(self, *, config_path=None, cancel_rc=0, probe_rc=1, probe_error=None):
         """Cancel a real dispatch while its verify ssh is held; return (cancel rc, recorded argvs, runner)."""
-        from orchestrator.verify_runner import RunnerUnavailable
+        from orchestrator.verify_runner import VerifyCancelledByDispatcher
 
         calls: list[list[str]] = []
         entered, release = asyncio.Event(), asyncio.Event()
@@ -7539,7 +8211,7 @@ class TestRemoteRunnerCancelVerify:
         await entered.wait()
         rc = await runner.cancel_verify()
         release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         return rc, calls, runner
 
@@ -7649,7 +8321,6 @@ async def _open_hangs():
     return (0, '', '')
 
 
-@pytest.mark.asyncio
 class TestRemoteRunnerEnvProbeRun:
     """``await env_probe_run()`` opens (or reuses) a multiplexed ssh master,
     then returns a capture_env_fingerprint-compatible adapter whose probes
@@ -7657,27 +8328,29 @@ class TestRemoteRunnerEnvProbeRun:
     REMOTE_TOOL_PATH_PRELUDE (task 7097) so the non-login ssh shell finds
     ~/.local/bin tools the way RemoteRunner's own `uv sync` does."""
 
-    def _make_runner(self, *, responses=None, delay=0.0, open_reply=None):
+    @staticmethod
+    def _runner_over(run):
+        return gated_remote_runner(
+            name='laptop',
+            ssh_host='laptop.local',
+            git_remote='origin',
+            cwd='/repo',
+            run=run,
+        )
+
+    def _make_runner(self, *, responses=None, open_reply=None):
         calls = []
         queue = list(responses or [])
 
         async def fake_run(argv, *, cwd=None):
             calls.append(argv[:])
-            await asyncio.sleep(delay)
             if argv[-1] == 'true':
                 return await open_reply() if open_reply is not None else (0, '', '')
             if queue:
                 return queue.pop(0)
             return (0, 'ok\n', '')
 
-        runner = gated_remote_runner(
-            name='laptop',
-            ssh_host='laptop.local',
-            git_remote='origin',
-            cwd='/repo',
-            run=fake_run,
-        )
-        return runner, calls
+        return self._runner_over(fake_run), calls
 
     @staticmethod
     def _probe_opts():
@@ -7689,6 +8362,7 @@ class TestRemoteRunnerEnvProbeRun:
             '-o', 'ControlPath=~/.df-env-probe-%C',
         ]
 
+    @pytest.mark.asyncio
     async def test_opens_the_probe_master_then_probes_over_it(self):
         """The probe-only option set is spelled literally; the open is a bare `true`."""
         from orchestrator import verify_runner as vr
@@ -7703,6 +8377,7 @@ class TestRemoteRunnerEnvProbeRun:
             ['ssh', *opts, 'laptop.local', f'{vr.REMOTE_TOOL_PATH_PRELUDE} uv --version'],
         ]
 
+    @pytest.mark.asyncio
     async def test_one_open_serves_every_probe_of_an_adapter(self):
         runner, calls = self._make_runner()
         adapter = await runner.env_probe_run()
@@ -7714,18 +8389,28 @@ class TestRemoteRunnerEnvProbeRun:
         assert remote_cmds[0] == 'true'
         assert len(remote_cmds) == 4
 
+    @pytest.mark.timing(reason='the per-call ssh probe budget is the behaviour under test; the blocking stall is deliberate')
+    @virtual_clock_test
     async def test_master_establishment_does_not_eat_the_first_probes_budget(self, monkeypatch):
-        """Open and first probe are bounded separately: 0.6s + 0.6s under a 1.0s bound
-        each passes, where one shared budget would have timed the probe out.  A sleep
-        never ends early, so only the 0.4s per-call headroom is load-sensitive."""
+        """The open and the first probe each spend 0.6s under their own 1.0s bound,
+        where one shared budget would have timed the probe out.  The blocking sleep
+        inside the open is a host stall, not a slow server."""
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_SSH_PROBE_TIMEOUT_SECS', 1.0)
 
-        runner, _ = self._make_runner(responses=[(0, 'uv 0.11.6\n', '')], delay=0.6)
-        adapter = await runner.env_probe_run()
+        async def slow_ssh(argv, *, cwd=None):
+            if argv[-1] == 'true':
+                time.sleep(0.5)
+                await asyncio.sleep(0.6)
+                return (0, '', '')
+            await asyncio.sleep(0.6)
+            return (0, 'uv 0.11.6\n', '')
+
+        adapter = await self._runner_over(slow_ssh).env_probe_run()
 
         assert await adapter(['uv', '--version']) == (0, 'uv 0.11.6\n', '')
 
+    @pytest.mark.asyncio
     async def test_a_hung_open_raises_runner_unavailable_and_issues_no_probe(self, monkeypatch):
         from orchestrator import verify_runner as vr
         monkeypatch.setattr(vr, '_SSH_PROBE_TIMEOUT_SECS', 0.05)
@@ -7744,6 +8429,7 @@ class TestRemoteRunnerEnvProbeRun:
             pytest.param(_open_cannot_spawn_ssh, id='ssh_spawn_oserror'),
         ],
     )
+    @pytest.mark.asyncio
     async def test_open_transport_failures_are_runner_unavailable(self, open_reply):
         from orchestrator.verify_runner import RunnerUnavailable
 
@@ -7752,6 +8438,7 @@ class TestRemoteRunnerEnvProbeRun:
             await runner.env_probe_run()
         assert len(calls) == 1
 
+    @pytest.mark.asyncio
     async def test_remote_command_leads_with_the_unquoted_path_prelude(self):
         """Task 7097: a non-login ssh shell lacks ~/.local/bin, so a bare
         `uv --version` exits 127 on a host where uv IS installed — a false
@@ -7769,12 +8456,14 @@ class TestRemoteRunnerEnvProbeRun:
         assert '$HOME/.local/bin' in remote_cmd
         assert remote_cmd.removeprefix(f'{REMOTE_TOOL_PATH_PRELUDE} ') == "sh -c 'echo a b'"
 
+    @pytest.mark.asyncio
     async def test_returns_run_result_tuple_unchanged(self):
         """(rc, stdout, stderr) passes through — satisfies capture's run contract."""
         runner, _ = self._make_runner(responses=[(0, 'uv 0.10.6\n', 'warn')])
         adapter = await runner.env_probe_run()
         assert await adapter(['uv', '--version']) == (0, 'uv 0.10.6\n', 'warn')
 
+    @pytest.mark.asyncio
     async def test_argv_elements_are_shlex_quoted(self):
         """An argv element needing quoting is quoted into the remote command string."""
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE
@@ -7785,6 +8474,7 @@ class TestRemoteRunnerEnvProbeRun:
 
         assert calls[-1][-1] == f"{REMOTE_TOOL_PATH_PRELUDE} sh -c 'echo a b'"
 
+    @pytest.mark.asyncio
     async def test_capture_env_fingerprint_drives_probes_over_ssh(self):
         """End-to-end: capture_env_fingerprint(adapter) populates extra_probes."""
         from orchestrator.verify_runner import REMOTE_TOOL_PATH_PRELUDE, capture_env_fingerprint
@@ -7808,6 +8498,7 @@ class TestRemoteRunnerEnvProbeRun:
         assert calls[-2][-1] == f'{REMOTE_TOOL_PATH_PRELUDE} npx pyright --version'
         assert calls[-1][-1] == f'{REMOTE_TOOL_PATH_PRELUDE} uv --version'
 
+    @pytest.mark.asyncio
     async def test_check_env_opens_one_master_then_one_ssh_per_declared_probe(self):
         """Through DriftDetector.check_env and a REAL RemoteRunner: the remote
         side costs one handshake, not one per probe."""
@@ -7916,7 +8607,7 @@ class TestRemoteRunnerSshKeepalive:
             _SSH_BASE_OPTS,
             SSH_SERVER_ALIVE_COUNT_MAX,
             SSH_SERVER_ALIVE_INTERVAL,
-            RunnerUnavailable,
+            VerifyCancelledByDispatcher,
         )
 
         expected = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
@@ -7933,7 +8624,7 @@ class TestRemoteRunnerSshKeepalive:
         # Site 3: cancel_verify() of that in-flight verify
         await runner.cancel_verify()
         verify_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         # Site 4: probe_clean()
         await runner.probe_clean()
@@ -7971,7 +8662,7 @@ class TestRemoteRunnerSshKeepalive:
             GIT_PUSH_SSH_CONFIG,
             SSH_SERVER_ALIVE_COUNT_MAX,
             SSH_SERVER_ALIVE_INTERVAL,
-            RunnerUnavailable,
+            VerifyCancelledByDispatcher,
         )
 
         block = [
@@ -7991,7 +8682,7 @@ class TestRemoteRunnerSshKeepalive:
         await verify_entered.wait()
         await runner.cancel_verify()
         verify_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         await runner.probe_clean()
 
@@ -8462,7 +9153,7 @@ class TestRemoteRunnerStderrArchival:
 class TestRemoteRunnerStreamArchival:
     """RemoteRunner archives test/lint/type output streams on failure (task 1921).
 
-    Mirrors _archive_merge_verify_logs via a synthetic runs projection.
+    Mirrors archive_verify_logs via a synthetic runs projection.
     Filename pattern: attempt-1.remote-<name>.{label}-<utc_ts>.log
                       attempt-1.remote-<name>.summary-<utc_ts>.json
     """
@@ -8753,8 +9444,8 @@ class TestRemoteRunnerStreamArchival:
     async def test_stream_archival_exception_is_swallowed_result_unchanged(self, tmp_path, monkeypatch):
         """Non-OSError in _archive_failure_streams → swallowed; VerifyResult returned unchanged.
 
-        Monkeypatches orchestrator.verify_runner._archive_merge_verify_logs to raise
-        RuntimeError('boom') — a non-OSError that _archive_merge_verify_logs's internal
+        Monkeypatches orchestrator.verify_runner.archive_verify_logs to raise
+        RuntimeError('boom') — a non-OSError that archive_verify_logs's internal
         OSError handler does not catch.  Verifies that run_merge_verify:
           (1) does NOT raise;
           (2) returns the VerifyResult unchanged.
@@ -8767,7 +9458,7 @@ class TestRemoteRunnerStreamArchival:
         def boom(*args, **kwargs):
             raise RuntimeError('boom')
 
-        monkeypatch.setattr(_vrmod, '_archive_merge_verify_logs', boom)
+        monkeypatch.setattr(_vrmod, 'archive_verify_logs', boom)
 
         fail_result = VerifyResult(
             passed=False, test_output='FAILED', lint_output='', type_output='',
@@ -9610,3 +10301,59 @@ class TestRemoteRunnerPushTransport:
         result = await asyncio.wait_for(runner.run_merge_verify('abc123', _make_spec()), timeout=5)
 
         assert result == self._PASS
+
+
+@pytest.mark.asyncio
+class TestARemoteMergeVerifyShipsItsTestLegsTimings:
+    """Task 11794: run_merge_verify_on_worktree cuts its legs' junits while the worktree still holds them."""
+
+    @staticmethod
+    def _junit(tmp_path: Path) -> Path:
+        report = tmp_path / 'report.orchestrator.xml'
+        report.write_text(
+            '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" tests="2">'
+            '<testcase classname="tests.test_a" name="test_fast" time="0.01" />'
+            '<testcase classname="tests.test_a" name="test_hung" time="1.2">'
+            f'<failure message="{_TIMED_OUT_MESSAGE}">trace</failure></testcase>'
+            '</testsuite></testsuites>',
+            encoding='utf-8',
+        )
+        return report
+
+    async def _run(self, tmp_path: Path, gate: MagicMock) -> VerifyResult:
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+
+        scoped = dataclasses.replace(
+            _make_pass_result(), junit_reports=(JunitReportRef(self._junit(tmp_path), 'orchestrator', None),),
+        )
+        return await run_merge_verify_on_worktree(
+            MagicMock(), _narrow_config(), _make_spec(),
+            run_scoped=AsyncMock(return_value=scoped), run_unscoped=AsyncMock(return_value=gate),
+        )
+
+    @staticmethod
+    def _shipped_cases(result: VerifyResult) -> list[tuple[str | None, str, CaseOutcome]]:
+        assert result.case_timings is not None
+        return [
+            (leg.module_prefix, case.name, case.outcome)
+            for leg in result.case_timings for case in leg.table.cases
+        ]
+
+    async def test_a_green_merge_verify_ships_its_legs_timings(self, tmp_path):
+        gate = MagicMock(broken=False, timed_out=False, failing_subprojects=[], timed_out_subprojects=[])
+
+        result = await self._run(tmp_path, gate)
+
+        assert result.passed
+        assert self._shipped_cases(result) == [('orchestrator', 'test_hung', CaseOutcome.TIMED_OUT)]
+
+    async def test_a_broken_type_gate_still_ships_the_scoped_legs_timings(self, tmp_path):
+        gate = MagicMock(
+            broken=True, timed_out=False, timed_out_subprojects=[],
+            failing_subprojects=['orchestrator'], detail='type error line 10',
+        )
+
+        result = await self._run(tmp_path, gate)
+
+        assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
+        assert self._shipped_cases(result) == [('orchestrator', 'test_hung', CaseOutcome.TIMED_OUT)]

@@ -18,16 +18,38 @@ def word_boundary_head(text: str, budget: int) -> str:
     return head.rstrip()
 
 
-def elide_at_word(text: str, cap: int) -> str:
-    """``text`` if it fits ``cap``, else a word-boundary head plus the counted marker, the whole within ``cap``."""
-    if len(text) <= cap:
-        return text
+def _budget_beside_marker(text: str, cap: int) -> int:
+    """The chars of ``text`` a ``cap``-char clip keeps beside its marker, refusing a cap too small to hold the marker."""
     reserve = len(elision_marker(len(text)))
     budget = cap - reserve
     if budget < 1:
         raise ValueError(
-            f'elide_at_word cap {cap} cannot hold the {reserve}-char elision marker '
+            f'elision cap {cap} cannot hold the {reserve}-char elision marker '
             f'for a {len(text)}-char text'
         )
-    head = word_boundary_head(text, budget)
+    return budget
+
+
+def elide_at_word(text: str, cap: int) -> str:
+    """``text`` if it fits ``cap``, else a word-boundary head plus the counted marker, the whole within ``cap``."""
+    if len(text) <= cap:
+        return text
+    head = word_boundary_head(text, _budget_beside_marker(text, cap))
     return head + elision_marker(len(text) - len(head))
+
+
+def word_boundary_tail(text: str, budget: int) -> str:
+    """At most ``budget`` chars from the end of ``text``, advanced past the first word boundary unless that keeps half or less."""
+    window = text[max(len(text) - budget, 0):]
+    first_ws = next((i for i, ch in enumerate(window) if ch.isspace()), len(window))
+    kept_after_ws = len(window) - first_ws - 1
+    tail = window[first_ws + 1:] if kept_after_ws > budget // 2 else window
+    return tail.lstrip()
+
+
+def elide_tail_at_word(text: str, cap: int) -> str:
+    """``text`` if it fits ``cap``, else the counted marker plus a word-boundary tail, the whole within ``cap``."""
+    if len(text) <= cap:
+        return text
+    tail = word_boundary_tail(text, _budget_beside_marker(text, cap))
+    return elision_marker(len(text) - len(tail)) + tail

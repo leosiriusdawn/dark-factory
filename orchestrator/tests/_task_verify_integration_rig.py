@@ -22,7 +22,7 @@ The laptop runs on the same repository as the workstation, under its own
 ``git.worktree_dir`` (:data:`LAPTOP_WORKTREE_DIR`), so a leg can tell from its
 cwd which host ran it (:class:`Legs`).
 
-This module imports no merge-lane module (``scripts/merge_lane_metrics.py::
+This module imports no merge-lane module (``scripts/merge_lane_cluster.py::
 imports_lane_module``): it reaches GitOps and the merge worker only through
 Harness attributes and the worker's public methods.
 """
@@ -32,14 +32,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 import shlex
 import subprocess
 import sys
 import threading
-import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -77,7 +77,7 @@ from orchestrator.verify_admission_gate import (
     AdmissionPolicy,
     gate_for,
 )
-from orchestrator.verify_cancel import kill_process_tree, read_worktree_path
+from orchestrator.verify_cancel import kill_process_tree, pgid_file, read_worktree_path
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import RemoteRunner, result_to_json
 from orchestrator.workflow import TaskWorkflow, build_workflow
@@ -243,10 +243,11 @@ def child_env() -> dict[str, str]:
 
 
 class ChildCli:
-    """The real CLI as a child process whose stdin stays open; every child is recorded."""
+    """The real CLI as a child process whose stdin stays open; every child is recorded, by request too."""
 
     def __init__(self) -> None:
         self.children: list[asyncio.subprocess.Process] = []
+        self._by_request: dict[str, asyncio.subprocess.Process] = {}
 
     async def invoke(self, args: Sequence[str]) -> tuple[int, str, str]:
         child = await asyncio.create_subprocess_exec(
@@ -255,9 +256,16 @@ class ChildCli:
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         self.children.append(child)
+        if (request_id := _option(args, '--request-id')) is not None:
+            self._by_request[request_id] = child
         assert child.stdout is not None and child.stderr is not None
         stdout, stderr = await asyncio.gather(child.stdout.read(), child.stderr.read())
         return await child.wait(), stdout.decode(), stderr.decode()
+
+    def returncode_of(self, request_id: str) -> int | None:
+        """The returncode of *request_id*'s child; None while it runs or before it is spawned."""
+        child = self._by_request.get(request_id)
+        return None if child is None else child.returncode
 
     async def close(self) -> None:
         """Kill only the recorded children, by their own pid (each one's pgid after setsid)."""
@@ -394,6 +402,10 @@ class LaptopHost:
             self._log('rev_parse', None, argv)
             done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
             return done.returncode, done.stdout, done.stderr
+        if 'for-each-ref' in argv:
+            self._log('tag_list', None, argv)
+            done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+            return done.returncode, done.stdout, done.stderr
         if 'push' in argv:
             label, request_id = _push_label(argv)
             self._log(label, request_id, argv)
@@ -413,7 +425,7 @@ class LaptopHost:
             return self.pgrep_rc, '', ''
         if 'reap-gates' in remote_cmd:
             self._log('reap', None, argv)
-            return 0, '', ''
+            return 0, '{"gate_root": true, "age_secs": 0}', ''
         if 'cancel-verify' in remote_cmd:
             return await self._cancel(argv, _orchestrator_args(remote_cmd))
         self._log('unscripted', None, argv)
@@ -545,12 +557,15 @@ class Legs:
 # ---------------------------------------------------------------------------
 
 
-def laptop_yaml(tmp_path: Path, repo: Path, provision: str) -> Path:
-    """The laptop's own config: the fixture repo, its own worktree base, admission off."""
+def laptop_yaml(
+    tmp_path: Path, repo: Path, provision: str, git: Mapping[str, Any] | None = None,
+) -> Path:
+    """The laptop's own config: the fixture repo, its own worktree base, admission off;
+    *git* adds keys to its git block."""
     path = tmp_path / 'laptop.yaml'
     path.write_text(yaml.safe_dump({
         'project_root': str(repo),
-        'git': {'main_branch': 'main', 'worktree_dir': LAPTOP_WORKTREE_DIR},
+        'git': {'main_branch': 'main', 'worktree_dir': LAPTOP_WORKTREE_DIR, **(git or {})},
         'verify_cold_preprovision_command': provision,
         'verify_admission_enabled': False,
         'verify_env_probes': [],
@@ -604,6 +619,39 @@ async def until(predicate: Callable[[], bool], *, what: str) -> None:
             await asyncio.sleep(0.02)
 
     await wait_responsive(poll(), label=what)
+
+
+class ChildExitedBeforeRecording(AssertionError):
+    """The verify-task child exited before recording a cold worktree beside *pgf*; it never can now."""
+
+    def __init__(self, pgf: Path, returncode: int) -> None:
+        super().__init__(
+            f'verify-task exited rc={returncode} before recording a cold worktree beside {pgf}',
+        )
+        self.pgf = pgf
+        self.returncode = returncode
+
+
+async def await_recorded_cold_worktree(
+    pgf: Path, *, child_returncode: Callable[[], int | None], watching: asyncio.Future[Any],
+) -> Path:
+    """The worktree recorded beside *pgf*, once it holds its cold ``.task/``.
+
+    It reads no clock.  It fails when the child has exited (*child_returncode*
+    gives its returncode, None while it runs) or the *watching* call has ended;
+    a child that lives on without recording is left to the caller's per-test
+    timeout.
+    """
+    while True:
+        recorded = read_worktree_path(pgf)
+        if recorded is not None and (recorded / '.task').is_dir():
+            return recorded
+        if (returncode := child_returncode()) is not None:
+            raise ChildExitedBeforeRecording(pgf, returncode)
+        if watching.done():
+            watching.result()
+            raise AssertionError('the call ended before verify-task recorded its worktree')
+        await asyncio.sleep(0.05)
 
 
 @dataclass
@@ -787,19 +835,14 @@ class Scene:
         await until(predicate, what=what)
 
     async def until_recorded_cold_worktree(
-        self, pgf: Path, *, watching: asyncio.Task[Any], timeout: float = 60.0,
+        self, request_id: str, *, watching: asyncio.Task[Any],
     ) -> Path:
-        """The worktree a verify-task recorded beside *pgf*, once it holds its cold ``.task/``."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            recorded = read_worktree_path(pgf)
-            if recorded is not None and (recorded / '.task').is_dir():
-                return recorded
-            if watching.done():
-                watching.result()
-                raise AssertionError('the call ended before verify-task recorded its worktree')
-            await asyncio.sleep(0.05)
-        raise AssertionError(f'verify-task never recorded a cold worktree beside {pgf}')
+        """Wait until *request_id*'s verify-task records its cold worktree, its child exits, or the call ends."""
+        return await await_recorded_cold_worktree(
+            pgid_file(self.laptop_worktree_base, request_id),
+            child_returncode=functools.partial(self.children.returncode_of, request_id),
+            watching=watching,
+        )
 
     def reload(self, **keys: Any) -> dict[str, Any]:
         """Hot-reload *keys* into the live harness config, as ``reload_config`` does; its result."""
@@ -811,6 +854,7 @@ class Scene:
         """Start the harness's own merge worker, with the escalation queue run() would give it."""
         self.harness._escalation_queue = EscalationQueue(self.tmp_path / 'escalations')
         await self.harness._start_merge_worker()
+        await self.harness._launch_merge_worker_loop()
         self._worker_started = True
 
     async def stop_worker(self) -> None:
@@ -878,6 +922,7 @@ async def _open_harness(
     provision: Callable[[Legs], str],
     laptop_provision: str,
     config_overrides: dict[str, Any],
+    laptop_git: Mapping[str, Any] | None = None,
 ) -> AsyncIterator[Scene]:
     """A Harness over a repo seeded with *files*; task *task_id*'s worktree is not created yet.
 
@@ -887,7 +932,7 @@ async def _open_harness(
     patch_cli_seams(monkeypatch)
     repo = seed_repo(_repo_path(tmp_path), RepoSeed(files=(*files, _IGNORED), message='initial commit'))
     task_checkout, laptop_base = repo / _GIT.worktree_dir / task_id, repo / LAPTOP_WORKTREE_DIR
-    laptop = laptop_yaml(tmp_path, repo, laptop_provision)
+    laptop = laptop_yaml(tmp_path, repo, laptop_provision, laptop_git)
     legs = Legs(tmp_path / 'legs', task_checkout=task_checkout, laptop_base=laptop_base)
     children = ChildCli()
     host = LaptopHost(InProcessCli(laptop), children)
@@ -915,17 +960,20 @@ async def open_scene(
     *,
     provision: str = '',
     laptop_provision: str = '',
+    laptop_git: Mapping[str, Any] | None = None,
     **config_overrides: Any,
 ) -> AsyncIterator[Scene]:
     """A Harness over a seeded repo whose task ``7`` has one commit on ``mod/test_x.py``.
 
     *provision* is the workstation's cold pre-provision command (what a spec
-    carries); *laptop_provision* the laptop yaml's own.
+    carries); *laptop_provision* the laptop yaml's own, and *laptop_git* keys
+    added to the laptop yaml's git block.
     """
     async with _open_harness(
         tmp_path, monkeypatch, files=_MODULE_FILES, task_id=TASK_ID,
         archive_root=tmp_path / 'verify-logs', provision=lambda _legs: provision,
         laptop_provision=laptop_provision, config_overrides=config_overrides,
+        laptop_git=laptop_git,
     ) as scene:
         worktree = (await scene.harness.git_ops.create_worktree(TASK_ID)).path
         assert worktree == scene.worktree, worktree

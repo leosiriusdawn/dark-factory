@@ -71,6 +71,7 @@ _DEBT_COLUMNS = [
     'prior_resolved_at',
     'prior_resolving_commit',
     'last_occurrence_at',
+    'owner_assigned_at',
 ]
 
 
@@ -1739,10 +1740,10 @@ class TestDebtContext:
         with pytest.raises(dataclasses.FrozenInstanceError):
             cast(Any, _lane_context()).command = 'other'
 
-    def test_debt_trigger_has_exactly_two_members(self) -> None:
+    def test_debt_trigger_has_exactly_three_members(self) -> None:
         from orchestrator.flake_ledger import DebtTrigger
 
-        assert {t.value for t in DebtTrigger} == {'cleared', 'recovered'}
+        assert {t.value for t in DebtTrigger} == {'cleared', 'recovered', 'reported_chronic'}
 
     def test_only_the_call_site_and_the_trigger_are_required(self) -> None:
         from orchestrator.flake_ledger import DebtContext, DebtTrigger, FlakeCallSite
@@ -1936,14 +1937,14 @@ class TestBuildDeflakeTaskArguments:
         which is exactly what θ's class-2 age backstop would then escalate on."""
         from orchestrator.flake_ledger import (
             RESPONSIBILITY_FIX_ROOT_DEFECT,
-            RESPONSIBILITY_REMOVE_FROM_LEDGER,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
             build_deflake_task_arguments,
         )
 
         description = build_deflake_task_arguments(_debt_row())['description']
 
         assert RESPONSIBILITY_FIX_ROOT_DEFECT in description
-        assert RESPONSIBILITY_REMOVE_FROM_LEDGER in description
+        assert RESPONSIBILITY_KEEP_NODE_ID_STABLE in description
 
     @staticmethod
     def _metadata(row) -> dict:
@@ -1972,7 +1973,7 @@ class TestBuildDeflakeTaskArguments:
             LIVE_DEPENDENCY_ROOT_DEFECT,
             NEVER_WIDEN_A_TIMEOUT,
             RESPONSIBILITY_FIX_ROOT_DEFECT,
-            RESPONSIBILITY_REMOVE_FROM_LEDGER,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
             DebtTrigger,
             build_deflake_task_arguments,
         )
@@ -1995,7 +1996,7 @@ class TestBuildDeflakeTaskArguments:
             *ctx.heads,
             *ctx.pass_ids,
             RESPONSIBILITY_FIX_ROOT_DEFECT,
-            RESPONSIBILITY_REMOVE_FROM_LEDGER,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
             NEVER_WIDEN_A_TIMEOUT,
             LIVE_DEPENDENCY_ROOT_DEFECT,
             LANE_TEST_NOT_ON_MERGE_GATE,
@@ -2094,6 +2095,131 @@ class TestBuildDeflakeTaskArguments:
         build_deflake_task_arguments(_debt_row(), _lane_context())
 
         assert opened == []
+
+    @pytest.mark.parametrize('offline_lane', [False, True], ids=['merge-gate', 'offline-lane'])
+    def test_the_reader_names_the_test_the_writer_filed(self, offline_lane) -> None:
+        """``debt_test_of`` reads back exactly the debt ``build_deflake_task_arguments``
+        filed, so the ledger's writer and reader agree on which task the ledger owns."""
+        from orchestrator.flake_ledger import build_deflake_task_arguments, debt_test_of
+
+        row = _debt_row()
+        context = _lane_context() if offline_lane else None
+        metadata = build_deflake_task_arguments(row, context)['metadata']
+
+        assert debt_test_of(metadata) == row.test_id
+
+    @pytest.mark.parametrize(
+        'metadata',
+        [{}, {'flake_debt_test': ''}, {'flake_debt_test': 7}, {'flake_debt_test': ['x']}],
+        ids=['absent', 'empty', 'int', 'list'],
+    )
+    def test_a_task_the_ledger_did_not_file_owns_no_debt(self, metadata) -> None:
+        from orchestrator.flake_ledger import debt_test_of
+
+        assert debt_test_of(metadata) is None
+
+
+_CHRONIC_HEAD = '7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b'
+_CHRONIC_LINE = (
+    'reify run_all.sh: chronic flaky member test_reify_member.sh '
+    '(flaky in 4 of last 20 recorded runs)'
+)
+
+
+def _chronic_context():
+    """The context a reify chronic-flaky WARNING line hands ``open_debt``."""
+    from orchestrator.flake_ledger import (
+        DebtContext,
+        DebtTrigger,
+        EvidenceKind,
+        FlakeCallSite,
+        RecentOccurrence,
+    )
+
+    return DebtContext(
+        call_site=FlakeCallSite.chronic_marker,
+        trigger=DebtTrigger.reported_chronic,
+        heads=(_CHRONIC_HEAD,),
+        evidence=(
+            RecentOccurrence(
+                pass_id=None, head=_CHRONIC_HEAD, kind=EvidenceKind.failed,
+                first_line=_CHRONIC_LINE,
+            ),
+        ),
+    )
+
+
+class TestChronicMarkerDeflakeText:
+    """A chronic-marker debt's de-flake task is worded for reify's retry, not for a
+    merge-gate suppression the gate never performed (plans/flake-ledger-prd.md §5.10).
+    SYNC-ONLY CLASS."""
+
+    def test_the_title_names_reify_as_the_reporter(self) -> None:
+        from orchestrator.flake_ledger import build_deflake_task_arguments
+
+        row = _debt_row(test_id='test_reify_member.sh', open_count=2)
+        title = build_deflake_task_arguments(row, _chronic_context())['title']
+
+        assert title == (
+            f'Flake debt: {row.test_id} — reported chronic by reify run_all.sh, '
+            f'cycle {row.open_count}'
+        )
+        scanned = title.replace(row.test_id, '').lower()
+        for word in TestBuildDeflakeTaskArguments.REMEDY_WORDS:
+            assert word not in scanned, word
+
+    def test_the_description_carries_the_evidence_and_the_constraints(self) -> None:
+        from orchestrator.flake_ledger import (
+            NEVER_WIDEN_A_TIMEOUT,
+            RESPONSIBILITY_FIX_ROOT_DEFECT,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
+            build_deflake_task_arguments,
+        )
+
+        row = _debt_row(test_id='test_reify_member.sh')
+        description = build_deflake_task_arguments(row, _chronic_context())['description']
+
+        for text in (
+            _CHRONIC_LINE,
+            row.test_id,
+            NEVER_WIDEN_A_TIMEOUT,
+            RESPONSIBILITY_FIX_ROOT_DEFECT,
+            RESPONSIBILITY_KEEP_NODE_ID_STABLE,
+        ):
+            assert text in description, text
+
+    def test_the_description_makes_no_merge_gate_suppression_claim(self) -> None:
+        from orchestrator.flake_ledger import build_deflake_task_arguments
+
+        description = build_deflake_task_arguments(
+            _debt_row(test_id='test_reify_member.sh'), _chronic_context(),
+        )['description']
+
+        assert 'SUPPRESSED the red' not in description
+        assert 'merge landed' not in description
+
+    def test_the_metadata_names_the_call_site_and_the_trigger(self) -> None:
+        from orchestrator.flake_ledger import (
+            DEBT_CALL_SITE_KEY,
+            DEBT_TRIGGER_KEY,
+            build_deflake_task_arguments,
+        )
+
+        args = build_deflake_task_arguments(
+            _debt_row(test_id='test_reify_member.sh'), _chronic_context(),
+        )
+
+        assert args['metadata'][DEBT_CALL_SITE_KEY] == 'chronic_marker'
+        assert args['metadata'][DEBT_TRIGGER_KEY] == 'reported_chronic'
+        assert (args['priority'], args['planning_mode']) == ('medium', True)
+
+    def test_the_context_round_trips_through_the_due_list_codec(self) -> None:
+        from orchestrator.flake_ledger import debt_context_from_json, debt_context_to_json
+
+        ctx = _chronic_context()
+
+        assert debt_context_from_json(debt_context_to_json(ctx)) == ctx
+
 
 def _task(task_id: str, status: str | None = 'deferred', combined: bool = False) -> SubmittedTask:
     """A planning-mode ``submit_task`` outcome: the task, created ``deferred``."""
@@ -4105,6 +4231,198 @@ class TestReEntryDischargesTheOwner:
         assert stored.open_count == 2
 
 
+@pytest.mark.asyncio
+class TestOwnerAssignedAt:
+    """The ledger records WHEN it claimed the current owner (task 13188).  ASYNC-ONLY CLASS.
+
+    The age backstop measures a replacement owner's own tenure from this stamp, so it is
+    written by the same conditional claim that writes the owner, and discharged with it.
+    """
+
+    T0 = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
+    T1 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    T2 = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    TEST_ID = 'tests/test_a.py::test_one'
+
+    async def test_a_first_claim_stamps_the_call_instant(self, tmp_path: Path) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_ledger import open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=FakeLedgerTaskClient(), now=self.T0,
+        )
+
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at) == ('deflake-1', self.T0.isoformat())
+        assert returned is not None
+        assert (returned.owner_task_id, returned.owner_assigned_at) == (
+            'deflake-1', self.T0.isoformat(),
+        )
+
+    async def test_a_replacement_stamps_its_own_instant_and_keeps_the_cycle_age(
+        self, tmp_path: Path,
+    ) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+        from _flake_ledger_seed import seed_debt
+
+        from orchestrator.flake_ledger import ensure_schema, open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(
+            db_path, test_id=self.TEST_ID, opened_at=self.T0.isoformat(),
+            owner_task_id='9001', owner_assigned_at=self.T0.isoformat(),
+        )
+        fake = FakeLedgerTaskClient(statuses={'9001': 'cancelled'})
+
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T1,
+        )
+
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at, stored.opened_at) == (
+            'deflake-1', self.T1.isoformat(), self.T0.isoformat(),
+        )
+        assert returned is not None and returned.owner_assigned_at == self.T1.isoformat()
+
+    async def test_a_repeat_with_a_live_owner_keeps_the_stamp(self, tmp_path: Path) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_ledger import open_debt, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        fake = FakeLedgerTaskClient(status_after_submit='pending')
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T0)
+
+        returned = await open_debt(
+            db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T1,
+        )
+
+        assert fake.filed == ['deflake-1']
+        stored = read_debt(db_path, self.TEST_ID)
+        assert stored is not None
+        assert (stored.owner_task_id, stored.owner_assigned_at) == ('deflake-1', self.T0.isoformat())
+        assert returned is not None and returned.owner_assigned_at == self.T0.isoformat()
+
+    async def test_a_re_entry_discharges_the_stamp_with_the_owner(self, tmp_path: Path) -> None:
+        from _flake_ledger_seed import seed_debt
+
+        from orchestrator.flake_ledger import ensure_schema, open_debt
+
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(
+            db_path, test_id=self.TEST_ID, opened_at=self.T0.isoformat(),
+            resolved_at=self.T1.isoformat(), owner_task_id='9001',
+            owner_assigned_at=self.T0.isoformat(),
+        )
+
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, now=self.T2)
+
+        (raw,) = _rows(db_path, 'SELECT * FROM flake_debt')
+        assert (raw['owner_task_id'], raw['owner_assigned_at'], raw['open_count']) == (
+            None, None, 2,
+        )
+
+
+class TestOwnerAssignedAtMigration:
+    """A ledger written before task 13188 gains ``owner_assigned_at`` on its next open."""
+
+    TEST_ID = 'tests/test_a.py::test_one'
+    OPENED_AT = '2026-11-28T09:00:00+00:00'
+
+    def _seed_pre_column_ledger(self, db_path: Path) -> None:
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                'CREATE TABLE flake_debt ('
+                '    test_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, '
+                '    opened_at TEXT NOT NULL, resolved_at TEXT, owner_task_id TEXT, '
+                '    open_count INTEGER NOT NULL DEFAULT 1, prior_resolved_at TEXT, '
+                '    prior_resolving_commit TEXT, last_occurrence_at TEXT NOT NULL)'
+            )
+            conn.execute(
+                'INSERT INTO flake_debt (test_id, project_id, opened_at, owner_task_id, '
+                ' last_occurrence_at) '
+                "VALUES (?, 'dark_factory', ?, '9001', ?)",
+                (self.TEST_ID, self.OPENED_AT, self.OPENED_AT),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_an_older_ledger_gains_the_column_and_reads_it_unrecorded(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator.flake_ledger import ensure_schema, read_debt
+
+        db_path = tmp_path / 'runs.db'
+        self._seed_pre_column_ledger(db_path)
+
+        row = read_debt(db_path, self.TEST_ID)
+
+        assert row is not None
+        assert (row.owner_task_id, row.owner_assigned_at) == ('9001', None)
+        assert _column_names(db_path, 'flake_debt') == _DEBT_COLUMNS
+
+        ensure_schema(db_path)
+        again = read_debt(db_path, self.TEST_ID)
+        assert again == row
+        assert _column_names(db_path, 'flake_debt') == _DEBT_COLUMNS
+
+
+@pytest.mark.asyncio
+class TestRecurrenceOfAnAcceptedRow:
+    """A recurrence of a test whose cancelled owner was accepted as won't-fix (task 13113).
+    ASYNC-ONLY CLASS.
+
+    ``open_debt`` replaces the cancelled owner exactly as it replaces any cancelled owner,
+    and that re-point is what stops the acceptance covering the row: the acceptance is
+    keyed on the cycle AND the owner it was recorded against.
+    """
+
+    T0 = datetime(2026, 11, 28, 9, 0, tzinfo=UTC)
+    T1 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+    T2 = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    TEST_ID = 'tests/test_a.py::test_one'
+
+    async def test_the_replacement_owner_is_filed_and_the_acceptance_stops_covering(
+        self, tmp_path: Path,
+    ) -> None:
+        from _flake_ledger_fakes import FakeLedgerTaskClient
+
+        from orchestrator.flake_debt_acceptance import (
+            DebtAcceptance,
+            accept_debt,
+            acceptances_covering,
+        )
+        from orchestrator.flake_ledger import open_debt, read_debt
+        from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
+
+        db_path = tmp_path / 'runs.db'
+        fake = FakeLedgerTaskClient()
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T0)
+        fake.cancel('deflake-1')
+        accepted = await accept_debt(
+            db_path, self.TEST_ID, ruling='Leo 2026-11-28, item 731', task_client=fake,
+            now=self.T1, owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
+        )
+        assert isinstance(accepted, DebtAcceptance)
+
+        await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=fake, now=self.T2)
+
+        assert fake.filed == ['deflake-1', 'deflake-2']
+        assert fake.commit_calls[-1] == ['deflake-2']
+        row = read_debt(db_path, self.TEST_ID)
+        assert row is not None
+        assert (row.owner_task_id, row.open_count) == ('deflake-2', accepted.open_count)
+        assert acceptances_covering(db_path, [row]) == {}
+
+
 def _seed_debt_raw(
     db_path: Path,
     *,
@@ -4447,12 +4765,9 @@ class TestOpenDebtInvariantDegrades:
     the merge queue: a ledger failure must never fail a verify or a merge.  Every case
     below degrades to an honest value and logs LOUDLY with ``exc_info``.
 
-    The DIRECTION of the failure matters as much as the fact of it.  Unlike
-    ``chronic_flake._has_open_dedup_match``, which fails OPEN towards filing, an
-    unreadable status here must NOT file: there, a duplicate is bounded by
-    ``FilingLedger``'s multi-day per-test rate limit; here there is no rate limit, so a
-    transient MCP outage during a suppression burst would file one duplicate per
-    suppression.  And INV-3 says corroborate BEFORE acting — an unreadable status is not
+    The DIRECTION of the failure matters as much as the fact of it.  An unreadable
+    status must NOT file: there is no rate limit here, so a transient MCP outage during
+    a suppression burst would file one duplicate per suppression.  And INV-3 says corroborate BEFORE acting — an unreadable status is not
     evidence the owner went terminal, so filing on it is acting on a FAILED
     corroboration.  A missed filing is cheaply recoverable (the next suppression of the
     same test retries); a duplicate task tree is not.
@@ -5097,9 +5412,11 @@ class TestOpenDebtOwnerClaimIsConditional:
         seen: list[tuple[str, str | None]] = []
         real = fl._write_owner_task_id
 
-        def _recording(db, test_id, owner_task_id, *, expected_owner):
+        def _recording(db, test_id, owner_task_id, *, expected_owner, assigned_at):
             seen.append((owner_task_id, expected_owner))
-            return real(db, test_id, owner_task_id, expected_owner=expected_owner)
+            return real(
+                db, test_id, owner_task_id, expected_owner=expected_owner, assigned_at=assigned_at,
+            )
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(fl, '_write_owner_task_id', _recording)

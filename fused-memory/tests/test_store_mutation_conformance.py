@@ -119,8 +119,11 @@ import re
 
 import pytest
 from _ast_guard import calls_named, imported_names_from, parse_python_module
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.utils.store_mutation_preflight import PREFLIGHT_EXEMPT_SCRIPTS
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 
 # ---------------------------------------------------------------------------
 # The classifier (task 4280 / 4848)
@@ -766,6 +769,7 @@ EXPECTED_GUARDED_SCRIPTS: frozenset[str] = frozenset({
     'clear_false_dependency_invalidations.py',
     'clear_malformed_empty_memory.py',
     'consolidate_namespace_families.py',
+    'delete_task_count_snapshots.py',
     'invalidate_fabricated_shipping_edges.py',
     'lane_dependency_probe.py',
     'migrate_cross_graph_leak.py',
@@ -774,6 +778,7 @@ EXPECTED_GUARDED_SCRIPTS: frozenset[str] = frozenset({
     'purge_knowlive_namespace.py',
     'replay_failed_mem0_intents.py',
     'retro_stamp_topics.py',
+    'sweep_episode_toolcall_xml_leak.py',
     'sweep_orphan_flag_markers.py',
     'sweep_toolcall_xml_leak.py',
     'tag_cgl_eta_rehome_scope.py',
@@ -910,6 +915,158 @@ class TestNoGuardedScriptHandRollsTheRefusalRecord:
 
 
 # ---------------------------------------------------------------------------
+# No backend reach on a service (task 9208, S26 ν, D11)
+# ---------------------------------------------------------------------------
+#
+# MemoryService keeps its backends private, so `memory.mem0` raises
+# AttributeError against a real service while a fake carrying `.mem0` keeps the
+# script's own tests green. A script holds the backend maintenance_stores yields
+# instead. The receiver vocabulary is the PRD signal's, made AST, so prose
+# neither trips nor satisfies it; the private spellings are flagged too, so
+# renaming the reach to `memory._mem0` is not a fix.
+# ---------------------------------------------------------------------------
+
+SERVICE_RECEIVER_NAMES = frozenset({'memory', 'memory_service', 'service', 'svc'})
+SERVICE_BACKEND_ATTRS = frozenset({'graphiti', 'mem0', '_graphiti', '_mem0'})
+_ATTRIBUTE_PROBES = frozenset({'getattr', 'hasattr'})
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+OPERATOR_SCRIPT_ROOTS = (REPO_ROOT / 'fused-memory' / 'scripts', REPO_ROOT / 'scripts')
+SERVICE_REACH_RULE = (
+    'no operator script reaches a backend through a service. Read through the '
+    'backend maintenance_stores yields (stores.graphiti / stores.mem0); mutate '
+    'through stores.service, or through journaled_op on stores.write_journal '
+    '(D11, S26-1: A, S26-5: B)'
+)
+
+
+def _service_receiver(node: ast.expr) -> str | None:
+    """*node* rendered, when its last dotted segment names a service; else None."""
+    if isinstance(node, ast.Name):
+        rendered = node.id
+    elif isinstance(node, ast.Attribute):
+        rendered = _dotted_receiver(node)
+    else:
+        return None
+    return rendered if rendered.rsplit('.', 1)[-1] in SERVICE_RECEIVER_NAMES else None
+
+
+def _attribute_reach(node: ast.Attribute) -> str | None:
+    if not isinstance(node.ctx, ast.Load) or node.attr not in SERVICE_BACKEND_ATTRS:
+        return None
+    receiver = _service_receiver(node.value)
+    return None if receiver is None else f'{receiver}.{node.attr}'
+
+
+def _probe_reach(node: ast.Call) -> str | None:
+    if not (isinstance(node.func, ast.Name) and node.func.id in _ATTRIBUTE_PROBES):
+        return None
+    if len(node.args) < 2:
+        return None
+    receiver = _service_receiver(node.args[0])
+    attr = node.args[1]
+    if receiver is None or not isinstance(attr, ast.Constant):
+        return None
+    if attr.value not in SERVICE_BACKEND_ATTRS:
+        return None
+    return f'{node.func.id}({receiver}, {attr.value!r})'
+
+
+def service_backend_reaches(tree: ast.Module) -> list[tuple[str, int]]:
+    """Every backend reach on a service receiver in *tree*, as ``(reach, lineno)``."""
+    reaches: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            reach = _attribute_reach(node)
+        elif isinstance(node, ast.Call):
+            reach = _probe_reach(node)
+        else:
+            continue
+        if reach is not None:
+            reaches.append((reach, node.lineno))
+    return sorted(reaches, key=lambda site: (site[1], site[0]))
+
+
+def operator_scripts() -> list[pathlib.Path]:
+    return sorted(
+        path
+        for root in OPERATOR_SCRIPT_ROOTS
+        for path in root.rglob('*.py')
+        if '__pycache__' not in path.parts
+    )
+
+
+class TestServiceBackendReachDetector:
+    """The detector on synthetic sources, so it cannot rot unseen once the live
+    tree holds no offender."""
+
+    @pytest.mark.parametrize(
+        ('snippet', 'reach'),
+        [
+            ('memory.mem0.update(x)', 'memory.mem0'),
+            ('await memory_service.graphiti.list_graphs()', 'memory_service.graphiti'),
+            ('svc.mem0', 'svc.mem0'),
+            ('stores.service.graphiti', 'stores.service.graphiti'),
+            ("getattr(memory, 'mem0')", "getattr(memory, 'mem0')"),
+            ('memory._mem0', 'memory._mem0'),
+        ],
+    )
+    def test_a_backend_reach_on_a_service_is_flagged(self, tmp_path, snippet, reach):
+        source = tmp_path / 'script.py'
+        source.write_text(f'async def run():\n    x = 1\n    {snippet}\n')
+
+        assert service_backend_reaches(parse_python_module(source)) == [(reach, 3)]
+
+    @pytest.mark.parametrize(
+        'snippet',
+        [
+            'stores.mem0',
+            'stores.config.mem0.collection_prefix',
+            'config.mem0.qdrant_url',
+            'FusedMemoryConfig().graphiti.falkordb',
+            'context.mem0',
+            'self._mem0',
+        ],
+    )
+    def test_a_backend_held_or_a_config_section_is_not_flagged(self, tmp_path, snippet):
+        source = tmp_path / 'script.py'
+        source.write_text(f'def run():\n    {snippet}\n')
+
+        assert service_backend_reaches(parse_python_module(source)) == []
+
+    def test_prose_naming_a_reach_is_not_flagged(self, tmp_path):
+        source = tmp_path / 'script.py'
+        source.write_text(
+            '"""Reads memory.mem0.scroll_by_metadata, in prose only."""\n'
+            '# memory.mem0.update(x), again, in a comment.\n'
+            'def run():\n'
+            '    pass\n'
+        )
+
+        assert service_backend_reaches(parse_python_module(source)) == []
+
+
+@pytest.mark.medium
+def test_no_operator_script_reaches_a_backend_through_a_service():
+    offenders = {
+        str(path.relative_to(REPO_ROOT)): sites
+        for path in operator_scripts()
+        if (sites := service_backend_reaches(parse_python_module(path)))
+    }
+
+    assert offenders == {}, f'{SERVICE_REACH_RULE}; found:\n' + '\n'.join(
+        f'{path}: {sites}' for path, sites in sorted(offenders.items())
+    )
+
+
+@pytest.mark.medium
+def test_the_service_reach_sweep_reaches_both_script_roots():
+    scanned = {path.relative_to(REPO_ROOT).parts[0] for path in operator_scripts()}
+
+    assert scanned == {'fused-memory', 'scripts'}
+
+
+# ---------------------------------------------------------------------------
 # PREFLIGHT_EXEMPT_SCRIPTS anti-rot suite (task 4280 / 4848)
 # ---------------------------------------------------------------------------
 #
@@ -934,11 +1091,16 @@ _MIN_SUBSTANTIVE_REASON_LENGTH = 40
 #: any WIDENING of PREFLIGHT_EXEMPT_SCRIPTS requires a deliberate edit in
 #: BOTH this file and fused_memory/utils/store_mutation_preflight.py. The
 #: list is expected to SHRINK as scripts are migrated onto the guard
-#: directly, never to grow -- a newly-written mutating script should call
-#: assert_store_mutation_allowed, not earn an entry here.
+#: directly -- a newly-written mutating script should call
+#: assert_store_mutation_allowed. An entry is justified only when the
+#: script's mutations are statically bounded to scratch substrate and it
+#: writes no shared mem0 SQLite history; each entry's reason states the
+#: bound it was measured against.
 EXPECTED_EXEMPT_SCRIPTS = frozenset({
     'bake_off_storage_shape.py',
     'cleanup_test_collections.py',
+    'falkordb_soak_shapes.py',
+    'seed_scratch_reference_graph.py',
 })
 
 

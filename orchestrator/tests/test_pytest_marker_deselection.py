@@ -60,6 +60,7 @@ import ast
 from pathlib import Path
 from unittest.mock import patch
 
+import df_pytest_cost_class
 import pytest
 import yaml
 from test_verify import _real_worktree_reader
@@ -69,11 +70,16 @@ from test_verify_scope_kappa import _executed_module_configs, _run_verification_
 from orchestrator import verify, verify_plan
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.pytest_markers import (
+    COST_CLASS_MARKER_NAMES,
+    OFF_GATE_COST_CLASS_MARKER_NAMES,
     addopts_tokens,
+    applies_any_marker_anywhere,
     deselecting_expression_for_targets,
     expression_definitely_deselects,
+    expression_definitely_selects,
     guaranteed_marker_names,
     locate_pytest_config,
+    marker_names_applied_anywhere,
     module_level_marker_names,
     per_item_marker_names,
     resolve_marker_expression,
@@ -1539,7 +1545,7 @@ class TestExpressionDefinitelyDeselects:
 
 _WARM_LANE_PYPROJECT = _pyproject(f'"{_REAL_ADDOPTS}"')
 
-_MARKED_SOURCE = 'import pytest\npytestmark = pytest.mark.warm_lane_bash\n\n\ndef test_x():\n    pass\n'  # noqa: E501
+_MARKED_SOURCE = 'import pytest\npytestmark = pytest.mark.warm_lane_bash\n\n\ndef test_x():\n    pass\n'
 _UNMARKED_SOURCE = 'import pytest\n\n\ndef test_y():\n    pass\n'
 
 #: The repo ROOT's real addopts, verbatim from pyproject.toml:66 — the config
@@ -2876,6 +2882,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         assert run.reason == self._WIDENED_REASON
         # PlannedRun's invariant: scoped_targets is non-empty iff FILE_SCOPED.
         assert run.scoped_targets == ()
+        assert run.kept_by == ()
         # cmd is still the raw-wrapped EXECUTED command the reconciliation builds.
         assert run.cmd is not None
         assert run.cmd.raw == 'pytest'
@@ -3020,6 +3027,19 @@ class TestRunScopedVerificationWidensTheFallback:
         assert 'NOT executed' in run['reason']
 
     @pytest.mark.asyncio
+    async def test_the_widened_run_keeps_no_targets(self, tmp_path: Path):
+        """A FULL_SUITE run names no targets, so it cannot say why it kept one."""
+        _, result = await self._run(
+            tmp_path,
+            {'tests/test_smoke.py': _SMOKE_MARKED_SOURCE},
+            _SMOKE_DESELECTING_PYPROJECT,
+        )
+        assert self._plan_pytest_run(result)['kept_by'] == []
+        assert result.plan is not None
+        for run in result.plan['runs']:
+            assert {target for target, _ in run['kept_by']} <= set(run['scoped_targets'])
+
+    @pytest.mark.asyncio
     async def test_an_unmarked_target_still_runs_file_scoped(self, tmp_path: Path):
         """CONTROL: a target that genuinely vanishes must still rc=5 RED.
 
@@ -3035,6 +3055,7 @@ class TestRunScopedVerificationWidensTheFallback:
         run = self._plan_pytest_run(result)
         assert run['scope_kind'] == str(ScopeKind.FILE_SCOPED)
         assert run['scoped_targets'] == ['tests/test_plain.py']
+        assert run['kept_by'] == [['tests/test_plain.py', 'touched_kept']]
 
     @pytest.mark.asyncio
     async def test_a_marked_target_without_addopts_does_not_widen(self, tmp_path: Path):
@@ -3205,3 +3226,122 @@ class TestGuaranteedMarkerNamesFamilyInvariant:
         code accepts.
         """
         assert module_level_marker_names(source) <= guaranteed_marker_names(source)
+
+
+# ---------------------------------------------------------------------------
+# Cost classes: the deselection plumbing generalised by class (task 8398)
+# ---------------------------------------------------------------------------
+
+
+class TestExpressionDefinitelySelects:
+    @pytest.mark.parametrize(('expr', 'names'), [
+        ('large or host', {'large'}),
+        ('large', {'large'}),
+        ('large and host', {'large', 'host'}),
+        ('not smoke or large', {'large'}),
+    ])
+    def test_definitely_true_selects(self, expr, names):
+        assert expression_definitely_selects(expr, frozenset(names)) is True
+
+    @pytest.mark.parametrize(('expr', 'names'), [
+        ('not large', {'large'}),
+        ('integration', {'large'}),
+        ('large and integration', {'large'}),
+        ('large == 1', {'large'}),
+        ('', {'large'}),
+        ('   ', {'large'}),
+        ('large and (', {'large'}),
+    ], ids=['definitely-false', 'unknown', 'unknown-and', 'unsupported-grammar', 'empty', 'blank', 'syntax-error'])
+    def test_anything_short_of_definitely_true_does_not(self, expr, names):
+        assert expression_definitely_selects(expr, frozenset(names)) is False
+
+
+_MARKS_AT_EVERY_SCOPE_SOURCE = """
+import pytest
+
+pytestmark = [pytest.mark.medium, pytest.mark.timeout(5)]
+
+
+@pytest.mark.large
+def test_function():
+    pass
+
+
+class TestBodyMarked:
+    pytestmark = pytest.mark.host
+
+    @pytest.mark.slow
+    def test_method(self):
+        pass
+
+
+@pytest.mark.integration
+class TestDecorated:
+    async def test_inner(self):
+        @pytest.mark.nested_helper
+        def helper():
+            pass
+
+
+@pytest.mark.parametrize('x', [
+    pytest.param(1, marks=pytest.mark.smoke),
+    pytest.param(2, marks=[pytest.mark.warm_lane_bash, pytest.mark.reads_git_history]),
+])
+def test_parametrized(x):
+    pass
+"""
+
+
+class TestMarkerNamesAppliedAnywhere:
+    def test_every_scope_contributes(self):
+        assert marker_names_applied_anywhere(_MARKS_AT_EVERY_SCOPE_SOURCE) == {
+            'medium', 'timeout', 'large', 'host', 'slow', 'integration', 'nested_helper',
+            'parametrize', 'smoke', 'warm_lane_bash', 'reads_git_history',
+        }
+
+    def test_it_is_an_upper_bound_of_the_guaranteed_tier(self):
+        source = _MARKS_AT_EVERY_SCOPE_SOURCE
+        assert guaranteed_marker_names(source) <= marker_names_applied_anywhere(source)
+
+    @pytest.mark.parametrize('source', [None, '', 'def broken(:\n', 'import pytest\n'])
+    def test_no_marks_or_unparseable_is_empty(self, source):
+        assert marker_names_applied_anywhere(source) == frozenset()
+
+
+class TestAppliesAnyMarkerAnywhere:
+    @pytest.mark.parametrize('name', ['large', 'host', 'smoke', 'reads_git_history', 'nested_helper', 'absent'])
+    def test_it_agrees_with_the_full_reader(self, name):
+        names = frozenset({name})
+        expected = bool(marker_names_applied_anywhere(_MARKS_AT_EVERY_SCOPE_SOURCE) & names)
+        assert applies_any_marker_anywhere(_MARKS_AT_EVERY_SCOPE_SOURCE, names) is expected
+
+    @pytest.mark.parametrize('spelling', [
+        pytest.param('pytest.mark.large', id='plain'),
+        pytest.param('pytest.mark .  large', id='spaced'),
+        pytest.param('(pytest.mark.  # a comment\n    large)', id='comment'),
+        pytest.param('pytest.mark.\\\nlarge', id='continuation'),
+        pytest.param('pytest.mark.ｌａｒｇｅ', id='nfkc-identifier'),
+    ])
+    def test_every_spelling_python_accepts_is_found(self, spelling):
+        source = f'import pytest\n\n@{spelling}\ndef test_x():\n    pass\n'
+        assert marker_names_applied_anywhere(source) == {'large'}
+        assert applies_any_marker_anywhere(source, frozenset({'large'}))
+
+    @pytest.mark.parametrize('source', [
+        None, '', 'host = "localhost"\nlarge = 1\n', 'def broken(:\n    pytest.mark.large\n',
+    ])
+    def test_a_source_applying_none_of_them_is_false(self, source):
+        assert not applies_any_marker_anywhere(source, frozenset({'large', 'host'}))
+
+
+class TestCostClassVocabularyMirror:
+    """``pytest_markers`` mirrors df_pytest_cost_class.py's vocabulary, which it may not import."""
+
+    def test_the_cost_class_marker_names_match_the_plugin(self):
+        assert frozenset(df_pytest_cost_class.COST_CLASS_MARKERS) == COST_CLASS_MARKER_NAMES
+
+    def test_the_off_gate_names_match_the_plugin(self):
+        assert OFF_GATE_COST_CLASS_MARKER_NAMES == frozenset({
+            cost_class.marker for cost_class in df_pytest_cost_class.CostClass
+            if df_pytest_cost_class.runs_off_gate(cost_class)
+        }) == {'large', 'host'}

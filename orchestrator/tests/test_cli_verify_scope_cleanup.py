@@ -42,6 +42,7 @@ from _task_verify_fixtures import seed_verify_repo, task_verify_spec
 from click.testing import CliRunner, Result
 
 import orchestrator.cli as cli_module
+import orchestrator.cli_config as cli_config
 from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -55,6 +56,8 @@ from orchestrator.verify_cancel import (
 from orchestrator.verify_runner import result_from_json
 from orchestrator.verify_scope_registry import reap_dead_runs, registry_dir
 
+pytestmark = pytest.mark.medium
+
 _FAKE_PGID = 55555
 _REPO_SCOPE_KILL = re.compile(
     r'--user kill --signal=SIGKILL df-verify-repo-[0-9a-f]{8}-[0-9a-f]{12}\.scope'
@@ -65,7 +68,7 @@ def _use_scoped_host_config(monkeypatch: pytest.MonkeyPatch, repo: Path) -> Orch
     config = OrchestratorConfig(
         project_root=repo, verify_cold_preprovision_command='', verify_use_cgroup_scope=True,
     )
-    monkeypatch.setattr(cli_module, 'load_config', lambda _: config)
+    monkeypatch.setattr(cli_config, 'load_config', lambda _: config)
     return config
 
 
@@ -316,7 +319,7 @@ class TestCancelVerifyStopsTheKilledRunsScopes:
         with _real_verify_task(
             tmp_path, verify_repo, fake_scope_systemd, 'req-cancel',
         ) as (run, orphan):
-            monkeypatch.setattr(cli_module, 'load_config', lambda _: run.config)
+            monkeypatch.setattr(cli_config, 'load_config', lambda _: run.config)
 
             r = _invoke_cancel_verify(tmp_path, 'req-cancel')
 

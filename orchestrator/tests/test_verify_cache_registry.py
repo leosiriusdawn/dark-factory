@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
@@ -21,6 +22,12 @@ def _key(unit_id: str = 'module:alpha:test', tier: UnitTier = UnitTier.MODULE, t
 
 def _registry(path: Path) -> registry.Registry:
     return registry.Registry(path, clock=lambda: _NOW)
+
+
+def _ticking_registry(path: Path) -> registry.Registry:
+    """A registry whose every write is a minute after the last, so recency is ordered."""
+    ticks = iter(range(10_000))
+    return registry.Registry(path, clock=lambda: _NOW + timedelta(minutes=next(ticks)))
 
 
 @pytest.fixture
@@ -84,6 +91,145 @@ class TestEntries:
         recorded = await store.record_green(_key(tree='b'), evidence_event_id=8, run_id='r2', sha='def')
 
         assert recorded.entry_id != evicted.entry_id
+
+
+def _test_key(n: int) -> keys.UnitKey:
+    return _key(f'test:alpha/tests/test_a.py::test_t{n}', UnitTier.TEST)
+
+
+class TestBatchedGreens:
+    @pytest.mark.asyncio
+    async def test_a_batch_records_one_entry_per_key_in_input_order(self, store):
+        batch = [_test_key(n) for n in range(300)]
+
+        recorded = await store.record_greens(batch, evidence_event_id=7, run_id='r1', sha='abc')
+        view = await store.view(batch)
+
+        assert [(entry.unit_id, entry.key) for entry in recorded] == [(key.unit_id, key.key) for key in batch]
+        assert {(entry.evidence_event_id, entry.run_id, entry.sha) for entry in recorded} == {(7, 'r1', 'abc')}
+        assert view.entries == {(entry.unit_id, entry.key): entry for entry in recorded}
+
+    @pytest.mark.asyncio
+    async def test_a_batch_is_stamped_with_one_recorded_at(self, db_path):
+        store = _ticking_registry(db_path)
+
+        first = await store.record_greens(
+            [_test_key(n) for n in range(3)], evidence_event_id=7, run_id='r1', sha='abc',
+        )
+        second = await store.record_greens(
+            [_test_key(n) for n in range(3, 6)], evidence_event_id=8, run_id='r2', sha='def',
+        )
+
+        assert {entry.recorded_at for entry in first} == {_NOW}
+        assert {entry.recorded_at for entry in second} == {_NOW + timedelta(minutes=1)}
+
+    @pytest.mark.asyncio
+    async def test_a_batch_is_one_transaction(self, store, db_path):
+        batch = [_test_key(n) for n in range(1, 4)]
+        await store.policy_state()
+        _write_raw(
+            db_path,
+            f"CREATE TRIGGER refuse_t3 BEFORE INSERT ON entries WHEN NEW.unit_id = '{batch[2].unit_id}' "
+            "BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            (),
+        )
+
+        with pytest.raises(registry.RegistryError, match='refused'):
+            await store.record_greens(batch, evidence_event_id=7, run_id='r1', sha='abc')
+
+        assert (await store.view(batch[:2])).entries == {}
+
+    @pytest.mark.asyncio
+    async def test_an_empty_batch_records_nothing_and_opens_no_store(self, store, db_path):
+        assert await store.record_greens([], evidence_event_id=7, run_id='r1', sha='abc') == ()
+        assert not db_path.exists()
+
+
+class TestCandidates:
+    @pytest.mark.asyncio
+    async def test_each_asked_unit_yields_its_most_recent_greens_first(self, db_path):
+        store = _ticking_registry(db_path)
+        alpha = [
+            await store.record_green(_key(tree=t), evidence_event_id=n, run_id='r1', sha='abc')
+            for n, t in enumerate('abc', start=1)
+        ]
+        beta = await store.record_green(
+            _key('module:beta:test', tree='a'), evidence_event_id=9, run_id='r1', sha='abc',
+        )
+
+        candidates = await store.candidates(['module:alpha:test', 'module:beta:test'], per_unit=2)
+
+        assert candidates == (alpha[2].candidate, alpha[1].candidate, beta.candidate)
+        assert candidates[0] == registry.Candidate(
+            unit_id='module:alpha:test', key=alpha[2].key, entry_id=alpha[2].entry_id, evidence_event_id=3,
+        )
+
+    @pytest.mark.asyncio
+    async def test_unasked_and_unrecorded_units_contribute_nothing(self, db_path):
+        store = _ticking_registry(db_path)
+        await store.record_green(_key(), evidence_event_id=7, run_id='r1', sha='abc')
+        await store.record_green(_key('module:beta:test'), evidence_event_id=8, run_id='r1', sha='abc')
+
+        candidates = await store.candidates(['module:beta:test', 'module:gamma:test'], per_unit=16)
+
+        assert [candidate.unit_id for candidate in candidates] == ['module:beta:test']
+
+    @pytest.mark.asyncio
+    async def test_no_unit_ids_reads_nothing(self, db_path):
+        db_path.write_bytes(b'not a sqlite database, just bytes' * 64)
+
+        assert await _registry(db_path).candidates([], per_unit=16) == ()
+
+    @pytest.mark.asyncio
+    async def test_greens_from_any_host_are_eligible(self, db_path):
+        store = _ticking_registry(db_path)
+        local = await store.record_green(_key(tree='a'), evidence_event_id=7, run_id='local-run', sha='abc')
+        remote = await store.record_green(_key(tree='b'), evidence_event_id=8, run_id='laptop-run', sha='def')
+
+        candidates = await store.candidates(['module:alpha:test'], per_unit=16)
+
+        assert set(candidates) == {local.candidate, remote.candidate}
+
+
+class TestViewOf:
+    @pytest.mark.asyncio
+    async def test_it_holds_the_live_entry_of_each_present_pair(self, store):
+        present = await store.record_green(_key(tree='a'), evidence_event_id=7, run_id='r1', sha='abc')
+        absent = _key(tree='b')
+
+        view = await store.view_of([(present.unit_id, present.key), (absent.unit_id, absent.key)])
+
+        assert view.entries == {(present.unit_id, present.key): present}
+
+    @pytest.mark.asyncio
+    async def test_view_is_view_of_over_the_keys_pairs(self, store):
+        await store.record_green(_key(tree='a'), evidence_event_id=7, run_id='r1', sha='abc')
+        wanted = [_key(tree='a'), _key(tree='b')]
+
+        assert await store.view(wanted) == await store.view_of([(key.unit_id, key.key) for key in wanted])
+
+
+class TestKillSwitch:
+    @pytest.mark.parametrize('disabled_until', [None, _NOW + timedelta(days=14)])
+    def test_a_policy_states_kill_switch_carries_its_window(self, disabled_until):
+        state = registry.PolicyState(
+            disabled_until=disabled_until, reason='2 leaks' if disabled_until else None,
+            streak=2, leaks=('l1', 'l2'),
+        )
+
+        switch = state.kill_switch
+
+        assert switch == registry.KillSwitch(disabled_until=state.disabled_until, reason=state.reason)
+        for now in (_NOW, _NOW + timedelta(days=15)):
+            assert switch.is_disabled(now) is state.is_disabled(now)
+
+    def test_a_disable_without_a_reason_is_rejected_naming_the_field(self):
+        with pytest.raises(ValueError, match='disabled_until'):
+            registry.KillSwitch(disabled_until=_NOW, reason=None)
+
+    def test_a_naive_window_is_rejected(self):
+        with pytest.raises(ValueError, match='2026-11-10'):
+            registry.KillSwitch(disabled_until=datetime(2026, 11, 10), reason='2 leaks')
 
 
 class TestPrune:
@@ -215,7 +361,7 @@ class TestStoreFile:
         assert summary.entries_by_tier == {UnitTier.TREE: 1, UnitTier.MODULE: 1, UnitTier.TEST: 0}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('operation', ['view', 'record_green', 'summary'])
+    @pytest.mark.parametrize('operation', ['view', 'record_green', 'record_greens', 'summary', 'candidates'])
     @pytest.mark.parametrize('damage', ['garbage', 'directory'])
     async def test_a_damaged_store_is_a_registry_error_naming_it(self, db_path, operation, damage):
         if damage == 'garbage':
@@ -226,7 +372,9 @@ class TestStoreFile:
         calls = {
             'view': lambda: store.view([_key()]),
             'record_green': lambda: store.record_green(_key(), evidence_event_id=7, run_id='r1', sha='abc'),
+            'record_greens': lambda: store.record_greens([_key()], evidence_event_id=7, run_id='r1', sha='abc'),
             'summary': store.summary,
+            'candidates': lambda: store.candidates(['module:alpha:test'], per_unit=16),
         }
 
         with pytest.raises(registry.RegistryError, match=re.escape(str(db_path))):
@@ -276,3 +424,148 @@ class TestCorruptRows:
 
         with pytest.raises(registry.RegistryError, match=named):
             await store.view([key])
+
+
+def _recording(
+    module: str = 'alpha', name: str = 'test_a', *, reads: tuple[str, ...] = ('alpha/src/a.py',),
+    import_time: tuple[str, ...] = (), recorded_at: datetime = _NOW,
+) -> registry.TestRecording:
+    test_file = f'{module}/tests/test_{module}.py'
+    return registry.TestRecording(
+        module=module,
+        nodeid=f'{test_file}::{name}',
+        inputs=keys.RecordedInputs(
+            test_file=(test_file, 'f' * 40),
+            conftest_chain=(('conftest.py', 'c' * 40), (f'{module}/tests/conftest.py', 'd' * 40)),
+            reads=reads,
+            import_time=import_time,
+        ),
+        interpreter='/usr/bin/python3.13',
+        uv_lock_blob='l' * 40,
+        sha='s' * 40,
+        recorded_at=recorded_at,
+    )
+
+
+class TestTestRecordings:
+    @pytest.mark.asyncio
+    async def test_a_replaced_module_set_round_trips(self, store):
+        first, second = _recording(name='test_a'), _recording(name='test_b', reads=())
+
+        written = await store.replace_module_recordings('alpha', [first, second])
+        read = await store.test_recordings('alpha')
+
+        assert written == 2
+        assert read == {first.nodeid: first, second.nodeid: second}
+
+    @pytest.mark.asyncio
+    async def test_a_second_replace_leaves_only_its_rows_and_other_modules_alone(self, store):
+        await store.replace_module_recordings('alpha', [_recording(name='test_a'), _recording(name='test_b')])
+        beta = _recording('beta')
+        await store.replace_module_recordings('beta', [beta])
+        refreshed = _recording(name='test_a', reads=('alpha/src/a.py', 'alpha/src/b.py'))
+
+        await store.replace_module_recordings('alpha', [refreshed])
+
+        assert await store.test_recordings('alpha') == {refreshed.nodeid: refreshed}
+        assert await store.test_recordings('beta') == {beta.nodeid: beta}
+
+    @pytest.mark.asyncio
+    async def test_a_recordings_import_time_round_trips(self, store):
+        recorded = _recording(import_time=('pkg/a.py', 'pkg/b.py'))
+
+        await store.replace_module_recordings('alpha', [recorded])
+        read = await store.test_recordings('alpha')
+
+        assert read[recorded.nodeid].inputs.import_time == ('pkg/a.py', 'pkg/b.py')
+
+    @pytest.mark.asyncio
+    async def test_recordings_sharing_an_import_set_and_one_with_another_all_round_trip(self, store):
+        shared = ('pkg/a.py', 'pkg/b.py')
+        rows = [
+            _recording(name='test_a', import_time=shared),
+            _recording(name='test_b', import_time=shared),
+            _recording(name='test_c', import_time=('pkg/c.py',)),
+        ]
+
+        await store.replace_module_recordings('alpha', rows)
+
+        assert await store.test_recordings('alpha') == {row.nodeid: row for row in rows}
+
+    @pytest.mark.asyncio
+    async def test_a_second_replace_with_a_new_import_set_returns_only_the_new_set(self, store):
+        await store.replace_module_recordings('alpha', [_recording(import_time=('pkg/old.py',))])
+        refreshed = _recording(import_time=('pkg/new.py',))
+
+        await store.replace_module_recordings('alpha', [refreshed])
+
+        assert await store.test_recordings('alpha') == {refreshed.nodeid: refreshed}
+
+    @pytest.mark.asyncio
+    async def test_recordings_can_be_read_for_named_nodeids_only(self, store):
+        first, second = _recording(name='test_a'), _recording(name='test_b')
+        await store.replace_module_recordings('alpha', [first, second])
+
+        read = await store.test_recordings('alpha', nodeids=[second.nodeid, 'alpha/tests/test_alpha.py::gone'])
+
+        assert read == {second.nodeid: second}
+
+    @pytest.mark.asyncio
+    async def test_a_replace_refuses_a_recording_of_another_module(self, store):
+        with pytest.raises(ValueError, match="'beta'"):
+            await store.replace_module_recordings('alpha', [_recording('beta')])
+
+    @pytest.mark.asyncio
+    async def test_a_summary_counts_recordings_per_module(self, store):
+        await store.replace_module_recordings('alpha', [_recording()])
+        await store.replace_module_recordings('beta', [_recording('beta')])
+
+        summary = await store.summary()
+
+        assert summary.recordings_by_module == {'alpha': 1, 'beta': 1}
+
+    @pytest.mark.asyncio
+    async def test_a_summary_of_a_missing_store_has_no_recordings_and_creates_nothing(self, db_path):
+        summary = await _registry(db_path).summary()
+
+        assert summary.recordings_by_module == {}
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_summary_of_a_store_older_than_the_table_has_no_recordings_and_adds_none(self, db_path):
+        _write_raw(db_path, 'CREATE TABLE entries (entry_id INTEGER PRIMARY KEY, tier TEXT)', ())
+
+        summary = await _registry(db_path).summary()
+
+        assert summary.recordings_by_module == {}
+        conn = sqlite3.connect(db_path)
+        try:
+            tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        finally:
+            conn.close()
+        assert 'recordings' not in tables
+
+    @pytest.mark.parametrize(('changed', 'named'), [
+        ({'recorded_at': datetime(2026, 11, 10, 12, 0)}, 'recorded_at'),
+        ({'module': ''}, 'module'),
+        ({'nodeid': 'alpha/tests/test_alpha.py'}, 'nodeid'),
+    ])
+    def test_a_recording_breaking_its_invariants_is_refused_naming_the_field(self, changed, named):
+        with pytest.raises(ValueError, match=named):
+            dataclasses.replace(_recording(), **changed)
+
+    def test_a_recording_is_the_test_unit_of_its_nodeid(self):
+        recording = _recording()
+
+        assert recording.unit_id == f'test:{recording.nodeid}'
+
+    @pytest.mark.asyncio
+    async def test_a_large_module_set_is_written_in_one_call_with_one_recorded_at(self, db_path):
+        store = _ticking_registry(db_path)
+        recordings = [_recording(name=f'test_{n:03d}') for n in range(200)]
+
+        await store.replace_module_recordings('alpha', recordings)
+        read = await store.test_recordings('alpha')
+
+        assert len(read) == 200
+        assert {recording.recorded_at for recording in read.values()} == {_NOW}

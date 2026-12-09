@@ -29,6 +29,8 @@ from linked_worktree_copy import linked_worktree_copy, probe_env
 from reclaim_orphaned_worktrees import PARKING_ROOT_NAME
 from shared.project_layout import escalation_queue_dir, runs_db, tasks_db
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 

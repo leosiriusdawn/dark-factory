@@ -26,6 +26,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _landing_evidence_helpers import stub_landing_commit_check
+from _null_task_escalation import submit_null_task_escalation
 from _orch_helpers import (
     wire_clear_claim_then_set_status,
     wire_live_status_from_get_task,
@@ -265,7 +267,7 @@ def harness(tmp_path: Path, mock_orch_config):
     h.git_ops.find_merge_marker = AsyncMock(return_value=None)
     h.git_ops.find_task_citation_commit = AsyncMock(return_value='b' * 40)
     h.git_ops.warm_lane_ref_is_degenerate = AsyncMock(return_value=False)
-    h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=True)
+    stub_landing_commit_check(h.git_ops, merge=False)
     h._branch_is_degenerate = AsyncMock(return_value=False)
 
     # Real collaborators — the emission path writes to both.
@@ -636,7 +638,7 @@ class TestZeroDispositionChange:
         harness._delivered_checks_block = AsyncMock(return_value=None)
 
         with patch(
-            'orchestrator.harness.validate_landing_evidence',
+            'orchestrator.harness.validate_attributed_landing',
             AsyncMock(return_value=MagicMock(accepted=True)),
         ):
             result = await harness._reconcile_stranded_in_progress(mid_run=False)
@@ -1162,7 +1164,7 @@ class TestHumanParkedHoldsDoNotAlarm:
         """COUNTER-SIGNAL: a closed L2 is no longer in front of anyone."""
         harness, clock = clocked
         holder = _outside_l2(_queue(harness), 'esc-9-2', members=('esc-1',))
-        _queue(harness).resolve(holder.id, 'answered')
+        _queue(harness).resolve(holder.id, 'answered', resolution_class='actionable')
         _bind_reports(harness, {'T1': _pinned_hold(escalations=[_ref('esc-1', level=1)])})
 
         await _sweeps(harness, clock, 3)
@@ -1430,6 +1432,17 @@ class TestVetoStreakAlarmSurvivesRestart:
         await _sweeps(harness, clock, 1)
 
         assert _alarms(harness, 'T1') == []
+
+    async def test_a_null_task_id_record_does_not_stop_the_inheritance(self, clocked):
+        harness, clock = clocked
+        null_record = submit_null_task_escalation(_queue(harness))
+        _restart_with_prior_alarm(harness, deterministic_sweep=False)
+        _bind_reports(harness, {'T9': _report(claimant=_live_claimant())})
+
+        await _sweeps(harness, clock, 1)
+
+        assert _alarms(harness, 'T1') == []
+        assert null_record.id in {esc.id for esc in _queue(harness).get_pending()}
 
     async def test_a_task_still_held_keeps_one_alarm_until_the_hold_clears(
         self, clocked,

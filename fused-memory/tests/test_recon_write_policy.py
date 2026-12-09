@@ -27,13 +27,18 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from _census_helpers import census_lines
 from _fm_helpers import LoopFreedomProbe, as_async_run_git
 from shared.task_metadata import _BLESSED_METADATA_KEYS, parse_metadata
 
 import fused_memory.services.live_workflow_detector as detector_module
+from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import recon_write_policy
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
+
+pytestmark = pytest.mark.medium
 
 # Recon-stage agent_id used by the interceptor boundary tests (P1/P2/P3) —
 # matches test_task_write_agent_id.py's AGENT_ID so the recon-stage
@@ -144,23 +149,20 @@ def _async_detector(result: bool):
     return _fake
 
 
-def _capturing_async_detector(captured: dict, result: bool = False):
-    """Kwarg-capturing async ``is_workflow_live_for_task`` spy returning *result*."""
+def _install_capturing_detector(monkeypatch, result: bool = False) -> dict:
+    """Replace Gate 2's async ``is_workflow_live_for_task`` with a spy returning *result*.
+
+    Returns the dict the spy fills with the ``args`` and ``kwargs`` of its last call.
+    """
+    captured: dict = {}
+
     async def _spy(*args, **kwargs):
         captured['args'] = args
         captured['kwargs'] = kwargs
         return result
 
-    return _spy
-
-
-_SCHEMA_WARNING = 'task_metadata.schema_warning'
-
-
-def _discard_lines(caplog, source: str) -> list[str]:
-    """The census lines that name *source* as the reader that discarded metadata."""
-    messages = (r.getMessage() for r in caplog.records)
-    return [m for m in messages if _SCHEMA_WARNING in m and f'source={source}' in m]
+    monkeypatch.setattr(recon_write_policy, 'is_workflow_live_for_task', _spy)
+    return captured
 
 
 # ---------------------------------------------------------------------------
@@ -377,12 +379,7 @@ class TestCheckGate2LiveWorkflow:
         live_workflow_detector.ORCH_LIVE_INELIGIBLE_STATUSES) — otherwise a
         live orchestrator elsewhere in the project would falsely flag a
         terminal/deferred task's set_task_status write as gate-2-live."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
+        captured = _install_capturing_detector(monkeypatch)
         await _check('set_task_status', task_id='7', live_status='deferred')
 
         assert captured['kwargs'].get('status') == 'deferred'
@@ -396,17 +393,6 @@ class TestCheckGate2LiveWorkflow:
     # makes rule 5 — and hence the fix for task 3845's 3-cycle stall — reachable
     # at the one gate where the bare orchestrator lock actually blocks a write.
 
-    @staticmethod
-    def _capture_detector_kwargs(monkeypatch) -> dict:
-        """Install a kwarg-capturing is_workflow_live_for_task spy returning False."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
-        return captured
-
     async def test_gate_2_forwards_pure_gate_shape_from_task_metadata(self, monkeypatch):
         """THE FIX — a pending deterministic PURE GATE's metadata yields
         task_kind='deterministic' and pure_gate=True at the detector.
@@ -416,7 +402,7 @@ class TestCheckGate2LiveWorkflow:
         `operational_mode`/`execution_class` labels are deliberately NOT what the
         classification keys on — see is_pure_gate_metadata.
         """
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='3845',
@@ -437,7 +423,7 @@ class TestCheckGate2LiveWorkflow:
         """NARROWING — a deterministic task WITH `before_done` forwards
         pure_gate=False, so rule 5 stays inert and the orchestrator lock keeps
         protecting it from a recon race while it may be mid-deploy."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='7',
@@ -454,7 +440,7 @@ class TestCheckGate2LiveWorkflow:
 
     async def test_gate_2_forwards_normal_task_kind(self, monkeypatch):
         """An ordinary task forwards its task_kind with pure_gate=False."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='7',
@@ -469,7 +455,7 @@ class TestCheckGate2LiveWorkflow:
         """BACKWARD COMPATIBILITY — omitting task_metadata reproduces today's
         behavior exactly: task_kind=None, pure_gate=False. Every caller that
         does not pass the new kwarg is unaffected."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check('set_task_status', task_id='7', live_status='pending')
 
         assert captured['kwargs'].get('task_kind') is None
@@ -478,7 +464,7 @@ class TestCheckGate2LiveWorkflow:
     async def test_gate_2_coerces_json_string_task_metadata(self, monkeypatch):
         """A JSON-object-string metadata blob is resolved through
         metadata_dict.raw_metadata_dict, the shared wire rule."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='3845',
@@ -500,7 +486,7 @@ class TestCheckGate2LiveWorkflow:
         """FAIL-SAFE — anything that is not a dict / JSON-object string degrades
         to task_kind=None, pure_gate=False without raising, so an unparseable
         metadata blob leaves the task live rather than suppressing its signal."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         verdict = await _check(
             'set_task_status',
             task_id='7',
@@ -513,17 +499,17 @@ class TestCheckGate2LiveWorkflow:
         assert verdict.is_rejection is False
 
     @pytest.mark.parametrize(
-        ('task_metadata', 'census_lines'),
+        ('task_metadata', 'expected_census_count'),
         [('not json', 1), (42, 1), ('[]', 1), (['a'], 1), (None, 0), ('', 0)],
         ids=['invalid-json', 'int', 'json-list', 'list', 'none', 'empty-str'],
     )
     async def test_gate_2_logs_unreadable_task_metadata_once_and_absent_never(
-        self, monkeypatch, caplog, task_metadata, census_lines
+        self, monkeypatch, caplog, task_metadata, expected_census_count
     ):
         """Unreadable task_metadata still fails safe toward live, and is
         logged once under source=recon_write_policy.check; absent metadata
         is not logged."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         with caplog.at_level(logging.WARNING):
             await _check(
                 'set_task_status',
@@ -534,7 +520,7 @@ class TestCheckGate2LiveWorkflow:
 
         assert captured['kwargs'].get('task_kind') is None
         assert captured['kwargs'].get('pure_gate') is False
-        assert len(_discard_lines(caplog, 'recon_write_policy.check')) == census_lines
+        assert len(census_lines(caplog, 'recon_write_policy.check')) == expected_census_count
 
 
 # ---------------------------------------------------------------------------
@@ -588,17 +574,6 @@ class TestGate2CorroborationForwarding:
 
 
     @staticmethod
-    def _capture_detector_kwargs(monkeypatch) -> dict:
-        """Install a kwarg-capturing is_workflow_live_for_task spy returning False."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
-        return captured
-
-    @staticmethod
     def _snapshot(heartbeat: timedelta | None, **overrides) -> dict:
         """A task 599-shaped in-progress snapshot with a durable claimant.
 
@@ -628,7 +603,7 @@ class TestGate2CorroborationForwarding:
         forms and no corroborating signal can fire: no fresh claimant, no
         scheduler holder/park, no post-restart routing decision.
         """
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='599',
@@ -644,7 +619,7 @@ class TestGate2CorroborationForwarding:
     ):
         """DIFFERENTIAL — a live claimant corroborates, so the gate stays inert
         and a genuinely running pipeline is still protected from a recon race."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='599',
@@ -666,7 +641,7 @@ class TestGate2CorroborationForwarding:
         `render_live_workflow_section`'s `task.get('status') == 'in-progress'`
         guard. Every other status forwards None, so the detector gate cannot
         fire and this task changes nothing for them."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='599',
@@ -682,7 +657,7 @@ class TestGate2CorroborationForwarding:
     ):
         """BACKWARD COMPATIBILITY — the kwarg is optional. Every existing caller
         that does not pass it gets byte-for-byte today's detector inputs."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'set_task_status',
             task_id='599',
@@ -702,7 +677,7 @@ class TestGate2CorroborationForwarding:
     ):
         """FAIL-SAFE — a non-Mapping snapshot degrades to None without raising,
         so the write keeps being rejected rather than slipping through."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         verdict = await _check(
             'set_task_status',
             task_id='599',
@@ -717,12 +692,12 @@ class TestGate2CorroborationForwarding:
     async def test_raising_assembler_fails_safe_toward_live(self, monkeypatch, tmp_path):
         """FAIL-SAFE — an exception anywhere in the corroboration assembly is
         swallowed to None; check() never propagates it to the write path."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
 
         def _boom(*args, **kwargs):
             raise RuntimeError('corroboration exploded')
 
-        monkeypatch.setattr(recon_write_policy, 'corroboration_for_task', _boom)
+        monkeypatch.setattr(detector_module, 'corroboration_for_task', _boom)
 
         verdict = await _check(
             'set_task_status',
@@ -735,13 +710,70 @@ class TestGate2CorroborationForwarding:
         assert captured['kwargs'].get('corroborated') is None
         assert verdict.is_rejection is False
 
+    async def test_unreadable_corroboration_input_fails_safe_toward_live(
+        self, monkeypatch, tmp_path,
+    ):
+        """FAIL-SAFE — a raising scheduler-state read leaves the negative
+        verdict unknown, which forwards None: the stale heartbeat alone must
+        not let a recon write race a workflow the unread state might name."""
+        captured = _install_capturing_detector(monkeypatch)
+
+        def _unreadable(*args, **kwargs):
+            raise OSError('scheduler_state.json unreadable')
+
+        monkeypatch.setattr(detector_module, 'read_scheduler_state_strict', _unreadable)
+
+        await _check(
+            'set_task_status',
+            task_id='599',
+            project_root=str(tmp_path),
+            live_status='in-progress',
+            task_snapshot=self._snapshot(_STALE_HEARTBEAT),
+        )
+
+        assert captured['kwargs'].get('corroborated') is None
+
+    @pytest.mark.parametrize('live_status', ['pending', 'blocked', 'review'])
+    async def test_non_in_progress_status_performs_no_disk_read(
+        self, monkeypatch, tmp_path, live_status,
+    ):
+        """LAZINESS — the in-progress guard runs before either on-disk read,
+        so a write the gate cannot apply to pays for neither."""
+        _install_capturing_detector(monkeypatch)
+        reads: list[str] = []
+
+        def _recording_read(name):
+            def _read(*args, **kwargs):
+                reads.append(name)
+                return None
+            return _read
+
+        monkeypatch.setattr(
+            detector_module, 'read_scheduler_state_strict',
+            _recording_read('read_scheduler_state_strict'),
+        )
+        monkeypatch.setattr(
+            detector_module, 'orchestrator_started_at',
+            _recording_read('orchestrator_started_at'),
+        )
+
+        await _check(
+            'set_task_status',
+            task_id='599',
+            project_root=str(tmp_path),
+            live_status=live_status,
+            task_snapshot=self._snapshot(_STALE_HEARTBEAT, status=live_status),
+        )
+
+        assert reads == []
+
     async def test_task_metadata_forwarding_is_unchanged_alongside_task_snapshot(
         self, monkeypatch, tmp_path,
     ):
         """NON-REGRESSION — `task_snapshot` is purely additive. Task 3751's
         `status`/`task_kind`/`pure_gate` derivation from `task_metadata` is
         untouched when both kwargs are supplied."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         metadata = {'task_kind': 'deterministic', 'always_escalates': True}
         await _check(
             'set_task_status',
@@ -762,7 +794,7 @@ class TestGate2CorroborationForwarding:
     ):
         """SCOPE — Gate 2 is `set_task_status`-only, so `update_task` never
         reaches the detector at all and pays nothing for the new kwarg."""
-        captured = self._capture_detector_kwargs(monkeypatch)
+        captured = _install_capturing_detector(monkeypatch)
         await _check(
             'update_task',
             task_id='599',
@@ -772,6 +804,30 @@ class TestGate2CorroborationForwarding:
         )
 
         assert 'kwargs' not in captured
+
+
+class TestGate2ForwardsTheWorktreeAgeThreshold:
+    """check() forwards the stale-worktree threshold to the detector (task 4341)."""
+
+    pytestmark = pytest.mark.asyncio
+
+    @pytest.mark.parametrize('threshold', [12.0, None], ids=['tuned', 'disabled'])
+    async def test_an_explicit_threshold_is_forwarded(self, monkeypatch, threshold):
+        captured = _install_capturing_detector(monkeypatch)
+
+        await _check('set_task_status', max_worktree_age_hours=threshold)
+
+        assert captured['kwargs']['max_worktree_age_hours'] == threshold
+
+    async def test_an_omitted_threshold_forwards_the_default(self, monkeypatch):
+        captured = _install_capturing_detector(monkeypatch)
+
+        await _check('set_task_status')
+
+        assert (
+            captured['kwargs']['max_worktree_age_hours']
+            == DEFAULT_MAX_WORKTREE_AGE_HOURS
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -902,7 +958,7 @@ class TestExtractSnapshotToken:
         with caplog.at_level(logging.WARNING):
             assert recon_write_policy.extract_snapshot_token(metadata) is None
         source = 'recon_write_policy.extract_snapshot_token'
-        assert len(_discard_lines(caplog, source)) == 1
+        assert len(census_lines(caplog, source)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1362,7 +1418,7 @@ class TestIsTerminalAnnotationExempt:
                 {'metadata': '{not json'},
             ) is False
         source = 'recon_write_policy.terminal_annotation_merge'
-        assert len(_discard_lines(caplog, source)) == 1
+        assert len(census_lines(caplog, source)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1439,6 +1495,12 @@ def taskmaster():
     tm.remove_tasks = AsyncMock(return_value={'success': True})
     tm.add_dependency = AsyncMock(return_value={'success': True})
     tm.remove_dependency = AsyncMock(return_value={'success': True})
+    # Every cancel enumerates the task's children through these three reads.
+    tm.find_tasks_by_metadata = AsyncMock(return_value={
+        'results': [], 'total': 0, 'tasks_with_key': 0, 'malformed_metadata_ids': [],
+    })
+    tm.get_dependency_edges = AsyncMock(return_value={})
+    tm.get_statuses_raw = AsyncMock(return_value={})
     return tm
 
 
@@ -1746,6 +1808,36 @@ class TestInterceptorSetTaskStatusLiveWorkflowBoundary:
         taskmaster.set_task_status.assert_awaited_once()
 
 
+class TestInterceptorForwardsTheConfiguredWorktreeAge:
+    """A recon-stage set_task_status reads the threshold off the interceptor's live config."""
+
+    @pytest.mark.asyncio
+    async def test_a_threshold_set_after_construction_reaches_the_detector(
+        self, taskmaster, reconciler, event_buffer, monkeypatch,
+    ):
+        config = FusedMemoryConfig()
+        interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer, config=config)
+        config.reconciliation.live_workflow_max_worktree_age_hours = None
+        captured = _install_capturing_detector(monkeypatch)
+
+        await interceptor.set_task_status('1', 'in-progress', '/project', agent_id=AGENT_ID)
+
+        assert captured['kwargs']['max_worktree_age_hours'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_config_less_interceptor_forwards_the_default(
+        self, interceptor, monkeypatch,
+    ):
+        captured = _install_capturing_detector(monkeypatch)
+
+        await interceptor.set_task_status('1', 'in-progress', '/project', agent_id=AGENT_ID)
+
+        assert (
+            captured['kwargs']['max_worktree_age_hours']
+            == DEFAULT_MAX_WORKTREE_AGE_HOURS
+        )
+
+
 # ---------------------------------------------------------------------------
 # set_task_status forwards the task's metadata into check() (task 3751)
 # ---------------------------------------------------------------------------
@@ -1792,17 +1884,6 @@ class TestInterceptorSetTaskStatusForwardsTaskMetadata:
         monkeypatch.setattr(recon_write_policy, 'check', _spy)
         return captured
 
-    @staticmethod
-    def _spy_detector(monkeypatch) -> dict:
-        """Install a kwarg-capturing is_workflow_live_for_task spy returning False."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
-        return captured
-
     @pytest.mark.asyncio
     async def test_pure_gate_metadata_reaches_the_detector(
         self, interceptor, taskmaster, monkeypatch,
@@ -1816,7 +1897,7 @@ class TestInterceptorSetTaskStatusForwardsTaskMetadata:
         """
         taskmaster.get_task = AsyncMock(return_value=_GATE_TASK_3845)
         check_kwargs = self._spy_check(monkeypatch)
-        detector_kwargs = self._spy_detector(monkeypatch)
+        detector_kwargs = _install_capturing_detector(monkeypatch)
 
         await interceptor.set_task_status(
             '3845', 'cancelled', '/project', agent_id=AGENT_ID,
@@ -1895,7 +1976,7 @@ class TestInterceptorSetTaskStatusForwardsTaskMetadata:
             return_value={'id': '1', 'status': 'pending', 'title': 'T'},
         )
         check_kwargs = self._spy_check(monkeypatch)
-        detector_kwargs = self._spy_detector(monkeypatch)
+        detector_kwargs = _install_capturing_detector(monkeypatch)
 
         await interceptor.set_task_status(
             '1', 'in-progress', '/project', agent_id=AGENT_ID,
@@ -2020,17 +2101,6 @@ class TestGate2CorroborationInterceptorPlumbing:
         return captured
 
     @staticmethod
-    def _spy_detector(monkeypatch) -> dict:
-        """Install a kwarg-capturing is_workflow_live_for_task spy returning False."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured),
-        )
-        return captured
-
-    @staticmethod
     def _force_orchestrator_live(monkeypatch) -> None:
         from fused_memory.services import live_workflow_detector
 
@@ -2047,7 +2117,7 @@ class TestGate2CorroborationInterceptorPlumbing:
         task = self._task(timedelta(minutes=30))
         taskmaster.get_task = AsyncMock(return_value=task)
         check_kwargs = self._spy_check(monkeypatch)
-        detector_kwargs = self._spy_detector(monkeypatch)
+        detector_kwargs = _install_capturing_detector(monkeypatch)
 
         await interceptor.set_task_status(
             self._TASK_ID, 'pending', str(tmp_path), agent_id=AGENT_ID,
@@ -2388,11 +2458,23 @@ class TestGate2PendingAwaitingDependency:
     @staticmethod
     def _arrange(taskmaster, monkeypatch, task: dict, dependency_statuses) -> None:
         taskmaster.get_task = AsyncMock(return_value=task)
-        if isinstance(dependency_statuses, Exception):
-            taskmaster.get_statuses_raw = AsyncMock(side_effect=dependency_statuses)
-        else:
-            taskmaster.get_statuses_raw = AsyncMock(return_value=dependency_statuses)
+
+        async def statuses(project_root, tag=None, ids=None):
+            if ids is None:
+                return {}  # the cancel-children gate's project-wide read
+            if isinstance(dependency_statuses, Exception):
+                raise dependency_statuses
+            return dependency_statuses
+
+        taskmaster.get_statuses_raw = AsyncMock(side_effect=statuses)
         TestGate2PendingAwaitingDependency._force_orchestrator_live(monkeypatch)
+
+    @staticmethod
+    def _dependency_status_reads(taskmaster) -> list:
+        return [
+            call for call in taskmaster.get_statuses_raw.await_args_list
+            if call.kwargs.get('ids') is not None
+        ]
 
     @staticmethod
     async def _cancel(interceptor) -> dict:
@@ -2408,7 +2490,9 @@ class TestGate2PendingAwaitingDependency:
 
         assert result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
         taskmaster.set_task_status.assert_awaited_once()
-        taskmaster.get_statuses_raw.assert_awaited_once_with('/project', tag=None, ids=['9739'])
+        assert [call.kwargs for call in self._dependency_status_reads(taskmaster)] == [
+            {'tag': None, 'ids': ['9739']},
+        ]
 
     @pytest.mark.parametrize(
         ('dependencies', 'statuses'),
@@ -2485,7 +2569,7 @@ class TestGate2PendingAwaitingDependency:
 
         assert result.get('error_type') == 'ReconLiveWorkflowWriteRejected'
         taskmaster.set_task_status.assert_not_awaited()
-        taskmaster.get_statuses_raw.assert_not_awaited()
+        assert self._dependency_status_reads(taskmaster) == []
 
     @pytest.mark.asyncio
     async def test_deterministic_task_outside_rule_5_keeps_the_lock(
@@ -2656,10 +2740,12 @@ class TestInterceptorSetTaskStatusReconCheckOffload:
             return _read
 
         monkeypatch.setattr(
-            recon_write_policy, 'read_scheduler_state', _blocking_read('read_scheduler_state'),
+            detector_module,
+            'read_scheduler_state_strict',
+            _blocking_read('read_scheduler_state_strict'),
         )
         monkeypatch.setattr(
-            recon_write_policy,
+            detector_module,
             'orchestrator_started_at',
             _blocking_read('orchestrator_started_at'),
         )
@@ -2678,7 +2764,7 @@ class TestInterceptorSetTaskStatusReconCheckOffload:
             '599', 'pending', str(tmp_path), agent_id=AGENT_ID,
         )
 
-        assert sorted(reads) == ['orchestrator_started_at', 'read_scheduler_state']
+        assert sorted(reads) == ['orchestrator_started_at', 'read_scheduler_state_strict']
         probe.assert_loop_stayed_free()
 
     @pytest.mark.asyncio
@@ -2816,12 +2902,7 @@ class TestBothInterceptorCallSitesAwaitCheck:
         self, interceptor, taskmaster, monkeypatch,
     ):
         """SCOPE — Gate 2 remains `set_task_status`-only after the conversion."""
-        captured: dict = {}
-        monkeypatch.setattr(
-            recon_write_policy,
-            'is_workflow_live_for_task',
-            _capturing_async_detector(captured, result=True),
-        )
+        captured = _install_capturing_detector(monkeypatch, result=True)
         taskmaster.get_task = AsyncMock(
             return_value={'id': '1', 'status': 'in-progress', 'title': 'T'},
         )

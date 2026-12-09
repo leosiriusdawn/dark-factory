@@ -34,6 +34,8 @@ from shared.mcp_post import (
     post_mcp_tool_call,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 #: Every WARNING this module emits must be attributable to the shared

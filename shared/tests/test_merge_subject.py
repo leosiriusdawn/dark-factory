@@ -22,6 +22,8 @@ from shared.merge_subject import (
     rendered_prefix,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _BRANCHES = ['feat/12', 'task/v1.0', 'rel.v1+(x)/5', 'a/b/c', 'ünï/7', '\x00BRANCH\x00']
 _MAINS = ['trunk', 'main', 'release/2.0']
 

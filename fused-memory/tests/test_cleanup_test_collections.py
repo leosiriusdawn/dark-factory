@@ -33,6 +33,8 @@ from pathlib import Path
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = pytest.mark.medium
+
 SCRIPTS_DIR = Path(__file__).parent.parent / 'scripts'
 SCRIPT_PATH = SCRIPTS_DIR / 'cleanup_test_collections.py'
 BAKE_OFF_PATH = SCRIPTS_DIR / 'bake_off_storage_shape.py'
@@ -772,7 +774,7 @@ class TestReportingIsQuietWhenThereIsNothingToSay:
         Suffixes are letters only and the sizes are 3 and 7 so no digit can
         arrive incidentally from a name.
         """
-        import re  # noqa: PLC0415
+        import re
 
         mod = _mod()
         letters = 'abcdefghijk'

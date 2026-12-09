@@ -18,14 +18,13 @@ from enum import StrEnum
 from typing import Final, Literal, TypeVar, get_args
 
 from shared.declared_scope import DeclaredScopeBand
-from shared.followup_items import MAX_FOLLOWUP_ITEMS
 from shared.locking import files_to_modules, strip_directory_locks
 from shared.task_statuses import TaskStatus
 
+from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
+
 __all__ = [
     'HUB_SHARE',
-    'PACK_MAX_ITEMS',
-    'PACK_MAX_UNION_KEYS',
     'RIDER_RESERVE_DAYS',
     'RECIPES',
     'RIDER_RESERVE_MAX_DECLINES',
@@ -39,14 +38,13 @@ __all__ = [
     'exclusion',
     'hub_keys',
     'member_text_fp',
+    'pack_key',
     'pack_lock_keys',
     'rider_reserved',
     'survivor_of',
     'title_recipe',
 ]
 
-PACK_MAX_ITEMS: Final = MAX_FOLLOWUP_ITEMS
-PACK_MAX_UNION_KEYS = 15
 HUB_SHARE = 0.02
 RIDER_RESERVE_DAYS = 14
 RIDER_RESERVE_MAX_DECLINES = 3
@@ -155,8 +153,8 @@ def pack_lock_keys(files: Iterable[str], *, lock_depth: int) -> tuple[str, ...]:
 
 
 def _sha256_16(material: str) -> str:
-    # The 16-char shape of orchestrator/src/orchestrator/agents/triage.py::sha256_16, mirrored as
-    # candidate_key.py mirrors it.
+    # The 16-char shape of orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16,
+    # mirrored as candidate_key.py mirrors it.
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
@@ -282,8 +280,9 @@ class CandidatePack:
         )
 
 
-def _pack_key(chunk: Sequence[PackMember]) -> str:
-    pairs = sorted((m.task_id, m.text_fp) for m in chunk)
+def pack_key(members: Sequence[PackMember]) -> str:
+    """The key of *members* as one pack: their ids and text, whatever their order (decision 10)."""
+    pairs = sorted((m.task_id, m.text_fp) for m in members)
     return _sha256_16(_TEXT_FP_SEPARATOR.join(f'{task_id}:{text_fp}' for task_id, text_fp in pairs))
 
 
@@ -302,7 +301,7 @@ def _build_pack(generator: PackGenerator, key: str, chunk: Sequence[PackMember])
         members=tuple(sorted(m.task_id for m in chunk)),
         union_keys=tuple(sorted({k for m in chunk for k in m.lock_keys})),
         survivor=survivor_of(chunk),
-        pack_key=_pack_key(chunk),
+        pack_key=pack_key(chunk),
         rider_decline_hints=_decline_hints(chunk),
     )
 

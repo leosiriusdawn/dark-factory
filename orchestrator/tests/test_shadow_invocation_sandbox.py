@@ -1,4 +1,4 @@
-"""S6: a shadow cell's sandboxed legs reach the landlock wrapper, a corpus cell's do not (task 5386).
+"""S6: shadow and corpus cells' sandboxed legs both reach the landlock wrapper (tasks 5386, 9849).
 
 The dispatch path is the real one end to end: ``TaskWorkflow._invoke`` in a
 real detached eval worktree records the ``invoke_agent`` kwargs, and the REAL
@@ -8,7 +8,6 @@ Only the spawn itself is faked.
 
 from __future__ import annotations
 
-import json
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -17,13 +16,14 @@ import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
 from _workflow_helpers import FakeBriefing, FakeScheduler, _make_git_ops, fixed_prompt
-from shared.cli_invoke import AgentResult, _SubprocessResult
+from shared.cli_invoke import AgentResult
+from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, AgentRole
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.runner import build_eval_orch_config, eval_mcp_lifecycle
@@ -31,6 +31,8 @@ from orchestrator.evals.shadow_invocation import build_shadow_orch_config
 from orchestrator.evals.snapshots import create_eval_worktree
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import build_workflow
+
+pytestmark = pytest.mark.medium
 
 _IMPL = EvalConfig('probe', 'claude', 'sonnet', 'high')
 
@@ -46,23 +48,20 @@ class _EvalCell:
             project_root=self.repo, max_concurrent_tasks=1,
             git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin',
                           worktree_dir='.worktrees'),
+            sandbox=SandboxConfig(enabled=True, backend='landlock'),
         )
 
 
 @pytest.fixture
 def landlock_host(monkeypatch, tmp_path: Path) -> None:
     sandbox_dispatch.set_backend('landlock')
-    monkeypatch.setattr('orchestrator.agents.landlock.is_landlock_available', lambda: True)
+    monkeypatch.setattr('shared.sandbox.landlock.is_landlock_available', lambda: True)
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
 
 
 @pytest.fixture
-def pinned_claude(monkeypatch, tmp_path: Path) -> str:
-    exec_file = tmp_path / 'claude'
-    exec_file.write_text('#!/bin/sh\nexit 0\n')
-    exec_file.chmod(0o755)
-    monkeypatch.setenv('CLAUDE_BINARY', str(exec_file))
-    return str(exec_file)
+def pinned_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
+    return pin_claude_binary(monkeypatch, tmp_path)
 
 
 @pytest_asyncio.fixture
@@ -115,28 +114,14 @@ async def _dispatched_kwargs(
     return recorded[0]
 
 
-async def _spawned_argv(kwargs: dict[str, Any], monkeypatch) -> list[str]:
+async def _spawned_argv(kwargs: dict[str, Any]) -> list[str]:
     """Run the REAL ``invoke_agent`` on *kwargs*; return the argv it would spawn."""
-    captured: list[list[str]] = []
+    runner = RecordingRunner(canned_claude_result())
 
-    async def fake_run_subprocess(cmd: list[str], *args: Any, **kw: Any) -> _SubprocessResult:
-        captured.append(list(cmd))
-        return _SubprocessResult(
-            stdout=json.dumps({
-                'result': 'ok', 'is_error': False, 'subtype': 'success',
-                'cost_usd': 0.01, 'duration_ms': 100, 'num_turns': 1,
-                'session_id': 'test-session',
-            }),
-            stderr='', returncode=0, duration_ms=100, timed_out=False,
-        )
+    await invoke_agent(**kwargs, runner=runner)
 
-    monkeypatch.setattr('orchestrator.agents.invoke._run_subprocess', fake_run_subprocess)
-    monkeypatch.setattr('shared.cli_invoke._run_subprocess', fake_run_subprocess)
-
-    await invoke_agent(**kwargs)
-
-    assert len(captured) == 1, f'expected one spawn, got {captured!r}'
-    return captured[0]
+    assert len(runner.calls) == 1, f'expected one spawn, got {runner.calls!r}'
+    return runner.calls[0].wrapped_cmd()
 
 
 @pytest.mark.asyncio
@@ -157,7 +142,7 @@ async def test_shadow_implementer_is_strict_and_landlock_wrapped(
     assert kwargs['strict_mcp_config'] == scope.strict_mcp_config
     assert kwargs['sandbox_modules'] == scope.sandbox_modules
 
-    argv = await _spawned_argv(kwargs, monkeypatch)
+    argv = await _spawned_argv(kwargs)
 
     assert argv[1].endswith('landlock_exec.py')
     assert ('--writable', worktree) in zip(argv, argv[1:], strict=False)
@@ -166,29 +151,41 @@ async def test_shadow_implementer_is_strict_and_landlock_wrapped(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('landlock_host')
-async def test_corpus_eval_implementer_stays_unsandboxed(
+async def test_corpus_eval_implementer_is_landlock_wrapped(
     eval_cell: _EvalCell, pinned_claude: str, monkeypatch,
 ) -> None:
     orch = build_eval_orch_config(_IMPL, eval_cell.fixture, eval_cell.base_config())
+    shadow = build_shadow_orch_config(_IMPL, eval_cell.fixture, eval_cell.base_config())
+    worktree = str(eval_cell.worktree.resolve())
 
     kwargs = await _dispatched_kwargs(eval_cell, orch, IMPLEMENTER, monkeypatch)
+    shadow_kwargs = await _dispatched_kwargs(eval_cell, shadow, IMPLEMENTER, monkeypatch)
 
-    assert kwargs['sandbox_modules'] is None
+    assert kwargs['sandbox_modules'] == []
+    assert worktree in kwargs['sandbox_extras']
+    assert kwargs['sandbox_extras'] == shadow_kwargs['sandbox_extras']
 
-    argv = await _spawned_argv(kwargs, monkeypatch)
+    argv = await _spawned_argv(kwargs)
 
-    assert argv[0] == pinned_claude
-    assert not any(token.endswith('landlock_exec.py') for token in argv)
+    assert argv[1].endswith('landlock_exec.py')
+    assert ('--writable', worktree) in zip(argv, argv[1:], strict=False)
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('landlock_host')
-async def test_shadow_architect_is_strict_and_unsandboxed(
-    eval_cell: _EvalCell, monkeypatch,
+async def test_shadow_architect_is_strict_and_sandboxed(
+    eval_cell: _EvalCell, pinned_claude: str, monkeypatch,
 ) -> None:
     orch = build_shadow_orch_config(_IMPL, eval_cell.fixture, eval_cell.base_config())
+    worktree = str(eval_cell.worktree.resolve())
 
     kwargs = await _dispatched_kwargs(eval_cell, orch, ARCHITECT, monkeypatch)
 
     assert kwargs['strict_mcp_config'] is True
-    assert kwargs['sandbox_modules'] is None
+    assert kwargs['sandbox_modules'] == []
+    assert worktree in kwargs['sandbox_extras']
+
+    argv = await _spawned_argv(kwargs)
+
+    assert argv[1].endswith('landlock_exec.py')
+    assert ('--writable', worktree) in zip(argv, argv[1:], strict=False)

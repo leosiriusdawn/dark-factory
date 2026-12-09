@@ -14,17 +14,26 @@ are pinned in ``test_falkor_edge_search_integration.py``.
 from __future__ import annotations
 
 import inspect
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from _falkor_plans import projects_whole_property_map
 from _query_recorder import IssuedQuery, recording_driver
+from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.driver.search_interface.search_interface import SearchInterface
+from graphiti_core.errors import GroupIdValidationError
+from graphiti_core.models.edges.edge_db_queries import get_entity_edge_return_query
+from graphiti_core.models.nodes.node_db_queries import get_entity_node_return_query
 from graphiti_core.search import search_utils
 from graphiti_core.search.search_filters import SearchFilters
 
 from fused_memory.backends.falkor_edge_search import FalkorEdgeSearch
+from fused_memory.backends.falkor_entity_edges import ENTITY_EDGE_RETURN
+from fused_memory.backends.falkor_entity_nodes import ENTITY_NODE_RETURN
 from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
+from fused_memory.backends.relates_to_schema import ACTIVE_EDGE_PREDICATE
 
 if TYPE_CHECKING:
     from falkordb.asyncio import FalkorDB
@@ -70,14 +79,30 @@ SearchLeg = Callable[[_MultiTenantFalkorDriver], Awaitable[object]]
 # The legs graphiti-core hands to ``search_interface`` with NO NotImplementedError
 # fallback, which FalkorEdgeSearch returns to graphiti's built-in Cypher.
 DELEGATED_LEGS: dict[str, SearchLeg] = {
-    'node_fulltext_search': lambda driver: search_utils.node_fulltext_search(
-        driver, 'alpha beta', SearchFilters(), ['g']
-    ),
-    'node_similarity_search': lambda driver: search_utils.node_similarity_search(
-        driver, [0.1, 0.2, 0.3], SearchFilters(), ['g']
-    ),
     'episode_fulltext_search': lambda driver: search_utils.episode_fulltext_search(
         driver, 'alpha beta', SearchFilters(), ['g']
+    ),
+}
+
+# Every leg FalkorEdgeSearch answers with its own Cypher, driven through its graphiti-core caller.
+SERVED_LEGS: dict[str, SearchLeg] = {
+    'edge_fulltext_search': lambda driver: search_utils.edge_fulltext_search(
+        driver, 'alpha 877', SearchFilters(), ['g'], 20
+    ),
+    'edge_similarity_search': lambda driver: search_utils.edge_similarity_search(
+        driver, [0.1, 0.2, 0.3], None, None, SearchFilters(), ['g'], 20, 0.6
+    ),
+    'edge_bfs_search': lambda driver: search_utils.edge_bfs_search(
+        driver, ['origin'], 2, SearchFilters(), ['g'], 20
+    ),
+    'node_fulltext_search': lambda driver: search_utils.node_fulltext_search(
+        driver, 'alpha beta', SearchFilters(), ['g'], 20
+    ),
+    'node_similarity_search': lambda driver: search_utils.node_similarity_search(
+        driver, [0.1, 0.2, 0.3], SearchFilters(), ['g'], 20, 0.6
+    ),
+    'node_bfs_search': lambda driver: search_utils.node_bfs_search(
+        driver, ['origin'], SearchFilters(), 2, ['g'], 20
     ),
 }
 
@@ -114,15 +139,6 @@ class TestDelegatedLegsReachBuiltinCypher:
 
         assert result == []
         assert len(issued) == 1
-
-    @pytest.mark.asyncio
-    async def test_delegated_node_fulltext_keeps_the_hardened_query_builder(self) -> None:
-        """Delegation must still route through the task-3334 ``build_fulltext_query``."""
-        driver, issued = hardened_driver()
-
-        await DELEGATED_LEGS['node_fulltext_search'](driver)
-
-        assert issued[0].params['query'] == '(@group_id:"g") (alpha | beta)'
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('leg', INHERITED_LEGS)
@@ -164,6 +180,39 @@ CANNED_NODE_RECORD: dict[str, Any] = {
 }
 
 
+def test_every_overridden_leg_is_served_or_delegated() -> None:
+    assert sorted([*SERVED_LEGS, *DELEGATED_LEGS]) == OVERRIDDEN_LEGS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('leg', sorted(SERVED_LEGS))
+async def test_no_served_leg_asks_for_a_whole_property_map(leg: str) -> None:
+    """``properties(e)``/``properties(n)`` reply with every embedding vector, which graphiti then drops."""
+    driver, issued = hardened_driver()
+
+    await SERVED_LEGS[leg](driver)
+
+    assert issued != []
+    assert [query.cypher for query in issued if projects_whole_property_map(query.cypher)] == []
+
+
+def _column_aliases(projection: str) -> list[str]:
+    return re.findall(r'\bAS\s+(\w+)', projection)
+
+
+@pytest.mark.parametrize(
+    ('ours', 'graphitis'),
+    [
+        (ENTITY_EDGE_RETURN, get_entity_edge_return_query(GraphProvider.FALKORDB)),
+        (ENTITY_NODE_RETURN, get_entity_node_return_query(GraphProvider.FALKORDB)),
+    ],
+    ids=['edge', 'node'],
+)
+def test_return_projection_keeps_graphitis_columns(ours: str, graphitis: str) -> None:
+    """graphiti's record parser reads these columns; an upgrade adding one must fail here."""
+    assert _column_aliases(ours) == _column_aliases(graphitis)
+
+
 class TestEdgeFulltextSearch:
     @staticmethod
     async def _search(
@@ -187,10 +236,42 @@ class TestEdgeFulltextSearch:
     async def test_forwards_graphiti_params(self) -> None:
         _, issued = await self._search()
 
-        params = issued[0].params
-        assert params['query'] == '(@group_id:"g") (alpha | beta)'
-        assert params['group_ids'] == ['g']
-        assert params['limit'] == 20
+        (query,) = issued
+        assert query.params['query'] == '(@group_id:"g") (alpha | beta)'
+        assert query.params['group_ids'] == ['g']
+        assert query.params['limit'] == 20
+        assert 'e.group_id IN $group_ids' in query.cypher
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('text', 'group_ids'),
+        [
+            ('Please note _ is the Python throwaway variable', ['g']),
+            ('note `` empty code span', ['g']),
+            ('<alpha>{beta}[gamma] task 877', ['g']),
+            ('alpha beta', ['a-b']),
+            ('alpha beta', None),
+        ],
+    )
+    async def test_the_union_is_the_fulltext_query_graphiti_builds_for_every_leg(
+        self, text: str, group_ids: list[str] | None
+    ) -> None:
+        """The node and episode legs get theirs from graphiti's fulltext_query; the edge leg's union must not drift from it."""
+        driver, issued = hardened_driver([CANNED_EDGE_RECORD])
+        await search_utils.edge_fulltext_search(driver, text, SearchFilters(), group_ids, 20)
+
+        assert issued[-1].params['query'] == search_utils.fulltext_query(text, group_ids, driver)
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_group_id_is_refused_before_any_query(self) -> None:
+        """As graphiti's own fulltext_query does; build_edge_queries escapes group ids, it does not validate them."""
+        driver, issued = hardened_driver([CANNED_EDGE_RECORD])
+
+        with pytest.raises(GroupIdValidationError):
+            await search_utils.edge_fulltext_search(
+                driver, 'alpha beta', SearchFilters(), ['bad group'], 20
+            )
+        assert issued == []
 
     @pytest.mark.asyncio
     async def test_applies_graphiti_search_filter_predicates(self) -> None:
@@ -217,6 +298,66 @@ class TestEdgeFulltextSearch:
 
         assert edges == []
         assert issued == []
+
+
+class TestEdgeFulltextIdentifierTier:
+    """An edge matching every identifier term ranks first when the whole tier fits in the leg."""
+
+    LIMIT = 20
+
+    @classmethod
+    async def _issued(cls, query: str, tier_rows: int = 1) -> list[IssuedQuery]:
+        driver, issued = hardened_driver([CANNED_EDGE_RECORD] * tier_rows)
+        await search_utils.edge_fulltext_search(
+            driver, query, SearchFilters(edge_uuids=['x']), ['g'], cls.LIMIT
+        )
+        return issued
+
+    @pytest.mark.asyncio
+    async def test_the_tier_query_intersects_the_identifiers_under_the_leg_filters(self) -> None:
+        tier, _ = await self._issued('alpha 877')
+
+        assert tier.params['query'] == '(877)'
+        assert tier.params['tier_cap'] == self.LIMIT + 1
+        assert (tier.params['group_ids'], tier.params['edge_uuids']) == (['g'], ['x'])
+        assert '$group_ids' in tier.cypher
+        assert '$edge_uuids' in tier.cypher
+        assert 'ORDER BY' not in tier.cypher.upper()
+        assert 'MATCH' not in tier.cypher.upper()
+
+    @pytest.mark.asyncio
+    async def test_only_the_tier_query_applies_the_active_edge_predicate(self) -> None:
+        """Retired edges are not promoted, while the ranked rows keep graphiti's filter semantics."""
+        tier, union = await self._issued('alpha 877')
+
+        assert ACTIVE_EDGE_PREDICATE in tier.cypher
+        assert ACTIVE_EDGE_PREDICATE not in union.cypher
+
+    @pytest.mark.asyncio
+    async def test_the_union_ranks_the_tier_first_then_by_score(self) -> None:
+        _, union = await self._issued('alpha 877')
+
+        assert union.params['query'] == '(@group_id:"g") (alpha | 877)'
+        assert union.params['promoted_uuids'] == ['edge-uuid']
+        assert 'ORDER BY e.uuid IN $promoted_uuids DESC, score DESC' in union.cypher
+
+    @pytest.mark.asyncio
+    async def test_a_tier_that_exactly_fills_the_leg_is_promoted(self) -> None:
+        _, union = await self._issued('alpha 877', tier_rows=self.LIMIT)
+
+        assert union.params['promoted_uuids'] == ['edge-uuid'] * self.LIMIT
+
+    @pytest.mark.asyncio
+    async def test_a_tier_larger_than_the_leg_promotes_nothing(self) -> None:
+        _, union = await self._issued('alpha 877', tier_rows=self.LIMIT + 1)
+
+        assert union.params['promoted_uuids'] == []
+
+    @pytest.mark.asyncio
+    async def test_a_query_without_identifiers_issues_only_the_union(self) -> None:
+        (union,) = await self._issued('alpha beta')
+
+        assert union.params['promoted_uuids'] == []
 
 
 class TestEdgeSimilaritySearch:
@@ -428,6 +569,106 @@ class TestNodeBfsSearch:
             'n:Preference',
         ):
             assert query.cypher.count(predicate) == len(legs), predicate
+
+    @pytest.mark.asyncio
+    async def test_parses_records_into_entity_nodes(self) -> None:
+        nodes, _ = await self._search()
+
+        (node,) = nodes
+        assert (node.uuid, node.name, node.group_id, node.labels) == (
+            'node-uuid',
+            'alpha node',
+            'g',
+            ['Entity'],
+        )
+
+
+class TestNodeFulltextSearch:
+    @staticmethod
+    async def _search(
+        search_filter: SearchFilters | None = None, query: str = 'alpha beta'
+    ) -> tuple[list[Any], list[IssuedQuery]]:
+        driver, issued = hardened_driver([CANNED_NODE_RECORD])
+        nodes = await search_utils.node_fulltext_search(
+            driver, query, search_filter or SearchFilters(), ['g'], 20
+        )
+        return nodes, issued
+
+    @pytest.mark.asyncio
+    async def test_forwards_graphiti_params(self) -> None:
+        """The fulltext string comes from the task-3334 ``build_fulltext_query``."""
+        _, issued = await self._search()
+
+        (query,) = issued
+        assert query.params['query'] == '(@group_id:"g") (alpha | beta)'
+        assert query.params['group_ids'] == ['g']
+        assert query.params['limit'] == 20
+        assert 'n.group_id IN $group_ids' in query.cypher
+
+    @pytest.mark.asyncio
+    async def test_applies_graphiti_search_filter_predicates(self) -> None:
+        _, issued = await self._search(SearchFilters(node_labels=['Preference']))
+
+        assert 'n:Preference' in issued[0].cypher
+
+    @pytest.mark.asyncio
+    async def test_all_stopword_query_issues_nothing(self) -> None:
+        nodes, issued = await self._search(query='the and of')
+
+        assert nodes == []
+        assert issued == []
+
+    @pytest.mark.asyncio
+    async def test_parses_records_into_entity_nodes(self) -> None:
+        nodes, _ = await self._search()
+
+        (node,) = nodes
+        assert (node.uuid, node.name, node.group_id, node.labels) == (
+            'node-uuid',
+            'alpha node',
+            'g',
+            ['Entity'],
+        )
+
+
+class TestNodeSimilaritySearch:
+    @staticmethod
+    async def _search(
+        search_filter: SearchFilters | None = None, group_ids: Sequence[str] | None = ('g',)
+    ) -> tuple[list[Any], list[IssuedQuery]]:
+        driver, issued = hardened_driver([CANNED_NODE_RECORD])
+        nodes = await search_utils.node_similarity_search(
+            driver,
+            [0.1, 0.2, 0.3],
+            search_filter or SearchFilters(),
+            None if group_ids is None else list(group_ids),
+            20,
+            0.6,
+        )
+        return nodes, issued
+
+    @pytest.mark.asyncio
+    async def test_forwards_graphiti_params(self) -> None:
+        _, issued = await self._search()
+
+        (query,) = issued
+        assert query.params['search_vector'] == [0.1, 0.2, 0.3]
+        assert query.params['min_score'] == 0.6
+        assert query.params['limit'] == 20
+        assert query.params['group_ids'] == ['g']
+        assert 'n.group_id IN $group_ids' in query.cypher
+
+    @pytest.mark.asyncio
+    async def test_group_filter_is_omitted_without_group_ids(self) -> None:
+        _, issued = await self._search(group_ids=None)
+
+        assert 'group_ids' not in issued[0].params
+
+    @pytest.mark.asyncio
+    async def test_applies_graphiti_search_filter_predicates(self) -> None:
+        _, issued = await self._search(SearchFilters(node_labels=['Preference']))
+
+        assert 'n:Preference' in issued[0].cypher
 
     @pytest.mark.asyncio
     async def test_parses_records_into_entity_nodes(self) -> None:

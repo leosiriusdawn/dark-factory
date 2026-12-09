@@ -1,7 +1,7 @@
 // Module-contract tests for task_row_cells.js — the pure render DECISIONS
-// behind the two cells of a task row's claim column: the stranded badge at its
-// three sites (tab_tasks.jsx renderNode, tab_tasks.jsx TaskDetail, tabs.jsx
-// OrchTab) and the agent cell it sits beside at two of them.
+// behind a task row's cells: the stranded badge at its three sites
+// (tab_tasks.jsx renderNode, tab_tasks.jsx TaskDetail, tabs.jsx OrchTab), the
+// agent cell it sits beside at two of them, and TaskDetail's filed cell.
 //
 // WHAT THIS SUITE ASSERTS, AND WHAT IT DELIBERATELY DOES NOT. Only the RENDER
 // decision: which descriptor comes back, with what label/title/margin, and when
@@ -64,9 +64,15 @@ function loadTaskRowCells() {
 
 const cells = loadTaskRowCells().cells;
 
-const { strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, STRAND_TITLE, MUTED_COLOR } = cells;
+const {
+  strandBadgeState, agentCellState, locksCellState, schedulerLocksDatum, filedCellState,
+  titledDeps, STRAND_TITLE, MUTED_COLOR,
+} = cells;
 
-const EXPECTED_FUNCTION_NAMES = ['strandBadgeState', 'agentCellState', 'locksCellState', 'schedulerLocksDatum'];
+const EXPECTED_FUNCTION_NAMES = [
+  'strandBadgeState', 'agentCellState', 'locksCellState', 'schedulerLocksDatum', 'filedCellState',
+  'titledDeps',
+];
 const EXPECTED_EXPORT_NAMES = [...EXPECTED_FUNCTION_NAMES, 'STRAND_TITLE', 'MUTED_COLOR'];
 
 test('default-imported module exposes the task-row render decisions', () => {
@@ -450,4 +456,122 @@ test('schedulerLocksDatum: before the first /scheduler receipt nothing is known'
   const datum = schedulerLocksDatum(schedulerSnapshot([]), 'dark_factory', {});
   assert.equal(datum.state, 'unknown');
   assert.equal(datum.reason, 'not yet fetched');
+});
+
+// ---------------------------------------------------------------------------
+// filedCellState — the task's filing time, always beside its named proxy
+//
+// The date is the UTC calendar day of created_at; the source is shown
+// verbatim. A date with no named proxy is what this cell must never show.
+// ---------------------------------------------------------------------------
+
+const FILED_EM_DASH = loadTaskRowCells().window.DF_DATUM.EM_DASH;
+const NO_FILING_TIME = 'no creation time is recorded for this task';
+// Late in the UTC day, so a local-time slice shows the next day in any
+// positive-offset zone.
+const LATE_FILED = '2026-11-12T23:59:59.999Z';
+
+test('filedCellState: a stamped filing time shows its UTC date and names its proxy', () => {
+  assert.deepEqual(filedCellState({ created_at: LATE_FILED, created_at_source: 'stamped' }), {
+    text: '2026-11-12 (stamped)',
+    title: `filed ${LATE_FILED}; time proxy: stamped`,
+  });
+});
+
+for (const source of ['first_event', 'pending_since', 'updated_at']) {
+  test(`filedCellState: the backfill proxy ${source} is named verbatim`, () => {
+    assert.deepEqual(filedCellState({ created_at: LATE_FILED, created_at_source: source }), {
+      text: `2026-11-12 (${source})`,
+      title: `filed ${LATE_FILED}; time proxy: ${source}`,
+    });
+  });
+}
+
+test('filedCellState: a filing time with no recorded proxy says so', () => {
+  const expected = {
+    text: '2026-11-12 (source not recorded)',
+    title: `filed ${LATE_FILED}; time proxy not recorded`,
+  };
+  assert.deepEqual(filedCellState({ created_at: LATE_FILED, created_at_source: null }), expected);
+  assert.deepEqual(filedCellState({ created_at: LATE_FILED }), expected);
+  assert.deepEqual(filedCellState({ created_at: LATE_FILED, created_at_source: '' }), expected);
+});
+
+test('filedCellState: no recorded filing time is a placeholder that says so', () => {
+  const expected = { text: FILED_EM_DASH, title: NO_FILING_TIME };
+  assert.deepEqual(filedCellState({ created_at: null, created_at_source: 'stamped' }), expected);
+  assert.deepEqual(filedCellState({ created_at_source: 'stamped' }), expected);
+  assert.deepEqual(filedCellState({}), expected);
+  assert.deepEqual(filedCellState(null), expected);
+  assert.deepEqual(filedCellState(undefined), expected);
+});
+
+for (const raw of ['not-a-time', '', 12345]) {
+  test(`filedCellState: an unparseable created_at ${JSON.stringify(raw)} is a placeholder naming it`, () => {
+    assert.deepEqual(filedCellState({ created_at: raw, created_at_source: 'stamped' }), {
+      text: FILED_EM_DASH,
+      title: `${NO_FILING_TIME}: created_at ${JSON.stringify(raw)} is not a timestamp`,
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// titledDeps — a dependency chip's title is its own row's title
+//
+// Rows ship each dep as {id, done}; the title is looked up in the rows the
+// view holds, keyed by uid, and is '' when the view holds no row for it.
+// ---------------------------------------------------------------------------
+
+const DEP_ROW = { id: 'proj/T-1', title: 'alpha dep title' };
+const OTHER_ROW = { id: 'proj/T-2', title: 'beta dep title' };
+const ROWS_BY_ID = new Map([[DEP_ROW.id, DEP_ROW], [OTHER_ROW.id, OTHER_ROW]]);
+
+test('titledDeps: a dep with a row takes that row\'s title, from the title-less wire shape', () => {
+  const task = { id: 'proj/T-9', deps: [{ id: DEP_ROW.id, done: false }] };
+  assert.deepEqual(titledDeps(task, ROWS_BY_ID), [
+    { id: DEP_ROW.id, done: false, title: DEP_ROW.title },
+  ]);
+});
+
+test('titledDeps: the row\'s title wins over any title the dep entry still carries', () => {
+  const task = { id: 'proj/T-9', deps: [{ id: DEP_ROW.id, done: true, title: 'stale' }] };
+  assert.deepEqual(titledDeps(task, ROWS_BY_ID), [
+    { id: DEP_ROW.id, done: true, title: DEP_ROW.title },
+  ]);
+});
+
+test('titledDeps: a dep the view holds no row for is titled \'\' and keeps its id and done', () => {
+  const task = { id: 'proj/T-9', deps: [{ id: 'proj/T-999', done: true }] };
+  assert.deepEqual(titledDeps(task, ROWS_BY_ID), [{ id: 'proj/T-999', done: true, title: '' }]);
+});
+
+test('titledDeps: a task with missing or empty deps gives []', () => {
+  assert.deepEqual(titledDeps({ id: 'proj/T-9' }, ROWS_BY_ID), []);
+  assert.deepEqual(titledDeps({ id: 'proj/T-9', deps: [] }, ROWS_BY_ID), []);
+});
+
+test('titledDeps: returns new objects and leaves the task\'s deps unmutated', () => {
+  const task = {
+    id: 'proj/T-9',
+    deps: [{ id: DEP_ROW.id, done: false }, { id: 'proj/T-999', done: true }],
+  };
+  const before = structuredClone(task.deps);
+  const result = titledDeps(task, ROWS_BY_ID);
+  assert.deepEqual(task.deps, before);
+  result.forEach((dep, i) => assert.notEqual(dep, task.deps[i]));
+  assert.notEqual(result, task.deps);
+});
+
+test('titledDeps: preserves the order of the task\'s deps', () => {
+  const task = {
+    id: 'proj/T-9',
+    deps: [
+      { id: OTHER_ROW.id, done: true },
+      { id: 'proj/T-999', done: false },
+      { id: DEP_ROW.id, done: false },
+    ],
+  };
+  assert.deepEqual(titledDeps(task, ROWS_BY_ID).map((d) => d.id), [
+    OTHER_ROW.id, 'proj/T-999', DEP_ROW.id,
+  ]);
 });

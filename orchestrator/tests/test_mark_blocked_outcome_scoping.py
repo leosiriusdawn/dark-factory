@@ -28,6 +28,8 @@ from _workflow_helpers import (
     _build_workflow_with_escalation,
     _config,
     _make_git_ops,
+    lib_task_assignment,
+    submit_blocking_l0,
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -36,6 +38,8 @@ from orchestrator.config import UnblockAutoConfig
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
+
+pytestmark = pytest.mark.medium
 
 TASK_ID = '42'
 FOLD_CATEGORY = 'preexisting_main_break'
@@ -60,18 +64,7 @@ def git_repo(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def task_assignment() -> TaskAssignment:
-    return TaskAssignment(
-        task_id=TASK_ID,
-        task={
-            'id': TASK_ID,
-            'title': 'X',
-            'description': 'Y',
-            'status': 'pending',
-            'metadata': {'files': ['lib']},
-            'dependencies': [],
-        },
-        modules=['lib'],
-    )
+    return lib_task_assignment(TASK_ID)
 
 
 def _submit_l0(
@@ -81,18 +74,10 @@ def _submit_l0(
     summary: str,
     dedupe_fingerprint: str | None = None,
 ) -> Escalation:
-    esc = Escalation(
-        id=queue.make_id(TASK_ID),
-        task_id=TASK_ID,
-        agent_role='implementer',
-        severity='blocking',
-        category=category,
-        summary=summary,
-        detail=summary,
-        dedupe_fingerprint=dedupe_fingerprint,
+    return submit_blocking_l0(
+        queue, TASK_ID, agent_role='implementer', category=category,
+        summary=summary, detail=summary, dedupe_fingerprint=dedupe_fingerprint,
     )
-    queue.submit(esc)
-    return esc
 
 
 def _make_busy_on_older_l0_steward(

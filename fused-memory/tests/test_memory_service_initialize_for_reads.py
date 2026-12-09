@@ -14,22 +14,34 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from _fm_helpers import MockEdge
+from _injected_backends import injected_backends
 
 from fused_memory.models.scope import Scope
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 
 
+def _service(build_memory_service, config, **collaborators):
+    service = build_memory_service(
+        config, graphiti=MagicMock(), mem0=MagicMock(), **collaborators,
+    )
+    injected_backends(service).graphiti.initialize = AsyncMock()
+    injected_backends(service).graphiti.close = AsyncMock()
+    injected_backends(service).mem0.close = AsyncMock()
+    return service
+
+
 @pytest_asyncio.fixture
-async def svc(mock_config):
-    service = MemoryService(mock_config)
-    service.graphiti = MagicMock()
-    service.graphiti.initialize = AsyncMock()
-    service.graphiti.close = AsyncMock()
-    service.mem0 = MagicMock()
-    service.mem0.close = AsyncMock()
+async def svc(mock_config, build_memory_service):
+    service = _service(build_memory_service, mock_config)
     yield service
     await service.close()
+
+
+async def _assert_the_queue_store_is_unopened(service) -> None:
+    with pytest.raises(RuntimeError):
+        await service.durable_queue.get_stats()
+    with pytest.raises(RuntimeError):
+        await service.start()
 
 
 async def _seed_planned_registry(data_dir: Path) -> None:
@@ -43,7 +55,7 @@ async def _seed_planned_registry(data_dir: Path) -> None:
 async def test_graph_maintenance_is_skipped(svc):
     await svc.initialize_for_reads()
 
-    svc.graphiti.initialize.assert_awaited_once_with(skip_maintenance=True)
+    injected_backends(svc).graphiti.initialize.assert_awaited_once_with(skip_maintenance=True)
 
 
 @pytest.mark.asyncio
@@ -54,7 +66,7 @@ async def test_no_queue_dir_state_is_created_when_none_exists(svc, mock_config, 
     with caplog.at_level(logging.WARNING):
         await svc.initialize_for_reads()
 
-    assert svc.durable_queue is None
+    await _assert_the_queue_store_is_unopened(svc)
     assert svc.overreach_shadow is None
     assert svc.planned_episode_registry is None
     assert not data_dir.exists()
@@ -72,7 +84,7 @@ async def test_a_populated_queue_dir_gains_no_queue_or_sidecar(svc, mock_config)
     await svc.initialize_for_reads()
 
     assert sorted(p.name for p in data_dir.glob('*.db')) == ['planned_episodes.db']
-    assert svc.durable_queue is None
+    await _assert_the_queue_store_is_unopened(svc)
     registry = svc.planned_episode_registry
     assert registry is not None
     assert await registry.get_planned_uuids('proj') == {'ep-1'}
@@ -83,14 +95,14 @@ async def test_a_populated_queue_dir_gains_no_queue_or_sidecar(svc, mock_config)
 @pytest.mark.asyncio
 async def test_search_and_count_run_on_the_read_open(svc, mock_config):
     await _seed_planned_registry(Path(mock_config.queue.data_dir))
-    svc.graphiti.search = AsyncMock(return_value=[
+    injected_backends(svc).graphiti.search = AsyncMock(return_value=[
         MockEdge(fact='seen only in a plan', uuid='edge-planned', episodes=['ep-1']),
         MockEdge(fact='seen in an observation', uuid='edge-observed', episodes=['ep-2']),
     ])
-    svc.mem0.search = AsyncMock(return_value={'results': [
+    injected_backends(svc).mem0.search = AsyncMock(return_value={'results': [
         {'id': 'mem-1', 'memory': 'a mem0 fact', 'score': 0.9, 'metadata': {}},
     ]})
-    svc.mem0.count_by_metadata = AsyncMock(return_value=3)
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=3)
 
     await svc.initialize_for_reads()
     results = await svc.search('fact', project_id='proj', stores=['graphiti', 'mem0'])
@@ -99,20 +111,22 @@ async def test_search_and_count_run_on_the_read_open(svc, mock_config):
     assert not results.degraded, results.failure_diagnostics
     assert sorted(r.id for r in results) == ['edge-observed', 'mem-1']
     assert count == 3
-    svc.mem0.count_by_metadata.assert_awaited_once_with(
+    injected_backends(svc).mem0.count_by_metadata.assert_awaited_once_with(
         Scope(project_id='proj'), {'category': 'procedural_knowledge'},
     )
 
 
 @pytest.mark.asyncio
-async def test_a_wired_registry_is_kept(svc, mock_config):
+async def test_an_injected_registry_is_kept(build_memory_service, mock_config):
     data_dir = Path(mock_config.queue.data_dir)
     wired = PlannedEpisodeRegistry(data_dir=data_dir)
     await wired.initialize()
-    svc.set_planned_registry(wired)
+    svc = _service(build_memory_service, mock_config, planned_registry=wired)
+    try:
+        await svc.initialize_for_reads()
 
-    await svc.initialize_for_reads()
-
-    assert svc.planned_episode_registry is wired
-    await wired.register('ep-1', 'proj')
-    assert await wired.get_planned_uuids('proj') == {'ep-1'}
+        assert svc.planned_episode_registry is wired
+        await wired.register('ep-1', 'proj')
+        assert await wired.get_planned_uuids('proj') == {'ep-1'}
+    finally:
+        await svc.close()

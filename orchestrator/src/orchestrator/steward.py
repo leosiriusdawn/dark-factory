@@ -1,13 +1,19 @@
-"""Per-task persistent steward — autonomous escalation handler.
+"""Per-task steward — autonomous escalation handler.
 
-The steward maintains a single Claude session across all escalations for a task,
-accumulating context via ``--resume``.  It handles both blocking escalations
-(code fixes) and review suggestion triage (create tasks / write conventions /
-dismiss).
+``steward_session_mode`` decides what one escalation's session inherits from the
+last.  Under the default ``fresh_per_l0`` every handling starts a new Claude
+session with the full briefing plus a digest of the L0s this steward already
+concluded and a count of the sessions that already ran on this L0 without
+concluding it (both rendered by ``orchestrator/agents/steward_digest.py``);
+under ``resume`` one session is carried across escalations via ``--resume``.
+Both share the cap-hit resume within one L0.  The steward handles both blocking
+escalations (code fixes) and review suggestion triage (create tasks / write
+conventions / dismiss).
 
 Lifecycle:
 - Started lazily on first escalation (not at workflow start).
-- Each escalation either resumes the existing session or creates a fresh one.
+- Each handling starts a fresh session (``fresh_per_l0``) or resumes the carried
+  one (``resume``).
 - Budget-capped at $12 lifetime; auto-re-escalates to level-1 on exhaustion.
 - Each escalation gets up to steward_max_attempts total attempts (default 1) before re-escalating to level-1.
 - **Every give-up path dismisses its own L0 before publishing an outcome**
@@ -45,22 +51,24 @@ import contextlib
 import json
 import logging
 from collections.abc import MutableMapping, MutableSet
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from escalation.classify import closed_by_non_sweep_resolver
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import (
-    AllAccountsCappedException,
     invoke_with_cap_retry,
     is_timed_out_with_progress,
 )
 from shared.proc_group import terminate_process_group
 from shared.process_cost import next_resume_prior
 
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import STEWARD
+from orchestrator.agents.steward_digest import EarlierAttempts, HandledL0
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
 from orchestrator.routing import RoleDefaults
@@ -71,7 +79,7 @@ from orchestrator.workflow_types import (
     StewardInterrupted,
     StewardReescalatedL1,
     StewardResolved,
-    classify_failure,
+    WorkflowState,
 )
 
 if TYPE_CHECKING:
@@ -81,11 +89,11 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
+    from shared.usage_gate import UsageGate
 
     from orchestrator.agents.briefing import BriefingAssembler
     from orchestrator.config import OrchestratorConfig
     from orchestrator.mcp_lifecycle import McpLifecycle
-    from orchestrator.usage_gate import UsageGate
     from orchestrator.workflow_types import StewardOutcome
 
 logger = logging.getLogger(__name__)
@@ -134,7 +142,7 @@ class StewardMetrics:
 
 
 class TaskSteward:
-    """Per-task persistent steward — handles escalations via a resumable session."""
+    """Per-task steward — handles each escalation in the session ``steward_session_mode`` selects."""
 
     def __init__(
         self,
@@ -166,6 +174,7 @@ class TaskSteward:
         self._session_reported_total_usd: float | None = None
         self._stopped = False
         self._task: asyncio.Task | None = None
+        self._escalation_in_hand: str | None = None
         # The four guards below are restart-durable and TTL-bounded (task
         # 5352), keyed by (TASK, escalation id): one file per task under
         # <project_root>/data/orchestrator/guards/<guard>/<task_id>.json, so a
@@ -199,11 +208,6 @@ class TaskSteward:
             ),
             ttl=_STEWARD_GUARD_TTL,
         )
-        # Paid-for pre-triage outcome per escalation id (task 5821): every
-        # re-handle of the same L0 (timeout / empty-output re-queue) would
-        # otherwise pay for triage again.  Holds the fallback (original)
-        # escalation too when triage ran and produced no usable verdict.
-        self._pretriaged: dict[str, Escalation] = {}
         # Escalations a steward has permanently given up on — TERMINAL for this
         # TASK, never re-handled (task 3170, fix B).  Before this existed
         # nothing recorded that a cap had already fired, so ANY early return
@@ -235,10 +239,17 @@ class TaskSteward:
         # and the wip-gated guards below default to wip=False in that case.
         self._outcome_channel: asyncio.Queue[PublishedStewardOutcome] | None = None
         self._wip_probe: Callable[[], Awaitable[bool]] | None = None
+        # The L0s this instance concluded, oldest first.
+        self._handled: tuple[HandledL0, ...] = ()
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    @property
+    def escalation_in_hand(self) -> str | None:
+        """The id of the escalation whose handling is in progress, or None while idle."""
+        return self._escalation_in_hand
 
     async def start(self) -> None:
         """Start the steward event loop as a background asyncio.Task."""
@@ -270,10 +281,13 @@ class TaskSteward:
         """
         self._wip_probe = probe
 
-    def _publish_outcome(self, escalation_id: str, outcome: StewardOutcome) -> None:
-        """Put *outcome*, tagged with *escalation_id*, on the registered channel.
+    def _publish_outcome(self, escalation: Escalation, outcome: StewardOutcome) -> None:
+        """Record *escalation*'s conclusion and put *outcome*, tagged with its id, on the channel.
 
-        No-op when no channel is set.
+        Publication reaches the instance's handled-L0 record (``_handled``, the
+        digest a fresh session is briefed with) and the workflow channel.  The
+        record is kept whether or not a channel is set; the channel put is a
+        no-op when none is.
 
         Synchronous (``put_nowait``, not ``await queue.put``) so it is safe
         to call from both async call sites (``_handle_escalation``) and sync
@@ -281,10 +295,47 @@ class TaskSteward:
         unbounded by construction here, so ``put_nowait`` never raises
         ``QueueFull``.
         """
+        self._handled = (
+            *self._handled, HandledL0(escalation.id, escalation.category, outcome),
+        )
         if self._outcome_channel is not None:
             self._outcome_channel.put_nowait(
-                PublishedStewardOutcome(escalation_id, outcome),
+                PublishedStewardOutcome(escalation.id, outcome),
             )
+
+    def _carries_session_across_l0s(self) -> bool:
+        """The one membership rule of the ``steward_session_mode`` axis.
+
+        Read at use time, so a hot reload applies from the next handling.
+        """
+        return self.config.steward_session_mode == 'resume'
+
+    def _briefing_digest(self) -> tuple[HandledL0, ...]:
+        """The concluded L0s a full briefing carries: ``self._handled`` under ``fresh_per_l0``.
+
+        Under ``resume`` it is ``()`` on every full briefing, including the ones
+        built for a session that holds no history (the first L0, the L0 after an
+        empty-output drop, a fresh retry after a rejected resume). That keeps the
+        resume arm byte-identical to the pre-5819 steward, which is what makes it
+        the shadow-eval comparison arm (task 5820).
+        """
+        return () if self._carries_session_across_l0s() else self._handled
+
+    def _earlier_attempts(self, escalation_id: str) -> EarlierAttempts:
+        """The sessions that already ran on *escalation_id* without concluding it, for a full briefing.
+
+        Read off the per-escalation guard counters under ``fresh_per_l0``, so a
+        re-handle after a timeout kill, a left-pending attempt or an empty
+        output knows it is not the first.  Under ``resume`` it is always empty,
+        for the same byte parity as :meth:`_briefing_digest`.
+        """
+        if self._carries_session_across_l0s():
+            return EarlierAttempts()
+        return EarlierAttempts(
+            timed_out=self._timeout_counts.get(escalation_id, 0),
+            left_pending=self._retry_counts.get(escalation_id, 0),
+            no_output=self._empty_output_counts.get(escalation_id, 0),
+        )
 
     async def stop(self) -> None:
         """Cancel the steward loop and cleanup."""
@@ -341,7 +392,11 @@ class TaskSteward:
                     self._log_capped_idle_once()
                     await asyncio.sleep(1)
                     continue
-                await self._handle_escalation(escalation)
+                self._escalation_in_hand = escalation.id
+                try:
+                    await self._handle_escalation(escalation)
+                finally:
+                    self._escalation_in_hand = None
                 self._capped_idle_logged = False  # a live escalation ends the idle state
                 loop_error_count = 0  # reset on a clean iteration
             except asyncio.CancelledError:
@@ -501,7 +556,7 @@ class TaskSteward:
     # ------------------------------------------------------------------
 
     async def _handle_escalation(self, escalation: Escalation) -> None:
-        """Handle a single escalation via the persistent session.
+        """Handle a single escalation: fresh session or carried one, per ``steward_session_mode``.
 
         **Every give-up path below dismisses its own L0 before publishing an
         outcome** (task 3170) — ``_auto_escalate_to_human`` does it as part of
@@ -616,22 +671,8 @@ class TaskSteward:
 
         cwd = self.worktree
 
-        # Pre-triage large suggestion sets before invoking the steward session
-        if escalation.category == 'review_suggestions' and escalation.detail:
-            try:
-                suggestions = json.loads(_strip_hash_prefix(escalation.detail))
-            except (json.JSONDecodeError, TypeError):
-                suggestions = []
-            if len(suggestions) >= self.config.suggestion_triage_threshold:
-                logger.info(
-                    f'Steward for task {self.task_id}: pre-triaging '
-                    f'{len(suggestions)} suggestions'
-                )
-                escalation = await self._pre_triage_suggestions(escalation)
-                # The CLI checks --max-budget-usd only between turns, so a
-                # triage can overshoot the headroom its own guard left.
-                if self._give_up_if_lifetime_budget_spent(escalation):
-                    return
+        if not self._carries_session_across_l0s():
+            self._drop_session()
 
         # Prompt: initial (full briefing) vs continuation (just the escalation)
         is_initial = self._session_id is None
@@ -647,6 +688,8 @@ class TaskSteward:
                 escalation=escalation.to_dict(),
                 pending_escalations=pending_dicts,
                 worktree=self.worktree,
+                handled=self._briefing_digest(),
+                earlier_attempts=self._earlier_attempts(escalation.id),
             )
         else:
             prompt = await self.briefing.build_steward_continuation_prompt(
@@ -688,10 +731,11 @@ class TaskSteward:
         if self.event_store:
             self.event_store.emit(
                 EventType.invocation_end,
-                task_id=self.task_id, phase='escalated', role='steward',
+                task_id=self.task_id, phase=WorkflowState.ESCALATED.value, role='steward',
                 cost_usd=result.cost_usd, duration_ms=result.duration_ms,
                 data={
-                    'turns': result.turns, 'success': result.success,
+                    'turns': result.turns, 'agentic_turns': result.agentic_turns,
+                    'success': result.success,
                     'escalation_id': escalation.id,
                     'category': escalation.category,
                     'retry_count': retry_count,
@@ -780,7 +824,7 @@ class TaskSteward:
                 or escalation.summary
             )
             self._publish_outcome(
-                escalation.id, StewardResolved(resolution_text=resolution_text),
+                escalation, StewardResolved(resolution_text=resolution_text),
             )
 
     # ------------------------------------------------------------------
@@ -825,7 +869,7 @@ class TaskSteward:
         per_invocation_budget: float,
         escalation: Escalation,
     ):
-        """Invoke the steward agent, resuming the session if one exists.
+        """Invoke the steward agent, resuming the carried session if there is one.
 
         Delegates the account-failover cap-retry loop (usage-gate slot
         management, cap-hit detection, the zero-output wedge guard, 401/403
@@ -837,7 +881,12 @@ class TaskSteward:
         armed resume, and that replacement is reported
         (``_note_rejected_resume``).
 
-        The steward is always a LIVE continuation, never a crash-recovery
+        Under ``fresh_per_l0`` ``_handle_escalation`` has already dropped the
+        session, so nothing is carried in and the only resume left is the
+        shared loop's cap-hit resume within this L0; under ``resume`` the
+        session carried from the previous L0 is resumed.
+
+        A steward resume is always a LIVE continuation, never a crash-recovery
         resume: ``prompt`` (built by ``_handle_escalation``) carries the new
         escalation's content, which the resumed session has not seen yet.
         This passes ``resume_delivers_prompt=True`` so the shared loop
@@ -849,10 +898,7 @@ class TaskSteward:
         once that record is no longer pending, so a retry never re-runs
         finished work.  Otherwise it rebuilds the full initial prompt from
         the LIVE record and freshly-gathered pending escalations; a fresh
-        retry sends it, a resumed one keeps its own continuation.  The
-        handled copy's ``detail``/``summary`` are laid over the live record
-        because pre-triage replaces exactly those two fields on a copy it
-        never persists.
+        retry sends it, a resumed one keeps its own continuation.
         """
         async def rebuild_prompt() -> str | None:
             live = self.escalation_queue.get(escalation.id)
@@ -866,11 +912,11 @@ class TaskSteward:
             ]
             return await self.briefing.build_steward_initial_prompt(
                 task=self.task,
-                escalation=replace(
-                    live, detail=escalation.detail, summary=escalation.summary,
-                ).to_dict(),
+                escalation=live.to_dict(),
                 pending_escalations=pending_dicts,
                 worktree=self.worktree,
+                handled=self._briefing_digest(),
+                earlier_attempts=self._earlier_attempts(escalation.id),
             )
 
         # Route resolution (task η): resolve model/effort/max_turns through the
@@ -883,8 +929,10 @@ class TaskSteward:
         # the routing_decision event records the actually-applied cap + a
         # budget_usd_advisory flag — otherwise cost triage would read the
         # advisory resolved budget_usd as the enforced ceiling.
+        system_prompt = STEWARD.system_prompt
         decision = await resolve_and_record_route(
             role_name='steward',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 STEWARD.default_model, 'high',
                 STEWARD.default_budget, STEWARD.default_max_turns,
@@ -896,17 +944,20 @@ class TaskSteward:
             event_store=self.event_store,
             cost_store=self.cost_store,
             applied_budget_usd=per_invocation_budget,
+            phase=WorkflowState.ESCALATED,
         )
         kwargs: dict = dict(
             prompt=prompt,
-            system_prompt=STEWARD.system_prompt,
+            system_prompt=system_prompt,
             cwd=cwd,
             model=decision.model,
             max_turns=decision.max_turns,
             max_budget_usd=per_invocation_budget,
             timeout_seconds=self.config.timeouts.steward,
             allowed_tools=STEWARD.allowed_tools or None,
+            disallowed_tools=STEWARD.disallowed_tools or None,
             mcp_config=mcp_config,
+            strict_mcp_config=invocation_scope(self.config, STEWARD).strict_mcp_config,
             effort=decision.effort,
         )
         if self._session_id is not None:
@@ -944,6 +995,10 @@ class TaskSteward:
             task_id=self.task_id,
             project_id=self.config.fused_memory.project_id,
             role='steward',
+            work_class=WorkClass(
+                kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
+                role='steward', task_id=self.task_id,
+            ),
             **kwargs,
         )
 
@@ -993,191 +1048,6 @@ class TaskSteward:
         """Start the next invocation fresh: forget the session and its prior total together."""
         self._session_id = None
         self._session_reported_total_usd = None
-
-    # ------------------------------------------------------------------
-    # Pre-triage for large suggestion sets
-    # ------------------------------------------------------------------
-
-    async def _pre_triage_suggestions(
-        self, escalation: Escalation,
-    ) -> Escalation:
-        """Run a lightweight triage agent on large suggestion sets.
-
-        Returns the escalation with its detail field replaced by pre-triaged
-        markdown.  If triage fails, returns the original escalation unchanged
-        so the steward falls back to inline triage.  Also falls back (without
-        invoking) when the remaining lifetime budget cannot cover the triage
-        budget with headroom left for the main invocation.  The outcome of a
-        triage that actually ran is cached per escalation id.
-        """
-        cached = self._pretriaged.get(escalation.id)
-        if cached is not None:
-            return cached
-
-        from orchestrator.agents.triage import (
-            TRIAGE,
-            build_triage_prompt,
-            extract_triage_verdict,
-            format_pretriaged_detail,
-        )
-        from orchestrator.artifacts import TaskArtifacts
-        from orchestrator.workflow import _inject_verdict_tools_mcp
-
-        # Route resolution (task η): the inner triage invoke resolves
-        # model/effort/budget/max_turns through the shared resolver + emits a
-        # routing_decision event. backend stays self.config.backends.triage
-        # (resolver-external).
-        decision = await resolve_and_record_route(
-            role_name='triage',
-            role_defaults=RoleDefaults(
-                TRIAGE.default_model,
-                # Layer-4 effort base kept == EffortConfig.triage's default
-                # ('medium') — the value config-layer-3 always supplies today.
-                # AgentRole has no default_effort field, so effort is the one
-                # RoleDefaults field not sourced from the TRIAGE role object;
-                # matching the config default means a future EffortConfig field
-                # removal degrades to the same effort rather than silently
-                # jumping to a mismatched base.
-                'medium',
-                TRIAGE.default_budget, TRIAGE.default_max_turns,
-            ),
-            config=self.config,
-            task_id=self.task_id,
-            task_metadata=self.task.get('metadata'),
-            in_memory_task=self.task,
-            event_store=self.event_store,
-            cost_store=self.cost_store,
-        )
-        remaining = self._remaining_lifetime_budget()
-        if remaining <= decision.budget_usd:
-            # Strict, so a triage that stays within its cap leaves a positive
-            # remainder for the main invocation's --max-budget-usd.
-            logger.warning(
-                'Steward for task %s: pre-triage skipped — remaining lifetime '
-                'budget $%.2f does not cover triage budget $%.2f, falling '
-                'back to inline triage',
-                self.task_id, remaining, decision.budget_usd,
-            )
-            return escalation
-
-        suggestions = json.loads(_strip_hash_prefix(escalation.detail))
-        prompt = build_triage_prompt(suggestions, self.task)
-
-        artifacts = TaskArtifacts.for_task(self.worktree, self.task_id)
-        for root in (artifacts.lane_root, artifacts.task_root):
-            if root.is_dir():
-                continue
-            # TaskWorkflow._setup normally creates both roots (via
-            # artifacts.init()) for this exact dispatch before any steward is
-            # ever constructed against it. If one is still missing here, the
-            # verdict-tools server spawned below (same roots) would silently
-            # no-op its write_verdict call, and read_verdict() further down
-            # would return None indistinguishably from a genuine triage
-            # failure — log distinctly and create it so a misconfigured root
-            # is diagnosable instead of masquerading as an ordinary fallback.
-            logger.warning(
-                'Steward for task %s: pre-triage artifact root %s did not '
-                'exist — creating it now. This should already have been '
-                'created by workflow setup; a missing root here means '
-                'pre-triage would otherwise silently and permanently '
-                'degrade to inline triage.',
-                self.task_id, root,
-            )
-            root.mkdir(parents=True, exist_ok=True)
-        artifacts.clear_verdict('triage')  # I-FRESH: never consume a stale verdict
-
-        # Base the injected config on the steward's own fused-memory wiring
-        # (not a from-scratch skeleton) so the 'orchestrator' family TRIAGE
-        # declares — and the get_tasks/search dedup step its system prompt
-        # instructs the agent to run — is explicitly wired here, rather than
-        # relying on the ambient .mcp.json merge that cli_invoke performs
-        # from cwd (--mcp-config without --strict-mcp-config), which this
-        # method does not control. Building from self.mcp.mcp_config_json()
-        # makes the wiring match the role declaration directly. No
-        # escalation_url: TRIAGE grants no escalation tools.
-        mcp_config = _inject_verdict_tools_mcp(
-            self.mcp.mcp_config_json(), self.worktree, TRIAGE,
-            task_root=artifacts.task_root,
-        )
-
-        try:
-            result = await invoke_with_cap_retry(
-                self.usage_gate,
-                f'Steward for task {self.task_id} [pre-triage]',
-                # Counted for the same reason as _invoke_with_session's call
-                # (task 3170, fix D4): pre-triage runs inside the ESCALATED
-                # wait and can itself sit in cap-retry cooldowns.
-                invoke_fn=self._invoke_agent_counted,
-                prompt=prompt,
-                system_prompt=TRIAGE.system_prompt,
-                cwd=self.worktree,
-                model=decision.model,
-                max_turns=decision.max_turns,
-                max_budget_usd=decision.budget_usd,
-                allowed_tools=TRIAGE.allowed_tools,
-                mcp_config=mcp_config,
-                effort=decision.effort,
-                backend=self.config.backends.triage,
-                # NOTE: same internal-save delegation as _invoke_with_session
-                # above — cost_store here feeds invoke_with_cap_retry's own
-                # guarded save_invocation (capped=unattributed_cap); do not
-                # add a second, external save_invocation call for this
-                # invocation (see the fuller note above).
-                cost_store=self.cost_store,
-                run_id=self.event_store.run_id if self.event_store else '',
-                task_id=self.task_id,
-                project_id=self.config.fused_memory.project_id,
-                role='triage',
-            )
-        except AllAccountsCappedException as e:
-            # BD-1: the reason text is single-sourced from the SAME
-            # classify_failure(e) table workflow.py/review_checkpoint.py/
-            # dry_run_unblock.py all consult for an AllAccountsCappedException
-            # — steward keeps its own distinct degraded control flow
-            # (fall back to inline triage) unchanged.
-            disp = classify_failure(e)
-            logger.warning(
-                'Steward for task %s: pre-triage skipped — %s '
-                '(%d retries in %.1fs), falling back to inline triage',
-                self.task_id, disp.reason_prefix.lower(), e.retries, e.elapsed_secs,
-            )
-            return escalation
-
-        # Track cost against steward metrics (invoke_with_cap_retry handles usage_gate cleanup)
-        self.metrics.invocations += 1
-        self.metrics.total_cost_usd += result.cost_usd
-        self.metrics.total_duration_ms += result.duration_ms
-
-        envelope = artifacts.read_verdict('triage')
-        triage_result = extract_triage_verdict(envelope)
-        if triage_result is None:
-            logger.warning(
-                f'Steward for task {self.task_id}: pre-triage failed, '
-                f'falling back to inline triage'
-            )
-            self._pretriaged[escalation.id] = escalation
-            return escalation
-
-        new_detail = format_pretriaged_detail(
-            triage_result, suggestions, escalation_id=escalation.id,
-        )
-
-        # Return a modified copy — don't mutate the queue's version
-        from escalation.models import Escalation as EscModel
-
-        pretriaged = EscModel(
-            **{
-                **escalation.to_dict(),
-                'detail': new_detail,
-                'summary': (
-                    f'{len(suggestions)} suggestions pre-triaged: '
-                    f'{len(triage_result["accepted"])} accepted, '
-                    f'{len(triage_result["skipped"])} skipped'
-                ),
-            },
-        )
-        self._pretriaged[escalation.id] = pretriaged
-        return pretriaged
 
     # ------------------------------------------------------------------
     # Give-up without an L1 hand-off (task-2060 resume-plan branches)
@@ -1370,7 +1240,7 @@ class TaskSteward:
                 f'resume-plan interruption'
             )
             self._publish_outcome(
-                escalation.id,
+                escalation,
                 StewardResolved(
                     resolution_text=stored.resolution or escalation.summary,
                 ),
@@ -1382,7 +1252,7 @@ class TaskSteward:
             f'({outcome.reason}) with WIP present — dismissed the L0 and '
             f'published a resume-plan interruption (no L1 filed)'
         )
-        self._publish_outcome(escalation.id, outcome)
+        self._publish_outcome(escalation, outcome)
 
     # ------------------------------------------------------------------
     # Auto-escalation to level-1 (human)
@@ -1441,7 +1311,7 @@ class TaskSteward:
             f'to level 1: {reason}'
         )
         self._publish_outcome(
-            escalation.id,
+            escalation,
             outcome if outcome is not None else StewardReescalatedL1(esc_id=reesc.id),
         )
 
@@ -1504,13 +1374,6 @@ def _dismissal_was_overtaken(stored: Escalation) -> bool:
     a bare ``MagicMock`` from ``resolve()``.
     """
     return closed_by_non_sweep_resolver(stored)
-
-
-def _strip_hash_prefix(detail: str) -> str:
-    """Strip the ``#hash:<hex>#`` content-fingerprint prefix if present."""
-    if detail.startswith('#hash:') and '#' in detail[6:]:
-        return detail[detail.index('#', 6) + 1:]
-    return detail
 
 
 def _is_timeout_kill(result) -> bool:

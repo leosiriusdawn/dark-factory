@@ -109,10 +109,13 @@ import re
 import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fused_memory.models.scope import Scope
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.maintenance._utils import MaintenanceStores
 
 logger = logging.getLogger('prune_recon_cycle_summaries')
 
@@ -512,10 +515,10 @@ def check_scan_completeness(
     """Check whether any project's metadata-filtered scroll under-counted.
 
     The scroll used to enumerate a project's cycle-summary pool
-    (``memory.mem0.scroll_by_metadata``) is bounded by ``--scan-limit`` and
+    (the Mem0 backend's ``scroll_by_metadata``) is bounded by ``--scan-limit`` and
     can silently truncate if a project's true cycle-summary count exceeds
     that window. This flags any project where the scanned count fell short
-    of the ground-truth count (``memory.mem0.count_by_metadata``), so the
+    of the ground-truth count (the backend's ``count_by_metadata``), so the
     caller can abort before treating a truncated scan's classification as
     trustworthy.
 
@@ -608,13 +611,13 @@ async def apply_prune(
 async def run(
     args: argparse.Namespace,
     *,
-    memory: Any,
+    stores: MaintenanceStores,
     known_projects_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Main async logic: scan, classify, report, and optionally apply.
 
     For each selected project, enumerates its cycle-summary pools via
-    ``memory.mem0.scroll_by_metadata(scope, {'kind': 'cycle_summary'},
+    ``stores.mem0.scroll_by_metadata(scope, {'kind': 'cycle_summary'},
     limit=args.scan_limit)`` — a deterministic Qdrant payload-filtered scroll
     that queries ONLY cycle-summary records, so the scan window is bounded by
     pool size rather than the project's total Mem0 collection size. Each
@@ -627,7 +630,7 @@ async def run(
 
     Ground-truth truncation guard: for each project, the scroll's actual
     result count is compared against the exact cycle-summary total
-    (``memory.mem0.count_by_metadata``) via :func:`check_scan_completeness`.
+    (``stores.mem0.count_by_metadata``) via :func:`check_scan_completeness`.
     As an efficiency optimisation, the ground-truth count is skipped when the
     scroll already proves full enumeration by itself — a *non-empty* result
     strictly below ``--scan-limit`` (Qdrant's scroll returns every matching
@@ -655,8 +658,10 @@ async def run(
     args:
         Parsed ``argparse.Namespace`` (apply, project_id, keep_recent,
         limit_per_project, yes_i_am_sure, scan_limit).
-    memory:
-        Live (or mock) MemoryService instance.
+    stores:
+        The run's stores. The scan reads ``stores.mem0``; deletions go
+        through ``stores.service``, which was built over that same backend,
+        so the run only ever deletes records it scanned.
     known_projects_map:
         Optional override for the project registry (used in tests to inject
         a fixture map without reading env vars / filesystem).
@@ -718,8 +723,8 @@ async def run(
         )
 
     if known_projects_map is None:
-        from fused_memory.config.schema import FusedMemoryConfig as _FMC  # noqa: PLC0415
-        from fused_memory.models.scope import build_known_projects_map  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig as _FMC
+        from fused_memory.models.scope import build_known_projects_map
         cfg = _FMC()
         known_projects_map = build_known_projects_map(cfg.taskmaster.project_root if cfg.taskmaster else '')
         if len(known_projects_map) <= 1:
@@ -758,7 +763,7 @@ async def run(
     per_project_counts: dict[str, tuple[int, int]] = {}
     for pid in project_ids:
         scope = Scope(project_id=pid)
-        scrolled = await memory.mem0.scroll_by_metadata(
+        scrolled = await stores.mem0.scroll_by_metadata(
             scope, {'kind': 'cycle_summary'}, limit=scan_limit,
         )
         if not isinstance(scrolled, list):
@@ -786,7 +791,7 @@ async def run(
         if 0 < len(scrolled) < scan_limit:
             expected = len(scrolled)
         else:
-            expected = await memory.mem0.count_by_metadata(scope, {'kind': 'cycle_summary'})
+            expected = await stores.mem0.count_by_metadata(scope, {'kind': 'cycle_summary'})
         per_project_counts[pid] = (len(scrolled), expected)
 
         pool_items: dict[str, list[dict[str, Any]]] = {stage: [] for stage in _POOL_STAGES}
@@ -900,7 +905,7 @@ async def run(
                 if p == pid
                 for mid in dec.delete_ids
             ]
-            applied = await apply_prune(memory, delete_ids_for_project, pid, now)
+            applied = await apply_prune(stores.service, delete_ids_for_project, pid, now)
             applied_ids |= applied
 
     report = build_prune_report(
@@ -967,17 +972,12 @@ def main() -> int:
     args = parser.parse_args()
 
     async def _run_live() -> int:
-        from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-        from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig
+        from fused_memory.maintenance._utils import maintenance_stores
 
         config = FusedMemoryConfig()
-        memory = MemoryService(config)
-        await memory.initialize()
-        try:
-            report = await run(args, memory=memory)
-        finally:
-            if hasattr(memory, 'close'):
-                await memory.close()
+        async with maintenance_stores(config=config) as stores:
+            report = await run(args, stores=stores)
         return 1 if report.get('aborted') else 0
 
     return asyncio.run(_run_live())

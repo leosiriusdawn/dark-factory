@@ -91,6 +91,8 @@ class TestWorkflowVerifyProducerEmit:
         assert rows[0]['data'] == {
             'passed': True,
             'tip_sha': 'cafef00d',
+            'tip_sha_unresolved': False,
+            'tip_sha_unresolved_reason': None,
             'base_sha': 'deadbeef',
             'branch': f'{wf.config.git.branch_prefix}{wf.task_id}',
             # task 5651: this workflow holds no VerifyResult, so every verdict fact is None.
@@ -98,9 +100,11 @@ class TestWorkflowVerifyProducerEmit:
             'runner': 'local',
             'duration_ms': None,
             'slot_wait_secs': None,
+            'selection': None,
             'plan_hash': None,
             'cache_mode': None,
             'units': None,
+            'run_key': None,
         }
 
     def test_verify_checkpoint_hit_suppresses_workflow_verify_emit(self, tmp_path: Path):

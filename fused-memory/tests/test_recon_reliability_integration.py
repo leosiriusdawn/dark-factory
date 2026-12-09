@@ -23,9 +23,9 @@ something this test-only task fixes) — escalate rather than patch.
 ---------------------------------------------
   L1  Ledger UPSERT/gc() interleave invariants (concurrent asyncio.gather;
       aiosqlite serializes writes, so this is not a genuine data race)
-        -> reconciliation/recon_ledger.py (ReconLedgerStore)          [α=2219]
+        -> recon_state/recon_ledger.py (ReconLedgerStore)          [α=2219]
   L2  Ledger UPSERT idempotency (N upserts, one row, last-write-wins)
-        -> reconciliation/recon_ledger.py (ReconLedgerStore)          [α=2219]
+        -> recon_state/recon_ledger.py (ReconLedgerStore)          [α=2219]
   L3  Suppression round-trip, no Mem0 search
         -> reconciliation/flag_dedup.py (write_suppression_record,
            filter_suppressed)                                         [ι=2227]
@@ -100,20 +100,23 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from _injected_backends import injected_backends
 
 from fused_memory.middleware import recon_write_policy
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.flag_dedup import filter_suppressed, write_suppression_record
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.stages.task_knowledge_sync import _gc_recon_markers
 from fused_memory.reconciliation.stats_verifier import verify_and_rewrite_stats
 from fused_memory.reconciliation.summary_pool import write_cycle_summary
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.write_journal import WriteJournal
+
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # Recon-stage agent_id used throughout this suite's interceptor/journal
 # scenarios — matches test_recon_write_policy.py's AGENT_ID so the
@@ -343,7 +346,7 @@ async def _count_surviving_identities(
     per identity, so "how many of this closed set of known identities
     resolve" is equivalent to a raw row count over the project, without
     reaching into the store's connection or duplicating the schema owned
-    by TABLE_SQL in reconciliation/recon_ledger.py.
+    by TABLE_SQL in recon_state/recon_ledger.py.
     """
     hits = 0
     for task_id, flag_type, run_id in identities:
@@ -609,7 +612,7 @@ class TestSuppressionRoundTrip:
             task_id=self._TASK_ID,
             flag_types=[self._SUPPRESSED_FLAG_TYPE],
         )
-        return await filter_suppressed(recon_service, self._PROJECT, self._candidate_flags())
+        return (await filter_suppressed(recon_service, self._PROJECT, self._candidate_flags(), run_id='run-1')).kept_flags
 
     async def _drive_blanket_round_trip(self, recon_service) -> list[dict]:
         """Producer: write a BLANKET suppression (flag_types=None) for
@@ -621,7 +624,7 @@ class TestSuppressionRoundTrip:
             task_id=self._TASK_ID,
             flag_types=None,
         )
-        return await filter_suppressed(recon_service, self._PROJECT, self._candidate_flags())
+        return (await filter_suppressed(recon_service, self._PROJECT, self._candidate_flags(), run_id='run-1')).kept_flags
 
 
 # ---------------------------------------------------------------------------
@@ -840,18 +843,20 @@ class TestDedupExemptPermission:
         }, f'Expected the exact DedupExemptNotPermitted dict, got {result!r}'
         mock_service.add_system_record.assert_not_called()
 
-    async def test_recon_stage_agent_permitted_fresh_point_every_call(self, mock_config) -> None:
+    async def test_recon_stage_agent_permitted_fresh_point_every_call(
+        self, mock_config, build_memory_service,
+    ) -> None:
         """A recon-stage agent_id is permitted, and calling
         add_system_record twice routes through mem0.add_system_record
         BOTH times — never the dedup mem0.add path — proving a fresh
         point lands on every call, not just the first."""
-        service = await self._drive_fresh_point_routing(mock_config)
+        service = await self._drive_fresh_point_routing(mock_config, build_memory_service)
 
-        assert service.mem0.add_system_record.await_count == 2, (  # type: ignore[attr-defined]
+        assert injected_backends(service).mem0.add_system_record.await_count == 2, (
             'Expected mem0.add_system_record to be awaited once per call '
             '(fresh point every call, no caching/memoization across calls)'
         )
-        service.mem0.add.assert_not_called()  # type: ignore[attr-defined]
+        injected_backends(service).mem0.add.assert_not_called()
 
     # -- driving harness ------------------------------------------------------
 
@@ -873,13 +878,12 @@ class TestDedupExemptPermission:
         )
         return mock_service, result
 
-    async def _drive_fresh_point_routing(self, mock_config) -> MemoryService:
+    async def _drive_fresh_point_routing(self, mock_config, build_memory_service) -> MemoryService:
         """A real MemoryService with mem0 mocked; call the real
         add_system_record producer TWICE as a recon-stage caller."""
-        service = MemoryService(mock_config)
-        service.mem0 = AsyncMock()
-        service.mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
-        service.mem0.add = AsyncMock(return_value={'results': [{'id': 'dedup-1'}]})
+        service = build_memory_service(mock_config, mem0=AsyncMock())
+        injected_backends(service).mem0.add_system_record = AsyncMock(return_value={'results': [{'id': 'sys-1'}]})
+        injected_backends(service).mem0.add = AsyncMock(return_value={'results': [{'id': 'dedup-1'}]})
 
         for _ in range(2):
             await service.add_system_record(

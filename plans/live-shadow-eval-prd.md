@@ -205,13 +205,31 @@ memory write.
 
 | Shape | Trigger | Candidate runs… | Shared with production | Primary outcome (paired vs production) |
 |---|---|---|---|---|
-| `implementer` | `phase_exit(PLAN)` on the production task | the implementer, on production's plan.json, at `branch_base_sha` | plan, base | `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd` to terminal |
+| `implementer` | the PLAN → working-phase edge on the production task (`shadow_eval.py::phase_edges`) | the implementer, on production's plan.json, at `branch_base_sha` | plan, base | `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd` to terminal |
 | `architect` | `phase_enter(PLAN)` | the architect, live, plan-only | base, briefing | `terminal_kind` split, `plan_quality` (judge, secondary) |
 | `architect-consequence` | as `architect`, then on the candidate plan | leg 1: candidate architect; leg 2: the **incumbent** implementer on the candidate's plan | base, implementer | leg-2 `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd`; judge secondary |
 | `end-to-end` | `phase_enter(PLAN)` | candidate architect **and** candidate implementer | base | as `implementer`, plus $/done |
 
 `architect-consequence` is the instrument for Leo's hypothesis: same task, same base, same
 implementer; only the plan differs.
+
+**Amended 2026-11-25 (Leo, task 5388). The implementer trigger is an edge, not the first
+`phase_exit(PLAN)`.** The workflow reports every raw state-machine move to the coordinator as
+`notify_transition(task_id, prev, new)` and applies no shadow policy. The coordinator's pure
+`shadow_eval.py::phase_edges(prev, new)` turns a move into phase edges, and `SHAPE_TRIGGERS`
+stays the one map from an edge to a shape. Two moves are therefore not exits of PLAN:
+- the task-start PLAN → PLAN self-move, which re-enters PLAN, so the raw first
+  `phase_exit(PLAN)` opens nothing;
+- a move from PLAN to a state that is not work (blocked, cancelled, escalated, done).
+
+The implementer cell opens when PLAN hands off to EXECUTE. That is the point where production's
+plan.json exists, on the architect path, the initial-plan path, the simple-task fall-through and
+resume alike. A second PLAN → EXECUTE for the same task, as a resume makes, opens no second cell:
+the `already_open` gate refuses it.
+The coordinator reads production's plan.json inside the workflow's own `notify_transition` call
+at that PLAN → EXECUTE edge, before the workflow yields, and hands that snapshot to the cell. So
+nothing production writes to plan.json afterwards (a re-stamp, an amended step) reaches the
+candidate (task 13285).
 
 **Harness variant axis (decision 14).** A candidate name may carry a harness variant,
 `<config>@<variant>` with `variant ∈ {whole-plan, one-step}` (`whole-plan` is today's
@@ -239,11 +257,17 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
    helper is reused byte-unchanged and the cell's path is recorded in `worktree_path`.
 3. **Run.** Dispatch through the existing runner for the shape, under the shadow
    invocation profile: `EVAL_PROFILE` + `strict_mcp_config=True` + null-routed memory +
-   the landlock sandbox for implementer legs. A usage-cap hit ends the cell as
-   `cap_excluded`; there is no retry — production owns the account pool.
+   the landlock sandbox for implementer legs. A cap is waited out as production waits it
+   out, through the harness's own gate (decision 6, amended 2026-11-25). The cell ends
+   `cap_excluded` only when that wait's sanity bound is spent (reason `usage_cap`) or a
+   provider refuses it on a limit no detector classifies yet (reason `provider_limit`).
 4. **Await reference.** On `merge_finalized(state=done)` for `task/<task_id>`, the
-   reference is `merge_sha` against `branch_base_sha`. On any other terminal state
-   (blocked, cancelled, superseded, expired) the cell settles with `reference_kind=none`.
+   reference is `merge_sha` against `branch_base_sha`. The cell settles with
+   `reference_kind=none` only when the task's live record reaches `cancelled`. A
+   production run that ends blocked or cancelled settles nothing: a drain or hard cancel at
+   shutdown, or a block later unblocked. Such a task is routinely re-dispatched and lands;
+   of 666 cancelled runs counted for task 5388's plan amendment, 631 were shutdown cancels.
+   A cell whose task neither lands nor is cancelled expires at `settle_deadline`.
 5. **Settle.** Score per shape (contract C4), write `settled_at`, save the `EvalResult`,
    emit `shadow_cell_settled`. A cell whose production task has no terminal event by
    `settle_deadline` settles as `expired` — never left open (INV-7).
@@ -272,9 +296,34 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
    from logs and never from SQL hand-written elsewhere), with a bootstrap CI over pairs. Unpaired
    cells (production unreferenced *and* the shape needs a reference) are counted, not
    averaged in.
-6. **Cap policy.** A shadow cell that hits a usage cap is `cap_excluded`, not retried and
-   not re-sampled. Production always wins the pool (consistent with the 2026-08-30 ruling
-   on task 4741: evals share the fleet pool and have no reserve).
+6. **Cap policy. Amended 2026-11-25 (Leo, task 5388).** A shadow cell waits on a cap and
+   resumes, as production does. Nothing about it is scored as a model failure. The rules:
+   - **Waiting, the default.** The cell's invocations go through the harness's own
+     `UsageGate`, borrowed rather than copied, and through `invoke_with_cap_retry`.
+     - A Claude-pool cap fails over to another account and resumes the capped session there.
+     - A codex window cap sleeps until the window's reset, then re-runs fresh in the same
+       worktree.
+     - Evals still share the fleet pool and have no reserve (the 2026-08-30 ruling on task
+       4741).
+   - **`cap_excluded`, reason `usage_cap`,** only when the gate's cap-wait sanity bound
+     (`shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS`) is spent. The workflow states that
+     fact on its terminal report (`cap_patience_spent`), and the eval outcome
+     `cap_patience_spent` carries it to the cell.
+   - **`cap_excluded`, reason `provider_limit`,** for an endpoint candidate's HTTP 429 or 402
+     that no detector classifies yet (eval outcome `provider_limit`). This holds until tasks
+     7530 and 7994 classify those limits.
+   - **A non-pool backend never waits on the Claude pool.** codex, zcode, mimo and
+     endpoint-routed claude take no Claude pool slot (`invoke_with_cap_retry`'s unleased
+     slot). They neither park on, lease from nor sleep their own window behind a frozen
+     Claude pool. A cell's Claude-backed roles, such as its judge, still wait for the pool,
+     as production's do.
+   - **Waiting is not a timeout.** A cell's whole-run ceiling is no shorter than the cap-wait
+     sanity bound (`evals/shadow_runner.py::SHADOW_CELL_CEILING_MINUTES`), so a parked cell
+     is never scored `timeout`. The real whole-run limit, an active-time stuck-catcher, is
+     task 11768's.
+
+   A `cap_excluded` cell neither extends nor breaks a failure streak. Capped cells are not
+   re-sampled.
 7. **Load policy.** A cell counts as a dispatch for the PSI/runqueue gate: it is opened
    only when `saturated()` is false and `shadow_eval.max_concurrent` has a free slot
    (default 1). It never pre-empts a production dispatch.
@@ -346,6 +395,44 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
     codex-cli 0.164.0 runs `codex exec -m gpt-6.1-terra` and `codex exec -m gpt-6.1-sol` (rc 0,
     answered), so 0.164.0 suffices and no upgrade is needed (recorded on esc-7992-1). The literal
     slate pin covers the new ids and prices, and the retired names resolve to `None`.
+
+    **Amended 2026-11-25 (Leo, task 11726). Frontier refresh.** The Sol line moves from
+    `gpt-6.1-sol` to `gpt-6.2-sol` (released 2026-11-17; $2 / $0.10 cached / $10 per 1M
+    in / cached-in / out, with a 30-minute cache write of $2.50; the OpenAI prices apply at up to
+    272K input; `https://developers.openai.com/api/docs/models/gpt-6.2-sol`), candidate
+    `codex-gpt6.2-sol`. Astra is **removed** from the implementer slate by Leo's ruling: "remove
+    Astra from the slate. It's expensive and recent feedback from other coders has been mostly
+    negative." `codex-gpt6-astra` is retired and `gpt-6.2-astra` ($8 / $0.40 / $40) is not added.
+    The `gpt-6-astra` price row is kept because
+    `orchestrator/src/orchestrator/evals/reviewer_trial/variants.py::VARIANT_CROSS_FAMILY` reads
+    it. Terra stays `gpt-6.1-terra` ($1 / $0.05 / $5); OpenAI has published no newer Terra. The
+    DeepSeek line moves from the stale `deepseek-v4`, no longer an accepted API name, to
+    `deepseek-flash`, candidate `deepseek-v4.1-flash-endpoint`, via the Anthropic-format base
+    `https://api.deepseek.com/anthropic`; `deepseek-v4-endpoint` is retired. `deepseek-flash` is a
+    floating alias, currently serving DeepSeek-V4.1-Flash-1017, so `served_model` is what detects
+    a change. Its row is priced at **peak**: $0.30 cache-miss input, $0.006 cache-hit and $1.20
+    output, with cache writes at the cache-miss rate. Peak is 01:00-04:00 and 06:00-10:00 UTC
+    Mon-Fri, excluding Chinese public holidays. Off-peak is exactly half, and no time-of-day
+    billing is modelled, so an off-peak cell over-states its cost (source
+    `https://api-docs.deepseek.com/quick_start/pricing/`). DeepSeek's own harness is not added;
+    that is a separate decision for Leo at gate 5393. Fable 5.2 joins as the implementer arms
+    `implementer-fable52-high` and `implementer-fable52-medium` (`claude-fable-5-2`, reusing task
+    10488's cost row). The eval cell admits the model into its allowlist, and production routing
+    is unchanged. Leo ruled "Yes" to an incumbent control on 2026-11-25:
+    `implementer-opus-xhigh-control` (opus at xhigh, production's implementer) runs as an
+    ordinary shadow cell, so every candidate is compared with the incumbent on the same task under
+    the same eval conditions. Task 11756 adds the config key that names it. The three arms live
+    in `orchestrator/src/orchestrator/evals/configs.py::NATIVE_IMPLEMENTER_CANDIDATE_CONFIGS`,
+    outside the default matrix. Re-checked 2026-11-28 and unchanged: GLM stays `glm-5.3` / `glm-5.3-flash`
+    (`https://docs.z.ai/guides/overview/pricing`; GLM-5.3-FlashX is outside the Coding Plan),
+    MiniMax stays `MiniMax-M3.1-Flash` (`https://platform.minimax.io/docs/pricing/overview`), and
+    MiMo stays `mimo-v2.6-pro` / `mimo-v2.6-flash`. MiMo's pricing source has moved to
+    `https://mimo.mi.com/docs/en-US/price/pay-as-you-go`, and the earlier `/docs/en-US/pricing`
+    URL now returns 404. Codex CLI: measured 2026-11-28 on this host, codex-cli 0.170.0 runs
+    `codex exec -m gpt-6.2-sol` (rc 0, answered), so no upgrade is needed. No shadow cell had run
+    (`shadow_cells` had 0 rows in dark_factory and reify), so no trial was frozen and the change
+    cost no evidence. The literal slate pins cover the new ids and prices, and the retired names
+    (`codex-gpt6.1-sol`, `codex-gpt6-astra`, `deepseek-v4-endpoint`) resolve to `None`.
 
     **Standing rule (Leo, 2026-11-01): keep the slate on the frontier.** In Leo's words: "keep
     the slate on the frontier: always use the newest model in each line, frozen at the start of
@@ -428,17 +515,40 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
     exhaustion belong to task 7994. The eval-exclusivity ruling above covers the GLM Coding Plan
     only; nothing is ruled for the Token Plan.
 
+    **Amended 2026-12-08 (task 7994).** Credits come from the candidate's own implementer and
+    debugger invocations (`EvalMetrics.candidate_usage`), never the workflow totals, which include
+    the reviewers and the judge. Tokens map as miss = input + cache_create, hit = cache_read,
+    out = output; the MiMo Code arm emits the same mapping
+    (`plans/mimo-code-harness-probe-2026-11.md` §(f)), so one rule covers both harnesses. The
+    tariff lives in `orchestrator/src/orchestrator/evals/credits.py::CREDIT_TARIFFS`, paired with
+    the `subscription` price rows by a pin test. GLM: off-peak is charged at 50% outside
+    Mon–Fri 06:00–10:00 UTC, applied only when the whole run is off-peak; list rates are used,
+    and the 2026-11-24 to 2026-12-24 GLM-5.3-Flash promotion is not applied. MiMo's 0.8 off-peak
+    promotion is not applied, because the probe note could not confirm it live. MiMo exhaustion
+    fails safe: no exhaustion response has been captured, so any HTTP refusal of the last
+    candidate invocation, on a run that did not reach DONE, settles `credits_exhausted` until a
+    real response is captured and the classifier narrowed. A refusal the run recovered from, meaning
+    one followed by any later implementer or debugger invocation, never brakes: each persisted
+    refusal carries `later_candidate_invocations`, and only the one at 0 is classified
+    (`orchestrator/src/orchestrator/evals/metrics.py::terminal_refusal`). The capture is the cell result's
+    `candidate_refusals` plus the shadow runner's WARNING. The classifier seam is
+    `orchestrator/src/orchestrator/evals/credit_exhaustion.py`, keyed by credit plan, where task
+    7530 adds GLM.
+
 ## Pre-conditions for activating
 
 - Tasks **4757** and **3096** landed (isolation). Phase 1 leaves may proceed; Phase 2's
   dispatching leaf and everything after it depend on both.
 - Provider credentials present in the orchestrator's environment for any endpoint bundle to be
   sampled — a **GLM Coding Plan** key for the GLM arms (paired with the coding endpoint, not the
-  general one), `MINIMAX_API_KEY`, a Codex CLI ≥ 0.153.0 for `gpt-6-astra` (0.164.0 is measured
-  to serve `gpt-6.1-sol` and `gpt-6.1-terra`), … A missing
-  credential is a per-candidate `shadow_cell_skipped reason=no_credentials`, never a run that
-  401s; a Coding Plan whose allowance is spent settles the cell `cap_excluded` with reason
-  `credits_exhausted`.
+  general one), `MINIMAX_API_KEY`, and a Codex CLI that serves the Codex arms (codex-cli 0.170.0
+  is measured to serve `gpt-6.2-sol`, and 0.164.0 `gpt-6.1-terra`), … DeepSeek is
+  pay-as-you-go only and the orchestrator's `.env` has no `DEEPSEEK_API_KEY`, so before the
+  DeepSeek arm can open a cell, gate 5393 must have Leo create a DeepSeek API account, top it
+  up, and put `DEEPSEEK_API_KEY` in the orchestrator's environment; until then the arm skips as
+  `no_credentials`. A missing credential is a per-candidate
+  `shadow_cell_skipped reason=no_credentials`, never a run that 401s; a Coding Plan whose
+  allowance is spent settles the cell `cap_excluded` with reason `credits_exhausted`.
 - Nothing else is novel: every substrate item in §Premise exists on main.
 
 ## Cross-PRD relationship
@@ -566,10 +676,17 @@ cell with the exception class in `reason`).
 > - **Failed and cap-excluded cells** emit `shadow_cell_ended`, not `shadow_cell_settled`.
 > - **Settling has three entries:**
 >   - `on_merge_finalized`, keyed on the payload's `task_id`;
->   - `on_production_terminal(task_id, outcome)`, the non-landing settle that row 5 needs
->     (`WorkflowOutcome.BLOCKED`/`CANCELLED` only);
->   - a late-reference catch-up when a run completes after production's outcome is
->     already recorded.
+>   - the settle sweep `shadow_eval.py::ShadowCoordinator.settle_observed`. The harness's
+>     `shadow-settle` pass runs it before `expire`, every
+>     `shadow_wiring.py::SHADOW_SETTLE_INTERVAL_SECS`. It settles each awaiting cell from
+>     whatever reference is observable, by the same rule as the catch-up below: a landing
+>     whose live notice was missed or cancelled at shutdown, or the non-landing settle that
+>     row 5 needs. Per task it reads the event store once and the live record at most once.
+>     An absent record (a deleted task) is not a cancellation: its cells expire;
+>   - a late-reference catch-up when a run completes. It settles the cell against a landing
+>     recorded since the cell opened, read from the event store, else `reference_kind=none`
+>     when the task's live record is `cancelled`. It never reads a run outcome from
+>     `task_results`.
 > - **Who writes `settled_at`:** only a transition into `settled`/`expired`
 >   (`ShadowCellState.stamps_settled_at`, enforced in `run_store.py::RunStore.advance_shadow_cell`),
 >   whose only callers are the settle path and `expire`. This structural rule replaces the
@@ -659,13 +776,17 @@ entry in `config.py::RELOADABLE_FIELDS`),
 
 | # | Scenario | Preconditions | Postconditions |
 |---|---|---|---|
-| 1 | Implementer cell opens on PLAN exit | `enabled`, candidate sampled in, plan.json present, isolation landed | one `shadow_cells` row `opened`, its `worktree_path` set to a **detached** eval worktree at `branch_base_sha`; fixture `plan` byte-equal to plan.json |
+| 1 | Implementer cell opens on PLAN exit | `enabled`, candidate sampled in, plan.json present, isolation landed | one `shadow_cells` row `opened`, its `worktree_path` set to a **detached** eval worktree at `branch_base_sha`; fixture `plan` equal to plan.json as it stood at the PLAN → EXECUTE edge, with its items reopened |
 | 2 | Sampled-out task opens nothing | hash outside `sample_rate` | no row; one `shadow_cell_skipped(reason=sampled_out)` event |
 | 3 | Isolation not landed | 4757 or 3096 absent (probe: invocation kwargs lack `strict_mcp_config=True`) | no cell; `skipped(reason=isolation_unavailable)`; coordinator `storm_state.paused=False` |
 | 4 | Production lands | cell `awaiting_reference`; `merge_finalized(state=done, merge_sha=X)` | cell `settled`, `reference_kind=landed`, `reference_sha=X`; result JSON path set; one `shadow_cell_settled` |
-| 5 | Production blocks and is cancelled | cell awaiting; `merge_finalized` never fires; task terminal `cancelled` observed | cell `settled`, `reference_kind=none`, `composite_score=None` |
+| 5 | Production blocks and is cancelled | cell awaiting; `merge_finalized` never fires; task status `cancelled` observed in its live record, by the `settle_observed` sweep or the completion catch-up | cell `settled`, `reference_kind=none`, `composite_score=None` |
 | 6 | Deadline passes | cell awaiting; `now > settle_deadline` | `expire()` → state `expired`, reason `settle_deadline`; never re-opened |
-| 7 | Cap hit mid-cell | `UsageGate` reports `cap_hit` for the cell's invocation | state `cap_excluded`; no retry invocation recorded; production task unaffected |
+| 7 | Cap hit mid-cell (re-bound 2026-11-25 to rows 7a–7d by decision 6's amendment; executed by `orchestrator/tests/test_shadow_live_boundary.py::TestRow7CapsWaitLikeProduction`) | see 7a–7d | production's invocations and `TaskReport` are unaffected in every one of 7a–7d |
+| 7a | Claude-pool cap, another account open | the borrowed gate has two accounts; the cell's first implementer session is capped on account A, with a resumable transcript | exactly one further implementer invocation, on account B, resuming that session; the cell ends `awaiting_reference`, not `cap_excluded` |
+| 7b | Non-pool candidate on a frozen Claude pool | a codex candidate; every pool account capped | the codex implementer dispatches at once, with no pool token; the cell's Claude-backed judge waits for the pool's reset, as production's would; the cell completes |
+| 7c | Cap-wait sanity bound spent | the cell's implementer invocation raises `AllAccountsCappedException` | `cap_excluded`, reason `usage_cap` |
+| 7d | Unclassified provider limit | an endpoint candidate's implementer fails with HTTP 429 | `cap_excluded`, reason `provider_limit`; counts in no failure streak |
 | 8 | Host saturated | `saturated()` true at trigger | `skipped(reason=host_saturated)`; production dispatch proceeds |
 | 9 | Consequence leg 2 | leg-1 architect cell produced a plan with `plan_steps>0` | a second cell, `plan_source=candidate`, incumbent implementer config, same `base_sha`; leg 1 and leg 2 rows linked by the `parent_cell_id` **column** — never a `cell_id` string prefix (heuristic 12; INV-1) |
 | 10 | Consequence leg 1 declines | leg-1 `terminal_kind` is a decline | **no** leg 2; leg 1 settles with the decline recorded; report counts it in the `terminal_kind` split |

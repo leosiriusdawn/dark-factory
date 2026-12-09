@@ -147,7 +147,7 @@ tasks:
       kind: grep
       pattern: async def list_by_kind\(
       paths:
-      - fused-memory/src/fused_memory/reconciliation/recon_ledger.py
+      - fused-memory/src/fused_memory/recon_state/recon_ledger.py
       expect: present
   - name: stage-deny-sublist-additive
     binding: cli_stage_runner.py::DISALLOW_RECON_REPORT_LEDGER_WRITES pattern
@@ -224,6 +224,8 @@ tasks:
       paths:
       - fused-memory/src/fused_memory/reconciliation/stages/memory_consolidator.py
       expect: present
+  # 2026-11-17: task 4916 was cancelled (esc-10244-1); the auto-consolidation
+  # executor is this block's only consumer.
   - name: flood-control-single-home
     binding: task 3136 binding amendment; shared with task 4916
     verdict: PASS

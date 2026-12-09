@@ -27,7 +27,22 @@ Structured-evidence field (default-empty; task 2558):
 Pause-detector trip facts (default None; task 4686):
   ewa_rate_trip / park_stop_trip:
               EwaRateTripFacts / ParkStopTripFacts carried by the escalation
-              a non-halting pause detector files instead of halting
+              a non-halting pause detector files instead of halting; the EWA
+              facts include the window's dominant CategoryShareFacts (task 4687)
+
+Retry-cap trip facts (default None; task 6771):
+  retry_cap_trip:
+              RetryCapTripFacts of a `retry_cap_exhausted` record: the
+              structured cause of the requeue that tripped the cap
+
+Task-meta GC failure facts (default None; task 3159):
+  task_meta_gc_failure:
+              TaskMetaGcFailureFacts carried by the task-meta GC sweep's
+              failed-pass-streak escalation
+
+Human-gate payload (default None; task 6390):
+  review_due: ReviewDueState of a `review_due` record, the trigger chain's
+              human gate (PRD completion-driven-triggers C4)
 
 Cancel-with-children facts (default None; task 8142):
   cancel_children / children / superseded_by:
@@ -131,9 +146,11 @@ Declared-dependency marker (default-empty; task 4377):
   being CLOSED.  This marker is protection AT RESOLUTION TIME, driven by
   an explicit declaration; the two are deliberately separate seams.
 
-  SOLE WRITER: `queue.declare_pin`.  Enforcement:
-  `escalation/declared_pins.py::blocking_pin_declarations` consulted by
-  `escalation/server.py::resolve_issue`.
+  WRITERS: a filer may construct a record already declared
+  (`orchestrator/src/orchestrator/deterministic_runner.py::curator_gate_pin`,
+  task 3346); after filing, `queue.declare_pin` is the only writer.
+  Enforcement: `escalation/declared_pins.py::blocking_pin_declarations`
+  consulted by `escalation/server.py::resolve_issue`.
 """
 
 from __future__ import annotations
@@ -142,7 +159,11 @@ import json
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import Literal, TypedDict
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
+
+if TYPE_CHECKING:
+    from shared.task_metadata import TriggerChainSkill
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +205,45 @@ class DeliveredCheckOwner(TypedDict):
     sidecar: CheckSidecarSite | None
 
 
+class VerifyFailure(TypedDict):
+    """A failing verify's sha-independent identity, stamped by the orchestrator so no consumer parses detail prose for it.
+
+    It is the pair `orchestrator/src/orchestrator/main_health_fix_owner.py::MainBreak.signature` keys on.
+    """
+
+    category: str
+    cause_hint: str
+
+
+class MainFixTaskRefusal(StrEnum):
+    """Why the `ensure_main_fix_task` escalation tool answered `ensured: false`."""
+
+    NO_ORCHESTRATOR = 'no_orchestrator'
+    """The escalation server runs standalone, with no orchestrator to file through."""
+    UNKNOWN_ESCALATION = 'unknown_escalation'
+    """No escalation record has the given id."""
+    NO_VERIFY_FAILURE = 'no_verify_failure'
+    """The record carries no usable `verify_failure`, so the break has no signature to own."""
+    NO_TASK_STORE = 'no_task_store'
+    """The orchestrator has no fix-main task filer (no merge worker)."""
+    NOT_ENSURED = 'not_ensured'
+    """The filer could neither adopt nor file an owner (task store lookup or submit failed)."""
+
+    def answer(self, detail: str) -> dict[str, Any]:
+        """The tool's refusal answer, for the server and the orchestrator alike; `main_fix_task_ensured_answer` is its success."""
+        return {'ensured': False, 'reason': self.value, 'detail': detail}
+
+
+def main_fix_task_ensured_answer(task_id: str, *, filed: bool, signature: str) -> dict[str, Any]:
+    """The `ensure_main_fix_task` tool's success answer; `MainFixTaskRefusal.answer` is its refusal.
+
+    *filed* is False when the break's open owner was adopted.  Plain dicts,
+    not TypedDicts, because every escalation-server tool answers
+    `dict[str, Any]`.
+    """
+    return {'ensured': True, 'task_id': task_id, 'filed': filed, 'signature': signature}
+
+
 class IndexHealthState(TypedDict):
     """FalkorDB index-provisioning drift context for `recon_missing_index` (task 3709).
 
@@ -209,6 +269,43 @@ class IndexHealthState(TypedDict):
     expected_total: int            # size of the expected set this was diffed against
 
 
+class ReviewDueState(TypedDict):
+    """The human gate of a trigger chain, as filed (PRD
+    plans/completion-driven-triggers-prd.md C4).
+
+    `skill` is the BARE skill name; renderers add the slash. `launched_from`
+    is this record's own id. `verdict` is the completion gate's
+    predicate_verdict, None in the interim form or when the read failed.
+    """
+
+    skill: TriggerChainSkill
+    project_id: str
+    project_root: str
+    run_id: str
+    human_gate_task_id: str
+    completion_gate_task_id: str | None
+    verdict: dict[str, object] | None
+    fired_at: str
+    launched_from: str
+
+
+class CauseShareFacts(TypedDict):
+    """One structured sub-cause's count within its category."""
+
+    cause: str
+    count: int
+
+
+class CategoryShareFacts(TypedDict):
+    """One escalation category's share of a digest window's escalations, with its
+    top sub-cause; the EWA trip's storm annotation."""
+
+    category: str
+    count: int
+    total: int
+    top_cause: CauseShareFacts | None
+
+
 class EwaRateTripFacts(TypedDict):
     """The EWA submission-rate detector's facts at the moment it tripped.
 
@@ -226,6 +323,7 @@ class EwaRateTripFacts(TypedDict):
     window_secs: float         # the digest window the ratio was measured over
     dones_in_window: int       # tasks that reached done in that window
     submissions_in_step: int   # tasks submitted in that step
+    dominant_category: CategoryShareFacts | None  # the window's most frequent category, or None for an empty window
 
 
 class ParkStopTripFacts(TypedDict):
@@ -242,6 +340,52 @@ class ParkStopTripFacts(TypedDict):
     blocked_in_window: int     # tasks that transitioned to blocked in the window
     window_secs: float         # the sliding window those transitions were counted in
     threshold: int             # the configured trip threshold
+
+
+class RetryCapTripFacts(TypedDict):
+    """The retry cap's facts at the moment a task exhausted it.
+
+    Carried as FIRST-CLASS FIELDS so no consumer scrapes the summary prose for
+    the requeue cause the scheduler already had in a variable (INV-2).
+
+    TypedDict at runtime is a plain dict; existing from_dict / to_dict /
+    asdict() paths are unaffected — round-trip fidelity is unchanged.
+    """
+
+    requeue_cause: str         # orchestrator RequeueCause value of the requeue that tripped the cap
+    cap: int                   # the ceiling that fired
+    requeue_count: int         # requeue history length at the trip
+
+
+TaskMetaGcFailureKind = Literal['list', 'status_read', 'remove']
+
+
+class TaskMetaGcFailedPath(TypedDict):
+    """One path the task-meta GC sweep could not list, read status for, or remove.
+
+    INV-2's first-class carrier for a single failure of
+    orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc.
+    """
+
+    kind: TaskMetaGcFailureKind
+    path: str                  # the path the failure is about
+    errno: int | None          # the OSError errno; None for a status-read error
+    reason: str                # the error's own message
+
+
+class TaskMetaGcFailureFacts(TypedDict):
+    """The task-meta GC sweep's facts when its failed-pass streak escalates.
+
+    INV-2's first-class carrier for
+    orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc. ``failed`` is
+    capped; ``failed_total`` is the full count of the pass's failures.
+    """
+
+    reclaimed: int                  # task roots the failing pass still removed
+    consecutive_failed_passes: int  # the streak that reached the threshold
+    threshold: int                  # the configured failure_streak_threshold
+    failed_total: int               # every failure in the pass
+    failed: list[TaskMetaGcFailedPath]
 
 
 class EvidenceEntry(TypedDict):
@@ -353,6 +497,10 @@ class LateResolution(TypedDict):
     cannot be populated states a fact the entry does not hold; the coarse
     dismiss/resolve intent that `resolve()` genuinely receives is kept instead.
 
+    `ruled_by_human` is the late caller's assertion that a human ruled, kept
+    here because the record's own flag is terminal state and is not moved.
+    Entries captured before the key existed lack it.
+
     Shape mirrors the Amendment / EvidenceEntry / TrainState TypedDicts.
     TypedDict at runtime is a plain dict; existing from_dict / to_dict /
     asdict() paths are unaffected — round-trip fidelity is unchanged.  Stored
@@ -365,6 +513,7 @@ class LateResolution(TypedDict):
     resolved_by: str | None               # the incoming resolver attribution
     dismiss: bool                         # whether the incoming call asked to dismiss
     prior_resolution_class: str | None    # the stamp this capture superseded, or None
+    ruled_by_human: NotRequired[bool | None]  # the incoming human-ruling assertion
 
 
 # The instruction `escalate_blocker` appends to its response, telling the FILER
@@ -525,11 +674,17 @@ AGENT_FILABLE_LEVELS: frozenset[int] = frozenset({0, 1})
 # NOTE_TO_FILE_CLASS is stamped only by escalate_info(note_to_file=True), filed
 # resolved at filing; like 'moot-terminal-subject' it is neither benign nor
 # actionable.  Rationale: plans/plan-deviation-recording-prd.md D2.
+#
+# 'stale-premise' (task 3048) is the DISTINCT, non-benign stamp written when a
+# dependency_capability record is dismissed because its premise (the cited
+# dependency is still a dependency of the blocked task, still terminal, and
+# still declares the check) was withdrawn; like 'moot-terminal-subject' it is
+# neither benign nor actionable.
 NOTE_TO_FILE_CLASS: str = 'note-to-file'
 RESOLUTION_CLASSES: frozenset[str] = frozenset({
     'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
     'addressed', 'observation-consumed', 'converted', 'status-info',
-    NOTE_TO_FILE_CLASS,
+    NOTE_TO_FILE_CLASS, 'stale-premise',
 })
 
 
@@ -616,6 +771,11 @@ class Escalation:
     # from_dict __dataclass_fields__ filter — zero migration, same pattern as
     # train_state / index_health above.
     delivered_check_owner: DeliveredCheckOwner | None = None
+    # Task 8795 — the red verify's identity, filed by TaskWorkflow._mark_blocked; zero migration via the from_dict filter.
+    verify_failure: VerifyFailure | None = None
+    # Born-at-L2 human-gate payload, filed only by orchestrator/src/orchestrator/
+    # deterministic_runner.py::build_gate_escalation_fields; zero migration via the from_dict filter.
+    review_due: ReviewDueState | None = None
     # C1 action chosen at resolve_issue time (resume/restart/park/abandon/close_only).
     # None for records resolved before α1 or for L2 cascade members (β derives theirs
     # from the parent via resolved_by='l2-cascade:<id>' attribution).
@@ -792,8 +952,10 @@ class Escalation:
     # why and is NOT itself a marker (a reason without a declarer blocks
     # nothing).
     #
-    # SOLE WRITER: `queue.declare_pin` (append-order, de-duplicating, blanks
-    # dropped).  Zero migration, same pattern as members / evidence /
+    # WRITERS: a filer may construct the record already declared
+    # (`orchestrator/src/orchestrator/deterministic_runner.py::curator_gate_pin`,
+    # task 3346); after filing, `queue.declare_pin` is the only writer
+    # (append-order, de-duplicating, blanks dropped).  Zero migration, same pattern as members / evidence /
     # train_state / the triage quad / granted_files / filing_claimant_run_id /
     # amendments / root_cause_variants above: legacy JSON without these keys
     # deserialises to []/'' via the from_dict __dataclass_fields__ filter
@@ -828,6 +990,12 @@ class Escalation:
     # __dataclass_fields__ filter.
     ewa_rate_trip: EwaRateTripFacts | None = None
     park_stop_trip: ParkStopTripFacts | None = None
+    # Sole writer: orchestrator/src/orchestrator/scheduler.py::Scheduler.trigger_retry_cap_exhausted.
+    # None for every other escalation; zero migration via the from_dict filter.
+    retry_cap_trip: RetryCapTripFacts | None = None
+    # Task-meta GC failure facts (task 3159). None for every other escalation;
+    # zero migration via the from_dict filter.
+    task_meta_gc_failure: TaskMetaGcFailureFacts | None = None
     # Cancel-with-children facts as plain JSON (contract:
     # shared/src/shared/cancel_dispositions.py). Writers: the residue record (γ)
     # and the abandon persistence (δ). cancel_children holds rows_to_json
@@ -845,6 +1013,18 @@ class Escalation:
     policy_class: str | None = None
     claimed_at: str | None = None
     claimed_by: str | None = None
+    # The resolver's human-ruling assertion (plans/instruments-honesty-prd.md
+    # decision 9). None = not asserted, which is every legacy record; True = a
+    # human ruled on this record or its sitting docket item. Written only at
+    # the resolve chokepoint. Zero migration via the from_dict filter.
+    ruled_by_human: bool | None = None
+    # The merge-halt release marker (task 3876). Sole writer:
+    # queue.release_merge_halt. A record carrying halt_released_at never
+    # re-owns a merge-queue halt:
+    # orchestrator/src/orchestrator/merge_halt_rehydration.py::rehydrate_merge_halt
+    # skips it. Zero migration via the from_dict filter.
+    halt_released_at: str | None = None
+    halt_release_note: str = ''
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -878,11 +1058,42 @@ def cascade_parent_id(resolved_by: object) -> str | None:
     return resolved_by.removeprefix(_L2_CASCADE_RESOLVER_PREFIX) or None
 
 
+EVAL_LANE_CONTAINMENT_RESOLVER = 'escalation-eval-lane-containment'
+PRE_SUBMIT_CHECK_RESOLVER = 'escalation-mcp-pre-submit-check'
+_FILING_RESOLVERS = frozenset({EVAL_LANE_CONTAINMENT_RESOLVER, PRE_SUBMIT_CHECK_RESOLVER})
+
+
+def closed_at_filing(escalation: Escalation) -> bool:
+    """Was *escalation* closed as it was filed — a note to file, or the server's eval-lane containment or terminal-task auto-close — so that no one ruled on it?"""
+    return (
+        escalation.note_to_file
+        or escalation.resolution_class == NOTE_TO_FILE_CLASS
+        or escalation.resolved_by in _FILING_RESOLVERS
+    )
+
+
 def recut_action_conflict(resolution_action: str | None, recut: bool) -> str | None:
     """Why *recut* cannot qualify *resolution_action*, else None."""
     if not recut or resolution_action == 'restart':
         return None
     return f"recut=True applies only to action='restart'; got action={resolution_action!r}"
+
+
+# The wire code of every refusal for a close that states no resolution_class.
+RESOLUTION_CLASS_REQUIRED_CODE: str = 'resolution_class_required'
+# Ladder levels whose close must carry a resolution_class
+# (plans/instruments-honesty-prd.md decision 8).
+CLASS_REQUIRED_LEVELS: frozenset[int] = frozenset({2})
+
+
+def resolution_class_missing(escalation: Escalation, stamped_class: str | None) -> str | None:
+    """Why *escalation* cannot close with *stamped_class*, a missing class, else None."""
+    if stamped_class is not None or escalation.level not in CLASS_REQUIRED_LEVELS:
+        return None
+    return (
+        f'escalation {escalation.id}: a level {escalation.level} close must state its '
+        'resolution_class; the record is unchanged'
+    )
 
 
 def note_to_file_class_conflict(escalation: Escalation, resolution_class: str | None) -> str | None:

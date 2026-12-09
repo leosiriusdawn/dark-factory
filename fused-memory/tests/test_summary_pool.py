@@ -22,9 +22,10 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from _code_writer_links import assert_writes_c5
 
 from fused_memory.models.reconciliation import StageId, StageReport
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.recon_pool_map import STAGE1_CYCLE_SUMMARY_RECON_POOL
 from fused_memory.reconciliation.stages.memory_consolidator import (
     STAGE1_CYCLE_SUMMARY_POOL_CAP,
@@ -37,7 +38,7 @@ from fused_memory.reconciliation.summary_pool import (
     enforce_summary_pool_cap,
     write_cycle_summary,
 )
-from fused_memory.services.memory_service import _apply_cycle_summary_metadata_tagging
+from fused_memory.services.memory_metadata_policy import apply_cycle_summary_metadata_tagging
 
 _LOGGER = 'fused_memory.reconciliation.summary_pool'
 
@@ -520,6 +521,11 @@ class TestWriteCycleSummaryRemediationFlag:
         memory_service.add_system_record.assert_awaited_once()
         metadata = memory_service.add_system_record.call_args.kwargs.get('metadata') or {}
         assert metadata.get('remediation') is True
+        # C5: a cycle summary has no subject task, and names no task status.
+        assert_writes_c5(
+            memory_service.add_system_record.call_args.kwargs,
+            project_id='dark_factory', subject=None,
+        )
 
     @pytest.mark.asyncio
     async def test_remediation_default_false_stamps_ledger_payload_and_mirror_metadata(
@@ -791,7 +797,7 @@ class TestEnforceSummaryPoolCapPrecision:
     designed cap-2 bound alone:
 
     (a) the enumeration filtered ONLY on recon_pool, with no kind constraint —
-        and _apply_cycle_summary_metadata_tagging was then additive-only, never
+        and apply_cycle_summary_metadata_tagging was then additive-only, never
         stripping a caller-supplied recon_pool, so a mis-tagged non-summary
         record could join the pool and be trimmed (or evict a real mirror).
         The add path has stripped such a tag since task 3239; the kind
@@ -1383,7 +1389,7 @@ class _StatefulMem0Pool:
     Fidelity choices that matter:
 
     * ``add_system_record``/``add_memory`` both run the REAL
-      ``_apply_cycle_summary_metadata_tagging``, so the recon_pool auto-tag
+      ``apply_cycle_summary_metadata_tagging``, so the recon_pool auto-tag
       from ``metadata.stage`` is production behaviour rather than a guess.
       This is exactly how an LLM-authored narrative ends up competing for the
       same cap-2 pool slots as the deterministic ledger_stamp mirror.
@@ -1415,7 +1421,7 @@ class _StatefulMem0Pool:
 
     def _insert(self, metadata: dict, causation_id, project_id: str, agent_id) -> str:
         meta = dict(metadata or {})
-        _apply_cycle_summary_metadata_tagging(
+        apply_cycle_summary_metadata_tagging(
             meta, causation_id, project_id=project_id, agent_id=agent_id,
         )
         self._seq += 1
@@ -1547,7 +1553,7 @@ class TestMultiCycleSummaryPoolSoak:
             )
             if cycle in (2, 4):
                 # An LLM-style narrative write (prompts/stage2.py's shape).
-                # _apply_cycle_summary_metadata_tagging stamps it into the SAME
+                # apply_cycle_summary_metadata_tagging stamps it into the SAME
                 # cap-2 pool from metadata.stage, so it competes for the same
                 # two slots as the deterministic mirrors.
                 await pool.add_memory(

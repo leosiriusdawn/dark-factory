@@ -11,11 +11,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_type_hints
 
+from shared.quality_series.rows import CharterClass
 from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
 
 from orchestrator.pause_policy import (
-    STORED_EWA_PREDICATE_CLASSES,
     PauseClass,
     stored_pause_class,
 )
@@ -52,6 +52,40 @@ def _utc_iso(moment: datetime) -> str:
     if moment.utcoffset() is None:
         raise ValueError(f'a stored instant must be timezone-aware (got naive {moment!r})')
     return moment.astimezone(UTC).isoformat()
+
+
+class RunExitKind(StrEnum):
+    STARTUP_CRASH = 'startup_crash'
+    CANCELLED = 'cancelled'
+
+
+@dataclass(frozen=True)
+class RunExitReason:
+    """Why a run did not return cleanly: the one home of ``runs.exit_reason``'s vocabulary."""
+
+    kind: RunExitKind
+    site: str | None = None
+
+    def __post_init__(self) -> None:
+        if (self.site is not None) != (self.kind is RunExitKind.STARTUP_CRASH):
+            raise ValueError(
+                f'a run exit reason carries a site exactly for {RunExitKind.STARTUP_CRASH.value} '
+                f'(got kind={self.kind.value} site={self.site!r})'
+            )
+
+    @classmethod
+    def startup_crash(cls, site: str) -> RunExitReason:
+        return cls(RunExitKind.STARTUP_CRASH, site)
+
+    @classmethod
+    def cancelled(cls) -> RunExitReason:
+        return cls(RunExitKind.CANCELLED)
+
+    @property
+    def column_value(self) -> str:
+        if self.site is None:
+            return self.kind.value
+        return f'{self.kind.value}:{self.site}'
 
 
 @dataclass(frozen=True)
@@ -503,6 +537,7 @@ class TaskResultRecord:
     completed_at: datetime | None
     block_reason: str | None
     block_phase: str | None
+    charter_class: CharterClass | None
 
 
 _TASK_RESULT_COLUMNS = tuple(field.name for field in fields(TaskResultRecord))
@@ -520,12 +555,39 @@ def _task_result_from_row(row: sqlite3.Row) -> TaskResultRecord:
             f'task_results row for task {values["task_id"]!r} (run {values["run_id"]!r}): '
             f'unknown outcome {values["outcome"]!r}'
         ) from None
+    if values['charter_class'] is not None:
+        try:
+            values['charter_class'] = CharterClass(values['charter_class'])
+        except ValueError:
+            raise ValueError(
+                f'task_results row for task {values["task_id"]!r} (run {values["run_id"]!r}): '
+                f'unknown charter_class {values["charter_class"]!r}, '
+                f'expected one of {sorted(c.value for c in CharterClass)}'
+            ) from None
     for name, numeric_type in _TASK_RESULT_NUMERIC_TYPES.items():
         values[name] = numeric_type(values[name] or 0)
     values['completed_at'] = (
         datetime.fromisoformat(values['completed_at']) if values['completed_at'] else None
     )
     return TaskResultRecord(**values)
+
+
+def task_results_completed_between(
+    conn: sqlite3.Connection, start_iso: str, end_iso: str,
+) -> tuple[TaskResultRecord, ...]:
+    """Every task_results row whose completed_at lies in the inclusive window.
+
+    *conn* is neither opened nor closed here; sqlite3.Error and an unknown
+    outcome's ValueError propagate.
+    """
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    rows = cursor.execute(
+        f'SELECT {", ".join(_TASK_RESULT_COLUMNS)} FROM task_results '
+        'WHERE completed_at BETWEEN ? AND ?',
+        (start_iso, end_iso),
+    ).fetchall()
+    return tuple(_task_result_from_row(row) for row in rows)
 
 
 _SCHEMA = """\
@@ -540,12 +602,22 @@ CREATE TABLE IF NOT EXISTS runs (
     blocked        INTEGER DEFAULT 0,
     escalated      INTEGER DEFAULT 0,
     total_cost_usd REAL DEFAULT 0.0,
+    -- Task 8560: gate-level pause seconds (UsageGate.total_pause_secs), clean-exit
+    -- runs only: written by finish_run at shutdown, so a run killed before its
+    -- finally reads 0.  Every row before task 8560 landed reads 0 (the gate was
+    -- read after finish_run).
     paused_for_cap INTEGER DEFAULT 0,
     cap_pause_secs REAL DEFAULT 0.0,
     -- Task 6565: the commit the process's verify wire path was imported from
     -- (orchestrator.deployed_sha.DeployedSha.sha); NULL when unreadable or the
     -- row predates 6565.  Migrated by _migrate_runs_code_sha.
-    code_sha       TEXT
+    code_sha       TEXT,
+    -- Task 8269: when startup finished (stamped by mark_startup_completed the
+    -- moment startup finishes), and why the run did not return cleanly
+    -- (RunExitReason.column_value); a NULL exit_reason is a clean return.
+    -- Migrated by _migrate_runs_startup_outcome.
+    startup_completed_at TEXT,
+    exit_reason          TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_results (
@@ -559,6 +631,12 @@ CREATE TABLE IF NOT EXISTS task_results (
     agent_invocations   INTEGER DEFAULT 0,
     execute_iterations  INTEGER DEFAULT 0,
     verify_attempts     INTEGER DEFAULT 0,
+    -- Since task 8560: task-lifetime blocking review rounds
+    -- (TaskArtifacts.get_review_cycles_total; reset only by a retired lineage
+    -- or an operator clear_review_counters).  Before it: replans completed in
+    -- the row's own dispatch.  Not backfilled.  The cutover is per run, not per
+    -- date (2026-12-02 at the earliest): a row is post-cutover when its run's
+    -- runs.code_sha contains task 8560's landing commit.
     review_cycles       INTEGER DEFAULT 0,
     steward_cost_usd    REAL DEFAULT 0.0,
     steward_invocations INTEGER DEFAULT 0,
@@ -578,6 +656,8 @@ CREATE TABLE IF NOT EXISTS task_results (
     -- output in an operationally-queried store (see task 3068 decisions).
     block_reason        TEXT,
     block_phase         TEXT,
+    -- Task 8462 (PRD decision 9): NULL = no charter class, or the row predates it.
+    charter_class       TEXT,
     PRIMARY KEY (run_id, task_id)
 );
 
@@ -591,8 +671,8 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
     set_by_run_id  TEXT NOT NULL,
     -- Task 4559: the live EWA value at pause time, recorded for EVERY pause
     -- class as operator evidence.  Nullable on purpose: NULL means "row
-    -- predates task 4559", which the restart predicate treats as unknowable
-    -- and therefore restores the halt blind.
+    -- predates task 4559".  Evidence only: nothing restores or re-tests it
+    -- (task 4687).
     ewa_value      REAL,
     -- Task 4686: the hold's pause_policy.PauseClass value, its owner and its
     -- ISO expiry.  Declared last because ALTER can only append (migrated by
@@ -608,6 +688,13 @@ CREATE TABLE IF NOT EXISTS main_sweep_cold_control (
     project_id  TEXT PRIMARY KEY,
     verdict_at  TEXT NOT NULL,
     swept_sha   TEXT NOT NULL
+);
+
+-- Task 8560: the end of the last digest window, so the first digest after a
+-- restart opens where the previous one closed (plans/instruments-honesty-prd.md decision 6).
+CREATE TABLE IF NOT EXISTS digest_window (
+    singleton      INTEGER PRIMARY KEY CHECK (singleton = 1),
+    window_end_iso TEXT NOT NULL
 );
 """ + _SHADOW_CELLS_SCHEMA
 
@@ -649,9 +736,11 @@ class RunStore:
             # table, so the _SCHEMA additions above reach FRESH DBs only.  Every
             # already-deployed runs.db needs the explicit ALTER.
             self._migrate_task_results_block_context(conn)
+            self._migrate_task_results_charter_class(conn)
             self._migrate_scheduler_state_ewa_value(conn)
             self._migrate_scheduler_state_hold_columns(conn)
             self._migrate_runs_code_sha(conn)
+            self._migrate_runs_startup_outcome(conn)
             self._migrate_shadow_cells_run_ended_at(conn)
             self._migrate_shadow_cells_model_columns(conn)
         finally:
@@ -690,6 +779,18 @@ class RunStore:
             logger.info(
                 'RunStore: migrated task_results — added %s', ', '.join(added)
             )
+
+    def _migrate_task_results_charter_class(self, conn: sqlite3.Connection) -> None:
+        """Add ``charter_class`` to a pre-8462 ``task_results``.
+
+        Same shape as :meth:`_migrate_runs_code_sha`, run right after the
+        block-context migration so a migrated DB gets a fresh one's column
+        order. An existing row reads NULL, meaning "no charter class, or the
+        row predates task 8462".
+        """
+        if add_column_if_missing_sync(conn, 'task_results', 'charter_class', 'TEXT'):
+            conn.commit()
+            logger.info('RunStore: migrated task_results — added charter_class')
 
     def _migrate_scheduler_state_ewa_value(self, conn: sqlite3.Connection) -> None:
         """Add ``ewa_value`` to a pre-4559 ``scheduler_state``.
@@ -754,6 +855,21 @@ class RunStore:
         if add_column_if_missing_sync(conn, 'runs', 'code_sha', 'TEXT'):
             conn.commit()
             logger.info('RunStore: migrated runs — added code_sha')
+
+    def _migrate_runs_startup_outcome(self, conn: sqlite3.Connection) -> None:
+        """Add ``startup_completed_at`` then ``exit_reason`` to a pre-8269 ``runs``.
+
+        Same shape as :meth:`_migrate_runs_code_sha`, run right after it so a
+        migrated DB gets a fresh one's column order. An existing row reads NULL
+        in both.
+        """
+        added = [
+            column for column in ('startup_completed_at', 'exit_reason')
+            if add_column_if_missing_sync(conn, 'runs', column, 'TEXT')
+        ]
+        if added:
+            conn.commit()
+            logger.info('RunStore: migrated runs — added %s', ', '.join(added))
 
     def _migrate_shadow_cells_run_ended_at(self, conn: sqlite3.Connection) -> None:
         """Add ``run_ended_at`` to a pre-5387 ``shadow_cells``.
@@ -824,8 +940,8 @@ class RunStore:
                 ' cost_usd, duration_ms, agent_invocations, '
                 ' execute_iterations, verify_attempts, review_cycles, '
                 ' steward_cost_usd, steward_invocations, completed_at, '
-                ' block_reason, block_phase) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                ' block_reason, block_phase, charter_class) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     run_id,
                     task_report.task_id,
@@ -845,6 +961,7 @@ class RunStore:
                     # unambiguously means "row predates 3068".
                     task_report.block_reason,
                     task_report.block_phase,
+                    task_report.charter_class_value,
                 ),
             )
             conn.commit()
@@ -892,19 +1009,34 @@ class RunStore:
             conn.close()
         return None if row is None else _task_result_from_row(row)
 
+    def mark_startup_completed(self, run_id: str, at: datetime) -> None:
+        """Record on the runs row that startup finished, at finish_startup()."""
+        completed_text = _utc_iso(at)
+        conn = self._connect()
+        try:
+            conn.execute(
+                'UPDATE runs SET startup_completed_at = ? WHERE run_id = ?',
+                (completed_text, run_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def finish_run(
         self,
         run_id: str,
         report: HarnessReport,
+        *,
+        exit_reason: RunExitReason | None = None,
     ) -> None:
-        """Update the runs row with final aggregates at shutdown."""
+        """Update the runs row with final aggregates and how the run ended, at shutdown."""
         conn = self._connect()
         try:
             conn.execute(
                 'UPDATE runs SET '
                 'completed_at = ?, total_tasks = ?, completed = ?, '
                 'blocked = ?, escalated = ?, total_cost_usd = ?, '
-                'paused_for_cap = ?, cap_pause_secs = ? '
+                'paused_for_cap = ?, cap_pause_secs = ?, exit_reason = ? '
                 'WHERE run_id = ?',
                 (
                     report.completed_at,
@@ -915,6 +1047,7 @@ class RunStore:
                     report.total_cost_usd,
                     int(report.paused_for_cap),
                     report.cap_pause_duration_secs,
+                    None if exit_reason is None else exit_reason.column_value,
                     run_id,
                 ),
             )
@@ -966,8 +1099,8 @@ class RunStore:
                     ' cost_usd, duration_ms, agent_invocations, '
                     ' execute_iterations, verify_attempts, review_cycles, '
                     ' steward_cost_usd, steward_invocations, completed_at, '
-                    ' block_reason, block_phase) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    ' block_reason, block_phase, charter_class) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (
                         run_id,
                         tr.task_id,
@@ -987,6 +1120,7 @@ class RunStore:
                         # save_task_result above, or it silently writes NULLs.
                         tr.block_reason,
                         tr.block_phase,
+                        tr.charter_class_value,
                     ),
                 )
             conn.commit()
@@ -1048,56 +1182,6 @@ class RunStore:
                 ),
             )
             conn.commit()
-        finally:
-            conn.close()
-
-    def refresh_scheduler_pause_ewa(self, project_id: str, ewa_value: float) -> bool:
-        """Update ONLY ``ewa_value``, and only on a held row whose stored EWA is its predicate.
-
-        Returns True if such a row existed and was updated.  Which classes
-        qualify is ``pause_policy.STORED_EWA_PREDICATE_CLASSES`` (today:
-        ewa_rate alone).
-
-        Task 4559 amendment.  ``save_scheduler_pause`` writes a trip-TIME
-        snapshot, and it is the only writer, so once a halt is asserted the
-        stored scalar freezes at the tripping value even as the live EWA decays
-        across subsequent digest steps.  That froze two things solid: the
-        restart-time predicate re-check in
-        ``Harness._load_persisted_scheduler_pause`` could essentially never
-        fire (a stored value is by construction >= the threshold at write
-        time), and a restart re-seeded live ``_ewa_value`` with the stale high
-        number, discarding whatever decay the drain had achieved.  On the 8h
-        fleet-redeploy cadence a paused unit therefore reset its healing
-        progress on every restart.
-
-        This is deliberately an UPDATE, never an upsert: with no pause row
-        there is nothing to refresh, and inserting one would fabricate a halt
-        out of a routine digest step.  ``reason``, ``pause_at`` and
-        ``set_by_run_id`` are left untouched so the row keeps recording WHEN
-        and WHY the halt was asserted while ``ewa_value`` tracks the live
-        statistic.  The bool return lets the caller distinguish "refreshed"
-        from "no qualifying row to refresh" without a second read.
-
-        The class scope is enforced HERE, in the WHERE clause, not only at the
-        call site.  ``_maybe_write_digest`` step (13b) pre-filters on the
-        IN-MEMORY ``scheduler.pause_class``, which is first-wins, while this
-        row is last-wins (INSERT OR REPLACE): a held ewa_rate halt plus a later
-        park-stop ``pause_scheduler`` leaves memory saying ewa_rate over a
-        park_stop row.  For a qualifying class alone the stored scalar IS the
-        live statistic; for every other class (and a legacy NULL-class row, which
-        reads as operator) it is evidence about that pause and is kept.
-        """
-        predicate_values = sorted(c.value for c in STORED_EWA_PREDICATE_CLASSES)
-        placeholders = ', '.join('?' * len(predicate_values))
-        conn = self._connect()
-        try:
-            cursor = conn.execute(
-                'UPDATE scheduler_state SET ewa_value = ? '
-                f'WHERE project_id = ? AND pause_class IN ({placeholders})',
-                (ewa_value, project_id, *predicate_values),
-            )
-            conn.commit()
-            return cursor.rowcount > 0
         finally:
             conn.close()
 
@@ -1187,6 +1271,40 @@ class RunStore:
         if verdict_at.tzinfo is None:
             return verdict_at.replace(tzinfo=UTC)
         return verdict_at
+
+    # ------------------------------------------------------------------ #
+    # Digest window (task 8560)                                           #
+    # ------------------------------------------------------------------ #
+
+    def save_digest_window_end(self, window_end: datetime) -> None:
+        """Persist (last wins) the end of the last digest window; written by harness.py::Harness._maybe_write_digest step 13.
+
+        Raises:
+            ValueError: *window_end* is naive; nothing is written.
+        """
+        window_end_iso = _utc_iso(window_end)
+        conn = self._connect()
+        try:
+            conn.execute(
+                'INSERT OR REPLACE INTO digest_window (singleton, window_end_iso) VALUES (1, ?)',
+                (window_end_iso,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_digest_window_end(self) -> datetime | None:
+        """The aware end of the last digest window, or ``None``; read by harness.py::Harness._restore_digest_window_end."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT window_end_iso FROM digest_window WHERE singleton = 1'
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return datetime.fromisoformat(row[0])
 
     # ------------------------------------------------------------------ #
     # Shadow-eval cells (plans/live-shadow-eval-prd.md C1, task 5382)    #

@@ -16,6 +16,8 @@ from shared.task_metadata import TASK_METADATA_CAPABILITIES, BeforeDone
 
 from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 DATED = {'mode': 'dated', 'at': '2026-11-01T00:00:00+00:00'}
 
 

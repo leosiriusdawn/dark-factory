@@ -30,6 +30,8 @@ from shared.cli_invoke import resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
 
+pytestmark = pytest.mark.medium
+
 #: Spelled as a literal, never imported: the name is the Claude CLI's external
 #: contract, and importing the production constant would let a typo pass.
 _RESET_VAR = 'CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR'
@@ -115,6 +117,7 @@ async def _dispatch(
 
 
 @pytest.mark.asyncio
+@pytest.mark.spawns_agent_cli
 @_DISPATCH_PATHS
 async def test_dispatched_claude_session_resets_bash_cwd_by_default(
     fake_claude, tmp_path, sandbox_modules, dispatch_context,
@@ -134,6 +137,7 @@ async def test_dispatched_claude_session_resets_bash_cwd_by_default(
 
 
 @pytest.mark.asyncio
+@pytest.mark.spawns_agent_cli
 @_DISPATCH_PATHS
 async def test_explicit_env_override_wins(
     fake_claude, tmp_path, sandbox_modules, dispatch_context,

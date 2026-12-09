@@ -10,6 +10,9 @@ from typing import Any, cast
 import pytest
 
 from shared.git_read_rules import GIT_FILE_WRITING_FLAGS, GitReadRules, git_read_rules
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _REVISION_ARGS = {
     'log': ['-1'],
@@ -18,6 +21,8 @@ _REVISION_ARGS = {
     'status': [],
     'rev-parse': ['HEAD'],
     'ls-files': [],
+    'merge-base': ['HEAD~1', 'HEAD'],
+    'ls-tree': ['HEAD'],
 }
 
 _MUTATING_SUBCOMMANDS = ['commit', 'branch', 'checkout', 'reset', 'push', 'config', 'tag', 'stash']
@@ -32,7 +37,7 @@ class TestRules:
         )
 
     def test_subcommands_without_write_flags_deny_nothing(self) -> None:
-        assert git_read_rules('status', 'rev-parse', 'ls-files').deny == ()
+        assert git_read_rules('status', 'rev-parse', 'ls-files', 'merge-base', 'ls-tree').deny == ()
 
     @pytest.mark.parametrize('subcommand', _MUTATING_SUBCOMMANDS)
     def test_unknown_subcommand_is_refused_by_name(self, subcommand: str) -> None:

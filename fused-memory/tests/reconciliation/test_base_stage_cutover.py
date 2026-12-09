@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import asyncio
-import logging
-import sqlite3
 import uuid
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from shared.jcodemunch_launch import JCODEMUNCH_COMMAND, JCODEMUNCH_ENV
 
 from fused_memory.config.schema import ReconciliationConfig
-from fused_memory.models.reconciliation import StageAgentOutcome, StageId, Watermark
+from fused_memory.models.reconciliation import (
+    ReconciliationRun,
+    RunStatus,
+    RunType,
+    StageAgentOutcome,
+    StageId,
+    Watermark,
+)
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import STAGE_REPORT_SCHEMA, StageResult
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.harness_fixtures import make_harness
+from reconciliation.harness_fixtures import make_harness, open_journal
+from reconciliation.stage_builders import build_stage, run_stage
+
+pytestmark = pytest.mark.medium
 
 
 class _StubStage(BaseStage):
@@ -40,31 +48,23 @@ class _StubStage(BaseStage):
 def _make_stage(
     recon_report_port: int = 8003,
     recon_report_state=None,
+    **overrides,
 ) -> _StubStage:
-    """Build a _StubStage with minimal mock deps."""
-    config = ReconciliationConfig()
-    memory_mock = AsyncMock()
-
-    stage = _StubStage(
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
-        scope=ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
+    """Build a _StubStage with minimal mock deps; *overrides* replace any of them."""
+    return build_stage(
+        _StubStage,
+        {
+            'stage_id': StageId.memory_consolidator,
+            'memory_service': AsyncMock(),
+            'taskmaster': AsyncMock(),
+            'journal': AsyncMock(),
+            'config': ReconciliationConfig(),
+            'scope': ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
+        },
         recon_report_port=recon_report_port,
         recon_report_state=recon_report_state,
+        **overrides,
     )
-    return stage
-
-
-def _sqlite_busy_error() -> sqlite3.OperationalError:
-    """The journal lock error, carrying the classification the sqlite3 module
-    stamps on errors it raises itself (mirrors tests/test_harness.py::_sqlite_busy_error)."""
-    err = sqlite3.OperationalError('database is locked')
-    err.sqlite_errorname = 'SQLITE_BUSY'
-    err.sqlite_errorcode = 5
-    return err
 
 
 class _FakeReconState:
@@ -83,17 +83,15 @@ class _FakeReconState:
         return self._assembled
 
 
-def _minimal_ctor_args():
-    """Positional args shared by every BaseStage subclass constructor in this file."""
-    config = ReconciliationConfig()
-    memory_mock = AsyncMock()
-    return (
-        StageId.memory_consolidator,
-        memory_mock,
-        AsyncMock(),  # taskmaster
-        AsyncMock(),  # journal
-        config,
-    )
+def _minimal_ctor_args() -> dict:
+    """Constructor deps, short of a scope, shared by every BaseStage subclass built in this file."""
+    return {
+        'stage_id': StageId.memory_consolidator,
+        'memory_service': AsyncMock(),
+        'taskmaster': AsyncMock(),
+        'journal': AsyncMock(),
+        'config': ReconciliationConfig(),
+    }
 
 
 class TestBaseStageScopeContract:
@@ -103,24 +101,24 @@ class TestBaseStageScopeContract:
 
     def test_stub_stage_without_scope_raises_type_error(self):
         """scope is a required keyword-only argument — omitting it is a TypeError."""
-        with pytest.raises(TypeError):
-            _StubStage(*_minimal_ctor_args())  # type: ignore[call-arg]
+        with pytest.raises(TypeError, match="'scope'"):
+            build_stage(_StubStage, _minimal_ctor_args())
 
     def test_memory_consolidator_without_scope_raises_type_error(self):
         """The contract propagates through MemoryConsolidator's *args/**kwargs forward."""
-        with pytest.raises(TypeError):
-            MemoryConsolidator(*_minimal_ctor_args())
+        with pytest.raises(TypeError, match="'scope'"):
+            build_stage(MemoryConsolidator, _minimal_ctor_args())
 
     def test_scope_populates_project_id_and_project_root(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope)
         assert stage.project_id == 'p'
         assert stage.project_root == '/root'
         assert stage.scope is scope
 
     def test_project_id_has_no_setter(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope)
         with pytest.raises(AttributeError):
             # setattr, not a direct attribute assignment, so this stays pyright-clean
             # (a direct assignment to a read-only property is reportAttributeAccessIssue).
@@ -128,7 +126,7 @@ class TestBaseStageScopeContract:
 
     def test_project_root_has_no_setter(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope)
         with pytest.raises(AttributeError):
             # setattr, not a direct attribute assignment, so this stays pyright-clean
             # (a direct assignment to a read-only property is reportAttributeAccessIssue).
@@ -136,13 +134,13 @@ class TestBaseStageScopeContract:
 
     def test_known_projects_defaults_to_empty_dict(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope)
         assert stage.known_projects == {}
 
     def test_known_projects_stored_when_passed(self):
         scope = ProjectScope(ProjectId('p'), ProjectRoot('/root'))
         known_projects = {'p': '/root', 'q': '/other'}
-        stage = _StubStage(*_minimal_ctor_args(), scope=scope, known_projects=known_projects)
+        stage = build_stage(_StubStage, _minimal_ctor_args(), scope=scope, known_projects=known_projects)
         assert stage.known_projects == known_projects
 
 
@@ -182,7 +180,7 @@ class TestReconStateLifecycle:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=fake_result),
         ):
-            await stage.run([], watermark, [], run_id='run-001')
+            await run_stage(stage, [], watermark, [], run_id='run-001')
 
         # start_report must be called before the CLI (first in log)
         assert call_log[0] == 'start_report', 'start_report must be called before CLI'
@@ -202,7 +200,7 @@ class TestReconStateLifecycle:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            await stage.run([], watermark, [], run_id='run-abc')
+            await run_stage(stage, [], watermark, [], run_id='run-abc')
 
         start_call = next(c for c in state.calls if c[0] == 'start_report')
         assert start_call[1] == 'run-abc'  # run_id
@@ -234,7 +232,7 @@ class TestReconStateLifecycle:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=dummy_result),
         ):
-            report = await stage.run([], watermark, [], run_id='run-xyz')
+            report = await run_stage(stage, [], watermark, [], run_id='run-xyz')
 
         assert report.items_flagged == assembled['flagged_items']
         assert report.stats == assembled['stats']
@@ -256,7 +254,7 @@ class TestReconStateFallbackToEmpty:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-none')
+            report = await run_stage(stage, [], watermark, [], run_id='run-none')
 
         assert report.items_flagged == [], 'items_flagged must be empty on None assembled'
         # stats carries ONLY the citation-verification counters, all zero: the
@@ -291,7 +289,7 @@ class TestReconStateFallbackToEmpty:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-ts')
+            report = await run_stage(stage, [], watermark, [], run_id='run-ts')
 
         assert report.started_at is not None
         assert report.completed_at is not None
@@ -307,7 +305,8 @@ class TestAgentOutcomeStamped:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=stage_result),
         ):
-            return await stage.run(
+            return await run_stage(
+                stage,
                 [], Watermark(project_id='test_project'), [], run_id='run-outcome',
             )
 
@@ -340,7 +339,8 @@ class TestAgentOutcomeStamped:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 [], Watermark(project_id='test_project'), [], run_id='run-not-launched',
             )
 
@@ -450,36 +450,11 @@ class TestBuildMcpConfigReconReport:
         entry = mcp_config['mcpServers']['recon-report']
         assert entry == {'type': 'http', 'url': 'http://127.0.0.1:9999/mcp/'}
 
-    def test_existing_entries_preserved(self):
-        """fused-memory and jcodemunch entries still present after recon-report injection."""
+    def test_server_set_without_escalation_url(self):
+        """fused-memory and recon-report are the only always-present servers."""
         stage = make_consolidator()
         servers = stage._build_mcp_config()['mcpServers']
-        assert 'fused-memory' in servers, 'fused-memory entry must remain'
-        assert 'jcodemunch' in servers, 'jcodemunch entry must remain'
-
-
-class TestReconJcodemunchLaunchPinned:
-    """The recon-stage jcodemunch entry uses the launch contract in shared/jcodemunch_launch.py."""
-
-    def test_command_matches_shared_constant(self):
-        stage = make_consolidator()
-        jc = stage._build_mcp_config()['mcpServers']['jcodemunch']
-
-        assert jc['command'] == JCODEMUNCH_COMMAND
-
-    def test_env_matches_shared_constant(self):
-        """Full dict equality, so a dropped or extra key fails."""
-        stage = make_consolidator()
-        jc = stage._build_mcp_config()['mcpServers']['jcodemunch']
-
-        assert jc['env'] == JCODEMUNCH_ENV
-
-    def test_env_is_a_copy_not_the_shared_dict(self):
-        """A caller mutating the returned config must not corrupt the process-wide constant."""
-        stage = make_consolidator()
-        jc = stage._build_mcp_config()['mcpServers']['jcodemunch']
-
-        assert jc['env'] is not JCODEMUNCH_ENV
+        assert set(servers) == {'fused-memory', 'recon-report'}
 
 
 class TestStartReportErrorHandling:
@@ -505,7 +480,7 @@ class TestStartReportErrorHandling:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-broken')
+            report = await run_stage(stage, [], watermark, [], run_id='run-broken')
 
         # Degraded: empty items and stats (get_assembled_report was NOT called)
         assert report.items_flagged == [], (
@@ -554,7 +529,7 @@ class TestStartReportErrorHandling:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            result = await stage.run([], watermark, [], run_id='run-valuerr')
+            result = await run_stage(stage, [], watermark, [], run_id='run-valuerr')
 
         assert isinstance(result, StageReport), 'run() must return StageReport on start_report failure'
         assert result.started_at is not None
@@ -587,7 +562,7 @@ class TestStartReportErrorHandling:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=cli_mock,
         ):
-            result = await stage.run([], watermark, [], run_id='run-shortcircuit')
+            result = await run_stage(stage, [], watermark, [], run_id='run-shortcircuit')
 
         assert cli_mock.await_count == 0, (
             'run_stage_via_cli must NOT be invoked when start_report fails — '
@@ -651,7 +626,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-prose')
+            report = await run_stage(stage, [], watermark, [], run_id='run-prose')
 
         assert report.stats['stage1_prose_phantom_citations'] == 1
         # WARN-ONLY reaches all the way out: the finding's prose is returned
@@ -681,7 +656,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-prose-ts')
+            report = await run_stage(stage, [], watermark, [], run_id='run-prose-ts')
 
         assert report.stats['stage1_prose_citations_tombstoned'] == 1
         assert report.stats['stage1_prose_phantom_citations'] == 0
@@ -733,7 +708,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            await stage.run([], watermark, [], run_id='run-shared-resolver')
+            await run_stage(stage, [], watermark, [], run_id='run-shared-resolver')
 
         stage.memory.get_memory_by_id.assert_awaited_once_with('test_project', missing)
 
@@ -768,7 +743,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-both-halves')
+            report = await run_stage(stage, [], watermark, [], run_id='run-both-halves')
 
         assert report.stats['stage1_phantom_citations_dropped'] == 1
         assert report.stats['stage1_prose_phantom_citations'] == 1
@@ -823,7 +798,7 @@ class TestProseCitationScanWiring:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=StageResult(report={}, success=True)),
         ):
-            report = await stage.run([], watermark, [], run_id='run-degraded-prefix')
+            report = await run_stage(stage, [], watermark, [], run_id='run-degraded-prefix')
 
         assert prefix == 'stage1'
         for suffix in (
@@ -835,226 +810,72 @@ class TestProseCitationScanWiring:
             assert report.stats[f'{prefix}_{suffix}'] == 0
 
 
-class TestSessionCaptureLifecycle:
-    """BaseStage.run mints a CLI session, persists it (record_run_session) BEFORE
-    launching the stage subprocess, forwards session_id + a per-run TaskConfigDir
-    into run_stage_via_cli, and clears the session afterwards — even when the stage
-    subprocess raises (finally path) — per task 2744."""
-
-    def _make_stage_with_real_journal_dir(self, tmp_path):
-        """_StubStage whose journal has a real data_dir + AsyncMock session methods."""
-        stage = _make_stage(recon_report_state=None)
-        journal = MagicMock()
-        journal.data_dir = tmp_path
-        journal.record_run_session = AsyncMock()
-        journal.clear_run_session = AsyncMock()
-        stage.journal = journal
-        return stage, journal
+class TestSessionMintAndRunRow:
+    """BaseStage.run mints a uuid4 CLI session and a per-run TaskConfigDir and
+    forwards both to run_stage_via_cli (task 2744); it writes nothing to the run
+    row (task 8745)."""
 
     @pytest.mark.asyncio
-    async def test_session_minted_persisted_and_forwarded(self, tmp_path):
+    async def test_session_minted_and_forwarded(self, tmp_path):
         from shared.config_dir import TaskConfigDir
 
-        from fused_memory.reconciliation.cli_stage_runner import StageResult
-
-        stage, journal = self._make_stage_with_real_journal_dir(tmp_path)
-        watermark = Watermark(project_id='test_project')
-
-        call_log: list[str] = []
+        stage = _make_stage(recon_report_state=None, journal=MagicMock(data_dir=tmp_path))
         captured: dict = {}
 
-        async def _record(run_id, *, session_id, stage_cursor):
-            call_log.append('record')
-
         async def _runner(**kwargs):
-            call_log.append('runner')
             captured.update(kwargs)
             return StageResult(report={}, success=True)
-
-        async def _clear(run_id):
-            call_log.append('clear')
-
-        journal.record_run_session.side_effect = _record
-        journal.clear_run_session.side_effect = _clear
 
         with patch(
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(side_effect=_runner),
         ):
-            await stage.run([], watermark, [], run_id='run-sc1')
+            await run_stage(stage, [], Watermark(project_id='test_project'), [], run_id='run-sc1')
 
-        # (a) record_run_session BEFORE the runner; clear_run_session AFTER.
-        assert call_log == ['record', 'runner', 'clear'], (
-            f'expected mint-before-spawn / clear-after ordering, got {call_log!r}'
+        assert uuid.UUID(captured['session_id']).version == 4, (
+            'session_id must be a uuid4 string'
         )
-
-        # record_run_session got (run_id, session_id=<uuid4>, stage_cursor=<stage>).
-        journal.record_run_session.assert_awaited_once()
-        rc = journal.record_run_session.await_args
-        assert rc.args[0] == 'run-sc1'
-        session_id = rc.kwargs['session_id']
-        assert uuid.UUID(session_id).version == 4, 'session_id must be a uuid4 string'
-        assert rc.kwargs['stage_cursor'] == StageId.memory_consolidator.value
-
-        # (b) the runner received the SAME session_id and a per-run TaskConfigDir
-        #     under <data_dir>/recon-config.
-        assert captured['session_id'] == session_id
         cfg = captured['config_dir']
         assert isinstance(cfg, TaskConfigDir)
         assert cfg.path.parent == tmp_path / 'recon-config'
         assert cfg.path.name == 'claude-config-run-sc1'
 
-        # (c) clear_run_session was awaited with the run_id.
-        journal.clear_run_session.assert_awaited_once_with('run-sc1')
-
     @pytest.mark.asyncio
-    async def test_clear_runs_even_when_runner_raises(self, tmp_path):
-        stage, journal = self._make_stage_with_real_journal_dir(tmp_path)
-        watermark = Watermark(project_id='test_project')
-
-        with patch(
-            'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-            new=AsyncMock(side_effect=RuntimeError('subprocess boom')),
-        ), pytest.raises(RuntimeError):
-            await stage.run([], watermark, [], run_id='run-sc2')
-
-        # Mint-before-spawn happened, and clear ran in the finally despite the raise.
-        journal.record_run_session.assert_awaited_once()
-        journal.clear_run_session.assert_awaited_once_with('run-sc2')
-
-    @pytest.mark.asyncio
-    async def test_clears_session_snapshot_on_cancel(self, tmp_path):
-        """A cancellation from the runner (a restart or the cycle deadline)
-        clears the session snapshot like any other exit, so the run row shows a
-        session only while a stage is in flight, and still propagates."""
-        stage, journal = self._make_stage_with_real_journal_dir(tmp_path)
-        watermark = Watermark(project_id='test_project')
-
-        with patch(
-            'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-            new=AsyncMock(side_effect=asyncio.CancelledError()),
-        ), pytest.raises(asyncio.CancelledError):
-            await stage.run([], watermark, [], run_id='run-cancel')
-
-        journal.record_run_session.assert_awaited_once()
-        journal.clear_run_session.assert_awaited_once_with('run-cancel')
-
-    @pytest.mark.asyncio
-    async def test_clear_called_exactly_once_on_normal_return(self, tmp_path):
-        """Complement to the cancel case: a normal runner return DOES clear the
-        session snapshot, exactly once."""
-        from fused_memory.reconciliation.cli_stage_runner import StageResult
-
-        stage, journal = self._make_stage_with_real_journal_dir(tmp_path)
-        watermark = Watermark(project_id='test_project')
-
-        with patch(
-            'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-            new=AsyncMock(return_value=StageResult(report={}, success=True)),
-        ):
-            await stage.run([], watermark, [], run_id='run-normal')
-
-        journal.clear_run_session.assert_awaited_once_with('run-normal')
-
-    @staticmethod
-    def _one_snapshot_warning(caplog, op: str) -> str:
-        lines = [
-            r.getMessage() for r in caplog.records
-            if r.name == 'fused_memory.reconciliation.stages.base'
-            and r.levelno == logging.WARNING
-            and op in r.getMessage()
-        ]
-        assert len(lines) == 1, f'expected exactly one {op!r} WARNING, got {lines!r}'
-        return lines[0]
-
-    @pytest.mark.asyncio
-    async def test_record_session_failure_is_logged_and_stage_still_runs(
-        self, tmp_path, caplog,
-    ):
-        """The snapshot is advisory: a journal lock on record_run_session must
-        not stop the stage from running (task 5561)."""
-        from fused_memory.models.reconciliation import StageReport
-        from fused_memory.reconciliation.cli_stage_runner import StageResult
-
-        stage, journal = self._make_stage_with_real_journal_dir(tmp_path)
-        journal.record_run_session.side_effect = _sqlite_busy_error()
-        runner = AsyncMock(return_value=StageResult(report={}, success=True))
-
-        with caplog.at_level(
-            logging.WARNING, logger='fused_memory.reconciliation.stages.base',
-        ), patch('fused_memory.reconciliation.stages.base.run_stage_via_cli', new=runner):
-            report = await stage.run(
-                [], Watermark(project_id='test_project'), [], run_id='run-rec-locked',
+    async def test_a_stage_run_leaves_its_run_row_untouched(self, tmp_path):
+        async with open_journal(tmp_path / 'journal') as journal:
+            await journal.start_run(ReconciliationRun(
+                id='run-row-untouched',
+                project_id='test_project',
+                run_type=RunType.full,
+                trigger_reason='unit-test',
+                started_at=datetime.now(UTC),
+                status=RunStatus.running,
+            ))
+            before = await journal.get_run('run-row-untouched')
+            stage = _make_stage(
+                recon_report_state=None,
+                journal=journal,
+                config=ReconciliationConfig(explore_codebase_root=str(tmp_path / 'proj')),
             )
 
-        assert isinstance(report, StageReport)
-        runner.assert_awaited_once()
-        journal.clear_run_session.assert_awaited_once_with('run-rec-locked')
-        line = self._one_snapshot_warning(caplog, 'record_run_session')
-        assert 'run-rec-locked' in line
-        assert stage.stage_id.value in line
-        assert 'sqlite_errorname=SQLITE_BUSY' in line
+            with patch(
+                'fused_memory.reconciliation.stages.base.run_stage_via_cli',
+                new=AsyncMock(return_value=StageResult(report={}, success=True)),
+            ):
+                await run_stage(
+                    stage,
+                    [], Watermark(project_id='test_project'), [], run_id='run-row-untouched',
+                )
 
-    @pytest.mark.asyncio
-    async def test_clear_session_failure_does_not_replace_a_successful_return(
-        self, tmp_path, caplog,
-    ):
-        from fused_memory.models.reconciliation import StageReport
-        from fused_memory.reconciliation.cli_stage_runner import StageResult
+            after = await journal.get_run('run-row-untouched')
 
-        stage, journal = self._make_stage_with_real_journal_dir(tmp_path)
-        journal.clear_run_session.side_effect = _sqlite_busy_error()
-
-        with caplog.at_level(
-            logging.WARNING, logger='fused_memory.reconciliation.stages.base',
-        ), patch(
-            'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-            new=AsyncMock(return_value=StageResult(report={}, success=True)),
-        ):
-            report = await stage.run(
-                [], Watermark(project_id='test_project'), [], run_id='run-clr-locked',
-            )
-
-        assert isinstance(report, StageReport)
-        line = self._one_snapshot_warning(caplog, 'clear_run_session')
-        assert 'run-clr-locked' in line
-        assert 'sqlite_errorname=SQLITE_BUSY' in line
-
-    @pytest.mark.asyncio
-    async def test_clear_session_failure_does_not_mask_the_stage_exception(self, tmp_path):
-        stage, journal = self._make_stage_with_real_journal_dir(tmp_path)
-        journal.clear_run_session.side_effect = _sqlite_busy_error()
-
-        with patch(
-            'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-            new=AsyncMock(side_effect=RuntimeError('subprocess boom')),
-        ), pytest.raises(RuntimeError, match='subprocess boom'):
-            await stage.run(
-                [], Watermark(project_id='test_project'), [], run_id='run-clr-mask',
-            )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('cancelled_write', ['record_run_session', 'clear_run_session'])
-    async def test_session_write_cancellation_still_propagates(
-        self, tmp_path, cancelled_write,
-    ):
-        """Best-effort means Exception only: a cancellation landing in either
-        snapshot write still cancels the stage."""
-        from fused_memory.reconciliation.cli_stage_runner import StageResult
-
-        stage, journal = self._make_stage_with_real_journal_dir(tmp_path)
-        getattr(journal, cancelled_write).side_effect = asyncio.CancelledError()
-        runner = AsyncMock(return_value=StageResult(report={}, success=True))
-
-        with patch(
-            'fused_memory.reconciliation.stages.base.run_stage_via_cli', new=runner,
-        ), pytest.raises(asyncio.CancelledError):
-            await stage.run(
-                [], Watermark(project_id='test_project'), [], run_id='run-cancel-write',
-            )
-
-        if cancelled_write == 'record_run_session':
-            runner.assert_not_awaited()
+        assert before is not None and after is not None
+        assert after == before, (
+            'a stage run must leave its run row untouched: '
+            f'before (session_id, stage_cursor, attempt) = '
+            f'{(before.session_id, before.stage_cursor, before.attempt)!r}, '
+            f'after = {(after.session_id, after.stage_cursor, after.attempt)!r}'
+        )
 
 
 class TestStageTranscriptArchival:
@@ -1068,16 +889,11 @@ class TestStageTranscriptArchival:
     TRANSCRIPT = b'{"type":"user","message":"stage payload"}\n'
 
     def _make_archiving_stage(self, tmp_path, **config_overrides):
-        stage = _make_stage(recon_report_state=None)
-        journal = MagicMock()
-        journal.data_dir = tmp_path / 'data'
-        journal.record_run_session = AsyncMock()
-        journal.clear_run_session = AsyncMock()
-        stage.journal = journal
-        stage.config = ReconciliationConfig(
-            explore_codebase_root=str(tmp_path / 'proj'), **config_overrides,
+        return _make_stage(
+            recon_report_state=None,
+            journal=MagicMock(data_dir=tmp_path / 'data'),
+            config=ReconciliationConfig(explore_codebase_root=str(tmp_path / 'proj'), **config_overrides),
         )
-        return stage, journal
 
     def _transcript_writing_runner(self, captured: dict, raises=None):
         """Plant the transcript where the CLI writes it, in the forwarded config dir."""
@@ -1104,14 +920,14 @@ class TestStageTranscriptArchival:
 
     @pytest.mark.asyncio
     async def test_stage_transcript_is_copied_to_the_archive(self, tmp_path):
-        stage, _ = self._make_archiving_stage(tmp_path)
+        stage = self._make_archiving_stage(tmp_path)
         captured: dict = {}
 
         with patch(
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=self._transcript_writing_runner(captured),
         ):
-            await stage.run([], Watermark(project_id='test_project'), [], run_id='run-a1')
+            await run_stage(stage, [], Watermark(project_id='test_project'), [], run_id='run-a1')
 
         archived = self._archived(tmp_path, 'run-a1', captured['session_id'])
         assert archived.read_bytes() == self.TRANSCRIPT
@@ -1119,23 +935,22 @@ class TestStageTranscriptArchival:
     @pytest.mark.asyncio
     async def test_source_transcript_survives_the_archival(self, tmp_path):
         """The producer COPIES: deleting the source is the teardown half's job."""
-        stage, _ = self._make_archiving_stage(tmp_path)
+        stage = self._make_archiving_stage(tmp_path)
         captured: dict = {}
 
         with patch(
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=self._transcript_writing_runner(captured),
         ):
-            await stage.run([], Watermark(project_id='test_project'), [], run_id='run-a2')
+            await run_stage(stage, [], Watermark(project_id='test_project'), [], run_id='run-a2')
 
         assert self._archived(tmp_path, 'run-a2', captured['session_id']).exists()
         assert captured['source'].read_bytes() == self.TRANSCRIPT
 
     @pytest.mark.asyncio
     async def test_archival_runs_even_when_the_stage_is_cancelled(self, tmp_path):
-        """A cancelled stage still archives its transcript, and clears its
-        session snapshot."""
-        stage, journal = self._make_archiving_stage(tmp_path)
+        """A cancelled stage still archives its transcript."""
+        stage = self._make_archiving_stage(tmp_path)
         captured: dict = {}
 
         with patch(
@@ -1144,31 +959,14 @@ class TestStageTranscriptArchival:
                 captured, raises=asyncio.CancelledError(),
             ),
         ), pytest.raises(asyncio.CancelledError):
-            await stage.run([], Watermark(project_id='test_project'), [], run_id='run-a3')
+            await run_stage(stage, [], Watermark(project_id='test_project'), [], run_id='run-a3')
 
         archived = self._archived(tmp_path, 'run-a3', captured['session_id'])
-        assert archived.read_bytes() == self.TRANSCRIPT
-        journal.clear_run_session.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_archival_runs_when_clear_run_session_fails(self, tmp_path):
-        """A failing session-snapshot clear does not cost the run its archive."""
-        stage, journal = self._make_archiving_stage(tmp_path)
-        journal.clear_run_session = AsyncMock(side_effect=RuntimeError('journal down'))
-        captured: dict = {}
-
-        with patch(
-            'fused_memory.reconciliation.stages.base.run_stage_via_cli',
-            new=self._transcript_writing_runner(captured),
-        ):
-            await stage.run([], Watermark(project_id='test_project'), [], run_id='run-a4')
-
-        archived = self._archived(tmp_path, 'run-a4', captured['session_id'])
         assert archived.read_bytes() == self.TRANSCRIPT
 
     @pytest.mark.asyncio
     async def test_disabled_config_archives_nothing(self, tmp_path):
-        stage, _ = self._make_archiving_stage(
+        stage = self._make_archiving_stage(
             tmp_path, transcript_archive_enabled=False,
         )
         captured: dict = {}
@@ -1177,7 +975,8 @@ class TestStageTranscriptArchival:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=self._transcript_writing_runner(captured),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 [], Watermark(project_id='test_project'), [], run_id='run-a5',
             )
 
@@ -1190,7 +989,7 @@ class TestStageTranscriptArchival:
         (binding even under root, unlike chmod); the hook is total."""
         (tmp_path / 'proj').mkdir()
         (tmp_path / 'proj' / 'blocker').write_text('not a directory')
-        stage, _ = self._make_archiving_stage(
+        stage = self._make_archiving_stage(
             tmp_path, transcript_archive_root='blocker/archive',
         )
         captured: dict = {}
@@ -1199,7 +998,8 @@ class TestStageTranscriptArchival:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=self._transcript_writing_runner(captured),
         ):
-            report = await stage.run(
+            report = await run_stage(
+                stage,
                 [], Watermark(project_id='test_project'), [], run_id='run-a6',
             )
 

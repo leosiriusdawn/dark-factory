@@ -30,6 +30,8 @@ from fused_memory.server.grouped_read import (
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_service import SearchResults
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 PROJECT_ID = 'dark_factory'
 P = '11111111-1111-4111-8111-111111111111'
 A1 = '22222222-2222-4222-8222-222222222221'

@@ -79,9 +79,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import sqlite3
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -92,6 +94,7 @@ import _checkout as _checkout
 # invoke this via `python -m`. It is the single home for the tasks.db path; the
 # read-only open is shared.tasks_db_readonly's.
 from _task_db_scan import tasks_db_path
+from fused_memory.middleware.metadata_dict import extract_metadata_dict
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.consolidation_gate import (
     EXIT_CLOSED,
@@ -127,12 +130,12 @@ class UsageError(Exception):
 def extract_gate_block(metadata: Any) -> dict:
     """Return the gate block from a task's *metadata*, or raise UsageError.
 
-    *metadata* may be a dict or a JSON string: normalised through the seam's
-    own ``TaskInterceptor._extract_metadata_dict`` (a staticmethod), never a
-    hand-rolled ``json.loads``, so the CLI and the seam apply one shape
-    policy to the same blob.
+    *metadata* may be a dict or a JSON string: normalised through
+    ``metadata_dict.py::extract_metadata_dict``, the function the seam itself
+    calls, never a hand-rolled ``json.loads``, so the CLI and the seam apply
+    one shape policy to the same blob.
     """
-    meta = TaskInterceptor._extract_metadata_dict(metadata)
+    meta = extract_metadata_dict(metadata, source='check_consolidation_closure')
     if not isinstance(meta, dict):
         raise UsageError(
             "metadata could not be parsed as a dict, so there is no gate "
@@ -274,20 +277,25 @@ async def scroll_cluster(
     }
 
 
-def build_memory_service() -> Any:
-    """``MemoryService(config)`` — the exact object the seam's scroll is bound to.
+@contextlib.asynccontextmanager
+async def open_memory_service() -> AsyncIterator[Any]:
+    """The live ``MemoryService`` — the exact object the seam's scroll is bound to.
 
-    ``initialize()`` is deliberately NOT awaited: ``MemoryService.__init__``
-    already constructs ``self.mem0 = Mem0Backend(config)``, whose Qdrant
-    client is lazy, and ``get_memories_by_metadata`` /
-    ``count_memories_by_metadata`` go straight through it. So this read-only
-    check needs neither FalkorDB/Graphiti nor an embedder / OPENAI_API_KEY —
-    the same argument ``census_memory_metadata.py::_build_backend`` makes.
+    Opened with ``ServiceOpen.NONE``: ``MemoryService.__init__`` already
+    constructs ``self.mem0 = Mem0Backend(config)``, whose Qdrant client is
+    lazy, and ``get_memories_by_metadata`` / ``count_memories_by_metadata`` go
+    straight through it. So this read-only check needs neither
+    FalkorDB/Graphiti nor an embedder / OPENAI_API_KEY — the same argument
+    ``census_memory_metadata.py::_build_backend`` makes. The shared close
+    still releases the lazy client on exit.
     """
-    from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-    from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+    from fused_memory.config.schema import FusedMemoryConfig
+    from fused_memory.maintenance._utils import ServiceOpen, maintenance_service
 
-    return MemoryService(FusedMemoryConfig())
+    async with maintenance_service(
+        config=FusedMemoryConfig(), open_as=ServiceOpen.NONE,
+    ) as (_, memory):
+        yield memory
 
 
 # --------------------------------------------------------------------------- #
@@ -370,23 +378,23 @@ async def run(args: argparse.Namespace, *, memory: Any = None) -> int:
         return EXIT_USAGE
 
     topic = block["topic"]
-    if memory is None:
-        memory = build_memory_service()
-
     store_error: str | None = None
-    try:
-        scrolled = await scroll_cluster(
-            memory, project_id, topic, block=block
-        )
-    except Exception as exc:  # noqa: BLE001 — any store failure is "could not check"
-        store_error = f"{type(exc).__name__}: {exc}"
-        scrolled = {
-            "members": [],
-            "total": None,
-            "truncated": False,
-            "available": False,
-            "unstamped": (),
-        }
+    async with contextlib.AsyncExitStack() as stack:
+        if memory is None:
+            memory = await stack.enter_async_context(open_memory_service())
+        try:
+            scrolled = await scroll_cluster(
+                memory, project_id, topic, block=block
+            )
+        except Exception as exc:
+            store_error = f"{type(exc).__name__}: {exc}"
+            scrolled = {
+                "members": [],
+                "total": None,
+                "truncated": False,
+                "available": False,
+                "unstamped": (),
+            }
 
     verdict = evaluate_closure(
         block,

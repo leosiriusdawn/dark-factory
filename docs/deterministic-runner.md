@@ -9,6 +9,16 @@ name is a member of `deterministic_runner.py`, except `ScriptTimeout`
 (`orchestrator/src/orchestrator/before_done_script.py`) and
 `summarize_predicate_output` (`orchestrator/src/orchestrator/predicate_output.py`).
 
+`run()` acts on the task row as the store holds it at entry, not the row the
+dispatch handed over (task 11430). `_store_row` re-reads it through the
+scheduler's `get_task`; when that read fails, `run()` falls back to the
+dispatched row. A row the store already holds done or cancelled returns DONE
+with no write and no escalation. The scheduler likewise re-reads and re-checks
+its dispatch winner after claiming it
+(`orchestrator/src/orchestrator/scheduler.py::Scheduler._confirm_claim`). So a
+write that lands mid-tick, such as a new dependency or a gate stamp, is seen
+before a gate is re-filed or its preconditions stamped.
+
 Phase β delivers the **pure-gate** pattern
 (`before_done=None`, `always_escalates=True`).
 
@@ -21,7 +31,8 @@ If `metadata.gate_escalated_at` is already set:
 - If a pending escalation still exists for the task → return BLOCKED (B3:
   no second escalation on quiescence).
 - Else (escalation resolved) → drive the task to `done` and return DONE
-  (I2/B4/B11: resume path).
+  (I2/B4/B11: resume path) — except a pure gate that now waits on more
+  than it did when it escalated, which re-files (§3).
 
 If `metadata.before_done_ran_at` is already set (γ):
 - If a pending infra_issue escalation exists → return BLOCKED (B7: reaper
@@ -88,6 +99,21 @@ sub-path below) and excludes every resume/idempotency branch above (those
 already have `before_done_ran_at` or `gate_escalated_at` set, so they
 never reach this first-dispatch check).
 
+**Refused `before_done` record** (task 9116): next, still before the
+stamp, the runner resolves the record's paths once through
+`shared/src/shared/before_done_paths.py::resolve_before_done_paths`.  A
+`BeforeDonePathsRefused` (a missing, non-string or blank `script`, a
+non-string `cwd`, or a `script_root` the record may not use, reaching the
+runner through `update_task`) files a
+born-at-L2 `infra_issue` — summary "Deploy refused before_done:
+<target_unit>", or "Deploy refused before_done (no target_unit)" — and
+blocks without running the deploy, without stamping `before_done_ran_at`
+and without advancing `deploy_state`.  Because nothing is stamped, fixing
+the record and resolving the escalation (`resume`/`restart`) leads to a
+first dispatch that really runs the deploy; filed after the stamp, a
+`resume` would drive the task to done with the deploy never run.  The
+cross-unit sub-path reuses these resolved paths.
+
 The `before_done_ran_at` stamp is written FIRST (crash-safe I1) and is
 SHARED between the self-target (ε) and cross-unit sub-paths below.
 
@@ -150,10 +176,12 @@ Phase ε **self-restart** sub-path (`before_done.target_unit` == own unit):
   re-fetch fails or is deferred past the per-tick fetch budget
   (`orchestrator/src/orchestrator/scheduler.py::Scheduler._phase_backfill_terminal_dep_records`).
   A dep never yet cached that the budget defers makes its dependents wait
-  (verdict `unknown`) until a later tick fetches it: after a restart the
-  cold cache takes ceil(terminal deps / `delivered_checks.max_checks_per_tick`)
-  ticks to warm.  Only a never-cached dep whose fetch fails outright fails
-  open, for that tick.  Accepted residual: an RP-4 submit that itself failed
+  (verdict `unknown`) until a later tick fetches it.  A held re-validation
+  never takes the last slot from a never-cached dep, so after a restart the
+  cold cache takes ceil(terminal deps / max(1, budget − held re-validations))
+  ticks to warm while fetches succeed, the budget being
+  `delivered_checks.max_record_fetches_per_tick`.  Only a never-cached dep
+  whose fetch fails outright fails open, for that tick.  Accepted residual: an RP-4 submit that itself failed
   reads as `verified`.
 - If scheduling succeeds (`rc == 0`) and `always_escalates=True`
   (act-then-ask): fall through directly to section 3 (the gate) WITHOUT
@@ -165,7 +193,16 @@ Phase ε **self-restart** sub-path (`before_done.target_unit` == own unit):
   re-filing the gate — the human-approval gate is NEVER bypassed.
 - If scheduling fails (`rc != 0`): file born-at-L2 infra_issue, block
   (parallel to γ's rc≠0/verify-fail handling); `before_done_ran_at`
-  already stamped (not re-run, I1).
+  already stamped (not re-run, I1).  Scheduling also fails, before any
+  transient unit is registered, when the resolved script is missing or not
+  executable (`shared/src/shared/before_done_paths.py::require_runnable_script`,
+  the same rule `submit_task` applies).  A script removed, renamed or
+  chmod'ed after submit, or a `before_done` edited through `update_task`,
+  therefore blocks the task with the `Self-restart scheduling failed: <unit>`
+  infra_issue instead of a phantom `deterministic-deploy-scheduled` done.
+  Either way no restart is scheduled, and as for any escalation filed after
+  the stamp, resolving with `resume` marks the task done without one; the
+  escalation detail says to restart the unit by hand first.
 
 Phase γ **cross-unit** sub-path (`target_unit` ≠ own unit or `ORCH_UNIT` unset):
 - Capture baseline unit state (`unit_inspector`).
@@ -177,10 +214,14 @@ Phase γ **cross-unit** sub-path (`target_unit` ≠ own unit or `ORCH_UNIT` unse
   blocked — reporting the three facts the runner MEASURED and no others
   (task 4252): the budget it overran, the script's own exit code when the
   teardown found it already exited (else that none was produced), and
-  WHICH signal that teardown dispatched — which for the common
-  already-exited shape is none at all, leaving the script's children
-  running and the operator told to go find them.  Never a synthetic rc,
-  and never an assumed kill.
+  WHICH signal that teardown dispatched.  The common already-exited shape
+  gets a whole-group SIGKILL through the leader pidfd held from spawn
+  (task 10370).  When no signal is sent, the script's children are left
+  running and the operator is told to go find them: for example when the
+  script was reaped before that pidfd was taken, when the host lacks
+  pidfds or predates Linux 6.9, or when the group was already empty
+  because whatever still holds the output pipe had left it.  Never a
+  synthetic rc, and never an assumed kill.
 - Re-inspect and verify freshness (B7b), delegated to
   `proc_supervision.RestartPlan.execute()`'s `FreshPidVerify` check
   (task 2238/δ): when the pre-deploy baseline had a persistent MainPID
@@ -224,7 +265,10 @@ deploy is driven on the script's exit code alone:
 - `rc == 0`: hand off to `_writeback_deploy_success` (empty
   `new_state`, `pid=0` — the same helper the named-target path uses)
   unless `always_escalates=True`, in which case fall through to the
-  gate (act-then-ask) instead, since the script already ran.
+  gate (act-then-ask) instead, since the script already ran. The done
+  write records `done_provenance.kind='deterministic-deploy-unverified'`,
+  with no unit or timestamp evidence; the crash, human-resolution and
+  gate resumes keep that kind (`_deploy_done_kind`).
 - `rc != 0`, the default runner's own per-script timeout
   (`ScriptTimeout` — reported as which signal the teardown actually
   dispatched, carrying an exit code only when the script really produced
@@ -283,7 +327,11 @@ Phase γ **predicate** sub-path (`before_done['kind'] == 'predicate'`):
   `orchestrator/src/orchestrator/before_done_script.py::ScriptTimeout` class
   docstring for the full rationale.
 - Outer-guard timeout, an unresolvable factory script root
-  (`FactoryRootUnresolved`, task 6386) or an unexpected `run_fn` error
+  (`shared/src/shared/before_done_paths.py::FactoryRootUnresolved`, task
+  6386), any other refused `before_done` record
+  (`shared/src/shared/before_done_paths.py::BeforeDonePathsRefused`, summary
+  "Predicate before_done refused (check not run)", task 9116) or an
+  unexpected `run_fn` error
   (likewise no verdict — an infra fault, not a check failure): file
   born-at-L2 `infra_issue` and block — again NO `gate_escalated_at`
   stamp, so the check is simply re-attempted on the next dispatch.  The
@@ -352,17 +400,62 @@ verdict.  The runner meets it like this (tasks 4065 / 4252):
   `orchestrator-deterministic` keeps level=2 past the server downgrade gate).
   Dedup: if a pending escalation already exists for the task (e.g. from a prior
   crash-safe re-dispatch), filing is skipped to avoid duplicate L2 escalations.
-- Stamp `metadata.gate_escalated_at` (crash-safe: file-before-stamp means a
-  stamp failure re-files rather than silently skipping the gate).
+- Stamp `gate_escalated_at` and `gate_escalated_preconditions` (the local
+  dependency ids, `external_deps` and `milestone` the gate escalated under)
+  in one write (crash-safe: file-before-stamp means a stamp failure re-files
+  rather than silently skipping the gate).
 - Set task status to `blocked`.
 - Return BLOCKED (B2).
 
-**Resuming a pure gate** — the proof ladder has TWO rungs, not one:
+**Resuming a pure gate** — a `resume` runs the runner at resolution time
+(task 3638). Before, it re-pended the gate and only a dispatch slot closed
+it, so a resolved gate could sit `pending` for days.
+`orchestrator/src/orchestrator/harness.py::Harness._cascade_unblock_member`
+runs its usual gates first (infra-hold, status, claimant liveness, the
+re-block guard, the corroborating read), then hands the row to
+`Harness._run_held_pure_gate_inline`, which runs this same runner through
+`orchestrator/src/orchestrator/pure_gate_resolution.py`: the same proof
+ladder, the same re-hold check, and the runner makes every status write.
+It falls back to the re-pend whenever dispatch would still make the gate
+wait: a local dependency not yet terminal, any `external_deps` entry or
+delivered-check dependency (the inline path holds neither cache, so both
+answer unknown), a milestone that has not fired, or a `deferred_watch`
+whose `trigger_met` is unset. It also falls back when the runner raises,
+so the worst case is the old wait. `close_only` still changes no status.
+The inline run does not wait on a dispatch pause: a paused scheduler holds
+back slots, and this run takes none. Each inline run is recorded in runs.db
+`task_results`, as a deterministic slot run is. Neither path emits an
+events.db `task_completed` row.
+
+The two gate stamps end with the episode: fused-memory removes
+`gate_escalated_at` and `gate_escalated_preconditions` on any status write
+that enters or leaves `done`/`cancelled`
+(`fused-memory/src/fused_memory/middleware/gate_stamp_lifecycle.py`). A
+reopened gate therefore files afresh on its next dispatch.
+
+The proof ladder has TWO rungs, not one:
 
 (i) An archive-inclusive, role-scoped escalation record must exist (task
 2954). This proves a gate was established and is no longer pending. An
 empty PENDING queue alone is not proof: a LOST escalation would otherwise
 let an operator's re-pend of a stuck task silently bypass the gate.
+
+Between the rungs runs a re-hold check (task 9520). A resolution that held
+the gate behind something new is "not yet", not approval: a watcher that
+finds a gate fired prematurely wires its real precondition and resumes it.
+On 2026-11-12 gates 9424 and 8939 were held behind a new dependency that
+way and closed as `pure gate resolved` the moment it landed, with no human
+step. So on resume
+`orchestrator/src/orchestrator/gate_preconditions.py::gate_held_since_escalation`
+compares what the task waits on now with the `gate_escalated_preconditions`
+record its filing stamped, and the runner re-files a fresh gate escalation
+(`milestone_gate`, or `review_due` for a `trigger_chain` human gate) and
+stays BLOCKED when a local dependency or an `external_deps` entry was
+added, or a present `milestone` differs. The re-file restamps the record,
+so the next resolution with nothing new closes normally. Removing a
+dependency or a milestone never re-fires, because it never extends the
+wait. A gate stamped before task 9520 carries no record and closes as
+before; a record that is present but unreadable fails CLOSED and re-files.
 
 (ii) If `metadata.human_curator_gate` is truthy, then
 `metadata.human_curator_adjudicated_at` must carry a non-empty string (task
@@ -402,7 +495,9 @@ on `category:summary`, so the distinct category gets its own counter
 Ordering matters and is pinned by test: rung (i) runs FIRST. Zero records
 anywhere means the gate was never established, so re-filing the ORIGINAL
 `milestone_gate` is the correct recovery; asking for an adjudication
-stamp on a gate nobody has yet seen would be incoherent.
+stamp on a gate nobody has yet seen would be incoherent. The re-hold check
+runs after rung (i) and before rung (ii), so a re-held curator gate is
+re-asked as the gate, not as an adjudication request.
 
 A curator gate that DOES close carries a specific `done_provenance.note`
 naming the adjudication stamp (plus the gate record via
@@ -413,18 +508,64 @@ downstream (`_format_outcome_echo`, task 3286) — the same constraint
 section 2's predicate subsection documents, so both note-writing sites in
 `deterministic_runner.py` read consistently.
 
-BOTH gate closes cite the resolving `milestone_gate` record through
-`done_provenance.escalation_id` (task 5241, PRD C5): the curator close
-since task 3341, the PLAIN pure-gate close as of 5241, via the one shared
-rule in `_cite_gate_escalation_id`. The two notes still differ — that
+BOTH gate closes cite the resolving gate record through
+`done_provenance.escalation_id` (task 5241, PRD C5): `milestone_gate`, or
+`review_due` for a `trigger_chain` human gate
+(plans/completion-driven-triggers-prd.md C4). The curator close has cited
+it since task 3341 and the PLAIN pure-gate close since 5241, both via the
+one shared rule in `_cite_gate_escalation_id`. The two notes still differ — that
 discriminator is deliberate and load-bearing — but neither close is
 uncitable any more, and fused-memory now REFUSES a
 `kind='deterministic-gate'` blob that names no record. Ordering note for
-a fleet redeploy: a unit still carrying pre-5241 code has its pure-gate
-closes refused until it restarts. The failure is self-healing — the gate
-task simply stays blocked and re-resolves on the next dispatch — and no
-state is lost, which is why the PRD ratifies landing the two halves
+a fleet redeploy: a unit still carrying pre-5241 code sends pure-gate
+closes that name no record, so fused-memory refuses them. That code also
+lacks decision B below, so the refused gate stays `pending` and is
+re-dispatched every tick until the unit restarts. The restart ends it and
+no state is lost, which is why the PRD ratifies landing the two halves
 together.
+
+### A resolved gate's close and the phantom-done gate (task 11685)
+
+fused-memory's phantom-done gate refuses a `done` write while
+`metadata.files` names paths missing from the project root, unless the
+provenance vouches for the work another way. An operator gate's work often
+deletes or moves exactly the files it declares. A refused close that left
+the task `pending` would be re-dispatched every tick, starving every
+candidate ranked below it.
+
+**Decision A.** The phantom-done gate does not check `metadata.files` for a
+`deterministic-gate` close. The evidence for that close is the resolved
+gate escalation it cites through `escalation_id`, not landed files, and an
+operator gate's declared files are often exactly what its work deletes or
+moves. Only orchestrator-allowlisted callers may record the kind, so the
+exemption opens nothing to an arbitrary caller. The rejected alternative
+was to clear the stale paths on resume: it needs an extra write that erases
+the record of what the task declared, and gains nothing. The whole skip
+rule, commit-vouched kinds and exempt kinds alike, has one home,
+`shared/src/shared/task_metadata.py::DoneProvenance.vouches_for_declared_files`,
+which the interceptor calls.
+
+**Decision B.** Any refused `done` write, on any runner path, leaves the
+task `blocked` behind one born-at-L2 escalation, rendered by
+`orchestrator/src/orchestrator/done_refusal.py`. Its category is
+`infra_issue`, except that a recurrence carrier's predicate close files
+`milestone_check_failed`, as every failure leg of a carrier does
+(`docs/prds/recurring-deterministic-tasks.md` C-5). The escalation names
+the refusal's error code and, for `done_gate_missing_files`, the missing files. The task
+never returns to `pending`. This holds on a dispatch slot and on the
+inline resume alike; the inline path still falls back to the re-pend only
+when the runner raises, as on connection loss. A refusal reporting the row
+already terminal lost a race, so it closes DONE with nothing filed. A
+deploy write-back does not retry a refusal as if it were a severed
+connection.
+
+**Backstop C.** This one covers every task's workflow slot, normal and
+deterministic alike. Three consecutive unhandled exceptions from one
+task's workflow slot set the task `blocked` behind one born-at-L2
+`slot_exception_repeated` escalation
+(`orchestrator/src/orchestrator/slot_exception_backstop.py`), instead of
+re-arming the flat requeue cooldown without end. Any other slot exit
+clears the count.
 
 ## Human-curator gate contract (task 3341)
 
@@ -474,3 +615,19 @@ owned by a different subsystem — `curator_action` / `curator_justification` /
 curator would invite a reader of the Tier-A list, or a census consumer
 grouping by prefix, to conflate two unrelated actors.  The `human_curator_`
 prefix pairs the stamp unambiguously with its marker.
+
+UPSTREAM HALF (task 3346): rung (ii) acts only at dispatch, after a close.
+To stop the close itself, every curator-gate record is filed with the
+declared pin `task-<id>-human-curator-gate`
+(`shared/src/shared/human_curator_gate.py::curator_gate_declarer`) that
+`deterministic_runner.py::curator_gate_pin` builds. That covers the gate that
+`build_gate_escalation_fields` builds, for both the runner's filing and the
+harness strand re-file, and the `curator_adjudication_missing` re-ask.
+`resolve_issue` therefore refuses any non-park close from any caller,
+header-less connections included, unless `acknowledge_declared_pins` names
+the record. Acknowledge it only once the review is done and stamped, or when
+cancelling the gate, and only when no other declarer shares the record:
+acknowledgement is per record, so it would spend that declarer's pin too.
+Rung (ii) remains the dispatch-time backstop, including
+for closes that bypass `resolve_issue`. Records filed before task 3346 are
+unpinned.

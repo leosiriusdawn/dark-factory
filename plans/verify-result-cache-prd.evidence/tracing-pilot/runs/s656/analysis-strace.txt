@@ -1,0 +1,90 @@
+== outcomes and CPU
+plain      tests=656 {'passed': 655, 'skipped': 1} user=494.75 sys=119.15 user+sys=613.9 wall=728.77
+strace     tests=656 {'passed': 655, 'skipped': 1} user=526.65 sys=244.59 user+sys=771.2 wall=1464.42
+strace CPU ratio vs plain = 1.256
+  outcome differs from plain: 0
+== plain: spawns and trace files
+tests with a spawn during setup/call/teardown: 655; spawns 2665; wrapped 0; trace file missing 0; trace with a pid lacking its exit line at teardown 0 (root lacking it: 0); at session end +2 s: 0; unwrapped-route calls {}
+== strace: spawns and trace files
+tests with a spawn during setup/call/teardown: 655; spawns 2664; wrapped 2663; trace file missing 2; trace with a pid lacking its exit line at teardown 17 (root lacking it: 12); at session end +2 s: 0; unwrapped-route calls {}
+tests in sample with wrapped spawns: 655 of 656
+-- strace: share of sample tests touching each class (count; plain-arm junit seconds). sample=656 tests, 1642.6 s
+   platform                 652 (99.4%)    1642.6 s (100.0%)
+   tracked_dir_probe        644 (98.2%)    1640.4 s (99.9%)
+   user_or_other_checkout_absent   642 (97.9%)    1640.5 s (99.9%)
+   kernel                   639 (97.4%)    1638.0 s (99.7%)
+   temp                     639 (97.4%)    1633.0 s (99.4%)
+   user_or_other_checkout   548 (83.5%)    1501.7 s (91.4%)
+   tracked_file             445 (67.8%)    1384.2 s (84.3%)
+   tracked_dir_listing      359 (54.7%)    1321.0 s (80.4%)
+   checkout_ancestor        354 (54.0%)    1400.8 s (85.3%)
+   pilot_artifact           337 (51.4%)     985.3 s (60.0%)
+   toolchain                267 (40.7%)     903.6 s (55.0%)
+   repo_absent              232 (35.4%)    1092.4 s (66.5%)
+   tool_cache               223 (34.0%)     994.6 s (60.5%)
+   net_unix_nscd             79 (12.0%)     478.9 s (29.2%)
+   net_loopback              70 (10.7%)     563.7 s (34.3%)
+   net_unix                  57 (8.7%)     582.1 s (35.4%)
+   git_store                 30 (4.6%)     135.1 s (8.2%)
+   git_bare_probe            29 (4.4%)     132.4 s (8.1%)
+   incomplete_record         18 (2.7%)      32.1 s (2.0%)
+   net_other                  7 (1.1%)     289.0 s (17.6%)
+   net_other_family           7 (1.1%)     289.0 s (17.6%)
+   recorder_output            3 (0.5%)      20.0 s (1.2%)
+   repo_untracked             3 (0.5%)      20.0 s (1.2%)
+   no_wrapped_spawn           1 (0.2%)       0.0 s (0.0%)
+   unwrapped_spawn            1 (0.2%)       0.0 s (0.0%)
+-- strace: STRICT (machine files disqualify), first disqualifying class in order ['incomplete_record', 'unwrapped_spawn', 'git_store', 'repo_untracked', 'net_other', 'net_loopback', 'net_unix', 'net_unix_nscd', 'net_other_family', 'user_or_other_checkout', 'user_or_other_checkout_absent']
+   user_or_other_checkout       385 (58.7%)     507.9 s (30.9%)
+   user_or_other_checkout_absent    71 (10.8%)      61.0 s (3.7%)
+   net_loopback                  61 (9.3%)     271.3 s (16.5%)
+   net_unix_nscd                 48 (7.3%)     117.4 s (7.1%)
+   net_unix                      33 (5.0%)     228.6 s (13.9%)
+   git_store                     30 (4.6%)     135.1 s (8.2%)
+   incomplete_record             18 (2.7%)      32.1 s (2.0%)
+   net_other                      7 (1.1%)     289.0 s (17.6%)
+   no_wrapped_spawn               1 (0.2%)       0.0 s (0.0%)
+   unwrapped_spawn                1 (0.2%)       0.0 s (0.0%)
+   recordable                     1 (0.2%)       0.3 s (0.0%)
+-- strace: if files of the user or another checkout did NOT disqualify, first disqualifying class
+   recordable_if_user_files_were_allowed   457 (69.7%)     569.2 s (34.7%)
+   net_loopback                  61 (9.3%)     271.3 s (16.5%)
+   net_unix_nscd                 48 (7.3%)     117.4 s (7.1%)
+   net_unix                      33 (5.0%)     228.6 s (13.9%)
+   git_store                     30 (4.6%)     135.1 s (8.2%)
+   incomplete_record             18 (2.7%)      32.1 s (2.0%)
+   net_other                      7 (1.1%)     289.0 s (17.6%)
+   no_wrapped_spawn               1 (0.2%)       0.0 s (0.0%)
+   unwrapped_spawn                1 (0.2%)       0.0 s (0.0%)
+-- strace: tests whose ONLY disqualifier is user/other-checkout files: 456 (69.5%), 568.9 s (34.6%)
+   of which ONLY absent-path probes (PATH searches and the like): 71, 61.0 s
+   user/other-checkout path families (tests touching; seconds; tests where it is the only disqualifier class):
+     ~/.cargo [absent]                                      409    1262.9 s  only-class2 tests 276
+     ~/Android [absent]                                     409    1262.9 s  only-class2 tests 276
+     ~/.local/npm-global/bin [absent]                       409    1262.9 s  only-class2 tests 276
+     ~/bin [absent]                                         409    1262.9 s  only-class2 tests 276
+     ~/.local/share/vite-plus [absent]                      409    1262.9 s  only-class2 tests 276
+     <main-checkout>/                                    388     918.6 s  only-class2 tests 273
+     ~/.local/bin/bash [absent]                             343    1105.0 s  only-class2 tests 234
+     ~/.local/lib/python313.zip [absent]                    265     901.5 s  only-class2 tests 154
+     ~/.local/share/lib [absent]                            265     901.5 s  only-class2 tests 154
+     ~/lib [absent]                                         265     901.5 s  only-class2 tests 154
+     ~/.local/share/uv [absent]                             265     901.5 s  only-class2 tests 154
+     /home/lib [absent]                                             265     901.5 s  only-class2 tests 154
+     /etc/gitconfig [absent]                                        223     636.2 s  only-class2 tests 139
+     ~/.config/git/config [absent]                          220     575.7 s  only-class2 tests 137
+     ~/.gitconfig                                           220     575.7 s  only-class2 tests 137
+     ~/.local/bin/dirname [absent]                          214     880.0 s  only-class2 tests 116
+     /etc/selinux [absent]                                          204     978.1 s  only-class2 tests 101
+     /selinux [absent]                                              204     978.1 s  only-class2 tests 101
+     /etc/gitattributes [absent]                                    181     431.6 s  only-class2 tests 115
+     ~/.config/git/attributes [absent]                      180     430.8 s  only-class2 tests 114
+     ~/.config/git/ignore                                   179     413.4 s  only-class2 tests 112
+     ~/.local/bin/python3 [absent]                          148     436.2 s  only-class2 tests 113
+     ~/.local/lib/python3.12 [absent]                       135     514.1 s  only-class2 tests 87
+     ~/.local/bin/grep [absent]                             124     333.3 s  only-class2 tests 90
+     ~/.local/bin/rm [absent]                               120     772.2 s  only-class2 tests 34
+   platform entries (tests touching): [('/etc/ld.so.preload', 652), ('/lib', 652), ('/etc/ld.so.cache', 652), ('/usr/lib/locale', 641), ('/usr/bin', 555), ('/usr/lib/x86_64-linux-gnu', 528), ('/etc/localtime', 517), ('/usr/share/locale', 462), ('/usr/local/bin', 414), ('/usr/local/cuda-12.6', 409), ('/usr/local/sbin', 409), ('/usr/sbin', 409), ('/usr/share/locale-langpack', 371), ('/usr/share/git-core', 200), ('/usr/local/lib', 189), ('/usr/lib/python312.zip', 181), ('/usr/lib/python3', 181), ('/usr/lib', 181), ('/usr/lib/python3.12', 181), ('/usr/pyvenv.cfg', 181), ('/usr/lib/git-core', 158), ('/etc/ssl', 114), ('/etc/nsswitch.conf', 79), ('/usr/lib/ssl', 65), ('/etc/passwd', 55), ('/usr/share/zoneinfo', 51), ('/etc/hosts', 30), ('/etc/host.conf', 30), ('/etc/resolv.conf', 30), ('/usr/lib/glibc-hwcaps', 27), ('/usr/lib/libnuma.so', 27), ('/etc/group', 25), ('/bin', 24), ('/etc/mime.types', 8), ('/usr/local/etc', 8), ('/etc/gai.conf', 7), ('/usr/local/share', 6), ('/usr/share/mime', 6), ('/usr', 3), ('/etc', 2), ('/lib64', 2), ('/etc/os-release', 2), ('/usr/share', 2), ('/usr/local', 1), ('/usr/games', 1), ('/usr/local/games', 1), ('/sbin', 1), ('/etc/terminfo', 1), ('/usr/share/terminfo', 1)]
+tracked files per test (tests with wrapped spawns, n=655): zero=210 median=2 p90=26 p99=118 max=5687 over50=28
+net endpoints: [(('net_unix_nscd', 'unix:/var/run/nscd/socket'), 79), (('net_loopback', 'AF_INET:127.0.0.1:<port>'), 69), (('net_unix', 'unix:@/tmp/.X11-unix/X0'), 45), (('net_unix', 'unix:/run/dbus/system_bus_socket'), 10), (('net_loopback', 'AF_INET:127.0.0.2:<port>'), 7), (('net_loopback', 'AF_INET:127.0.0.53:<port>'), 7), (('net_other', 'AF_INET6:2606:4700::6810:d483:0'), 7), (('net_other', 'AF_INET6:2606:4700::6810:d583:0'), 7), (('net_other', 'AF_INET:104.16.212.131:0'), 7), (('net_other', 'AF_INET:104.16.213.131:0'), 7)]
+tests whose children wrote inside the checkout (not recorder/tool cache/venv): 0

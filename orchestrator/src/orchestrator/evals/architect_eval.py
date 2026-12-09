@@ -13,16 +13,28 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
 
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import ARCHITECT
+from orchestrator.agents.sandbox_dispatch import SandboxUnavailable
+from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.agents.write_set import (
+    WriteSet,
+    compute_write_set,
+    ensure_sandbox_dirs,
+    sandbox_tool_env,
+)
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.mcp.plan_tools import deliver_markup_outbox
 from orchestrator.workflow import _inject_plan_tools_mcp, _meta_root_for_worktree
 
+from .cell_sandbox import CellSandbox, bind_cell_sandbox_backend
 from .configs import EvalConfig
 from .eval_gate import (
     GateFactory,
@@ -43,6 +55,7 @@ from .measurement import (
     exception_reason,
 )
 from .metrics import (
+    EndpointKind,
     EvalMetrics,
     RoleUnderTest,
     compose_cost_source,
@@ -62,6 +75,8 @@ from .snapshots import (
 
 logger = logging.getLogger(__name__)
 
+_RESERVE_CLASS = WorkClass(kind=WorkKind.BACKGROUND, role='architect_eval')
+
 CreateWorktree = Callable[..., Awaitable[tuple[Path, str]]]
 CleanupWorktree = Callable[[Path, Path], Awaitable[None]]
 OpenArtifacts = Callable[[Path], TaskArtifacts]
@@ -75,7 +90,7 @@ CANDIDATE_ATTRIBUTABLE_CAUSES = frozenset({UnmeasuredCause.TIMEOUT})
 """Architect causes that still asked the candidate, so they never taint a cell."""
 
 
-def architect_eval_mcp_scope(worktree: Path) -> dict[str, Any]:
+def architect_eval_mcp_scope(worktree: Path, *, markup_outbox: bool = False) -> dict[str, Any]:
     """The ONLY MCP an eval architect may reach: plan-tools, strictly scoped.
 
     The PAIR is the invariant (task 4757). A plan-tools config without the
@@ -84,11 +99,31 @@ def architect_eval_mcp_scope(worktree: Path) -> dict[str, Any]:
 
     The meta root is also the task root, matching ``open_eval_artifacts``:
     parallel trials of one task id must not share ``.task-meta/task-<id>``.
+
+    *markup_outbox* launches plan-tools with its outbox, which a sandboxed
+    architect needs (task 7927).
     """
     meta_root = _meta_root_for_worktree(worktree)
     return {
-        'mcp_config': _inject_plan_tools_mcp(None, worktree, task_root=meta_root),
+        'mcp_config': _inject_plan_tools_mcp(
+            None, worktree, ARCHITECT, task_root=meta_root, markup_outbox=markup_outbox,
+        ),
         'strict_mcp_config': True,
+    }
+
+
+def architect_eval_isolation(orch_config: OrchestratorConfig, worktree: Path) -> dict[str, Any]:
+    """The isolation-bearing kwargs of the eval architect's dispatch: the cell's sandbox gate and MCP scope.
+
+    ``architect_invocation`` spreads them unchanged and
+    ``shadow_isolation.py::architect_eval_leg`` probes them, so the probe a
+    shadow cell is gated on reads what the cell dispatches. Derives no write
+    set, so it needs no real worktree.
+    """
+    scope = invocation_scope(orch_config, ARCHITECT)
+    return {
+        'sandbox_modules': scope.sandbox_modules,
+        **architect_eval_mcp_scope(worktree, markup_outbox=scope.sandboxed),
     }
 
 
@@ -136,6 +171,16 @@ class ArchitectUsage:
     turns: int = 0
     duration_ms: int = 0
 
+    @property
+    def tokens(self) -> TokenUsage:
+        """The four token counts, as the pricing formula takes them."""
+        return TokenUsage(
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            cache_read_tokens=self.cache_read_tokens,
+            cache_create_tokens=self.cache_create_tokens,
+        )
+
     @classmethod
     def of(cls, result: AgentResult) -> ArchitectUsage:
         """The last attempt's usage; a provider that did not report one counts 0."""
@@ -158,11 +203,13 @@ class ArchitectAttempt:
     outcome: str
     plan: dict
     declines: Mapping[str, dict | None]
+    endpoint_kind: EndpointKind
     usage: ArchitectUsage = dataclasses.field(default_factory=ArchitectUsage)
     cost_usd: float = 0.0
     cost_source: str = 'cli'
-    is_local_model: bool = False
+    cli_cost_untrusted: bool = False
     unmeasured: Unmeasured | None = None
+    sandbox_backend: CellSandbox | None = None
 
 
 @dataclass
@@ -172,6 +219,7 @@ class _Progress:
     artifacts: TaskArtifacts | None = None
     prices: dict[str, Any] | None = None
     spent_usd: float = 0.0
+    sandbox_backend: CellSandbox | None = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +233,7 @@ class _Exit:
     artifacts: TaskArtifacts | None = None
     prices: dict[str, Any] | None = None
     spent_usd: float = 0.0
+    sandbox_backend: CellSandbox | None = None
 
 
 async def invoke_architect(
@@ -211,10 +260,10 @@ async def invoke_architect(
         declines = _read_declines(ended.artifacts, call.label)
     finally:
         await deps.cleanup_worktree(project_root, worktree)
-    is_local_model = is_proxied_endpoint(config.env_overrides)
+    cli_cost_untrusted = is_proxied_endpoint(config.env_overrides)
     cost_usd, cost_source = _architect_cost(
         ended.usage, model=config.model, prices=ended.prices,
-        spent_usd=ended.spent_usd, is_local_model=is_local_model,
+        spent_usd=ended.spent_usd, cli_cost_untrusted=cli_cost_untrusted,
     )
     return ArchitectAttempt(
         address=address,
@@ -225,8 +274,10 @@ async def invoke_architect(
         usage=ended.usage,
         cost_usd=cost_usd,
         cost_source=cost_source,
-        is_local_model=is_local_model,
+        cli_cost_untrusted=cli_cost_untrusted,
+        endpoint_kind=config.endpoint_kind,
         unmeasured=ended.unmeasured,
+        sandbox_backend=ended.sandbox_backend,
     )
 
 
@@ -263,12 +314,20 @@ class _ArchitectCall:
             )
         return dataclasses.replace(
             ended, artifacts=progress.artifacts, prices=progress.prices,
-            spent_usd=progress.spent_usd,
+            spent_usd=progress.spent_usd, sandbox_backend=progress.sandbox_backend,
         )
 
     async def _ask(self, progress: _Progress) -> tuple[AgentResult, TaskArtifacts]:
         orch_config = self.build_orch_config()
         progress.prices = orch_config.prices
+        progress.sandbox_backend = bind_cell_sandbox_backend(orch_config)
+        if progress.sandbox_backend == 'refused':
+            raise SandboxUnavailable(
+                f'architect eval {self.label}: the sandbox is enabled but backend='
+                f'{orch_config.sandbox.backend!r} resolved to no available OS sandbox; '
+                'refusing to run the architect unconfined',
+                should_escalate=False, backend_state=orch_config.sandbox.backend,
+            )
         artifacts = progress.artifacts = self.deps.open_artifacts(self.worktree)
         pre = self.task['pre_task_commit']
         task_def = self.task.get('task_definition', {})
@@ -286,24 +345,89 @@ class _ArchitectCall:
             progress.spent_usd += coerce_cost_usd(result.cost_usd)
             return result
 
-        async with owned_usage_gate(
-            self.usage_gate, orch_config, factory=self.deps.gate_factory, label=self.label,
-        ) as gate:
-            result = await self.deps.cap_retry(
-                gate,
-                f'Architect eval {self.label}',
-                invoke_fn=timed_attempt,
-                backend=self.config.backend,
-                **architect_invocation(self.task, self.config, prompt, self.worktree),
-            )
+        dispatch = architect_invocation(
+            self.task, self.config, prompt, self.worktree, orch_config,
+        )
+        if dispatch.write_set is not None:
+            _ensure_carve_outs(dispatch.write_set, self.label)
+        try:
+            async with owned_usage_gate(
+                self.usage_gate, orch_config, factory=self.deps.gate_factory, label=self.label,
+            ) as gate:
+                result = await self.deps.cap_retry(
+                    gate,
+                    f'Architect eval {self.label}',
+                    invoke_fn=timed_attempt,
+                    backend=self.config.backend,
+                    work_class=_RESERVE_CLASS,
+                    **dispatch.kwargs,
+                )
+        finally:
+            if dispatch.write_set is not None:
+                _deliver_plan_tools_outbox(artifacts, self.label)
         return result, artifacts
+
+
+def _ensure_carve_outs(write_set: WriteSet, label: str) -> None:
+    """Pre-create the write set's carve-outs outside the sandbox; WARN for each that could not be.
+
+    The cell's counterpart of ``workflow.py::TaskWorkflow._ensure_sandbox_dirs``,
+    and best-effort like it: a missing carve-out costs the one capability
+    that writes beneath it, not the cell.
+    """
+    for failed_path in ensure_sandbox_dirs(write_set):
+        logger.warning(
+            f'Architect eval {label}: could not pre-create {failed_path} outside the '
+            'sandbox, so the backend drops this carve-out and writes beneath it '
+            'fail with EACCES'
+        )
+
+
+def _deliver_plan_tools_outbox(artifacts: TaskArtifacts, label: str) -> None:
+    """File what the sandboxed architect's plan-tools spooled; never masks the cell's outcome."""
+    try:
+        deliver_markup_outbox(artifacts)
+    except Exception:
+        logger.warning(
+            f'Architect eval {label}: delivering the plan-tools markup outbox failed',
+            exc_info=True,
+        )
+
+
+def _eval_write_set(task: dict, worktree: Path) -> WriteSet:
+    """The eval architect's write set: its worktree, with the meta root as its task root."""
+    return compute_write_set(
+        worktree, task_id=str(task['id']), task_root=_meta_root_for_worktree(worktree),
+    )
+
+
+class ArchitectDispatch(NamedTuple):
+    """The eval architect's invocation kwargs, and the write set its sandbox grants (None when unconfined)."""
+
+    kwargs: dict[str, Any]
+    write_set: WriteSet | None
 
 
 def architect_invocation(
     task: dict, config: EvalConfig, prompt: str, worktree: Path,
-) -> dict[str, Any]:
-    """This candidate's architect invocation, scoped to plan-tools alone."""
-    return {
+    orch_config: OrchestratorConfig,
+) -> ArchitectDispatch:
+    """This candidate's architect invocation, scoped to plan-tools alone, under the cell's sandbox.
+
+    The isolation is ``architect_eval_isolation``'s, spread unchanged. The
+    write set is derived as ``workflow.py::TaskWorkflow._invoke`` derives a
+    workflow cell's, the full contract set, and only for a confined cell.
+    The env takes three layers in the order
+    ``workflow.py::TaskWorkflow._build_agent_env`` merges them, each winning
+    over the one before: the sandbox_tool_env redirect (sandboxed cells only),
+    the candidate's env_overrides, then the fixture project's
+    ``role_env_overrides['architect']``.
+    """
+    isolation = architect_eval_isolation(orch_config, worktree)
+    confined = isolation['sandbox_modules'] is not None
+    write_set = _eval_write_set(task, worktree) if confined else None
+    tool_env = sandbox_tool_env(write_set) if write_set is not None else {}
+    invocation: dict[str, Any] = {
         'prompt': prompt,
         'system_prompt': ARCHITECT.system_prompt,
         'cwd': worktree,
@@ -313,9 +437,16 @@ def architect_invocation(
         'allowed_tools': ARCHITECT.allowed_tools or None,
         'disallowed_tools': ARCHITECT.disallowed_tools or None,
         'effort': config.effort or 'high',
-        'env_overrides': config.env_overrides or None,
-        **architect_eval_mcp_scope(worktree),
+        'env_overrides': {
+            **tool_env,
+            **(config.env_overrides or {}),
+            **orch_config.role_env_overrides.get(ARCHITECT.name, {}),
+        } or None,
+        **isolation,
     }
+    if write_set is not None:
+        invocation['sandbox_extras'] = [str(p) for p in write_set.writable_paths()]
+    return ArchitectDispatch(invocation, write_set)
 
 
 def _read_the_answer(
@@ -426,14 +557,15 @@ def _architect_cost(
     model: str,
     prices: dict[str, Any] | None,
     spent_usd: float,
-    is_local_model: bool,
+    cli_cost_untrusted: bool,
 ) -> tuple[float, str]:
     """The architect component's ``(cost_usd, cost_source)`` per Invariant P5."""
-    if not (usage.input_tokens or usage.output_tokens or spent_usd):
+    tokens = usage.tokens
+    if tokens == TokenUsage() and not spent_usd:
         return 0.0, 'cli'
     return resolve_cost_usd(
-        usage.input_tokens, usage.output_tokens, model=model, prices=prices,
-        cli_cost_usd=spent_usd, is_local_model=is_local_model,
+        tokens, model=model, prices=prices,
+        cli_cost_usd=spent_usd, cli_cost_untrusted=cli_cost_untrusted,
     )
 
 
@@ -568,6 +700,7 @@ def assemble_metrics(
         role_under_test=RoleUnderTest.ARCHITECT,
         terminal_kind=resolve_terminal_kind(plan, attempt.declines),
         replay_frame=REPLAY_FRAME_ID,
+        sandbox_backend=attempt.sandbox_backend,
         tests_pass=None,
         plan_steps=len(plan.get('steps') or []),
         cost_usd=attempt.cost_usd + share.cost_usd,
@@ -576,7 +709,8 @@ def assemble_metrics(
         ),
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
-        is_local_model=attempt.is_local_model,
+        cli_cost_untrusted=attempt.cli_cost_untrusted,
+        endpoint_kind=attempt.endpoint_kind,
         cache_read_tokens=usage.cache_read_tokens,
         cache_create_tokens=usage.cache_create_tokens,
         turns_used=usage.turns,

@@ -27,6 +27,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from shared.cancel_dispositions import rows_to_json
+from shared.testing_cancel_children import child_row
 
 from escalation.authority import (
     CLAIM_TTL,
@@ -41,7 +43,11 @@ from escalation.authority import (
     POLICY_TABLE,
     PROMOTE_ALLOWED,
     PROMOTE_SENTINEL_BOUND_ROLES,
+    RESIDUE_CLOSE_FORBIDDEN,
+    REVERSIBILITY_WAIVED_ACTIONS,
+    REVERSIBLE_POLICY_ACTIONS,
     ROLE_LEVEL_ALLOWLIST,
+    RULED_BY_HUMAN_FORBIDDEN,
     ClassSwitch,
     IllegalClassTransition,
     PolicyAction,
@@ -57,6 +63,7 @@ from escalation.authority import (
     executor_refusal,
     l2_auto_close_class,
     policy_row,
+    residue_close_blockers,
     storm_escape_target,
 )
 from escalation.categories import EscalationCategory
@@ -175,6 +182,14 @@ class TestCrossLayerIdentityLockstep:
 
         assert MILESTONE_CHECK_STALLED_CATEGORY in L2_AUTO_CLOSE_DENY_CATEGORIES
 
+    def test_runner_review_due_category_is_registered_and_denied(self) -> None:
+        """The trigger chain's human gate stays denied (PRD C4), and the
+        literal the runner files is the registered category, not a copy."""
+        from orchestrator.deterministic_runner import REVIEW_DUE_CATEGORY
+
+        assert REVIEW_DUE_CATEGORY in L2_AUTO_CLOSE_DENY_CATEGORIES
+        assert REVIEW_DUE_CATEGORY in set(EscalationCategory)
+
 
 class TestPromoteSentinelBoundRoles:
     """``PROMOTE_SENTINEL_BOUND_ROLES``: member roles whose clusters must be minted under a sentinel id.
@@ -221,6 +236,15 @@ class TestPromoteSentinelBoundRoles:
         assert ZERO_PROGRESS_REQUEUE_ROLE in PROMOTE_SENTINEL_BOUND_ROLES, (
             f'The role the zero-progress requeue alarm actually files under '
             f'({ZERO_PROGRESS_REQUEUE_ROLE!r}) must be sentinel-bound'
+        )
+
+    def test_progress_age_role_is_bound_in_lockstep(self) -> None:
+        """The duplicated progress-age alarm role stays pinned to the REAL orchestrator constant."""
+        from orchestrator.progress_age import PROGRESS_AGE_ROLE
+
+        assert PROGRESS_AGE_ROLE in PROMOTE_SENTINEL_BOUND_ROLES, (
+            f'The role the progress-age detector actually files under '
+            f'({PROGRESS_AGE_ROLE!r}) must be sentinel-bound'
         )
 
     def test_disjoint_from_caller_identities(self) -> None:
@@ -635,6 +659,20 @@ class TestL2AutoCloseClass:
             f'Expected denylist to block curator_adjudication_missing, got: {result!r}'
         )
 
+    def test_review_due_denied_even_for_non_deterministic_role(self) -> None:
+        """'review_due' is the human gate of a trigger chain (PRD
+        completion-driven-triggers C4): Leo decides whether to run the review,
+        so the category alone blocks an auto-close under any role."""
+        resolution = 'Subject task status=done per get_task; escalation moot.'
+        result = l2_auto_close_class(
+            identity=self.WATCHER, level=2, action='close_only',
+            category='review_due', agent_role='some-other-role',
+            resolution=resolution,
+        )
+        assert result is None, (
+            f'Expected denylist to block review_due, got: {result!r}'
+        )
+
     def test_orchestrator_deterministic_role_denied_even_for_infra_issue(self) -> None:
         resolution = 'live probe: curator paused=false — transient infra self-cleared.'
         result = l2_auto_close_class(
@@ -657,6 +695,7 @@ class TestL2AutoCloseClass:
         assert 'milestone_gate' in L2_AUTO_CLOSE_DENY_CATEGORIES
         assert 'milestone_check_failed' in L2_AUTO_CLOSE_DENY_CATEGORIES
         assert 'curator_adjudication_missing' in L2_AUTO_CLOSE_DENY_CATEGORIES
+        assert 'review_due' in L2_AUTO_CLOSE_DENY_CATEGORIES
 
     def test_deny_roles_are_frozenset_containing_expected_members(self) -> None:
         assert isinstance(L2_AUTO_CLOSE_DENY_ROLES, frozenset)
@@ -719,10 +758,19 @@ class TestPolicyRowInvariants:
         assert 'str_evidence' in str(excinfo.value)
         assert 'raw-string' in str(excinfo.value)
 
-    def test_reversible_is_false_iff_done_flip_is_allowed(self) -> None:
+    def test_reversible_iff_every_act_is_a_reversible_action(self) -> None:
         assert _row().reversible is True
-        flipping = _row(actions=frozenset({PolicyAction.DONE_FLIP, PolicyAction.CLOSE_ONLY}))
-        assert flipping.reversible is False
+        filing = _row(actions=frozenset({PolicyAction.FILE_TASK, PolicyAction.CLOSE_ONLY}))
+        assert filing.reversible is True
+        for irreversible in (PolicyAction.DONE_FLIP, PolicyAction.RECOVER_MAIN, PolicyAction.B3_APPLY):
+            row = _row(actions=frozenset({irreversible, PolicyAction.CLOSE_ONLY}))
+            assert row.reversible is False, irreversible
+
+    def test_no_act_is_both_reversible_and_waived(self) -> None:
+        """A waiver makes an act stampable, not reversible; an act in both sets
+        would make every row allowing it read reversible."""
+        overlap = REVERSIBLE_POLICY_ACTIONS & REVERSIBILITY_WAIVED_ACTIONS
+        assert not overlap, sorted(map(str, overlap))
 
     def test_audit_full_until_is_20_for_file_writing_or_recover_main(self) -> None:
         assert _row().audit_full_until == 0
@@ -804,9 +852,9 @@ class TestPolicyTableRows:
         }
         assert not not_shadow, f'every class must start shadow (decision 7): {not_shadow!r}'
 
-    def test_no_row_allows_park_or_restart(self) -> None:
+    def test_no_row_allows_park_restart_or_abandon(self) -> None:
         for row in POLICY_TABLE:
-            assert not ({'park', 'restart'} & row.actions), row.policy_class
+            assert {'park', 'restart', 'abandon'}.isdisjoint(row.actions), row.policy_class
 
     def test_unknown_slug_has_no_row(self) -> None:
         assert policy_row('nope') is None
@@ -1230,3 +1278,59 @@ class TestAuditEscape:
             audit_escape_target(ClassSwitch.LIVE, audited, wrong)
         message = str(excinfo.value)
         assert str(audited) in message and str(wrong) in message
+
+
+_RESIDUE_ROWS = rows_to_json([child_row(910011)])
+
+
+def _residue(
+    escalation_id: str = 'esc-91001-1',
+    *,
+    status: str = 'pending',
+    cancel_children: list[dict[str, Any]] | None = _RESIDUE_ROWS,
+) -> Escalation:
+    return Escalation(
+        id=escalation_id, task_id='91001', agent_role='reconciliation', severity='blocking',
+        category='scope_violation', summary='s', level=1, status=status,
+        cancel_children=cancel_children,
+    )
+
+
+class TestResidueCloseBlockers:
+    """Task 12940: neither the auto-watcher nor the executor may archive a pending cancel-children residue record."""
+
+    WATCHER = 'orchestrator-escalation-watcher-auto'
+
+    def test_the_forbidden_seats_are_the_watcher_and_the_executor_never_the_coordinator(self) -> None:
+        assert self.WATCHER in ROLE_LEVEL_ALLOWLIST
+        assert {self.WATCHER, EXECUTOR_IDENTITY} <= RESIDUE_CLOSE_FORBIDDEN
+        assert COORDINATOR_IDENTITY not in RESIDUE_CLOSE_FORBIDDEN
+
+    @pytest.mark.parametrize('identity', sorted(ROLE_LEVEL_ALLOWLIST))
+    def test_every_rotation_identity_is_refused_by_both_automated_seat_policies(self, identity: str) -> None:
+        """Both policies are denylists, so a rotation identity missing from one would pass its gate."""
+        assert identity in RESIDUE_CLOSE_FORBIDDEN
+        assert identity in RULED_BY_HUMAN_FORBIDDEN
+
+    @pytest.mark.parametrize('identity', (WATCHER, EXECUTOR_IDENTITY))
+    def test_a_forbidden_seat_is_blocked_by_a_pending_residue(self, identity: str) -> None:
+        residue = _residue()
+        assert residue_close_blockers(identity, [residue]) == (residue,)
+
+    @pytest.mark.parametrize('identity', (None, COORDINATOR_IDENTITY, 'some-other-identity'))
+    def test_any_other_caller_is_never_blocked(self, identity: str | None) -> None:
+        assert residue_close_blockers(identity, [_residue()]) == ()
+
+    @pytest.mark.parametrize('status', ('dismissed', 'resolved'))
+    def test_an_archived_residue_no_longer_blocks(self, status: str) -> None:
+        assert residue_close_blockers(self.WATCHER, [_residue(status=status)]) == ()
+
+    def test_a_record_without_cancel_children_does_not_block(self) -> None:
+        unset = _residue(cancel_children=None)
+        empty = _residue(cancel_children=[])
+        assert residue_close_blockers(self.WATCHER, [unset, empty]) == ()
+
+    def test_the_blockers_keep_input_order(self) -> None:
+        ordinary = _residue('esc-91003-1', cancel_children=None)
+        first, second = _residue('esc-91001-1'), _residue('esc-91002-1')
+        assert residue_close_blockers(EXECUTOR_IDENTITY, [ordinary, first, second]) == (first, second)

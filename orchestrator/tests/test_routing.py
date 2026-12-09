@@ -111,15 +111,12 @@ class TestRoutingAllowlistReloadDisposition:
         """A reload that WIDENS routing.allowed_models (adds back a model
         already in use) applies cleanly: reloaded=True, the leaf lands in
         applied, live is updated in place."""
-        # module_tagger defaults to 'haiku' (task 2540 flip); pin it to an
-        # already-allowed model in `live` so this config -- whose allowlist
-        # deliberately omits 'haiku' before the widening reload -- is valid.
         live = OrchestratorConfig(
-            models=ModelsConfig(architect='opus', module_tagger='sonnet'),
+            models=ModelsConfig(architect='opus'),
             routing=RoutingConfig(allowed_models=['sonnet', 'opus']),
         )
         fresh = OrchestratorConfig(
-            models=ModelsConfig(architect='opus', module_tagger='sonnet'),
+            models=ModelsConfig(architect='opus'),
             routing=RoutingConfig(allowed_models=['haiku', 'sonnet', 'opus']),
         )
         report = apply_reload(live, fresh)
@@ -633,7 +630,7 @@ def _invoke_probe_models_cli(monkeypatch, tmp_path, report: ProbeReport,
     the assertion for a parse-time rejection.
     """
     fake_config = _fake_probe_cli_config(tmp_path)
-    monkeypatch.setattr('orchestrator.cli.load_config', lambda _path: fake_config)
+    monkeypatch.setattr('orchestrator.cli_config.load_config', lambda _path: fake_config)
 
     calls: list[dict] = []
 

@@ -1,11 +1,16 @@
 """Tests for reindex maintenance: GraphitiBackend stale-embedding queries and ReindexManager."""
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
 from _fm_helpers import assert_ro_query_only, extract_cypher, extract_params
+from _graph_access_fake import FakeGraphAccess, wait_forever, with_backend_budgets
+from _journal_rows import journal_rows
 
 from fused_memory.backends.falkor_indices import vector_drop_statement
 from fused_memory.backends.graphiti_client import (
@@ -14,6 +19,7 @@ from fused_memory.backends.graphiti_client import (
     NodeNotFoundError,
 )
 from fused_memory.maintenance.reindex import ReindexManager, ReindexResult, run_reindex
+from fused_memory.services.write_journal import WriteJournal
 
 # ---------------------------------------------------------------------------
 # step-1: query_stale_node_embeddings / query_stale_edge_embeddings
@@ -24,7 +30,6 @@ class TestQueryStaleNodeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_returns_stale_nodes(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         vec_3 = '<' + ', '.join(['0.1'] * 3) + '>'
         vec_5 = '<' + ', '.join(['0.1'] * 5) + '>'
         rows = [
@@ -32,7 +37,7 @@ class TestQueryStaleNodeEmbeddings:
             ['uuid-2', 'Node B', vec_5],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_stale_node_embeddings(expected_dim=1536, group_id='test')
         assert len(result) == 2
         assert result[0] == ('uuid-1', 'Node A', 3)
@@ -40,9 +45,8 @@ class TestQueryStaleNodeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_all_match(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_stale_node_embeddings(expected_dim=1536, group_id='test')
         assert result == []
 
@@ -54,9 +58,8 @@ class TestQueryStaleNodeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_calls_ro_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.query_stale_node_embeddings(expected_dim=768, group_id='test')
         graph.ro_query.assert_awaited()
         graph.query.assert_not_awaited()
@@ -71,22 +74,20 @@ class TestQueryStaleEdgeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_returns_stale_edges(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         vec_4 = '<' + ', '.join(['0.1'] * 4) + '>'
         rows = [
             ['edge-uuid-1', 'edge name', vec_4],
         ]
         graph = make_graph_mock(rows)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_stale_edge_embeddings(expected_dim=1536, group_id='test')
         assert len(result) == 1
         assert result[0] == ('edge-uuid-1', 'edge name', 4)
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_all_match(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.query_stale_edge_embeddings(expected_dim=1536, group_id='test')
         assert result == []
 
@@ -98,9 +99,8 @@ class TestQueryStaleEdgeEmbeddings:
 
     @pytest.mark.asyncio
     async def test_calls_ro_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.query_stale_edge_embeddings(expected_dim=768, group_id='test')
         graph.ro_query.assert_awaited()
         graph.query.assert_not_awaited()
@@ -119,18 +119,16 @@ class TestGetNodeText:
 
     @pytest.mark.asyncio
     async def test_returns_name_and_summary(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['Alice', 'Alice is a person']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         name, summary = await backend.get_node_text('uuid-1', group_id='test')
         assert name == 'Alice'
         assert summary == 'Alice is a person'
 
     @pytest.mark.asyncio
     async def test_raises_node_not_found(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])  # empty result
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(NodeNotFoundError):
             await backend.get_node_text('missing-uuid', group_id='test')
 
@@ -142,9 +140,8 @@ class TestGetNodeText:
 
     @pytest.mark.asyncio
     async def test_passes_uuid_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['Node', 'Summary']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_node_text('specific-uuid', group_id='test')
         params = extract_params(graph.ro_query.call_args)
         assert params.get('uuid') == 'specific-uuid'
@@ -152,8 +149,9 @@ class TestGetNodeText:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """get_node_text uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [['Node', 'Summary']], 'get_node_text', 'uuid-1', group_id='test')
+        graph = make_graph_mock([['Node', 'Summary']])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(graph, backend.get_node_text('uuid-1', group_id='test'))
 
 
 class TestGetEdgeText:
@@ -161,18 +159,16 @@ class TestGetEdgeText:
 
     @pytest.mark.asyncio
     async def test_returns_name_and_fact(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['edge-name', 'Some fact about the edge']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         name, fact = await backend.get_edge_text('edge-uuid-1', group_id='test')
         assert name == 'edge-name'
         assert fact == 'Some fact about the edge'
 
     @pytest.mark.asyncio
     async def test_raises_edge_not_found(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         with pytest.raises(EdgeNotFoundError):
             await backend.get_edge_text('missing-edge-uuid', group_id='test')
 
@@ -184,9 +180,8 @@ class TestGetEdgeText:
 
     @pytest.mark.asyncio
     async def test_passes_uuid_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([['name', 'fact']])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.get_edge_text('specific-edge-uuid', group_id='test')
         params = extract_params(graph.ro_query.call_args)
         assert params.get('uuid') == 'specific-edge-uuid'
@@ -194,8 +189,9 @@ class TestGetEdgeText:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """get_edge_text uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        await assert_ro_query_only(backend, make_graph_mock, [['edge-name', 'Some fact']], 'get_edge_text', 'edge-uuid-1', group_id='test')
+        graph = make_graph_mock([['edge-name', 'Some fact']])
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(graph, backend.get_edge_text('edge-uuid-1', group_id='test'))
 
 
 # ---------------------------------------------------------------------------
@@ -207,18 +203,16 @@ class TestUpdateNodeEmbedding:
 
     @pytest.mark.asyncio
     async def test_calls_set_with_embedding(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         embedding = [0.1] * 1536
         await backend.update_node_embedding('uuid-1', embedding, group_id='test')
         assert graph.query.called
 
     @pytest.mark.asyncio
     async def test_passes_uuid_and_embedding_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         embedding = [0.5] * 128
         await backend.update_node_embedding('my-uuid', embedding, group_id='test')
         params = extract_params(graph.query.call_args)
@@ -237,18 +231,16 @@ class TestUpdateEdgeEmbedding:
 
     @pytest.mark.asyncio
     async def test_calls_set_with_embedding(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         embedding = [0.2] * 1536
         await backend.update_edge_embedding('edge-uuid', embedding, group_id='test')
         assert graph.query.called
 
     @pytest.mark.asyncio
     async def test_passes_uuid_and_embedding_to_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         embedding = [0.7] * 64
         await backend.update_edge_embedding('edge-uuid-99', embedding, group_id='test')
         params = extract_params(graph.query.call_args)
@@ -292,7 +284,6 @@ class TestListIndices:
 
     @pytest.mark.asyncio
     async def test_returns_index_list(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         # The MEASURED live shape (task 3706, 2026-08-06, read-only via
         # `GRAPH.RO_QUERY dark_factory "CALL db.indexes()"`): a 9-column header,
         # `properties` a LIST, `types` a DICT of property -> list of index-type
@@ -313,7 +304,7 @@ class TestListIndices:
             ],
         ]
         graph = make_graph_mock(rows, header=LIVE_INDEXES_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.list_indices(group_id='test')
         assert len(result) == 2
         assert result[0]['label'] == 'Entity'
@@ -323,9 +314,8 @@ class TestListIndices:
 
     @pytest.mark.asyncio
     async def test_returns_empty_when_no_indices(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([], header=LIVE_INDEXES_HEADER)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         result = await backend.list_indices(group_id='test')
         assert result == []
 
@@ -338,15 +328,9 @@ class TestListIndices:
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """list_indices uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
-        # The factory is wrapped rather than passed bare because list_indices()
-        # now resolves its columns by name and so needs a real header; the shared
-        # helper's own contract (ro_query awaited once, query never) is unchanged.
-        graph = await assert_ro_query_only(
-            backend,
-            lambda rows: make_graph_mock(rows, header=LIVE_INDEXES_HEADER),
-            [], 'list_indices', group_id='test',
-        )
+        graph = make_graph_mock([], header=LIVE_INDEXES_HEADER)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
+        await assert_ro_query_only(graph, backend.list_indices(group_id='test'))
         cypher = extract_cypher(graph.ro_query.call_args)
         assert 'db.indexes' in cypher
 
@@ -357,17 +341,15 @@ class TestDropIndex:
 
     @pytest.mark.asyncio
     async def test_drop_index_calls_query(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.drop_index('Entity', 'name_embedding', group_id='test')
         assert graph.query.called
 
     @pytest.mark.asyncio
     async def test_drop_index_cypher_contains_label_and_field(self, mock_config, make_backend, make_graph_mock):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         await backend.drop_index('MyLabel', 'my_field', group_id='test')
         call_args = graph.query.call_args
         cypher = extract_cypher(call_args)
@@ -403,9 +385,8 @@ class TestDropVectorIndex:
     async def test_issues_the_node_vector_drop_statement(
         self, mock_config, make_backend, make_graph_mock,
     ):
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.drop_vector_index(
             'Entity', 'name_embedding', entity_type='NODE', group_id='test',
@@ -420,9 +401,8 @@ class TestDropVectorIndex:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """entity_type is load-bearing: measured, the NODE form errors 'no such index' here."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.drop_vector_index(
             'RELATES_TO', 'fact_embedding', entity_type='RELATIONSHIP', group_id='test',
@@ -437,9 +417,8 @@ class TestDropVectorIndex:
         self, mock_config, make_backend, make_graph_mock,
     ):
         """A DROP is a write; ro_query would be rejected."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
 
         await backend.drop_vector_index(
             'Entity', 'name_embedding', entity_type='NODE', group_id='test',
@@ -740,7 +719,10 @@ class TestReindexManager:
     """ReindexManager.reindex() orchestrates stale-embedding detection and re-embedding."""
 
     def _make_manager(self, backend, embedder, expected_dim=1536):
-        return ReindexManager(backend=backend, embedder=embedder, expected_dim=expected_dim)
+        return ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=expected_dim,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
 
     @pytest.mark.asyncio
     async def test_reindex_processes_stale_nodes_and_edges(self):
@@ -766,7 +748,10 @@ class TestReindexManager:
         new_embedding = [0.1] * 1536
         embedder.create = AsyncMock(return_value=new_embedding)
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         result = await manager.reindex()
 
         assert result.nodes_updated == 2
@@ -787,7 +772,10 @@ class TestReindexManager:
         backend.query_stale_edge_embeddings = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         result = await manager.reindex()
 
         assert result.nodes_updated == 0
@@ -804,7 +792,10 @@ class TestReindexManager:
         backend.query_stale_edge_embeddings = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=768, group_id='test')
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=768, group_id='test',
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         await manager.reindex()
 
         backend.query_stale_node_embeddings.assert_called_once_with(expected_dim=768, group_id='test')
@@ -825,7 +816,10 @@ class TestReindexManager:
         embedder = MagicMock()
         embedder.create = AsyncMock(return_value=[0.1] * 1536)
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         await manager.reindex()
 
         embed_call_text = embedder.create.call_args[0][0]
@@ -847,7 +841,10 @@ class TestReindexManager:
         embedder = MagicMock()
         embedder.create = AsyncMock(return_value=[0.1] * 1536)
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         await manager.reindex()
 
         embed_call_text = embedder.create.call_args[0][0]
@@ -858,6 +855,90 @@ class TestReindexManager:
 # ---------------------------------------------------------------------------
 # step-11: ReindexManager.reindex_and_replay()
 # ---------------------------------------------------------------------------
+
+@pytest_asyncio.fixture
+async def journal(tmp_path):
+    j = WriteJournal(tmp_path / 'wj_reindex')
+    await j.initialize()
+    yield j
+    await j.close()
+
+
+def _stale_backend() -> MagicMock:
+    """Two stale nodes (the second fails to re-embed) and one stale edge."""
+    backend = MagicMock()
+    backend.query_stale_node_embeddings = AsyncMock(return_value=[
+        ('n1', 'Alice', 1024), ('n2', 'Bob', 1024),
+    ])
+    backend.query_stale_edge_embeddings = AsyncMock(return_value=[('e1', 'knows', 1024)])
+    backend.get_node_text = AsyncMock(side_effect=[('Alice', 's'), RuntimeError('gone')])
+    backend.get_edge_text = AsyncMock(return_value=('knows', 'Alice knows Bob'))
+    backend.update_node_embedding = AsyncMock()
+    backend.update_edge_embedding = AsyncMock()
+    backend.drop_vector_indices = AsyncMock(return_value=[{'label': 'Entity', 'field': 'e'}])
+    return backend
+
+
+def _embedder() -> MagicMock:
+    embedder = MagicMock()
+    embedder.create = AsyncMock(return_value=[0.1] * 1536)
+    return embedder
+
+
+class TestReindexJournalsEachPhase:
+    """Each raw-write phase is one journaled op whose result carries its counts."""
+
+    @pytest.mark.asyncio
+    async def test_reindex_writes_one_row_per_phase_with_counts(self, journal):
+        manager = ReindexManager(
+            backend=_stale_backend(), embedder=_embedder(), expected_dim=1536,
+            group_id='test', write_journal=journal,
+        )
+
+        await manager.reindex()
+
+        (nodes,) = await journal_rows(journal, 'reindex_node_embeddings')
+        (edges,) = await journal_rows(journal, 'reindex_edge_embeddings')
+        assert nodes['success'] == 1
+        assert nodes['project_id'] == 'test'
+        assert json.loads(nodes['result_summary']) == {'stale': 2, 'updated': 1, 'errors': 1}
+        assert edges['success'] == 1
+        assert json.loads(edges['result_summary']) == {'stale': 1, 'updated': 1, 'errors': 0}
+        assert await journal_rows(journal, 'reindex_drop_vector_indices') == []
+
+    @pytest.mark.asyncio
+    async def test_a_requested_drop_is_its_own_journaled_phase(self, journal):
+        manager = ReindexManager(
+            backend=_stale_backend(), embedder=_embedder(), expected_dim=1536,
+            group_id='test', write_journal=journal,
+        )
+        queue = MagicMock()
+        queue.replay_dead = AsyncMock(return_value=0)
+
+        await manager.reindex_and_replay(queue, drop_indices=True)
+
+        (drop,) = await journal_rows(journal, 'reindex_drop_vector_indices')
+        assert drop['success'] == 1
+        assert json.loads(drop['result_summary']) == {'dropped': 1}
+
+    @pytest.mark.asyncio
+    async def test_a_failing_phase_journals_failure_and_reraises(self, journal):
+        backend = _stale_backend()
+        backend.query_stale_edge_embeddings = AsyncMock(side_effect=RuntimeError('read failed'))
+        manager = ReindexManager(
+            backend=backend, embedder=_embedder(), expected_dim=1536,
+            group_id='test', write_journal=journal,
+        )
+
+        with pytest.raises(RuntimeError, match='read failed'):
+            await manager.reindex()
+
+        (nodes,) = await journal_rows(journal, 'reindex_node_embeddings')
+        (edges,) = await journal_rows(journal, 'reindex_edge_embeddings')
+        assert nodes['success'] == 1
+        assert edges['success'] == 0
+        assert 'read failed' in edges['error']
+
 
 class TestReindexAndReplay:
     """ReindexManager.reindex_and_replay() calls reindex() then replays the dead-letter queue."""
@@ -871,7 +952,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
 
         async def fake_reindex():
             call_order.append('reindex')
@@ -897,7 +981,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         reindex_result = ReindexResult(nodes_updated=3, edges_updated=2, errors=0)
         manager.reindex = AsyncMock(return_value=reindex_result)
 
@@ -916,7 +1003,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -933,7 +1023,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -952,7 +1045,10 @@ class TestReindexAndReplay:
         backend = MagicMock()
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
 
         async def fake_drop(group_id=None):
             call_order.append('drop')
@@ -984,7 +1080,10 @@ class TestReindexAndReplay:
         backend.drop_vector_indices = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -1002,7 +1101,10 @@ class TestReindexAndReplay:
         backend.drop_vector_indices = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -1024,7 +1126,10 @@ class TestReindexAndReplay:
         backend.drop_vector_indices = AsyncMock(return_value=dropped)
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -1042,7 +1147,10 @@ class TestReindexAndReplay:
         backend.drop_vector_indices = AsyncMock(return_value=[])
         embedder = MagicMock()
 
-        manager = ReindexManager(backend=backend, embedder=embedder, expected_dim=1536)
+        manager = ReindexManager(
+            backend=backend, embedder=embedder, expected_dim=1536,
+            write_journal=AsyncMock(spec=WriteJournal),
+        )
         manager.reindex = AsyncMock(return_value=ReindexResult())
 
         mock_queue = MagicMock()
@@ -1058,27 +1166,27 @@ class TestReindexAndReplay:
 # ---------------------------------------------------------------------------
 
 class TestRunReindex:
-    """run_reindex() delegates service lifecycle to maintenance_service(), runs reindex_and_replay.
+    """run_reindex() delegates service lifecycle to maintenance_stores(), runs reindex_and_replay.
 
     Lifecycle behaviour (initialize, close, CONFIG_PATH management) is fully
     covered by TestMaintenanceService in test_maintenance_utils.py.
     """
 
     @pytest.mark.asyncio
-    async def test_calls_reindex_and_replay_with_correct_args(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_calls_reindex_and_replay_with_correct_args(self, standard_mock_config, make_fake_maintenance_stores):
         """run_reindex() constructs ReindexManager and calls reindex_and_replay."""
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(2, 1, 0), 'replay_count': 5}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder'),
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
         ):
             mock_mgr = MagicMock()
@@ -1093,20 +1201,20 @@ class TestRunReindex:
         assert result == mock_result
 
     @pytest.mark.asyncio
-    async def test_passes_drop_indices_true(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_passes_drop_indices_true(self, standard_mock_config, make_fake_maintenance_stores):
         """run_reindex(drop_indices=True) passes drop_indices=True to reindex_and_replay."""
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0, 'indices_dropped': []}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder'),
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
         ):
             mock_mgr = MagicMock()
@@ -1120,20 +1228,20 @@ class TestRunReindex:
         assert call_kwargs.get('drop_indices') is True
 
     @pytest.mark.asyncio
-    async def test_default_drop_indices_false(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_default_drop_indices_false(self, standard_mock_config, make_fake_maintenance_stores):
         """run_reindex() with no drop_indices arg passes drop_indices=False."""
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0, 'indices_dropped': []}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder'),
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
         ):
             mock_mgr = MagicMock()
@@ -1147,24 +1255,24 @@ class TestRunReindex:
         assert call_kwargs.get('drop_indices') is False
 
     @pytest.mark.asyncio
-    async def test_creates_embedder_with_config_dimensions(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_creates_embedder_with_config_dimensions(self, standard_mock_config, make_fake_maintenance_stores):
         """run_reindex() passes config.embedder.dimensions to OpenAIEmbedderConfig."""
         standard_mock_config.embedder.dimensions = 768
         standard_mock_config.embedder.model = 'text-embedding-ada-002'
 
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig') as mock_cfg_cls,
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder'),
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
         ):
             mock_mgr = MagicMock()
@@ -1179,7 +1287,7 @@ class TestRunReindex:
 
     @pytest.mark.asyncio
     async def test_creates_embedder_with_config_base_url(
-        self, standard_mock_config, make_fake_maintenance_service,
+        self, standard_mock_config, make_fake_maintenance_stores,
     ):
         """run_reindex() passes the configured endpoint to OpenAIEmbedderConfig.
 
@@ -1203,17 +1311,17 @@ class TestRunReindex:
 
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig') as mock_cfg_cls,
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder'),
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
         ):
             mock_mgr = MagicMock()
@@ -1232,7 +1340,7 @@ class TestRunReindex:
 
     @pytest.mark.asyncio
     async def test_reports_when_it_overrides_an_ambient_base_url(
-        self, standard_mock_config, make_fake_maintenance_service, monkeypatch, caplog,
+        self, standard_mock_config, make_fake_maintenance_stores, monkeypatch, caplog,
     ):
         """The configured endpoint now WINS over OPENAI_BASE_URL, which is an
         egress change for a re-embed run that used to follow that env var.
@@ -1250,17 +1358,17 @@ class TestRunReindex:
 
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig'),
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder'),
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
             caplog.at_level(logging.WARNING),
         ):
@@ -1278,7 +1386,7 @@ class TestRunReindex:
 
     @pytest.mark.asyncio
     async def test_none_provider_block_yields_base_url_none(
-        self, standard_mock_config, make_fake_maintenance_service,
+        self, standard_mock_config, make_fake_maintenance_stores,
     ):
         """Regression guard: the new plumbing must stay INSIDE the existing
         `if openai_provider is not None` guard.
@@ -1292,17 +1400,17 @@ class TestRunReindex:
 
         mock_service = AsyncMock()
         mock_service.durable_queue = MagicMock()
-        mock_service.graphiti = MagicMock()
 
         mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig') as mock_cfg_cls,
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder'),
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
         ):
             mock_mgr = MagicMock()
@@ -1317,15 +1425,15 @@ class TestRunReindex:
         assert call_kwargs.get('api_key') is None
 
     @pytest.mark.asyncio
-    async def test_embedder_constructor_failure_propagates(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_embedder_constructor_failure_propagates(self, standard_mock_config, make_fake_maintenance_stores):
         """When OpenAIEmbedderConfig raises inside the context, the exception propagates."""
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch(
                 'fused_memory.maintenance.reindex.OpenAIEmbedderConfig',
@@ -1336,18 +1444,18 @@ class TestRunReindex:
             await run_reindex()
 
     @pytest.mark.asyncio
-    async def test_manager_constructor_failure_propagates(self, standard_mock_config, make_fake_maintenance_service):
+    async def test_manager_constructor_failure_propagates(self, standard_mock_config, make_fake_maintenance_stores):
         """When ReindexManager raises inside the context, the exception propagates."""
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig'),
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder'),
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder'),
             patch(
                 'fused_memory.maintenance.reindex.ReindexManager',
                 side_effect=RuntimeError('manager init failed'),
@@ -1358,17 +1466,16 @@ class TestRunReindex:
 
 
 # ---------------------------------------------------------------------------
-# step-7: run_reindex delegates to maintenance_service
+# step-7: run_reindex delegates to maintenance_stores
 # ---------------------------------------------------------------------------
 
 class TestRunReindexDelegation:
-    """run_reindex() delegates service lifecycle to maintenance_service()."""
+    """run_reindex() delegates service lifecycle to maintenance_stores()."""
 
     @pytest.mark.asyncio
-    async def test_delegates_to_maintenance_service(self, standard_mock_config, make_fake_maintenance_service):
-        """run_reindex() calls maintenance_service(config_path) and uses yielded (config, service)."""
+    async def test_delegates_to_maintenance_stores(self, standard_mock_config, make_fake_maintenance_stores):
+        """run_reindex() calls maintenance_stores(config_path) and uses the yielded stores."""
         mock_service = AsyncMock()
-        mock_service.graphiti = MagicMock()
         mock_service.durable_queue = MagicMock()
 
         mock_result = {
@@ -1377,13 +1484,14 @@ class TestRunReindexDelegation:
             'indices_dropped': [],
         }
 
+        fake_stores = make_fake_maintenance_stores(standard_mock_config, mock_service)
         with (
             patch(
-                'fused_memory.maintenance.reindex.maintenance_service',
-                side_effect=make_fake_maintenance_service(standard_mock_config, mock_service),
+                'fused_memory.maintenance.reindex.maintenance_stores',
+                side_effect=fake_stores,
             ),
             patch('fused_memory.maintenance.reindex.OpenAIEmbedderConfig'),
-            patch('fused_memory.maintenance.reindex.OpenAIEmbedder') as mock_embedder_cls,
+            patch('fused_memory.maintenance.reindex.bounded_openai_embedder') as mock_build_embedder,
             patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
         ):
             mock_mgr = MagicMock()
@@ -1393,9 +1501,10 @@ class TestRunReindexDelegation:
             result = await run_reindex(config_path='/tmp/config.yaml')
 
         mock_mgr_cls.assert_called_once_with(
-            backend=mock_service.graphiti,
-            embedder=mock_embedder_cls.return_value,
+            backend=fake_stores.stores.graphiti,
+            embedder=mock_build_embedder.return_value,
             expected_dim=1536,
+            write_journal=fake_stores.stores.write_journal,
         )
         assert result is mock_result
 
@@ -1410,19 +1519,17 @@ class TestNodeCount:
     @pytest.mark.asyncio
     async def test_returns_count(self, mock_config, make_backend, make_graph_mock):
         """Returns the integer count from result_set[0][0]."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([[42]])
-        with patch.object(backend, '_graph_for', return_value=graph):
-            result = await backend.node_count('my_graph')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'my_graph': graph}))
+        result = await backend.node_count('my_graph')
         assert result == 42
 
     @pytest.mark.asyncio
     async def test_returns_zero_when_empty(self, mock_config, make_backend, make_graph_mock):
         """Returns 0 when result_set is empty."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([])
-        with patch.object(backend, '_graph_for', return_value=graph):
-            result = await backend.node_count('empty_graph')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'empty_graph': graph}))
+        result = await backend.node_count('empty_graph')
         assert result == 0
 
     @pytest.mark.asyncio
@@ -1433,66 +1540,64 @@ class TestNodeCount:
             await backend.node_count('some_graph')
 
     @pytest.mark.asyncio
-    async def test_raises_when_driver_explicitly_none(self, mock_config, make_backend):
-        """Raises RuntimeError when _driver is explicitly None (client is set but driver is not)."""
-        backend = make_backend(mock_config)  # client is set via make_backend
-        backend._driver = None
+    async def test_raises_when_client_set_but_no_driver_attached(self, mock_config):
+        """Raises RuntimeError when no driver attached (client is set but driver is not)."""
+        backend = GraphitiBackend(mock_config)
+        backend.client = MagicMock()
         with pytest.raises(RuntimeError, match='not initialized'):
             await backend.node_count('some_graph')
 
     @pytest.mark.asyncio
     async def test_uses_ro_query_not_query(self, mock_config, make_backend, make_graph_mock):
         """node_count uses ro_query (read-only path) and never calls graph.query."""
-        backend = make_backend(mock_config)
         graph = make_graph_mock([[7]])
-        with patch.object(backend, '_graph_for', return_value=graph):
-            await backend.node_count('test_graph')
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test_graph': graph}))
+        await backend.node_count('test_graph')
         graph.ro_query.assert_awaited_once()
         graph.query.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_delegates_to_graph_for(self, mock_config, make_backend, make_graph_mock):
-        """node_count delegates graph resolution to _graph_for, not _require_driver._get_graph."""
-        backend = make_backend(mock_config)
-        graph = make_graph_mock([[42]])
-        with patch.object(backend, '_graph_for', return_value=graph) as mock_graph_for:
-            result = await backend.node_count('my_graph')
-        mock_graph_for.assert_called_once_with('my_graph')
+    async def test_resolves_its_graph_through_graph_access(
+        self, mock_config, make_backend, make_graph_mock,
+    ):
+        """The count comes from the injected provider's graph for exactly the name given."""
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({
+            'my_graph': make_graph_mock([[42]]),
+            'other_graph': make_graph_mock([[9]]),
+        }))
+        result = await backend.node_count('my_graph')
         assert result == 42
-
-
-class TestRequireFalkorClient:
-    """GraphitiBackend._require_falkor_client() returns the FalkorDB client or raises."""
-
-    def test_returns_driver_client(self, mock_config, make_backend):
-        """Returns the .client attribute of the underlying FalkorDriver."""
-        backend = make_backend(mock_config)
-        sentinel = object()
-        backend._driver.client = sentinel
-        result = backend._require_falkor_client()
-        assert result is sentinel
-
-    def test_raises_when_not_initialized(self, mock_config):
-        """Raises RuntimeError when backend is not initialized (_driver is None)."""
-        backend = GraphitiBackend(mock_config)
-        with pytest.raises(RuntimeError, match='not initialized'):
-            backend._require_falkor_client()
 
 
 class TestListGraphs:
     """GraphitiBackend.list_graphs() returns non-system FalkorDB graph names."""
 
     @pytest.mark.asyncio
-    async def test_returns_filtered(self, mock_config, make_backend):
-        """Filters out 'default_db' and names ending in '_db'; delegates to _require_falkor_client."""
-        backend = make_backend(mock_config)
-        with patch.object(backend, '_require_falkor_client') as mock_client_accessor:
-            mock_client_accessor.return_value.list_graphs = AsyncMock(
-                return_value=['proj_a', 'default_db', 'proj_b', 'internal_db']
-            )
-            result = await backend.list_graphs()
-        assert result == ['proj_a', 'proj_b']
-        mock_client_accessor.assert_called_once_with()
+    async def test_filters_system_graphs_from_the_providers_listing(self, mock_config, make_backend):
+        """Filters out 'default_db' and names ending in '_db' from the provider's listing."""
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({
+            'proj_a': MagicMock(),
+            'default_db': MagicMock(),
+            'proj_b': MagicMock(),
+            'internal_db': MagicMock(),
+        }))
+
+        assert await backend.list_graphs() == ['proj_a', 'proj_b']
+
+    @pytest.mark.asyncio
+    async def test_a_hanging_listing_fails_on_the_read_budget(
+        self, mock_config, make_backend, make_graph_driver,
+    ):
+        driver = make_graph_driver({})
+        driver.client.list_graphs = AsyncMock(side_effect=wait_forever)
+        backend = make_backend(
+            with_backend_budgets(mock_config, read_s=0.05, write_s=0.08), driver=driver,
+        )
+
+        with pytest.raises(TimeoutError) as raised:
+            await asyncio.wait_for(backend.list_graphs(), 5.0)
+
+        assert str(raised.value) == 'Graphiti list_graphs timed out after 0.05s'
 
     @pytest.mark.asyncio
     async def test_raises_when_not_initialized(self, mock_config):

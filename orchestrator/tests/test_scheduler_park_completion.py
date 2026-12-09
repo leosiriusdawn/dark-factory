@@ -21,6 +21,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
+from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import event_data_for, event_payloads, make_task, make_withheld_task
 from _recording_event_store import _RecordingEventStore
 
@@ -39,7 +40,9 @@ def _scheduler() -> tuple[Scheduler, _RecordingEventStore]:
     config = OrchestratorConfig(max_per_module=1, lock_depth=2)
     config.fairness.skip_threshold = 1
     store = _RecordingEventStore()
-    scheduler = Scheduler(config, event_store=store)  # type: ignore[arg-type]
+    scheduler = Scheduler(
+        config, event_store=store, mcp_session=HermeticMcpSession(),
+    )
     scheduler.finish_startup()
     return scheduler, store
 
@@ -160,11 +163,12 @@ async def test_a_partial_park_is_completed_once_the_foreign_park_clears():
         "completion: T's completed park on m3 must refuse L"
     )
 
-    scheduler.get_tasks = AsyncMock(return_value=[t, f])
     scheduler.lock_table.install_parks('F', [M4], 'high')
-    scheduler.seed_modules('T', [M1, M2, M3, M4])
+    scheduler.get_tasks = AsyncMock(return_value=[make_task('T', 'high', [M1, M2, M3, M4]), f])
     assert await scheduler.acquire_next() is None
-    assert event_data_for(store, 'reservation_install_blocked', 'T')[-1]['attempts'] == 1, (
+    blocked = event_data_for(store, 'reservation_install_blocked', 'T')[-1]
+    assert blocked['blocked'] == [M4], 'completion: the grown lock set is blocked on m4 alone'
+    assert blocked['attempts'] == 1, (
         'completion: the blocked-attempt streak restarted once nothing was blocked'
     )
 
@@ -212,7 +216,7 @@ async def test_a_grown_lock_set_is_parked_on_the_next_qualifying_skip():
         'expansion: premise — T is fully parked on m1, m2'
     )
 
-    scheduler.seed_modules('T', [M1, M2, M4])
+    scheduler.get_tasks = AsyncMock(return_value=[make_task('T', 'high', [M1, M2, M4])])
     assert await scheduler.acquire_next() is None
 
     assert event_data_for(store, 'reservation_installed', 'T')[-1]['modules'] == [M4], (

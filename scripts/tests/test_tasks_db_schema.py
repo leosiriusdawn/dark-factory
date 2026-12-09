@@ -48,6 +48,8 @@ from tasks_db_schema import (
     resolve_live_db_path,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # Git fixtures. Real repositories rather than a stubbed `git worktree list`:
 # the property under test is that the tool resolves the MAIN checkout from

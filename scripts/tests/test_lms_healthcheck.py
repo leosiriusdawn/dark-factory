@@ -46,6 +46,8 @@ import lms_vram
 import pytest
 import yaml
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
 # ---------------------------------------------------------------------------

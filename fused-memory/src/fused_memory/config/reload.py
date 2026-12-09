@@ -23,6 +23,7 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
+from fused_memory.config.overlay import EMBEDDER_SPACE_UNITS, PROVENANCE_FIELD
 from fused_memory.config.schema import FusedMemoryConfig
 
 # Code-owned allowlist of dotted leaf paths safe to hot-apply in place. Seeded
@@ -75,6 +76,13 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # LOAD-BEARING, not cosmetic: anything absent from this frozenset silently
     # degrades to restart-only.
     'reconciliation.topic_anchored_recall_enabled',
+    # Read per call off the shared object by its three readers: the Stage 1/2
+    # renderer (stage self.config, the same ReconciliationConfig instance as
+    # harness.config, stages built per cycle), the harness integrity gate
+    # (harness self.config) and Gate 2 (TaskInterceptor
+    # self._config.reconciliation), so a reload is observed on the next render,
+    # pass or recon write (task 4341).
+    'reconciliation.live_workflow_max_worktree_age_hours',
     # PRD C5's caller bar for `deterministic-*` done provenance (task 5237,
     # consumed by task epsilon). Green tier because the value an operator
     # reaches for during an incident is the EMPTY list -- deny every caller --
@@ -111,6 +119,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # and restart_required would be a false alarm. Yielded whole by
     # _iter_leaves, so it reloads all-or-nothing like the map above.
     'write_triage_project_calibrations',
+    # Config overlay provenance (task 6798). Read live off
+    # memory_service.config by get_status (embedder/status.py), and it travels
+    # with the overlay values it vouches for, so it reloads exactly when they do.
+    'config_overlay',
     # The two write-triage OPERATOR KNOBS (task 3127), green-tier for a
     # different reason than the calibrated thresholds above: they are hand-set,
     # not derived, and both are read LIVE off the shared
@@ -156,6 +168,7 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'write_triage.judge_provider',
     'write_triage.judge_model',
     'write_triage.judge_api_url',
+    'write_triage.judge_api_key',
     'write_triage.judge_timeout_seconds',
     'write_triage.judge_candidate_count',
     'write_triage.judge_reasoning_effort',
@@ -181,6 +194,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # flow on a running server WITHOUT granting content-amend authority.
     'mem0_update.content_amend_allowed_agent_prefixes',
     'mem0_update.metadata_patch_allowed_agent_prefixes',
+    # Read live per refusal by resolve_mem0_update_sanctioned_uses
+    # (server/mem0_update_authz.py) off the shared memory_service.config.mem0_update
+    # object. Rendering-only: it never changes an allow/deny decision. A dict,
+    # so _iter_leaves yields it whole and it reloads all-or-nothing, like
+    # write_triage.t_high_by_category.
+    'mem0_update.agent_prefix_sanctioned_use',
     # Read live per shadow job by services/overreach_shadow.py::OverreachShadow,
     # whose settings() re-reads memory_service.config.overreach_guard on every
     # submit and judge call. shadow_enabled is the shadow's kill switch.
@@ -189,11 +208,11 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # Storm-alarm knobs, read live off the shared config by
     # MemoryService.update_memory and passed INTO StormCounter.record() on every
     # call. That per-call argument is the non-obvious part: the shared
-    # StormCounter (server/storm_counter.py) deliberately does NOT capture
-    # threshold/window in __init__, because a value captured at construction
-    # cannot observe an in-place mutation (see this module's reload-safety
-    # rule) -- which would make these two leaves restart-only while sitting in
-    # this allowlist as if they were green-tier.
+    # StormCounter (shared/src/shared/storm_counter.py) deliberately does NOT
+    # capture threshold/window in __init__, because a value captured at
+    # construction cannot observe an in-place mutation (see this module's
+    # reload-safety rule) -- which would make these two leaves restart-only
+    # while sitting in this allowlist as if they were green-tier.
     'mem0_update.storm_threshold',
     'mem0_update.storm_window_seconds',
     # ensure_entity_node authorization (task 4932). Read live per tool call by
@@ -210,18 +229,15 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # NOTE the bar gates on a SELF-REPORTED agent_id, so it deters misuse by
     # cooperating callers rather than enforcing a security boundary.
     'entity_mint.allowed_agent_prefixes',
-    # Bound on the wait for the per-group_id write-time-identity lock, read live
-    # off the shared config by MemoryService.ensure_entity_node and passed as
-    # the timeout ARGUMENT to asyncio.wait_for on every call. That per-call
-    # argument is the non-obvious part -- a timeout captured at construction
-    # could not observe an in-place mutation, which would make this leaf
-    # restart-only while sitting in this allowlist as if it were green-tier.
-    'entity_mint.lock_timeout_seconds',
+    # Read live per call by MemoryService and cross_graph_move and passed as
+    # the timeout argument to GraphitiBackend.identity_lock (task 9194).
+    'identity_lock.acquire_timeout_seconds',
     # Mint-path storm-alarm knobs, read live off the shared config by
     # MemoryService.ensure_entity_node and passed INTO StormCounter.record() on
     # every call, for exactly the reason spelled out for the mem0_update storm
-    # leaves above: the shared StormCounter (server/storm_counter.py)
-    # deliberately does NOT capture threshold/window in __init__.
+    # leaves above: the shared StormCounter
+    # (shared/src/shared/storm_counter.py) deliberately does NOT capture
+    # threshold/window in __init__.
     'entity_mint.storm_threshold',
     'entity_mint.storm_window_seconds',
     # ---- Deterministic auto-consolidation (task 5237, PRD Section 7/11) ----
@@ -251,12 +267,10 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'consolidation_auto.member_min',
     'consolidation_auto.member_max',
     'consolidation_auto.claim_max_chars',
-    # Blast-radius caps. Both admit 0 as a narrow off switch, which is the
-    # value an operator sets mid-incident to stop execution (or gate filing)
-    # while leaving the rest of the pipeline observing -- useless if it needed
-    # a restart.
+    # Blast-radius cap. It admits 0 as a narrow off switch, which is the value
+    # an operator sets mid-incident to stop execution while leaving the rest of
+    # the pipeline observing -- useless if it needed a restart.
     'consolidation_auto.max_auto_per_cycle',
-    'consolidation_auto.max_gate_filings_per_cycle',
     # Ranking + re-proposal tuning, calibrated against what the supervised
     # cycle actually produces (PRD Section 12 Q2), so they must move on a
     # running server or the calibration loop is a redeploy loop.
@@ -272,6 +286,18 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # write_triage.t_high_by_category. Each therefore reloads all-or-nothing,
     # which is why a partially-applied ranking map can never gate a cycle.
     'consolidation_auto.category_weights',
+    # Adjudicator leaves (plans/consolidation-adjudicator-prd.md K7), read by
+    # reconciliation/consolidation_adjudicator.py,
+    # reconciliation/consolidation_adjudicator_calibration.py and the executor
+    # (task gamma of that PRD).
+    'consolidation_auto.max_adjudications_per_cycle',
+    'consolidation_auto.adjudicator_model',
+    'consolidation_auto.adjudicator_reasoning_effort',
+    'consolidation_auto.adjudicator_timeout_seconds',
+    'consolidation_auto.adjudicator_field_chars',
+    'consolidation_auto.adjudicator_member_max',
+    'consolidation_auto.outcome_retention_days',
+    'consolidation_auto.memo_days',
     # ---- Link-heal executor caps and adjudicator knobs (tasks 6181, 6184;
     # plans/write-triage-link-healing-prd.md H1, H2) ----
     # The consumers are fused-memory/scripts/link_heal.py and
@@ -287,7 +313,41 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     'link_heal.misfile_share_ceiling',
     'link_heal.corrects_share_ceiling',
     'link_heal.shard_failure_streak',
+    # The scheduled sweep, its calibration gate and its adjudication cap
+    # (tasks 7159, 6188): same consumers.
+    'link_heal.projects',
+    'link_heal.writes',
+    'link_heal.sweep_actions',
+    'link_heal.sweep_window_hours',
+    'link_heal.max_adjudications_per_run',
+    'link_heal.calibration_kappa_margin',
+    'link_heal.calibration_min_project_items',
+    # The held-follow-up packing sweep (task 8452). PackSweep reads
+    # self._config.curator.pack_sweep off the shared FusedMemoryConfig at every
+    # tick and before every sleep, and captures nothing at construction
+    # (server/main.py only logs the values at start), so ``mode: off`` is a hot
+    # kill switch and every other leaf lands at the next tick or sleep.
+    'curator.pack_sweep.mode',
+    'curator.pack_sweep.interval_seconds',
+    'curator.pack_sweep.max_pack_items',
+    'curator.pack_sweep.max_union_keys',
+    'curator.pack_sweep.max_packs_per_run',
+    'curator.pack_sweep.max_judge_calls_per_run',
+    'curator.pack_sweep.write_failure_streak',
+    # The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md
+    # §4.14). Read per call by middleware/cancel_children_gate.py::enforce_reader off the
+    # interceptor's config, which server/main.py constructs from the same FusedMemoryConfig
+    # instance memory_service.config holds; never captured by value. Restart-only would make
+    # task 8147's flip wait for a redeploy.
+    'cancel_children.enforce',
 })
+
+# The nested submodels (``section.submodel``) whose own leaves are reloaded one by
+# one, derived from the three-part allowlist entries: every other nested submodel
+# stays one whole leaf, so its leaf path never changes.
+_PER_LEAF_SUBMODELS: frozenset[str] = frozenset(
+    path.rsplit('.', 1)[0] for path in RELOADABLE_FIELDS if path.count('.') == 2
+)
 
 
 # Defensive sentinel for a leaf structurally present on only ONE side of a diff.
@@ -303,6 +363,50 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
 _ABSENT = '<absent>'
 
 
+# Any embedder leaf, not only model and dimensions: the overlay provenance
+# vouches for every key the overlay merged, endpoint included, so it must
+# never report a merge the live embedder is still waiting on a restart for.
+_EMBEDDER_SECTION_PREFIX = 'embedder.'
+
+# The leaves that wait with the embedder section: the overlay's embedder-space
+# units and the provenance that vouches for them.
+_EMBEDDER_SPACE_LEAVES: frozenset[str] = frozenset(
+    {PROVENANCE_FIELD}
+    | {
+        f'{unit.section}.{key}'
+        for unit in EMBEDDER_SPACE_UNITS if unit.keys is not None
+        for key in unit.keys
+    }
+)
+_EMBEDDER_SPACE_SECTIONS: frozenset[str] = frozenset(
+    unit.section for unit in EMBEDDER_SPACE_UNITS if unit.keys is None
+)
+
+
+def _waits_with_the_embedder(path: str) -> bool:
+    return (
+        path in _EMBEDDER_SPACE_LEAVES
+        or path.split('.', 1)[0] in _EMBEDDER_SPACE_SECTIONS
+    )
+
+
+def _hold_embedder_space_while_the_embedder_waits(
+    applied_candidates: dict[str, dict[str, Any]],
+    restart_required: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Move every embedder-space candidate to restart_required when an embedder leaf is there."""
+    if not any(path.startswith(_EMBEDDER_SECTION_PREFIX) for path in restart_required):
+        return applied_candidates, restart_required
+    held = {
+        path: entry for path, entry in applied_candidates.items()
+        if _waits_with_the_embedder(path)
+    }
+    still_applied = {
+        path: entry for path, entry in applied_candidates.items() if path not in held
+    }
+    return still_applied, restart_required | held
+
+
 @dataclass
 class ConfigDiff:
     """Result of :func:`diff_config`: every differing leaf, bucketed by allowlist."""
@@ -312,12 +416,20 @@ class ConfigDiff:
     unchanged: int
 
 
-def _iter_leaves(model: BaseModel):
+def _descends(path: str, annotation: Any) -> bool:
+    """Whether the field at *path* is a submodel :func:`_iter_leaves` yields leaf by leaf."""
+    is_submodel = isinstance(annotation, type) and issubclass(annotation, BaseModel)
+    return is_submodel and ('.' not in path or path in _PER_LEAF_SUBMODELS)
+
+
+def _iter_leaves(model: BaseModel, prefix: str = ''):
     """Yield ``(dotted_path, value)`` for every leaf field of *model*.
 
-    Descends exactly one level into a submodel field ONLY when its DECLARED
+    Descends one level into a submodel field ONLY when its DECLARED
     annotation is a bare, non-Optional ``BaseModel`` subclass (e.g.
-    ``reconciliation``, ``task_metadata``). The descent decision is driven by the
+    ``reconciliation``, ``task_metadata``), and one level further only into the
+    nested submodels :data:`_PER_LEAF_SUBMODELS` names (``curator.pack_sweep``);
+    every other nested submodel is one whole leaf. The descent decision is driven by the
     annotation, NOT the runtime value — so an Optional/nullable submodel field
     (declared ``X | None``, e.g. ``taskmaster: TaskmasterConfig | None`` and
     ``usage_cap: UsageCapConfig | None``) is ALWAYS compared WHOLE as one atomic
@@ -340,17 +452,16 @@ def _iter_leaves(model: BaseModel):
     """
     fields = type(model).model_fields
     for name in fields:
+        path = f'{prefix}{name}'
         value = model.__dict__[name]
-        annotation = fields[name].annotation
         # Descend only into a REQUIRED (bare, non-Optional) submodel. An
         # ``X | None`` field has annotation ``Optional[X]`` — a typing Union, not
         # a ``type`` — so it fails this guard and is yielded whole. That is the
         # fix for the nullable-submodel leaf-path-set divergence (esc-2718-1).
-        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-            for sub in type(value).model_fields:
-                yield f'{name}.{sub}', value.__dict__[sub]
+        if _descends(path, fields[name].annotation):
+            yield from _iter_leaves(value, prefix=f'{path}.')
         else:
-            yield name, value
+            yield path, value
 
 
 def diff_config(
@@ -373,6 +484,11 @@ def diff_config(
     allowlisted). The union + ``_ABSENT`` fallback merely guarantees any residual
     one-sided leaf is still bucketed (never a ``KeyError``) if that symmetry were
     ever broken — see task 2718 review esc-2718-1.
+
+    Embedder-space values (bands, calibrations) mean nothing outside the
+    embedder's space, and the overlay provenance vouches for the embedder
+    keys it merged, so when an ``embedder.*`` leaf waits for a restart, so
+    do they.
     """
     live_leaves = dict(_iter_leaves(live))
     fresh_leaves = dict(_iter_leaves(fresh))
@@ -390,6 +506,9 @@ def diff_config(
                 restart_required[path] = entry
         else:
             unchanged += 1
+    applied_candidates, restart_required = _hold_embedder_space_while_the_embedder_waits(
+        applied_candidates, restart_required,
+    )
     return ConfigDiff(
         applied_candidates=applied_candidates,
         restart_required=restart_required,
@@ -401,20 +520,23 @@ def _set_leaf(model: FusedMemoryConfig, path: str, value: Any) -> None:
     """Write *value* to dotted *path* on *model*, bypassing per-write validation.
 
     A one-component path (top-level field) is written via ``object.__setattr__``.
-    A two-component path (submodel leaf, e.g.
-    ``reconciliation.stale_run_recovery_seconds``) is written via plain
-    ``setattr`` on the EXISTING submodel object — mutating it in place to
-    preserve submodel identity (I3), so held references (e.g.
+    A longer path (a submodel leaf, e.g.
+    ``reconciliation.stale_run_recovery_seconds`` or
+    ``curator.pack_sweep.mode``) is written via plain ``setattr`` on the
+    EXISTING innermost submodel object — mutating it in place to preserve
+    submodel identity (I3), so held references (e.g.
     ``ReconciliationHarness.config``) observe the update. The single
     authoritative check is the post-apply whole-config re-validation in
     :func:`apply_reload`.
     """
-    parts = path.split('.')
-    if len(parts) == 1:
-        object.__setattr__(model, parts[0], value)
-    else:
-        sub_name, leaf = parts
-        setattr(getattr(model, sub_name), leaf, value)
+    *owners, leaf = path.split('.')
+    if not owners:
+        object.__setattr__(model, leaf, value)
+        return
+    target: BaseModel = model
+    for name in owners:
+        target = getattr(target, name)
+    setattr(target, leaf, value)
 
 
 def apply_reload(

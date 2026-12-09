@@ -11,6 +11,8 @@ from _fm_git_repos import _init_git_repo
 
 from fused_memory.server.tools import create_mcp_server
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 
 @pytest.fixture(autouse=True)
 def passthrough_main_checkout(monkeypatch):

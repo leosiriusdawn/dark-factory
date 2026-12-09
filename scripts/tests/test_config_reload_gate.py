@@ -14,6 +14,8 @@ from config_reload_script_fakes import (
     reload_report,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 COMMITTED_AS = "abc1234"
 CONFIG_PATH = "/x/dark-factory-orchestrator.yaml"
 

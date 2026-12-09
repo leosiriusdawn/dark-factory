@@ -2,14 +2,16 @@
 
 Task 1327: Every N escalation events the harness writes an append-only markdown
 digest summarising recent activity, and tracks an EWA of escalations/done that
-pauses the scheduler when it trips.
+files an ``ewa_rate_exceeded`` escalation when it trips; it never halts
+dispatch (plans/scheduler-pause-halt-retirement-prd.md decision 1).
 
 The path-taking readers and writers in this module are fail-open: they return
 sentinels / zeros / None and log warnings rather than raising.  The digest is
 observability, not a correctness gate.  The connection-taking `query_*` forms
-beneath count_done_in_window and model_role_rollup raise sqlite3.Error instead,
-for a caller that must tell a failed read from a quiet window
-(scripts/sitting/fleet_state.py).
+beneath count_done_in_window, landings_in_window and model_role_rollup raise
+instead (sqlite3.Error, and for query_landings_in_window the landing datum's
+typed errors too), for a caller that must tell a failed read from a quiet
+window (scripts/sitting/fleet_state.py).
 
 Design decisions (see plan.json):
 - Pure, Harness-free helpers here; harness.py owns the trigger and state.
@@ -21,11 +23,11 @@ Design decisions (see plan.json):
   submissions-only gate would fire no digest at all during a drain, freezing a
   tripped EWA forever.  Task 3821: ``counts_toward_ewa_numerator`` keeps the
   starvation watchdog's alarms out of the numerator; they are observations of
-  the queue, not faults (they still advance the gate).
-- EWA state is process-local EXCEPT across an ewa_trip_ pause (task 4559): the
-  tripping value is persisted on the scheduler_state row and restored on
-  startup, where the trip predicate is RE-TESTED before the halt is
-  re-asserted.  Every other pause reason is restored blind (task 3328).
+  the queue, not faults (they still advance the gate).  The EWA detector's own
+  trip report (task 4687) and the park-stop trip report (task 12749) are kept
+  out the same way.
+- EWA state is process-local and starts at 0.0 on every process start.
+  scheduler_state.ewa_value is pause-time evidence, never restored.
 - write_digest_entry never raises; digest_dir is auto-created if missing.
 """
 
@@ -33,6 +35,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
@@ -41,18 +44,30 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable
     from typing import Any
 
     from shared.cost_store import CostStore
 
-from escalation.models import Escalation
+from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
 from escalation.queue import iter_all_escalation_paths
+from shared.billing_mode import BillingMode
+from shared.quality_series.landings import landings, parse_utc
+from shared.task_statuses import TaskStatus
 
 from orchestrator.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from orchestrator.event_store import EventType
 from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDivergence
+from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
+from orchestrator.run_store import task_results_completed_between
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
+from orchestrator.task_spend import (
+    LANDED_CLASSES,
+    SpendClass,
+    TaskSpend,
+    classify_task_spend,
+    needs_task_status,
+)
 from orchestrator.workflow import WorkflowOutcome
 
 logger = logging.getLogger(__name__)
@@ -63,14 +78,37 @@ logger = logging.getLogger(__name__)
 _DONE_OUTCOME: str = WorkflowOutcome.DONE.value
 _BLOCKED_OUTCOME: str = WorkflowOutcome.BLOCKED.value
 
+#: What count_done_in_window counts, named wherever that figure is shown.
+DONE_RUNS_LABEL = (
+    'orchestrator runs that finished done (excludes hand carries and merge-deferred landings)'
+)
+#: The rollup column dividing cost by distinct done tasks (runs), not by landings.
+PER_DONE_RUN_LABEL = '$ per done run'
+
 # ---------------------------------------------------------------------------
 # EWA math
 # ---------------------------------------------------------------------------
 
 
+#: The agent_role the harness files EWA trips under.
+EWA_RATE_TRIP_ROLE: str = 'orchestrator-ewa-rate'
+
+# Roles whose escalations observe the queue rather than report a fault: the
+# starvation watchdog (task 3821), the EWA detector's own trip report, and the
+# park-stop trip report (task 12749), which aggregates blocked transitions whose
+# own escalations were already counted.
+_OBSERVATION_ROLES: frozenset[str] = frozenset(
+    {STARVATION_WATCHDOG_ROLE, EWA_RATE_TRIP_ROLE, PARK_STOP_TRIP_ROLE}
+)
+
+
 def counts_toward_ewa_numerator(escalation: Escalation) -> bool:
     """Whether a submitted *escalation* is a fault the EWA breaker should weigh."""
-    return escalation.agent_role != STARVATION_WATCHDOG_ROLE
+    return escalation.agent_role not in _OBSERVATION_ROLES
+
+
+def _step_ratio(submissions: int, dones: int) -> float:
+    return submissions / max(dones, 1)
 
 
 def update_ewa(
@@ -112,7 +150,7 @@ def update_ewa(
             f'got {escalations_in_step} — counters only ever increase, so a '
             'negative step diff means a reset or a backwards snapshot'
         )
-    ratio = escalations_in_step / max(done_in_step, 1)
+    ratio = _step_ratio(escalations_in_step, done_in_step)
     return alpha * ratio + (1 - alpha) * prev_ewa
 
 
@@ -122,15 +160,71 @@ def update_ewa(
 
 
 @dataclass(frozen=True)
+class CauseShare:
+    """One structured sub-cause's count within its category."""
+
+    cause: str
+    count: int
+
+
+@dataclass(frozen=True)
 class CategoryShare:
-    """One escalation category's count out of the window's total."""
+    """One escalation category's count out of the window's total.
+
+    ``top_cause`` is the category's most frequent structured sub-cause, when
+    any of its records carries one; a partial share renders as ``n/m`` so the
+    annotation never implies a unanimity the window does not show.
+    """
 
     category: str
     count: int
     total: int
+    top_cause: CauseShare | None = None
 
     def __str__(self) -> str:
-        return f'{self.count}/{self.total} {self.category}'
+        head = f'{self.count}/{self.total} {self.category}'
+        if self.top_cause is None:
+            return head
+        if self.top_cause.count == self.count:
+            return f'{head}({self.top_cause.cause})'
+        return f'{head}({self.top_cause.count}/{self.count} {self.top_cause.cause})'
+
+    def to_facts(self) -> CategoryShareFacts:
+        top_cause = self.top_cause
+        return {
+            'category': self.category,
+            'count': self.count,
+            'total': self.total,
+            'top_cause': (
+                None if top_cause is None
+                else {'cause': top_cause.cause, 'count': top_cause.count}
+            ),
+        }
+
+    @classmethod
+    def from_facts(cls, facts: CategoryShareFacts) -> CategoryShare:
+        top_cause = facts['top_cause']
+        return cls(
+            category=facts['category'],
+            count=facts['count'],
+            total=facts['total'],
+            top_cause=(
+                None if top_cause is None
+                else CauseShare(cause=top_cause['cause'], count=top_cause['count'])
+            ),
+        )
+
+
+def escalation_cause(esc: Escalation) -> str | None:
+    """The structured sub-cause *esc* carries, or None when its record holds none.
+
+    ``Escalation.from_dict`` checks no field types, so a hand-edited or foreign
+    record may hold any JSON shape here; anything but a non-empty string cause
+    inside a dict trip reads as no cause rather than failing the aggregation.
+    """
+    trip: object = esc.retry_cap_trip
+    cause = trip.get('requeue_cause') if isinstance(trip, dict) else None
+    return cause if isinstance(cause, str) and cause else None
 
 
 @dataclass
@@ -139,6 +233,9 @@ class EscalationStats:
 
     # Mapping of (category, level, status) → count for in-window escalations
     category_level_status_counts: dict[tuple[str, int, str], int] = field(default_factory=dict)
+    # Mapping of (category, structured sub-cause) → count, for in-window
+    # escalations whose record carries a cause (see escalation_cause)
+    category_cause_counts: dict[tuple[str, str], int] = field(default_factory=dict)
     # ISO timestamps of first and last in-window escalations (None if empty)
     first_ts: str | None = None
     last_ts: str | None = None
@@ -148,14 +245,33 @@ class EscalationStats:
     pending_total: int = 0
 
     def dominant_category(self) -> CategoryShare | None:
-        """The most frequent category across every level and status; ties go to the smallest name."""
+        """The most frequent category across every level and status, with its top
+        sub-cause; ties go to the smallest name."""
         per_category: Counter[str] = Counter()
         for (category, _level, _status), count in self.category_level_status_counts.items():
             per_category[category] += count
         if not per_category:
             return None
-        category, count = min(per_category.items(), key=lambda kv: (-kv[1], kv[0]))
-        return CategoryShare(category=category, count=count, total=sum(per_category.values()))
+        category, count = _most_frequent(per_category)
+        return CategoryShare(
+            category=category, count=count, total=sum(per_category.values()),
+            top_cause=self._top_cause(category),
+        )
+
+    def _top_cause(self, category: str) -> CauseShare | None:
+        per_cause = Counter({
+            cause: count
+            for (cause_category, cause), count in self.category_cause_counts.items()
+            if cause_category == category
+        })
+        if not per_cause:
+            return None
+        cause, count = _most_frequent(per_cause)
+        return CauseShare(cause=cause, count=count)
+
+
+def _most_frequent(counts: Counter[str]) -> tuple[str, int]:
+    return min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
 def aggregate_escalations(
@@ -260,6 +376,12 @@ def aggregate_escalations(
         stats.category_level_status_counts[key] = (
             stats.category_level_status_counts.get(key, 0) + 1
         )
+        cause = escalation_cause(esc)
+        if cause is not None:
+            cause_key = (esc.category, cause)
+            stats.category_cause_counts[cause_key] = (
+                stats.category_cause_counts.get(cause_key, 0) + 1
+            )
 
         # Track first / last timestamps in window (use raw ts for consistency)
         if stats.first_ts is None or esc_ts < stats.first_ts:
@@ -371,6 +493,48 @@ def count_done_in_window(
 
 
 # ---------------------------------------------------------------------------
+# Landings in the window, from the quality dashboard's landing datum
+# ---------------------------------------------------------------------------
+
+
+def query_landings_in_window(
+    conn: sqlite3.Connection,
+    repo: str | os.PathLike[str],
+    window_start_iso: str,
+    window_end_iso: str,
+    *,
+    main_ref: str = 'main',
+) -> int:
+    """Count landings on *main_ref* whose landed_at lies in the inclusive window.
+
+    The landing datum is shared.quality_series.landings.landings (plans/quality-dashboard-prd.md):
+    each train member counts, and a fast-forward counts like a merge commit. *main_ref* is the
+    project's configured main branch. *conn* is neither opened nor closed here. sqlite3.Error and landings()'s typed errors propagate;
+    landings_in_window is the fail-open form. The call runs a blocking ``git rev-list``, so a
+    coroutine calls the path form through ``asyncio.to_thread``.
+    """
+    start, end = parse_utc(window_start_iso), parse_utc(window_end_iso)
+    batch = landings(conn, repo, since_cursor=None, main_ref=main_ref)
+    return sum(1 for landing in batch.landings if start <= landing.landed_at <= end)
+
+
+def landings_in_window(
+    events_db: Path,
+    repo: str | os.PathLike[str],
+    window_start_iso: str,
+    window_end_iso: str,
+    *,
+    main_ref: str = 'main',
+) -> int | None:
+    """The fail-open form of query_landings_in_window: None, never 0, when it cannot be read."""
+    return _query_events_ro(
+        events_db, 'landings_in_window', None,
+        lambda conn: query_landings_in_window(
+            conn, repo, window_start_iso, window_end_iso, main_ref=main_ref),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Merge-disposition counts from EventStore (task 2384 γ, mechanism M2 of
 # plans/merge-skew-attribution-prd.md, boundary row 7).
 #
@@ -468,18 +632,84 @@ def chain_telemetry_in_window(
 
 
 # ---------------------------------------------------------------------------
+# Task spend by outcome (task 8265).  This module owns the window;
+# orchestrator/src/orchestrator/task_spend.py owns the arithmetic.
+# ---------------------------------------------------------------------------
+
+
+async def task_spend_in_window(
+    runs_db: Path,
+    window_start_iso: str,
+    window_end_iso: str,
+    *,
+    read_statuses: Callable[[list[str]], Awaitable[tuple[dict[str, str], Exception | None]]],
+) -> TaskSpend | None:
+    """Classify the spend of every task_results row completed inside the window.
+
+    Whether a non-done row's task later landed is its live task-store status,
+    read with one *read_statuses* call (``Scheduler.get_statuses`` in
+    production) for only the rows whose class depends on it.  A group or
+    train landing writes no new row, so the status is the one fact that covers
+    every landing path.  Fail-open: None, never a partial breakdown, when
+    runs.db, the task store or a returned status cannot be read.
+    """
+    records = _query_events_ro(
+        runs_db, 'task_spend_in_window', None,
+        lambda conn: task_results_completed_between(conn, window_start_iso, window_end_iso),
+    )
+    if records is None:
+        return None
+    task_ids = sorted({record.task_id for record in records if needs_task_status(record)})
+    if not task_ids:
+        return classify_task_spend(records, {})
+    statuses = await _read_task_statuses(task_ids, read_statuses)
+    if statuses is None:
+        return None
+    return classify_task_spend(records, statuses)
+
+
+async def _read_task_statuses(
+    task_ids: list[str],
+    read_statuses: Callable[[list[str]], Awaitable[tuple[dict[str, str], Exception | None]]],
+) -> dict[str, TaskStatus] | None:
+    try:
+        raw, error = await read_statuses(task_ids)
+    except Exception:
+        logger.warning('task_spend_in_window: task status read raised (fail-open)', exc_info=True)
+        return None
+    if error is not None:
+        logger.warning('task_spend_in_window: task status read failed (fail-open): %s', error)
+        return None
+    try:
+        return {task_id: TaskStatus(value) for task_id, value in raw.items()}
+    except ValueError as exc:
+        logger.warning('task_spend_in_window: unknown task status (fail-open): %s', exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Cost statistics from CostStore
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class CostStats:
-    """Cost aggregation for a digest window and trailing-24h."""
+    """Cost aggregation for a digest window and trailing-24h.
+
+    The cash figures are API-key (``BillingMode.API``) spend; the rest of each
+    total is every other row: pool rows, and rows with no recorded mode (the
+    non-workflow writers, and non-claude backends that bill no Anthropic pool).
+    ``cash_by_task_in_window`` is sorted by cost descending, None for task-less
+    spend.
+    """
 
     watcher_cost_in_window: float = 0.0
     total_cost_in_window: float = 0.0
     watcher_cost_24h: float = 0.0
     total_cost_24h: float = 0.0
+    cash_cost_in_window: float = 0.0
+    cash_cost_24h: float = 0.0
+    cash_by_task_in_window: tuple[tuple[str | None, float], ...] = ()
 
 
 async def cost_in_window(
@@ -489,8 +719,9 @@ async def cost_in_window(
 ) -> CostStats:
     """Return cost aggregation for the digest window and trailing-24h.
 
-    Delegates to ``CostStore.cost_totals_in_window`` — once for the explicit
-    window bounds and once for the trailing-24h window ending at now.
+    Delegates to ``CostStore.cost_totals_in_window`` and
+    ``CostStore.cost_by_task_in_window(BillingMode.API, ...)`` — once each for
+    the explicit window bounds and for the trailing-24h window ending at now.
 
     The trailing-24h upper bound is ``now_iso`` (a captured snapshot): any
     invocations written after that snapshot are silently excluded, which is
@@ -511,12 +742,23 @@ async def cost_in_window(
         total_24h, watcher_24h = await cost_store.cost_totals_in_window(
             cutoff_24h_iso, now_iso
         )
+        cash_win = await cost_store.cost_by_task_in_window(
+            BillingMode.API, window_start_iso, window_end_iso
+        )
+        cash_24h = await cost_store.cost_by_task_in_window(
+            BillingMode.API, cutoff_24h_iso, now_iso
+        )
 
         return CostStats(
             watcher_cost_in_window=watcher_win,
             total_cost_in_window=total_win,
             watcher_cost_24h=watcher_24h,
             total_cost_24h=total_24h,
+            cash_cost_in_window=sum(cash_win.values()),
+            cash_cost_24h=sum(cash_24h.values()),
+            cash_by_task_in_window=tuple(
+                sorted(cash_win.items(), key=lambda item: (-item[1], item[0] or ''))
+            ),
         )
     except Exception:
         logger.warning('cost_in_window: query failed (fail-open)', exc_info=True)
@@ -526,11 +768,12 @@ async def cost_in_window(
 # ---------------------------------------------------------------------------
 # Model×role outcome rollup (task 2534 δ, plans/adaptive-model-routing-prd.md,
 # boundary test 12) — per-(model, role) invocation counts, done/blocked
-# rates, cap-hit rate, and $/done, joined from CostStore's `invocations`
+# rates, cap-hit rate, and $ per done run, joined from CostStore's `invocations`
 # table and RunStore's `task_results` table on (run_id, task_id).  Both
 # tables (plus EventStore's `events` table, used for turn-cap saturation
 # below) live in the same runs.db file — see harness.py:1373-1398 — so one
-# DB path is sufficient for the whole rollup.
+# DB path is sufficient for the whole rollup.  Cost per LANDING is the quality
+# dashboard's series (plans/quality-dashboard-prd.md), not this rollup's.
 # ---------------------------------------------------------------------------
 
 
@@ -548,8 +791,8 @@ class ModelRoleRow:
     capped_count: int
     cap_hit_rate: float
     total_cost_usd: float
-    # None when the cell has zero done tasks — distinguishes "no completed
-    # tasks yet" from "$0 per done" (see design_decisions in plan.json).
+    # Cost per done run (PER_DONE_RUN_LABEL); None when the cell has zero done
+    # runs, distinguishing "none finished yet" from "$0 per done run".
     cost_per_done: float | None
 
 
@@ -558,8 +801,9 @@ class ModelRoleRollup:
     """Per-(model, role) outcome rollup + per-role turn-cap saturation.
 
     turn_cap_saturation maps role -> fraction of invocation_end events with
-    turns >= that role's max_turns, or None when the role has no
-    routing_decision max_turns in the window (fail-open, never crash).
+    agentic_turns (the quantity --max-turns bounds) >= that role's max_turns,
+    or None when the role has no routing_decision max_turns in the window
+    (fail-open, never crash). Rows without agentic_turns are not counted.
     Populated by model_role_rollup(); empty on a missing/unreadable DB.
     """
 
@@ -577,13 +821,16 @@ def _compute_turn_cap_saturation(
     max_turns is role-constant config, not stored on invocation_end, but
     dep 2533's routing_decision event persists it per invocation — MAX(...)
     over the window recovers the effective per-role cap. saturation[role] =
-    fraction of that role's invocation_end events with data.turns >=
-    max_turns[role]. Roles with invocation_end rows but no routing_decision
-    max_turns in the window report None (fail-open — not 0/1, which would
-    misleadingly claim zero or total saturation for an unmeasured cap).
+    fraction of that role's invocation_end events with data.agentic_turns
+    (the quantity --max-turns bounds; data.turns is the CLI's num_turns and
+    is never compared) >= max_turns[role]. A row without agentic_turns,
+    such as one predating the field, is not counted. Roles with
+    invocation_end rows but no routing_decision max_turns in the window
+    report None (fail-open — not 0/1, which would misleadingly claim zero or
+    total saturation for an unmeasured cap).
 
-    Only workflow roles that emit invocation_end are covered — steward/
-    triage/module_tagger go through invoke_with_cap_retry and emit none.
+    Only roles that emit invocation_end are covered — historical
+    module_tagger rows have no invocation_end.
     """
     max_turns_rows = conn.execute(
         "SELECT role, MAX(json_extract(data, '$.max_turns')) FROM events "
@@ -597,27 +844,27 @@ def _compute_turn_cap_saturation(
         role: max_turns for role, max_turns in max_turns_rows if max_turns is not None
     }
 
-    turns_rows = conn.execute(
-        "SELECT role, json_extract(data, '$.turns') FROM events "
+    agentic_turns_rows = conn.execute(
+        "SELECT role, json_extract(data, '$.agentic_turns') FROM events "
         "WHERE event_type = 'invocation_end' "
         '  AND timestamp BETWEEN ? AND ? '
         '  AND role IS NOT NULL',
         (window_start_iso, window_end_iso),
     ).fetchall()
-    turns_by_role: dict[str, list[float]] = {}
-    for role, turns in turns_rows:
-        if turns is None:
+    agentic_turns_by_role: dict[str, list[float]] = {}
+    for role, agentic_turns in agentic_turns_rows:
+        if agentic_turns is None:
             continue
-        turns_by_role.setdefault(role, []).append(turns)
+        agentic_turns_by_role.setdefault(role, []).append(agentic_turns)
 
     saturation: dict[str, float | None] = {}
-    for role, turns_list in turns_by_role.items():
+    for role, agentic_turns_list in agentic_turns_by_role.items():
         max_turns = max_turns_by_role.get(role)
         if max_turns is None:
             saturation[role] = None
         else:
-            hits = sum(1 for turns in turns_list if turns >= max_turns)
-            saturation[role] = hits / len(turns_list)
+            hits = sum(1 for agentic_turns in agentic_turns_list if agentic_turns >= max_turns)
+            saturation[role] = hits / len(agentic_turns_list)
 
     return saturation
 
@@ -636,7 +883,9 @@ def query_model_role_rollup(
     nor blocked — an honest representation, not a dropped row.
 
     Rates are derived in Python with divide-by-zero guards; cost_per_done is
-    None (not 0/inf) when a cell has zero distinct done tasks.
+    the cost per done run, None (not 0/inf) when a cell has zero distinct done
+    tasks. Cost per landing is the quality dashboard's series
+    (plans/quality-dashboard-prd.md), not this one.
 
     sqlite3.Error propagates, and *conn* is neither opened nor closed here;
     model_role_rollup is the fail-open form.
@@ -834,6 +1083,7 @@ class DigestInputs:
     window_start_iso: str
     window_end_iso: str
     escalation_stats: EscalationStats
+    # count_done_in_window: the EWA denominator, rendered under DONE_RUNS_LABEL.
     done_count: int
     cost_stats: CostStats
     parked_live: int
@@ -870,6 +1120,25 @@ class DigestInputs:
     chain_telemetry: ChainTelemetry = field(default_factory=ChainTelemetry)
     # Task 2987 δ; None = durable lane records unreadable.
     lane_record_divergence: tuple[LaneDivergence, ...] | None = ()
+    # Task 8563 ε; landings on main in the window, None = runs.db or git unreadable.
+    landings_count: int | None = None
+    # Task 8265; None = runs.db or the task store unreadable.
+    task_spend: TaskSpend | None = None
+
+
+def ewa_rate_trip_facts(inputs: DigestInputs) -> EwaRateTripFacts:
+    """The facts the trip escalation carries, derived from the same numbers the digest renders."""
+    share = inputs.escalation_stats.dominant_category()
+    window = parse_utc(inputs.window_end_iso) - parse_utc(inputs.window_start_iso)
+    return {
+        'ewa': inputs.ewa_value,
+        'threshold': inputs.ewa_threshold,
+        'ratio': _step_ratio(inputs.submissions_in_step, inputs.done_count),
+        'window_secs': window.total_seconds(),
+        'dones_in_window': inputs.done_count,
+        'submissions_in_step': inputs.submissions_in_step,
+        'dominant_category': None if share is None else share.to_facts(),
+    }
 
 
 def render_digest_markdown(inputs: DigestInputs) -> str:
@@ -909,19 +1178,18 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
         lines.append(f'- Last:  {esc.last_ts}')
     lines.append('')
 
-    # Tasks done
-    lines.append('## Tasks done in window')
-    lines.append(f'{inputs.done_count}')
+    lines.append('## Landings in window')
+    if inputs.landings_count is None:
+        lines.append(
+            '_unavailable: landings could not be read (runs.db or git); '
+            'the orchestrator log names why_'
+        )
+    else:
+        lines.append(f'{inputs.landings_count}')
     lines.append('')
 
-    # Cost
-    cs = inputs.cost_stats
-    lines.append('## Cost')
-    lines.append(f'- Watcher (window):  ${cs.watcher_cost_in_window:.2f}')
-    lines.append(f'- Total   (window):  ${cs.total_cost_in_window:.2f}')
-    lines.append(f'- Watcher (24h):     ${cs.watcher_cost_24h:.2f}')
-    lines.append(f'- Total   (24h):     ${cs.total_cost_24h:.2f}')
-    lines.append('')
+    lines.extend(_cost_lines(inputs.cost_stats))
+    lines.extend(_task_spend_lines(inputs.task_spend))
 
     # Parked tasks
     lines.append('## Parked tasks')
@@ -943,6 +1211,7 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
     lines.append(
         f'- Lifecycle events in step (digest gate): {inputs.lifecycle_events_in_step}'
     )
+    lines.append(f'- {DONE_RUNS_LABEL}, the EWA denominator: {inputs.done_count}')
     share = inputs.escalation_stats.dominant_category()
     lines.append(f'- Dominant escalation category: {share if share is not None else "none"}')
     lines.append('')
@@ -981,7 +1250,9 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
     rollup = inputs.model_role_rollup
     lines.append('## Per-(model×role) rollup')
     if rollup.rows:
-        lines.append('| model | role | invocations | done% | blocked% | cap-hit% | $/done |')
+        lines.append(
+            f'| model | role | invocations | done% | blocked% | cap-hit% | {PER_DONE_RUN_LABEL} |'
+        )
         lines.append('|-------|------|--------------|-------|----------|----------|--------|')
         for row in sorted(rollup.rows, key=lambda r: (r.model, r.role)):
             cost_per_done_str = (
@@ -1020,6 +1291,83 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
     lines.extend(_lane_record_divergence_lines(inputs.lane_record_divergence))
 
     return '\n'.join(lines)
+
+
+def _task_label(task_id: str | None) -> str:
+    return '(no task)' if task_id is None else f'task {task_id}'
+
+
+_CASH_TASKS_SHOWN = 10
+
+
+def _cost_lines(cs: CostStats) -> list[str]:
+    return [
+        '## Cost',
+        f'- Watcher (window):  ${cs.watcher_cost_in_window:.2f}',
+        f'- Total   (window):  ${cs.total_cost_in_window:.2f}',
+        f'- Watcher (24h):     ${cs.watcher_cost_24h:.2f}',
+        f'- Total   (24h):     ${cs.total_cost_24h:.2f}',
+        f'- Cash (api, window):              ${cs.cash_cost_in_window:.2f}',
+        *_cash_by_task_lines(cs.cash_by_task_in_window),
+        f'- Other (pool/unrecorded, window): ${cs.total_cost_in_window - cs.cash_cost_in_window:.2f}',
+        f'- Cash (api, 24h):                 ${cs.cash_cost_24h:.2f}',
+        f'- Other (pool/unrecorded, 24h):    ${cs.total_cost_24h - cs.cash_cost_24h:.2f}',
+        '',
+    ]
+
+
+def _cash_by_task_lines(cash_by_task: tuple[tuple[str | None, float], ...]) -> list[str]:
+    if not cash_by_task:
+        return ['  - none']
+    shown, rest = cash_by_task[:_CASH_TASKS_SHOWN], cash_by_task[_CASH_TASKS_SHOWN:]
+    lines = [f'  - {_task_label(task_id)}: ${usd:.2f}' for task_id, usd in shown]
+    if rest:
+        lines.append(f'  - … and {len(rest)} more: ${sum(usd for _, usd in rest):.2f}')
+    return lines
+
+
+def _task_spend_lines(spend: TaskSpend | None) -> list[str]:
+    lines = ['## Task spend by outcome']
+    if spend is None:
+        lines.append(
+            '_unavailable: task spend could not be read (runs.db or the task store); '
+            'the orchestrator log names why_'
+        )
+    elif not spend.total_usd:
+        lines.append('_none_')
+    else:
+        lines.extend(_task_spend_breakdown_lines(spend))
+    lines.append('')
+    return lines
+
+
+def _task_spend_breakdown_lines(spend: TaskSpend) -> list[str]:
+    def amount(usd: float, share: float | None) -> str:
+        return f'${usd:.2f} ({(share or 0.0) * 100:.1f}%)'
+
+    done = SpendClass.DONE
+    landed_classes = ' + '.join(cls.value for cls in LANDED_CLASSES)
+    lines = [
+        f'- Task spend (window, runs.db): ${spend.total_usd:.2f} over {spend.row_count} rows',
+        f'- Landed overall ({landed_classes}): {amount(spend.landed_usd, spend.landed_share)}',
+        f'- {done.value.capitalize()}: {amount(spend.spend(done), spend.share(done))}',
+        f'- Non-done share: {amount(spend.non_done_usd, spend.non_done_share)}',
+    ]
+    lines.extend(
+        f'  - {cls.value}: {amount(usd, spend.share(cls))}'
+        for cls, usd in spend.by_class
+        if cls is not done
+    )
+    lines.append(
+        '- Restart overhead excludes the agent invocation in flight at each drain: '
+        'its cost is not recorded.'
+    )
+    lines.append(
+        '- A lower bound, not reconcilable with ## Cost: a requeue re-dispatched in the '
+        "same run replaces its earlier attempt's row rather than adding to it, and a "
+        'cancel landing outside the workflow run records $0.'
+    )
+    return lines
 
 
 def _lane_record_divergence_lines(

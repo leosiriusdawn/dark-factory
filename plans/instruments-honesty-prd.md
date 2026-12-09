@@ -80,8 +80,8 @@ against the live stores together:
    `snapshot_age_s` and cross-checks the runs.db `scheduler_state` row, which is the pause fact's home.
 3. **`tasks.created_at`** (fused-memory `backends/sqlite_task_backend.py`, `task_projection.py`, a backfill
    script, dashboard task view): v5→v6 additive column plus `created_at_source`; stamped in `add_task`;
-   backfilled by a script from the earliest runs.db event, else a non-backfilled `pending_since`, else
-   `updated_at`.
+   backfilled by a script with the earliest usable of the runs.db event, a non-backfilled `pending_since`
+   and `updated_at` (decision 3).
 4. **Ledger counters** (orchestrator `harness.py`, `workflow.py`, `run_store.py`): lifetime `review_cycles`;
    cap-pause fields set before `finish_run`; a persisted digest window end.
 5. **Merge-halt events** (`event_store.py::EventType`, `merge_lane/halt.py::HaltState`,
@@ -134,9 +134,13 @@ against the live stores together:
    `SqliteTaskBackend.add_task` from the `now` it already reads for `pending_since` and `updated_at`; that is
    the only INSERT into `tasks` (six callers, all through it). Backfill is a separate idempotent script, not
    the open-time migration: the migration is lazy per store and must not open another store's runs.db.
-   Backfill order: earliest runs.db event for the task id (5,747 of 8,515 df tasks), else `pending_since`
-   where `pending_since_backfilled` is absent, else `updated_at`; blank `updated_at` rows are skipped and
-   counted. Timestamps are normalised to the task store's `Z` millisecond form.
+   Backfill rule (amended by task 8558 review, 2026-11-12): the backfill stores the EARLIEST usable of the
+   task's earliest runs.db event (`first_event`; 5,747 of 8,515 df tasks have one), its un-back-filled
+   `metadata.pending_since` (`pending_since`), and its `updated_at` or the v4→v5 back-filled `pending_since`
+   copy of it (`updated_at`); ties go in that order. Each proxy is an upper bound on the filing time, and a
+   long-waiting task's first event is often the starvation watchdog's alarm, so the event cannot simply win.
+   Rows with no usable proxy are skipped and counted. Timestamps are normalised to the task store's `Z`
+   millisecond form.
 4. **The watchdog's clock is not changed.** `eligible_since` measures time as a dispatch candidate, which is
    what a dispatch-fairness alarm should measure (task 3821's decision). Age since filing is a different
    question and `created_at` answers it on the dashboard and in `get_task`. Every age column a reader shows
@@ -289,11 +293,11 @@ calls `flush_state_snapshot()` after every pause, resume, restore and before shu
 tasks.created_at TEXT NULL            -- task-store 'Z' millisecond form, stamped in add_task
 tasks.created_at_source TEXT NULL     -- 'stamped' | 'first_event' | 'pending_since' | 'updated_at'
 _SCHEMA_VERSION = 6; _migrate_v5_to_v6 adds both columns (add_column_if_missing)
-scripts/backfill_task_created_at.py --project-root R [--dry-run] -> counts per source, rows skipped (blank updated_at)
+scripts/backfill_task_created_at.py --project-root R [--dry-run] -> counts per source, rows skipped (no usable proxy)
 ```
 Invariants: every row inserted after the migration has `created_at` and `created_at_source='stamped'`;
 backfill never overwrites a `stamped` row; `get_task`/`get_tasks` carry both keys (`task_projection.py::TASK_ROW_KEYS`)
-and omit them on an unmigrated store rather than failing; the dashboard task view shows "Filed <date> (<source>)".
+and omit them on a connection whose v6 ALTER never landed rather than failing; the dashboard task view shows "Filed <date> (<source>)".
 
 ### Merge-halt events (`orchestrator/src/orchestrator/event_store.py`, `merge_lane/halt.py`)
 
@@ -338,8 +342,8 @@ previous end, never at a fixed 24 h lookback, except on a store with no row.
 | 4 | stale snapshot (fixture) | snapshot says running, runs.db row says paused | reader serves `is_paused=true`, `pause_disagreement=true`; dashboard paused list includes the project |
 | 5 | restore path (fixture) | restart with a persisted pause row | snapshot rewritten at restore; shutdown rewrites once more |
 | 6 | new task | `submit_task` on a migrated store | `get_task` carries `created_at` (= `pending_since`) and `created_at_source='stamped'` |
-| 7 | backfill | a store with rows having an event, a non-backfilled `pending_since`, only `updated_at`, blank `updated_at` | sources counted per rule; `stamped` rows untouched; second run changes nothing |
-| 8 | unmigrated read | read-only `get_tasks` on a v5 store | rows served without the two keys, no error |
+| 7 | backfill | a store with rows having an event, a non-backfilled `pending_since`, only `updated_at`, blank `updated_at`, a row whose first event is later than its `updated_at` | sources counted per rule; each row takes its earliest usable proxy; no `created_at` later than its row's `updated_at`; `stamped` rows untouched; second run changes nothing |
+| 8 | unmigrated read (fixture for the omit arm) | `get_tasks` on a connection whose v6 ALTER never landed (the store reports v6 without the two columns). No live store reaches that shape: `_get_read_access` awaits `_get_write_access`, so a fused-memory read of a v5 store migrates it first (amended by task 8558 review, 2026-11-12) | rows served without the two keys, no error, observed by α's fixture `fused-memory/tests/test_task_created_at.py::test_a_store_whose_columns_never_landed_is_served_without_the_keys`, not on a live store (task 8590); a migrated row the backfill has not reached serves both keys as None, observed live on any row whose `created_at` is still NULL |
 | 9 | review rounds | a task blocked twice then passed | `task_results.review_cycles=2`; `review_completed` max cycle agrees |
 | 10 | cap pause | a run whose gate recorded `total_pause_secs > 0` and finished cleanly | `runs.paused_for_cap=1`, `cap_pause_secs>0` on the row |
 | 11 | verify duration rule | the `event_store.py` comment and `docs/data-map.md` | both say verify durations live in `data.duration_ms` and the column is NULL by convention; a reader coalescing to 0 is named as the error |
@@ -366,7 +370,7 @@ previous end, never at a fixed 24 h lookback, except on a store with no row.
 | ε | Brief over the registry's roots with activity fields; `landed` over `landings()`; digest done-in-window via `to_thread`; relabel the former counts in digest and dashboard burndown | scripts/sitting/fleet_state.py + return_brief.py, orchestrator digest.py, dashboard burndown labels + tests | rows 1, 2 | 8457 |
 | ζ | Counting rules beside the stores and `docs/data-map.md`; burndown `measured_snapshots` view; OPERATIONS.md corrections; review-all header and Phase 0 refresh | docs/, shared/cost_store.py, event_store.py comment, dashboard burndown schema, OPERATIONS.md, skills/review-all | rows 11, 21; `select count(*) from measured_snapshots` on burndown.db returns the value-row count | — |
 | η | Deploy gate (OPERATOR GATE, deterministic): delete the return-brief drop-in, drop the autotrade root from two units, drained fleet sweep so β/γ reach production; amend 8253, 8391, 5353, 7858, 8457 as the G4 table says | installed units, task store amendments | the brief's next render lists the active projects; `journalctl` shows the units started on the new code | α β1 β2 γ δ ε ζ |
-| θ | Integration gate: run boundary rows 1–21 (rows 3–5 on a fixture orchestrator, the rest on the live df and reify stores) and record observed postconditions in this PRD | tests + PRD record | every live row's postcondition observed on live stores, not seeded rows (INV-13) | η |
+| θ | Integration gate: run boundary rows 1–21 (rows 3–5 on a fixture orchestrator, row 8's omit arm from α's fixture test, the rest on the live df and reify stores) and record observed postconditions in this PRD | tests + PRD record | every live row's postcondition observed on live stores, not seeded rows (INV-13) | η |
 | ι | Observation 7 days after θ (`complexity='simple'`, dated milestone): producers wrote in production (new tasks carry `created_at`; a real pause flushed the snapshot; halt events exist for a real halt; L2 closes since deploy all carry a class; the brief covered the active set each night); record appended to the PRD | PRD record | the appended record with counts and rules | θ (+7 days) |
 
 G7 walk (advisory, author mode): INV-9 one-fact-one-home (decisions 5, 12, 14); INV-11 no-silent-fail-soft (decision 1 footer and paused flag; reader `pause_disagreement`; `Measurement` envelope on `landed`); INV-13 readers-prove-their-producer (halt datum, ι); INV-8 loop-thread-occupancy-bounded (decision 2 `to_thread`); INV-10 guards-exercise-behaviour (δ's skill contract test runs the examples); INV-1 contracts-machine-checked (typed refusals in δ; `test_all_event_types_valid`). No waiver needed.
@@ -388,6 +392,8 @@ G7 walk (advisory, author mode): INV-9 one-fact-one-home (decisions 5, 12, 14); 
    `== 0` or all done rows is the reviewer-trial owner's call. **Suggested resolution:** correct the docstring
    in β, leave the predicate, note it for the eval owner.
 2. **Backfill timestamp for tasks whose first event predates runs.db history (2026-04-09).** **Suggested
-   resolution:** `first_event` is still the best lower bound; record it as such.
+   resolution:** `first_event` is an upper bound on the filing time, like the other two proxies. For a task
+   filed before runs.db history began, the earliest of the three is the tightest bound available, and the
+   value is recorded as such.
 3. **Halt-hours window.** 7 days matches the brief; the quality dashboard may want landings-windowed halts
    later. Decide in γ.

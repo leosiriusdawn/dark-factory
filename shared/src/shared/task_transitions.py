@@ -121,7 +121,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
             TaskStatus.MERGE_DEFERRED,
             TaskStatus.DONE,
         ),  # train workflow.py::TaskWorkflow._maybe_enqueue_group_merge (its _mark_member_done closure) / _attribute_train_failure, harness.py::build_train_callback_factory (mark_member_done / redrive_member)
-        (TaskStatus.BLOCKED, TaskStatus.DONE),  # train attribution workflow.py::TaskWorkflow._attribute_train_failure
+        (TaskStatus.BLOCKED, TaskStatus.DONE),  # train attribution workflow.py::TaskWorkflow._attribute_train_failure; harness.py::Harness._run_held_pure_gate_inline (DeterministicRunner pure-gate close)
         (
             TaskStatus.PENDING,
             TaskStatus.DONE,
@@ -158,23 +158,24 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
             TaskStatus.BLOCKED,
         ),  # workflow.py::TaskWorkflow._mark_blocked via _persist_blocked_row; CONVERT_TO_BLOCKED harness.py::Harness._reconcile_one_stranded; Table B park harness.py::Harness._action_teardown_and_set_status and escalation/src/escalation/server.py::release_workflow
         (TaskStatus.MERGE_DEFERRED, TaskStatus.BLOCKED),  # train failer workflow.py::TaskWorkflow._attribute_train_failure
-        (TaskStatus.DEFERRED, TaskStatus.BLOCKED),  # recon targeted.py::TargetedReconciler._sweep_block_orphan
+        (TaskStatus.DEFERRED, TaskStatus.BLOCKED),  # recon block cancel_backstop.py::CancelBackstop._block
         (
             TaskStatus.PENDING,
             TaskStatus.BLOCKED,
         ),  # born-at-L2 deterministic_runner.py::DeterministicRunner's *_and_block helpers (the pure gate's _file_milestone_gate_and_block among them); dispatch gates harness.py::Harness._block_and_escalate_external_dep / _delivered_check / _cross_repo / _substrate_flip (all before TaskWorkflow's in-progress claim); retry-cap scheduler.py::Scheduler.trigger_retry_cap_exhausted (after a REQUEUED exit re-pended the row); human block of a pending task is an out-of-band manual write with no enumerated call site
-        # cancel — recon's any-non-terminal->cancelled
-        # (targeted.py::TargetedReconciler._sweep_cancel_orphan) covers
-        # pending/blocked/deferred/merge-deferred; Table B abandon
+        # cancel — recon's any-non-terminal->cancelled (the cancel backstop's
+        # moot route, cancel_backstop.py::CancelBackstop, executed by
+        # fused-memory/src/fused_memory/middleware/cancel_children_gate.py's
+        # executor) covers pending/blocked/deferred/merge-deferred; Table B abandon
         # (harness.py::Harness._action_teardown_and_set_status) covers the
         # orchestrator path from in-progress/blocked.
         (TaskStatus.IN_PROGRESS, TaskStatus.CANCELLED),  # abandon harness.py::Harness._action_teardown_and_set_status
-        (TaskStatus.PENDING, TaskStatus.CANCELLED),  # recon targeted.py::TargetedReconciler._sweep_cancel_orphan
+        (TaskStatus.PENDING, TaskStatus.CANCELLED),  # recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor
         (
             TaskStatus.BLOCKED,
             TaskStatus.CANCELLED,
-        ),  # abandon harness.py::Harness._action_teardown_and_set_status; recon targeted.py::TargetedReconciler._sweep_cancel_orphan
-        (TaskStatus.DEFERRED, TaskStatus.CANCELLED),  # recon targeted.py::TargetedReconciler._sweep_cancel_orphan
+        ),  # abandon harness.py::Harness._action_teardown_and_set_status; recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor
+        (TaskStatus.DEFERRED, TaskStatus.CANCELLED),  # recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor
         # W9-θ: a cancel (hard task.cancel() or soft _cancel_event) can land
         # on a train member parked in merge-deferred — it awaits
         # _await_cancellable(future) inside
@@ -190,7 +191,7 @@ _UNION: frozenset[tuple[TaskStatus, TaskStatus]] = frozenset(
         (
             TaskStatus.MERGE_DEFERRED,
             TaskStatus.CANCELLED,
-        ),  # W9-θ cancel workflow.py::TaskWorkflow._finalise_cancellation; recon targeted.py::TargetedReconciler._sweep_cancel_orphan
+        ),  # W9-θ cancel workflow.py::TaskWorkflow._finalise_cancellation; recon moot cancel_backstop.py::CancelBackstop via the cancel_children_gate.py executor
         # (blocked, in-progress) has NO orchestrator status writer since task
         # 3538 (γ3): the infra resume re-pends instead
         # (harness.py::Harness._cascade_unblock_member). The pair stays because

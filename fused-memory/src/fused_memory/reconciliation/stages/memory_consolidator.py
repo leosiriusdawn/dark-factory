@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from shared.streak import KeyedStreaks
+
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ReconciliationEvent,
@@ -27,6 +29,8 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     sweep_resolved_curator_gates,
 )
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
+    DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+    escalate_lock_busy_streak,
     extract_terminal_task_ids,
     sweep_degenerate_task_nodes,
 )
@@ -49,11 +53,14 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
 )
 from fused_memory.reconciliation.overreach_flags import render_overreach_flags_section
 from fused_memory.reconciliation.preservation_specimen_guard import (
+    CANDIDATE_TASK_IDS_STAT,
+    UNRESOLVED_TASK_IDS_STAT,
     PreservationSuppressionResult,
     filter_preservation_specimen_flags,
     maybe_escalate_preservation_suppression_storm,
+    maybe_escalate_unresolved_corroboration,
 )
-from fused_memory.reconciliation.prompts import _STAGE1_PROJECT_ID_GUIDELINE
+from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.recon_pool_map import (
     STAGE1_CYCLE_SUMMARY_RECON_POOL as _STAGE1_CYCLE_SUMMARY_RECON_POOL,
@@ -61,6 +68,7 @@ from fused_memory.reconciliation.recon_pool_map import (
 from fused_memory.reconciliation.stage1_flag_chain import FlagChainContext, run_stage1_flag_chain
 from fused_memory.reconciliation.stage1_payload_format import (
     append_note,
+    format_context_fetch_failures,
     format_context_items,
     format_episodes,
     format_events,
@@ -84,11 +92,6 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
     sweep_stale_priority_override_edges,
 )
-from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
-    STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY,
-    STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
-    sweep_stale_status_snapshot_edges,
-)
 from fused_memory.reconciliation.standing_decision_constants import (
     SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
 )
@@ -102,6 +105,7 @@ from fused_memory.reconciliation.summary_pool import (
 )
 from fused_memory.reconciliation.task_filter import (
     FilteredTaskTree,
+    available_tree,
     detect_census_inconsistency,
     format_filtered_task_tree,
 )
@@ -150,17 +154,8 @@ _ORPHAN_FLAGS_EMITTED_STAT = 'orphaned_recon_escalations_flags_emitted'
 _DEGENERATE_SWEEP_STATS: _StatMap = (
     ('degenerate_task_nodes_swept', 'deleted'),
     ('degenerate_task_nodes_scanned', 'scanned'),
-)
-_STATUS_SNAPSHOT_SWEEP_STATS: _StatMap = (
-    ('stale_status_snapshot_edges_invalidated', 'invalidated'),
-    ('stale_status_snapshot_edges_scanned', 'scanned'),
-    ('stale_status_snapshot_edges_candidates', 'candidate_edges'),
-    ('stale_status_snapshot_edges_errors', 'errors'),
-    ('stale_blocked_edges_superseded', 'superseded'),
-    ('stale_blocked_edges_supersede_errors', 'supersede_errors'),
-    ('stale_blocked_edges_supersede_skipped', 'supersede_skipped'),
-    (STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY, 'enumeration_complete'),
-    (STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY, 'enumeration_incomplete_kind'),
+    ('degenerate_task_nodes_lock_busy_skipped', 'lock_busy_skipped'),
+    ('degenerate_task_nodes_refused', 'refused'),
 )
 _PRIORITY_OVERRIDE_SWEEP_STATS: _StatMap = (
     ('stale_priority_override_edges_invalidated', 'invalidated'),
@@ -286,12 +281,10 @@ class MemoryConsolidator(BaseStage):
     # None when the status map was unavailable or in remediation passes.
     status_correction_reconciliation: dict | None = None
 
-    # Count of snapshot lines stripped from the payload in the current cycle (task 1547)
-    _entity_summary_snapshot_lines_stripped: int = 0
-
     # Fetch degraded sources for the current run — reset at the top of assemble_payload
     # and _format_assembled_payload; copied to report.stats['stage1_fetch_degraded'] in run()
     # (task 1812). Empty list = genuine empty corpus; non-empty = fetch failure on that source.
+    # 'event_context' means the ContextAssembler could not fetch some event's context (task 5370).
     # Initialized per-instance in __init__ to avoid the shared-mutable-default hazard.
     _fetch_degraded_sources: list
 
@@ -307,8 +300,18 @@ class MemoryConsolidator(BaseStage):
     # Sampled just before the episode fetch; see reconciliation/episode_window.py.
     _unfinished_graphiti_write_start: datetime | None
 
-    def __init__(self, *args, **kwargs):
+    def __init__(
+        self,
+        *args,
+        degenerate_lock_busy_streaks: KeyedStreaks[str] | None = None,
+        **kwargs,
+    ):
+        """*degenerate_lock_busy_streaks* outlives the cycle: the harness owns it and injects it."""
         super().__init__(*args, **kwargs)
+        self.degenerate_lock_busy_streaks: KeyedStreaks[str] = (
+            KeyedStreaks(threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD)
+            if degenerate_lock_busy_streaks is None else degenerate_lock_busy_streaks
+        )
         # Per-instance initialisation: avoids shared-mutable-default hazard.
         # A class-level [] would be mutated in-place by any append() that ran before
         # the run-local reset in assemble_payload / _format_assembled_payload, leaking
@@ -330,9 +333,10 @@ class MemoryConsolidator(BaseStage):
 
         Phantom-citation verification already ran inside ``super().run()``, for
         every stage; repeating it here would double-count each citation stat.
-        The two guards run above the remediation early-return because a
-        remediation pass needs them too. A remediation pass re-emits a curated
-        flag list, so it skips the flag chain and every full-cycle step.
+        The two guards, and the preservation guard's disclosures, run above the
+        remediation early-return because a remediation pass needs them too. A
+        remediation pass re-emits a curated flag list, so it skips the flag
+        chain and every full-cycle step.
 
         The flag-emitting steps (curator gate, orphan sweep, unlanded check)
         run above the flag chain, so their flags earn ``stage1_flag_marker``
@@ -344,11 +348,11 @@ class MemoryConsolidator(BaseStage):
         )
         self._publish_always_present_stats(report)
         preservation_result = await self._apply_preservation_specimen_guard(report)
+        await self._escalate_preservation_disclosures(preservation_result, run_id)
         self._apply_live_workflow_citation_guard(report)
         if self.remediation_findings is not None:
             return report
 
-        await self._escalate_preservation_storm(preservation_result, run_id)
         await self._append_curator_gate_sweep_flags(report, run_id)
         await self._run_auto_consolidation(report, run_id)
         await self._append_orphaned_recon_escalation_flags(report, run_id)
@@ -371,7 +375,7 @@ class MemoryConsolidator(BaseStage):
         """Publish, at its default, every stat key a Stage 1 report always carries.
 
         Stage 1's stats blob is serialized verbatim into Stage 2's prompt
-        (``stages/task_knowledge_sync.py::_format_report``), so each key
+        (``stage_report_format.py::format_stage_report``), so each key
         published here is present on every report, remediation passes
         included; the full-cycle steps overwrite their own. Other keys stay
         absent until the step that observes them publishes them, because a
@@ -381,7 +385,6 @@ class MemoryConsolidator(BaseStage):
         ``write_cycle_summary`` also attempts.
         """
         report.stats.update({
-            'entity_summary_snapshot_lines_stripped': self._entity_summary_snapshot_lines_stripped,
             'stage1_fetch_degraded': self._fetch_degraded_sources or [],
             'stage1_assembled_budget': (
                 self.assembled_payload.budget_report()
@@ -404,6 +407,8 @@ class MemoryConsolidator(BaseStage):
             'preservation_specimen_suppressed': 0,
             'preservation_specimen_unresolved': 0,
             'preservation_specimen_citations': {},
+            CANDIDATE_TASK_IDS_STAT: [],
+            UNRESOLVED_TASK_IDS_STAT: [],
             CITATION_CONTRADICTIONS_STAT: 0,
             'gate_owned_suggested_actions_normalized': 0,
             **auto_consolidation_initial_stats(),
@@ -432,6 +437,8 @@ class MemoryConsolidator(BaseStage):
             )
             report.stats['preservation_specimen_unresolved'] = len(result.unresolved_task_ids)
             report.stats['preservation_specimen_citations'] = dict(result.citations_by_task)
+            report.stats[CANDIDATE_TASK_IDS_STAT] = list(result.candidate_task_ids)
+            report.stats[UNRESOLVED_TASK_IDS_STAT] = list(result.unresolved_task_ids)
         except Exception:
             logger.exception(
                 'preservation-specimen guard failed for project %s (best-effort — '
@@ -452,13 +459,15 @@ class MemoryConsolidator(BaseStage):
         except Exception:
             logger.exception('live-workflow citation guard failed for project %s', self.project_id)
 
-    async def _escalate_preservation_storm(
+    async def _escalate_preservation_disclosures(
         self, preservation_result: PreservationSuppressionResult | None, run_id: str,
     ) -> None:
-        """The preservation guard's per-cycle storm escape, with its unreadable-corroboration disclosure.
+        """The preservation guard's storm escape and its persistent-unresolved report.
 
-        It runs whether or not any flag survived: a storm is the cycle in which
-        the guard may have suppressed every flag.
+        They run whether or not any flag survived: a storm is the pass in which
+        the guard may have suppressed every flag. They run on remediation passes
+        too, as the guard does (tasks 4223, 5464): why is
+        ``preservation_specimen_guard``'s module docstring.
         """
         if self._escalation_queue is None or preservation_result is None:
             return
@@ -468,6 +477,14 @@ class MemoryConsolidator(BaseStage):
             run_id=run_id,
             result=preservation_result,
         )
+        await maybe_escalate_unresolved_corroboration(
+            escalation_queue=self._escalation_queue,
+            project_id=self.project_id,
+            run_id=run_id,
+            result=preservation_result,
+            journal=self.journal,
+            stage_key=self.stage_id.value,
+        )
 
     async def _append_curator_gate_sweep_flags(self, report: StageReport, run_id: str) -> None:
         """Flag open curator gates whose ruling is already in Mem0, for Stage 2 to close (task 3084).
@@ -476,9 +493,10 @@ class MemoryConsolidator(BaseStage):
         their ids resolve by construction: they come from a same-cycle Qdrant
         scroll, and the sweep emits no flag unless that scroll returned a row.
         """
-        if self.filtered_task_tree is None:
+        tree = available_tree(self.filtered_task_tree)
+        if tree is None:
             return
-        active_tasks = self.filtered_task_tree.active_tasks
+        active_tasks = tree.active_tasks
         gate_ids = extract_open_gate_task_ids(active_tasks)
         swept = set(gate_ids)
         # Titles for the flag descriptions only; selection stays with extract_open_gate_task_ids.
@@ -616,9 +634,10 @@ class MemoryConsolidator(BaseStage):
         )
 
     def _active_tasks(self) -> list[dict] | None:
-        if self.filtered_task_tree is None:
+        tree = available_tree(self.filtered_task_tree)
+        if tree is None:
             return None
-        return self.filtered_task_tree.active_tasks
+        return tree.active_tasks
 
     def _detect_census_inconsistency(
         self, report: StageReport, events: list[ReconciliationEvent], run_id: str,
@@ -628,7 +647,7 @@ class MemoryConsolidator(BaseStage):
         Skipped when the max is 0 (an empty tree or no parseable id), where every
         id would read as above it: a false-positive flood, not a truncation signal.
         """
-        tree = self.filtered_task_tree
+        tree = available_tree(self.filtered_task_tree)
         if tree is None or tree.max_task_id <= 0:
             return
         event_task_ids = [
@@ -677,6 +696,7 @@ class MemoryConsolidator(BaseStage):
                         'project_id': self.project_id,
                         'run_id': run_id,
                         'dead_count': self.graphiti_queue_health.get('dead_count'),
+                        'parked_count': self.graphiti_queue_health.get('parked_count'),
                     },
                 )
         if self.index_health is not None:
@@ -735,9 +755,10 @@ class MemoryConsolidator(BaseStage):
         Stateless: it reads the durable stamp off the active task tree, so it
         needs no Mem0 marker and no LLM finding.
         """
-        if self._escalation_queue is None or self.filtered_task_tree is None:
+        tree = available_tree(self.filtered_task_tree)
+        if self._escalation_queue is None or tree is None:
             return
-        active_tasks = self.filtered_task_tree.active_tasks
+        active_tasks = tree.active_tasks
         now = datetime.now(UTC)
         gate_stalled = extract_stalled_gate_backlog_task_ids(active_tasks, now=now)
         report.stats['stage1_gate_backlog_stalled'] = len(gate_stalled)
@@ -756,29 +777,24 @@ class MemoryConsolidator(BaseStage):
         report.stats['stage1_gate_backlog_escalated'] = len(gate_escalated)
 
     async def _run_graph_sweeps(self, report: StageReport, run_id: str) -> None:
-        """Run the three Graphiti sweeps: degenerate task nodes, stale status snapshots, stale priority overrides.
+        """Run the two Graphiti sweeps: degenerate task nodes and stale priority overrides.
 
         Each is best-effort, and a sweep that raised publishes none of its
         stats. Absent is honest there, where a False ``enumeration_complete``
         would claim a corpus was observed and found incomplete.
         """
-        terminal_ids = extract_terminal_task_ids(self.filtered_task_tree)
+        terminal_ids = extract_terminal_task_ids(available_tree(self.filtered_task_tree))
         if terminal_ids:
-            _publish_sweep_stats(report, _DEGENERATE_SWEEP_STATS, await _await_best_effort(
+            degenerate = await _await_best_effort(
                 lambda: sweep_degenerate_task_nodes(self.memory, self.project_id, terminal_ids),
                 event='reconciliation.degenerate_task_node_sweep_failed',
                 project_id=self.project_id,
                 run_id=run_id,
                 terminal_id_count=len(terminal_ids),
-            ))
-        _publish_sweep_stats(report, _STATUS_SNAPSHOT_SWEEP_STATS, await _await_best_effort(
-            lambda: sweep_stale_status_snapshot_edges(
-                self.memory, self.taskmaster, self.project_id, self.project_root, run_id=run_id,
-            ),
-            event='reconciliation.stale_status_snapshot_edge_sweep_failed',
-            project_id=self.project_id,
-            run_id=run_id,
-        ))
+            )
+            _publish_sweep_stats(report, _DEGENERATE_SWEEP_STATS, degenerate)
+            if degenerate is not None:
+                self._account_lock_busy_streak(degenerate['lock_busy_skipped'], run_id)
         _publish_sweep_stats(report, _PRIORITY_OVERRIDE_SWEEP_STATS, await _await_best_effort(
             lambda: sweep_stale_priority_override_edges(
                 self.memory, self.project_id, self.project_root, run_id=run_id,
@@ -787,6 +803,18 @@ class MemoryConsolidator(BaseStage):
             project_id=self.project_id,
             run_id=run_id,
         ))
+
+    def _account_lock_busy_streak(self, lock_busy_skipped: int, run_id: str) -> None:
+        """Advance this project's lock-busy streak on a skipping cycle, reset it on a clean one; file when it fires."""
+        if not lock_busy_skipped:
+            self.degenerate_lock_busy_streaks.success(self.project_id)
+            return
+        step = self.degenerate_lock_busy_streaks.failure(self.project_id)
+        if step.fired:
+            escalate_lock_busy_streak(
+                self._escalation_queue, self.project_id, run_id,
+                streak=step.count, skipped=lock_busy_skipped,
+            )
 
     async def _account_suppression_streaks(
         self,
@@ -952,14 +980,14 @@ class MemoryConsolidator(BaseStage):
             # WHY an instant comparison and not `str(watermark...) > str(...)`:
             # str(datetime) renders with a space separator
             # ('2026-08-20 12:00:00+00:00'), while e['created_at'] here comes
-            # from services/memory_service.py::_created_at_to_utc_iso as
+            # from services/store_records.py::created_at_to_utc_iso as
             # ISO-8601 with a 'T' separator ('2026-08-20T01:52:27+00:00'). A
             # lexical `>` between the two short-circuits at index 10 ('T'
             # 0x54 > ' ' 0x20) and degenerates to date-granularity, so any
             # episode from the watermark's own calendar day compares as
             # "newer" regardless of its actual time (task 4574). Task 2055
             # fixed retrieve_episodes' ordering and its follow-up 2079 added
-            # _created_at_to_utc_iso to normalize the producer side, but left
+            # store_records.py::created_at_to_utc_iso to normalize the producer side, but left
             # this consumer comparing strings — do not reintroduce that.
             new_episodes = self._filter_records_newer_than_watermark(
                 episodes,
@@ -970,14 +998,14 @@ class MemoryConsolidator(BaseStage):
             )
 
         # 2. Mem0 memories (recent)
-        from fused_memory.models.scope import Scope
-        scope = Scope(project_id=self.project_id)
         try:
-            all_memories = await self.memory.mem0.get_all(scope, limit=self.memory_limit)
+            all_memories = await self.memory.list_memories(
+                project_id=self.project_id, limit=self.memory_limit,
+            )
             results = all_memories.get('results') if isinstance(all_memories, dict) else None
             if not isinstance(results, list):
                 logger.warning(
-                    "mem0.get_all returned malformed/absent 'results' key; "
+                    "list_memories returned malformed/absent 'results' key; "
                     "treating as empty. got: %s",
                     repr(all_memories)[:200],
                 )
@@ -985,7 +1013,7 @@ class MemoryConsolidator(BaseStage):
             mem0_memories = results
         except Exception:
             logger.warning(
-                "mem0.get_all raised an exception; treating as empty memories.",
+                "list_memories raised an exception; treating as empty memories.",
                 exc_info=True,
             )
             mem0_memories = []
@@ -996,7 +1024,7 @@ class MemoryConsolidator(BaseStage):
             # Same str(watermark) lexical-compare defect as the episode filter
             # above (task 4574) — Mem0 created_at/updated_at values are also
             # ISO-with-'T' and, unlike episodes, are not normalized by
-            # _created_at_to_utc_iso, so they can carry non-UTC offsets too.
+            # store_records.py::created_at_to_utc_iso, so they can carry non-UTC offsets too.
             # Keep the `or` (not `if/else`) so an empty-string created_at
             # still falls through to updated_at, matching prior behavior.
             new_memories = self._filter_records_newer_than_watermark(
@@ -1044,9 +1072,8 @@ class MemoryConsolidator(BaseStage):
         overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
 
         # 8. Format
-        episodes_str, ep_n = format_episodes(new_episodes)
-        memories_str, mem_n = format_memories(new_memories)
-        self._entity_summary_snapshot_lines_stripped = ep_n + mem_n
+        episodes_str = format_episodes(new_episodes)
+        memories_str = format_memories(new_memories)
         # Episodes arrive newest-first (undatable last), so one the watermark filter
         # dropped proves nothing newer lay past the cap. mem0's get_all scrolls in
         # point-id order, which proves nothing, so its note rests on the count alone.
@@ -1079,13 +1106,12 @@ class MemoryConsolidator(BaseStage):
 {prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections()}
 ## Your Task
 Review the above data and perform memory consolidation:
-1. Within Mem0: identify duplicates, contradictions, stale entries. Merge/delete as needed.
+1. Within Mem0: identify duplicates, contradictions and stale entries. PROPOSE a duplicate cluster for consolidation (do not merge it by hand); delete or amend stale and contradicted entries.
 2. Within Graphiti: review entity consistency, superseded temporal facts.
 3. Cross-store: check for contradictions between stores. Promote solidified patterns.
 4. Flag any items that are relevant to task planning for Stage 2.
-5. When you have completed your work, produce your final structured report as your response.
 
-{_STAGE1_PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}"""
+{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}"""
 
     async def _fetch_status(self) -> dict:
         """Fetch store status, logging a WARNING and tracking degradation on failure.
@@ -1113,6 +1139,8 @@ Review the above data and perform memory consolidation:
         # assemble_payload's line-262 reset is bypassed by the early return at lines 250-251.
         # Reset here so each assembled-path call starts clean (no leak from a prior run).
         self._fetch_degraded_sources = []
+        if ap.context_fetch_failures:
+            self._fetch_degraded_sources.append('event_context')
         # This path does no freshness filtering (it formats ContextAssembler output
         # directly, not the episodes/mem0-memories filters below), so the count stays
         # 0 here — but reset it anyway so a reused instance never inherits a stale
@@ -1164,8 +1192,8 @@ Review the above data and perform memory consolidation:
         # Overreach shadow flags (design.md §6.1 O4, task 6137)
         overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
 
-        ctx_str, ctx_n = format_context_items(ap.context_items)
-        self._entity_summary_snapshot_lines_stripped = ctx_n
+        ctx_str = format_context_items(ap.context_items)
+        ctx_str = append_note(ctx_str, format_context_fetch_failures(ap.context_fetch_failures))
 
         return f"""## Reconciliation Run — Stage 1: Memory Consolidation
 ## Project: {self.project_id}
@@ -1184,13 +1212,12 @@ Review the above data and perform memory consolidation:
 {prior_s3_section}{cycle_fence_section}{task_tree_section}{task_count_census_section}{overreach_flags_section}{await self._render_required_sections()}
 ## Your Task
 Review the above data and perform memory consolidation:
-1. Within Mem0: identify duplicates, contradictions, stale entries. Merge/delete as needed.
+1. Within Mem0: identify duplicates, contradictions and stale entries. PROPOSE a duplicate cluster for consolidation (do not merge it by hand); delete or amend stale and contradicted entries.
 2. Within Graphiti: review entity consistency, superseded temporal facts.
 3. Cross-store: check for contradictions between stores. Promote solidified patterns.
 4. Flag any items that are relevant to task planning for Stage 2.
-5. When you have completed your work, produce your final structured report as your response.
 
-{_STAGE1_PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}"""
+{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}"""
 
     async def _render_required_sections(self) -> str:
         """Render every inference-bearing payload section, in registry order.
@@ -1260,12 +1287,13 @@ Review the above data and perform memory consolidation:
         the payload tight, matching _build_task_tree_section's pattern.  The
         snapshot is retained for :meth:`run`'s citation guard.  A tree with no
         active task yields a real, empty snapshot, because an absent section
-        tells this stage that no task is live; only an unset tree leaves it
-        None, and the guard inert.  Claimant heartbeats are aged at
+        tells this stage that no task is live; only an unset or unavailable
+        tree leaves it None, and the guard inert.  Claimant heartbeats are aged at
         ``filtered_task_tree_fetched_at``, the instant the tree was read, not
         at render time (task 6027).
         """
-        if self.filtered_task_tree is None:
+        tree = available_tree(self.filtered_task_tree)
+        if tree is None:
             return ''
         claims_read_at = resolve_tree_read_instant(
             self.filtered_task_tree_fetched_at,
@@ -1273,9 +1301,10 @@ Review the above data and perform memory consolidation:
             extra={'project_id': self.project_id},
         )
         self._live_workflow_snapshot = await build_live_workflow_snapshot(
-            self.filtered_task_tree.active_tasks,
+            tree.active_tasks,
             self.scope.project_root,
             claims_read_at=claims_read_at,
+            max_worktree_age_hours=self.config.live_workflow_max_worktree_age_hours,
         )
         section = self._live_workflow_snapshot.render()
         return '\n' + section if section else ''
@@ -1313,7 +1342,6 @@ Review the above data and perform memory consolidation:
 
     async def _assemble_remediation_payload(self) -> str:
         """Focused payload for remediation runs — findings only, no full data."""
-        self._entity_summary_snapshot_lines_stripped = 0
         findings = self.remediation_findings or []
         return f"""## Remediation Run — Stage 1: Targeted Memory Fixes
 ## Project: {self.project_id}
@@ -1326,9 +1354,9 @@ This is a focused remediation run. Address ONLY the specific findings listed abo
 1. For each finding: investigate the affected IDs, apply the suggested action, verify the fix.
 2. If a finding cannot be resolved, flag it for Stage 2 with an explanation.
 3. Do NOT perform general consolidation — only fix the listed findings.
-4. Report each finding's resolution status in your structured report.
+4. State each finding's resolution status, in the vocabulary of the Remediation Mode rules, in your `complete` summary.
 
-{_STAGE1_PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}
+{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}{self._build_project_root_directive()}
 """
 
 

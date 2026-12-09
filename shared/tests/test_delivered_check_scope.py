@@ -27,6 +27,8 @@ from shared.delivered_check_scope import (
     stale_scope_paths,
 )
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 _SHIM_BODY = 'import sys\n\nfrom src import new_mod as target\n\nsys.modules[__name__] = target\n'
 
 

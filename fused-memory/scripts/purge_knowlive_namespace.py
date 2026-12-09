@@ -60,10 +60,16 @@ import json
 import logging
 import sys
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fused_memory.models.scope import Scope
+from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.backends.graphiti_client import GraphitiBackend
+    from fused_memory.backends.mem0_client import Mem0Backend
+    from fused_memory.maintenance._utils import MaintenanceStores
 
 # ---------------------------------------------------------------------------
 # Module-level constants
@@ -114,16 +120,17 @@ def build_purge_report(
 # ---------------------------------------------------------------------------
 
 async def enumerate_graphiti_namespace(
-    graphiti: Any,
+    graphiti: GraphitiBackend,
     namespace: str,
     *,
     limit: int = 1000,
 ) -> list[dict]:
     """Read-only enumeration of every node in the *namespace* FalkorDB graph."""
-    graph = graphiti._graph_for(namespace)
+    graph = graphiti.graph_access.graph(namespace)
     result = await graph.ro_query(
         'MATCH (n) RETURN n.uuid, labels(n), n.name LIMIT $limit',
         {'limit': limit},
+        op='enumerate_graphiti_namespace',
     )
     rows = result.result_set or []
     if len(rows) >= limit:
@@ -139,11 +146,11 @@ async def enumerate_graphiti_namespace(
     ]
 
 
-async def purge_graphiti_namespace(graphiti: Any, namespace: str) -> dict:
+async def purge_graphiti_namespace(graphiti: GraphitiBackend, namespace: str) -> dict:
     """Best-effort ``MATCH (n) DETACH DELETE n`` against the *namespace* graph."""
-    graph = graphiti._graph_for(namespace)
+    graph = graphiti.graph_access.graph(namespace)
     try:
-        await graph.query('MATCH (n) DETACH DELETE n')
+        await graph.query('MATCH (n) DETACH DELETE n', op='purge_graphiti_namespace')
     except Exception as e:
         logger.warning(
             "purge_knowlive_namespace: failed to purge graph '%s': %s",
@@ -158,7 +165,7 @@ async def purge_graphiti_namespace(graphiti: Any, namespace: str) -> dict:
 # ---------------------------------------------------------------------------
 
 async def enumerate_mem0_namespace(
-    memory_service: Any,
+    mem0: Mem0Backend,
     namespace: str,
     *,
     limit: int = 1000,
@@ -171,8 +178,8 @@ async def enumerate_mem0_namespace(
     ``get_memories_by_metadata``) reject an empty ``filters`` dict.
     """
     scope = Scope(project_id=namespace)
-    count = await memory_service.mem0.count(scope)
-    raw = await memory_service.mem0.get_all(scope, limit=limit)
+    count = await mem0.count(scope)
+    raw = await mem0.get_all(scope, limit=limit)
     results = raw.get('results') if isinstance(raw, dict) else None
     if not isinstance(results, list):
         logger.warning(
@@ -275,11 +282,17 @@ async def retire_stale_flags(
 
 async def run(
     args: Any,
-    memory_service: Any,
+    stores: MaintenanceStores,
     *,
     invalidation_time: datetime,
 ) -> dict:
-    """Enumerate the legacy namespace and, with ``args.apply``, purge + retire flags."""
+    """Enumerate the legacy namespace and, with ``args.apply``, purge + retire flags.
+
+    Enumeration reads ``stores.graphiti`` / ``stores.mem0``; the Mem0 deletes
+    and flag retirements go through ``stores.service``, built over those same
+    backends. The raw graph purge, which has no service counterpart, is
+    journaled to ``stores.write_journal``.
+    """
     namespace: str = getattr(args, 'namespace', None) or LEGACY_NAMESPACE
     limit: int = getattr(args, 'limit', 1000)
     flag_uuids: tuple[str, ...] | list[str] = (
@@ -329,10 +342,10 @@ async def run(
         )
 
     graphiti_rows = await enumerate_graphiti_namespace(
-        memory_service.graphiti, namespace, limit=limit,
+        stores.graphiti, namespace, limit=limit,
     )
     mem0_members, mem0_count = await enumerate_mem0_namespace(
-        memory_service, namespace, limit=limit,
+        stores.mem0, namespace, limit=limit,
     )
 
     report = build_purge_report(
@@ -354,10 +367,18 @@ async def run(
         return report
 
     # --- Mutate: purge both stores, then retire the stale-flag edges. ---
-    graphiti_purge_result = await purge_graphiti_namespace(memory_service.graphiti, namespace)
-    mem0_purge_result = await purge_mem0_namespace(memory_service, namespace, mem0_members)
+    async with journaled_op(
+        stores.write_journal, 'purge_knowlive_namespace_graph_purge', {'namespace': namespace},
+        source='maintenance', project_id=namespace,
+    ) as op:
+        graphiti_purge_result = await purge_graphiti_namespace(stores.graphiti, namespace)
+        if graphiti_purge_result['ok']:
+            op.result_summary = graphiti_purge_result
+        else:
+            op.fail(graphiti_purge_result['error'])
+    mem0_purge_result = await purge_mem0_namespace(stores.service, namespace, mem0_members)
     flags_result = await retire_stale_flags(
-        memory_service, flag_uuids, host_project, invalidation_time=invalidation_time,
+        stores.service, flag_uuids, host_project, invalidation_time=invalidation_time,
     )
 
     report['graphiti']['purge'] = graphiti_purge_result
@@ -368,9 +389,9 @@ async def run(
 
     # --- After-counts: re-query rather than trust the optimistic deletes. ---
     after_graphiti_rows = await enumerate_graphiti_namespace(
-        memory_service.graphiti, namespace, limit=limit,
+        stores.graphiti, namespace, limit=limit,
     )
-    after_mem0_count = await memory_service.mem0.count(Scope(project_id=namespace))
+    after_mem0_count = await stores.mem0.count(Scope(project_id=namespace))
     report['after'] = {
         'graphiti_count': len(after_graphiti_rows),
         'mem0_count': after_mem0_count,
@@ -384,7 +405,7 @@ async def run(
 # ---------------------------------------------------------------------------
 
 def main() -> int:
-    """Parse CLI args, build a live MemoryService, and run the purge."""
+    """Parse CLI args, open the live stores, and run the purge."""
     logging.basicConfig(
         level=logging.INFO,
         format='%(asctime)s %(name)s %(levelname)s %(message)s',
@@ -423,21 +444,16 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.config:
-        import os  # noqa: PLC0415
+        import os
         os.environ['CONFIG_PATH'] = str(args.config)
 
     async def _run_live() -> dict:
-        from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
-        from fused_memory.services.memory_service import MemoryService  # noqa: PLC0415
+        from fused_memory.config.schema import FusedMemoryConfig
+        from fused_memory.maintenance._utils import maintenance_stores
 
         config = FusedMemoryConfig()
-        memory = MemoryService(config)
-        try:
-            await memory.initialize()
-            return await run(args, memory, invalidation_time=datetime.now(UTC))
-        finally:
-            if hasattr(memory, 'close'):
-                await memory.close()
+        async with maintenance_stores(config=config) as stores:
+            return await run(args, stores, invalidation_time=datetime.now(UTC))
 
     report = asyncio.run(_run_live())
     print(json.dumps(report, indent=2, default=str))

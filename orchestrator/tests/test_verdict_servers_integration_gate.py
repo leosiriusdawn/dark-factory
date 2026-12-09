@@ -4,25 +4,22 @@ TERMINAL integration gate for the mcp-verdict-servers PRD
 (``plans/mcp-verdict-servers-prd.md`` §Boundary-test sketch). All five
 dependencies are landed on main: the verdict-tools server +
 ``TaskArtifacts.write_verdict``/``read_verdict``/``clear_verdict`` (α), the
-orchestrator's ``_inject_verdict_tools_mcp`` wiring (β), and the four role
-migrations — merger (γ), reviewer (δ), triage (ε), judge (ζ→η). So θ adds NO
+orchestrator's ``_inject_verdict_tools_mcp`` wiring (β), and the role
+migrations — merger (γ), reviewer (δ), judge (ζ→η). So θ adds NO
 production code: every test here is a GREEN-on-write regression/integration
 guard over already-landed behavior, not RED→GREEN feature TDD.
 
 SEAM — the reason this module exists as more than a copy of the per-role
 tests: production ``TaskWorkflow._invoke`` (workflow.py) calls
-``invoke_with_cap_retry(invoke_fn=invoke_agent)``, and the steward's triage
-path (``TaskSteward._pre_triage_suggestions``, steward.py) calls the same
-with its own module-level ``invoke_agent``. The per-role tests
+``invoke_with_cap_retry(invoke_fn=invoke_agent)``. The per-role tests
 (``test_merger_disposition_verdict.py`` / ``test_reviewer_verdict_routing.py``
 / ``test_judge_completion_verdict.py``) mock ``TaskWorkflow._invoke`` WHOLESALE,
 so they never exercise ``_inject_verdict_tools_mcp``, route resolution, or the
 real clear→spawn→read sequencing. θ instead injects one level deeper —
-``monkeypatch.setattr('orchestrator.workflow.invoke_agent', fake)`` (and
-``'orchestrator.steward.invoke_agent'`` for triage) — the established pattern
-from ``test_workflow_e2e.py`` / ``test_config_reload_integration_gate.py`` — so
-the REAL ``_invoke`` / ``_pre_triage_suggestions`` runs and only the agent
-subprocess is faked. The θ-local fakes emit their verdict by writing
+``monkeypatch.setattr('orchestrator.workflow.invoke_agent', fake)`` — the
+established pattern from ``test_workflow_e2e.py`` /
+``test_config_reload_integration_gate.py`` — so the REAL ``_invoke`` runs and
+only the agent subprocess is faked. The θ-local fakes emit their verdict by writing
 ``verdicts/<role>.json`` via ``verdict_tools._envelope``/``_submit_*``, exactly
 as the real MCP tool server would.
 
@@ -44,11 +41,11 @@ Two scope corrections from premise verification (see plan.json
    canonical, full-coverage guard.
 
 Scenario → test class map:
-    1-3   TestMergerBoundary                    (plan step S1)
+    1-3   TestMergerBoundary                    (plan step S1; plus the task-5107
+                                                 fail-safe reporting cases)
     4-5   TestReviewerBoundary                  (plan step S2)
     6,7,9 TestJudgeBoundary                     (plan step S3)
     8     TestJudgeStructuredOutputIgnoredPostEta (plan step S4, reframed)
-    10-11 TestTriageBoundary                    (plan step S5)
     12-13 TestFreshnessGuards                   (plan step S6, I-FRESH)
     14    TestSharedMachineryIntact             (plan step S7, I-SHARED-INTACT)
 """
@@ -59,7 +56,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _workflow_helpers import (
@@ -68,29 +65,30 @@ from _workflow_helpers import (
     _init_repo,
     agent_side_artifacts,
 )
-from escalation.models import Escalation
 from shared.cli_invoke import (
     _SCHEMA_OUTPUT_TOOL,
+    AgentFailureKind,
     AgentResult,
-    _SubprocessResult,
+    SubprocessResult,
     invoke_claude_agent,
 )
 
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, SandboxConfig
 from orchestrator.git_ops import GitOps
-from orchestrator.mcp.verdict_tools import _envelope, _submit_review_verdict, _submit_triage
+from orchestrator.mcp.verdict_tools import _envelope, _submit_review_verdict
+from orchestrator.merger_failure import CHECK_MERGE_STATUS_BEFORE_RETRY
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.steward import TaskSteward
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Fixtures — file-local, mirroring test_workflow_e2e.py::git_repo, ::config,
-# ::git_ops and ::task_assignment. The WORKFLOW half needs a REAL
+# ::git_ops and ::task_assignment. The workflow needs a REAL
 # OrchestratorConfig (not _workflow_helpers._make's MagicMock): the real
-# _invoke calls resolve_route(route_inputs, self.config). The steward half
-# uses conftest.py::make_steward.
+# _invoke calls resolve_route(route_inputs, self.config).
 # ---------------------------------------------------------------------------
 
 
@@ -117,6 +115,10 @@ def config(git_repo: Path) -> OrchestratorConfig:
             remote='origin',
             worktree_dir='.worktrees',
         ),
+        # The reviewer and judge drive real _invoke over a fake worktree with
+        # no linked-worktree gitdir file; these tests exercise the verdict
+        # servers, not sandboxing, so keep the sandbox off for hermeticity.
+        sandbox=SandboxConfig(enabled=False),
     )
 
 
@@ -191,6 +193,17 @@ def _setup_merger_workflow(
     return workflow
 
 
+def _bind_merger_outcome_doubles(
+    workflow: TaskWorkflow, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[AsyncMock, AsyncMock]:
+    """Swap in outcome doubles the caller holds, so assertions need no private read."""
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    submit = AsyncMock(return_value=WorkflowOutcome.DONE)
+    monkeypatch.setattr(workflow, '_mark_blocked', mark_blocked)
+    monkeypatch.setattr(workflow, '_submit_to_merge_queue', submit)
+    return mark_blocked, submit
+
+
 def _setup_reviewer_workflow(
     config: OrchestratorConfig, git_ops: GitOps, task_assignment: TaskAssignment, tmp_path: Path,
 ) -> TaskWorkflow:
@@ -222,7 +235,7 @@ def _setup_judge_workflow(
 # ---------------------------------------------------------------------------
 # θ-local fake-runner factories — build an invoke_agent-shaped double that
 # optionally writes a verdict artifact exactly as the real verdict-tools MCP
-# server would (via _envelope / _submit_review_verdict / _submit_triage),
+# server would (via _envelope / _submit_review_verdict),
 # then returns a configurable AgentResult. Kept θ-local (not folded into
 # _workflow_helpers.AgentStub) for precise per-scenario control — see plan.json
 # design_decisions "θ-local fake-runner closures".
@@ -237,7 +250,7 @@ def _setup_judge_workflow(
 
 def _fake_invoke_writes_merger_verdict(
     *, blocked: bool | None, reason: str = '', output: str = '', success: bool = True,
-    session_id: str = 'sid',
+    session_id: str = 'sid', subtype: str = '', turns: int = 0, cost_usd: float = 0.0,
 ) -> Callable[..., Any]:
     """``blocked=None`` writes NO verdict at all (agent never called
     ``submit_merge_disposition``) — the absent/fail-safe scenario.
@@ -248,7 +261,9 @@ def _fake_invoke_writes_merger_verdict(
             agent_side_artifacts(cwd).write_verdict(
                 'merger', _envelope('merger', session_id, {'blocked': blocked, 'reason': reason}),
             )
-        return AgentResult(success=success, output=output)
+        return AgentResult(
+            success=success, output=output, subtype=subtype, turns=turns, cost_usd=cost_usd,
+        )
 
     return _fake
 
@@ -295,54 +310,6 @@ def _fake_invoke_writes_judge_verdict(
         return AgentResult(success=success, output=output, structured_output=structured_output)
 
     return _fake
-
-
-def _fake_invoke_writes_triage_verdict(
-    *, worktree: Path, write: bool = True, accepted: list | None = None,
-    skipped: list | None = None, proposed_task_groups: list | None = None,
-    success: bool = True, output: str = '', session_id: str = 'sid',
-) -> Callable[..., Any]:
-    """Closes over *worktree* explicitly: the fake must write to the roots
-    ``_pre_triage_suggestions`` derives from ``self.worktree`` and reads back
-    from (``TaskArtifacts.for_task``), whatever cwd the invocation carries.
-    """
-
-    async def _fake(**kwargs: Any) -> AgentResult:
-        if write:
-            _submit_triage(
-                agent_side_artifacts(worktree), 'triage', session_id,
-                accepted or [], skipped or [], proposed_task_groups or [],
-            )
-        return AgentResult(success=success, output=output)
-
-    return _fake
-
-
-def _make_triage_escalation(
-    suggestions: list[dict], *, escalation_id: str = 'esc-42-1',
-) -> Escalation:
-    return Escalation(
-        id=escalation_id,
-        task_id='42',
-        agent_role='orchestrator',
-        severity='blocking',
-        category='review_suggestions',
-        summary=f'{len(suggestions)} suggestions pending triage',
-        detail=json.dumps(suggestions),
-    )
-
-
-@pytest.fixture
-def triage_steward(make_steward) -> TaskSteward:
-    """conftest's ``make_steward`` steward, its .task-meta roots pre-initialised
-    as ``TaskWorkflow._setup`` does in production, so
-    ``_pre_triage_suggestions``'s "artifact root missing" branch never fires.
-    """
-    steward = make_steward()
-    TaskArtifacts.for_task(steward.worktree, steward.task_id).init(
-        steward.task_id, steward.task['title'], steward.task['description'],
-    )
-    return steward
 
 
 # ---------------------------------------------------------------------------
@@ -457,6 +424,74 @@ class TestMergerBoundary:
         args, _kwargs = workflow._mark_blocked.await_args  # type: ignore[attr-defined]
         assert 'Merger invocation failed' in args[0]
         workflow._submit_to_merge_queue.assert_not_awaited()  # type: ignore[attr-defined]
+        assert outcome == WorkflowOutcome.BLOCKED
+
+    async def test_empty_output_invocation_failure_reports_kind_and_evidence(
+        self, config, git_ops, task_assignment, tmp_path, monkeypatch,
+    ):
+        """An empty-output merger failure blocks with a reason naming the
+        failure kind and subtype (no bare ``'Merger invocation failed: '``),
+        the classifier's diagnostics in the detail, structured evidence, and
+        a check-merge-status-first suggested action (task 5107). The block
+        itself is unchanged: I-FAIL-SAFE, merge_phase kept, no resubmit.
+        """
+        workflow = _setup_merger_workflow(config, git_ops, task_assignment, tmp_path)
+        mark_blocked, submit = _bind_merger_outcome_doubles(workflow, monkeypatch)
+        monkeypatch.setattr(
+            'orchestrator.workflow.invoke_agent',
+            _fake_invoke_writes_merger_verdict(
+                blocked=None, success=False, output='',
+                subtype='error_empty_output', turns=7, cost_usd=1.25,
+            ),
+        )
+
+        outcome = await workflow._resolve_and_resubmit(
+            'task/42', 'conflict in lib.py', merge_phase=True,
+        )
+
+        mark_blocked.assert_awaited_once()
+        assert mark_blocked.await_args is not None
+        args, kwargs = mark_blocked.await_args
+        assert 'Merger invocation failed' in args[0]
+        assert f'kind={AgentFailureKind.EMPTY_OUTPUT.value}' in args[0]
+        assert 'error_empty_output' in args[0]
+        assert not args[0].rstrip().endswith(':')
+        assert 'turns=7' in kwargs['detail']
+        assert kwargs['evidence']
+        observations = '\n'.join(entry['observation'] for entry in kwargs['evidence'])
+        assert 'error_empty_output' in observations
+        assert 'turns=7' in observations
+        assert kwargs['suggested_action'] == CHECK_MERGE_STATUS_BEFORE_RETRY
+        assert kwargs['merge_phase'] is True
+        submit.assert_not_awaited()
+        assert outcome == WorkflowOutcome.BLOCKED
+
+    async def test_no_disposition_with_empty_output_has_no_dangling_colon(
+        self, config, git_ops, task_assignment, tmp_path, monkeypatch,
+    ):
+        """A merger that succeeded with no output and no disposition blocks
+        with a reason that says so, never ``'...disposition: '`` with
+        nothing after it, and still attaches evidence (task 5107).
+        """
+        workflow = _setup_merger_workflow(config, git_ops, task_assignment, tmp_path)
+        mark_blocked, submit = _bind_merger_outcome_doubles(workflow, monkeypatch)
+        monkeypatch.setattr(
+            'orchestrator.workflow.invoke_agent',
+            _fake_invoke_writes_merger_verdict(blocked=None, success=True, output=''),
+        )
+
+        outcome = await workflow._resolve_and_resubmit(
+            'task/42', 'conflict in lib.py', merge_phase=True,
+        )
+
+        mark_blocked.assert_awaited_once()
+        assert mark_blocked.await_args is not None
+        args, kwargs = mark_blocked.await_args
+        assert args[0].startswith('Merger emitted no/invalid disposition')
+        assert 'Merger invocation failed' not in args[0]
+        assert not args[0].rstrip().endswith(':')
+        assert kwargs['evidence']
+        submit.assert_not_awaited()
         assert outcome == WorkflowOutcome.BLOCKED
 
 
@@ -720,95 +755,6 @@ class TestJudgeStructuredOutputIgnoredPostEta:
 
 
 # ---------------------------------------------------------------------------
-# S5 — Triage boundary (scenarios 10-11)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestTriageBoundary:
-    """Scenarios 10-11: ``TaskSteward._pre_triage_suggestions`` driven through
-    its REAL invoke seam — monkeypatch ``orchestrator.steward.invoke_agent``
-    (NOT ``workflow.invoke_agent``; the steward binds its own module-level
-    ``invoke_agent`` symbol, steward.py:33/790-793).
-    """
-
-    _SUGGESTIONS = [
-        {
-            'description': 'suggestion 0', 'location': 'file_0.py',
-            'reviewer': 'bot', 'category': 'style',
-        },
-        {
-            'description': 'suggestion 1', 'location': 'file_1.py',
-            'reviewer': 'bot', 'category': 'style',
-        },
-    ]
-
-    async def test_written_verdict_produces_modified_pretriaged_escalation(
-        self, triage_steward, monkeypatch,
-    ):
-        """(10) fake writes verdicts/triage.json via submit_triage =>
-        _pre_triage_suggestions returns a MODIFIED escalation whose detail
-        carries the pre-triaged markdown (accepted/skipped counts, proposed
-        task groups) — extract_triage_verdict consumed the real artifact.
-        """
-        escalation = _make_triage_escalation(self._SUGGESTIONS)
-        monkeypatch.setattr(
-            'orchestrator.steward.invoke_agent',
-            _fake_invoke_writes_triage_verdict(
-                worktree=triage_steward.worktree,
-                accepted=[{
-                    'index': 0, 'suggestion': 'Add test for X', 'reason': 'missing coverage',
-                    'files': ['orchestrator/foo.py'], 'proposed_task_title': 'Add coverage for X',
-                }],
-                skipped=[{
-                    'index': 1, 'suggestion': 'Rename Y', 'reason': 'not worth it',
-                }],
-                proposed_task_groups=[{
-                    'title': 'Add coverage for X', 'description': 'Add missing test coverage',
-                    'accepted_indices': [0],
-                }],
-            ),
-        )
-
-        result = await triage_steward._pre_triage_suggestions(escalation)
-
-        assert result is not escalation
-        assert '## Pre-Triaged Results' in result.detail
-        assert 'Add coverage for X' in result.detail
-        assert '1 accepted, 1 skipped' in result.summary
-
-    async def test_absent_verdict_falls_back_to_original_escalation(
-        self, triage_steward, monkeypatch,
-    ):
-        """(11) fake writes NO verdict (cleared slot) => read_verdict absent
-        => returns the ORIGINAL escalation unchanged (inline-triage
-        fallback). A stale verdict pre-seeded as if left over from a prior
-        _pre_triage_suggestions invocation on this same worktree must be
-        cleared before this spawn (I-FRESH) — proven here because it does
-        NOT leak through as a modified escalation.
-        """
-        escalation = _make_triage_escalation(self._SUGGESTIONS)
-        agent_side_artifacts(triage_steward.worktree).write_verdict(
-            'triage',
-            _envelope('triage', 'stale-sid', {
-                'accepted': [{
-                    'index': 0, 'suggestion': 'stale', 'reason': 'stale',
-                    'files': [], 'proposed_task_title': 'stale',
-                }],
-                'skipped': [], 'proposed_task_groups': [],
-            }),
-        )
-        monkeypatch.setattr(
-            'orchestrator.steward.invoke_agent',
-            _fake_invoke_writes_triage_verdict(worktree=triage_steward.worktree, write=False),
-        )
-
-        result = await triage_steward._pre_triage_suggestions(escalation)
-
-        assert result is escalation
-
-
-# ---------------------------------------------------------------------------
 # S6 — Freshness / staleness (scenarios 12-13, I-FRESH)
 # ---------------------------------------------------------------------------
 
@@ -903,7 +849,7 @@ class TestSharedMachineryIntact:
         """
         captured: list[list[str]] = []
 
-        async def fake_run_subprocess(cmd: list[str], *args: Any, **kwargs: Any) -> _SubprocessResult:
+        async def fake_runner(cmd: list[str], *args: Any, **kwargs: Any) -> SubprocessResult:
             captured.append(list(cmd))
             stdout = json.dumps({
                 'result': 'ok', 'is_error': False, 'subtype': 'success',
@@ -911,7 +857,7 @@ class TestSharedMachineryIntact:
                 'session_id': 'test-session',
                 'structured_output': {'summary': 'ok', 'findings': ['a', 'b']},
             })
-            return _SubprocessResult(
+            return SubprocessResult(
                 stdout=stdout, stderr='', returncode=0, duration_ms=100, timed_out=False,
             )
 
@@ -924,14 +870,14 @@ class TestSharedMachineryIntact:
             'required': ['summary', 'findings'],
         }
 
-        with patch('shared.cli_invoke._run_subprocess', side_effect=fake_run_subprocess):
-            result = await invoke_claude_agent(
-                prompt='hello', system_prompt='sys prompt', cwd=tmp_path,
-                model='opus', max_turns=20, max_budget_usd=3.0,
-                allowed_tools=['Read'], disallowed_tools=['*'],
-                mcp_config=None, output_schema=schema,
-                permission_mode='bypassPermissions',
-            )
+        result = await invoke_claude_agent(
+            prompt='hello', system_prompt='sys prompt', cwd=tmp_path,
+            model='opus', max_turns=20, max_budget_usd=3.0,
+            allowed_tools=['Read'], disallowed_tools=['*'],
+            mcp_config=None, output_schema=schema,
+            permission_mode='bypassPermissions',
+            runner=fake_runner,
+        )
 
         assert len(captured) == 1, f'expected exactly one subprocess invocation; got {captured!r}'
         argv = captured[0]

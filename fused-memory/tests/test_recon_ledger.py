@@ -3,16 +3,16 @@ markers/suppressions/cycle-summaries (task 2219, PRD
 plans/recon-reliability-prd.md §8.1, stream W5 foundations phase).
 
 FOUNDATIONS-FIRST: this test module covers only the store itself (schema,
-upsert/get_by_identity, list_suppressions, is_suppressed, gc, mark_addressed)
+upsert/get_by_identity, list_suppressions, gc, mark_addressed)
 plus the server/main.py build-helper wiring test (step-19). Consumers ι/κ/λ
 switch reads to the ledger under a later write-both/read-new cutover.
 
 Task 2227 (consumer ι) step-01 adds the MemoryService.recon_ledger
-construction-contract test: a fresh service has no ledger until
-set_recon_ledger() wires one on, mirroring set_write_journal(). The actual
-server/main.py call site (wiring the built store onto memory_service inside
+construction-contract test: a service built without recon_ledger= has no
+ledger. The actual
+server/main.py call site (wiring the built store into memory_service inside
 the recon_ledger_enabled branch, before the same local is passed to
-_collect_checkpoint_targets) is a one-line addition verified by code review,
+collect_checkpoint_targets) is a one-line addition verified by code review,
 not by a source-inspection meta-test — see commit da8e5a4c96 (TDD-architect
 rule 5: grep-source meta-tests break on benign refactors with no real
 regression) for why this repo removed that pattern previously.
@@ -28,16 +28,16 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
-from fused_memory.reconciliation.mem0_tombstone import (
-    RECORD_KIND_MEM0_TOMBSTONE,
-    record_mem0_deletion_tombstone,
-    record_mem0_deletion_tombstones,
-)
-from fused_memory.reconciliation.recon_ledger import (
+from fused_memory.recon_state.recon_ledger import (
     MARKER_KINDS,
     ReconLedgerRecord,
     ReconLedgerStore,
     SuppressionStreakRow,
+)
+from fused_memory.reconciliation.mem0_tombstone import (
+    RECORD_KIND_MEM0_TOMBSTONE,
+    record_mem0_deletion_tombstone,
+    record_mem0_deletion_tombstones,
 )
 from fused_memory.reconciliation.standing_decision_constants import (
     EXPIRY_REASON_TTL,
@@ -50,7 +50,6 @@ from fused_memory.reconciliation.standing_decision_constants import (
     STREAK_WINDOW_PAYLOAD_KEY,
 )
 from fused_memory.server import main as server_main
-from fused_memory.services.memory_service import MemoryService
 
 EXPECTED_COLUMNS = {
     'project_id',
@@ -343,36 +342,6 @@ async def test_list_suppressions_returns_only_active_suppressions_for_project(st
 
 
 @pytest.mark.asyncio
-async def test_is_suppressed_exact_and_blanket_union(store):
-    """is_suppressed treats flag_type='' as a blanket suppression covering every flag_type."""
-    exact = ReconLedgerRecord(
-        project_id='proj-p',
-        record_kind='stage1_flag_suppression',
-        payload_json='{}',
-        state='active',
-        created_at='2026-07-01T00:00:00+00:00',
-        task_id='T1',
-        flag_type='F1',
-    )
-    blanket = ReconLedgerRecord(
-        project_id='proj-p',
-        record_kind='stage1_flag_suppression',
-        payload_json='{}',
-        state='active',
-        created_at='2026-07-01T00:00:00+00:00',
-        task_id='T2',
-        flag_type='',
-    )
-    await store.upsert(exact)
-    await store.upsert(blanket)
-
-    assert await store.is_suppressed('proj-p', 'T1', 'F1') is True
-    assert await store.is_suppressed('proj-p', 'T2', 'anything') is True
-    assert await store.is_suppressed('proj-p', 'T1', 'F2') is False
-    assert await store.is_suppressed('other', 'T1', 'F1') is False
-
-
-@pytest.mark.asyncio
 async def test_gc_deletes_expired_and_terminal_referenced_rows(store):
     """gc() deletes (a) expired rows and (b) marker-kind rows whose task_id is
     terminal; it keeps (c) live rows, (d) never-expire rows, and rows in other
@@ -645,7 +614,7 @@ async def test_checkpoint_returns_three_int_tuple(store):
     """checkpoint() runs PRAGMA wal_checkpoint(TRUNCATE) directly and returns
     a (busy, log, checkpointed) tuple of three ints — locks the return
     contract independently of its indirect coverage via
-    _collect_checkpoint_targets membership."""
+    collect_checkpoint_targets membership."""
     result = await store.checkpoint()
 
     assert isinstance(result, tuple)
@@ -734,23 +703,11 @@ async def test_build_recon_ledger_store_initializes_schema(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_memory_service_recon_ledger_defaults_to_none(mock_config):
-    """A fresh MemoryService has no ledger wired until set_recon_ledger()
-    attaches one — mirrors the _write_journal/set_write_journal default."""
-    svc = MemoryService(mock_config)
+def test_memory_service_recon_ledger_defaults_to_none(mock_config, build_memory_service):
+    """A MemoryService built without recon_ledger= has no ledger wired."""
+    svc = build_memory_service(mock_config)
 
     assert svc.recon_ledger is None
-
-
-def test_memory_service_set_recon_ledger_wires_store(mock_config, tmp_path):
-    """set_recon_ledger(store) attaches the given store as .recon_ledger,
-    mirroring set_write_journal(journal) -> ._write_journal."""
-    svc = MemoryService(mock_config)
-    store = ReconLedgerStore(tmp_path / 'reconciliation.db')
-
-    svc.set_recon_ledger(store)
-
-    assert svc.recon_ledger is store
 
 
 # ---------------------------------------------------------------------------
@@ -1273,7 +1230,7 @@ async def test_suppression_streak_rows_are_per_entity_and_per_grounds(store, mon
     """Two entities each get their own row, and so do two grounds for one
     entity. GROUNDS_ENUM has one member today, so the second grounds value is
     admitted by widening the enum the store validates against."""
-    from fused_memory.reconciliation import recon_ledger as recon_ledger_module
+    from fused_memory.recon_state import recon_ledger as recon_ledger_module
 
     monkeypatch.setattr(
         recon_ledger_module,
@@ -1954,7 +1911,9 @@ async def test_no_ledger_wired_writes_no_batch_and_does_not_raise():
 
 
 @pytest.mark.asyncio
-async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_config):
+async def test_tombstone_round_trips_from_writer_to_memory_service(
+    build_memory_service, store, mock_config,
+):
     """The auditor-facing payload, end to end, with NO mock in the middle.
 
     Every other tombstone test mocks one side of a seam: the writer's payload
@@ -1966,8 +1925,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     REAL ReconLedgerStore and reads it back through a REAL MemoryService, and
     pins the key set EXACTLY (not a subset) so a lost or renamed field fails.
     """
-    service = MemoryService(mock_config)
-    service.set_recon_ledger(store)
+    service = build_memory_service(mock_config, recon_ledger=store)
 
     await record_mem0_deletion_tombstone(
         service,
@@ -1985,6 +1943,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
         victim_created_at='2026-07-01T00:00:00+00:00',
         deleter='stage1_cycle_summary_trim',
         deleting_run_id='run-deleter',
+        deleting_agent_id='claude-interactive',
         now=datetime(2026, 7, 20, tzinfo=UTC),
     )
 
@@ -1996,6 +1955,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     assert set(tombstone) == {
         'deleter',
         'deleting_run_id',
+        'deleting_agent_id',
         'deleted_at',
         'absorbed_by',
         'kind',
@@ -2009,6 +1969,7 @@ async def test_tombstone_round_trips_from_writer_to_memory_service(store, mock_c
     }
     assert tombstone['deleter'] == 'stage1_cycle_summary_trim'
     assert tombstone['deleting_run_id'] == 'run-deleter'
+    assert tombstone['deleting_agent_id'] == 'claude-interactive'
     assert tombstone['deleted_at'] == '2026-07-20T00:00:00+00:00'
     # A TRIM sweep absorbs nothing into anything, so the reverse pointer is
     # present and None (task 3133). Present, because only presence tells an

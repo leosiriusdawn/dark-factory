@@ -10,7 +10,7 @@ import logging
 import os
 import re
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +22,7 @@ from escalation import archive
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
+    RepeatScope,
     append_amendment_capped,
     elide,
     has_framing,
@@ -50,6 +51,7 @@ from escalation.declared_pins import normalise_declarers
 from escalation.models import (
     PERSIST_CHECK_ABSENT,
     PERSIST_CHECK_UNREADABLE,
+    RESOLUTION_CLASS_REQUIRED_CODE,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
@@ -58,6 +60,7 @@ from escalation.models import (
     max_severity,
     note_to_file_class_conflict,
     recut_action_conflict,
+    resolution_class_missing,
 )
 
 logger = logging.getLogger(__name__)
@@ -330,12 +333,12 @@ class ClaimResult(Generic[R]):
 class ResolveOutcome(TypedDict):
     """What ONE :meth:`EscalationQueue.resolve` call actually DID (task 4495).
 
-    An OUT-PARAM for exactly the reasons ``AmendmentOutcome`` above is one: the
-    ``Escalation`` is ``resolve()``'s primary return value and every existing
-    call site reads it directly, so widening the return into a tuple would churn
-    all of them — the member cascade, ``dismiss_all_pending``, the steward, the
-    five workflow auto-dismiss backstops — for a fact only ``server.resolve_issue``
-    wants.
+    An OUT-PARAM for exactly the reasons ``AmendmentOutcome`` above is one: only
+    ``server.resolve_issue`` and ``dismiss_all_pending`` want this fact, while the
+    ``Escalation`` is ``resolve()``'s primary return value and every other call
+    site reads it directly — the member cascade, the steward, the five workflow
+    auto-dismiss backstops — so widening the return into a tuple would churn all
+    of them.
 
     WHY IT EXISTS: ``resolve()``'s already-terminal branch is a no-op, so a caller
     whose text did NOT apply gets back a perfectly healthy-looking ``Escalation``
@@ -373,18 +376,37 @@ def blank_resolve_outcome() -> ResolveOutcome:
     }
 
 
+class ResolutionClassRequired(ValueError):
+    """A close of a record whose level requires a resolution_class stated none.
+
+    Raised before anything is written; :attr:`code` is the wire code
+    ``escalation/src/escalation/server.py::resolve_issue`` answers with, and the
+    message names the record, its level and the resolver.
+    """
+
+    code = RESOLUTION_CLASS_REQUIRED_CODE
+
+    def __init__(self, reason: str, *, resolved_by: str | None) -> None:
+        super().__init__(f'{reason} (resolved_by={resolved_by!r})')
+
+
 def _stamped_resolution_class(
     escalation: Escalation, resolution_class: str | None, resolved_by: str | None,
 ) -> str | None:
     """The class a terminal write stamps: *resolution_class*, else the resolver default.
 
-    ``ValueError`` with ``models.note_to_file_class_conflict``'s message when
-    *escalation* cannot carry that class.
+    ``ResolutionClassRequired`` when *escalation*'s level requires a class and
+    neither supplies one (``models.resolution_class_missing``); ``ValueError``
+    with ``models.note_to_file_class_conflict``'s message when *escalation*
+    cannot carry that class.
     """
     stamped = (
         resolution_class if resolution_class is not None
         else default_resolution_class_for_resolver(resolved_by)
     )
+    missing = resolution_class_missing(escalation, stamped)
+    if missing is not None:
+        raise ResolutionClassRequired(missing, resolved_by=resolved_by)
     conflict = note_to_file_class_conflict(escalation, stamped)
     if conflict is not None:
         raise ValueError(conflict)
@@ -450,7 +472,7 @@ def _is_late_resolution_worth_capturing(
 
 def _build_late_resolution(
     *, resolution: str, resolved_by: str | None, dismiss: bool,
-    prior_resolution_class: str | None, timestamp: str,
+    prior_resolution_class: str | None, ruled_by_human: bool | None, timestamp: str,
 ) -> tuple[LateResolution, int]:
     """Build one :class:`~escalation.models.LateResolution`, size-bounded.
 
@@ -480,6 +502,7 @@ def _build_late_resolution(
         'resolved_by': resolved_by,
         'dismiss': dismiss,
         'prior_resolution_class': prior_resolution_class,
+        'ruled_by_human': ruled_by_human,
     }
     return entry, lost
 
@@ -605,16 +628,21 @@ def read_escalation_for_scan(
     file in this package was audited when this helper was introduced; the
     asymmetry below is deliberate, not an oversight.
 
-    FIXED -- the unlocked scans, all seven reads routed through this helper:
+    FIXED -- the unlocked scans, all eight reads routed through this helper:
     ``shadow_ruling.py::agreement_report`` (task 5374; the weekly shadow-ruling
     count, which the watcher skill points at the LIVE ``data/escalations``
     tree and which passes a WIDER ``parse_errors`` tuple than the default --
     it adds ``ValueError`` so a truncated file's ``UnicodeDecodeError`` costs
     one record rather than the whole measurement),
+    ``refile_absorption.py::absorbing_resolutions`` (task 4915; the operator
+    listing of resolutions absorbing refiles, also run over the live tree and
+    passing its own wider tuple with ``ValueError`` for the same reason, plus
+    ``AttributeError`` for a file holding valid JSON that is not an object),
     ``queue.py::EscalationQueue.get_by_task``,
     ``queue.py::EscalationQueue.get_pending`` (which also backs
     ``dismiss_all_pending``, so the startup L0 sweep inherits the fix),
-    ``queue.py::EscalationQueue.find_terminal_by_citation``,
+    ``queue.py::EscalationQueue.newest_terminal_by_task`` (which also backs
+    ``find_terminal_by_citation``),
     ``sweep.py::reap_loose_archive_files``, and BOTH of ``sweep.py::sweep``'s
     reads -- the root file, and the ARCHIVE copy its reconciliation branch
     compares that file against.  The second one is not a glob-then-read but an
@@ -675,7 +703,7 @@ def read_escalation_for_scan(
     reproduces each module's pre-existing behaviour exactly: queue.py's
     ``(JSONDecodeError, KeyError, TypeError)`` does not match it, so it still
     propagates at ``get_by_task`` / ``get_pending`` /
-    ``find_terminal_by_citation``; sweep.py's tuple carries a bare
+    ``newest_terminal_by_task``; sweep.py's tuple carries a bare
     ``ValueError`` and does match it, so both sweep sites count it as
     unparsable, warn once, and continue the pass.  Hard-coding
     ``except UnicodeDecodeError`` instead would silently overturn the queue-side
@@ -717,11 +745,54 @@ def read_escalation_for_scan(
         return None, 'unparsable'
 
 
+def _warn_cross_tier_duplicates(root_paths: list[Path], archive_paths: list[Path]) -> None:
+    """WARN once per escalation id that has a copy in BOTH the queue root and the archive.
+
+    That signals a crash-mid-resolve or a backup-restore needing reconciliation.
+    Each path's tier is known from which list it came in, so ids are matched
+    by filename alone, with no JSON parsing and no per-path ``.parent``.  An id
+    present in several dated archive subdirs but not the root is NOT warned
+    about: ``queue.py::EscalationQueue._locate_path`` selects the newest copy.
+    """
+    root_names = {path.name for path in root_paths}
+    archive_copies: dict[str, list[Path]] = {}
+    for path in archive_paths:
+        if path.name in root_names:
+            archive_copies.setdefault(path.name, []).append(path)
+    for root_copy in root_paths:
+        copies = archive_copies.get(root_copy.name)
+        if copies:
+            esc_paths = [root_copy, *copies]
+            logger.warning(
+                f'Escalation {root_copy.stem!r} exists in both queue_dir and archive: '
+                f'{[str(p) for p in esc_paths]}; reconciliation may be needed'
+            )
+
+
+def index_pending_l2_parents(records: Iterable[Escalation]) -> dict[str, frozenset[str]]:
+    """Map each member id to the ids of the pending level-2 records listing it.
+
+    The one definition of an L1's parents (task 3587).  A member with two
+    entries is a co-parent shape: resolution cascades only downward, so when
+    one parent closes the other is left pending over dismissed members.
+    """
+    parents: dict[str, set[str]] = {}
+    for record in records:
+        if record.level != 2 or record.status != 'pending':
+            continue
+        for member_id in record.members:
+            parents.setdefault(member_id, set()).add(record.id)
+    return {member_id: frozenset(ids) for member_id, ids in parents.items()}
+
+
 class EscalationQueue:
     """Filesystem queue for escalations.
 
     Each escalation is a JSON file named {id}.json in the queue directory.
     Writes are atomic (tmp file + rename). Reads tolerate partial writes.
+    The read paths (``get`` / ``get_by_task`` / ``get_pending``) may run on
+    worker threads while writes run on the loop thread, which is why
+    iteration over the archive-listing memo is snapshot-based.
     """
 
     def __init__(self, queue_dir: Path):
@@ -851,13 +922,16 @@ class EscalationQueue:
                 escalation.id, escalation.task_id,
             )
 
+        self._fire_notify(escalation)
+        return escalation.id
+
+    def _fire_notify(self, escalation: Escalation) -> None:
+        """Fire the notify callback, if set; a failing callback is logged, never raised."""
         if self._notify_callback:
             try:
                 self._notify_callback(escalation)
             except Exception as e:
                 logger.warning(f'Notify callback failed for {escalation.id}: {e}')
-
-        return escalation.id
 
     def _locate_path(self, escalation_id: str) -> Path | None:
         """Return the on-disk path for *escalation_id*, or None if not found.
@@ -909,7 +983,7 @@ class EscalationQueue:
         listing = self._get_archive_listing()
         candidates = [
             archive_root / subdir / f'{escalation_id}.json'
-            for subdir, stems in listing.items()
+            for subdir, stems in list(listing.items())
             if escalation_id in stems
             and (archive_root / subdir / f'{escalation_id}.json').exists()
         ]
@@ -1095,8 +1169,7 @@ class EscalationQueue:
         anyway.
 
         Recovery is further gated to a ``'vanished'`` path whose parent is
-        the queue ROOT (the same root/archive tier test the pre-scan above
-        already makes).  An archive-tier path going ``'vanished'`` is
+        the queue ROOT.  An archive-tier path going ``'vanished'`` is
         overwhelmingly ``archive.prune_archive`` rmtree-ing its whole dated
         subdir wholesale — a genuine deletion recovery cannot help with, not
         the root -> archive move this recovery targets — and re-locating it
@@ -1105,42 +1178,15 @@ class EscalationQueue:
         that is genuinely gone.  This deliberately leaves a second,
         archive-to-archive relocation (e.g. a re-date) unrecovered.
         """
-        # Build the candidate path list.
-        paths: list[Path] = list(self.queue_dir.glob('esc-*.json'))
-        if status != 'pending':
-            paths.extend(self._iter_archive_paths('esc-*.json'))
-
-        # Pre-scan: detect ids that span both queue_dir root and archive subtree.
-        # Uses filename stems only (no JSON parsing) to avoid extra I/O.
-        #
-        # Tier-membership: classify each path by comparing its parent directory
-        # to self.queue_dir.  Files written by queue_dir.glob('esc-*.json') are
-        # non-recursive, so their parent IS self.queue_dir (root tier).  Files
-        # from _iter_archive_paths come from archive_root.rglob(...) and land
-        # inside a dated subdir (e.g. archive/2025-06-15/); their parent is that
-        # date dir, NOT self.queue_dir (archive tier).
-        #
-        # A single id can legitimately appear multiple times within the archive
-        # tier (the same stem in two different dated subdirs after a requeue or
-        # backup-restore).  That situation is handled by get()'s newest-by-date
-        # selection (queue.py:102-117) and is NOT a cross-tier inconsistency.
-        # We warn only when an id has members in BOTH tiers — that signals a
-        # crash-mid-resolve or backup-restore scenario requiring reconciliation.
-        id_to_paths: dict[str, list[Path]] = {}
-        for path in paths:
-            id_to_paths.setdefault(path.stem, []).append(path)
-        for esc_id, esc_paths in id_to_paths.items():
-            has_root = any(p.parent == self.queue_dir for p in esc_paths)
-            has_archive = any(p.parent != self.queue_dir for p in esc_paths)
-            if has_root and has_archive:
-                logger.warning(
-                    f'Escalation {esc_id!r} exists in both queue_dir and archive: '
-                    f'{[str(p) for p in esc_paths]}; reconciliation may be needed'
-                )
+        root_paths: list[Path] = list(self.queue_dir.glob('esc-*.json'))
+        archive_paths: list[Path] = (
+            list(self._iter_archive_paths('esc-*.json')) if status != 'pending' else []
+        )
+        _warn_cross_tier_duplicates(root_paths, archive_paths)
 
         seen: set[str] = set()
         results = []
-        for path in paths:
+        for path in root_paths + archive_paths:
             # The glob above snapshotted the listing; nothing holds a lock over
             # these reads, so a concurrent resolve()/sweep can relocate any of
             # them mid-scan.  read_escalation_for_scan keeps that case (DEBUG)
@@ -1155,8 +1201,7 @@ class EscalationQueue:
                 # vanish -- re-locate it fresh and retry the read once before
                 # giving up on it.
                 #
-                # Gated to the ROOT tier (path.parent == self.queue_dir), the
-                # same root/archive test the pre-scan above already uses.
+                # Gated to the ROOT tier (path.parent == self.queue_dir).
                 # An ARCHIVE-tier path going 'vanished' is overwhelmingly
                 # archive.prune_archive rmtree-ing its whole dated subdir --
                 # a genuine deletion this recovery cannot help with, not the
@@ -1208,6 +1253,10 @@ class EscalationQueue:
 
         Level-1 is the handed-to-human tier: the presence of one signals that
         the workflow must not auto-requeue the task — a human will unblock.
+        This method counts EVERY pending L1 whatever its severity; the
+        workflow's hand-off gates instead admit an open L1 only when
+        ``escalation.pins.is_queue_handoff`` calls it a hand-off, so an info
+        L1 never holds a task there.
 
         ``category``, when given, restricts the check to open L1s whose
         ``.category`` matches — a signature filter (task 2757).  This lets a NEW
@@ -1297,13 +1346,34 @@ class EscalationQueue:
         ``find_dedupe_parent`` falsy-key convention.  An absent identity is not
         an identity, and suppressing on one would collapse unrelated findings.
 
+        The scan itself, and why it is targeted, is ``newest_terminal_by_task``.
+
+        A *category* outside ``escalation.categories.EscalationCategory`` raises
+        ``UnregisteredEscalationCategory``.
+        """
+        require_registered_category(category)
+        if not citation_sha:
+            return None
+        return self.newest_terminal_by_task(
+            task_id, category, lambda esc: esc.citation_sha == citation_sha,
+        )
+
+    def newest_terminal_by_task(
+        self, task_id: str, category: str, matches: Callable[[Escalation], bool],
+    ) -> Escalation | None:
+        """Newest TERMINAL record of *task_id* and *category* that *matches* accepts, or None.
+
+        A PURE READ.  Terminal means ``resolved`` or ``dismissed``; a pending
+        record is never returned, whatever *matches* says.  The caller states
+        only its own identity rule in *matches*; newest is by ``resolved_at``.
+
         Cost — why the TARGETED per-task glob (``esc-{task_id}-*.json`` over
         the queue root plus ``_iter_archive_paths``, the shape
         ``_recover_seq_from_disk`` already uses) rather than
-        ``get_by_task``'s full-archive ``esc-*.json`` rglob: this runs on the
-        REJECT path, which is exactly the path that recurs every tick in the
-        storm case being fixed, over an archive shared across 7+ projects.  An
-        O(whole-archive) parse per tick would be the wrong bound.
+        ``get_by_task``'s full-archive ``esc-*.json`` rglob: callers run it on
+        paths that recur every tick or cycle in the storm case they suppress,
+        over an archive shared across 7+ projects.  An O(whole-archive) parse
+        per tick would be the wrong bound.
 
         The ``.json`` suffix is load-bearing for the same three reasons
         ``_recover_seq_from_disk`` lists: it excludes the
@@ -1317,8 +1387,6 @@ class EscalationQueue:
         ``UnregisteredEscalationCategory``.
         """
         require_registered_category(category)
-        if not citation_sha:
-            return None
 
         pattern = f'esc-{task_id}-*.json'
         newest: Escalation | None = None
@@ -1327,7 +1395,7 @@ class EscalationQueue:
             self.queue_dir.glob(pattern), self._iter_archive_paths(pattern),
         ):
             esc, reason = read_escalation_for_scan(
-                path, context='queue.find_terminal_by_citation',
+                path, context='queue.newest_terminal_by_task',
             )
             if reason != 'ok' or esc is None:
                 continue
@@ -1336,16 +1404,14 @@ class EscalationQueue:
                 continue
             if esc.category != category:
                 continue
-            if esc.citation_sha != citation_sha:
-                continue
-            if esc.status not in ('resolved', 'dismissed'):
+            if esc.status not in ('resolved', 'dismissed') or not matches(esc):
                 continue
             # Malformed stamps sort OLDEST (never dropped, never displacing a
             # well-formed newer match) and are logged loudly, not swallowed.
             ts, _ = parse_timestamp_or_warn(
                 esc.resolved_at,
                 fallback=datetime.min.replace(tzinfo=UTC),
-                context='queue.find_terminal_by_citation',
+                context='queue.newest_terminal_by_task',
             )
             # Strictly-newer displaces, so a TIE keeps the incumbent — and the
             # queue root is scanned first, matching get_by_task's "queue_dir
@@ -1385,6 +1451,18 @@ class EscalationQueue:
             grouped.setdefault(esc.task_id, []).append(esc)
         return grouped
 
+    def pending_l2_parents(self, member_ids: Iterable[str]) -> dict[str, frozenset[str]]:
+        """``index_pending_l2_parents`` over one pending scan, for *member_ids* only.
+
+        A requested id with no pending parent is absent from the result.
+        """
+        index = index_pending_l2_parents(self.get_pending())
+        return {
+            member_id: index[member_id]
+            for member_id in dict.fromkeys(member_ids)
+            if member_id in index
+        }
+
     def resolve(
         self, escalation_id: str, resolution: str, dismiss: bool = False,
         *, resolved_by: str | None = None, resolution_turns: int | None = None,
@@ -1393,6 +1471,9 @@ class EscalationQueue:
         resolution_action: str | None = None,
         recut: bool = False,
         outcome: ResolveOutcome | None = None,
+        ruled_by_human: bool | None = None,
+        children: dict[str, dict] | None = None,
+        superseded_by: list[int] | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1411,6 +1492,14 @@ class EscalationQueue:
         caller's job: ``escalation/action_effects.py::effect_for`` is the
         authority ``escalation/server.py::resolve_issue`` consults first.
 
+        ``children`` / ``superseded_by`` (task 8145): an abandon's
+        cancel-with-children decisions, in their wire form, stamped like
+        ``granted_files`` when not ``None``: on the applied path only, never
+        on the already-terminal path, and not propagated through the member
+        cascade. The archived head is the record the harness's abandon reads
+        them from (plans/cancel-with-children-prd.md §4.12 step 3); shape
+        validation is the caller's, ``escalation/server.py::resolve_issue``.
+
         ``recut`` (task 5516): qualifies a ``'restart'`` resolution — the next
         dispatch re-cuts the task fresh off main.  Any other pairing
         (``models.recut_action_conflict``) raises ``ValueError`` BEFORE the
@@ -1427,7 +1516,19 @@ class EscalationQueue:
         the caller's ``resolved_by`` (see ``escalation.classify.
         default_resolution_class_for_resolver``). A class the record cannot
         carry (``models.note_to_file_class_conflict``) raises ``ValueError``
-        inside the critical section before anything is written.
+        inside the critical section before anything is written. A record whose
+        level requires a class (``models.CLASS_REQUIRED_LEVELS``, level 2) closed
+        with neither an explicit class nor a non-null resolver default raises
+        ``ResolutionClassRequired`` there too, so the refusal writes nothing
+        (INV-1; plans/instruments-honesty-prd.md decision 8).
+
+        ``ruled_by_human`` (plans/instruments-honesty-prd.md decision 9): the
+        caller's assertion that a human ruled on this record, stamped beside
+        ``resolution_class`` on the applied path and forwarded through the
+        member cascade. The already-terminal path never moves the record's
+        flag: a captured late resolution records the assertion on its
+        ``late_resolutions`` entry, and an uncaptured call discards it with
+        its text.
 
         ``outcome`` (task 4495): an optional :class:`ResolveOutcome` dict filled
         in place with what this call DID — whether the resolution was actually
@@ -1543,6 +1644,7 @@ class EscalationQueue:
                         resolved_by=resolved_by,
                         dismiss=dismiss,
                         resolution_class=resolution_class,
+                        ruled_by_human=ruled_by_human,
                     )
                     if captured and outcome is not None:
                         outcome['late_resolution_captured'] = True
@@ -1562,8 +1664,14 @@ class EscalationQueue:
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             esc.resolution_class = stamped_class
+            if ruled_by_human is not None:
+                esc.ruled_by_human = ruled_by_human
             if granted_files is not None:
                 esc.granted_files = granted_files
+            if children is not None:
+                esc.children = children
+            if superseded_by is not None:
+                esc.superseded_by = superseded_by
             if resolution_action is not None:
                 esc.resolution_action = resolution_action
             esc.recut = recut
@@ -1603,6 +1711,7 @@ class EscalationQueue:
                         dismiss=dismiss,
                         resolved_by=member_resolved_by,
                         resolution_class=esc.resolution_class,
+                        ruled_by_human=esc.ruled_by_human,
                     )
                 except Exception as e:
                     logger.warning(
@@ -1615,7 +1724,7 @@ class EscalationQueue:
     def _capture_late_resolution(
         self, escalation_id: str, esc: Escalation, *,
         resolution: str, resolved_by: str | None, dismiss: bool,
-        resolution_class: str | None,
+        resolution_class: str | None, ruled_by_human: bool | None,
     ) -> tuple[bool, str | None]:
         """Preserve one late resolution on an already-terminal *esc*.
 
@@ -1673,6 +1782,7 @@ class EscalationQueue:
             # Preserved so the correction destroys nothing and the
             # original derivation stays auditable.
             prior_resolution_class=prior_class if corrected else None,
+            ruled_by_human=ruled_by_human,
             timestamp=datetime.now(UTC).isoformat(),
         )
         prior_list = list(esc.late_resolutions)
@@ -2337,9 +2447,10 @@ class EscalationQueue:
         "changed since I triaged it" re-assess rule — are, exhaustively:
         ``add_members_to_l2`` (a real member append, severity promotion or
         recorded amendment; guarded, since a true no-op must not bump),
-        ``amend`` (a recorded explicit amendment; guarded the same way) and
+        ``amend`` (a recorded explicit amendment; guarded the same way),
         ``attach_dedupe_child`` (a dedupe fold; unconditional, since every
-        successful call appends a child and increments ``dedupe_count``).
+        successful call appends a child and increments ``dedupe_count``) and
+        ``release_merge_halt`` (a first release stamp; a repeat is a no-op).
 
         Returns the updated ``Escalation``, or ``None`` when *escalation_id*
         is not found in the queue root, fails to parse, or is not pending
@@ -2358,6 +2469,39 @@ class EscalationQueue:
             self._rewrite(escalation_id, esc)
             logger.info('stamp_triage: stamped triage ack on %s', escalation_id)
             return esc
+
+    def refresh_pending(
+        self, escalation_id: str, *, level: int, summary: str, detail: str,
+    ) -> Escalation | None:
+        """Refresh a pending record in place and count the repeat; ``None`` when there is none to refresh.
+
+        Rewrites ``summary``, ``detail`` and ``timestamp`` (now, UTC) and adds
+        one to ``dedupe_count``. Keeps every other field, including ``id``,
+        ``filing_claimant_run_id`` and ``updated_at``: a refresh is not one of
+        the ``updated_at`` writers :meth:`stamp_triage` enumerates.
+
+        The read-modify-write runs under ``escalation_id_lock`` and reads the
+        queue root only, so a record resolved or archived meanwhile is never
+        resurrected, and concurrent refreshes each count. Returns ``None`` when
+        the record is absent, not pending, or no longer at *level*.
+
+        The write is durable, and notify fires outside the lock, both as in
+        :meth:`submit`.
+        """
+        with escalation_id_lock(self.queue_dir, escalation_id):
+            esc = self._load_root_pending(escalation_id)
+            if esc is None or esc.level != level:
+                return None
+            esc.summary = summary
+            esc.detail = detail
+            esc.timestamp = datetime.now(UTC).isoformat()
+            esc.dedupe_count += 1
+            self._atomic_write(escalation_id, esc.to_json(), durable=True)
+        logger.info(
+            'refresh_pending: refreshed %s (dedupe_count=%d)', escalation_id, esc.dedupe_count,
+        )
+        self._fire_notify(esc)
+        return esc
 
     def claim_policy_class(
         self, escalation_id: str, *, policy_class: str, claimed_by: str,
@@ -2395,9 +2539,38 @@ class EscalationQueue:
             )
             return ClaimResult(record=esc, refusal=None)
 
+    def release_merge_halt(self, escalation_id: str, *, note: str) -> Escalation | None:
+        """Record that a pending merge-halt record stopped owning the queue halt (task 3876).
+
+        The sole writer of ``halt_released_at`` / ``halt_release_note``. It bumps
+        ``updated_at``: the record no longer halts the merge queue, a substantive
+        change the watcher's "changed since I triaged it" rule must see.
+
+        It has :meth:`stamp_triage`'s write shape: serialized per id by
+        ``escalation_id_lock``, queue root only, pending only, so a closed
+        record is refused rather than resurrected. Idempotent: a released record
+        is returned unchanged, keeping its first stamp. ``None`` when there is no
+        pending record to release.
+        """
+        with escalation_id_lock(self.queue_dir, escalation_id):
+            esc = self._load_root_pending(escalation_id)
+            if esc is None:
+                return None
+            if esc.halt_released_at is not None:
+                return esc
+
+            now = datetime.now(UTC).isoformat()
+            esc.halt_released_at = now
+            esc.updated_at = now
+            esc.halt_release_note = note
+            self._rewrite(escalation_id, esc)
+            logger.info('release_merge_halt: released the merge halt owned by %s', escalation_id)
+            return esc
+
     def amend(
         self, escalation_id: str, *, root_cause: str = '', summary: str = '',
         detail: str = '', options: list[str] | None = None, agent_role: str = '',
+        repeat_scope: RepeatScope = RepeatScope.RECORD_POSITION,
     ) -> AmendResult:
         """Append one framing :class:`~escalation.models.Amendment` to a pending record.
 
@@ -2425,6 +2598,13 @@ class EscalationQueue:
         only a RECORDED amendment bumps it and rewrites the file.  A repeat of
         what the record already says and an all-empty framing write nothing.
 
+        *repeat_scope* is passed to :func:`append_amendment_capped` and decides
+        what counts as already said.  The default is the record's last
+        position.  A periodic writer re-stating one fact each pass passes
+        ``RepeatScope.ROLE_LATEST``, so its unchanged statement stays a repeat
+        whatever other roles amended in between (task 3587).  The check runs
+        here, under the per-id lock, against the freshly loaded record.
+
         Serialized per-id by ``escalation_id_lock``; the result is computed
         inside it.  See :class:`AmendResult`.
         """
@@ -2448,6 +2628,7 @@ class EscalationQueue:
             recorded, dropped = append_amendment_capped(
                 esc, root_cause=root_cause, summary=summary, evidence=detail,
                 options=options, agent_role=agent_role, caller='amend',
+                repeat_scope=repeat_scope,
             )
             # Framing already passed has_framing above, so nothing recorded
             # can only mean the record already says it.
@@ -2784,13 +2965,14 @@ class EscalationQueue:
         non-zero only on already-adjudicated records has no business inflating
         every pending row.
 
-        The residual gap is DISCOVERY, not access: the counter accrues only on
-        RESOLVED/DISMISSED records, which no triage surface lists, so reading it
-        means knowing the id to ask about.  The suppression WARNING in
-        ``file_unattributed_landing_escalation`` names that id on every
-        suppression, which is the intended entry point; a listing surface or a
-        named operator query for "resolutions absorbing refiles" is genuine
-        follow-up work and is filed as such rather than being silently assumed.
+        DISCOVERY is a separate surface from access: the counter accrues only
+        on RESOLVED/DISMISSED records, which no triage surface lists.  The
+        suppression WARNING in ``file_unattributed_landing_escalation`` names
+        the id on every suppression; the listing of every record with a
+        non-zero counter is
+        ``escalation/src/escalation/refile_absorption.py::absorbing_resolutions``,
+        run as the named operator query in OPERATIONS.md §"Which resolutions
+        are absorbing refiles?".
 
         Locking: the whole read-modify-write runs under ``escalation_id_lock``
         — a concurrent same-id bump from another harness/worker process must not
@@ -2851,8 +3033,9 @@ class EscalationQueue:
         after) — the same durability guarantee ``_write_seq_counter`` already
         uses. Defaults to False so existing callers are byte-identical.
 
-        Callers: submit() (durable=True), resolve(), submit_resolved(), _rewrite()
-        (the latter three keep the default durable=False).
+        Callers: submit() and refresh_pending() (durable=True), resolve(),
+        submit_resolved(), _rewrite() (the latter three keep the default
+        durable=False).
         """
         self._atomic_write_path(self.queue_dir / f'{escalation_id}.json', json_text, durable=durable)
 
@@ -3014,16 +3197,17 @@ class EscalationQueue:
         notes survive for the orphan reaper
         (plans/info-l0-disposition-router-prd.md boundary #16).
 
-        Returns the number of escalations where resolve() returned non-None.
-        This is an UPPER BOUND on the records this call dismissed, not an exact
-        count.  Other processes, among them fused-memory's middlewares and
-        reconciliation, write this queue directory concurrently, so a record
-        one of them resolves between get_pending() and resolve() is still
-        counted: resolve() on an already-terminal record is a no-op that
-        returns the stored record.  Nor does the count distinguish the three
-        per-record outcomes — age-annotated, strand-stamped, or
-        ``pending_secs=unknown`` for a record whose timestamp would not parse;
-        a caller that needs that detail reads the resolved records themselves.
+        Returns the exact number of records THIS call dismissed: a record is
+        counted only when resolve()'s ``ResolveOutcome`` reports it applied.
+        Other processes, among them fused-memory's middlewares and
+        reconciliation, routinely write this queue directory, so a record one
+        of them resolves between get_pending() and resolve() is an
+        already-terminal no-op here and is not counted.  The stale-strand tally
+        in the INFO line is counted the same way.  The count does not
+        distinguish the three per-record outcomes — age-annotated,
+        strand-stamped, or ``pending_secs=unknown`` for a record whose
+        timestamp would not parse; a caller that needs that detail reads the
+        resolved records themselves.
         """
         pending = self.get_pending()
         now = now or datetime.now(UTC)
@@ -3054,14 +3238,16 @@ class EscalationQueue:
                 else:
                     is_strand = False
                     per_record = f'{resolution} [pending_secs=unknown severity={esc.severity}]'
-                resolved = self.resolve(
+                outcome = blank_resolve_outcome()
+                self.resolve(
                     esc.id,
                     per_record,
                     dismiss=True,
                     resolved_by='auto-dismissed',
                     resolution_class='stale-strand' if is_strand else None,
+                    outcome=outcome,
                 )
-                if resolved is not None:
+                if outcome['applied']:
                     count += 1
                     strands += int(is_strand)
             except Exception as e:

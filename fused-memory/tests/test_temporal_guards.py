@@ -8,11 +8,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from _fm_helpers import MockAddEpisodeResult
+from _injected_backends import injected_backends
+from _queued_write_fixtures import queued
 
 from fused_memory.models.scope import Scope
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
+from fused_memory.services.queued_writes import QueuedEpisodeWrite
 
 
 @pytest_asyncio.fixture
@@ -25,7 +27,7 @@ async def registry(tmp_path):
 
 
 @pytest_asyncio.fixture
-async def service_with_real_registry(mock_config, tmp_path):
+async def service_with_real_registry(mock_config, tmp_path, build_memory_service):
     """MemoryService with real PlannedEpisodeRegistry, mocked graphiti/mem0 backends.
 
     The durable queue is also mocked so we can call internal methods directly
@@ -33,24 +35,22 @@ async def service_with_real_registry(mock_config, tmp_path):
     """
     from _fm_helpers import install_identity_mocks
 
-    svc = MemoryService(mock_config)
-
     # Wire real registry (bypasses initialize() to avoid durable queue creation)
     reg = PlannedEpisodeRegistry(data_dir=tmp_path / 'reg')
     await reg.initialize()
-    svc.planned_episode_registry = reg
+    svc = build_memory_service(
+        mock_config, graphiti=MagicMock(), mem0=MagicMock(), planned_registry=reg,
+    )
 
     # Mock Graphiti backend — add_episode returns None (no edges to dedup)
-    svc.graphiti = MagicMock()
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti.search = AsyncMock(return_value=[])
-    svc.graphiti.bulk_remove_edges = AsyncMock(return_value=0)
-    install_identity_mocks(svc.graphiti)
+    injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
+    injected_backends(svc).graphiti.search = AsyncMock(return_value=[])
+    injected_backends(svc).graphiti.bulk_remove_edges = AsyncMock(return_value=0)
+    install_identity_mocks(injected_backends(svc).graphiti)
 
     # Mock Mem0 backend
-    svc.mem0 = MagicMock()
-    svc.mem0.search = AsyncMock(return_value={'results': []})
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.search = AsyncMock(return_value={'results': []})
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
 
     # Mock durable queue (not invoked in these direct-method tests)
     svc.durable_queue = MagicMock()
@@ -78,7 +78,7 @@ class TestTemporalGuardRoundTrip:
         svc, reg = service_with_real_registry
         ep_uuid = 'integration-ep-planning-001'
         project_id = 'integ-project'
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             return_value=MockAddEpisodeResult(episode=SimpleNamespace(uuid=ep_uuid))
         )
 
@@ -90,7 +90,7 @@ class TestTemporalGuardRoundTrip:
             'source_description': '[temporal:planning] PRD content',
             'temporal_context': 'planning',
         }
-        await svc._execute_graphiti_write('add_episode', payload)
+        await svc._execute_graphiti_write(queued('add_episode', payload))
 
         assert await reg.is_planned(ep_uuid), (
             f'Episode {ep_uuid!r} should be in planned registry after planning write'
@@ -109,7 +109,7 @@ class TestTemporalGuardRoundTrip:
         svc, reg = service_with_real_registry
         ep_uuid = 'integration-ep-current-001'
         project_id = 'integ-project'
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             return_value=MockAddEpisodeResult(episode=SimpleNamespace(uuid=ep_uuid))
         )
 
@@ -121,7 +121,7 @@ class TestTemporalGuardRoundTrip:
             'source_description': 'observed fact',
             # No temporal_context key
         }
-        await svc._execute_graphiti_write('add_episode', payload)
+        await svc._execute_graphiti_write(queued('add_episode', payload))
 
         assert not await reg.is_planned(ep_uuid), (
             f'Episode {ep_uuid!r} should NOT be in planned registry for non-planning write'
@@ -149,7 +149,7 @@ class TestTemporalGuardRoundTrip:
             uuid='edge-uuid-plan-1',
             episodes=[ep_uuid],
         )
-        svc.graphiti.search = AsyncMock(return_value=[planned_edge])
+        injected_backends(svc).graphiti.search = AsyncMock(return_value=[planned_edge])
 
         results = await svc._search_graphiti(
             'CostStore', scope, limit=10, include_planned=False
@@ -177,7 +177,7 @@ class TestTemporalGuardRoundTrip:
             uuid='edge-uuid-plan-2',
             episodes=[ep_uuid],
         )
-        svc.graphiti.search = AsyncMock(return_value=[planned_edge])
+        injected_backends(svc).graphiti.search = AsyncMock(return_value=[planned_edge])
 
         results = await svc._search_graphiti(
             'CostStore', scope, limit=10, include_planned=True
@@ -207,7 +207,7 @@ class TestTemporalGuardRoundTrip:
             uuid='edge-uuid-plan-3',
             episodes=[ep_uuid],
         )
-        svc.graphiti.search = AsyncMock(return_value=[planned_edge])
+        injected_backends(svc).graphiti.search = AsyncMock(return_value=[planned_edge])
 
         # Before promotion: excluded
         results = await svc._search_graphiti(
@@ -242,7 +242,7 @@ class TestTemporalGuardRoundTrip:
         # The uuid graphiti_core mints for this episode (task 3561). It is the
         # single identity the whole round trip keys on: registration reads it
         # off result.episode.uuid, and the edge below is attributed to it.
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             return_value=MockAddEpisodeResult(episode=SimpleNamespace(uuid=ep_uuid))
         )
 
@@ -258,7 +258,7 @@ class TestTemporalGuardRoundTrip:
             'source_description': '[temporal:planning] PRD',
             'temporal_context': 'planning',
         }
-        await svc._execute_graphiti_write('add_episode', payload)
+        await svc._execute_graphiti_write(queued('add_episode', payload))
 
         # Verify registered
         assert await reg.is_planned(ep_uuid)
@@ -269,7 +269,7 @@ class TestTemporalGuardRoundTrip:
             uuid='edge-full-1',
             episodes=[ep_uuid],
         )
-        svc.graphiti.search = AsyncMock(return_value=[edge])
+        injected_backends(svc).graphiti.search = AsyncMock(return_value=[edge])
 
         # Step 3: normal search excludes it
         results = await svc._search_graphiti('TaskStore', scope, limit=10, include_planned=False)
@@ -318,16 +318,16 @@ class TestBatchPlanAutoTagRoundTrip:
         # keys on result.episode.uuid, NOT on the tool's returned episode_id —
         # that value is a correlation id for the queued write and names no node.
         episode_uuid = 'graphiti-minted-batch-plan-uuid'
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             return_value=MockAddEpisodeResult(episode=SimpleNamespace(uuid=episode_uuid))
         )
 
         # Inline the durable queue: capture the enqueued payload and run it
         # through _execute_graphiti_write synchronously so registration runs
         # within this test (mirrors the real dual_write_episode callback path).
-        async def _inline_enqueue(**kwargs):
-            if kwargs.get('operation') == 'add_episode':
-                await svc._execute_graphiti_write('add_episode', kwargs['payload'])
+        async def _inline_enqueue(value, *, callback=None):
+            if isinstance(value, QueuedEpisodeWrite):
+                await svc._execute_graphiti_write(value)
             return 1
 
         svc.durable_queue.enqueue = AsyncMock(side_effect=_inline_enqueue)
@@ -352,7 +352,7 @@ class TestBatchPlanAutoTagRoundTrip:
         )
 
         # Simulate a premature completion edge extracted from this episode.
-        svc.graphiti.search = AsyncMock(return_value=[
+        injected_backends(svc).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact='Merge-queue modularization was extracted',
                 uuid='edge-batch-1',
@@ -415,16 +415,16 @@ class TestProposedResolutionAutoTagRoundTrip:
         # keys on result.episode.uuid, NOT on the tool's returned episode_id —
         # that value is a correlation id for the queued write and names no node.
         episode_uuid = 'graphiti-minted-proposed-resolution-uuid'
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             return_value=MockAddEpisodeResult(episode=SimpleNamespace(uuid=episode_uuid))
         )
 
         # Inline the durable queue: capture the enqueued payload and run it
         # through _execute_graphiti_write synchronously so registration runs
         # within this test (mirrors the real dual_write_episode callback path).
-        async def _inline_enqueue(**kwargs):
-            if kwargs.get('operation') == 'add_episode':
-                await svc._execute_graphiti_write('add_episode', kwargs['payload'])
+        async def _inline_enqueue(value, *, callback=None):
+            if isinstance(value, QueuedEpisodeWrite):
+                await svc._execute_graphiti_write(value)
             return 1
 
         svc.durable_queue.enqueue = AsyncMock(side_effect=_inline_enqueue)
@@ -451,7 +451,7 @@ class TestProposedResolutionAutoTagRoundTrip:
 
         # Simulate the incident's premature completion edge extracted from this
         # episode.
-        svc.graphiti.search = AsyncMock(return_value=[
+        injected_backends(svc).graphiti.search = AsyncMock(return_value=[
             MockEdge(
                 fact=(
                     'entry.verify_task is awaited before the registry transition '

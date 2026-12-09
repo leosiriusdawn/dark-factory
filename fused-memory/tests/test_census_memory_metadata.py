@@ -21,6 +21,8 @@ from _fm_helpers import load_script_module
 from fused_memory.eval import topic_registry
 from fused_memory.models.enums import GRAPHITI_PRIMARY, MEM0_PRIMARY, MemoryCategory
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'census_memory_metadata.py'
 
 
@@ -278,7 +280,7 @@ class TestCategoryCensusCanonicalByTopic:
     accumulator joins them at fold time, keyed by topic, mirroring 3198's
     write-time probe ``count_memories_by_metadata(project_id,
     {'topic': T, 'canonical': True})``
-    (fused-memory/src/fused_memory/services/memory_service.py::_check_canonical_uniqueness).
+    (fused-memory/src/fused_memory/services/memory_metadata_policy.py::check_canonical_uniqueness).
     """
 
     def test_canonical_true_keyed_by_its_topic(self):
@@ -1663,7 +1665,7 @@ class TestRegistryCoverageGauge:
         ])
         md = _mod.render_markdown(self._report(cells, registry))
         section = _md_section(
-            md, '### Registry coverage — the accountable target', stop='### ',
+            md, '### Registry coverage — the accountable target', stop='## ',
         )
         table_rows = {
             row[1]: row
@@ -2749,14 +2751,14 @@ def _both_default_projects_report(*, top_n: int = 50, page_size: int = 1000) -> 
 
 
 #: The bare regen command every artifact header starts from: repo-root
-#: relative, `--frozen`, and identical to what the nightly wrapper runs and
+#: relative, `--no-sync`, and identical to what the nightly wrapper runs and
 #: what OPERATIONS.md §12 documents. Single-homed here so the flag-
 #: reconstruction tests below assert what they are about -- which FLAGS are
 #: emitted -- while the spelling itself is pinned exactly once, by
 #: TestRegenCommandCoversTheNewFlags::
 #: test_the_command_is_the_invocation_the_nightly_wrapper_makes.
 _BARE_REGEN = (
-    'uv run --frozen --project fused-memory python '
+    'uv run --no-sync --project fused-memory python '
     'fused-memory/scripts/census_memory_metadata.py'
 )
 
@@ -2976,7 +2978,7 @@ class TestRenderMarkdownTopicCoverage:
     def test_registry_gauge_renders_with_its_actionable_worklist(self):
         md = _mod.render_markdown(_coverage_md_report())
         registry = _md_section(
-            md, '### Registry coverage — the accountable target', stop='### ',
+            md, '### Registry coverage — the accountable target', stop='## ',
         )
         # registry_topics_total, inside the registry section. Unanchored,
         # '**4**' matched any bolded 4 anywhere in the document.
@@ -3974,7 +3976,7 @@ class TestRegenCommandCoversTheNewFlags:
     def test_the_command_is_the_invocation_the_nightly_wrapper_makes(self):
         """One spelling, shared by the wrapper, OPERATIONS.md and this header.
 
-        The wrapper runs `uv run --frozen --project "$FM" python
+        The wrapper runs `uv run --no-sync --project "$FM" python
         "$FM/scripts/census_memory_metadata.py"`; OPERATIONS.md §12 documents
         that same form and claims it is "what the report's own regen line
         reproduces". That claim was false while this function emitted a
@@ -3984,13 +3986,14 @@ class TestRegenCommandCoversTheNewFlags:
         """
         command = _mod._regen_command({'projects': ['dark_factory', 'reify']})
         assert command == (
-            'uv run --frozen --project fused-memory python '
+            'uv run --no-sync --project fused-memory python '
             'fused-memory/scripts/census_memory_metadata.py'
         )
-        # --frozen matters on its own: an unpinned resolve could regenerate a
-        # committed artifact under a different dependency set than the run
-        # that produced it.
-        assert '--frozen' in command
+        # --no-sync matters on its own: it does no lock and no sync, so the
+        # regen runs the environment the nightly run ran rather than installing
+        # into the shared venv (measured in
+        # scripts/orchestrator-autopilot-video.service above its ExecStart).
+        assert '--no-sync' in command
 
     def test_non_default_registry_is_named(self):
         params = {'projects': ['dark_factory', 'reify'], 'registry': '/tmp/r.json'}

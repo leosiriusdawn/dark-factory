@@ -21,6 +21,8 @@ from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 
 from fused_memory.backends.task_backend_errors import done_provenance_via_update_task_error
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'strip_leaked_control_keys.py'
 
 

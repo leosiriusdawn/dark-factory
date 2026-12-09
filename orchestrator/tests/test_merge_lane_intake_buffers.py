@@ -27,19 +27,29 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
-from orchestrator.merge_lane.intake_buffers import IntakeLifecycle, MergeIntake
+from orchestrator.merge_lane.intake import MERGE_LANES
+from orchestrator.merge_lane.intake_buffers import (
+    MERGE_WORKER_SHUTDOWN_REASON,
+    IntakeLifecycle,
+    MergeIntake,
+    RelaneRefused,
+    resolved_with_shutdown,
+    survives_restart,
+)
+from orchestrator.merge_lane.lane_assignment import LaneAssignment
 from orchestrator.merge_lane.types import (
     DecidedItem,
     ItemLifecycleState,
+    MergeLaneName,
     MergeOutcome,
     MergeRequest,
     QueuedBranch,
 )
+from orchestrator.narrow_gate_class import MissReason
 from orchestrator.suffix_graph import EMPTY_SUFFIX_CONFLICT_GRAPH
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
-LANES = ('high', 'normal')
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',
     push_after_advance=False,
@@ -110,6 +120,7 @@ class Scene:
     events: EventStore
     config: OrchestratorConfig
     admission: list[bool]
+    reserved: set[str]
 
 
 def any_writer(structure: str) -> None:
@@ -126,16 +137,20 @@ def scene(tmp_path: Path) -> Scene:
     return build_scene(tmp_path, assert_merger_owns=any_writer)
 
 
-def build_scene(tmp_path: Path, *, assert_merger_owns: Callable[[str], None]) -> Scene:
+def build_scene(
+    tmp_path: Path, *, assert_merger_owns: Callable[[str], None], repo: Path | None = None,
+) -> Scene:
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lifecycle = RecordingLifecycle()
-    halt = HaltState(LANES, on_resume=lambda: None)
+    halt = HaltState(MERGE_LANES, on_resume=lambda: None)
     events = EventStore(db_path=tmp_path / 'events.db', run_id='intake-buffers')
-    git_ops = GitOps(_GIT, tmp_path)
+    root = repo or tmp_path
+    git_ops = GitOps(_GIT, root)
     admission = [False]
+    reserved: set[str] = set()
     intake = MergeIntake(
         queue=queue,
-        lanes=LANES,
+        lanes=MERGE_LANES,
         lifecycle=lifecycle.port(),
         halt=halt,
         admission_halted=lambda: admission[0],
@@ -147,14 +162,15 @@ def build_scene(tmp_path: Path, *, assert_merger_owns: Callable[[str], None]) ->
         frozen_prefix_tip=lambda sha: sha,
         retire_item=lifecycle.retire,
         assert_merger_owns=assert_merger_owns,
+        is_reserved=lambda request_id: request_id in reserved,
     )
     return Scene(
         intake, queue, lifecycle, halt, events,
-        OrchestratorConfig(project_root=tmp_path), admission,
+        OrchestratorConfig(project_root=root), admission, reserved,
     )
 
 
-def request(scene: Scene, task_id: str, *, lane: str = 'normal', **identity: Any) -> MergeRequest:
+def request(scene: Scene, task_id: str, *, lane: MergeLaneName = 'normal', **identity: Any) -> MergeRequest:
     return MergeRequest(
         task_id=task_id,
         branch=QueuedBranch.parse(task_id, _GIT.branch_prefix),
@@ -164,9 +180,12 @@ def request(scene: Scene, task_id: str, *, lane: str = 'normal', **identity: Any
         module_configs=[],
         config=scene.config,
         result=asyncio.get_running_loop().create_future(),
-        lane='high' if lane == 'high' else 'normal',
+        lane=lane,
         **identity,
     )
+
+
+DOCS_ONLY = LaneAssignment(submitted='normal', docs_only=True)
 
 
 def parked(req: MergeRequest) -> DecidedItem:
@@ -260,6 +279,58 @@ async def test_the_pick_holds_everything_while_admission_is_halted(scene: Scene)
 
     scene.admission[0] = False
     assert scene.intake.pop_next_pickable() is req
+
+
+# ---------------------------------------------------------------------------
+# (c2) A deep chain's reserved links are invisible to the pick (task 7720)
+# ---------------------------------------------------------------------------
+
+
+async def test_the_pick_skips_a_reserved_head_and_leaves_it_buffered(scene: Scene) -> None:
+    head, behind = request(scene, '101'), request(scene, '102')
+    scene.intake.buffer_owned_request(head)
+    scene.intake.buffer_owned_request(behind)
+    scene.reserved.add(head.request_id)
+
+    assert scene.intake.pop_next_pickable() is behind
+    assert scene.intake.pop_next_pickable() is None
+    assert scene.intake.buffered('normal') == (head,)
+    assert scene.lifecycle.current(head.request_id) is State.LANE_BUFFERED
+    assert (head.request_id, State.LANE_BUFFERED, State.MERGING) not in scene.lifecycle.hops
+
+
+async def test_a_lane_of_only_reserved_requests_falls_through(scene: Scene) -> None:
+    high, normal = request(scene, '101', lane='high'), request(scene, '102')
+    scene.intake.buffer_owned_request(high)
+    scene.intake.buffer_owned_request(normal)
+    scene.reserved.add(high.request_id)
+
+    assert scene.intake.pop_next_pickable() is normal
+    assert scene.intake.pop_next_pickable() is None
+    assert scene.intake.buffered('high') == (high,)
+
+
+async def test_a_reserved_older_neighbour_does_not_block_the_item_behind_it(
+    tmp_path: Path,
+) -> None:
+    repo = seed_repo(tmp_path / 'repo', README_SEED)
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, repo=repo)
+    git_ops = GitOps(_GIT, repo)
+    younger = request(scene, '101', merge_first_enqueued_at=300.0)
+    older = request(scene, '102', merge_first_enqueued_at=100.0)
+    for req in (younger, older):
+        worktree = (await git_ops.create_worktree(req.task_id)).path
+        (worktree / 'clique.py').write_text(f'{req.task_id}\n')
+        await git_ops.commit(worktree, f'{req.task_id}: clique')
+        scene.intake.buffer_owned_request(req)
+    await scene.intake.recompute_suffix_conflict_graph()
+    graph = scene.intake.suffix_conflict_graph
+    assert graph.footprint_neighbors(younger.request_id) == {older.request_id}
+
+    scene.reserved.add(older.request_id)
+
+    assert scene.intake.pop_next_pickable() is younger
+    assert scene.intake.buffered('normal') == (older,)
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +465,43 @@ async def test_the_suffix_state_starts_empty_and_remembers_main(scene: Scene) ->
 
 
 # ---------------------------------------------------------------------------
+# (h) Which requests come back on the next start
+# ---------------------------------------------------------------------------
+
+
+SettleFuture = Callable[[asyncio.Future[MergeOutcome]], object]
+
+
+@pytest.mark.parametrize(('settle', 'shut_down', 'survives'), [
+    pytest.param(lambda fut: None, False, False, id='still-pending'),
+    pytest.param(lambda fut: fut.cancel(), False, True, id='cancelled'),
+    pytest.param(
+        lambda fut: fut.set_result(MergeOutcome('blocked', reason=MERGE_WORKER_SHUTDOWN_REASON)),
+        True, True, id='shutdown-outcome',
+    ),
+    pytest.param(
+        lambda fut: fut.set_result(MergeOutcome('blocked', reason='merge conflict')),
+        False, False, id='other-blocked-outcome',
+    ),
+    pytest.param(
+        lambda fut: fut.set_result(MergeOutcome('done')), False, False, id='done-outcome',
+    ),
+    pytest.param(
+        lambda fut: fut.set_exception(RuntimeError('merger error')), False, False,
+        id='exception-set',
+    ),
+])
+async def test_only_a_cancelled_or_shut_down_request_survives_a_restart(
+    settle: SettleFuture, shut_down: bool, survives: bool,
+) -> None:
+    result: asyncio.Future[MergeOutcome] = asyncio.get_running_loop().create_future()
+    settle(result)
+
+    assert resolved_with_shutdown(result) is shut_down
+    assert survives_restart(result) is survives
+
+
+# ---------------------------------------------------------------------------
 # Boundary row 4b: two waiting singles coalesce into one train
 # ---------------------------------------------------------------------------
 
@@ -436,3 +544,95 @@ async def test_two_awaited_singles_coalesce_into_one_train_through_the_intake(
         ('superseded', train['train_id']), ('superseded', train['train_id']),
     ]
     assert sorted(hooks.marked_done) == sorted(names)
+
+
+# ---------------------------------------------------------------------------
+# The docs lane (task 10996): picked after high and before normal
+# ---------------------------------------------------------------------------
+
+
+async def test_the_docs_lane_is_picked_after_high_and_before_normal(scene: Scene) -> None:
+    normal = request(scene, '101', merge_first_enqueued_at=100.0)
+    docs = request(scene, '102', lane='docs', lane_assignment=DOCS_ONLY, merge_first_enqueued_at=200.0)
+    high = request(scene, '103', lane='high', merge_first_enqueued_at=300.0)
+    for req in (normal, docs, high):
+        scene.intake.buffer_owned_request(req)
+
+    picks = [scene.intake.pop_next_pickable() for _ in range(3)]
+
+    assert picks == [high, docs, normal]
+
+
+@pytest.mark.parametrize(
+    'assignment', [None, LaneAssignment(submitted='normal', docs_only=False)], ids=['unassigned', 'not-docs'],
+)
+async def test_a_request_that_is_not_docs_only_is_refused_the_docs_lane(
+    scene: Scene, assignment: LaneAssignment | None,
+) -> None:
+    req = request(scene, '101', lane_assignment=assignment)
+    scene.intake.buffer_owned_request(req)
+
+    refused = scene.intake.relane_waiting('docs', req.request_id, None)
+
+    assert refused == RelaneRefused(req, 'not_docs_only')
+    assert req.lane == 'normal'
+    assert scene.intake.buffered('normal') == (req,)
+
+
+async def test_a_request_returned_from_the_docs_lane_is_refused_it_again(scene: Scene) -> None:
+    returned = LaneAssignment(submitted='normal', docs_only=True, returned_from_docs=MissReason.CODE_CHANGED)
+    req = request(scene, '101', lane_assignment=returned)
+    scene.intake.buffer_owned_request(req)
+
+    assert scene.intake.relane_waiting('docs', None, '101') == RelaneRefused(req, 'not_docs_only')
+
+
+async def test_a_docs_request_moved_to_high_and_back_rejoins_the_docs_lane_by_age(scene: Scene) -> None:
+    older = request(scene, '101', lane='docs', lane_assignment=DOCS_ONLY, merge_first_enqueued_at=100.0)
+    younger = request(scene, '102', lane='docs', lane_assignment=DOCS_ONLY, merge_first_enqueued_at=200.0)
+    for req in (older, younger):
+        scene.intake.buffer_owned_request(req)
+    for lane in MERGE_LANES:
+        scene.halt.halt_lane(lane, 'hold every pick so only the re-bucketing runs')
+
+    assert scene.intake.relane_waiting('high', older.request_id, None) == (older, 'docs')
+    assert scene.intake.pop_next_pickable() is None
+    assert scene.intake.buffered('high') == (older,)
+    scene.intake.buffer_owned_request(
+        request(scene, '103', lane='docs', lane_assignment=DOCS_ONLY, merge_first_enqueued_at=300.0),
+    )
+    assert scene.intake.relane_waiting('docs', older.request_id, None) == (older, 'high')
+    assert scene.intake.pop_next_pickable() is None
+
+    assert task_ids(scene.intake.buffered('docs')) == ['101', '102', '103']
+
+
+async def test_a_request_returned_from_docs_is_buffered_at_its_aging_position(scene: Scene) -> None:
+    older_normal = request(scene, '101', merge_first_enqueued_at=100.0)
+    younger_normal = request(scene, '102', merge_first_enqueued_at=300.0)
+    for req in (older_normal, younger_normal):
+        scene.intake.buffer_owned_request(req)
+    returned = request(
+        scene, '103', merge_first_enqueued_at=200.0,
+        lane_assignment=LaneAssignment(submitted='normal', docs_only=True, returned_from_docs=MissReason.CODE_CHANGED),
+    )
+    arrival = request(scene, '104', merge_first_enqueued_at=50.0)
+
+    scene.intake.buffer_owned_request(returned)
+    scene.intake.buffer_owned_request(arrival)
+
+    assert task_ids(scene.intake.buffered('normal')) == ['101', '103', '102', '104']
+
+
+async def test_a_halted_docs_lane_is_skipped_until_unhalted(scene: Scene) -> None:
+    docs = request(scene, '101', lane='docs', lane_assignment=DOCS_ONLY)
+    first_normal, second_normal = request(scene, '102'), request(scene, '103')
+    for req in (docs, first_normal, second_normal):
+        scene.intake.buffer_owned_request(req)
+    scene.halt.halt_lane('docs', 'test halt')
+
+    assert scene.intake.pop_next_pickable() is first_normal
+    assert scene.intake.buffered('docs') == (docs,)
+
+    scene.halt.unhalt_lane('docs')
+    assert scene.intake.pop_next_pickable() is docs

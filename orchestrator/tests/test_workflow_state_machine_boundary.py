@@ -96,7 +96,9 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import TaskReport
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.module_charter import derive_modules
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import BlastRadiusResult, SetTaskStatusRejected, TaskAssignment
+from orchestrator.slot_lease import SlotLease
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
@@ -117,6 +119,8 @@ from orchestrator.workflow_types import (
     _lookup_disposition,
     classify_failure,
 )
+
+pytestmark = pytest.mark.medium
 
 
 @pytest.fixture(autouse=True)
@@ -469,6 +473,33 @@ def _force_blocked_exit_over_a_done_row(
     )
 
 
+def _land_abandon_after_the_yield_read(
+    scheduler: FakeScheduler, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An abandon that stamped before the workflow blocked, but whose
+    'cancelled' write lands only after the workflow's yield read: that read
+    sees the claimed row, every later read sees 'cancelled'.
+    """
+    real_set = scheduler.set_task_status
+    real_get = scheduler.get_status
+    armed = {'abandon': False}
+
+    async def set_task_status(task_id, status, **kwargs):
+        if status == 'blocked' and scheduler.blocked_writes_suppressed(task_id):
+            armed['abandon'] = True
+        await real_set(task_id, status, **kwargs)
+
+    async def get_status(task_id):
+        status = await real_get(task_id)
+        if armed['abandon']:
+            armed['abandon'] = False
+            await real_set(task_id, 'cancelled')
+        return status
+
+    monkeypatch.setattr(scheduler, 'set_task_status', set_task_status)
+    monkeypatch.setattr(scheduler, 'get_status', get_status)
+
+
 class _WideningArchitectStub(AgentStub):
     """Architect whose plan.files reaches a module the task does not lock, so
     ``_plan`` must ask the scheduler for an additional lock."""
@@ -499,6 +530,7 @@ class _WideningReplanStub(AgentStub):
             self._blocked = True
             review = _make_review(role, 'ISSUES_FOUND', [{
                 'severity': 'blocking',
+                'kind': 'test_quality',
                 'location': 'lib.py:5',
                 'category': 'missing_edge_case',
                 'description': 'No test for empty name',
@@ -802,10 +834,12 @@ class TestStateMachineLegalityAndConsistency:
     async def test_row6_exit_while_an_action_teardown_owns_the_row_is_unjudged(
         self, config, git_ops, task_assignment, monkeypatch, caplog,
     ):
-        """A Table-B restart tears the slot down mid-run: the harness writes
-        'pending' and absorbs this workflow's own 'blocked' write.  The row is
-        the teardown's, so the outcome<->status half goes unjudged — the same
-        carve-out as eval mode and a hard cancel."""
+        """A Table-B abandon tears the slot down mid-run: it absorbs this
+        workflow's own 'blocked' write, and its 'cancelled' write lands only
+        after the workflow's yield read.  The SOFT_CANCELLED exit then sits
+        over a 'cancelled' row, and only the teardown carve-out leaves the
+        outcome<->status half unjudged — the same carve-out as eval mode and a
+        hard cancel."""
         from shared.cli_invoke import AllAccountsCappedException
 
         stub = AgentStub()
@@ -816,7 +850,6 @@ class TestStateMachineLegalityAndConsistency:
 
         async def raise_cap_exc(*args, **kwargs):
             scheduler.blocked_write_suppressed_ids.add(tid)
-            await scheduler.set_task_status(tid, 'pending')
             raise AllAccountsCappedException(
                 retries=3, elapsed_secs=120.0, label='Task 42 [architect]',
             )
@@ -826,12 +859,16 @@ class TestStateMachineLegalityAndConsistency:
             'orchestrator.workflow.run_scoped_verification',
             AsyncMock(side_effect=AssertionError('run_scoped_verification must not be called')),
         )
+        _land_abandon_after_the_yield_read(scheduler, monkeypatch)
         caplog.set_level(logging.WARNING, logger=_EXIT_CONTRACT_LOGGER)
 
         report = await workflow.run()
 
-        assert report.outcome == WorkflowOutcome.BLOCKED
-        assert scheduler.statuses[tid][-1] == 'pending'
+        assert report.outcome == WorkflowOutcome.SOFT_CANCELLED
+        assert report.phase == workflow.machine.state
+        last = scheduler.statuses[tid][-1]
+        assert last == 'cancelled'
+        assert not outcome_allows_status(report.outcome, last)
         assert _exit_contract_records(caplog, 'violation') == []
         assert _exit_contract_events(event_store) == []
 
@@ -1038,10 +1075,35 @@ class TestStateMachineLegalityAndConsistency:
         report = await workflow.run()
 
         assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
         assert scheduler.statuses[workflow.task_id][-1] == 'pending'
         assert _exit_contract_records(caplog, 'store_unavailable') == []
         assert _exit_contract_records(caplog, 'violation') == []
         assert _exit_contract_events(event_store) == []
+
+    @pytest.mark.parametrize(
+        'drive', [
+            _drive_plan_into_lock_conflict,
+            _drive_replan_into_lock_conflict,
+            _drive_simple_task_into_lock_conflict,
+        ],
+        ids=['plan', 'replan', 'simple'],
+    )
+    @pytest.mark.parametrize('counts', [True, False], ids=['counted', 'uncounted'])
+    async def test_row6_lock_conflict_carries_whether_its_requeue_counts(
+        self, drive, counts, config, git_ops, task_assignment, monkeypatch,
+    ):
+        """A widening only sealed attempts refused requeues without a count (plans/start-on-queued-work-prd.md row 33)."""
+        workflow, _scheduler = drive(
+            config, git_ops, task_assignment, monkeypatch,
+            BlastRadiusResult(applied=False, counts_against_requeue_cap=counts),
+        )
+
+        report = await workflow.run()
+
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
+        assert report.counts_against_requeue_cap is counts
 
     async def test_row6_simple_task_give_up_falls_through_to_the_architect(
         self, config, git_ops, task_assignment, monkeypatch,
@@ -1292,7 +1354,7 @@ class TestHarnessConsumesTerminalReport:
                 modules=[],
             )
             sem = asyncio.Semaphore(1)
-            result = await harness._run_slot(assignment, sem)
+            result = await harness._run_slot(assignment, SlotLease(assignment.task_id, harness.scheduler, sem))
 
         assert result is not None
         return result
@@ -1503,7 +1565,7 @@ class TestStewardOutcomeRouting:
         """The SINGLE isinstance dispatch (workflow.py:8685-8759):
         StewardResolved -> REQUEUED via ``_requeue()``/pending, with NO
         timestamp-window/queue-forensics read — ``escalation_queue.get_by_task``
-        is never consulted for this outcome."""
+        is consulted only for the open-L1 hand-off override's level-1 read."""
         wf = _make_workflow(tmp_path=tmp_path, with_escalation_queue=True)
         wf._steward = MagicMock()
         wf._steward_outcome_channel = asyncio.Queue()
@@ -1518,7 +1580,10 @@ class TestStewardOutcomeRouting:
         wf.scheduler.set_task_status.assert_any_call(  # type: ignore[attr-defined]
             wf.task_id, 'pending',
         )
-        wf.escalation_queue.get_by_task.assert_not_called()  # type: ignore[union-attr]
+        queue = wf.escalation_queue
+        assert isinstance(queue, MagicMock)
+        reads = queue.get_by_task.call_args_list
+        assert all(c.kwargs.get('level') == 1 for c in reads), reads
 
     # -- Row 8: StewardTerminalDecision --------------------------------------
 
@@ -1645,7 +1710,8 @@ class TestStewardOutcomeRouting:
         filed at level 1 — now possible via ``escalate_blocker(level=1)`` —
         survives it BY CONSTRUCTION, with no ``agent_role`` predicate to
         defeat.  This pins that structural property against a future widening
-        of the sweep's scope.
+        of the sweep's scope.  The L1 is info so the open-L1 hand-off override
+        lets the requeue reach the sweep; a blocking one would divert it.
         """
         wf = _make_workflow(tmp_path=tmp_path, with_escalation_queue=True)
         wf._steward = MagicMock()
@@ -1656,7 +1722,7 @@ class TestStewardOutcomeRouting:
         wf.scheduler.get_status = AsyncMock(return_value='blocked')
         l0 = _make_escalation(id='esc-42-1', level=0, agent_role='orchestrator')
         l1 = _make_escalation(
-            id='esc-42-2', level=1, agent_role='steward',
+            id='esc-42-2', level=1, agent_role='steward', severity='info',
             category='infra_issue', summary='steward re-escalation',
         )
         wf.escalation_queue.get_by_task.side_effect = (  # type: ignore[union-attr]
@@ -1817,7 +1883,7 @@ class TestStewardOutcomeRouting:
 
 # ---------------------------------------------------------------------------
 # Boundary rows 10-11 — BlockDisposition (``classify_failure`` PRODUCER ↔ the
-# four independent ``AllAccountsCappedException`` cap-catch-site CONSUMERs),
+# three independent ``AllAccountsCappedException`` cap-catch-site CONSUMERs),
 # BD-1 / BD-2.
 # ---------------------------------------------------------------------------
 
@@ -1846,9 +1912,8 @@ def _public_exception_types(module):
 
 class TestBlockDispositionOneClassifierAndCompleteness:
     """Boundary rows 10-11 (PRD §9): ``classify_failure`` (PRODUCER) ↔ the
-    four independent ``AllAccountsCappedException`` cap-catch sites —
-    ``workflow.run()``, ``steward._pre_triage_suggestions``,
-    ``review_checkpoint.run_focused``, ``dry_run_unblock.run_dry_run_unblock``
+    three independent ``AllAccountsCappedException`` cap-catch sites —
+    ``workflow.run()``, ``review_checkpoint.run_focused``, ``dry_run_unblock.run_dry_run_unblock``
     (CONSUMERs) — plus the BD-2 completeness sweep, BD-1 / BD-2.
     """
 
@@ -1857,7 +1922,7 @@ class TestBlockDispositionOneClassifierAndCompleteness:
     def test_row10_two_distinct_cap_instances_classify_identically(self):
         """classify_failure is a function of the exception's TYPE alone —
         payload (retries/elapsed_secs/label) never affects the resolved
-        disposition, so all four cap sites below are guaranteed to consult
+        disposition, so all three cap sites below are guaranteed to consult
         an IDENTICAL BlockDisposition regardless of instance payload."""
         from shared.cli_invoke import AllAccountsCappedException
 
@@ -1903,48 +1968,12 @@ class TestBlockDispositionOneClassifierAndCompleteness:
         assert mark_blocked_spy.await_args is not None
         assert mark_blocked_spy.await_args.kwargs.get('escalate_to_human', False) is False
 
-    # -- Row 10 (BD-1): the other three sites consult the SAME classifier ----
+    # -- Row 10 (BD-1): the other two sites consult the SAME classifier ------
     # (sentinel-patched — proves consultation rather than a coincidental
     # literal match; reuses each sibling seam's own exposed helper factories,
     # imported function-locally — a local `from X import Y` binds Y only in
     # this function's namespace, so it does not collide with this module's
     # own row-8 `_make_escalation` module-level name.)
-
-    @pytest.mark.asyncio
-    async def test_row10_steward_pre_triage_consults_shared_classifier(self, caplog, make_steward):
-        import json
-        import logging
-
-        from shared.cli_invoke import AllAccountsCappedException
-        from test_suggestion_triage import _make_escalation, _make_suggestions
-
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        escalation = _make_escalation(detail=json.dumps(suggestions))
-        cap_exc = AllAccountsCappedException(
-            retries=2, elapsed_secs=30.0, label='Steward for task 42 [pre-triage]',
-        )
-        sentinel = BlockDisposition(
-            category=FailureCategory.NONE,
-            escalate_to_human=False,
-            requeue_kind=RequeueKind.BLOCK,
-            counts_against_requeue_cap=True,
-            reason_prefix='SENTINEL_steward_cap',
-            block_class=BlockClass.AGENT_FAILURE,
-        )
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry', AsyncMock(side_effect=cap_exc),
-        ), patch(
-            'orchestrator.steward.classify_failure', lambda _e: sentinel,
-        ), caplog.at_level(logging.WARNING, logger='orchestrator.steward'):
-            result = await steward._pre_triage_suggestions(escalation)
-
-        assert result is escalation
-        warning_texts = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any('sentinel_steward_cap' in t.lower() for t in warning_texts), (
-            f'Expected warning single-sourced from classify_failure, got: {warning_texts}'
-        )
 
     @pytest.mark.asyncio
     async def test_row10_review_checkpoint_consults_shared_classifier(

@@ -275,7 +275,7 @@ from fused_memory.models.reconciliation import (  # noqa: E402
 )
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.journal import ReconciliationJournal
+    from fused_memory.recon_state.journal import ReconciliationJournal
 
 _DEFAULT_ACCOUNTS_FILE = _REPO_ROOT / 'config' / 'usage-accounts.yaml'
 _PRECHECK_TIMEOUT_SECS = 120.0

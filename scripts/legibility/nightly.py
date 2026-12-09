@@ -43,7 +43,7 @@ from typing import NamedTuple, assert_never
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from legibility import (  # noqa: E402
+from legibility import (
     alarm,
     census_trigger,
     codebook,
@@ -51,6 +51,7 @@ from legibility import (  # noqa: E402
     digest,
     invariants,
     inventory,
+    layout,
     plan_deviation_census,
     sampling,
     session_ledger,
@@ -58,7 +59,7 @@ from legibility import (  # noqa: E402
     trickle_state,
     unlanded,
 )
-from legibility.config import (  # noqa: E402
+from legibility.config import (
     LegibilityConfig,
     TrickleCensusCaps,
     _require_absolute,
@@ -113,30 +114,44 @@ def resolve_config(
     :func:`legibility.config.load_config` -- never a directory-name guess.
     A candidate whose config fails to load (malformed YAML, schema error) is
     skipped rather than aborting the whole search. Raises
-    ``FileNotFoundError`` if no candidate matches.
+    ``FileNotFoundError`` if no candidate matches, naming every skipped
+    candidate with its load error, since *project_id*'s own config may be
+    among them.
     """
     roots = (
         [Path(r) for r in search_roots] if search_roots is not None
         else _default_search_roots()
     )
+    unloadable: list[str] = []
     for root in roots:
         if not root.is_dir():
             continue
         for candidate_root in sorted(root.iterdir()):
             if not candidate_root.is_dir():
                 continue
-            config_path = candidate_root / 'docs' / 'legibility' / 'legibility.yaml'
+            config_path = layout.config_path(candidate_root)
             if not config_path.is_file():
                 continue
             try:
                 cfg = load_config(config_path)
-            except Exception:
+            except Exception as exc:
+                unloadable.append(f'{config_path}: {type(exc).__name__}: {exc}')
                 continue
             if cfg.project_id == project_id:
                 return config_path, cfg
     raise FileNotFoundError(
         f'no legibility.yaml found for project_id={project_id!r} under '
         f'search roots {[str(r) for r in roots]!r}'
+        + _unloadable_candidates_note(unloadable)
+    )
+
+
+def _unloadable_candidates_note(unloadable: Sequence[str]) -> str:
+    if not unloadable:
+        return ''
+    return (
+        f'; {len(unloadable)} candidate legibility.yaml failed to load and may '
+        'be it:\n' + '\n'.join(unloadable)
     )
 
 
@@ -151,49 +166,22 @@ def select_scored_records(
 ) -> list[sampling.ScoredRecord]:
     """Enumerate *target_date*'s sessions for *cfg* and score each one with
     :func:`legibility.sampling.score_session`, the loop ``sampling.main``
-    uses too. A session whose first ``sessionId`` is in *skip_sessions* is
-    dropped before scoring, as ``census_window.SessionBatchSource._select``
-    drops a ledgered one."""
+    uses too. A session in *skip_sessions* is dropped before scoring by
+    :func:`legibility.sampling.drop_coded`, the filter
+    ``census_window.WindowBatchSource`` shares."""
     sessions = inventory.enumerate_sessions(
         projects_root, cfg.cwd_prefixes, target_date,
         agent_transcript_roots=inventory.resolve_agent_transcript_roots(
             cfg.project_root, cfg.agent_transcript_roots
         ),
     )
-    if skip_sessions:
-        uncoded = [
-            session for session in sessions
-            if sampling.peek_session_id(session.path) not in skip_sessions
-        ]
-        if len(uncoded) < len(sessions):
-            logger.info(
-                'legibility trickle: project=%s date=%s skipped %d already-coded session(s)',
-                cfg.project_id, target_date.isoformat(), len(sessions) - len(uncoded),
-            )
-        sessions = uncoded
-    return [sampling.score_session(session) for session in sessions]
-
-
-DEFAULT_MAX_DIGEST_BYTES = sampling.DEFAULT_DIGEST_MAX_BYTES
-"""Per-digest soft byte cap (PRD §7.2) — an ALIAS, not a second definition.
-
-Both the COST basis (:func:`select_digest_sessions`) and the RENDER basis
-(:func:`build_digests`) read this one name, so what the sampler charged is
-provably the digest that later gets produced. It binds to
-:data:`sampling.DEFAULT_DIGEST_MAX_BYTES` rather than re-declaring ``15360``
-because ``DEFAULT_MAX_DIGEST_BYTES`` and ``DEFAULT_DIGEST_MAX_BYTES`` are one
-word-order swap apart — trivially confusable at a call site, and if they were
-independent literals a drift between them would be invisible to every test
-(reviewer_comprehensive, task 3268 amendment pass). The alias is kept because
-this is the established public name for the nightly cap.
-
-The remaining independent literal is :func:`legibility.digest.build_digest`'s
-own ``max_bytes=15360`` default. ``digest.py`` is outside task 3268's locked
-scope, so collapsing all three into a single ``digest.DEFAULT_MAX_BYTES``
-(the reviewer's preferred shape, and where the §7.2 cap naturally belongs) is
-left to a follow-up; ``TestDigestByteCostFn.test_module_constant_matches_the_
-renderers_own_default`` pins the two against each other in the meantime so
-drift fails a test instead of silently mis-charging the budget."""
+    uncoded = sampling.drop_coded(sessions, skip_sessions)
+    if len(uncoded) < len(sessions):
+        logger.info(
+            'legibility trickle: project=%s date=%s skipped %d already-coded session(s)',
+            cfg.project_id, target_date.isoformat(), len(sessions) - len(uncoded),
+        )
+    return [sampling.score_session(session) for session in uncoded]
 
 
 def select_digest_sessions(
@@ -220,7 +208,7 @@ def select_digest_sessions(
 
     The byte budget (``cfg.budgets.max_daily_digest_bytes``) is charged
     against each candidate's ACTUAL rendered digest size, at exactly the
-    :data:`DEFAULT_MAX_DIGEST_BYTES` cap :func:`build_digests` will render
+    :data:`legibility.digest.DEFAULT_MAX_BYTES` cap :func:`build_digests` will render
     with -- the same constant on both sides, so ``bytes_used`` describes the
     digests this night actually produces. Charging the RAW transcript size
     instead over-charged the budget by 20x-500x (a 0.5-6.5MB session renders
@@ -263,7 +251,7 @@ def select_digest_sessions(
     return sampling.stratified_sample(
         scored, cfg,
         cost_fn=sampling.digest_byte_cost_fn(
-            max_bytes=DEFAULT_MAX_DIGEST_BYTES, build=build, rendered=rendered,
+            max_bytes=digest.DEFAULT_MAX_BYTES, build=build, rendered=rendered,
         ),
     )
 
@@ -276,7 +264,7 @@ def select_digest_sessions(
 def build_digests(
     selected: Sequence[sampling.ScoredRecord],
     *,
-    max_bytes: int = DEFAULT_MAX_DIGEST_BYTES,
+    max_bytes: int = digest.DEFAULT_MAX_BYTES,
     build=digest.build_digest,
     rendered: dict[tuple, str] | None = None,
 ) -> tuple[list[str], list[tuple[str, str]]]:
@@ -289,7 +277,7 @@ def build_digests(
     while COSTING these same records against the byte budget. A record whose
     digest is already in it is emitted from the cache rather than rendered a
     second time -- the cost basis and the render basis are the same constant
-    by construction (:data:`DEFAULT_MAX_DIGEST_BYTES`), so the cached text is
+    by construction (:data:`legibility.digest.DEFAULT_MAX_BYTES`), so the cached text is
     byte-identical to what a re-render would produce, and
     :func:`sampling.render_cache_key` makes a mismatched cap or builder a
     structural MISS rather than a wrong digest. Skipping the re-render matters
@@ -323,7 +311,7 @@ def build_digests(
             text = build(
                 record.path, agent_class_override=record.stratum, max_bytes=max_bytes,
             )
-        except Exception as exc:  # noqa: BLE001 - isolate, never propagate/fabricate
+        except Exception as exc:  # isolate, never propagate/fabricate
             extractor_failures.append((record.path.name, str(exc)))
             continue
         cache[key] = text
@@ -469,7 +457,8 @@ def evaluate_census_step(
     run, returning a :class:`CensusEvaluation`.
 
     *decide* (default ``census_trigger.decide_for_project``) makes the
-    FIRE/NO-FIRE call. On NO-FIRE, *launcher* is never called. On FIRE: if
+    FIRE/NO-FIRE call on *cfg* itself, the config this run loaded, so the
+    thresholds are never re-read from another file (task 3269). On NO-FIRE, *launcher* is never called. On FIRE: if
     *entrypoint_exists* (default: does ``scripts/legibility/census.py`` --
     task η -- exist) is False, this logs a LOUD "FIRE-WITHOUT-LAUNCH"
     warning and returns without calling *launcher* -- η is NOT a dependency
@@ -505,8 +494,8 @@ def evaluate_census_step(
         launcher = _default_census_launcher
 
     try:
-        decision = decide(cfg.project_root, now=now, completion_runner=completion_runner)
-    except Exception as exc:  # noqa: BLE001 - the census trigger must never fail the run
+        decision = decide(cfg, now=now, completion_runner=completion_runner)
+    except Exception as exc:  # the census trigger must never fail the run
         # The exception text is BOUNDED before it reaches either sink, and both
         # sinks are single-line: the WARNING becomes one nightly journal line,
         # and `census_line` is a one-line field on `NightlyResult`. An escaping
@@ -514,7 +503,7 @@ def evaluate_census_step(
         # YAML / pydantic error -- so it is truncated (and its newlines escaped) by
         # census_trigger's own log-hygiene helper rather than a second copy of
         # that logic here. Formatted once, so the two sinks cannot drift.
-        detail = f'{type(exc).__name__}: {census_trigger._bounded_repr(str(exc))}'
+        detail = f'{type(exc).__name__}: {census_trigger.bounded_repr(str(exc))}'
         logger.warning(
             'census trigger evaluation failed (%s) -- NO-FIRE; the nightly '
             'run is unaffected', detail,
@@ -568,7 +557,7 @@ def evaluate_census_step(
 
     try:
         launcher(cfg.project_root, config_path=config_path, caps=cfg.census.trickle_caps)
-    except Exception as exc:  # noqa: BLE001 - best-effort, never fail the run
+    except Exception as exc:  # best-effort, never fail the run
         logger.warning('legibility trickle: census launcher failed (best-effort): %s', exc)
 
     return CensusEvaluation(line, True, completion)
@@ -578,8 +567,6 @@ def evaluate_census_step(
 # run_nightly — full pipeline assembly: inventory -> sample -> digest ->
 # code -> merge -> docs-only commit -> census (PRD §5.5).
 # ---------------------------------------------------------------------------
-
-_CODEBOOK_RELPATH = Path('docs') / 'legibility' / 'confusion-codebook.yaml'
 
 DEFAULT_PROJECTS_ROOT = Path.home() / '.claude' / 'projects'
 
@@ -1051,6 +1038,7 @@ def _report_sample_outcome(
 
 def _record_trickle_progress(
     cfg: LegibilityConfig,
+    resolved_config_path: Path,
     sample: sampling.SampleResult,
     target_date: date,
     end: _NightEnd,
@@ -1091,7 +1079,7 @@ def _record_trickle_progress(
         night = trickle_state.fold_night(
             trickle_state.read_prior(cfg.project_id), cfg.project_id, run
         )
-        streak_landed = trickle_state.barren_streak_reached(night, max_barren_runs) and (
+        streak_landed = trickle_state.barren_escalation_due(night, max_barren_runs) and (
             _escalate_barren_streak(
                 cfg, night.state, target_date,
                 max_barren_runs=max_barren_runs, raise_alarm=raise_alarm,
@@ -1101,7 +1089,7 @@ def _record_trickle_progress(
             end.census is not None
             and trickle_state.completion_error_streak_reached(night)
             and _escalate_completion_error_streak(
-                cfg, night.state, target_date,
+                cfg, resolved_config_path, night.state, target_date,
                 census_line=end.census.line, raise_alarm=raise_alarm,
             ).landed
         )
@@ -1152,7 +1140,7 @@ def _best_effort_recording(project_id: str, target_date: date) -> Iterator[None]
     failure must never mask or replace the run's own outcome."""
     try:
         yield
-    except Exception as exc:  # noqa: BLE001 — deliberately total
+    except Exception as exc:  # deliberately total
         logger.warning(
             'legibility trickle: could not record run state for project=%s '
             'date=%s (%s: %s); the run itself is unaffected, but the '
@@ -1219,8 +1207,8 @@ def _escalate_barren_streak(
     that is running."""
     counters = night.counters
     summary = (
-        f'legibility trickle has produced nothing for {max_barren_runs} '
-        f'consecutive runs'
+        f'legibility trickle has produced nothing for '
+        f'{night.consecutive_barren_runs} consecutive runs'
     )
     detail = (
         f'project={cfg.project_id} date={target_date.isoformat()} '
@@ -1230,7 +1218,7 @@ def _escalate_barren_streak(
         f'budget_skipped={counters.budget_skipped} '
         f'last_productive_at={trickle_state.isoformat_or_none(night.last_productive_at)}. '
         f'Real confusion signal reached the sampling/budget stage on each of '
-        f'those runs and NOTHING was digested -- {max_barren_runs} '
+        f'those runs and NOTHING was digested -- {max_barren_runs} or more '
         f'consecutive means persistent config state, not a run of bad luck. '
         f'Remedy: {trickle_state.barren_remedy(counters)}. '
         f'Probe on demand with: check_trickle_progress.py '
@@ -1241,6 +1229,7 @@ def _escalate_barren_streak(
 
 def _escalate_completion_error_streak(
     cfg: LegibilityConfig,
+    config_path: Path,
     night: trickle_state.TrickleState,
     target_date: date,
     *,
@@ -1249,7 +1238,8 @@ def _escalate_completion_error_streak(
 ) -> Alarm:
     """Raise the COMPLETION_ERROR_STREAK alarm for *night*, on each night
     :func:`trickle_state.completion_error_streak_reached` owes it. WARNING
-    level, exit code 0, like the barren one."""
+    level, exit code 0, like the barren one. The reproduce command names
+    *config_path*, the config this pass decided on."""
     streak = night.completion_error_streak
     summary = (
         f'legibility census trigger: completion check failed on {streak} '
@@ -1260,7 +1250,8 @@ def _escalate_completion_error_streak(
         f'completion_error_streak={streak}. Last decision: {census_line}. '
         f'Until scripts/check_run_completion.py answers again (exit 0 or 75), '
         f'the census now fires on the novelty spike alone. Reproduce with: '
-        f'census_trigger.py evaluate --project-root {cfg.project_root}'
+        f'census_trigger.py evaluate --project-root {cfg.project_root} '
+        f'--config {config_path}'
     )
     return raise_alarm(AlarmKind.COMPLETION_ERROR_STREAK, summary, detail)
 
@@ -1326,14 +1317,18 @@ def run_nightly(
     distinction ``check_trickle_liveness.sh`` cannot make.
     *retry_recorder* (default :func:`trickle_state.record_retry`, which
     rewrites only the backlog) is the same seam for a retry pass.
-    *max_barren_runs* is the barren streak on which the pass posts its one
-    streak escalation.
+    *max_barren_runs* is the barren streak on which the pass first posts its
+    streak escalation; it re-posts at the multiples in
+    :data:`trickle_state.BARREN_ESCALATION_MULTIPLES`.
 
     *pass_kind* (:class:`PassKind`) has no default: it decides whether the
     pass moves the schedule cursor. A ``RETRY`` pass, run by
     :func:`run_scheduled_night` after the ``SCHEDULED`` one, skips sessions
     the session ledger already holds, never evaluates the census trigger,
-    and records through *retry_recorder*.
+    and records through *retry_recorder*. A ``SCHEDULED`` pass whose
+    *target_date* the recorded schedule cursor already reached
+    (:func:`trickle_state.schedule_reached`) draws the night's full sample
+    and codes only the selected sessions the ledger does not hold.
 
     The pass ends with one INFO line, :meth:`NightlyResult.journal_line`.
     """
@@ -1388,16 +1383,52 @@ def _load_config_for_project(
 
 
 def _ledgered_sessions(cfg: LegibilityConfig) -> frozenset[str]:
-    """The sessions *cfg*'s session ledger already holds; empty when it is
-    absent or unreadable."""
-    snapshot = session_ledger.read_ledger(session_ledger.ledger_path(cfg.project_id))
-    if snapshot.state is session_ledger.LedgerState.UNREADABLE:
-        logger.warning(
-            'legibility trickle: session ledger unreadable, so no already-coded '
-            'session is skipped this retry: %s',
-            snapshot.error,
+    """The sessions a pass must not code again, read from (never written to)
+    *cfg*'s session ledger by :func:`session_ledger.already_coded`'s rule."""
+    return session_ledger.already_coded(
+        session_ledger.read_ledger(session_ledger.ledger_path(cfg.project_id)), log=logger,
+    )
+
+
+class _LedgerSkips(NamedTuple):
+    """The ledgered sessions a pass leaves out of its sample, or out of what
+    it codes from its selection."""
+
+    before_sampling: frozenset[str] = frozenset()
+    from_selection: frozenset[str] = frozenset()
+
+
+def _ledger_skips(cfg: LegibilityConfig, pass_kind: PassKind, target_date: date) -> _LedgerSkips:
+    """A retry samples without what the ledger holds; a scheduled pass over a
+    date the schedule already reached samples the whole night and codes only
+    the selected sessions the ledger does not hold."""
+    match pass_kind:
+        case PassKind.RETRY:
+            return _LedgerSkips(before_sampling=_ledgered_sessions(cfg))
+        case PassKind.SCHEDULED:
+            prior = trickle_state.read_prior(cfg.project_id)
+            if trickle_state.schedule_reached(prior, target_date=target_date):
+                return _LedgerSkips(from_selection=_ledgered_sessions(cfg))
+            return _LedgerSkips()
+        case PassKind.MANUAL:
+            return _LedgerSkips()
+        case _:
+            assert_never(pass_kind)
+
+
+def _uncoded(
+    cfg: LegibilityConfig, sample: sampling.SampleResult, coded: frozenset[str], target_date: date,
+) -> list[sampling.ScoredRecord]:
+    """*sample*'s selection, in order, without the sessions in *coded*."""
+    to_code = [record for record in sample.selected if record.session_id not in coded]
+    if len(to_code) < len(sample.selected):
+        logger.info(
+            'legibility trickle: project=%s date=%s %d of %d selected session(s) '
+            'already-coded, not re-coded',
+            cfg.project_id, target_date.isoformat(),
+            len(sample.selected) - len(to_code), len(sample.selected),
         )
-    return snapshot.sessions
+    return to_code
 
 
 def _nothing_sampled() -> sampling.SampleResult:
@@ -1440,12 +1471,15 @@ def _run_configured_nightly(
     sample = _nothing_sampled()
     try:
         rendered: dict[tuple, str] = {}
-        sample = _select_stage(
-            cfg, seams.selector, projects_root, target_date, pass_kind, rendered=rendered,
+        skips = _ledger_skips(cfg, pass_kind, target_date)
+        sample = seams.selector(
+            cfg, projects_root if projects_root is not None else DEFAULT_PROJECTS_ROOT,
+            target_date, rendered=rendered, skip_sessions=skips.before_sampling,
         )
         _report_sample_outcome(cfg, sample, target_date, raise_alarm=raise_alarm)
         end = _code_and_land(
             cfg, resolved_config_path, seams, sample,
+            _uncoded(cfg, sample, skips.from_selection, target_date),
             rendered=rendered, target_date=target_date, now=now, pass_kind=pass_kind,
             raise_alarm=raise_alarm,
         )
@@ -1453,7 +1487,7 @@ def _run_configured_nightly(
         end = _crashed(exc, raise_alarm)
     try:
         retry_due = _record_trickle_progress(
-            cfg, sample, target_date, end,
+            cfg, resolved_config_path, sample, target_date, end,
             recorder=seams.recorder, retry_recorder=seams.retry_recorder,
             raise_alarm=raise_alarm, now=now, pass_kind=pass_kind,
             max_barren_runs=max_barren_runs,
@@ -1478,31 +1512,12 @@ def _crashed(exc: Exception, raise_alarm: _RaiseAlarm) -> _NightEnd:
     return _NightEnd(outcome=trickle_state.RunOutcome.FAILED, reason=summary)
 
 
-def _select_stage(
-    cfg: LegibilityConfig,
-    selector: Selector,
-    projects_root: Path | str | None,
-    target_date: date,
-    pass_kind: PassKind,
-    *,
-    rendered: dict[tuple, str],
-) -> sampling.SampleResult:
-    """The night's sample; a retry skips the sessions the ledger holds.
-    *rendered* is the render cache the digest stage reuses."""
-    skip_sessions = (
-        _ledgered_sessions(cfg) if pass_kind is PassKind.RETRY else frozenset()
-    )
-    return selector(
-        cfg, projects_root if projects_root is not None else DEFAULT_PROJECTS_ROOT,
-        target_date, rendered=rendered, skip_sessions=skip_sessions,
-    )
-
-
 def _code_and_land(
     cfg: LegibilityConfig,
     resolved_config_path: Path,
     seams: _NightSeams,
     sample: sampling.SampleResult,
+    to_code: Sequence[sampling.ScoredRecord],
     *,
     rendered: dict[tuple, str],
     target_date: date,
@@ -1512,7 +1527,7 @@ def _code_and_land(
 ) -> _NightEnd:
     """The stages after sampling, in order: digest, code, merge, commit,
     ledger, census. The first stage to end the night returns its end."""
-    digests = _digest_stage(seams.digest_builder, sample, rendered=rendered, raise_alarm=raise_alarm)
+    digests = _digest_stage(seams.digest_builder, to_code, rendered=rendered, raise_alarm=raise_alarm)
     if isinstance(digests, _NightEnd):
         return digests
     cb = _load_codebook(cfg)
@@ -1549,14 +1564,14 @@ def _code_and_land(
 
 def _digest_stage(
     digest_builder: DigestBuilder,
-    sample: sampling.SampleResult,
+    to_code: Sequence[sampling.ScoredRecord],
     *,
     rendered: dict[tuple, str],
     raise_alarm: _RaiseAlarm,
 ) -> list[str] | _NightEnd:
-    """One digest per selected session. A session the builder could not
+    """One digest per session to code. A session the builder could not
     digest fails the night loud (decision 8) before any coding."""
-    digests, extractor_failures = digest_builder(sample.selected, rendered=rendered)
+    digests, extractor_failures = digest_builder(to_code, rendered=rendered)
     if not extractor_failures:
         return digests
     summary = f'legibility trickle extractor crashed on {len(extractor_failures)} session(s)'
@@ -1567,7 +1582,7 @@ def _digest_stage(
 def _load_codebook(cfg: LegibilityConfig) -> dict:
     """*cfg*'s codebook, or an empty v2 document for a project onboarded
     without one."""
-    codebook_path = Path(cfg.project_root) / _CODEBOOK_RELPATH
+    codebook_path = layout.codebook_path(cfg.project_root)
     try:
         return codebook.load(codebook_path)
     except FileNotFoundError:
@@ -1686,14 +1701,14 @@ def _commit_stage(
     loud and never leaves its dump in the checkout
     (scripts/legibility/unlanded.py)."""
     if merge.mutated:
-        codebook.dump(merge.codebook, Path(cfg.project_root) / _CODEBOOK_RELPATH)
-        if _git_status_changed(cfg.project_root, _CODEBOOK_RELPATH):
+        codebook.dump(merge.codebook, layout.codebook_path(cfg.project_root))
+        if _git_status_changed(cfg.project_root, layout.CODEBOOK_RELPATH):
             message = f'legibility: nightly trickle sightings for {target_date.isoformat()}'
             refusal = _commit_refusal(committer, cfg.project_root, message)
             if refusal is None:
                 return True
             rollback = unlanded.roll_back(
-                cfg.project_root, [_CODEBOOK_RELPATH],
+                cfg.project_root, [layout.CODEBOOK_RELPATH],
                 project_id=cfg.project_id, label=f'trickle-{target_date.isoformat()}',
             )
             summary = 'legibility trickle codebook commit failed'
@@ -1715,7 +1730,7 @@ def _commit_refusal(
     """``None`` once *committer* lands the codebook dump, else why it did not:
     git's diagnostic, or the traceback of the committer's raise."""
     try:
-        result = committer(repo, [_CODEBOOK_RELPATH], message)
+        result = committer(repo, [layout.CODEBOOK_RELPATH], message)
     except Exception as exc:
         return ''.join(traceback.format_exception(exc))
     return None if result.ok else result.stderr
@@ -1751,7 +1766,7 @@ def _census_stage(
             cfg.project_id, target_date.isoformat(),
         )
         return None
-    state_path = census_trigger.census_state_path(cfg.project_root)
+    state_path = layout.census_state_path(cfg.project_root)
     anchor = _census_anchor(state_path)  # read BEFORE the synchronous launch
     evaluation = evaluate_census_step(
         cfg, now=now,
@@ -1792,6 +1807,18 @@ def _completion_arm(
 
 def _parse_date(value: str) -> date:
     return date.fromisoformat(value)
+
+
+def _parse_barren_threshold(value: str) -> int:
+    """``--max-barren-runs`` as an int >= 1. Below 1, no barren streak lands
+    on the escalation schedule, so the nightly's alarm would be silently off."""
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f'expected an integer, got {value!r}') from None
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f'must be 1 or greater, got {value!r}')
+    return parsed
 
 
 def run_scheduled_night(
@@ -1853,7 +1880,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     undated run is the scheduled night (yesterday UTC) plus any retry the
     backlog owes (:func:`run_scheduled_night`); a ``--date`` run is a single
     pass. ``--max-barren-runs`` is every pass's barren-streak escalation
-    threshold. ``--dry-run`` is accepted for forward operator visibility but not
+    threshold (first escalation; see
+    ``trickle_state.BARREN_ESCALATION_MULTIPLES``). ``--dry-run`` is accepted for forward operator visibility but not
     yet wired to any behavior change. Returns the first non-zero
     :attr:`NightlyResult.exit_code` among the passes, else 0.
 
@@ -1893,8 +1921,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     run_parser.add_argument(
-        '--max-barren-runs', type=int, default=trickle_state.DEFAULT_MAX_BARREN_RUNS,
-        help='Consecutive barren runs on which the nightly escalates (default: %(default)s).',
+        '--max-barren-runs', type=_parse_barren_threshold,
+        default=trickle_state.DEFAULT_MAX_BARREN_RUNS,
+        help=(
+            'Barren-streak threshold: the nightly escalates when the streak '
+            'reaches it and again at the multiples in '
+            'trickle_state.BARREN_ESCALATION_MULTIPLES (default: %(default)s).'
+        ),
     )
     run_parser.add_argument(
         '--dry-run', action='store_true',

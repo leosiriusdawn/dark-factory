@@ -19,7 +19,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
 from hook_checks_fixture import HELPER_TIMEOUT_SECS, parse_listing
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig

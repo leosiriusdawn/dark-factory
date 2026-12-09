@@ -36,10 +36,11 @@ from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.cli_stage_runner import StageResult
-from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
-    TaskKnowledgeSync,
-)
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
+from reconciliation.stage_builders import build_stage, run_stage
+
+pytestmark = pytest.mark.medium
 
 # The Stage-2 module-level post-run helpers. run()'s tail calls each of these
 # after super().run(); they are irrelevant to citation verification and would
@@ -47,20 +48,16 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
 # returns exactly as tests/test_stages.py already does.
 _STAGE2_POST_RUN_HELPERS = (
     'write_cycle_summary',
-    '_write_task_count_snapshot',
-    '_verify_task_count_snapshot_written',
     '_gc_recon_markers',
     '_sweep_stale_persistence_markers',
     '_sweep_stale_mem0_flag_markers',
     '_sweep_stale_mem0_flag_for_stage2_markers',
 )
 
-# The Stage-3 finding-side filters. Each is a pass-through for the
-# 'test_project' scope used here, but they are patched to the identity so a
-# future policy change to one of them cannot silently turn these tests green
-# by dropping the finding under test instead of verifying its citations.
+# The Stage-3 finding-side filters, patched to the identity so a change to
+# one of them cannot silently turn these tests green by dropping the finding
+# under test instead of verifying its citations.
 _STAGE3_FINDING_FILTERS = (
-    'filter_blocked_snapshot_findings',
     'filter_contamination_ceiling_findings',
 )
 
@@ -106,8 +103,7 @@ def _stage_result(flagged: list[dict[str, Any]]) -> StageResult:
 
 async def _run_stage2(deps: dict, flagged: list[dict[str, Any]]):
     """Drive TaskKnowledgeSync.run() through the real BaseStage assembly path."""
-    stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **deps, recon_report_state=None)
-    stage._current_run_id = 'run-stage2-cite'
+    stage = build_stage(TaskKnowledgeSync, deps, recon_report_state=None)
 
     stack = [
         patch(
@@ -115,9 +111,6 @@ async def _run_stage2(deps: dict, flagged: list[dict[str, Any]]):
             new=AsyncMock(return_value=_stage_result(flagged)),
         ),
         patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-        patch.object(
-            stage, '_maybe_queue_briefing_refresh_tasks', new=AsyncMock(return_value=None)
-        ),
         patch.object(stage, '_apply_post_flight_guards', new=AsyncMock(return_value=None)),
         patch.object(
             stage, '_run_entity_standing_decision_growth_sweep', new=AsyncMock(return_value=None)
@@ -138,14 +131,15 @@ async def _run_stage2(deps: dict, flagged: list[dict[str, Any]]):
     with ExitStack() as patches:
         for manager in stack:
             patches.enter_context(manager)
-        return await stage.run(
+        return await run_stage(
+            stage,
             [], Watermark(project_id='test_project'), [], run_id='run-stage2-cite'
         )
 
 
 async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]):
     """Drive IntegrityCheck.run() (the STAGE3_REPORT_SCHEMA stage) the same way."""
-    stage = IntegrityCheck(StageId.integrity_check, **deps, recon_report_state=None)
+    stage = build_stage(IntegrityCheck, deps, recon_report_state=None)
 
     stack = [
         patch(
@@ -154,14 +148,14 @@ async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]):
         ),
         patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
         patch(
-            'fused_memory.reconciliation.stages.task_knowledge_sync'
+            'fused_memory.reconciliation.stages.integrity_check'
             '.filter_false_phantom_task_creation_flags',
             new=AsyncMock(side_effect=lambda *, taskmaster, known_projects, flags: flags),
         ),
     ]
     stack += [
         patch(
-            f'fused_memory.reconciliation.stages.task_knowledge_sync.{name}',
+            f'fused_memory.reconciliation.stages.integrity_check.{name}',
             side_effect=lambda items, **_kw: items,
         )
         for name in _STAGE3_FINDING_FILTERS
@@ -174,7 +168,8 @@ async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]):
     with ExitStack() as patches:
         for manager in stack:
             patches.enter_context(manager)
-        return await stage.run(
+        return await run_stage(
+            stage,
             [], Watermark(project_id='test_project'), [], run_id='run-stage3-cite'
         )
 
@@ -347,8 +342,7 @@ async def _run_stage2_with_rrs(deps: dict, state, cited: tuple[str, ...]):
     """
     from fused_memory.reconciliation.cli_stage_runner import StageResult
 
-    stage = TaskKnowledgeSync(StageId.task_knowledge_sync, **deps, recon_report_state=state)
-    stage._current_run_id = _RRS_RUN_ID
+    stage = build_stage(TaskKnowledgeSync, deps, recon_report_state=state)
 
     async def _fake_cli(**_kwargs):
         finding_id = state.add_finding(
@@ -372,9 +366,6 @@ async def _run_stage2_with_rrs(deps: dict, state, cited: tuple[str, ...]):
             new=AsyncMock(side_effect=_fake_cli),
         ),
         patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
-        patch.object(
-            stage, '_maybe_queue_briefing_refresh_tasks', new=AsyncMock(return_value=None)
-        ),
         patch.object(stage, '_apply_post_flight_guards', new=AsyncMock(return_value=None)),
         patch.object(
             stage, '_run_entity_standing_decision_growth_sweep', new=AsyncMock(return_value=None)
@@ -391,7 +382,8 @@ async def _run_stage2_with_rrs(deps: dict, state, cited: tuple[str, ...]):
     with ExitStack() as patches:
         for manager in stack:
             patches.enter_context(manager)
-        return await stage.run(
+        return await run_stage(
+            stage,
             [], Watermark(project_id='test_project'), [], run_id=_RRS_RUN_ID
         )
 

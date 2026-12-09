@@ -40,6 +40,8 @@ import pytest
 from git_listing import listed_files
 from shared.merge_subject import format_merge_subject
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 REPO_ROOT = Path(__file__).parents[2]
 
 COUNTEREXAMPLE_MARKER = 'marker-search-guard: counterexample'

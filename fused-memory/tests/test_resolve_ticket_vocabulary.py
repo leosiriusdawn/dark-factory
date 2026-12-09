@@ -33,10 +33,12 @@ from fused_memory.middleware.ticket_store import (
     TicketStatus,
     TicketStore,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation import recon_self_model
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 WAIT_SECONDS = 30.0
 

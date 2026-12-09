@@ -147,7 +147,7 @@ tasks:
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: gpt-6-astra
+      pattern: CODEX_TERRA_MODEL = 'gpt-6\.[0-9]+-terra'
       paths:
       - orchestrator/src/orchestrator/evals/configs.py
       expect: present
@@ -540,7 +540,7 @@ tasks:
       kind: grep
       pattern: run_architect_eval
       paths:
-      - orchestrator/src/orchestrator/shadow_eval.py
+      - orchestrator/src/orchestrator/evals/shadow_invocation.py
       expect: present
   - name: leg1-leg2-linked-by-a-column
     binding: 'FAIL as specified, resolved — the PRD linked legs ''by cell_id prefix''

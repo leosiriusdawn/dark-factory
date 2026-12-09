@@ -1,6 +1,6 @@
 """Internal task writers that never cross MCP dispatch meet the storage gate legibly.
 
-The MCP boundary guard (``server/markup_guard.py::install_markup_guard``)
+The MCP boundary guard (``server/boundary_guards.py::install_boundary_guards``)
 cannot see these writers: they run below it, in-process, and reach
 ``SqliteTaskBackend`` directly. Task 4419 guards the backend's two write
 sinks; these tests drive the two riskiest internal writers over a real
@@ -12,7 +12,7 @@ The combine is driven through ``TaskInterceptor.submit_task`` and
 ``resolve_ticket``, with the curator injected through the constructor, so the
 refused combine is observed as callers see it: degraded to a clean create.
 The briefing refresh is driven through
-``fused-memory/src/fused_memory/reconciliation/stages/task_knowledge_sync.py::queue_briefing_refresh_tasks``.
+``fused-memory/src/fused_memory/reconciliation/policies/briefing_refresh.py::queue_briefing_refresh_tasks``.
 
 Specimens are composed from ``shared.toolcall_markup``'s spellings, never
 written raw (the Sentinel-literal hazard in ``shared/src/shared/toolcall_markup.py``).
@@ -35,8 +35,8 @@ from fused_memory.middleware.curator_types import CuratorDecision, RewrittenTask
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.models.scope import ProjectRoot
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.reconciliation.stages.task_knowledge_sync import (
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.reconciliation.policies.briefing_refresh import (
     queue_briefing_refresh_tasks,
 )
 

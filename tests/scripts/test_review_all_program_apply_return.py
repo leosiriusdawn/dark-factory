@@ -26,6 +26,8 @@ from review_all_program_cli import (
 )
 from review_all_program_fixture import FIXTURE_DIR, FakeStore, load_state, running_fake_store
 
+pytestmark = pytest.mark.medium
+
 state = load_state()
 
 S1_PRD = 'plans/review-all-fixture-s1-prd.md'
@@ -260,6 +262,32 @@ def _with_lead_note(data: dict[str, Any]) -> None:
     data['lead_actions'] = [
         {'op': 'note', 'task': 105, 'target': None, 'text': 'Watch C1.', 'needs_human': False},
     ]
+
+
+CANCEL_CHILDREN = {
+    '105': {'action': 'repoint', 'onto': [101]},
+    '106': {'action': 'keep'},
+}
+
+
+def _with_lead_cancel(data: dict[str, Any]) -> None:
+    data['lead_actions'].append({
+        'op': 'cancel', 'task': 104, 'target': [101], 'text': 'subsumed by 101',
+        'needs_human': True, 'children': CANCEL_CHILDREN,
+    })
+
+
+def test_a_cancel_action_is_recorded_with_its_children_map(env: ProgramEnv) -> None:
+    _applied(env, 'S1.author.json')
+    proc = env.run('apply_return.py', _inbox_variant(env, 'S1.decompose.json', _with_lead_cancel))
+    assert proc.returncode == 0, _output(proc)
+    actions = {line['id']: line for line in _ledger(env) if line['op'] == 'action'}
+    assert actions['A3']['lead_op'] == 'cancel'
+    assert actions['A3']['children'] == {
+        '105': {'action': 'repoint', 'onto': (101,)},
+        '106': {'action': 'keep'},
+    }
+    assert 'children' not in actions['A1'] and 'children' not in actions['A2']
 
 
 def test_action_ids_stay_dense_across_returns(env: ProgramEnv) -> None:

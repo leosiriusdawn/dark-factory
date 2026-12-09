@@ -58,6 +58,7 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
 )
 from orchestrator.overlap_footprint import Footprint, get_overlap_detector
+from orchestrator.rebase_recovery import WedgedWorktreeError
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -182,12 +183,14 @@ def _worker_constants() -> tuple[int, str]:
 class SuffixConflictTracker:
     """Owns the two-layer suffix-conflict state + logic (task δ=1988).
 
-    Constructed with five narrow accessor callables — ``git_ops``,
+    Constructed with six narrow accessor callables — ``git_ops``,
     ``lane_buffers``, ``frozen_requests``, ``frozen_prefix_tip``,
-    ``retire_item`` — instead of a worker reference, so the tracker is fully
-    unit-testable without a :class:`SpeculativeMergeWorker`.  ``retire_item``
-    is required: a request diverted out of its lane must leave the caller's
-    lifecycle registry too.  All five are captured as callables (not
+    ``retire_item``, ``is_reserved`` — instead of a worker reference, so the
+    tracker is fully unit-testable without a :class:`SpeculativeMergeWorker`.
+    ``retire_item`` is required: a request diverted out of its lane must leave
+    the caller's lifecycle registry too. ``is_reserved`` names the requests a
+    deep chain holds for its tip verify, which the bounce leaves alone.  All
+    six are captured as callables (not
     their values, and not a bound-method snapshot) so the tracker always
     re-reads the caller's live state at call time, including a
     :class:`~orchestrator.git_ops.GitOps` reassigned on the caller *after*
@@ -213,8 +216,10 @@ class SuffixConflictTracker:
         frozen_requests: Callable[[], tuple[MergeRequest, ...]],
         frozen_prefix_tip: Callable[[str], str],
         retire_item: Callable[[str], None],
+        is_reserved: Callable[[str], bool],
     ) -> None:
         self._git_ops = git_ops
+        self._is_reserved = is_reserved
         self._lane_buffers = lane_buffers
         self._frozen_requests = frozen_requests
         self._frozen_prefix_tip = frozen_prefix_tip
@@ -532,13 +537,25 @@ class SuffixConflictTracker:
         if not _any_probe_error:
             self.signature = sig
 
+    async def _rebase_onto_frozen_tip(self, req: MergeRequest, frozen_tip: str) -> str | None:
+        """Rebase *req* onto *frozen_tip*; the escalation reason when it did not land."""
+        try:
+            if await self._git_ops().rebase_onto_main(req.worktree, onto=frozen_tip):
+                return None
+        except WedgedWorktreeError as wedged:
+            return (
+                f'failed to rebase onto frozen tip {frozen_tip!r} and its abort left '
+                f'the worktree mid-rebase: {wedged}'
+            )
+        return f'has a real rebase conflict onto frozen tip {frozen_tip!r}'
+
     async def bounce_conflicting_suffix_items(self) -> None:
         """η=1892 graph-time bounce: divert suffix items that conflict with the frozen tip.
 
         For each request_id in ``graph.conflicts_with_main``:
 
         1. Skip :class:`GroupMergeRequest` items (trains keep their existing
-           TRAIN_REBASE_CONFLICT path).
+           TRAIN_REBASE_CONFLICT path), and requests a deep chain reserves.
         2. Emit a structured ``needs_rebase`` log line.
         3. Bump the bounce registry; if the count exceeds :data:`MERGE_BOUNCE_CAP`
            → escalate via :meth:`_escalate` (ordinal-bearing reason) WITHOUT
@@ -548,7 +565,8 @@ class SuffixConflictTracker:
            - True (clean) → leave the item in the lane buffer (re-queue);
              the future and ``merge_first_enqueued_at`` are untouched.
            - False (real conflict) → escalate via :meth:`_escalate`
-             (ordinal-bearing reason).
+             (ordinal-bearing reason); so does a ``WedgedWorktreeError``,
+             whose reason says the abort left the worktree mid-rebase.
 
         After processing any bounce, set ``signature = None`` so the next
         :meth:`recompute` call re-probes reality (prevents a successfully-
@@ -607,6 +625,10 @@ class SuffixConflictTracker:
             lane, req = found
             if isinstance(req, GroupMergeRequest):
                 continue  # trains keep their own TRAIN_REBASE_CONFLICT path
+            if self._is_reserved(rid):
+                # A deep chain's link (task 7720): its tree is under a tip
+                # verify, and the walk lands its built merge commit, not its branch.
+                continue
 
             branch = req.branch.bare_id
             logger.info(
@@ -632,8 +654,8 @@ class SuffixConflictTracker:
                 continue
 
             # Attempt mechanical rebase onto the frozen tip.
-            clean = await self._git_ops().rebase_onto_main(req.worktree, onto=frozen_tip)
-            if clean:
+            unlanded = await self._rebase_onto_frozen_tip(req, frozen_tip)
+            if unlanded is None:
                 # Clean rebase — item stays in the lane buffer (re-queued).
                 # Future and merge_first_enqueued_at are untouched.
                 #
@@ -653,15 +675,14 @@ class SuffixConflictTracker:
                     req.task_id, branch, frozen_tip,
                 )
             else:
-                # Real conflict — remove from lane buffer and escalate.
+                # Real conflict or wedged worktree — remove from lane buffer and escalate.
                 ordinal = self._escalate(
-                    lane, req, f'has a real rebase conflict onto frozen tip {frozen_tip!r}',
-                    self.graph.conflict_evidence.get(rid),
+                    lane, req, unlanded, self.graph.conflict_evidence.get(rid),
                 )
                 logger.warning(
-                    '_bounce_conflicting_suffix_items: rebase conflict task_id=%s '
-                    'branch=%s onto=%s escalation=#%d; escalating',
-                    req.task_id, branch, frozen_tip, ordinal,
+                    '_bounce_conflicting_suffix_items: rebase did not land task_id=%s '
+                    'branch=%s onto=%s escalation=#%d; escalating: %s',
+                    req.task_id, branch, frozen_tip, ordinal, unlanded,
                 )
 
         if _any_bounced:

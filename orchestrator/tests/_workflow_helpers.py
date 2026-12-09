@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _defect_records_fake import FakeDefectRecords
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
 from escalation.models import Escalation
@@ -31,13 +32,18 @@ from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.locking import normalize_lock
 from shared.task_submit import SubmitFailed, SubmitOutcome
+from shared.testing import make_gate_mock
+from shared.testing_parking_gate import make_parking_gate_mock
 
+from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.escalation_rulings import Ruling
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.harness import Harness
+from orchestrator.lock_table import UncontestedAcquisition
 from orchestrator.mcp.verdict_tools import (
     _envelope as _verdict_envelope,
 )
@@ -47,6 +53,8 @@ from orchestrator.mcp.verdict_tools import (
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.module_charter import sanitize_files_for_persist
+from orchestrator.pin_reservation import Blocker, BlockerKind
+from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import (
     BlastRadiusResult,
     TaskAssignment,
@@ -55,6 +63,9 @@ from orchestrator.scheduler import (
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
+
+if TYPE_CHECKING:
+    from orchestrator.branch_stack import StackTarget
 
 
 class FakeMcp:
@@ -88,6 +99,14 @@ class FakeScheduler:
         # BlastRadiusResult every call reports (default: applied).
         self.blast_radius_calls: list[tuple[list[str], list[str], list[str] | None]] = []
         self.blast_radius_result = BlastRadiusResult(applied=True)
+        # Live-slot widen (task 3090): each key in contested_modules comes back
+        # contested by the mapped holder; every other key not yet in
+        # uncontested_held is acquired, and a held key is skipped, as
+        # lock_table.py::ModuleLockTable.acquire_uncontested does. Calls are
+        # recorded as (task_id, modules, reason); status is never written.
+        self.contested_modules: dict[str, str] = {}
+        self.uncontested_held: set[str] = set()
+        self.acquire_uncontested_calls: list[tuple[str, list[str], str]] = []
         # Scope-grant direct metadata.files persist seam (task 2505, step-18):
         # every update_task(task_id, metadata) call is recorded here so the
         # same-module scope-grant persist path (which writes metadata.files
@@ -99,6 +118,8 @@ class FakeScheduler:
         # writes are absorbed, every other write lands.
         self.blocked_write_suppressed_ids: set[str] = set()
         self.submit_task_calls: list[tuple[dict, float]] = []
+        # declare_defect / record_defect_outcome, folded into task_data.
+        self.defect_records = FakeDefectRecords(self.task_data)
 
     async def set_task_status(
         self,
@@ -167,6 +188,24 @@ class FakeScheduler:
             await self.set_task_status(task_id, 'pending')
         return result
 
+    async def acquire_uncontested(
+        self, task_id: str, modules: list[str], /, *, reason: str,
+    ) -> UncontestedAcquisition:
+        self.acquire_uncontested_calls.append((task_id, list(modules), reason))
+        acquired = tuple(
+            m for m in modules
+            if m not in self.contested_modules and m not in self.uncontested_held
+        )
+        self.uncontested_held.update(acquired)
+        return UncontestedAcquisition(
+            acquired=acquired,
+            contested=tuple(
+                Blocker(m, self.contested_modules[m], BlockerKind.HELD)
+                for m in modules
+                if m in self.contested_modules
+            ),
+        )
+
     async def get_status(self, task_id: str) -> str | None:
         history = self.statuses.get(task_id)
         return history[-1] if history else None
@@ -193,9 +232,23 @@ class FakeScheduler:
         self.update_task_calls.append((task_id, metadata))
         return True
 
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool:
+        return True
+
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = 15
     ) -> dict:
+        if self.defect_records.handles(name):
+            return await self.defect_records.dispatch(name, arguments)
         return {}
 
     async def submit_task(self, arguments: dict, *, timeout: float = 30) -> SubmitOutcome:
@@ -447,6 +500,38 @@ def fixed_prompt(text: str) -> PromptBuilder:
     return build_prompt
 
 
+def start_session(iwcr_kwargs: dict[str, Any]) -> str:
+    """Start an attempt the way ``invoke_with_cap_retry`` does, and return its session.
+
+    The one way a test double of ``invoke_with_cap_retry`` models "an attempt
+    started": it fires the caller's ``on_session_start`` with the session the
+    attempt runs, ``--resume`` over ``--session-id``. A double that is not
+    handed the callback fails loud with ``KeyError``.
+    """
+    session_id = iwcr_kwargs.get('resume_session_id') or iwcr_kwargs['session_id']
+    iwcr_kwargs['on_session_start'](session_id)
+    return session_id
+
+
+def _invoke_gate_attrs() -> dict[str, Any]:
+    """What ``TaskWorkflow._invoke`` reads off its usage gate beyond ``make_gate_mock``'s defaults."""
+    return {'scope_capacity_snapshot': MagicMock(return_value={})}
+
+
+def open_usage_gate() -> MagicMock:
+    """A usage gate that grants ``TaskWorkflow._invoke`` a slot at once."""
+    return make_gate_mock(**_invoke_gate_attrs())
+
+
+def parking_usage_gate() -> tuple[MagicMock, asyncio.Event]:
+    """A usage gate whose slot entry parks forever, as the cap wait does.
+
+    The returned event is set once a call has parked, so a test can cancel a
+    ``TaskWorkflow._invoke`` that never got a slot.
+    """
+    return make_parking_gate_mock(**_invoke_gate_attrs())
+
+
 def invoke_stub_awaiting_builder(result: AgentResult) -> AsyncMock:
     """An ``_invoke`` double that awaits its prompt builder, then returns *result*.
 
@@ -468,12 +553,15 @@ class FakeBriefing:
         self, task: dict, worktree=None, context: str | None = None,
         *, include_prior_proposals: bool = False,
         committed_work: list[dict] | None = None,
+        rulings: Sequence[Ruling] = (),
+        retired_reviews: Sequence[RetiredReview] = (),
     ) -> str:
         return f'Plan task: {task.get("title", "")}'
 
     async def build_plan_completion_prompt(
         self, task: dict, partial_plan: dict, worktree=None,
         context: str | None = None,
+        *, rulings: Sequence[Ruling] = (),
     ) -> str:
         return f'Complete partial plan: {task.get("title", "")}'
 
@@ -481,13 +569,16 @@ class FakeBriefing:
         self, plan: dict, context: str | None = None,
         rebase_notice: dict | None = None, task_id: str | None = None,
         wip_notice: list[dict] | None = None,
+        *, rulings: Sequence[Ruling] = (),
+        scope_drift=None,
     ) -> str:
         return 'Implement the plan'
 
     async def build_debugger_prompt(
         self, failures: str, plan: dict, context: str | None = None,
         task_id: str | None = None,
-        *, attempt_context=None,
+        *, attempt_context=None, scope_drift=None,
+        rulings: Sequence[Ruling] = (),
     ) -> str:
         return f'Fix: {failures[:100]}'
 
@@ -496,6 +587,7 @@ class FakeBriefing:
         *, amendment_suggestions: list[dict] | None = None,
         task: dict | None = None,
         open_info_notes: Sequence[Escalation] | None = None,
+        rulings: Sequence[Ruling] = (),
     ) -> str:
         # `amendment_suggestions` is keyword-only in both the Protocol and
         # the production method; it was positional-or-keyword here, which is
@@ -507,6 +599,7 @@ class FakeBriefing:
         self, reviewer_type: str, subject: ReviewSubject, context: str | None = None,
         *, amendment_suggestions: list[dict] | None = None,
         open_info_notes: Sequence[Escalation] | None = None,
+        rulings: Sequence[Ruling] = (),
     ) -> str:
         first_path = subject.change.files[0].path if subject.change.files else ''
         return f'Review-d2 ({reviewer_type}): {first_path}'
@@ -531,19 +624,29 @@ class FakeBriefing:
         escalation_summary: str,
         resolution: str,
         worktree=None,
+        *, scope_drift=None,
     ) -> str:
         return f'Resume: {resolution[:100]}'
+
+    async def build_scope_drift_followup_prompt(
+        self, plan: dict, scope_drift, task_id: str | None = None,
+    ) -> str:
+        return 'Settle the contested scope request'
 
     async def build_amender_prompt(
         self, plan: dict, suggestions: list, locked_modules: list,
         context: str | None = None, task_id: str | None = None,
+        *, rulings: Sequence[Ruling] = (),
+        scope_drift=None,
+        findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> str:
         return 'Amend the plan'
 
     async def build_revalidation_prompt(
         self, task: dict, existing_plan: dict, changed_files: list,
         worktree=None, context: str | None = None, *, text_drift=None,
-        integrity_refusal=None,
+        integrity_refusal=None, rulings: Sequence[Ruling] = (),
+        retired_reviews: Sequence[RetiredReview] = (),
     ) -> str:
         return f'Revalidate: {task.get("title", "")}'
 
@@ -560,13 +663,56 @@ class FakeBriefing:
 
     async def build_replan_prompt(
         self, task: dict, review_feedback: str, context: str | None = None,
+        *, rulings: Sequence[Ruling] = (),
     ) -> str:
         return f'Replan: {review_feedback[:100]}'
 
     async def build_simple_task_prompt(
         self, task: dict, worktree=None, context: str | None = None,
+        *, rulings: Sequence[Ruling] = (),
     ) -> str:
         return f'Simple task: {task.get("title", "")}'
+
+
+def lib_task_assignment(task_id: str) -> TaskAssignment:
+    """A pending assignment for *task_id* that declares and locks only ``lib``."""
+    return TaskAssignment(
+        task_id=task_id,
+        task={
+            'id': task_id,
+            'title': 'X',
+            'description': 'Y',
+            'status': 'pending',
+            'metadata': {'files': ['lib']},
+            'dependencies': [],
+        },
+        modules=['lib'],
+    )
+
+
+def submit_blocking_l0(
+    queue: EscalationQueue,
+    task_id: str,
+    *,
+    agent_role: str,
+    category: str,
+    summary: str,
+    detail: str = '',
+    dedupe_fingerprint: str | None = None,
+) -> Escalation:
+    """Submit a pending blocking level-0 escalation for *task_id* and return it."""
+    esc = Escalation(
+        id=queue.make_id(task_id),
+        task_id=task_id,
+        agent_role=agent_role,
+        severity='blocking',
+        category=category,
+        summary=summary,
+        detail=detail,
+        dedupe_fingerprint=dedupe_fingerprint,
+    )
+    queue.submit(esc)
+    return esc
 
 
 def _make_resolving_steward(queue: EscalationQueue, task_id: str) -> type:
@@ -577,7 +723,7 @@ def _make_resolving_steward(queue: EscalationQueue, task_id: str) -> type:
     """
 
     class _FakeSteward:
-        def __init__(self, wt_path, cfg_dir):  # noqa: ARG002
+        def __init__(self, wt_path, cfg_dir):
             self._outcome_channel = None
             self._wip_probe = None
 
@@ -617,7 +763,7 @@ def _make_status_setting_steward(
     """
 
     class _FakeSteward:
-        def __init__(self, wt_path, cfg_dir):  # noqa: ARG002
+        def __init__(self, wt_path, cfg_dir):
             self._outcome_channel = None
             self._wip_probe = None
 
@@ -725,6 +871,7 @@ def _make(
     git_ops.get_main_sha = get_main_sha
     git_ops.resolve_branch_sha = AsyncMock(return_value=None)
     git_ops.has_uncommitted_work = AsyncMock(return_value=False)
+    git_ops.own_delta_cut = AsyncMock(return_value=None)
     git_ops.find_task_citation_commit = AsyncMock(return_value=landing_citation)
     git_ops.commit_effect_present_in_main = AsyncMock(
         return_value=landing_effect_present,
@@ -1053,6 +1200,7 @@ class AgentStub:
                     so.get('reviewer'), so.get('verdict'),
                     so.get('issues'), so.get('summary'),
                     note_dispositions=so.get('note_dispositions'),
+                    defect_rulings=so.get('defect_rulings'),
                 )
             return result
         elif role == 'merger':
@@ -1258,6 +1406,7 @@ def _build_workflow_with_escalation(
     spawn_merge_worker: bool = True,
     steward_factory: type | None = None,
     queue: EscalationQueue | None = None,
+    stack_target: StackTarget | None = None,
 ) -> tuple[TaskWorkflow, FakeScheduler, EscalationQueue]:
     """Wire up a TaskWorkflow with an EscalationQueue attached.
 
@@ -1266,7 +1415,8 @@ def _build_workflow_with_escalation(
     merge work; omitting create_task avoids the 'Task was destroyed but it is
     pending!' warning in pytest teardown.  ``queue`` lets a caller submit
     records, and build a steward that closes over the queue, before the
-    workflow exists; ``steward_factory`` goes to the public constructor argument.
+    workflow exists; ``steward_factory`` and ``stack_target`` go to the public
+    constructor arguments of the same names.
     """
     scheduler = FakeScheduler()
     queue = queue if queue is not None else EscalationQueue(tmp_path / 'escalation_queue')
@@ -1287,6 +1437,7 @@ def _build_workflow_with_escalation(
         merge_queue=merge_queue,
         merge_worker=worker,
         steward_factory=steward_factory,
+        stack_target=stack_target,
     )
     return workflow, scheduler, queue
 

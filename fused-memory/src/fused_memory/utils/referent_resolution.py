@@ -91,7 +91,7 @@ _DECLARED_REFERENT_HINT = (
 
 
 def render_referent_declaration_guidance() -> str:
-    """Teach a writing agent to declare referents, in the shape this module enforces.
+    """Teach a writing agent what to record, and to declare its referents in the shape this module enforces.
 
     Composes :data:`_DECLARED_REFERENT_HINT` verbatim, so the shape sentence an
     agent is taught is the one its rejection would quote. Plain text built from
@@ -100,7 +100,12 @@ def render_referent_declaration_guidance() -> str:
     runs its worked example through the live gate.
     """
     return (
-        '## Declaring What a Write Is About\n'
+        '## Recording What Happened, and What It Is About\n'
+        'Record what happened, with its date, and declare the task it is about in '
+        "`entities`. Do not record a task's status as a standing fact: status words "
+        'go stale, and the task store answers what is true now. The replies of '
+        '`add_memory`, `add_episode` and `update_memory` carry `task_facts`, the live '
+        'facts of every task the text names or declares; read them.\n'
         '`add_memory` and `add_episode` take an optional `entities` argument naming '
         'the referents the write is about. It has three states: omitting it means you '
         'never considered them, and they are inferred from metadata or the content; '
@@ -110,7 +115,7 @@ def render_referent_declaration_guidance() -> str:
         'near-miss typo of a declared task number, or that number under another '
         'project. If the id is wrong, fix it; if it is right, write `task NNN` in '
         'the content so the scan can corroborate it. For example:\n'
-        '`add_memory(content="Task 3127\'s retry loop swallows the timeout", '
+        '`add_memory(content="On 2026-11-20 task 3127\'s retry loop swallowed the timeout", '
         "category=..., project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`"
     )
 
@@ -255,7 +260,7 @@ def local_referent(referent: Referent, *, group_id: str) -> Referent:
 
     PUBLIC, unlike its :func:`_local_project` collaborator, because the rule has
     a FOURTH consumer outside this module: the verification sub-pass
-    (``memory_service._verify_episode_referents``, PRD leaf ζ) parses edge
+    (``episode_identity.EpisodeIdentityReconciler._verify_episode_referents``, PRD leaf ζ) parses edge
     ENDPOINT NODE NAMES with :func:`~fused_memory.utils.canonical_labels.parse_node_name`
     and compares the result against referents that came through this module. A
     bare parse keeps the qualifier, so in group ``'dark_factory'`` an endpoint
@@ -351,16 +356,18 @@ def _conflicting_referents(
 
     Five load-bearing choices, each invisible from the code alone:
 
-    1. KIND-SCOPED, not global. ``_KIND_LABELS`` holds one entry today, so the
+    1. KIND-SCOPED, not global. ``KIND_LABELS`` holds one entry today, so the
        scoping is a no-op and NO test can construct a second kind — the guard
        therefore has to be structural, exactly as β's kind-keyed ambiguity
        partition is. The moment 'escalation' joins the registry, a global rule
        would let a bare 'escalation 2500' mention corroborate (or contradict)
        an unrelated TASK referent.
     2. PROJECT-SCOPED for a FOREIGN declaration, and ONLY for a foreign one.
-       The scan can name a foreign task ONLY through an explicit qualifier
-       ('reify:132'), so for a foreign project the blind list of resolved
-       decision 8 is total: a title-only reference, an alias, a bare-digit node
+       The scan can name a foreign task ONLY through a qualifier: an explicit
+       one ('reify:132') or, given a registry, a registered project's name
+       directly before the task word ('Reify task 132'). So for a foreign
+       project the blind list of resolved decision 8 is total: a title-only
+       reference, an alias, a bare-digit node
        name — and even a perfectly honest bare 'task 132' — all land somewhere
        other than that project's bucket. Its silence is therefore uninformative
        in exactly the sense decision 8 means. Read as contradiction, it made a
@@ -386,16 +393,17 @@ def _conflicting_referents(
        referent the scan did not name conflicts only on positive evidence.
        This is the load-bearing consequence of resolved decision 8: the
        scanner cannot see bare-digit node names, title-only references,
-       Greek-letter aliases, list continuations or non-task vocabulary, and it
-       is exactly as blind to a referent beside a scannable task as it is
-       alone.
+       Greek-letter aliases, a list after the singular task word or non-task
+       vocabulary, and it is exactly as blind to a referent beside a
+       scannable task as it is alone.
     5. Two evidence axes (:func:`_contradicts`). PROJECT: a scanned referent
        carries the declared number under another project. TYPO: a scanned
        number is one Damerau edit from the declared one AND the declared
        number is written nowhere in the content as a digit run. The
-       literal-presence clause exists because list continuations ('Tasks
-       5949/5849') and consecutively filed siblings (4754/4755) make a scanned
-       near-miss routine for honest writes, and a declaration that copies a
+       literal-presence clause exists because a list after the singular task
+       word ('Task 5949/5849') and consecutively filed siblings (4754/4755)
+       make a scanned near-miss routine for honest writes, and a declaration
+       that copies a
        number the prose itself wrote is not a typo of the declaration. A real
        typo — 3129 declared beside 'Task 3127' — is written nowhere.
 
@@ -535,11 +543,11 @@ def _declared_referents(declared: list[dict], *, group_id: str) -> ReferentSet:
 
         # Checked BEFORE the Referent(...) construction below, not folded into
         # the `except ValueError` around it: __post_init__'s membership test
-        # `self.kind not in _KIND_LABELS` raises TypeError for an UNHASHABLE
+        # `self.kind not in KIND_LABELS` raises TypeError for an UNHASHABLE
         # kind, and TypeError is not a ValueError, so that handler structurally
         # cannot convert it. The two layers are deliberate, not redundant — and
         # a str kind must still fall through to __post_init__ so the
-        # unregistered-kind message keeps naming _KIND_LABELS and where to add
+        # unregistered-kind message keeps naming KIND_LABELS and where to add
         # one. (bool needs no separate check: it is not a str.)
         kind = entry.get('kind', 'task')
         if not isinstance(kind, str):
@@ -676,7 +684,7 @@ def _metadata_referents(metadata: dict | None, *, group_id: str) -> ReferentSet:
     'metadata' share in its source counts, and the caller still falls THROUGH
     to the derived scan rather than short-circuiting to ``'none'``.
 
-    ``_normalize_task_id_metadata`` (services/memory_service.py) documents this
+    ``services/memory_metadata_policy.py::normalize_task_id_metadata`` documents this
     path as carrying a SCALAR int or str: a list or tuple is out of contract
     there precisely because it would ``str()``-coerce to a Python repr, so a
     non-scalar is dropped here rather than coerced into a garbage referent
@@ -778,9 +786,11 @@ def resolve_referents(
             ``_canonical_allowlist`` and is not re-checked here. Populated, it
             drops FOREIGN referents naming a project outside it, so a junk
             qualifier ('localhost:6379', 'INFO:1234') stops minting one.
-            Narrowing is STRICTLY SUBTRACTIVE by the guarantee ``scan_content``
-            states: a dropped candidate keeps the ambiguity contest it created,
-            so this can only ever remove a referent, never add one.
+            By the guarantee ``scan_content`` states, narrowing never mints a
+            referent from an unregistered qualifier, and a dropped candidate
+            keeps the ambiguity contest it created; a registered project's
+            name directly before a mention ('Reify task 3674') re-qualifies
+            that mention.
 
     Raises:
         InputValidationError: On a malformed ``declared`` entry (see

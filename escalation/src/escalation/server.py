@@ -6,32 +6,39 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, assert_never, cast
+from typing import TYPE_CHECKING, Annotated, Any, TypeVar, assert_never, cast
 
 from fastmcp import FastMCP
 from fastmcp.server.dependencies import get_http_headers
 from pydantic import Field, ValidationError
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
+from shared.escalation_project_scope import escalation_project_for
 from shared.eval_lane import eval_lane_provenance
 
 # Fully qualified rather than `from shared import ...`: the module is
 # deliberately NOT re-exported from shared/__init__, so `import shared` does
 # not pull fastmcp into every consumer of the base layer.
+from shared.markup_residue_custody import (
+    ResidueCall,
+    log_unpreserved_residue,
+    residue_prose,
+)
 from shared.mcp_markup_middleware import (
     FACT_MARKUP_DETECTED,
+    MARKUP_RECURRENCE_ROUTING,
     MARKUP_RESIDUE_ERROR_TYPES,
     MARKUP_STORM_ERROR_TYPE,
-    MARKUP_UNRECOVERED_PARAM_ERROR_TYPE,
-    MARKUP_UNREPAIRABLE_ERROR_TYPE,
+    HostAttribution,
     MarkupGuardMiddleware,
     RepairPolicy,
+    residue_header_lines,
 )
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
-from shared.merge_state import MergeReason, MergeState
+from shared.merge_state import CANCEL_STATES, MergeReason, MergeState
 from shared.storm_counter import StormCounter
 from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
 from shared.uuid_prefix_guard import (
@@ -43,6 +50,18 @@ from shared.uuid_prefix_guard import (
 
 from escalation import git_authority
 from escalation import sweep as _sweep
+from escalation.abandon_children import (
+    ABANDON_ACTION,
+    AbandonDispositions,
+    Clear,
+    PreflightVerdict,
+    Refused,
+    UnverifiedCause,
+    WouldRefuse,
+    cascade_task_ids,
+    parse_abandon_dispositions,
+    unverified,
+)
 from escalation.action_effects import effect_for
 from escalation.authority import (
     PROMOTE_ALLOWED,
@@ -63,7 +82,10 @@ from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfa
 from escalation.guard_storm_alarm import GuardStormAlarm, file_storm_once
 from escalation.merge_lane_resolution import (
     InvalidMergeLane,
+    QueueAssignedLane,
+    durable_relane_lane,
     resolve_merge_lane,
+    validate_relane_target,
     validate_requested_lane,
 )
 from escalation.merge_status_answer import (
@@ -79,22 +101,36 @@ from escalation.models import (
     ACTION_TERMINATE_CLEANLY,
     AGENT_FILABLE_LEVELS,
     BORN_AT_L2_SEVERITIES,
+    EVAL_LANE_CONTAINMENT_RESOLVER,
     HARNESS_SENTINEL_ROLE_PREFIXES,
     KNOWN_SEVERITIES,
     NOTE_TO_FILE_CLASS,
+    PRE_SUBMIT_CHECK_RESOLVER,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
     EvidenceEntry,
+    MainFixTaskRefusal,
     max_severity,
     note_to_file_class_conflict,
     recut_action_conflict,
 )
 from escalation.note_to_file import file_note_to_file, note_to_file_refusal
 from escalation.pins import classify_pins
-from escalation.policy_gate import identity_resolve_refusal, perform_claim, queue_kind_of
+from escalation.policy_gate import (
+    cascade_candidates,
+    identity_resolve_refusal,
+    perform_claim,
+    queue_kind_of,
+    residue_close_refusal,
+)
 from escalation.project_root_guard import ProjectRootGuard
-from escalation.queue import AmendmentOutcome, EscalationQueue, blank_resolve_outcome
+from escalation.queue import (
+    AmendmentOutcome,
+    EscalationQueue,
+    ResolutionClassRequired,
+    blank_resolve_outcome,
+)
 from escalation.queue import observed_submit_response as _observed_submit_response
 from escalation.related_pending import related_pending
 from escalation.server_instructions import ESCALATION_SERVER_INSTRUCTIONS
@@ -260,6 +296,33 @@ def _info_only_refusal(members: dict[str, Escalation | None]) -> dict[str, Any]:
         'members': list(usable),
         'unusable': unusable,
         'derived_severity': 'info',
+    }
+
+
+def _claimed_members(
+    queue: EscalationQueue, member_ids: list[str], *, fold_target: str | None,
+) -> dict[str, list[str]]:
+    """Map each of *member_ids* already in a pending L2 other than *fold_target* to those L2s.
+
+    An L1 joins at most one pending L2 (task 3587). Resolution cascades only
+    downward, so a second parent is left pending over dismissed members once
+    the first closes. The fold target is not a co-parent of itself.
+    """
+    claimed: dict[str, list[str]] = {}
+    for member_id, parents in queue.pending_l2_parents(member_ids).items():
+        others = sorted(parent for parent in parents if parent != fold_target)
+        if others:
+            claimed[member_id] = others
+    return claimed
+
+
+def _already_clustered_refusal(claimed: dict[str, list[str]]) -> dict[str, Any]:
+    """The ``members_already_clustered`` refusal: every member already has a pending L2."""
+    return {
+        'status': 'refused',
+        'code': 'members_already_clustered',
+        'claimed': claimed,
+        'next_action': 'amend or fold into the named parent instead',
     }
 
 
@@ -507,6 +570,52 @@ def _granted_files_blocker(harness: Any | None, task_id: str) -> GrantDelivery |
     return None
 
 
+NO_ORCHESTRATOR_TASK_STATUS_EFFECT = 'none_no_orchestrator'
+
+
+def _abandon_preflight(
+    harness: Any | None,
+    rec: Escalation,
+    members: Sequence[Escalation | None],
+    dispositions: AbandonDispositions,
+) -> PreflightVerdict | None:
+    """Ask *harness* whether the abandon's cancels would be refused; None with no orchestrator.
+
+    Centralises the ``cancel_children_blocker`` probe
+    (``orchestrator/src/orchestrator/harness.py::Harness.cancel_children_blocker``) as
+    ``_granted_files_blocker`` does its own. Unlike that diagnostic this one gates the
+    resolve, so it fails closed: a probe that raises or answers something other than a
+    verdict is ``cancel_children_unverified``. Only a harness without the attribute at all
+    (a test stub) proceeds unprobed.
+    """
+    if harness is None:
+        return None
+    probe = getattr(harness, 'cancel_children_blocker', None)
+    if not callable(probe):
+        logger.debug('harness has no cancel_children_blocker; abandon of %s not probed', rec.id)
+        return Clear()
+    task_ids = cascade_task_ids(rec, members)
+    if not task_ids:
+        return Clear()
+    try:
+        verdict = probe(task_ids, dispositions)
+    except Exception as exc:
+        logger.warning('abandon pre-flight for %s failed', rec.id, exc_info=True)
+        return unverified(
+            f'the pre-flight probe raised {exc!r}',
+            cause=UnverifiedCause.RAISED,
+            task_id=rec.task_id,
+        )
+    if isinstance(verdict, Clear | Refused | WouldRefuse):
+        return verdict
+    logger.warning('abandon pre-flight for %s answered %r, not a verdict', rec.id, verdict)
+    return unverified(
+        f'the pre-flight probe answered {type(verdict).__name__}, not a verdict',
+        cause=UnverifiedCause.NOT_A_VERDICT,
+        task_id=rec.task_id,
+    )
+
+
 def _stamp_grant_delivery(
     payload: dict[str, Any],
     *,
@@ -609,6 +718,35 @@ class _ProbeFailed(Exception):
         return MergeStatusAnswer.epistemic(
             MergeState.unknown, MergeReason.probe_failed, key.request_id, source=self.source,
         )
+
+
+@dataclass(frozen=True)
+class _HistoryRead:
+    """merge_status's one up-front cross-run read: the newest durable row, or that it failed."""
+
+    history: _DurableHistory | None
+    failed: bool
+
+    def __post_init__(self) -> None:
+        if self.failed and self.history is not None:
+            raise ValueError('_HistoryRead: a failed read carries no history row')
+
+    @classmethod
+    def found(cls, history: _DurableHistory | None) -> _HistoryRead:
+        return cls(history, failed=False)
+
+    @classmethod
+    def failure(cls) -> _HistoryRead:
+        return cls(None, failed=True)
+
+    def history_or_probe_failure(self) -> _DurableHistory | None:
+        """The cross-run tier's own answer: a failed read ends the walk at this tier."""
+        if self.failed:
+            raise _ProbeFailed(MergeStatusSource.event_store_cross_run)
+        return self.history
+
+    def last_outcome(self) -> LastOutcome | None:
+        return LastOutcome.from_row(self.history.row) if self.history is not None else None
 
 
 def _require_matching_project_root(wired_root: Path, project_root: str) -> str | None:
@@ -748,9 +886,16 @@ _DISMISS_ACTIONS: frozenset[str] = frozenset({'abandon', 'close_only'})
 # should import ``escalation.canonical.canonical_root_cause`` — it is exported
 # publicly for exactly that — rather than reimplementing the transform; and
 # because the server now folds near-duplicates itself, a rebuild sees ONE row
-# where it used to see two.  A rebuild that keeps comparing raw strings is
-# strictly MORE conservative than the server (it re-promotes a near-duplicate,
-# the server folds it and answers ``status:'updated'``), so it stays correct.
+# where it used to see two.  A rebuild that compares raw strings creates no
+# duplicate L2 (it re-promotes a near-duplicate, the server folds it and answers
+# ``status:'updated'``), but a fold is "no duplicate created", NOT "nothing
+# happened": ``EscalationQueue.add_members_to_l2`` records the new spelling as an
+# amendment and a ``root_cause_variants`` entry and bumps ``updated_at``, so any
+# triage-ack on that L2 goes stale (updated_at > triaged_at) and is re-triaged
+# under the stamp-then-skip protocol, and each new spelling advances the count
+# against ``_ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD``, which can trigger
+# ``_report_root_cause_overfold``.  Canonical comparison is therefore the
+# EXPECTED client behaviour, not an optional refinement.
 #
 # The triage-ack fields (triaged_at, triaged_by, triage_note, updated_at) are
 # included so a compact drain can decide stamp-then-skip without a per-record
@@ -890,8 +1035,8 @@ _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID = 'l2-amendment-truncation'
 # so there is no caller task to file against even if one were wanted.
 #
 # They are DISTINCT anchors because the two records have opposite dedup needs.
-# A residue record is the ONLY surviving copy of one specific caller's payload,
-# so every one must land on its own; a storm record is a rate alarm about a
+# Each residue record holds a different caller's payload, so folding two would
+# destroy one and every one must land on its own; a storm record is a rate alarm about a
 # condition, so a second one while the first is still open is noise.  One shared
 # anchor would force a single answer to both.
 _MARKUP_RESIDUE_ANCHOR_TASK_ID = 'mcp-markup-residue'
@@ -912,8 +1057,8 @@ _MARKUP_STORM_ALARM = GuardStormAlarm(
     agent_role=_MARKUP_GUARD_AGENT_ROLE,
     condition='the serialization leak is ACTIVE',
     suggested_action=(
-        'identify the leaking caller from the markup_detected facts and '
-        'report it against plans/toolcall-markup-containment-prd.md'
+        'identify the leaking caller from the markup_detected facts, then '
+        f'{MARKUP_RECURRENCE_ROUTING}'
     ),
 )
 
@@ -960,6 +1105,7 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'claim_warm_worktree',
     'clear_verify_host_quarantine',
     'declare_pin',
+    'ensure_main_fix_task',
     'escalate_blocker',
     'escalate_info',
     'get_escalation',
@@ -1020,65 +1166,78 @@ def _emit_uuid_prefix_fact(fact: dict[str, Any]) -> None:
     logger.log(level, '%s %s', FACT_UUID_PREFIX_DETECTED, json.dumps(fact, sort_keys=True))
 
 
-def _markup_residue_prose(record: dict[str, Any]) -> str:
-    """What actually happened to the call, in the reader's own terms.
+def _markup_residue_prose(record: Mapping[str, Any]) -> str:
+    """What happened to the call, then a paragraph on who holds its payload.
 
-    DISPATCHED ON ``error_type``, never assumed, because this sink receives two
-    residue kinds whose triage is OPPOSITE and this server is the only site that
-    produces both.  ``MARKUP_UNREPAIRABLE_ERROR_TYPE`` means the call was
-    REFUSED — nothing was written, and the caller was told, so a human may
-    reasonably wait for it to resend.  ``MARKUP_UNRECOVERED_PARAM_ERROR_TYPE``
-    means the call was FORWARDED and LANDED without the parameter, and nobody
-    was told: no retry is coming, and the stored record is already wrong.  One
-    hardcoded "the call was refused" sentence renders the second kind a record
-    that contradicts its own summary three lines above, and the false half is
-    the half that changes what an operator does.
-
-    ``shared.mcp_markup_middleware`` names the kinds precisely so a sink written
-    when only the refusal existed cannot silently mis-file the newer one; this
-    is that sink, matching the set rather than a single name.
-
-    An UNRECOGNISED kind is filed anyway, with a visibly-hedged body that
-    renders the middleware's own ``summary`` and ``suggested_action`` — the same
-    posture ``orchestrator.mcp.markup_sink`` takes.  Dropping a record kind is
-    the silent fail-soft this PRD exists to end, and an unfamiliar record in the
-    queue is a question an operator can answer.
+    The words are ``shared/src/shared/markup_residue_custody.py::residue_prose``'s.
+    A kind it has no text for is still filed, hedged, and also logged here, so
+    an unfamiliar record is visible in the log as well as in the queue.
     """
-    error_type = record.get('error_type')
-    if error_type == MARKUP_UNREPAIRABLE_ERROR_TYPE:
-        return (
-            'THE CALL WAS REFUSED. The leaked fragment\'s own boundary could '
-            'not be determined, so no repair was attempted and nothing was '
-            'guessed. Nothing this call carried reached the escalation store, '
-            'and the caller WAS told: it holds its own copy and can resend, so '
-            'the payload below is a recovery aid rather than the only route '
-            'back to the data.'
+    prose = residue_prose(record)
+    if prose.call is ResidueCall.UNRECOGNISED:
+        logger.warning(
+            'markup guard: filing an unrecognised residue kind %r — the '
+            'middleware emits something this sink does not know about '
+            '(known: %s)',
+            record.get('error_type'), sorted(MARKUP_RESIDUE_ERROR_TYPES),
         )
-    if error_type == MARKUP_UNRECOVERED_PARAM_ERROR_TYPE:
-        return (
-            'THE CALL WAS FORWARDED WITHOUT THIS PARAMETER, and it LANDED. The '
-            'value below was recovered from the leak but could not be typed '
-            'against the parameter\'s declared schema, so it was dropped from '
-            'the call rather than passed through untyped. The caller was NOT '
-            'told — nobody is waiting on a retry, and the record that call '
-            'filed is already stored missing this field. The payload below is '
-            'the only surviving copy of it.'
-        )
-    logger.warning(
-        'markup guard: filing an unrecognised residue kind %r — the middleware '
-        'emits something this sink does not know about (known: %s)',
-        error_type, sorted(MARKUP_RESIDUE_ERROR_TYPES),
-    )
-    return '\n'.join([
-        f'UNRECOGNISED RESIDUE KIND {error_type!r}. This sink does not know '
-        'what this call\'s outcome was, so it states neither — the middleware '
-        'grew a record kind that escalation/src/escalation/server.py has not '
-        'been taught. Its own words for what happened follow; treat them, not '
-        'this paragraph, as the account of the call.',
+    return f'{prose.outcome}\n\n{prose.custody}'
+
+
+def _markup_residue_escalation(record: Mapping[str, Any], esc_id: str) -> Escalation:
+    """The queue record that holds one residue *record*'s payload, verbatim.
+
+    ``level`` and ``category`` are read from the RECORD rather than restated,
+    so the middleware stays the single source of the contract (INV-5). Their
+    fallbacks fail toward L2 rather than toward a silently-L0 record nobody
+    reads.
+    """
+    level = int(record.get('level') or 2)
+    subject_task_id = record.get('subject_task_id')
+    detail = '\n'.join([
+        # WHOSE call leaked, FIRST: the record's own `task_id` is the synthetic
+        # anchor, not the caller's. `agent_id` comes from the connection's
+        # identity header when a tool declares none.
+        *residue_header_lines(record),
+        # The OWNER that will exit this hold unprompted (INV-7), read off the
+        # record: the middleware names it.
+        f'owner={record.get("owner")!r}',
+        f'tool={record.get("tool")!r}',
+        f'field={record.get("field")!r}',
+        f'matched_pattern={record.get("matched_pattern")!r}',
+        f'raw_value_chars={len(record.get("raw_value") or "")}',
         '',
-        f'summary: {record.get("summary")!r}',
-        f'suggested_action: {record.get("suggested_action")!r}',
+        _markup_residue_prose(record),
+        '',
+        'RAW PAYLOAD, VERBATIM AND ENTIRE. '
+        'Recover it for the caller if it is still needed, then chase the '
+        'harness serialization leak that produced it and '
+        f'{MARKUP_RECURRENCE_ROUTING}.',
+        '',
+        str(record.get('raw_value') or ''),
     ])
+    # Task 3550 deliberately does NOT stamp filing_claimant_run_id here: filed
+    # under the synthetic _MARKUP_RESIDUE_ANCHOR_TASK_ID and bypassing
+    # _chokepoint_or_submit entirely, so no task-workflow incarnation filed it
+    # and there is no honest identity to record.
+    return Escalation(
+        id=esc_id,
+        task_id=_MARKUP_RESIDUE_ANCHOR_TASK_ID,
+        agent_role=_MARKUP_GUARD_AGENT_ROLE,
+        # Derived from `level`, never asserted beside it: the two are one
+        # decision (see _MARKUP_RESIDUE_SEVERITY).
+        severity=_MARKUP_RESIDUE_SEVERITY if level >= 2 else 'blocking',
+        category=str(record.get('category') or 'mcp_markup_residue'),
+        # The subject is PREFIXED: a reader scanning summaries alone, which is
+        # what the L2 watcher's notification shows, would otherwise have no way
+        # to tell whose call leaked.
+        summary=(
+            f'[{subject_task_id}] ' if subject_task_id else ''
+        ) + str(record.get('summary') or ''),
+        detail=detail,
+        suggested_action=str(record.get('suggested_action') or ''),
+        level=level,
+    )
 
 
 # INV-4 storm escape for root-cause OVER-FOLDING (task 3998).  Canonicalising
@@ -1250,6 +1409,26 @@ def _render_store_identity_block(identity: StoreIdentity) -> str:
     )
 
 
+_CANCEL_STATES_PLACEHOLDER = '{CANCEL_STATES}'
+_CANCEL_STATES_WIRE_LIST = ' | '.join(
+    f"'{state}'" for state in MergeState if state in CANCEL_STATES
+)
+
+_Fn = TypeVar('_Fn', bound=Callable[..., Any])
+
+
+def _render_cancel_states(fn: _Fn) -> _Fn:
+    """Write the CANCEL_STATES wire list into *fn*'s docstring, before FastMCP reads it.
+
+    ``str.replace``, never ``str.format``: the docstring holds other braces.
+    """
+    doc = fn.__doc__ or ''
+    if _CANCEL_STATES_PLACEHOLDER not in doc:
+        raise ValueError(f'{fn.__qualname__}: no {_CANCEL_STATES_PLACEHOLDER} in its docstring')
+    fn.__doc__ = doc.replace(_CANCEL_STATES_PLACEHOLDER, _CANCEL_STATES_WIRE_LIST)
+    return fn
+
+
 def create_server(
     queue: EscalationQueue,
     merge_queue: asyncio.Queue | None = None,
@@ -1264,6 +1443,7 @@ def create_server(
     startup_sweep_now: datetime | None = None,
     store_identity: StoreIdentity | None = None,
     prefix_resolver: PrefixResolver | None = None,
+    per_call_projects: Collection[str] = (),
     mismatch_streak_threshold: int = DEFAULT_MISMATCH_STREAK_THRESHOLD,
 ) -> FastMCP:
     """Create the escalation MCP server with all tools registered.
@@ -1302,8 +1482,9 @@ def create_server(
 
     *merge_inflight_registry* is an optional ``InFlightMergeRegistry`` injected
     for testing.  When *merge_queue* is not None and no registry is supplied, a
-    fresh registry is created lazily inside this function so it is shared across
-    all ``merge_request`` calls for the lifetime of the server.  When
+    fresh registry is created lazily inside this function so it is shared by
+    ``merge_request``, ``merge_status`` and ``merge_cancel`` for the lifetime of
+    the server.  When
     *merge_queue* is None (escalation standalone — orchestrator not wired) the
     registry is never imported, preserving the standalone import path.
 
@@ -1336,10 +1517,18 @@ def create_server(
 
     *prefix_resolver* (default None) — ``shared.uuid_prefix_guard``'s
     ``PrefixResolver`` port.  When given, the uuid-prefix guard is registered
-    after the markup guard, scoped to ``store_identity.project_id``.  A server
-    without a project identity (the reconciliation store) forwards a prefixed
-    call unchanged with ``resolver='no_project'`` and never guesses a project;
-    per-call scoping is task 6910.  When omitted, no prefix guard is registered.
+    after the markup guard, scoped to ``store_identity.project_id``; a server
+    without one is scoped per call through *per_call_projects*.  When omitted,
+    no prefix guard is registered.
+
+    *per_call_projects* (default empty) — the project ids a call on a store
+    without its own project (the reconciliation store) may scope the
+    uuid-prefix guard to, by naming one in its ``X-Escalation-Project``
+    request header (``shared/src/shared/escalation_project_scope.py``).  An
+    absent header, or one naming a project outside this set, leaves the call
+    unscoped (``resolver='no_project'``): a project is never guessed.  Passing
+    it with a project identity raises ValueError.  It scopes only the prefix
+    guard.
 
     *mismatch_streak_threshold* (default 5) — how many refused assertions of
     one ``project_root`` within the streak's window file (or fold) ONE
@@ -1396,12 +1585,15 @@ def create_server(
         logger.info('%s %s', FACT_MARKUP_DETECTED, json.dumps(fact, sort_keys=True))
 
     def _file_markup_residue(record: dict[str, Any]) -> str | None:
-        """Persist an unrepairable call's payload, or report a storm burst.
+        """Persist a residue record of either kind, or report a storm burst.
 
         The escalation channel the guard writes to (C2 L187 / INV-7).  Returns
-        the queued id as a ``str`` — the middleware propagates it into the
-        refusal payload so a bounced caller can point an operator at its own
-        preserved data, and treats a non-``str`` as reporting no id.
+        the queued id as a ``str`` — the middleware propagates it to the
+        caller so it can point an operator at its own preserved data, and
+        treats a non-``str`` as reporting no id.  A residue the queue cannot
+        take goes whole to
+        ``shared/src/shared/markup_residue_custody.py::log_unpreserved_residue``
+        and reports no id.
 
         THE QUEUE IS WRITTEN DIRECTLY, and both halves of that are deliberate:
 
@@ -1420,72 +1612,16 @@ def create_server(
         error_type = record.get('error_type')
         if error_type == MARKUP_STORM_ERROR_TYPE:
             return file_storm_once(queue, _MARKUP_STORM_ALARM, record)
-
-        # `level` and `category` are read from the RECORD rather than restated,
-        # so the middleware stays the single source of the contract (INV-5).
-        # The fallbacks matter only if that contract is ever violated, and they
-        # fail toward L2 rather than toward a silently-L0 record nobody reads.
-        level = int(record.get('level') or 2)
-        subject_task_id = record.get('subject_task_id')
-        detail = '\n'.join([
-            # WHOSE call leaked. Rendered FIRST and unconditionally because on
-            # this server it is the only attribution that always resolves: the
-            # middleware's `_identity` reads `agent_id` / `project_root` /
-            # `project_id` off the call's own arguments; no escalation tool
-            # declares `agent_id` or `project_id`, and the five that accept an
-            # OPTIONAL `project_root` see it omitted by fleet callers, so
-            # `project` below usually stays None. The record's own `task_id` is
-            # the synthetic anchor, not the caller's, so without these two
-            # lines a critical L2 record names nobody at all.
-            f'subject_task_id={subject_task_id!r}',
-            f'subject_agent_role={record.get("subject_agent_role")!r}',
-            # The OWNER that will exit this hold unprompted (INV-7), read off
-            # the record rather than restated: the middleware names it, and a
-            # second spelling here could name a consumer that no longer exists.
-            f'owner={record.get("owner")!r}',
-            f'tool={record.get("tool")!r}',
-            f'field={record.get("field")!r}',
-            f'matched_pattern={record.get("matched_pattern")!r}',
-            f'agent_id={record.get("agent_id")!r}',
-            f'project={record.get("project")!r}',
-            f'raw_value_chars={len(record.get("raw_value") or "")}',
-            '',
-            _markup_residue_prose(record),
-            '',
-            'RAW PAYLOAD, VERBATIM AND ENTIRE — the only surviving copy. '
-            'Recover it for the caller if it is still needed, then chase the '
-            'harness serialization leak that produced it '
-            '(plans/toolcall-markup-containment-prd.md).',
-            '',
-            str(record.get('raw_value') or ''),
-        ])
-        # Task 3550 deliberately does NOT stamp filing_claimant_run_id here:
-        # filed under the synthetic _MARKUP_RESIDUE_ANCHOR_TASK_ID and bypassing
-        # _chokepoint_or_submit entirely, so no task-workflow incarnation filed it
-        # and there is no honest identity to record.
-        esc = Escalation(
-            id=queue.make_id(_MARKUP_RESIDUE_ANCHOR_TASK_ID),
-            task_id=_MARKUP_RESIDUE_ANCHOR_TASK_ID,
-            agent_role=_MARKUP_GUARD_AGENT_ROLE,
-            # Derived from `level`, never asserted beside it: the two are one
-            # decision (see _MARKUP_RESIDUE_SEVERITY), so if the middleware ever
-            # lowers the level this record follows it down instead of writing a
-            # born-at-L2 severity onto an L0/L1 record.
-            severity=_MARKUP_RESIDUE_SEVERITY if level >= 2 else 'blocking',
-            category=str(record.get('category') or 'mcp_markup_residue'),
-            # The subject is PREFIXED rather than left to the detail: the
-            # record's own task_id is the synthetic anchor, so a reader
-            # scanning summaries alone — which is what the L2 watcher's
-            # notification shows — would otherwise have no way to tell whose
-            # call leaked. Same shape the sibling sink uses.
-            summary=(
-                f'[{subject_task_id}] ' if subject_task_id else ''
-            ) + str(record.get('summary') or ''),
-            detail=detail,
-            suggested_action=str(record.get('suggested_action') or ''),
-            level=level,
-        )
-        return queue.submit(esc)
+        try:
+            return queue.submit(_markup_residue_escalation(
+                record, queue.make_id(_MARKUP_RESIDUE_ANCHOR_TASK_ID),
+            ))
+        except Exception:
+            log_unpreserved_residue(
+                logger, record,
+                why='the escalation queue could not take it', exc_info=True,
+            )
+        return None
 
     mcp.add_middleware(MarkupGuardMiddleware(
         policy=RepairPolicy.FORWARD_REPAIR,
@@ -1498,18 +1634,24 @@ def create_server(
         # server is the one place the residue can actually be preserved.
         escalation_sink=_file_markup_residue,
         fact_sink=_emit_markup_fact,
+        # Attribution only, never a gate: the same header stamp_triage reads.
+        host_attribution=lambda: HostAttribution(
+            agent_id=get_http_headers().get(_IDENTITY_HEADER),
+        ),
     ))
     # --- Truncated-uuid citations (PRD uuid-prefix-resolution §4-C3) ---
     # After the markup guard, so a parameter it recovers is scanned too (B15).
-    # The project is a registration-time constant: no escalation tool declares
-    # a project_id, and ProjectRootGuard refuses any project_root this store
-    # does not serve. Every tool forwards on ambiguity, because losing an
-    # escalation is worse than the defect.
+    # Every tool forwards on ambiguity, because losing an escalation is worse
+    # than the defect.
+    # Project scope: shared/src/shared/escalation_project_scope.py::escalation_project_for
+    prefix_project_for = escalation_project_for(
+        store_identity.project_id if store_identity is not None else None,
+        per_call_projects,
+    )
     if prefix_resolver is not None:
-        prefix_project = store_identity.project_id if store_identity is not None else None
         mcp.add_middleware(UuidPrefixGuardMiddleware(
             prefix_resolver,
-            lambda _arguments: prefix_project,
+            prefix_project_for,
             exempt_tools=frozenset(),
             forward_on_ambiguity_tools=_ESCALATION_SERVER_TOOL_NAMES,
             escalation_sink=lambda record: file_storm_once(
@@ -1551,6 +1693,7 @@ def create_server(
             InFlightMergeRegistry,
         )
         _registry = InFlightMergeRegistry()
+    del merge_inflight_registry  # one registry, one name: every tool below reads _registry
 
     # Server-side durable-intent waiter store (β1 D2/I5).
     # Keyed by request_id; each entry is a WaiterRecord holding the shielded
@@ -1895,7 +2038,7 @@ def create_server(
                 f'contained: eval-lane artifact ({eval_lane_reason}); not a '
                 'production signal, the eval measurement is scored from the '
                 'cell result artifacts',
-                resolved_by='escalation-eval-lane-containment',
+                resolved_by=EVAL_LANE_CONTAINMENT_RESOLVER,
                 resolution_class=NOTE_TO_FILE_CLASS if esc.note_to_file else 'benign',
             )
             return {
@@ -2026,7 +2169,7 @@ def create_server(
             resolved = queue.submit_resolved(
                 esc,
                 f'auto-resolved: task already terminal (status={status})',
-                resolved_by='escalation-mcp-pre-submit-check',
+                resolved_by=PRE_SUBMIT_CHECK_RESOLVER,
                 resolution_class='benign',
             )
             return {
@@ -2375,6 +2518,10 @@ def create_server(
         escalate_model: bool = False,
         recut: bool = False,
         terminate: Any = None,
+        ruled_by_human: bool | None = None,
+        project_root: str | None = None,
+        children: dict[str, Any] | None = None,
+        superseded_by: list[int] | None = None,
     ) -> dict[str, Any]:
         """Resolve or dismiss an escalation.
 
@@ -2472,6 +2619,32 @@ def create_server(
         returns before the record is resolved, so it DISCARDS a grant and says
         so; a resolve against an already-closed record records nothing.
 
+        ``children`` / ``superseded_by`` (task 8145) qualify ``action='abandon'``
+        only: a ``children`` map keyed by each child's id (or
+        ``<project_id>:<id>`` for an external dependent) with one disposition
+        each, and the task ids replacing the abandoned ones, exactly as
+        ``set_task_status(<id>, 'cancelled', children=..., superseded_by=...)``
+        takes them (plans/cancel-with-children-prd.md §4.12). One flat map
+        covers every task the abandon cancels, the head's and each pending
+        member's. Either on another action, or a malformed map, is refused
+        ``cancel_children_invalid`` with no record change. Before the record is
+        touched, the harness pre-flight reads each cancelled task's live
+        children and refuses, returning the §4.4 payload verbatim plus a
+        ``code`` equal to its ``error``: ``cancel_children_undispositioned`` (a
+        live child the map does not decide), ``cancel_children_unknown`` (a key
+        no cancelled task lists as a live child), ``cancel_children_invalid``
+        (a key or target the abandon itself cancels),
+        ``cancel_children_parent_terminal`` (dispositions on a head task already
+        done or cancelled: use the late path, then ``close_only``) and
+        ``cancel_children_unverified`` (the children could not be read; fails
+        closed). With ``cancel_children.enforce`` off an undispositioned abandon
+        proceeds, and the response carries the refusal it would have returned
+        as ``cancel_children_would_refuse``. The archived record keeps
+        ``children`` and ``superseded_by``, the audit of what was decided, and
+        the harness cancels from them. With no orchestrator attached an abandon
+        cancels nothing, and the response says so with ``task_status_effect:
+        'none_no_orchestrator'``.
+
         ``resolution_class`` optionally stamps an explicit
         ``'benign'``/``'actionable'`` classification
         (escalation-lifecycle-dashboard-prd.md Contract Seam 1). Validated
@@ -2483,6 +2656,24 @@ def create_server(
         same code, also with no record change. Written only at resolution —
         never author-supplied otherwise. Not forwarded to the ``park`` action
         (the record stays open at L2, unclassified until eventually resolved).
+        A level-2 close with neither this class nor a non-null resolver default
+        returns ``{'error': ..., 'code': 'resolution_class_required'}`` and
+        changes nothing (plans/instruments-honesty-prd.md decision 8).
+
+        ``ruled_by_human`` is the caller's assertion that a human ruled on THIS
+        record or its sitting docket item and the ``resolution`` text cites
+        that ruling (plans/instruments-honesty-prd.md decision 9). It is stamped
+        on the record and inherited by every cascade member, and not forwarded
+        to ``park``. An identity in ``authority.RULED_BY_HUMAN_FORBIDDEN`` (the
+        executor, the auto-watcher) asserting True gets
+        ``ruled_by_human_forbidden``. Header-less callers are trusted, as for
+        ``resolved_by``; the decision-stream audit checks their assertions.
+
+        *project_root* — optional. When given, it must name the project root
+        this store serves; otherwise the call returns ``{'error': ...}``
+        naming both stores (or naming the reconciliation store), and nothing
+        is read or changed. Omitted or ``''``, the call is unchanged. The rule
+        is ``escalation.project_root_guard::ProjectRootGuard``'s.
 
         **A resolve on an ALREADY-AUTO-DISMISSED record does NOT take effect**
         (task 4495).  ``queue.resolve``'s status check is an atomic
@@ -2547,19 +2738,26 @@ def create_server(
         ``escalation.action_effects`` module docstring for the archive
         verification behind this).
 
-        **Gate precedence**, in order: the argument-validation refusals
-        (``invalid_resolution_class``, ``recut_requires_restart``) → the
-        connection-capability gate
+        **Gate precedence**, in order: the ``project_root`` guard (a bare
+        ``{'error': ...}`` with no ``code`` key, the same shape as the sibling
+        tools' refusal) → the argument-validation refusals
+        (``invalid_resolution_class``, ``recut_requires_restart``, and, after
+        the record is read, ``cancel_children_invalid`` for the shape of
+        ``children`` / ``superseded_by``) → the connection-capability gate
         (``bad_capability_header`` / ``level_forbidden``) → the policy-table
-        identity gate (``resolution_class_required`` /
-        ``policy_state_unreadable`` / ``level_forbidden`` /
-        ``claimed_by_executor``) → this Table B
+        identity gate (``ruled_by_human_forbidden`` /
+        ``resolution_class_required`` / ``policy_state_unreadable`` /
+        ``level_forbidden`` / ``claimed_by_executor``) → this Table B
         legality gate (``illegal_transition``) → the park-on-info gate
         (``park_on_info``, via ``_park_on_info_refusal``; ``park`` only, on an
         info-severity target, because an info record never pins its task,
         pins.py link 1) → park's early return → the declared-pin gate
-        (``declared_pin_refused``). A caller failing several gates receives the
-        earliest one's error. None of these gates mutates the record, so the
+        (``declared_pin_refused``) → the residue gate
+        (``cancel_children_residue_requires_late_disposition``) → the abandon pre-flight (the
+        ``cancel_children_*`` refusals above; ``abandon`` of a pending record
+        only) → the level-2 class refusal
+        (``resolution_class_required``), raised inside ``queue.resolve``. A
+        caller failing several gates receives the earliest one's error. None of these gates mutates the record, so the
         ordering is an error-reporting precedence only, not a correctness
         difference.
 
@@ -2637,17 +2835,32 @@ def create_server(
         POSITIONALLY (the gate sits after park's early return) so it cannot be
         got wrong by a later edit.
 
-        In the **Gate precedence** ordering this gate runs LAST: after the
+        In the **Gate precedence** ordering this gate runs after the
         capability, Table B and park-on-info gates, so a caller failing several
         gates learns about the capability and legality problems first.  None
         of them mutates the record, so the ordering is an error-reporting
         precedence only.
 
+        **Residue gate** (task 12940).  The auto-watcher and executor identities
+        (``authority.RESIDUE_CLOSE_FORBIDDEN``) are refused any resume, restart,
+        abandon or close_only when the target or any pending cascade member
+        carries a non-empty ``cancel_children``: neither seat can run
+        ``/cancel-with-children <parent> --late``.  Header-less callers and the
+        coordinator are unaffected: ``claim_policy_class`` refuses the executor
+        the same records, so no claim it could never spend holds the coordinator
+        off.  The payload is
+        ``escalation/src/escalation/policy_gate.py::residue_close_refusal``'s.
+
         NOTE: resolve_issue itself writes no task status — this call changes
         only the escalation record. The orchestrator harness applies the
         ``target_status`` values above. Table B's consumers are listed in the
-        ``escalation/src/escalation/action_effects.py`` module docstring.
+        ``escalation/src/escalation/action_effects.py`` module docstring. A
+        ``resume`` of a held deterministic pure gate is run by the harness
+        inline, which closes it or re-holds it, instead of being re-pended, see
+        ``orchestrator/src/orchestrator/harness.py::Harness._run_held_pure_gate_inline``.
         """
+        if (refusal := project_root_guard.check(project_root)) is not None:
+            return refusal
         if terminate is not None:
             return {
                 'error': (
@@ -2708,6 +2921,13 @@ def create_server(
             conflict := note_to_file_class_conflict(rec, resolution_class)
         ):
             return {'error': conflict, 'code': 'invalid_resolution_class'}
+        dispositions = parse_abandon_dispositions(
+            children=children, superseded_by=superseded_by, action=action,
+            head_task_id=rec.task_id,
+            project_id=store_identity.project_id if store_identity is not None else None,
+        )
+        if not isinstance(dispositions, AbandonDispositions):
+            return {**dispositions, 'code': dispositions['error']}
 
         # D7 effective ceiling: an identity mapped in ROLE_LEVEL_ALLOWLIST is
         # AUTHORITATIVE — a present X-Escalation-Levels header may only
@@ -2759,8 +2979,8 @@ def create_server(
             }
         if (refusal := identity_resolve_refusal(
             identity, rec, action=action, resolution=resolution,
-            resolution_class=resolution_class, queue_dir=queue.queue_dir,
-            queue_kind=queue_kind, now=datetime.now(UTC),
+            resolution_class=resolution_class, ruled_by_human=ruled_by_human,
+            queue_dir=queue.queue_dir, queue_kind=queue_kind, now=datetime.now(UTC),
         )) is not None:
             return refusal
         if identity is not None:
@@ -2855,11 +3075,8 @@ def create_server(
         # acknowledge_declared_pins-as-a-list was shaped to prevent.  The target
         # needs the filter for the same reason a member does — queue.get falls
         # back to the ARCHIVE, so `rec` itself may already be closed.
-        candidates = [rec] if rec.status == 'pending' else []
-        for member_id in rec.members:
-            member = queue.get(member_id)
-            if member is not None and member.status == 'pending':
-                candidates.append(member)
+        members = [queue.get(member_id) for member_id in rec.members]
+        candidates = cascade_candidates(rec, members)
         blocked = blocking_pin_declarations(
             candidates, acknowledged=acknowledge_declared_pins or (),
         )
@@ -2877,17 +3094,38 @@ def create_server(
                 ],
             }
 
+        # After park's early return and before queue.resolve for the declared-pin gate's
+        # reasons; `candidates` carries the pending members the cascade would close.
+        if (refusal := residue_close_refusal(identity, candidates)) is not None:
+            return refusal
+
+        # ABANDON PRE-FLIGHT (plans/cancel-with-children-prd.md §4.12 step 2): after
+        # the declared-pin gate and before queue.resolve, for the declared-pin gate's
+        # reason: the head is archived before its members cascade, so a refusal
+        # here is the last point at which nothing has been written.
+        preflight: PreflightVerdict | None = None
+        if action == ABANDON_ACTION and rec.status == 'pending':
+            preflight = _abandon_preflight(harness, rec, members, dispositions)
+            if isinstance(preflight, Refused):
+                return {**preflight.payload, 'code': preflight.payload['error']}
+
         dismiss = action in _DISMISS_ACTIONS
         resolve_outcome = blank_resolve_outcome()
-        esc = queue.resolve(
-            escalation_id, resolution, dismiss=dismiss,
-            resolved_by=resolved_by, resolution_turns=resolution_turns,
-            resolution_class=resolution_class,
-            granted_files=granted_files,
-            resolution_action=action,
-            recut=recut,
-            outcome=resolve_outcome,
-        )
+        try:
+            esc = queue.resolve(
+                escalation_id, resolution, dismiss=dismiss,
+                resolved_by=resolved_by, resolution_turns=resolution_turns,
+                resolution_class=resolution_class,
+                granted_files=granted_files,
+                resolution_action=action,
+                recut=recut,
+                outcome=resolve_outcome,
+                ruled_by_human=ruled_by_human,
+                children=dispositions.children_json(),
+                superseded_by=dispositions.superseded_by_json(),
+            )
+        except ResolutionClassRequired as exc:
+            return {'error': str(exc), 'code': exc.code}
         if esc is None:
             return {'error': f'Escalation {escalation_id} not found'}
 
@@ -2906,7 +3144,7 @@ def create_server(
             if callable(bump):
                 try:
                     bump(rec.task_id)
-                except Exception as _e:  # noqa: BLE001 — best-effort telemetry
+                except Exception as _e:  # best-effort telemetry
                     logger.warning(
                         'escalate_model tier bump failed for task %s '
                         '(non-fatal): %s',
@@ -2938,6 +3176,10 @@ def create_server(
             workflow_disposition=effect.workflow_disposition,
             applied=resolve_outcome['applied'],
         )
+        if isinstance(preflight, WouldRefuse):
+            payload['cancel_children_would_refuse'] = dict(preflight.payload)
+        if action == ABANDON_ACTION and harness is None:
+            payload['task_status_effect'] = NO_ORCHESTRATOR_TASK_STATUS_EFFECT
         return _attach_related_pending(payload, esc)
 
     @mcp.tool()
@@ -2970,8 +3212,10 @@ def create_server(
         ``amendments``.  ``detail`` is the unbounded free-text field compact mode
         exists to keep out of a long-running watcher's context.
 
-        Two L2-cluster fields ARE returned, because they are bounded by
-        construction and load-bearing for triage (task 3997): ``root_cause``,
+        Two L2-cluster fields ARE returned, because they are load-bearing for
+        triage (task 3997) and short in practice — though NOT bounded in
+        principle; see the comment above :data:`_COMPACT_ESCALATION_FIELDS`:
+        ``root_cause``,
         the one-line dedup key ``promote_to_l2`` folds on, and ``member_ids``,
         the PROJECTION of the record's ``members`` list under a contract name
         (the raw ``members`` key stays dropped).  Together they make a drain
@@ -2982,9 +3226,13 @@ def create_server(
         promoted.  Since task 3998 the SERVER matches root causes on their
         CANONICAL form, so a client-side rebuild should compare
         ``escalation.canonical.canonical_root_cause(row['root_cause'])`` rather
-        than raw strings; comparing raw is still safe, just more conservative
-        (it re-promotes a near-duplicate and the server folds it, answering
-        ``status:'updated'`` without creating anything).
+        than raw strings.  Comparing raw creates no duplicate L2 (the server
+        folds a re-promoted near-duplicate, answering ``status:'updated'``) but
+        it is NOT free: the fold records the new spelling as an amendment and
+        ``root_cause_variants`` entry and bumps ``updated_at``, which
+        invalidates triage-acks on that L2 (updated_at > triaged_at) and
+        advances the over-fold variant count that can trigger an over-fold
+        report.
 
         Use this from a long-running watcher to keep context small as the
         pending pile grows; fetch the full record for a specific id via
@@ -3094,6 +3342,24 @@ def create_server(
             return [_compact_escalation(d, _COMPACT_PENDING_FIELDS) for d in dicts]
         return dicts
 
+    def _task_escalation_records(
+        task_id: str,
+        *,
+        status: str | None = None,
+        level: int | None = None,
+        agent_role: str | None = None,
+        compact: bool = False,
+    ) -> list[dict[str, Any]]:
+        escalations = queue.get_by_task(
+            task_id, status=status, level=level, agent_role=agent_role,
+        )
+        if compact:
+            return [
+                _compact_escalation(d, _COMPACT_ESCALATION_FIELDS)
+                for d in (e.to_dict() for e in escalations)
+            ]
+        return [e.to_dict() for e in escalations]
+
     @mcp.tool()
     def get_task_escalations(
         task_id: str,
@@ -3101,7 +3367,8 @@ def create_server(
         level: int | None = None,
         agent_role: str | None = None,
         compact: bool = False,
-    ) -> list[dict[str, Any]]:
+        project_root: str | None = None,
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         """List EVERY escalation ever filed for a task — ARCHIVE-INCLUSIVE by default.
 
         This is the archive-inclusive counterpart to
@@ -3121,8 +3388,8 @@ def create_server(
         the reconciliation queue are separate stores), so a caller connected to
         one of them learns nothing about records in the other: confirm which
         queue you are talking to before reading any [] as a gap.  Auditing a
-        ``done`` ``task_kind='deterministic'`` gate task that has
-        ``metadata.gate_escalated_at`` set?  Those records live in the
+        ``done`` ``task_kind='deterministic'`` gate task whose
+        ``done_provenance.kind`` is ``'deterministic-gate'``?  Those records live in the
         ORCHESTRATOR queue — call this tool against THAT server before emitting
         any finding, flag, memory or remediation task claiming the escalation
         record was never written.  (Reconciliation stages are denied this tool
@@ -3146,18 +3413,20 @@ def create_server(
         triage-relevant field subset ``get_pending_escalations(compact=True)``
         returns, so the two task-scoped lookups are shape-compatible.
 
+        *project_root* — optional. When given, it must name the project root
+        this store serves; otherwise the call returns ``{'error': ...}``
+        naming both stores (or naming the reconciliation store) instead of a
+        list. Omitted, the call is unchanged. The rule is
+        ``escalation.project_root_guard::ProjectRootGuard``'s.
+
         No connection-capability gate applies: this is a read-only lookup,
         mirroring ``get_escalation``.
         """
-        escalations = queue.get_by_task(
-            task_id, status=status, level=level, agent_role=agent_role,
+        if (refusal := project_root_guard.check(project_root)) is not None:
+            return refusal
+        return _task_escalation_records(
+            task_id, status=status, level=level, agent_role=agent_role, compact=compact,
         )
-        if compact:
-            return [
-                _compact_escalation(d, _COMPACT_ESCALATION_FIELDS)
-                for d in (e.to_dict() for e in escalations)
-            ]
-        return [e.to_dict() for e in escalations]
 
     @mcp.tool()
     def get_task_escalation_history(
@@ -3177,8 +3446,8 @@ def create_server(
         escalation was resolved. That ``[]`` means "none currently OPEN",
         never "none ever filed" — do not read it as evidence of absence.
 
-        Contrast with the sibling ``get_task_escalations``: both scan the
-        same underlying store (this tool delegates to it directly), but
+        Contrast with the sibling ``get_task_escalations``: both read
+        through the same scan of the same underlying store, but
         that tool is the general FILTERABLE form — it accepts ``status``,
         ``agent_role`` and ``compact``, and returns a bare list. Reach for
         THIS tool when the question is the unfiltered ever-filed one and
@@ -3197,8 +3466,8 @@ def create_server(
         so a caller connected to one of them learns nothing about records in
         the other: confirm which queue you are talking to before treating
         ``count: 0`` as proof that no record was ever filed. Auditing a
-        ``done`` ``task_kind='deterministic'`` gate task that has
-        ``metadata.gate_escalated_at`` set? Those records live in the
+        ``done`` ``task_kind='deterministic'`` gate task whose
+        ``done_provenance.kind`` is ``'deterministic-gate'``? Those records live in the
         ORCHESTRATOR queue — query THAT server before emitting any finding,
         flag, memory or remediation task claiming the escalation record was
         never written. (Reconciliation stages are denied this tool outright
@@ -3215,8 +3484,9 @@ def create_server(
         escalation was ever filed for this task" — that confusion is the
         exact failure mode this tool exists to remove.
 
-        Inherits ``queue.get_by_task``'s documented dedup and cross-tier
-        pre-scan WARNING behaviour (queue.py:396-430) via the sibling.
+        Inherits the documented dedup and cross-tier pre-scan WARNING
+        behaviour of ``escalation/queue.py::EscalationQueue.get_by_task``
+        through the scan it shares with the sibling.
 
         A task with no matching records yields an empty envelope
         (``count == 0``), not an ``{'error': ...}`` dict — deliberately
@@ -3225,7 +3495,7 @@ def create_server(
         """
         if (refusal := project_root_guard.check(project_root)) is not None:
             return refusal
-        escalations = get_task_escalations(task_id, level=level)
+        escalations = _task_escalation_records(task_id, level=level)
         return {
             'task_id': task_id,
             'count': len(escalations),
@@ -3309,6 +3579,11 @@ def create_server(
         uncommitted changes.  A record on the executor's deny list gets
         ``level_forbidden``.  A claim expires ``authority.CLAIM_TTL`` after
         ``claimed_at``.  ``stamp_triage`` stays ungated.
+
+        A record that is, or whose L2 cascade reaches, a pending cancel-children
+        residue record is refused with
+        ``cancel_children_residue_requires_late_disposition``, as
+        ``resolve_issue`` refuses its close (task 12940).
         """
         return perform_claim(
             queue,
@@ -3364,10 +3639,13 @@ def create_server(
         rotation as a writer is deliberately OUT OF SCOPE here — this task holds
         no lock on the orchestrator package — so until that follow-up lands, a
         watcher that spots a candidate pin REPORTS it (its skill says so) and a
-        human or steward runs this tool.  Consequence worth naming: the refusal
-        gate can only fire for records a human has actually marked, so the
-        surviving sibling pin esc-3105-3 stays protected by prose until someone
-        declares it.
+        human or steward runs this tool.  Consequence worth naming: apart from
+        human-curator-gate records, which the deterministic runner files
+        already pinned
+        (``orchestrator/src/orchestrator/deterministic_runner.py::curator_gate_pin``,
+        task 3346), the refusal gate can only fire for records a human has
+        actually marked, so the surviving sibling pin esc-3105-3 stays protected
+        by prose until someone declares it.
 
         Two deliberate departures from ``stamp_triage``, its structural twin:
 
@@ -3586,6 +3864,16 @@ def create_server(
         refusal (see *severity*) is judged BEFORE this fold, so an all-info
         cluster is never folded into an already-pending L2 either.
 
+        **An L1 joins at most one pending L2** (task 3587).  A member id that
+        another pending L2 already lists is filtered out of both the create and
+        the fold, and every judgement below — eval lane, severity, info-only,
+        sentinel identity — runs over the JOINING members only.  The fold
+        target itself is not a co-parent, so a re-promote under its own root
+        cause still folds.  Why: resolution cascades only downward, so when one
+        of two parents closes, the other is left pending over dismissed members
+        (esc-3713-9 in esc-3713-10 and esc-3713-12).  The parent index is
+        ``escalation/src/escalation/queue.py::index_pending_l2_parents``.
+
         **Members stay at L1**: the member L1 escalations are referenced but
         NOT promoted; they remain pending at L1 until the L2 is resolved.
 
@@ -3747,6 +4035,17 @@ def create_server(
         omitted the argument is how the inherited value becomes visible — and
         on the update path is the post-floor value, not the argument.
 
+        Both shapes gain ``'already_clustered': {<member>: [<sorted pending
+        L2 ids>]}`` when, and only when, a member was filtered out because
+        another pending L2 already lists it; otherwise they are unchanged.
+
+        Already-clustered refusal (every member already belongs to another
+        pending L2; nothing is minted and nothing is folded)::
+
+            {'status': 'refused', 'code': 'members_already_clustered',
+             'claimed': {<member>: [<sorted pending L2 ids>]},
+             'next_action': 'amend or fold into the named parent instead'}
+
         Info-only refusal (an omitted *severity* whose members derive
         ``'info'``; nothing is minted and nothing is folded)::
 
@@ -3857,20 +4156,43 @@ def create_server(
             # per-member queue.get() can itself trigger a targeted archive rglob
             # via _locate_path, so it is a scan worth hopping rather than a cheap
             # read to leave behind.
+            #
+            # Every judgement below — eval lane, severity, info-only, sentinel
+            # identity — is over the JOINING members only: an id another
+            # pending L2 already holds never joins this one.
             def _read_for_promote():
-                members = _read_members(queue, member_ids)
-                derived = None if severity is not None else _derive_l2_severity(members)
+                existing_id = queue.find_pending_l2_by_root_cause(root_cause)
+                claimed = _claimed_members(queue, member_ids, fold_target=existing_id)
+                members = _read_members(
+                    queue, [mid for mid in member_ids if mid not in claimed],
+                )
+                derived = (
+                    None if severity is not None or not members
+                    else _derive_l2_severity(members)
+                )
                 return (
                     members,
                     derived,
-                    queue.find_pending_l2_by_root_cause(root_cause),
+                    existing_id,
+                    claimed,
                     _sentinel_bound_task_ids(members),
                     _eval_lane_members(members),
                 )
 
             (
-                members, derived, existing_id, required_task_ids, eval_lane_members,
+                members, derived, existing_id, claimed, required_task_ids,
+                eval_lane_members,
             ) = await asyncio.to_thread(_read_for_promote)
+
+            if not members:
+                logger.info(
+                    'promote_to_l2: refused task_id=%r root_cause=%r; every member '
+                    'already belongs to a pending L2: %s',
+                    task_id, root_cause, claimed,
+                )
+                return _already_clustered_refusal(claimed)
+            joining_ids = list(members)
+            filtered = {'already_clustered': claimed} if claimed else {}
 
             if eval_lane_members:
                 logger.warning(
@@ -3932,7 +4254,7 @@ def create_server(
                 }
                 updated = queue.add_members_to_l2(
                     existing_id,
-                    list(dict.fromkeys(member_ids)),
+                    joining_ids,
                     severity_floor=severity_floor,
                     # The framing this promote carried in is APPENDED to the L2's
                     # `amendments` rather than discarded (task 3997, C2).  The
@@ -3972,6 +4294,7 @@ def create_server(
                         # landed instead of having to re-read the record to find out.
                         'amendment_recorded': outcome['recorded'],
                         'amendments': len(updated.amendments),
+                        **filtered,
                     }
                 # Race: the pending L2 was resolved/archived between find and update.
                 # Fall through to the create path so the caller gets a valid result
@@ -3991,11 +4314,11 @@ def create_server(
                 logger.info(
                     'promote_to_l2: refused task_id=%r for sentinel-bound members %s; '
                     'required one of %s',
-                    task_id, member_ids, required,
+                    task_id, joining_ids, required,
                 )
                 return {
                     'error': (
-                        f'every resolvable member of {member_ids} is a sentinel-class '
+                        f'every resolvable member of {joining_ids} is a sentinel-class '
                         f'record, so the L2 must be minted under one of their own task '
                         f'ids {required}, not {task_id!r}: an L2 minted under the real '
                         'task id is read by every veto predicate on that task, so the '
@@ -4006,9 +4329,9 @@ def create_server(
                     'required_task_ids': required,
                 }
 
-            # Create path: build a fresh L2 and submit it.
-            # Deduplicate member_ids via dict.fromkeys so duplicate ids in the input
-            # do not create duplicate entries in the on-disk record.
+            # Create path: build a fresh L2 and submit it.  joining_ids is
+            # already de-duplicated (_read_members keys on dict.fromkeys), so a
+            # duplicate input id never becomes a duplicate on-disk member.
             # Task 3550: unstamped by design — level=2 (pins Link 3 -> QUEUE_HANDOFF
             # regardless of filing identity) and filed by a human/watcher promotion,
             # not by a task-workflow incarnation.
@@ -4022,7 +4345,7 @@ def create_server(
                 summary=summary,
                 detail=evidence,
                 level=2,
-                members=list(dict.fromkeys(member_ids)),
+                members=joining_ids,
                 root_cause=root_cause.strip(),
                 options=list(options),
             )
@@ -4032,6 +4355,7 @@ def create_server(
                 'status': 'created',
                 'members': esc.members,
                 'severity': esc.severity,
+                **filtered,
             }
 
     # --- Merge queue tools ---
@@ -4063,8 +4387,9 @@ def create_server(
         - ``0`` (default): return immediately — dispatched branch returns
           ``status='queued'``; coalesced branch returns ``status='attached'``.
           Shape: ``{status, request_id, snapshot_tip, generation, position,
-          queue_depth, eta_seconds, lane, lane_source, lane_applied}``, where
-          ``position`` is ``int | None`` (see the Queued shape below).
+          queue_depth, eta_seconds, lane, lane_source, lane_assigned_by,
+          lane_applied}``, where ``position`` is ``int | None`` (see the
+          Queued shape below).
         - ``>0``: server-clamped to ``≤_MAX_WAIT_SECS`` (100 s); bounded
           wait via ``asyncio.wait_for(asyncio.shield(future), clamp)``.
           Resolves within clamp → terminal outcome shape.
@@ -4077,9 +4402,13 @@ def create_server(
         it.  When True (and an event store is wired), emits a
         ``workflow_verify`` event so the merge-skew classifier can attribute
         a later skewed merge failure to ``INTEGRATION_SKEW`` instead of
-        degrading to ``INDETERMINATE``.  Default ``False`` — no attribution,
-        emits nothing (mirrors the orchestrator's own emission at the
-        VERIFY→REVIEW transition for its own submissions).
+        degrading to ``INDETERMINATE``.  The vouch records the branch tip the
+        server resolved: a redispatch at that tip skips VERIFY, and the
+        stranded-green reaper and the architect's ready_to_merge gate treat
+        that tip as verified.  The merge worker's own gate still runs.
+        Default ``False`` — no attribution, emits nothing (mirrors the
+        orchestrator's own emission at the VERIFY→REVIEW transition for its
+        own submissions).
 
         *retry_failed_only* — set True to vouch that this request's post-merge
         verify retries should re-run only the previously-failed tests instead
@@ -4087,7 +4416,7 @@ def create_server(
         D1, following the same caller-vouched-bool shape as *verified_green*
         above).  Threaded onto the ``MergeRequest`` the worker dequeues so it
         is visible on ``req`` inside the worker's retry path
-        (``_run_post_merge_verify``).  Default ``False`` is a strict no-op —
+        (``orchestrator/merge_lane/post_merge_verify.py::run_post_merge_verify``).  Default ``False`` is a strict no-op —
         the retry-set primitive that consumes this flag ships separately
         (reify, PRD task D2), so today every value leaves behavior unchanged.
 
@@ -4097,7 +4426,11 @@ def create_server(
         **``lane`` > ``metadata.merge_lane`` > ``'normal'``**, and an explicit
         argument wins even when it EQUALS the default — passing
         ``lane='normal'`` deliberately holds a ``metadata.merge_lane='high'``
-        task back to the normal lane.
+        task back to the normal lane.  The third lane, ``'docs'``, only the
+        queue assigns, to a docs-only request at intake
+        (``orchestrator/src/orchestrator/merge_lane/lane_assignment.py``);
+        naming it returns ``{error, code='queue_assigned_lane', hint}`` and
+        enqueues nothing.
 
         Omitting it is not free: honouring ``metadata.merge_lane`` means
         reading the task, which costs one Taskmaster ``get_task`` with an
@@ -4141,17 +4474,11 @@ def create_server(
         it because ``'normal'`` alone cannot distinguish "the task asked for
         normal" from "nothing asked at all" from "the task-store read failed"
         (``'unavailable'``, task 5564).  The rest of the audit trail is
-        elsewhere, and deliberately so: ``get_merge_queue`` already carries
-        ``lane`` per queue item (from the worker snapshot,
-        ``orchestrator/src/orchestrator/merge_queue.py::
-        SpeculativeMergeWorker::snapshot``), while the ``merge_queued`` EVENT
-        does NOT and cannot — ``merge_queue.py`` is frozen by
-        ``orchestrator/tests/test_merge_lane_ratchet.py`` against a
-        line/prose/cognitive baseline that a single added line would break, so
-        extending the event is unavailable at any price this change can pay
-        (task 4888 design decision 4).  The response covers the half
-        ``get_merge_queue`` cannot: which source won, and anything at all
-        about a coalesced submission that never becomes a queue item.
+        elsewhere: ``get_merge_queue`` carries ``lane`` per queue item, and
+        the ``merge_queued`` event carries ``lane``, ``lane_assigned_by`` and
+        ``submitted_lane``.  The response covers the half neither can: which
+        source won, and anything at all about a coalesced submission that
+        never becomes a queue item.
 
         Response shapes:
         - Normal outcome: ``{status, request_id, reason, conflict_details,
@@ -4165,9 +4492,12 @@ def create_server(
           (e.g. ``'mr-a1b2c3d4'``).
         - Queued: ``{status='queued', request_id, snapshot_tip, generation,
           position, queue_depth, eta_seconds, lane, lane_source,
-          lane_applied}``.  Branch was
+          lane_assigned_by, lane_applied}``.  Branch was
           freshly dispatched (or wait_secs timeout expired).  ``lane`` is the
-          resolved merge lane and ``lane_source`` names which input won it —
+          lane the request was queued in; ``lane_assigned_by`` is
+          ``'queue'`` when intake placed it in a queue-assigned lane
+          (``'docs'``), else ``'submitter'``.  ``lane_source`` names which
+          input won the submitter's lane —
           ``'argument'``, ``'task_metadata'``, ``'default'`` (the task was
           read and asked for nothing) or ``'unavailable'`` (the task-store
           read failed, so the lane fell open to ``'normal'`` without finding
@@ -4177,8 +4507,9 @@ def create_server(
           ``None`` means the live merge-worker snapshot was unavailable, so
           render it as "unknown" — NEVER as front-of-queue (task 5368).
         - Attached: ``{status='attached', request_id, snapshot_tip, generation,
-          position, queue_depth, eta_seconds, lane, lane_source, lane_applied,
-          inflight_task_id, source, inflight_request_id, poll_by, pollable}``.
+          position, queue_depth, eta_seconds, lane, lane_source,
+          lane_assigned_by, lane_applied, inflight_task_id, source,
+          inflight_request_id, poll_by, pollable}``.
           Branch is
           already in-flight; request_id is the *existing* entry's id (D8), not
           the submitting call's id.  ``lane``/``lane_source`` describe THIS
@@ -4267,6 +4598,15 @@ def create_server(
         # returning its 'not available' answer.
         try:
             validated_lane = validate_requested_lane(lane)
+        except QueueAssignedLane as exc:
+            return {
+                'error': f'merge lane {exc.value!r} is assigned by the queue',
+                'code': 'queue_assigned_lane',
+                'hint': (
+                    f"the queue assigns {exc.value!r} to docs-only requests: submit "
+                    "'normal' or omit the lane"
+                ),
+            }
         except InvalidMergeLane as exc:
             # Same {error, code, hint} envelope as the duplicate_in_verify
             # reject below; callers branch on `code`, never on the prose.  The
@@ -4294,6 +4634,7 @@ def create_server(
         from orchestrator.merge_lane.landing_evidence import (
             branch_is_degenerate,
         )
+        from orchestrator.merge_lane.lane_assignment import lane_assigned_by
 
         # Single git_ops handle reused for both the already_merged fast-path
         # (below) and the coalesce-gate disk-scan (coalesce_or_enqueue call).
@@ -4591,9 +4932,10 @@ def create_server(
         # returns immediately with in_flight=True — no future await, no duplicate
         # enqueue.  On dispatch acquires the registry slot and awaits the future
         # exactly as the original enqueue_merge_request path.
-        # Task 2411: mirror the orchestrator's own workflow_verify emission
-        # (workflow.py:1724-1733) for non-orchestrator submission pathways
-        # (/merge-queue, /unblock, /do) so the merge-skew classifier's I5
+        # The payload's single definition is
+        # orchestrator/src/orchestrator/verify_evidence.py::workflow_verify_event_data.
+        # Task 2411: non-orchestrator submission pathways
+        # (/merge-queue, /unblock, /do) vouch here so the merge-skew classifier's I5
         # branch-green fact (merge_disposition._branch_pre_merge_verify_green,
         # keyed by task_id, reads only data['passed']) can source from these
         # too.  verified_green is a caller-supplied vouch — only the caller
@@ -4610,6 +4952,12 @@ def create_server(
             from orchestrator.merge_lane import (
                 resolve_dispatch_time_merge_base,
             )
+            from orchestrator.task_verify_dispatch import LOCAL_RUNNER
+            from orchestrator.verify_evidence import (
+                TipUnresolved,
+                VerifySite,
+                workflow_verify_event_data,
+            )
             base_sha = (
                 await resolve_dispatch_time_merge_base(
                     orch_config.project_root, orch_config.git.main_branch, resolved_tip,
@@ -4617,25 +4965,24 @@ def create_server(
                 if resolved_tip is not None
                 else None
             )
-            # SYNC CONTRACT (reviewer follow-up on step-4): this payload shape —
-            # keys 'passed' / 'base_sha' / 'branch', task_id-keyed — MUST stay
-            # byte-identical to the orchestrator's own emission at
-            # workflow.py:1724-1733, since merge_disposition._branch_pre_merge_verify_green
-            # reads both call sites as one logical event stream.  A shared
-            # canonical constructor (e.g. an `emit_workflow_verify(...)` helper)
-            # would remove this manual-sync risk, but its natural home is
-            # orchestrator (workflow.py would need to call it too) — out of
-            # this task's locked scope (escalation/server.py + tests +
-            # skills/{merge-queue,unblock}/SKILL.md only).  Deferred as a
-            # follow-up rather than expanding this task's file locks.
+            if resolved_tip is None:
+                logger.warning(
+                    'merge_request: no tip resolved for branch %s (task %s); recording the '
+                    'verified_green vouch with tip_sha_unresolved',
+                    full_branch, task_id,
+                )
             event_store.emit(
                 EventType.workflow_verify,
                 task_id=task_id,
-                data={
-                    'passed': True,
-                    'base_sha': base_sha,
-                    'branch': canonical_queued_branch_name(branch, orch_config.git.branch_prefix),
-                },
+                data=workflow_verify_event_data(
+                    True,
+                    tip_sha=resolved_tip if resolved_tip is not None else TipUnresolved.BRANCH_UNRESOLVED,
+                    base_sha=base_sha,
+                    branch=full_branch,
+                    result=None,
+                    site=VerifySite.MCP_MERGE_REQUEST,
+                    runner=LOCAL_RUNNER,
+                ),
             )
 
         # classifier_git_ops: the same harness GitOps handle is reused here so
@@ -4701,7 +5048,9 @@ def create_server(
             evaporate while the response appeared to confirm it — the same
             silent-loss-of-lane-intent defect this parameter exists to
             remove, one level up.  Derived from ``status`` rather than passed,
-            so neither call site can forget it or disagree with it.
+            so neither call site can forget it or disagree with it.  Where it
+            took effect, ``lane`` is ``req.lane`` as intake left it, which may
+            be a lane the queue assigned in place of the submitter's.
             """
             request_id_val = req_id_override if req_id_override is not None else req.request_id
             worker = _get_merge_worker(harness)
@@ -4732,6 +5081,8 @@ def create_server(
                 # the initialiser above; only position needs to be set.
                 position = max(0, queue_depth - 1)
             eta = _registry.eta_seconds(branch) if _registry is not None else None
+            lane_applied = status == 'queued'
+            reported_lane = req.lane if lane_applied else lane_choice.lane
             return {
                 'status': status,
                 'request_id': request_id_val,
@@ -4740,9 +5091,10 @@ def create_server(
                 'position': position,
                 'queue_depth': queue_depth,
                 'eta_seconds': eta,
-                'lane': lane_choice.lane,
+                'lane': reported_lane,
                 'lane_source': lane_choice.source,
-                'lane_applied': status == 'queued',
+                'lane_assigned_by': lane_assigned_by(reported_lane),
+                'lane_applied': lane_applied,
             }
 
         if dispatch.rejected:
@@ -4880,6 +5232,28 @@ def create_server(
                 'reason': 'No orchestrator harness wired in — running in standalone mode',
             }
         return await harness.clear_verify_host_quarantine(host)
+
+    @mcp.tool()
+    async def ensure_main_fix_task(escalation_id: str) -> dict[str, Any]:
+        """Give a confirmed main break its one fix-main task, for the steward.
+
+        Call it once you have confirmed that the escalation's failure is
+        already on bare main.  It adopts the open fix-main task that owns the
+        break (``metadata.main_health_signature``), or files one, through the
+        orchestrator's MainFixTaskFiler.  It answers ``{ensured: true,
+        task_id, filed, signature}``, or ``{ensured: false, reason, detail}``
+        with ``reason`` from ``escalation.models::MainFixTaskRefusal``.
+        """
+        if harness is None:
+            return MainFixTaskRefusal.NO_ORCHESTRATOR.answer(
+                'No orchestrator harness wired in — running in standalone mode',
+            )
+        esc = await asyncio.to_thread(queue.get, escalation_id)
+        if esc is None:
+            return MainFixTaskRefusal.UNKNOWN_ESCALATION.answer(
+                f'No escalation {escalation_id} in this store',
+            )
+        return await harness.ensure_main_fix_task(esc)
 
     @mcp.tool()
     async def release_workflow(
@@ -5436,7 +5810,7 @@ def create_server(
         """
         if raw == 'queued':
             return MergeState.queued
-        if raw in ('merging', 'awaiting_verify', 'verifying'):
+        if raw in ('merging', 'awaiting_host', 'awaiting_verify', 'verifying'):
             return MergeState.verifying
         if raw == 'gate_reverify':
             return MergeState.gate
@@ -5462,9 +5836,9 @@ def create_server(
             logger.warning('merge_status: snapshot() failed', exc_info=True)
             raise _ProbeFailed(MergeStatusSource.live) from exc
         eta = None
-        if merge_inflight_registry is not None:
+        if _registry is not None:
             with contextlib.suppress(Exception):
-                eta = merge_inflight_registry.eta_seconds(entry['branch'])
+                eta = _registry.eta_seconds(entry['branch'])
         return MergeStatusAnswer.outcome(
             source=MergeStatusSource.live,
             fields={
@@ -5473,17 +5847,23 @@ def create_server(
                 'position': entry.get('position'),
                 'enqueued_at': entry.get('enqueued_at'),
                 'eta_seconds': eta,
+                'lane': entry.get('lane'),
             },
         )
 
     def _current_run_answer(key: _PollKey) -> MergeStatusAnswer | None:
         if event_store is None:
             return None
-        row = event_store.latest_merge_finalized(
-            request_id=key.request_id, branch=key.branch, task_id=key.task_id,
-        )
-        if row is None and key.request_id is not None:
-            row = event_store.merge_finalized_absorbing(key.request_id)
+        try:
+            row = event_store.latest_merge_finalized(
+                request_id=key.request_id, branch=key.branch, task_id=key.task_id,
+                fire_safe=False,
+            )
+            if row is None and key.request_id is not None:
+                row = event_store.merge_finalized_absorbing(key.request_id, fire_safe=False)
+        except Exception as exc:
+            logger.warning('merge_status: event store (current run) read failed', exc_info=True)
+            raise _ProbeFailed(MergeStatusSource.event_store) from exc
         if row is None:
             return None
         if not row['is_current_run']:
@@ -5496,7 +5876,7 @@ def create_server(
             'outcome': row['state'],
             'finished_at': row['finished_at'],
         }
-        for name in ('superseded_by', 'reason'):
+        for name in ('merge_sha', 'superseded_by', 'reason'):
             if row.get(name) is not None:
                 fields[name] = row[name]
         return MergeStatusAnswer.outcome(source=MergeStatusSource.event_store, fields=fields)
@@ -5521,26 +5901,34 @@ def create_server(
         matches = [e for e in entries if key.matches(e.request_id, e.branch, e.task_id)]
         return max(matches, key=lambda e: e.enqueued_at) if matches else None
 
-    def _durable_history(key: _PollKey) -> _DurableHistory | None:
+    def _durable_history(key: _PollKey) -> _HistoryRead:
         if event_store is None:
-            return None
-        row = event_store.latest_merge_finalized(
-            request_id=key.request_id, branch=key.branch, task_id=key.task_id,
-            cross_run=True,
-        )
-        if row is None and key.request_id is not None:
-            row = event_store.merge_finalized_absorbing(key.request_id, cross_run=True)
-        if row is not None:
-            return _DurableHistory(row, MergeReason.prior_run_terminal)
-        if key.request_id is not None:
-            members = event_store.merge_finalized_superseded_by(key.request_id, cross_run=True)
-            if members:
-                return _DurableHistory(members[-1], MergeReason.coalesce_train_id)
-        return None
+            return _HistoryRead.found(None)
+        try:
+            row = event_store.latest_merge_finalized(
+                request_id=key.request_id, branch=key.branch, task_id=key.task_id,
+                cross_run=True, fire_safe=False,
+            )
+            if row is None and key.request_id is not None:
+                row = event_store.merge_finalized_absorbing(
+                    key.request_id, cross_run=True, fire_safe=False,
+                )
+            if row is not None:
+                return _HistoryRead.found(_DurableHistory(row, MergeReason.prior_run_terminal))
+            if key.request_id is not None:
+                members = event_store.merge_finalized_superseded_by(
+                    key.request_id, cross_run=True, fire_safe=False,
+                )
+                if members:
+                    return _HistoryRead.found(
+                        _DurableHistory(members[-1], MergeReason.coalesce_train_id),
+                    )
+            return _HistoryRead.found(None)
+        except Exception:
+            logger.warning('merge_status: event store (cross run) read failed', exc_info=True)
+            return _HistoryRead.failure()
 
-    async def _walk_durable(
-        key: _PollKey, history: _DurableHistory | None,
-    ) -> MergeStatusAnswer:
+    async def _walk_durable(key: _PollKey, history_read: _HistoryRead) -> MergeStatusAnswer:
         current = _current_run_answer(key)
         if current is not None:
             return current
@@ -5566,6 +5954,7 @@ def create_server(
                 MergeState.journaled, reason(MergeReason.journaled_not_live),
                 entry.request_id, fields={'enqueued_at': entry.enqueued_at},
             )
+        history = history_read.history_or_probe_failure()
         if history is not None:
             return MergeStatusAnswer.epistemic(
                 MergeState.stale_record, reason(history.reason), key.request_id,
@@ -5576,13 +5965,12 @@ def create_server(
 
     async def _resolve(key: _PollKey) -> MergeStatusAnswer:
         """Walk the tiers, live first; the first probe that raises ends it as unknown."""
-        history = _durable_history(key)
+        history_read = _durable_history(key)
         try:
-            answer = _live_answer(key) or await _walk_durable(key, history)
+            answer = _live_answer(key) or await _walk_durable(key, history_read)
         except _ProbeFailed as failure:
             answer = failure.answer_for(key)
-        last_outcome = LastOutcome.from_row(history.row) if history is not None else None
-        return answer.with_last_outcome(last_outcome)
+        return answer.with_last_outcome(history_read.last_outcome())
 
     @mcp.tool()
     async def merge_status(
@@ -5602,7 +5990,10 @@ def create_server(
             → durable journal → event store (prior runs) → no_record
 
         The first tier that answers wins; the first probe that RAISES ends the
-        walk as ``unknown`` with ``source`` naming that tier.  The git tier
+        walk as ``unknown`` with ``source`` naming that tier.  The prior-run
+        history is read once, up front, for ``last_outcome``; if that read
+        fails it ends the walk only on reaching its own tier, and
+        ``last_outcome`` is None.  The git tier
         only consumes ``escalation/src/escalation/git_authority.py::probe_landing``'s
         verdict and needs a branch or task_id plus ``harness.git_ops`` and
         ``orch_config``.  The newest durable row of ANY run is attached to every
@@ -5715,6 +6106,7 @@ def create_server(
     # ── merge_cancel — explicit cancellation via waiter-future cancel (PRD β2 / task 1632) ──
 
     @mcp.tool()
+    @_render_cancel_states
     async def merge_cancel(request_id: str) -> dict[str, Any]:
         """Cancel an in-flight merge request by its request_id.
 
@@ -5728,16 +6120,8 @@ def create_server(
                                 state verbatim, including its deliberate
                                 forward-compatible passthrough of an unmapped worker
                                 state (escalation/src/escalation/server.py::_map_live_state).
-                                merge-state-vocab:begin partition=CANCEL_STATES
-                                'queued' | 'verifying' | 'gate' | 'finalizing' |
-                                'done' | 'conflict' | 'blocked' | 'abandoned' | 'superseded' |
-                                'no_record' | 'stale_record' | 'journaled' | 'unknown'
-                                merge-state-vocab:end
-                                Source of truth: shared/src/shared/merge_state.py::CANCEL_STATES.
-                                The span above is machine-pinned to it by
-                                scripts/tests/test_merge_state_vocabulary_consistency.py
-                                (the CONTRIBUTING.md lint-command-mirror convention) — edit
-                                the partition, not this list.
+                                {CANCEL_STATES}
+                                Rendered at import from shared/src/shared/merge_state.py::CANCEL_STATES.
             reason    (str|None) — None on success; non-None string on every other path.
             code      (str)   — the lane's refusal, a MergeCancelRefusal value
                                 ('not_live' | 'finalize_window' | 'train_cancel_unsupported').
@@ -5874,9 +6258,12 @@ def create_server(
         ``lane`` or the task's ``metadata.merge_lane``.  Editing that metadata
         afterwards moves nothing, so this tool is the lever for an
         already-enqueued request.  ``lane='high'`` gets the request picked
-        ahead of every normal-lane request, and ``lane='normal'`` demotes it.
-        It is non-preemptive: a merge or verify already in progress is never
-        touched.
+        ahead of every other lane, and ``lane='normal'`` demotes it.
+        ``lane='docs'`` returns a request the queue classified docs-only to
+        the docs lane; any other request is refused with ``'not_docs_only'``
+        (``orchestrator/src/orchestrator/merge_lane/worker.py::
+        SpeculativeMergeWorker.relane``).  It is non-preemptive: a merge or verify
+        already in progress is never touched.
 
         Name the request with exactly one of *request_id* (as
         ``get_merge_queue`` lists it) or *task_id*.  A task coalesced into a
@@ -5889,8 +6276,10 @@ def create_server(
         only) on every task the entry carries: the request's own task, or
         every member of a train.  A train's live lane is lost when the train
         dissolves (a restart drain dissolves an unstarted one), but its
-        members re-enqueue at the written lane.  ``metadata_writes`` reports
-        each write.  A ``written: False`` entry means that task will
+        members re-enqueue at the written lane.  A relane into ``'docs'``
+        writes ``'normal'``, since task metadata never names a queue-assigned
+        lane (``escalation/src/escalation/merge_lane_resolution.py::
+        durable_relane_lane``).  ``metadata_writes`` reports each write.  A ``written: False`` entry means that task will
         re-enqueue at its old lane, so set its ``metadata.merge_lane`` by
         hand.
         If you relane a request seconds after it was enqueued, re-read
@@ -5902,6 +6291,7 @@ def create_server(
         (orchestrator/src/orchestrator/merge_lane/types.py::RelaneOutcome).
         ``refusal`` is ``'already_picked'`` once the merger has taken the
         request (``state`` names where it is) and nothing is written.
+        ``'not_docs_only'`` refuses a move into the docs lane.
         ``'not_found'`` can be transient while a request passes between two
         of the lane's containers, so re-read ``get_merge_queue`` before
         concluding it is gone.  Bad input or no merge worker returns
@@ -5911,7 +6301,7 @@ def create_server(
         Operator-only: this tool appears in no agent role's allow-list.
         """
         try:
-            validated_lane = validate_requested_lane(lane)
+            validated_lane = validate_relane_target(lane)
         except InvalidMergeLane as exc:
             valid = ', '.join(repr(v) for v in exc.valid_lanes)
             return {
@@ -5936,7 +6326,9 @@ def create_server(
         if outcome.relaned:
             outcome = replace(
                 outcome,
-                metadata_writes=await _write_merge_lane_metadata(outcome.task_ids, outcome.lane),
+                metadata_writes=await _write_merge_lane_metadata(
+                    outcome.task_ids, durable_relane_lane(outcome.lane),
+                ),
             )
         answer = asdict(outcome)
         if outcome.refusal == 'not_found' and request_id is not None:

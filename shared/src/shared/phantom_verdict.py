@@ -33,9 +33,9 @@ The rule was born in ``fused_memory.reconciliation.judge`` (task 3070), which
 is still its model-typed home — but neither of the two consumers that need it
 next CAN import that module:
 
-* ``fused_memory.reconciliation.journal`` importing ``judge`` would be a
+* ``fused_memory.recon_state.journal`` importing ``judge`` would be a
   CIRCULAR import — ``judge.py`` already does
-  ``from fused_memory.reconciliation.journal import ReconciliationJournal`` at
+  ``from fused_memory.recon_state.journal import ReconciliationJournal`` at
   module scope.
 * The ``dashboard`` package deliberately does not depend on ``fused-memory`` at
   all: ``dashboard/pyproject.toml`` declares the workspace deps ``escalation``
@@ -180,7 +180,7 @@ def coerce_findings(raw: str | bytes | None) -> list[Any]:
     The except is deliberately NARROW (``json.JSONDecodeError``/``TypeError``,
     the two things a bad column can actually raise) rather than a broad
     ``except Exception``: a genuinely unexpected error must still surface.  See
-    ``shared/tests/silent_fallthrough_scan.py``.
+    ``tests/repo_guards/silent_fallthrough_scan.py``.
     """
     if not raw:
         return []

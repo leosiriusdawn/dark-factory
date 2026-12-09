@@ -137,7 +137,8 @@ negative, so an EWMA chart can never show improvement at these rates.
    `orchestrator/src/orchestrator/workflow.py` (the four `Architect reported …` / `Plan files not touched`
    strings): `under_specified` (unactionable, false premise), `stale_charter` (already done; Leo, 11-04:
    its own class beside `under_specified`), `plan_files_untouched`. The class is written to
-   `task_results.charter_class`, to the `task_blocked` event payload and to the escalation record; the
+   `task_results.charter_class`, to the `task_blocked` event payload (none exists; it rides
+   `task_completed`: §Contract → Orchestrator fields, Correction (ζ)) and to the escalation record; the
    regex over `block_reason` is used only for backfill rows, stamped `source='regex_backfill'`. Until the
    producer has written in production the series renders "no producer has written here" (INV-13).
 10. **Prompt changes become derivable**: `routing_decision.data.prompt_digest` = sha256 of the role's
@@ -210,11 +211,103 @@ negative, so an EWMA chart can never show improvement at these rates.
     Datum[list[SnapshotPoint]], WINDOW, served_at}`. Window vocabulary = landings (`100`, `300`, `all`;
     Leo, 11-04) with its own `_parse_window` vocabulary and `window_chip.js` entry; the x-axis is landing
     ordinal with date ticks.
+
+    **Correction (γ, 2026-11-10).** What shipped, and where each part is homed:
+    - "Main ahead of the cursor" counts runs.db landings that the store lacks, never git. The reader
+      takes the `(merge_sha, task_id)` keys runs.db records after the cursor landing
+      (`shared/src/shared/quality_series/landings.py::recorded_landing_keys`, which reuses α's
+      landing-recognition SQL) and subtracts the stored keys. A train of 3 is one commit, so it
+      reads "3 landings not yet sampled". A rev-parse could not count that, and it differs from the
+      cursor after any non-landing commit. When runs.db cannot be read, or holds a landing event the
+      landing rule refuses (an unrecognised train_merged payload, a timestamp without an offset),
+      the datum is `stale` with a reason naming the store, never `fresh`.
+    - The read side is `dashboard/src/dashboard/data/quality_series.py::read_quality_series`. It is
+      `unknown` until a value sample exists: with no sample it says nothing was sampled, and with
+      only gaps it gives the newest gap's reason verbatim. It is `stale` when a gap follows the
+      newest value, when landings are not yet sampled, or once the value sample is older than
+      `::QUALITY_FRESHNESS_BOUND_SECONDS` (2 × 600 s). Otherwise it is `fresh`, as of the newest value
+      sample. The two newest samples are read without loading the sample history
+      (`dashboard/src/dashboard/data/quality_store.py::newest_samples`).
+    - The window is a landing count with its own served type. The parser is
+      `dashboard/src/dashboard/api/window.py::parse_landing_window`, which shares one decline rule
+      with the day parser. It echoes `WINDOW = {requested, served, landings}`
+      (`::ServedLandingWindow`, `landings: null` for `all`), never a `days` field. The vocabulary is
+      `dashboard/src/dashboard/api/quality.py::_QUALITY_WINDOWS`.
+    - `?project=` takes the root's label or its project id in any spelling `fold_project_token` folds
+      (`dashboard/src/dashboard/api/quality.py::_project_root`), because df's label is `dark-factory`
+      and its id is `dark_factory`. A missing token, or one that resolves to no configured root,
+      answers 200 with an `unknown` `QUALITY` saying so, never an empty series.
+    - `QUALITY_MARKERS` and `QUALITY_SNAPSHOTS` are `unknown` Datums whose reasons start "no producer
+      has written here" until δ and ι land (they have: §Contract → Markers, Correction (δ), and
+      decision 20, Correction (ι)). `read_quality_series` already takes `events`
+      (`RegimeEvent`s), so δ only has to supply them. Until then, alarms carry `explained_by: null`
+      and `before_after` is `[]`.
+    - The access-path guard got a second vocabulary rather than an extended `GUARDED`. The quality
+      sources are SQL words, not Python names, so the Load finder could never see them.
+      `dashboard/tests/test_datum_access_paths.py::GUARDED_QUALITY_SOURCES` matches the event types in
+      non-docstring string constants. `::GUARDED_QUALITY_READS` matches Loads of α's runs.db readers
+      imported from `shared.quality_series`. `::_QUALITY_GRANTS` grants the reader, the sampler's
+      `_measure_root`, and `data/merge_queue.py`'s three `train_merged` reads (the merge-queue tab's
+      train listing and throughput).
+    - The client half is ε's. γ adds the route to the boundary suite: the
+      `dashboard/tests/_boundary_payloads.py::_quality_family` scenarios, server-half tests for
+      sketch rows 3, 4, 5, 10 and 12 in `dashboard/tests/test_boundary_js.py`, and the
+      `qualityMetric` / `qualityPayload` builders in `dashboard/tests/js/wire_fixtures.mjs`. It does
+      not touch `data.js::endpointsFor` or its `EXPECTED_ENDPOINT_KEYS` pin (now in
+      `dashboard/tests/js/data_apply.test.mjs`). A polled row could not name the per-project
+      `?project=`, so the registration and the window chip entry are ε's to design.
+    - Measured 2026-11-10 against the live df store (3,564 stored landings, host load average ~62):
+      one `read_quality_series` call took 0.54–1.30 s, the first call the slowest. A warm split was
+      about 0.2 s reading quality.db, 0.06 s counting unsampled landings in runs.db, and 0.24 s for
+      the pure view at `window=100`.
 16. **Front end.** New `static/redux/tab_quality.jsx` (`tabs.jsx` is at its ceiling); `charts.jsx::LineChart`
     gains a `band` prop (`lo`/`hi` arrays, null holes respected) and a shared `Markers` overlay taking
     server-resolved `ordinal` fractions; `tab_escalation_analytics.jsx` consumes the lifted overlay through
     an adapter from its date labels. No view is computed in JS (`deriveVelocitySeries` is the
     counter-precedent).
+
+    **Correction (ε, 2026-11-12).** What shipped, and where each part is homed:
+    - `/api/v2/dashboard/quality` is an on-demand read, never polled: one read costs 0.5–1.3 s, its data
+      moves on the sampler's 600 s tick, and a polled row cannot carry `?project=`. It is the `quality`
+      row of `dashboard/src/dashboard/static/redux/data.js::ON_DEMAND_KEYS`. The param is the canonical
+      query `data.js::qualityQuery` builds (project, window, module, in that order), an opaque identity
+      that nothing parses back. The body's keys are fixed while their values depend on the param, so the
+      row declares `fields` (`QUALITY`, `QUALITY_MARKERS`, `QUALITY_SNAPSHOTS`), each landed under
+      `<FIELD>:<query>` and read from the body by `data.js::fromBody`. `data.js::onDemandReceipt` exposes
+      the request's receipt and its `WINDOW` echo. `endpointsFor` and its pins are unchanged.
+    - The landing window belongs to the tab, not the global chip. The vocabulary is
+      `dashboard/src/dashboard/static/redux/window_chip.js::WINDOW_SETS` (`landings`, default
+      `::LANDING_DEFAULT_WINDOW`), and `::TAB_WINDOWS` has no `quality` entry. Two facts force this. An
+      on-demand receipt is keyed by its query, not by a path the global chip can look up. And the global
+      window is also sent to the day-windowed chrome endpoints. One echo validator,
+      `window_chip.js::receiptWindow`, accepts both day and landing echoes, so the label, highlight and
+      pending functions are shared.
+    - `?module=` drills down on the server. `dashboard/src/dashboard/data/quality_series.py::read_quality_series(module=)`
+      keeps only the stored landings whose lines touch the module, and
+      `dashboard/src/dashboard/api/quality.py::api_quality` passes the parameter through. The filter
+      runs after the freshness check, so "N landings not yet sampled" still describes the whole
+      project's store. Train members share modules, so verify units stay whole.
+    - The overlay is an HTML layer over the chart (`dashboard/src/dashboard/static/redux/charts.jsx::Markers`,
+      wrapped with its chart by `::MarkedChart`). It is positioned from the one `charts.jsx::PLOT_PAD`
+      that `LineChart` and `StackedAreaChart` also use. Its decisions live in
+      `dashboard/src/dashboard/static/redux/chart_marks.js`: the style for each marker kind, placement
+      on a gapped ordinal axis or a date-label axis, the hover text and the legend. The server places
+      each marker at a landing ordinal; turning that ordinal into a fraction of the served axis is
+      placement (`chart_marks.js::fractionAt`), not a view. Escalation analytics uses the overlay through
+      `chart_marks.js::dateLabelMarks`, and its regime marks render exactly the DOM its old
+      `RegimeMarkers` did (sketch row 21).
+    - The tab is `dashboard/src/dashboard/static/redux/tab_quality.jsx::QualityTab`. Its quality-specific
+      decisions live in `dashboard/src/dashboard/static/redux/quality_view.js`: the layout, the text of a
+      headline, rule, alarm verdict, before/after comparison and cost-model reading, the chart arrays
+      (served verbatim) and each metric's marks. While the tab is open it polls only `/orchestrators`,
+      for its project selector (`poll_scope.js::TAB_ENDPOINTS`).
+    - Two wire limits are rendered around, not computed. The wire carries no per-landing residual
+      series: the cost model is shown as `cost_model.reference_cost_100` and
+      `cost_model.residual_median`. The wire carries no occurrence-cap field: mass events reach the
+      tab only as the served `artefact` markers, drawn as hatched ranges.
+    - Tests: the client half of quality sketch rows 3, 4, 5, 9, 10 and 12 is
+      `dashboard/tests/js/boundary_quality.test.mjs`. The tab's render cases are in
+      `dashboard/tests/js/jsx_render_quality.test.mjs`.
 17. **Item 2: measurement identity.** Schema 3 `params` adds `python_version` and `instrument` (blob
     shas of `scripts/quality_metrics_snapshot.py` and `scripts/source_measures.py`); identity =
     (`as_of_sha`, `params`); a test pins byte-identity below `run_id` and `cost` for two runs at one
@@ -240,6 +333,22 @@ negative, so an EWMA chart can never show improvement at these rates.
     scope until its G6 gaps are owned. Not coupled to the trickle (an LLM-bearing, committing pipeline;
     heuristic 6). A weekly backfill since 2026-10-08 for df runs once through the same wrapper with an
     explicit sha list (~200 CPU-s per point).
+
+    **Correction (task 10131, 2026-11-25).** The Rust variant is in the cadence, and reify is an
+    instance (its install is task 11691). The instrument follows each sha's structure
+    (`scripts/quality_snapshot_cadence.py::_instrument_for`, from `git ls-tree <sha> -- pyproject.toml
+    Cargo.toml`). A root pyproject.toml means `scripts/quality_metrics_snapshot.py`, so a Python
+    project that also carries a Cargo.toml is measured as before. Otherwise a root Cargo.toml means
+    `scripts/rust_metrics_snapshot.py` (moved from `skills/review-all/scripts/`) under the rules file
+    `scripts/rust_metrics_rules/<project_id>.toml`, and a missing rules file is refused naming it. A tree
+    with neither is refused. The choice and the params prediction are per sha, before pinning, because
+    the identity depends on the instrument and a `--sha` backfill can span a structure change. The G6
+    gaps are owned: params record the measured tokei and lizard versions, `python_version`, the
+    instrument's blob sha, the h14 marks and the rules, and not cargo's version, which rustup resolves
+    per tree. The file records no absolute root, so decision 17's byte-identity below `run_id` and
+    `cost` holds for it. A dirty tree or a moved HEAD is refused, and every failure exits 2. lizard is
+    uv-locked in orchestrator's dev group and runs as `python -m lizard`. A reify point costs about
+    10 min of wall clock.
 20. **Item 2: readers.** `/review-all` Phase 1 step 1's previous-snapshot rule gains "or the newest
     `data/quality-metrics/<project_id>/*.json` whose `as_of_sha` is an ancestor of `AS_OF`, whichever is
     newer" (`skills/review-all/SKILL.md`). The dashboard's `QUALITY_SNAPSHOTS` datum reads both
@@ -247,6 +356,111 @@ negative, so an EWMA chart can never show improvement at these rates.
     counts, cycle counts, deferred and cycle-closing imports and private patch targets, marks
     `/review-all` baselines and `params` changes, and shows no ranking, target, average or headline line
     count (contract §10; snapshot PRD decision 6).
+
+    **Correction (ι, 2026-11-14).** What shipped, and where each part is homed:
+    - The figures have one definition, the instrument's `--summary SNAPSHOT --json`
+      (`scripts/quality_metrics_snapshot.py::summary_json`). It aggregates through the same
+      `_SUMMARY_COLUMNS` and `_GRAPH_KINDS` as the markdown `--summary`, and each cell carries its typed
+      value and its exact markdown text. `h14_marks` names the line mark each heuristic-14 column counted
+      files at (`::_H14_COLUMN_MARKS`), so a point's h14 marks and counts come from one source, not from
+      the snapshot's recorded params. The dashboard runs it as a subprocess of `sys.executable` on the
+      factory checkout's script (`dashboard/src/dashboard/data/quality_snapshots.py::INSTRUMENT_SCRIPT`),
+      inside the loop, and never imports `scripts/`.
+    - `dashboard/src/dashboard/data/quality_snapshots.py` is the one reader of both homes: the project
+      root's `plans/quality-metrics/` (`::BASELINE_HOME`) and `<quality_metrics_dir>/<project_id>/`.
+      `quality_metrics_dir` is `dashboard/src/dashboard/config.py::DashboardConfig.quality_metrics_dir`,
+      the dashboard's `<project_root>/data/quality-metrics`. With the factory checkout as that root, it
+      is `scripts/quality_snapshot_cadence.py::DEFAULT_DATA_DIR`, where the cadence writes. `::scan_root` summarises each
+      file, places it at its `as_of_sha`'s commit time, orders the points by commit time, a baseline
+      before a nightly file at the same commit, then point id (`::point_order`), and diffs each point
+      against the one before it with the instrument's `--diff`. A file the instrument refuses, or whose
+      sha git cannot resolve, is served in `unplaced` with its reason: never placed, never dropped.
+      Only the instrument's refusal exit (`::INSTRUMENT_REFUSAL_EXIT`, 2) is cached as a refusal or a
+      `failed` diff; any other exit, a signal included (`::InstrumentInterrupted`), and a timeout leave
+      the file or diff pending, retried by the next scan.
+    - Cache keys (`::SnapshotCache`). A summary is reused while the file's size and mtime_ns are
+      unchanged. Otherwise it is reused while the file's content digest and the summariser digest are
+      unchanged (`::summariser_digest`, sha256 of the instrument and `scripts/source_measures.py`). A
+      diff is keyed by both points' identities plus the summariser digest (`::pair_key`). A point's
+      identity is its `as_of_sha` and canonical `params` JSON, or its content digest when any params key
+      is unknown (`::cache_identity`). What a scan cannot reach before its deadline stays pending.
+    - Store: quality.db's `snapshot_points`, `snapshot_diffs` and `snapshot_scans` tables, written by
+      `dashboard/src/dashboard/data/quality_store.py::write_snapshot_scan` and
+      `::record_snapshot_failure`, and read by `::read_snapshot_state`, `::read_snapshot_diff` and
+      `::read_snapshot_identities`. The request path only reads them.
+    - Tick: `dashboard/src/dashboard/data/quality_snapshot_sampler.py::refresh_snapshots`, on the
+      per-root machinery of `dashboard/src/dashboard/data/quality_root_tick.py` (which also homes
+      `FACTORY_REPO`), within `::SNAPSHOT_PER_ROOT_BUDGET_SECONDS` (180 s) per root.
+      `dashboard/src/dashboard/loops.py::_quality_loop` runs landings (`collect_quality`), then
+      snapshots, then markers (`refresh_markers`), each guarded on its own, so each pass's marker
+      derivation carries the instrument markers of that pass's scan.
+    - `QUALITY_SNAPSHOTS` is `Datum[SnapshotSeries]` (`quality_snapshots.py::snapshot_datum`), not a
+      bare list of points. Before any scan it is unknown, "the snapshot homes of <project> have not been
+      scanned yet". When every scan failed it is unknown naming the failure. When a scan found neither
+      home holding a file it is unknown, starting "no snapshot yet" and naming both homes (INV-13). It is
+      stale when a newer attempt failed (serving the last good scan) or files are not yet summarised or
+      placed;
+      otherwise fresh as of the scan, aged against `QUALITY_FRESHNESS_BOUND_SECONDS`. Pending diffs do
+      not make it stale: each point's diff state says so.
+    - Wire (`::SnapshotSeries.to_wire`, `::ScannedPoint.to_wire`, replacing §Contract's
+      `SnapshotPoint` sketch): `{points: [SnapshotPoint], unplaced: [{id, file, baseline, reason}],
+      pending: {files, diffs}}`, with `SnapshotPoint = {id, file, baseline, as_of_sha,
+      committed_at, run_id, params, unknown_params, complete, members: {columns: [header], rows:
+      [{member, pseudo, cells: [text]}]}, h14: {soft_ceiling_lines, alarm_lines, at_soft_ceiling,
+      at_alarm}, cycles: {cycles, hidden_cycles, typing_cycles}, deferred_imports,
+      cycle_closing_imports, private_patch_targets, diff: {previous_id, state, reason}}`. Member cells
+      are the instrument's texts only, and no domain row is served. A count the snapshot's schema does
+      not record is null. `diff.state` is `first`, `ready`, `pending` or `failed` (`::DiffState`).
+    - One point's diff text is served on demand by `GET
+      /api/v2/dashboard/quality/snapshot-diff?project=&point=`
+      (`dashboard/src/dashboard/api/quality.py::api_quality_snapshot_diff`): PLAIN
+      `{QUALITY_SNAPSHOT_DIFF: {point_id, previous_id, state, text, reason}}`, always 200, with state
+      `absent` and a reason when the project has no such placed point (`quality_snapshots.py::ServedDiff`,
+      `::ABSENT`). Its `dashboard/src/dashboard/payload_budgets.json` entry budgets 590,000 bytes for the
+      payload fleet's seeded point (`dashboard/tests/_payload_fleet.py::SNAPSHOT_DIFF_POINT`), whose
+      ready diff is the length of a schema-3 snapshot of HEAD diffed against df's 2026-10-08 baseline.
+      The client reads it through `dashboard/src/dashboard/static/redux/data.js::ON_DEMAND_KEYS.qualitySnapshotDiff`
+      (PLAIN, `fields: ['QUALITY_SNAPSHOT_DIFF']`, retain 8), addressed by `data.js::snapshotDiffQuery`.
+    - Instrument markers take the instrument's polarity: unknown never equals unknown.
+      `SnapshotIdentity` carries `unknown_params`, and `quality_markers.py::instrument_markers` places a
+      marker wherever a params key differs or is unknown on either side, labelling an unknown key
+      ` (unknown)` (`::_changed_params`). The marker therefore sits where the point's diff opens "params
+      differ", including at a schema-2 → 3 change. `quality_marker_sampler.py::refresh_markers` reads
+      the identities from the stored scan. `SnapshotIdentity` also carries the point's `point_id` and
+      the `previous_id` its diff is against (`quality_snapshots.py::PointDiff`).
+      `quality_markers.py::instrument_markers` pairs each point with that predecessor, ids the marker
+      `instrument:<point_id>` and names the point in `source.point`, so two points at one commit never
+      share an id. `quality_view.js::snapshotMarks` places the mark by `source.point`, so the mark
+      sits on the point whose diff opens "params differ", also when a baseline and a nightly file
+      share a commit.
+    - Instrument markers are drawn on the snapshot charts and not on the landing charts:
+      `dashboard/src/dashboard/static/redux/quality_view.js::qualityMarks` drops them, since
+      `quality_markers.py::REGIME_ROLE` gives them no landing-axis role. The snapshot axis is one column
+      per point in served order, labelled by its commit date (`quality_view.js::snapshotAxis`), and each
+      series is a step (`spark_path.js::axisStepPaths`, the `step` flag of `charts.jsx::LineChart`).
+      Baselines are a `baseline` mark kind with its own legend entry (`chart_marks.js`). The chart groups
+      are fixed (`quality_view.js::snapshotCharts`): the h14 counts; cycles, hidden and typing cycles;
+      deferred and cycle-closing imports; private patch targets.
+      `tab_quality.jsx::QualitySnapshots` adds a point selector defaulting to the newest point, its
+      heading (`quality_view.js::snapshotHeading`, "instrument unknown" for a schema without
+      `instrument`), its member table (`::snapshotTable`), its diff verbatim in a `<pre>`
+      (`::snapshotDiffText`), and the unplaced files with their reasons.
+    - Tests: sketch row 20's server half is
+      `dashboard/tests/test_boundary_js.py::test_quality_sketch_20_snapshot_step_series`, over
+      `dashboard/tests/_boundary_payloads.py::_quality_snapshot_family`, which runs the real snapshot
+      and marker ticks. Its client half is the `quality #20:` cases of
+      `dashboard/tests/js/boundary_quality.test.mjs`. The same family's same-commit scenario, a
+      baseline and a nightly file at one commit, is asserted by
+      `dashboard/tests/test_boundary_js.py::test_quality_same_commit_instrument_marker_names_the_nightly_point`
+      and by the matching `quality #20:` client case, which places the instrument mark at the
+      nightly's column.
+
+    **Correction (task 10131, 2026-11-25).** Rust snapshots are served `unplaced` by design. The reader
+    summarises every file with the Python instrument, which refuses a `rust-metrics-snapshot` file
+    naming its instrument, so a nightly reify file is listed with that refusal: never placed, never
+    dropped. reify's "Not placed" list grows one line per night until a Rust series lands (task 11692:
+    a Rust `--summary --json` and `--diff` in the reader's wire shape, and the reader dispatching on
+    the recorded instrument).
 21. **Where statistics live**: in the shared producer, not the dashboard module (Leo, 11-04:
     recommended (ii)). `shared/src/shared/memory_eval_limits.py` is left untouched; the quality
     statistics need Wilson, Newcombe, bootstrap, EWMA, CUSUM and Theil–Sen, none of which it has, and
@@ -444,12 +658,55 @@ that γ and δ build on; `shared/src/shared/quality_series/stats.py` is the sing
  modules: [{module, landings, metrics: {...}}],
  before_after: [{marker_id, n_before, n_after, effect, lo, hi, state, eta_days, min_detectable}]}
 Marker = {id, at, ordinal|null, kind, scope: project|'fleet', series: [..]|null, until|null, label,
-          source: {type, role?, path?, file?}, ref}
+          source: {type, role?, path?, file?, point?}, ref}
 SnapshotPoint = {as_of_sha, committed_at, params, complete, baseline: bool, members: {...}, h14: {...},
                  cycles: {...}, deferred_imports, cycle_closing_imports, private_patch_targets}
 ```
 `validate_datum` runs at shaping; a metric whose `measured_since` is after the window start serves
 `null` points before it and `headline.state='unknown'` with the reason naming the source date.
+
+**Correction (γ, 2026-11-10).** The shipped wire extends the block above, and it replaces two of
+its shapes: the headline value and the `modules` entries. Its single home is
+`dashboard/src/dashboard/data/quality_series.py::QualitySeries.to_wire`.
+- Replaced: a headline's value is `{form: rate | k_of_n | mean | median, n, k, value, lo, hi}`,
+  not `number|{k,n}`. `k` is the event count of a rate and null otherwise. The band is the Wilson
+  interval for a rate, and a bootstrap seeded by the window's task ids for a count or a cost.
+- Replaced: `modules` entries are flat `{module, landings, tasks, allocated_lines, allocated_usd,
+  usd_per_100_lines, ranked}`. There is no `metrics` key.
+- Added: each axis point carries `git_first_parent` and `late_claim`. Off-first-parent landings and
+  late claims stay on the axis (sketch row 3).
+- Added: each metric carries `kind` (`rate` | `count` | `cost`), so a chart type is never inferred
+  from an id.
+- Added: `before_after` entries carry `metric`.
+- Added: `QualitySeries` carries a top-level `git_check = {off_first_parent,
+  merges_without_landing, late_claims, disagreement}` taken from the newest value sample, or null.
+
+"No producer has written here" (INV-13) is a structured state: `rule.measured_since` is null, the
+points are null, and the headline is `unknown` with a reason starting with that phrase. A series
+flips by data, with no code change. `charter_blocked` flips once any stored row carries
+`charter_class_source = 'charter_class'`; a source flips once it has a `SourceEpochs` epoch.
+`reverts` stays in that state until `late_events` has a writer. `review_rounds_ge2` and
+`execute_iterations` have no source epoch: they are measured from the first stored landing that
+carries the value. Until one does, the source has a producer, so the headline does not say "no
+producer has written here". Its reason names what no stored landing carries, for example "no stored
+landing of this project carries a review round count" (`::Since`).
+
+Baseline, EWMA, CUSUM and the cost model run over the project's full stored history, and the window
+only slices what is served. The headline is always the last-100-measured block
+(`rule.window_landings = 100`), whatever the window chip says. Counts are per verify unit: the
+value sits on the unit's head landing and is 0 on the other members. The cost model fits per-unit
+points, at most 200 baseline units. `::validate_quality_series` refuses, with `VALUE_CONTRACT`, an
+array whose length differs from the axis, an unordered axis, or an alarm off the served axis.
+
+This amends decision 13's "absent below" for the baseline in force. A regime segment's own
+baseline (p0, or the cost model) takes force once that segment has ≥100 measured landings (≥100
+costed units for the cost model). Until then the previous segment's baseline stays in force, while
+the CUSUM still resets at the marker. That keeps a shift just after a marker alarmed and explained
+(sketch row 9). The served `baseline` and `cost_model` are the ones in force at the newest landing,
+and `baseline.since_ordinal` is the start of the segment that measured it, which can be before the
+newest marker. "Absent" means only that no segment has yet reached 100. Artefact-excluded landings
+are dropped from the EWMA and CUSUM inputs. Homes:
+`dashboard/src/dashboard/data/quality_series.py::_control_chart` and `::_cost_analysis`.
 
 ### Markers (`dashboard/src/dashboard/data/quality_markers.py`)
 
@@ -459,6 +716,72 @@ to `markers_derived` by the loop with a per-(project, role) last-seen key); `loa
 `kind='regime'`, `scope='fleet'`, `series=None`; `resolve_ordinals(markers, axis)` sets `ordinal` to the
 first landing at or after `at`.
 
+**Correction (δ, 2026-11-11).** What shipped, and where each part is homed. Symbols prefixed `::`
+are in `dashboard/src/dashboard/data/quality_markers.py`.
+- `QUALITY_MARKERS` is `Datum[MarkerStream]`, not a bare marker list. Its value is `{markers,
+  availability, prompt_coverage, curated_parse_failures, skipped_records}` (`::MarkerStream.to_wire`).
+  `availability` holds the role-default fallbacks, served apart from the markers
+  (`::AvailabilityFlag`: role, from_at, until_at, decisions, model). `prompt_coverage` is
+  `{state: written | not_yet_written, since, roles_py_landings, counted_since, reason}`
+  (`::PromptCoverage`). It is written from the first routing decision that carries a prompt digest.
+  Until then it counts the first-parent `main` merges touching
+  `orchestrator/src/orchestrator/agents/roles.py` in the factory checkout since the newest in-scope
+  curated `prompt` entry, else since the project's first routing decision. If git cannot give a
+  count, it gives the reason instead. The datum is unknown until the marker tick has derived the
+  project once. It is stale while the routing fold is incomplete or the newest refresh failed
+  (`::marker_datum`).
+- `Marker` adds `until_ordinal` (the last landing at or before an artefact's `until`) and `tasks`.
+  `scope` is the project id or `fleet`. `source` is `{type, ...the details that type carries}`
+  (`::MarkerSource`). Ordinals are resolved at serve time against the project's full stored landing
+  axis and never stored (`::resolve_ordinals`). The placement is
+  `shared/src/shared/quality_series/stats.py::regime_segments`'s.
+- Kind alone sets the regime role (`::REGIME_ROLE`). model, effort, budget, turns, prompt,
+  reviewer_policy, routing_rule, cli and regime are boundaries. artefact is an exclusion range.
+  deploy and instrument are not landing-axis events. Derived markers carry `series = null`, so each
+  is a regime event for every series. The route passes the stream's `regime_events()` to
+  `read_quality_series` (`dashboard/src/dashboard/api/quality.py::api_quality`). Before the
+  project's first derivation, when `QUALITY_MARKERS` is unknown, it passes the curated markers in
+  the project's scope instead, so a curated artefact is excluded from the start
+  (`dashboard/src/dashboard/api/quality.py::_regime_events`).
+- Steps (`::fold_routing_decisions`): a role's steps are run-length encoded from its decisions
+  with `source_layer ∈ {config, role_default}` that no policy rule matched (`rule_id` null).
+  `orchestrator/src/orchestrator/routing.py::resolve_route` applies a matched rule's effort,
+  budget and turns even when it refuses the rule's model, which leaves the layer `config` or
+  `role_default`. Such a row feeds only its rule's span. A row naming a layer outside
+  `::SourceLayer` is skipped and counted.
+- Persistence (decision 11, in `::_persists` and `::_counted_groups`): a non-start step counts iff
+  it has ≥3 decisions and either spans ≥24 h, or the next step changes a field it did not. The span
+  runs to the next step's first dispatch, or for the open step to the fold's newest decision.
+  Role-default runs bracketed by equal config steps are removed first and served as availability
+  flags. Kind is the first changed field by precedence model > effort > prompt > budget > turns,
+  and the label lists every changed field. An absent prompt digest never splits a step.
+- Dating (`::_cause`): a routing marker is dated at the earliest `config_reload` in the same
+  project's runs.db that names a changed field's config path, within 48 h before the first
+  dispatch. With no such reload it is dated at the first dispatch. A git commit is never a dating
+  source. Only an applied `review.reviewer_briefing` change is a standalone marker
+  (`reviewer_policy`). A policy rule's disappearance is a marker once the rule has not fired for
+  `::RULE_QUIET_DAYS` (7) at the fold's newest decision.
+- Store: the "per-(project, role) last-seen key" is the stored routing fold. quality.db holds it in
+  `routing_steps`, `routing_rules` and `marker_state`. `marker_state` carries the cursor, the fold
+  bounds, digest_since, completeness, the skip counts, the prompt coverage and
+  refreshed/attempted/failure. `markers_derived` is reshaped to `(project_id, marker_id, kind, at,
+  label, source, ref)` with no ordinal column. `_QualityStore.open()` drops and recreates the β
+  table (`dashboard/src/dashboard/data/quality_store.py::ensure_marker_tables`).
+- Tick: `dashboard/src/dashboard/data/quality_marker_sampler.py::refresh_markers` runs after
+  `collect_quality` in `dashboard/src/dashboard/loops.py::_quality_loop`. Each tick folds at most
+  `MARKER_ROUTING_BATCH` (500,000) routing rows per root and re-derives every marker from the fold
+  plus the small sources. Measured 2026-11-12, df's 27,152 routing rows fold in 0.32 s, so a cold
+  start completes in one tick. The tick resumes from the stored fold alone
+  (`dashboard/src/dashboard/data/quality_store.py::read_routing_fold`). A stored fold that no
+  longer decodes is folded again from the start, and that root's write replaces it. Both quality
+  ticks share their per-root machinery (`dashboard/src/dashboard/data/quality_root_tick.py`).
+- `load_curated_markers(path)` returns `CuratedMarkers(markers, parse_failures)`. `kind` takes the
+  whole marker vocabulary. `until` (artefact only) is the inclusive end of its UTC day. Every
+  rejected entry is counted. `derived_markers(runs_db, project_id, snapshots)` is the stateless full
+  derivation, equal to folding in batches.
+- The instrument rule (f) takes `SnapshotIdentity` values (`::instrument_markers`). The loop passes
+  none until ι supplies a snapshot reader. ι has: see decision 20, Correction (ι, 2026-11-14).
+
 ### Orchestrator fields
 
 - `task_results.charter_class TEXT NULL` (additive column with `CREATE TABLE IF NOT EXISTS` + `ALTER`
@@ -467,6 +790,39 @@ first landing at or after `at`.
 - `routing_decision.data.prompt_digest: str` (64 hex), computed by one function
   (`orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role`) over the role's constant
   prompt parts; absent → the marker reader reports `prompt_digest: not yet written`.
+
+**Correction (ζ, 2026-12-05).** What shipped, and where each part is homed:
+- `task_results.charter_class` is migrated by
+  `orchestrator/src/orchestrator/run_store.py::RunStore._migrate_task_results_charter_class`. The
+  table lives in `run_store.py`, not `event_store.py`. The enum is
+  `shared/src/shared/quality_series/rows.py::CharterClass`, imported by the writer.
+- There is no `task_blocked` event. The class rides the `task_completed` payload. The key is
+  present-and-null when unclassified, and absent on events written before ζ.
+- The escalation carries it as the first `charter_class: <value>` line of the `detail` of every
+  escalation `TaskWorkflow._mark_blocked` files. A held unattributed already-done block files none
+  of its own: its `provenance_unattributed` L1 comes from
+  `orchestrator/src/orchestrator/merge_lane/landing_evidence.py::file_unattributed_landing_escalation`
+  and carries no class, though `task_results` and the event do.
+- All four "Architect reported task already done … but …" refusal arms are `stale_charter`, agreeing
+  with the backfill prefix: git could not answer, not reachable, `delivered_checks` absent, and not
+  attributed. Malformed reports and `Architect already_done rejected:` stay unclassified.
+- The `plan_files_untouched` site is the
+  `orchestrator/src/orchestrator/merge_lane/gates.py::plan_files_not_touched_reason` block in
+  `TaskWorkflow._submit_to_merge_queue`.
+- `prompt_digest` is emitted by both `routing_decision` writers:
+  `TaskWorkflow._record_routing_decision` and
+  `orchestrator/src/orchestrator/routing_dispatch.py::resolve_and_record_route`. It covers the
+  resolved system prompt (artifact pins included) plus the string constants compiled into the role's
+  briefing builders (`orchestrator/src/orchestrator/agents/prompt_digest.py::ROLE_BRIEFINGS`), into
+  the orchestrator-package functions they name, transitively, and into the module constants any of
+  them name. The key is null when the digest cannot be computed (a warning is logged); the routing
+  record still lands.
+- `deep_reviewer` and `unblock_auto` digest their system prompt alone, because their briefings are
+  assembled in modules that import `routing_dispatch`.
+- Text a builder reaches only through a function outside the orchestrator package (`shared`, the
+  stdlib) is not digested, so an edit there moves no digest. Log and error strings inside followed
+  functions are digested, so the digest errs toward moving.
+- An interpreter upgrade can step every digest once.
 
 ### Snapshot identity (`scripts/quality_metrics_snapshot.py`)
 
@@ -588,8 +944,8 @@ apply (no load-sampler metric). No waivers.
 
 ## Out of scope
 
-- The reify Rust snapshot variant (`skills/review-all/scripts/rust_metrics_snapshot.py`): lizard absent,
-  hard-coded versions, absolute root, no HEAD-moved check; needs an owner (snapshot PRD §Out of scope).
+- A dashboard series of Rust snapshots: until task 11692 lands, they are served `unplaced` (decision 20,
+  Correction (task 10131)).
 - A per-landing quality-metrics snapshot (design note §6 option C) and the decision-5 blob cache.
 - Costing hand-carried and interactive landings from Claude session ledgers.
 - A task `created_at` column (instruments follow-up item 9).
@@ -635,3 +991,55 @@ apply (no load-sampler metric). No waivers.
    workstation timer; a laptop instance is a config choice later.
 6. **CPUWeight value for the timer unit**: θ picks the lowest value with a precedent in
    `orchestrator/src/orchestrator/verify.py::_resolve_scope_cpu_weight`.
+
+## Boundary-test results (2026-12-05, main bce9dbed88)
+
+Run by κ (task 8466) from 2026-12-05 06:01Z against main bce9dbed88, on this host's live stores. The
+dashboard is `dark-factory-dashboard.service` (uvicorn on 127.0.0.1:8080, started 2026-12-04 00:36:59Z
+from the main checkout), and its quality store is `data/burndown/quality.db`. The orchestrators are
+`orchestrator-dark-factory` (started 2026-12-04 23:25:51Z) and `orchestrator-reify` (started 2026-12-04
+21:30:44Z), with their runs.db files. Each cell names the path that answered: the endpoint, the
+`dashboard.data.quality_store` readers on a read-only URI under main's `.venv` interpreter, or read-only
+sqlite on runs.db (used for preconditions only). No row used a seeded store, and no production store
+was locked, written or restarted. Where a sketch postcondition names a shape that a later Correction
+superseded, the row is judged against the Correction and cites it.
+
+| # | scenario | observed postcondition (context, values) | verdict |
+|---|---|---|---|
+| 1 | A plain landing becomes a row within one tick | Endpoint `window=100` at 06:01:38Z; `read_landing_rows`, `read_samples` and `newest_samples` on quality.db; df runs.db. L is task 11079, `merge_finalized done` at 05:43:34Z, merge_sha bce9dbed88 (main's reflog reached it at 05:43:31Z). quality.db holds exactly one row with that sha: ordinal 4663, unit_size 1, source `merge_finalized`, git_first_parent true. The first tick after the event (05:50:00Z) wrote a value sample with cursor_sha bce9dbed88 and landings_sampled 4 (8462, 4842, 5309 and 11079, landed 05:43:21–34Z). The 06:00:00Z tick re-sampled the same 4. The endpoint served L at the last ordinal of `window=100`, QUALITY `fresh`, as_of 05:59:59.999Z. A landing seen live during the run: task 12779 (`merge_finalized done` 06:25:45Z, 171c63036c) has exactly one stored row (ordinal 4665, unit_size 1). The 06:30:00.718Z tick named it as cursor_sha (landings_sampled 2, with 9922), and the endpoint served it at the last ordinal, `fresh`, at 06:30:46Z. | holds. cursor_sha named L at the first tick, not after the settle: per decision 14, Correction (β), cursor_sha is the newest stored first claim, and only the tick's resume point waits 1800 s. That is visible as cac39081a1 (landed 05:01:34Z) being re-sampled at 05:10–05:30Z and gone at 05:40Z, and as L's 4 landings being re-sampled at 05:50Z, 06:00Z and 06:10Z and gone at 06:20Z. |
+| 2 | A train of 3 becomes 3 landings and one verify unit | Endpoint `window=all` at 06:02:53Z (4,664 landings); `read_landing_rows`; df runs.db. Newest 3-member unit: train coalesce-6321-b50daf42, `train_merged` 2026-11-01T07:56:21Z, members 6354, 5551 and 6321, merge 0f0fbc44ae, one `merge_verify` (passed, 07:53:24Z). Ordinals 3310–3312 share unit_id 0f0fbc44ae. rejected is 0 on all three, reverifies_per_landing 0 on all three, and the stored rows have unit_size 3 and reverify_count 0. A re-verified unit, train coalesce-7863-fa4de806 (4a62782396, `merge_verify` at 04:06Z on ec32da9c02 and at 05:00Z on 4a62782396): stored reverify_count is 1 on all three members, and reverifies_per_landing is served as 1 on the head (3301) and 0 on 3302–3303. Over `window=all`, units of size 1, 2 and 3 number 4,377, 70 and 49 (4,496 verify units). No unit's members disagree on rejected, and no non-head member has a non-zero reverifies_per_landing. | holds, judged against §Contract → Wire shape, Correction (γ): a count sits on the unit's head and is 0 on the other members. The sketch's "reverify_count equal on all three" holds in the stored rows. |
+| 3 | Git disagreement is served, not dropped | Endpoint `window=all` at 06:02:53Z; `read_samples`; git on the main checkout. 560 landings have a merge_sha that is a single-parent commit on main's first-parent line (fast-forwards), and all 560 are served git_first_parent=true. Example: task 12586, cac39081a1, ordinal 4659; `rev-list --parents -n1` names one parent, 8a80c71e8c. Over `window=all`, late_claim=true on 5 landings (ordinals 1093, 2417, 2418, 2447 and 2655, the α Correction's 5) and git_first_parent=false on 1 (ordinal 444, task 2171, 4480a2f982, reachable only from archive branches). `QUALITY.value.git_check` (the newest sample) is `{off_first_parent 0, merges_without_landing 0, late_claims 0, disagreement 0}`. The count is raised and no row is invented: 508 of 3,671 df value samples since 2026-11-10 carry a non-zero git_check. merges_without_landing rose 0→1 in 243 episodes; 198 of them cleared within 2 ticks and the longest lasted 35. All 368 first-parent merges on main since 2026-11-25 have a landing row. | failed on the tab: `git_check` was served, but no static asset read it, so decision 1's label "runs.db landings; git first-parent disagreement: N" was not on screen. Fixed by κ (task 8466): `dashboard/src/dashboard/static/redux/quality_view.js::gitCheckText` renders the served counts under the headlines, labelled as the newest sample's ("runs.db landings; git first-parent disagreement in the newest sample: N (…)"), because that is the scope of the served value (§Contract → Wire shape, Correction (γ)). A window-scoped count needs a store and wire change: follow-up task 12797 (ticket tkt_0RXS45PEPYNGZWTXY7P7C0ZTDG). |
+| 4 | A source that has not started renders unknown | Endpoint `window=all` at 06:02:53Z (df) and 06:05:59Z (know_live). The landing window vocabulary (100, 300, all) cannot select a historical window, so the row is observed on `window=all`. df reviewer_blocking: `rule.measured_since` is 2026-10-21T04:57:45Z. All 2,921 points before it are null and none is 0; 71 later points are also null (unreviewed landings). know_live has 16 landings, 2026-07-02 to 2026-10-26. Its reviewer_blocking headline is `unknown`, value null, reason "n=2 measured landings; a rate needs >= 30; review_completed measured since 2026-10-26". Its points are null for the first 14 landings, then 0 and 0 for the two after its epoch (2026-10-26T12:07:01Z). | holds, judged against §Contract → Wire shape: null points before `measured_since` and a reason naming the source date. That date is the project's own epoch (2026-10-26 for know_live), not the fleet date 2026-10-21. |
+| 5 | Small n renders "k of n" | Endpoint `?project=pump_web_ui&window=all` at about 06:06Z: 78 landings, QUALITY `fresh`. The reviewer_blocking headline is form `k_of_n`, k 3, n 67, Wilson band [0.0153, 0.1236]. review_rounds_ge2 is 4 of 68 and turns_capped 1 of 78. Every metric has ewma null, 0 alarms and baseline `{p0 null, state null}`, and the cost model is all null. All 22 before_after entries are `not_yet`, each carrying n_before/n_after, eta_days and min_detectable. Example: `policy_rule:large-plan-modules:first` on reviewer_blocking reads n 1 → 7, ETA 6.3 d, MDE 0.037. rejected, rejections_per_landing, flakes_confirmed, flakes_real_red, charter_blocked and reverts each read "no producer has written here" and name the empty source, for example "runs.db merge_blocked has recorded nothing for this project". | holds. The headline shape is §Contract → Wire shape, Correction (γ) (`{form: k_of_n, k, n, lo, hi}`). The per-source "no producer" reading is §Contract → Per-landing row, Correction (α, 2026-11-09). |
+| 6 | Artefact range excluded | Endpoint `window=all` at 06:02:53Z (df). `QUALITY_MARKERS` serves `curated:ee17582693d31ba1`: kind `artefact`, series `[flakes_confirmed, flakes_real_red]`, at 2026-10-16T00:00Z, until 2026-10-16T23:59:59.999999Z, ordinal 2775, until_ordinal 2792 (the first and last landings of 2026-10-16). For both flake series, no alarm has its onset or alarm ordinal in 2775–2792, and the baseline's `since_ordinal` is 4469, outside the range. The EWMA line is null on exactly 2775–2792. The artefact is not a before/after boundary. The before window of `config_reload:507490:review.reviewer_briefing` (ordinal 2970) covers the range, and its 300 measured landings reach back to ordinal 2652 rather than 2670. flakes_real_red's served effect, 0.0133, equals the artefact-excluded computation (54 of 300 before, 58 of 300 after) and not the included one (0.0100). The points are still served (flakes_real_red carries 5 ones in the range). On the live tab at `window=all` (headless Chrome over CDP, 06:22Z) one `chart-mark-range` hatch is drawn, on the flakes_confirmed panel, labelled "Disk-full incident: 1,098 flake_occurrence rows on 2026-10-16, unconfirmable (leg_without_verdict:disk_full)". | holds, judged against decision 16, Correction (ε): mass events reach the tab only as `artefact` markers drawn as hatched ranges. The sketch's per-landing `in_artefact` flag is superseded by `ordinal..until_ordinal` (§Contract → Markers, Correction (δ)). |
+| 7 | Derived marker for the 7972 reviewer flip | Endpoint `window=all` (df 06:02:53Z, reify 06:05:59Z); df and reify runs.db. Each project serves exactly one `effort` marker for role `reviewer_comprehensive`, labelled "reviewer_comprehensive: effort high -> xhigh, turns 60 -> 90". df: `routing:reviewer_comprehensive:546306`, at 2026-11-01T08:58:42.662708Z, ordinal 3314. That is df's first `routing_decision` with effort xhigh and max_turns 90 (event 546306, task 7991); the previous one, at 07:39:54Z, was high/60. reify: `routing:reviewer_comprehensive:863465`, at 2026-11-01T10:37:33.498537Z, ordinal 2397. That is reify's own first xhigh/90 dispatch (event 863465, task 6675). Neither marker carries a config path, so both are dated at the first dispatch. Task 7972's merge commit bfebd5d717 was committed at 05:06:40Z and finalized at 05:26:33Z; neither marker uses either time. | holds |
+| 8 | De-noising drops a one-dispatch fallback | Endpoint `window=all` at 06:02:53Z (df). No marker is dated 2026-10-27, and df's three merger markers are at 09-10, 09-24 and 11-29. `QUALITY_MARKERS.value.availability` serves the step: `{role merger, from_at 2026-10-27T13:46:51.862804Z, until_at 2026-10-27T20:12:43.535647Z, decisions 1, model opus}`. Two more one-decision merger fallbacks are served the same way (2026-11-08 13:45Z and 2026-11-25 10:03Z). | holds |
+| 9 | Alarm explained vs unexplained | A throwaway script outside the worktree, run under main's `.venv` interpreter with this branch's `shared/src` first on `sys.path`. It calls `shared/src/shared/quality_series/stats.py::cusum_design`, `::cusum_alarms`, `::explain_alarm` and `::RegimeEvent`. Inputs: `random.Random(8466)`, p0 0.05 for indices 0–399, then 0.25 from the shift i = 400, n 600, landings 2 h apart. The design is p1_up 0.1, h 5.0. There is no alarm before the shift. The first alarm is at index 439, onset 361, with the onset at 2026-01-31T02:00Z on the synthetic clock. With the marker at i−10 (index 390, 29 landings and 2.42 days from the onset), `explained_by` is `marker-at-i-10`. With the marker at i−100 (index 300, 61 landings and 5.08 days from the onset), `explained_by` is None. | holds. Standing pins: `shared/tests/test_quality_series_stats.py` and `dashboard/tests/test_boundary_js.py::test_quality_sketch_9_an_alarm_is_explained_only_by_a_marker_near_its_onset`. |
+| 10 | Deterministic bands | Endpoint `window=300`, read twice at 06:04:29Z and 06:04:31Z, both inside the 06:00 tick (as_of 05:59:59.999Z). `rolling` for all 14 metrics is byte-equal under a canonical JSON dump. `before_after` (84 entries, 49 of them with lo/hi) is byte-equal. The headline values, `QUALITY_MARKERS`, and the whole `QUALITY.value` are byte-equal too (sha256 prefix a978e8318c05c243). | holds |
+| 11 | Gap row on failure | `read_samples` on quality.db at about 06:05Z for all 12 configured roots, and the endpoint `?project=autotrade&window=100` at 06:05:22Z. No production runs.db was locked: under WAL a `BEGIN EXCLUSIVE` does not fail a reader, and `locking_mode=EXCLUSIVE` would stall that project's orchestrator. The row uses the failures that occur naturally. autotrade, mission_control and market_predictor have no `data/orchestrator/runs.db`. Each holds 3,671 samples since 2026-11-10T03:02Z, all gaps, each reading `TaskDbUnreadable: <root>/data/orchestrator/runs.db: absent`, for example `TaskDbUnreadable: /home/leo/src/autotrade/data/orchestrator/runs.db: absent`. Each has 0 stored landing rows. The endpoint serves autotrade's QUALITY as `unknown` (value null, as_of null), with the newest gap's reason verbatim. No project's sample history has a gap after a value: the other 9 roots hold 3,671 value samples each and no gap. | holds for the gap row, its verbatim reason (the `TaskDbUnreadable` path-and-reason form of decision 14, Correction (β)) and "no zero row". The datum is `unknown`, not `stale`, because there is no value to be stale against (decision 15, Correction (γ)). The "stale with age" leg, a gap after a value, is not yet observed live. `dashboard/tests/test_quality_series.py::test_a_gap_after_the_newest_value_is_stale_with_its_reason` pins it. |
+| 12 | Main ahead of cursor | A background loop read the endpoint `window=100` every ~40 s from 06:02:45Z to 06:30:46Z; `read_samples` on quality.db; df runs.db and main's reflog. Main advanced to ce858dd60d (Merge task/9922) at 06:25:23Z and to 171c63036c (Merge task/12779) at 06:25:39Z. runs.db wrote their `merge_finalized done` events at 06:25:30Z and 06:25:45Z. The newest sample was then the 06:19:59.999Z value. The endpoint read `stale`, "1 landing not yet sampled", at 06:25:40Z, then `stale`, "2 landings not yet sampled", at 06:26:23Z and four more reads up to 06:29:59Z, each with as_of 06:19:59.999Z. The 06:30:00.718Z tick wrote a value sample with cursor_sha 171c63036c and landings_sampled 2. The read at 06:30:46Z was `fresh`, reason null, as_of 06:30:00.718Z, last ordinal 4665 (task 12779). | holds |
+| 13 | Retention never touches quality.db | Code path: `dashboard/src/dashboard/loops.py` calls `dashboard/src/dashboard/data/metrics.py::downsample_metrics` on the metrics.db connection only (hourly, `_DOWNSAMPLE_INTERVAL_SECONDS` = 3600). The burndown loop calls burndown's `downsample` on its own connection only. `metrics.py::_DOWNSAMPLE_TABLES` names 7 tables, none of them a quality table. The pin is `dashboard/tests/test_retention.py::test_quality_tables_survive_every_retention_pass`. Live evidence used: the oldest stored df landings are still at full resolution. `read_landing_rows` at 06:05:46Z returns 4,664 df rows. Ordinal 0 landed 2026-06-09T14:10:11Z (task halt-merge-queue-scheduler, d1471f7c7b). 1,885 rows are older than the 90-day drop horizon and 4,403 are older than the 7-day compaction horizon. Among those, 3,152 landings share a clock hour (1,089 hours) with another landing, where compaction would keep one row per hour. The rows were written by β's backfill on 2026-11-10 (first sample 03:02:23Z, 1,011 landings sampled), and the dashboard has been up since 2026-12-04 00:36Z. | holds |
+| 14 | Block class written | No dispatched run on main has carried ζ yet. `orchestrator-dark-factory` became active at 2026-12-04 23:25:51Z. ζ (b3cbe5c329, Merge task/8462; committer date 04:03:34Z) reached main at 2026-12-05 05:43:16Z per main's reflog. df runs.db, read-only at 06:08Z: `task_results` has no `charter_class` column, and 0 of the 5 `task_completed` events since 05:43Z carry the key. Endpoint `window=all` at 06:02:53Z: df `charter_blocked` has `rule.measured_since` null, 0 non-null points, and headline `unknown` "no producer has written here: runs.db task_results.charter_class has recorded nothing for this project". That is the correct INV-13 state. | not yet observed: the running orchestrator predates ζ, and the gate does not restart it. Re-observation is follow-up task 12796 (ticket tkt_0RXS3ZW1BBYJVCFHHXKF7MVX3Y). |
+| 15 | Prompt digest written and stepped | Same context as row 14. df runs.db at 06:08Z: 0 `routing_decision` events carry `data.prompt_digest`. 8 were written since 05:43Z, the newest at 06:07:14Z. `QUALITY_MARKERS.value.prompt_coverage` is `{state not_yet_written, since null, roles_py_landings 114, counted_since 2026-07-16T14:45:22Z}`, and there is no `kind=prompt` marker. | not yet observed, for the same reason as row 14. Follow-up task 12796 (ticket tkt_0RXS3ZW1BBYJVCFHHXKF7MVX3Y). |
+| 16 | Snapshot identity | The main checkout's `scripts/quality_snapshot_cadence.py` under main's `.venv` interpreter, with `--data-dir` in scratch. (a) The newest nightly df file, 10b88204c2….json (the run that started 2026-12-05 03:46:56Z), was copied into a scratch data dir. `--sha 10b88204c2` exited 0 in 0.67 s, printing `already measured: 10b88204c23b1b30eeae1bd8a1ffd37c451bf01a {"complexipy_version": "6.2.0", "h14_alarm_lines": 2000, "h14_soft_ceiling_lines": 1500, "instrument": {"quality_metrics_snapshot": "ba4ef1d706…", "source_measures": "81342d07c8…"}, "python_version": "3.13.9"}`. The instrument blob shas on main equal the nightly's. (b) `--force --sha 10b88204c2` into a second scratch dir exited 0 after 857.9 s wall, 5,284/5,284 files, complete=true. The instrument reported 791.2 s of its own cost, against the nightly's 313.7 s, on a loaded host. With `run_id` and `cost` removed, the canonical JSON dumps of the nightly and the forced file (4,549,063 bytes) are identical. The forced run's pinned tree was removed. This session's sandbox refuses `git worktree add` into the main checkout's `.git/worktrees`, and refuses the default `~/.local/state` home. So (b) ran with `XDG_STATE_HOME` and `--root` pointed at a `git clone --shared` of the main checkout in scratch. The identity params still come from the main checkout's script and interpreter. | holds |
+| 17 | Params differ labelled | Endpoint `GET /api/v2/dashboard/quality/snapshot-diff?project=dark_factory&point=a93a2ac626be9e8b` at about 06:12Z. That point is the first schema-3 df point (`data/quality-metrics/dark_factory/6551b75aba….json`), the one `instrument:a93a2ac626be9e8b` names in `source.point`. state `ready`, previous_id 9897389cc786fb2e (the 10-08 `/review-all` baseline). The text opens `params differ: instrument unknown -> {"quality_metrics_snapshot": "ddbd47e339…", "source_measures": "de317887ae…"}; python_version unknown -> "3.13.9"`. The next line is `not attributable to code: a delta below may come from the params change, not from the code`. CLI: `scripts/quality_metrics_snapshot.py --diff plans/quality-metrics/review-all-dark_factory-20261008.json --current <that nightly>` exited 0 and printed the same 23 lines, byte-equal to the endpoint's text. | holds. The baseline's `schema_version` is 1, not 2 as the sketch says. The instrument reads its params as unknown either way, and its import-graph lines say "the previous snapshot is schema 1". |
+| 18 | Live-main hazard avoided | `journalctl --user -u quality-snapshot@dark_factory.service` since 2026-11-14 shows 17 nightly runs (11-19 to 12-05), none failed. Compared against main's reflog in the main checkout and df runs.db landing events. On 2026-11-20 the run started at 03:46:32Z with main at 794d93f071. Main's reflog advanced to 4b980f5e59 (Merge task/7649, first parent 794d93f071) at 03:48:53Z, inside the run, and runs.db wrote 7649's landing event at 03:55:54Z. The run wrote 794d93f071….json (4,405/4,405 files, complete=true) at 03:51:10Z, and systemd logged "Finished" at 03:51:12Z with no failure. No other night shows an advance in either source. Now, at 06:12Z, `~/.local/state/dark-factory/quality-snapshot/dark_factory/` is empty, `git worktree list` in the main checkout has no quality-snapshot entry, and the 12-05 run reads `Result=success`, `ExecMainStatus=0`. | holds. main's reflog is sparse (741 entries since 2026-07-28 against several thousand landings), so other overlaps may have gone unrecorded. The 11-20 overlap is one the reflog records. |
+| 19 | `/review-all` previous = newest nightly | A dry run of `skills/review-all/SKILL.md` Phase 1 step 1 at 06:12Z, with AS_OF = bce9dbed88 and ROOT = SKILL_ROOT = /home/leo/src/dark-factory. Nothing was launched. Committed-baseline candidate: `plans/quality-metrics/review-all-dark_factory-20261008.json`, the only file there, as_of 6551b75aba. `merge-base --is-ancestor 6551b75aba bce9dbed88` exits 0, and there is no `since`. Nightly candidate: `data/quality-metrics/dark_factory/10b88204c23b1b30eeae1bd8a1ffd37c451bf01a.json`, the newest of 27 files. All 27 as_of shas are ancestors of AS_OF (exit 0) and of 10b88204c2. Newer of the two: `--is-ancestor 6551b75aba 10b88204c2` exits 0 and `--is-ancestor 10b88204c2 6551b75aba` exits 1. | holds: the rule names the nightly file 10b88204c2….json. |
+| 20 | Snapshot step series | Endpoint `window=all` at 06:02:53Z (df), and the live tab in headless Chrome over CDP at 06:19–06:22Z. `QUALITY_SNAPSHOTS` is `fresh` and serves 28 points ordered by committed_at, 2026-10-08 to 2026-12-05. Exactly one has `baseline=true`: 9897389cc786fb2e, `plans/quality-metrics/review-all-dark_factory-20261008.json`, diff state `first`. The other 27 are nightly files with diff state `ready`. pending is `{files 0, diffs 0}` and unplaced is empty. `instrument:a93a2ac626be9e8b`, "instrument params changed: instrument (unknown), python_version (unknown)", sits on its `source.point` a93a2ac626be9e8b, the schema-3 nightly at 6551b75aba. Six later instrument markers follow blob changes (11-16, 11-17, 11-20, 11-21, 11-22, 11-25). On the tab there are 4 snapshot step charts, each carrying the "/review-all baseline 2026-10-08" mark and the deploy / instrument legend. The point selector has 28 options and defaults to "2026-12-05 · nightly · 10b88204c2". The heading reads "… · complete · instrument quality_metrics_snapshot ba4ef1d706 · source_measures 81342d07c8", and the point's diff text opens with its `current:` and `previous:` (7b45db92af) lines. | holds |
+| 21 | Escalation tab unchanged | Endpoint `/api/v2/dashboard/escalation-analytics` at about 06:12Z: `regime_markers` holds exactly the three 2026-07-15 entries, "Starvation threshold raised to 72h" (task 2631), "Auto-watcher benign closes" (2630) and "Verify-scope flip" (2593), and `parse_failures` is 0. On the live Analytics tab (headless Chrome at 06:26Z, window toggle "All"), each of the three labels is drawn on 4 `MarkedChart` overlays, and every overlay carries all three. The same three fleet markers are also drawn on the Quality tab's df charts at `window=all`. | holds |
+
+**What an operator sees.** The Quality tab's project selector starts at the first configured project
+(pump-web-ui) and remembers the choice in localStorage `df.quality.project`: after dark-factory was
+chosen, a reload came back on it. Probed in headless Chrome over CDP at 06:19–06:26Z, because the
+Playwright MCP server did not connect in this session. The first read did not fail, so no reload was
+needed for it. A failed read is not retried until a reload or a new query (follow-up task 12798, ticket tkt_0RXS45T60N6WH1W9P8FFC4JEE9).
+In that headless Chrome the project selector rendered as a white box with light text (follow-up task 12799, ticket tkt_0RXS45WXD46B5J281PHSAXHZMZ). For dark_factory at the default 100 landings, the first tile reads "Verify rejections 3.0%
+[1.0%–8.5%]", and the Outcomes section opens with the post-merge rejection series under that title,
+its band, EWMA line and dashed UCL. At `window=all` the series' rolling centre rises across October 2026:
+0.02 at the first landing of 10-01 (#2318), 0.12 by 10-15 (#2762) and 0.17 by 10-29 (#3183), and it is
+back to 0.03 at the newest landings. The 7972 reviewer flip is drawn as the marker "reviewer_comprehensive:
+effort high -> xhigh, turns 60 -> 90" at landing #3314 (2026-11-01 08:58Z). Its before/after rows are
+measured at n 300 → 300: "Verify rejections: -2.0 pp [-7.5 to +3.5 pp]" and "Reviewer blocking: +21.7
+pp [+15.2 to +27.9 pp]". At this run's start the tab did not show decision 1's git first-parent
+cross-check (row 3). Once κ lands, a line under the headline tiles reads "runs.db landings; git first-parent
+disagreement in the newest sample: 0 (0 off first-parent, 0 merges without a landing, 0 late claims)".

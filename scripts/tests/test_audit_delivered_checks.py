@@ -59,6 +59,8 @@ from audit_delivered_checks import (
 from shared.delivered_check_polarity import CheckOutcome
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
+
 # ---------------------------------------------------------------------------
 # classify_descriptor — the pure core, and the whole point of the script.
 #

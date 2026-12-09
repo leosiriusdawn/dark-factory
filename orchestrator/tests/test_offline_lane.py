@@ -22,21 +22,30 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import shlex
+import shutil
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _lane_episode_fakes import Clock, FakeLedgerClient
+from _offline_lane_drive import await_lane_passes
 from _orch_helpers import pydantic_spec
 from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.config import GitConfig, LaneCommand, OrchestratorConfig
+from orchestrator.config import (
+    RELOADABLE_FIELDS,
+    GitConfig,
+    LaneCommand,
+    OrchestratorConfig,
+    diff_config,
+)
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_confirm import (
     Confirmed,
@@ -46,18 +55,26 @@ from orchestrator.offline_lane_confirm import (
     outcome_to_json,
     serial_confirm_command,
 )
-from orchestrator.offline_lane_episode_state import PassEffect, PassObservation
+from orchestrator.offline_lane_episode_state import EPISODE_RETENTION, PassEffect, PassObservation
 from orchestrator.offline_lane_episodes import TickResult
+from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
 from orchestrator.offline_lane_pass import ConfirmSeam
 from orchestrator.offline_lane_records import (
-    LEGACY_INFRA_COMMAND,
-    LEGACY_NUMERIC_COMMAND,
+    RECORD_RETENTION,
     Leg,
     PassRecord,
     Phase,
     RunRecord,
 )
-from orchestrator.offline_lane_runs import ConfirmRunner
+from orchestrator.offline_lane_runs import ConfirmRunner, Provisioner, provision_worktree
+from orchestrator.pytest_temp_root import (
+    KEEP_EVERY_SESSION_ADDOPTS,
+    PYTEST_ADDOPTS_ENV,
+    PYTEST_TEMP_ROOT_ENV,
+    private_roots_dir,
+)
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Shared test helpers
@@ -79,6 +96,7 @@ def _make_config(tmp_path: Path, **git_overrides) -> MagicMock:
     config = MagicMock(spec_set=pydantic_spec(OrchestratorConfig))
     config.project_root = tmp_path
     config.git = GitConfig(**git_overrides)
+    config.verify_cold_preprovision_command = ''
     return config
 
 
@@ -94,6 +112,7 @@ def _make_worker(
     task_client=None,
     escalation_queue=None,
     now: Callable[[], datetime] | None = None,
+    provision: Provisioner = provision_worktree,
 ) -> OfflineLaneWorker:
     """Build an OfflineLaneWorker wired with mock deps for isolated testing."""
     return OfflineLaneWorker(
@@ -107,14 +126,15 @@ def _make_worker(
         task_client=task_client,
         escalation_queue=escalation_queue,
         now=now,
+        provision=provision,
     )
 
 
 def _child_writing(output: bytes, *, returncode: int):
-    """A fake ``create_subprocess_exec`` whose child writes *output* into the file it is handed."""
+    """A fake ``create_subprocess_exec`` whose child writes *output* to the file descriptor it is handed."""
 
     async def fake_exec(*argv, **kwargs):
-        kwargs['stdout'].write(output)
+        os.write(kwargs['stdout'], output)
         proc = AsyncMock()
         proc.returncode = returncode
         return proc
@@ -156,6 +176,7 @@ def test_git_config_offline_lane_knobs():
     assert cfg_default.offline_lane_persist_passes == 2
     assert cfg_default.offline_lane_recheck_secs == 1800.0
     assert cfg_default.offline_lane_red_unlanded_hours == 24.0
+    assert cfg_default.offline_lane_run_timeout_secs == 28800.0
 
     cfg_set = GitConfig(
         offline_lane_enabled=True,
@@ -164,6 +185,7 @@ def test_git_config_offline_lane_knobs():
         offline_lane_persist_passes=3,
         offline_lane_recheck_secs=600.0,
         offline_lane_red_unlanded_hours=48.5,
+        offline_lane_run_timeout_secs=60.0,
     )
     assert cfg_set.offline_lane_enabled is True
     assert cfg_set.offline_lane_test_threads == 4
@@ -171,12 +193,13 @@ def test_git_config_offline_lane_knobs():
     assert cfg_set.offline_lane_persist_passes == 3
     assert cfg_set.offline_lane_recheck_secs == 600.0
     assert cfg_set.offline_lane_red_unlanded_hours == 48.5
+    assert cfg_set.offline_lane_run_timeout_secs == 60.0
 
 
 def test_git_config_offline_lane_knobs_validation():
     """offline_lane_test_threads is ge=1; offline_lane_poll_interval_secs is gt=0;
-    offline_lane_persist_passes is ge=1; offline_lane_recheck_secs and
-    offline_lane_red_unlanded_hours are gt=0."""
+    offline_lane_persist_passes is ge=1; offline_lane_recheck_secs,
+    offline_lane_red_unlanded_hours and offline_lane_run_timeout_secs are gt=0."""
     with pytest.raises(ValidationError):
         GitConfig(offline_lane_test_threads=0)
     with pytest.raises(ValidationError):
@@ -188,6 +211,22 @@ def test_git_config_offline_lane_knobs_validation():
         GitConfig(offline_lane_recheck_secs=0.0)
     with pytest.raises(ValidationError):
         GitConfig(offline_lane_red_unlanded_hours=0.0)
+    with pytest.raises(ValidationError):
+        GitConfig(offline_lane_run_timeout_secs=0.0)
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_the_run_timeout_is_a_green_tier_reload(tmp_path: Path):
+    path = 'git.offline_lane_run_timeout_secs'
+    assert path in RELOADABLE_FIELDS
+
+    diff = diff_config(
+        OrchestratorConfig(project_root=tmp_path),
+        OrchestratorConfig(project_root=tmp_path, git=GitConfig(offline_lane_run_timeout_secs=60.0)),
+    )
+
+    assert path in diff.applied_candidates
+    assert path not in diff.restart_required
 
 
 def test_git_config_offline_lane_infra_enabled_default_and_settable():
@@ -725,6 +764,7 @@ def test_lockfile_enforces_singleton(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('ambient_pytest_addopts')
 async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Path):
     """The default (uninjected) suite_runner seam builds the real script invocation.
 
@@ -762,14 +802,8 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
         'DF_VERIFY_ROLE=offline must be set — the offline role footprint '
         '(nice/ionice) lives inside the script (Part A), not re-implemented here'
     )
-    for key, value in os.environ.items():
-        if key == 'DF_VERIFY_ROLE':
-            continue
-        assert kwargs['env'].get(key) == value, (
-            f'env must overlay DF_VERIFY_ROLE onto a full os.environ copy, '
-            f'not replace it (missing/altered {key!r})'
-        )
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    _assert_lane_env(kwargs['env'])
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'suite output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 
@@ -779,16 +813,15 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
 async def test_default_run_command_builds_idle_niced_sh_c_invocation(tmp_path: Path):
     """The default command_runner seam launches `nice -n19 ionice -c3 sh -c <cmd>`.
 
     A bare pytest does not self-nice (unlike the reify scripts), so the
     generic runner applies the idle nice/ionice prefix itself (D4). cwd is
-    <worktree>/<cmd.cwd>; env overlays DF_VERIFY_ROLE=offline onto a full
-    os.environ copy; rc + the decoded <=2000-char tail are returned.
-
-    Step 11 (RED): _default_run_command / the command_runner seam do not
-    exist — must fail before impl.
+    <worktree>/<cmd.cwd>; env overlays DF_VERIFY_ROLE=offline onto os.environ
+    minus the CLAUDE_OAUTH_TOKEN_* account pool; rc + the decoded
+    <=2000-char tail are returned.
     """
     from orchestrator.config import LaneCommand
 
@@ -821,15 +854,8 @@ async def test_default_run_command_builds_idle_niced_sh_c_invocation(tmp_path: P
     assert kwargs['cwd'] == str(wt_path / 'fused-memory'), (
         'cwd must be <worktree>/<cmd.cwd>'
     )
-    assert kwargs['env']['DF_VERIFY_ROLE'] == 'offline'
-    for key, value in os.environ.items():
-        if key == 'DF_VERIFY_ROLE':
-            continue
-        assert kwargs['env'].get(key) == value, (
-            f'env must overlay DF_VERIFY_ROLE onto a full os.environ copy '
-            f'(missing/altered {key!r})'
-        )
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    _assert_lane_env(kwargs['env'])
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'command output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 
@@ -968,14 +994,42 @@ def _children(*children: tuple[bytes, int]):
     return fake_exec
 
 
+@pytest.fixture
+def account_pool_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_B', 'pool-b-confirm')
+
+
+AMBIENT_PYTEST_ADDOPTS = '-x --tb=short'
+
+
+@pytest.fixture
+def ambient_pytest_addopts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(PYTEST_ADDOPTS_ENV, AMBIENT_PYTEST_ADDOPTS)
+
+
 def _assert_lane_env(env: dict[str, str]) -> None:
     assert env['DF_VERIFY_ROLE'] == 'offline'
-    for key, value in os.environ.items():
-        if key != 'DF_VERIFY_ROLE':
-            assert env.get(key) == value, f'the lane env must overlay os.environ (missing/altered {key!r})'
+    pool = [k for k in env if k.startswith('CLAUDE_OAUTH_TOKEN_')]
+    assert pool == [], f'the lane env must not carry the CLAUDE_OAUTH_TOKEN_* account pool: {pool!r}'
+    assert Path(env[PYTEST_TEMP_ROOT_ENV]).parent == private_roots_dir(), (
+        'every lane run gets its own private pytest temp root (task 10939)'
+    )
+    assert shlex.split(env[PYTEST_ADDOPTS_ENV]) == [
+        *shlex.split(AMBIENT_PYTEST_ADDOPTS), *KEEP_EVERY_SESSION_ADDOPTS,
+    ], (
+        'a lane run keeps the PYTEST_ADDOPTS it inherits (the ambient_pytest_addopts fixture) and '
+        "appends the option that keeps every session's tree until the run ends (task 11079)"
+    )
+    overridden = {'DF_VERIFY_ROLE', PYTEST_TEMP_ROOT_ENV, PYTEST_ADDOPTS_ENV}
+    altered = sorted(
+        k for k in os.environ
+        if k not in overridden and not k.startswith('CLAUDE_OAUTH_TOKEN_') and env.get(k) != os.environ[k]
+    )
+    assert altered == [], f'the lane env must overlay os.environ (missing/altered: {altered!r})'
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
 async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_path: Path):
     """The default numeric confirm re-runs reify's script serially with ``--confirm-failed`` in the
     lane worktree, writes the confirm phase of the same pass, and reproduces the ids printed under exit 100.
@@ -995,7 +1049,7 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
     assert list(confirm_call.args) == ['scripts/run-offline-deep.sh', '--test-threads=1', '--confirm-failed']
     assert confirm_call.kwargs['cwd'] == str(wt_path)
     _assert_lane_env(confirm_call.kwargs['env'])
-    assert Path(confirm_call.kwargs['stdout'].name) == lane_pass.output_path(Phase.CONFIRM)
+    assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == b'tests::test_b\ntests::test_a\n'
     assert confirm_call.kwargs['stderr'] == asyncio.subprocess.STDOUT
     assert _pass_record(worker, LEGACY_NUMERIC_COMMAND).outcome == outcome_to_json(
         Confirmed(ConfirmMode.LEG_NATIVE, ('tests::test_b', 'tests::test_a'), (), ()),
@@ -1003,6 +1057,7 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
 async def test_a_red_generic_pass_confirms_the_detected_failures_narrowed_and_serial(tmp_path: Path):
     """A structured pytest command's default confirm re-runs only the detection's failing tests, serially,
     at idle nice/ionice in the command's cwd, and reproduces those that fail again."""
@@ -1036,13 +1091,14 @@ async def test_a_red_generic_pass_confirms_the_detected_failures_narrowed_and_se
     assert '-p no:xdist' in argv[-1]
     assert kwargs['cwd'] == str(wt_path / 'fused-memory')
     _assert_lane_env(kwargs['env'])
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.CONFIRM)
+    assert lane_pass.output_path(Phase.CONFIRM).read_bytes() == stdout
     assert _pass_record(worker, cmd.name).outcome == outcome_to_json(
         Confirmed(ConfirmMode.NARROWED, tuple(failing), (), ()),
     )
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
 async def test_a_red_infra_pass_confirms_the_failures_both_runs_name(tmp_path: Path):
     """The default infra confirm re-invokes H9 with the detect seam's argv/env/cwd; a test both runs name
     reproduces and one the confirm passed is cleared."""
@@ -1103,6 +1159,7 @@ def test_infra_seams_injected_or_default(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('ambient_pytest_addopts')
 async def test_default_infra_runner_builds_run_all_host_infra_command(tmp_path: Path):
     """The default (uninjected) infra_runner seam builds reify's H9 invocation.
 
@@ -1144,14 +1201,8 @@ async def test_default_infra_runner_builds_run_all_host_infra_command(tmp_path: 
     assert kwargs['env']['DF_VERIFY_ROLE'] == 'offline', (
         'DF_VERIFY_ROLE=offline must be set, same as the numeric sub-run'
     )
-    for key, value in os.environ.items():
-        if key == 'DF_VERIFY_ROLE':
-            continue
-        assert kwargs['env'].get(key) == value, (
-            f'env must overlay DF_VERIFY_ROLE onto a full os.environ copy, '
-            f'not replace it (missing/altered {key!r})'
-        )
-    assert Path(kwargs['stdout'].name) == lane_pass.output_path(Phase.DETECT)
+    _assert_lane_env(kwargs['env'])
+    assert lane_pass.output_path(Phase.DETECT).read_bytes() == b'infra output\n'
     assert kwargs['stderr'] == asyncio.subprocess.STDOUT
 
 
@@ -1493,10 +1544,16 @@ async def test_a_pass_record_older_than_the_retention_survives_while_a_held_epis
     cmd = LaneCommand(name='q', command='pytest -m integration')
     clock = Clock()
     client = FakeLedgerClient([])
+    config = _make_config(
+        tmp_path,
+        offline_lane_legacy_numeric_enabled=False,
+        offline_lane_commands=[cmd],
+        offline_lane_red_unlanded_hours=240,
+    )
     worker = _make_worker(
         tmp_path,
         git_ops=_make_git_ops(head='HEAD1', worktree_path=tmp_path / '_offline-deep'),
-        config=_make_config(tmp_path, offline_lane_legacy_numeric_enabled=False, offline_lane_commands=[cmd]),
+        config=config,
         command_runner=AsyncMock(return_value=(1, 'tail')),
         confirm=_RecordingConfirm(_HELD),
         task_client=client,
@@ -1511,8 +1568,10 @@ async def test_a_pass_record_older_than_the_retention_survives_while_a_held_epis
     (task_id,) = client.tasks
     client.set_status(task_id, 'in-progress')
 
-    for _ in range(15):
-        clock.advance(hours=23)
+    cadence_hours = config.git.offline_lane_red_unlanded_hours - 1
+    assert timedelta(hours=cadence_hours) < EPISODE_RETENTION
+    for _ in range(math.ceil(RECORD_RETENTION / timedelta(hours=cadence_hours))):
+        clock.advance(hours=cadence_hours)
         await _drive_one_pass(worker, 'q')
 
     assert worker.records.load_pass('q', counted_pass_id) is not None
@@ -1545,8 +1604,9 @@ async def test_run_once_no_generic_commands_is_reify_byte_identical(tmp_path: Pa
 # run() — the idle poll ticks the engine and runs the rechecks it names
 #
 # The worker's engine is replaced by a scripted one so each tick's answer is
-# chosen; every leg's seam logs ``<leg>@<head>`` and every worktree reset
-# ``reset@<head>``, so a test reads the whole sequence of the loop's work.
+# chosen; every leg's seam logs ``<leg>@<head>``, every worktree reset
+# ``reset@<head>`` and every provision of the reset worktree ``provision``,
+# so a test reads the whole sequence of the loop's work.
 # ---------------------------------------------------------------------------
 
 
@@ -1613,6 +1673,7 @@ class _LoopRig:
             self.worker = _make_worker(
                 tmp_path, git_ops=git_ops, config=config,
                 suite_runner=self._suite_runner, command_runner=self._command_runner,
+                provision=self._provision,
             )
 
     async def _event(self, event: str) -> None:
@@ -1623,6 +1684,10 @@ class _LoopRig:
     async def _reset(self, head: str) -> Path:
         await self._event(f'reset@{head}')
         return Path('/tmp/_offline-deep')
+
+    async def _provision(self, wt: Path, command: str, timeout: float) -> bool:
+        await self._event('provision')
+        return True
 
     async def _suite_runner(self, wt: Path, head: str, threads: int) -> tuple[int, str]:
         await self._event(f'numeric@{head}')
@@ -1662,9 +1727,9 @@ def _due(*commands: str) -> TickResult:
     return TickResult(commands, ())
 
 
-_FULL_PASS_AT_HEAD1 = ['reset@HEAD1', 'numeric@HEAD1', 'q@HEAD1', 'r@HEAD1']
-_FULL_PASS_AT_HEAD2 = ['reset@HEAD2', 'numeric@HEAD2', 'q@HEAD2', 'r@HEAD2']
-_FULL_PASS_AT_HEAD3 = ['reset@HEAD3', 'numeric@HEAD3', 'q@HEAD3', 'r@HEAD3']
+_FULL_PASS_AT_HEAD1 = ['reset@HEAD1', 'provision', 'numeric@HEAD1', 'q@HEAD1', 'r@HEAD1']
+_FULL_PASS_AT_HEAD2 = ['reset@HEAD2', 'provision', 'numeric@HEAD2', 'q@HEAD2', 'r@HEAD2']
+_FULL_PASS_AT_HEAD3 = ['reset@HEAD3', 'provision', 'numeric@HEAD3', 'q@HEAD3', 'r@HEAD3']
 
 
 @pytest.mark.timeout(10)
@@ -1725,7 +1790,7 @@ async def test_a_due_command_gets_one_recheck_pass_and_a_merge_landing_during_it
 
     assert events == [
         'tick@HEAD1', *_FULL_PASS_AT_HEAD1,
-        'tick@HEAD1', 'reset@HEAD1', 'q@HEAD1',
+        'tick@HEAD1', 'reset@HEAD1', 'provision', 'q@HEAD1',
         *_FULL_PASS_AT_HEAD2,
         'tick@HEAD2',
     ]
@@ -1751,7 +1816,7 @@ async def test_a_recheck_leaves_a_missed_advance_to_the_backstop(tmp_path: Path)
 
     assert events == [
         'tick@HEAD1', *_FULL_PASS_AT_HEAD1,
-        'tick@HEAD1', 'reset@HEAD1', 'q@HEAD1',
+        'tick@HEAD1', 'reset@HEAD1', 'provision', 'q@HEAD1',
         'tick@HEAD2', *_FULL_PASS_AT_HEAD2,
         'tick@HEAD2',
     ]
@@ -1821,3 +1886,73 @@ async def test_a_raising_tick_at_a_new_head_still_runs_a_full_pass_there(tmp_pat
 
     assert events == ['tick@HEAD1', *_FULL_PASS_AT_HEAD1, 'tick@HEAD2', *_FULL_PASS_AT_HEAD2, 'tick@HEAD2']
     assert rig.engine.tick_times == [_POLL_SECS, 2 * _POLL_SECS, 3 * _POLL_SECS + 60.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_every_pass_runs_the_preprovision_command_in_its_reset_worktree_before_any_leg(tmp_path: Path):
+    """With no provision seam injected, each pass runs the project's ``verify_cold_preprovision_command``
+    in the worktree its reset handed back, before the first leg; the reset wipes what the last one built,
+    as ``git clean -xfd`` does, so only a provision of that very pass leaves the leg a provisioned tree."""
+    wt_path = tmp_path / '_offline-deep'
+
+    async def _reset_wiping_the_tree(head: str) -> Path:
+        shutil.rmtree(wt_path, ignore_errors=True)
+        wt_path.mkdir()
+        return wt_path
+
+    git_ops = MagicMock()
+    git_ops.get_main_sha = AsyncMock(return_value='HEAD1')
+    git_ops.reset_persistent_offline_deep_worktree = AsyncMock(side_effect=_reset_wiping_the_tree)
+    config = _make_config(
+        tmp_path, offline_lane_legacy_numeric_enabled=False,
+        offline_lane_commands=[LaneCommand(name='q', command='pytest q')],
+    )
+    config.verify_cold_preprovision_command = 'touch provisioned'
+    provisioned_at_leg: list[bool] = []
+
+    async def _command_runner(cmd: LaneCommand, wt: Path, head: str) -> tuple[int, str]:
+        provisioned_at_leg.append((wt / 'provisioned').exists())
+        return (0, '')
+
+    worker = _make_worker(tmp_path, git_ops=git_ops, config=config, command_runner=_command_runner)
+
+    for _ in range(2):
+        await worker.on_post_merge('task-1', 'HEAD1', 'HEAD1')
+        await await_lane_passes(worker, 1)
+
+    assert provisioned_at_leg == [True, True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_failed_provision_still_runs_every_leg_of_its_pass_in_order(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    """Fail-open at the worker: a provision command that exits non-zero is logged, and every leg of the
+    pass still runs, in order, in the tree that provision left behind."""
+    caplog.set_level(logging.WARNING, logger='orchestrator.offline_lane_runs')
+    wt_path = tmp_path / '_offline-deep'
+    wt_path.mkdir()
+    git_ops = MagicMock()
+    git_ops.get_main_sha = AsyncMock(return_value='HEAD1')
+    git_ops.reset_persistent_offline_deep_worktree = AsyncMock(return_value=wt_path)
+    config = _make_config(
+        tmp_path, offline_lane_legacy_numeric_enabled=False,
+        offline_lane_commands=[LaneCommand(name='q', command='pytest q'), LaneCommand(name='r', command='pytest r')],
+    )
+    config.verify_cold_preprovision_command = 'touch provisioned; exit 1'
+    legs_run: list[tuple[str, bool]] = []
+
+    async def _command_runner(cmd: LaneCommand, wt: Path, head: str) -> tuple[int, str]:
+        legs_run.append((f'{cmd.name}@{head}', (wt / 'provisioned').exists()))
+        return (0, '')
+
+    worker = _make_worker(tmp_path, git_ops=git_ops, config=config, command_runner=_command_runner)
+
+    await worker.on_post_merge('task-1', 'HEAD1', 'HEAD1')
+    await await_lane_passes(worker, 1)
+
+    assert legs_run == [('q@HEAD1', True), ('r@HEAD1', True)]
+    [failed] = [record for record in caplog.records if record.name == 'orchestrator.offline_lane_runs']
+    assert 'failed (exit 1)' in failed.getMessage()

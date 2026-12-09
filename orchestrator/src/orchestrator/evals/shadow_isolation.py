@@ -20,7 +20,7 @@ from orchestrator.agents.roles import ARCHITECT, ROLES, AgentRole
 from orchestrator.agents.sandbox_dispatch import Backend, resolve_active_backend
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
-from orchestrator.evals.architect_eval import architect_invocation
+from orchestrator.evals.architect_eval import architect_eval_isolation
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.runner import eval_mcp_lifecycle
@@ -126,6 +126,7 @@ def workflow_leg(
         cwd=cwd,
         task_root=TaskArtifacts.meta_root_for(cwd.parent, cwd.name),
         strict_mcp_config=scope.strict_mcp_config,
+        sandboxed=scope.sandboxed,
     )
     modules = scope.sandbox_modules
     sandbox_modules = None if modules is None else tuple(modules)
@@ -143,25 +144,32 @@ def workflow_leg(
     )
 
 
-_PROBE_PROMPT = 'shadow isolation probe'
-
-
 def architect_eval_leg(
-    task: dict, candidate: EvalConfig, config: OrchestratorConfig, *, cwd: Path,
+    task: dict,
+    config: OrchestratorConfig,
+    *,
+    cwd: Path,
+    resolve_backend: Callable[[], Backend],
 ) -> LegInvocation:
-    """The leg ``evals/architect_eval.py`` dispatches for *candidate*'s live architect."""
-    kwargs = architect_invocation(task, candidate, _PROBE_PROMPT, cwd)
-    modules = kwargs.get('sandbox_modules')
+    """The leg ``evals/architect_eval.py::architect_invocation`` dispatches for a live architect.
+
+    Read from ``architect_eval_isolation``, the kwargs that invocation spreads
+    unchanged. The write set it adds is not isolation-bearing here, and
+    deriving it needs a real linked worktree.
+    """
+    isolation = architect_eval_isolation(config, cwd)
+    modules = isolation['sandbox_modules']
+    sandbox_modules = None if modules is None else tuple(modules)
     return LegInvocation(
         dispatch=LegDispatch.ARCHITECT_EVAL,
         role=ARCHITECT.name,
         task_id=str(task['id']),
         cwd=cwd,
-        strict_mcp_config=kwargs.get('strict_mcp_config') is True,
-        mcp_servers=_server_names(kwargs.get('mcp_config')),
+        strict_mcp_config=isolation['strict_mcp_config'] is True,
+        mcp_servers=_server_names(isolation['mcp_config']),
         sandboxed_role=ARCHITECT.sandboxed,
-        sandbox_modules=None if modules is None else tuple(modules),
-        sandbox_backend=None,
+        sandbox_modules=sandbox_modules,
+        sandbox_backend=None if sandbox_modules is None else resolve_backend(),
         memory_url=config.fused_memory.url,
     )
 
@@ -199,7 +207,10 @@ def shadow_leg_invocations(
         )
         for role in ROLES.values()
     )
-    return (*workflow_legs, architect_eval_leg(fixture, _PROBE_CANDIDATE, config, cwd=cwd))
+    return (
+        *workflow_legs,
+        architect_eval_leg(fixture, config, cwd=cwd, resolve_backend=resolve_backend),
+    )
 
 
 def _strict_mcp_off(leg: LegInvocation) -> str | None:

@@ -14,9 +14,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-import codebook
 import pytest
-from legibility import verdict
+from legibility import codebook, verdict
+
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _FULL_RAW = {
     "verified": True,
@@ -189,19 +190,32 @@ _GUIDE = {"path": "docs/guide.md", "change": "Document X"}
 
 @pytest.fixture
 def root(tmp_path: Path) -> Path:
-    """An observed tree holding pkg/mod.py and docs/guide.md, with
-    tmp_path/outside.py beside it, outside the tree."""
-    tree_root = tmp_path / "tree"
+    """An observed tree holding pkg/mod.py and docs/guide.md, with outside.py
+    beside it, outside the tree. Both sit under a deep directory, so every
+    absolute path into them exceeds the offer bound and takes the elided
+    branch whatever the host's tmp_path length."""
+    base = tmp_path / ("deep" * 30)
+    tree_root = base / "tree"
     (tree_root / "pkg").mkdir(parents=True)
     (tree_root / "pkg" / "mod.py").write_text("def f():\n    pass\n")
     (tree_root / "docs").mkdir()
     (tree_root / "docs" / "guide.md").write_text("guide\n")
-    (tmp_path / "outside.py").write_text("outside\n")
+    (base / "outside.py").write_text("outside\n")
     return tree_root
 
 
 def _kinds(v: verdict.Verdict) -> list[verdict.NormalisationKind]:
     return [note.kind for note in v.normalisations]
+
+
+def _is_offer_of(offered: str, value: str) -> bool:
+    """*offered* is repr(*value*): whole, or with its middle elided, since every
+    offer is bounded and an absolute tmp_path value can exceed that bound."""
+    whole = repr(value)
+    head, elided, tail = offered.partition("...")
+    if not elided:
+        return offered == whole
+    return len(offered) < len(whole) and whole.startswith(head) and whole.endswith(tail)
 
 
 @pytest.mark.parametrize(
@@ -224,11 +238,9 @@ def test_parse_verdict_rewrites_a_repairable_anchor_and_counts_it(
     v = _parse({**_FULL_RAW, "anchor": raw_anchor}, root)
 
     assert v.anchor == expected
-    assert v.normalisations == (
-        verdict.Normalisation(
-            verdict.NormalisationKind.ANCHOR_REWRITTEN, repr(raw_anchor), expected,
-        ),
-    )
+    [note] = v.normalisations
+    assert (note.kind, note.used) == (verdict.NormalisationKind.ANCHOR_REWRITTEN, expected)
+    assert _is_offer_of(note.offered, raw_anchor)
 
 
 @pytest.mark.parametrize(
@@ -356,9 +368,9 @@ def test_parse_verdict_rejects_an_out_of_tree_remediation_and_counts_it(
     v = _parse({**_FULL_RAW, "remediation": {"path": path, "change": "Document X"}}, root)
 
     assert v.remediation is None
-    assert v.normalisations == (
-        verdict.Normalisation(verdict.NormalisationKind.REMEDIATION_REJECTED, repr(path), ""),
-    )
+    [note] = v.normalisations
+    assert (note.kind, note.used) == (verdict.NormalisationKind.REMEDIATION_REJECTED, "")
+    assert _is_offer_of(note.offered, path)
 
 
 def test_parse_verdict_rejects_a_too_long_remediation_path_with_a_bounded_offer(
@@ -712,9 +724,7 @@ def test_importing_verdict_fails_on_a_codebook_severity_without_a_meaning() -> N
         "codebook.ENTRY_SEVERITIES = (*codebook.ENTRY_SEVERITIES, 'critical')\n"
         "from legibility import verdict\n"
     )
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(
-        [str(_SCRIPTS_DIR), str(_SCRIPTS_DIR / "legibility")],
-    )}
+    env = {**os.environ, "PYTHONPATH": str(_SCRIPTS_DIR)}
 
     result = subprocess.run(
         [sys.executable, "-c", probe],

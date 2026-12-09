@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import time
-from collections.abc import Awaitable, Callable, Collection, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -30,6 +30,7 @@ from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.merge_lane.types import DiskGuardOutcome, EscalationRecord, MergeRequest
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.replay import CacheAccess
 
 _T = TypeVar('_T')
 
@@ -46,6 +47,11 @@ class VerifyPort(Protocol):
     ``run_dry_run_unblock``), so the wiring is a rename, not a translation.
     """
 
+    @property
+    def verify_cache(self) -> CacheAccess | None:
+        """The dispatcher's verify-result cache that a LOCAL merge gate through this port joins; None keeps every verify outside it."""
+        ...
+
     async def run_scoped(
         self,
         worktree: Path,
@@ -61,6 +67,7 @@ class VerifyPort(Protocol):
         force_workspace: bool = False,
         role: Literal['merge', 'task'] = 'task',
         event_store: EventStore | None = None,
+        verify_cache: CacheAccess | None = None,
     ) -> VerifyResult: ...
 
     async def run_unscoped_typechecks(
@@ -71,6 +78,7 @@ class VerifyPort(Protocol):
         *,
         block_on_timeout: bool,
         task_id: str | None = None,
+        executed: VerifyResult | None = None,
     ) -> PostMergePyrightResult: ...
 
     async def check_post_merge_pyright(
@@ -132,15 +140,20 @@ class VerifyPort(Protocol):
 
 
 class ClockPort(Protocol):
-    """The worker's clocks, its sleep and bounded wait, and its merge-worktree progress probes."""
+    """The worker's clocks, its sleep, bounded wait and deadlines, and its merge-worktree progress probes.
+
+    The progress probes (``newest_content_mtime``, ``verify_cpu_ticks``) are awaited on the
+    lane's event loop, so an implementation must not block it: any host I/O they do runs off
+    the loop thread.
+    """
 
     def now(self) -> float: ...
 
     def monotonic(self) -> float: ...
 
-    def newest_content_mtime(self, root: Path) -> float | None: ...
+    async def newest_content_mtime(self, root: Path) -> float | None: ...
 
-    def verify_cpu_ticks(self, root: Path) -> int | None: ...
+    async def verify_cpu_ticks(self, root: Path) -> int | None: ...
 
     async def sleep(self, secs: float) -> None: ...
 
@@ -161,6 +174,16 @@ class ClockPort(Protocol):
         """
         ...
 
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        """An ``async with`` deadline *secs* from now on this clock.
+
+        Its OWN expiry surfaces as ``TimeoutError`` at the context's exit,
+        as ``asyncio.timeout``'s does; a cancel from outside stays
+        ``CancelledError``. ``SpeculativeMergeWorker._build_deep_chain``'s
+        narrow ``except TimeoutError`` depends on exactly that split.
+        """
+        ...
+
 
 class EscalationPort(Protocol):
     """Where the worker files an escalation of its own."""
@@ -168,6 +191,25 @@ class EscalationPort(Protocol):
     def file(self, record: EscalationRecord) -> str | None:
         """File *record*; returns the escalation id, or ``None`` when nothing was filed."""
         ...
+
+
+class MergeFinalizedSink(Protocol):
+    """Who hears how every request this lane merges settled (task 5388): the shadow coordinator.
+
+    The payload is ``{'task_id': ..., **TerminalOutcomeRecord.merge_finalized_data(...)}``
+    (``merge_lane/intake.py::notify_merge_finalized``). It is called from the
+    request future's done-callback, so an implementation never raises and never blocks.
+    """
+
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None: ...
+
+
+class _NullFinalizedSink:
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
+        """Hear nothing: the lane of a process that runs no shadow evaluation."""
+
+
+NULL_FINALIZED_SINK: MergeFinalizedSink = _NullFinalizedSink()
 
 
 class ContainmentPredicate(Protocol):
@@ -187,7 +229,11 @@ class ProductionVerifier:
 
     Every method resolves its function and forwards the call exactly as
     received -- positional arguments positionally, keywords by keyword -- so
-    the function sees the same call it saw before the port existed.
+    the function sees the same call it saw before the port existed. The one
+    addition is ``cold_shadow``'s ``verifier=self``: the cold leg verifies
+    through the port it was asked through, whichever instance that is.
+    ``verify_cache`` is held for the callers that opt into it and is never
+    injected into a forwarded call.
     """
 
     scoped: Resolver[Callable[..., Awaitable[VerifyResult]]]
@@ -197,6 +243,10 @@ class ProductionVerifier:
     disk_guard: Resolver[Callable[..., Awaitable[str | None]]]
     cold_shadow_verify: Resolver[Callable[..., Awaitable[dict[str, str]]]]
     dry_run: Resolver[Callable[..., Coroutine[Any, Any, None]]]
+    verify_cache: CacheAccess | None = None
+
+    def joined_to(self, access: CacheAccess | None) -> ProductionVerifier:
+        return dataclasses.replace(self, verify_cache=access)
 
     async def run_scoped(self, *args: Any, **options: Any) -> VerifyResult:
         return await self.scoped()(*args, **options)
@@ -214,7 +264,7 @@ class ProductionVerifier:
         return DiskGuardOutcome(reason=await self.disk_guard()(*args, **options))
 
     async def cold_shadow(self, *args: Any, **options: Any) -> dict[str, str]:
-        return await self.cold_shadow_verify()(*args, **options)
+        return await self.cold_shadow_verify()(*args, verifier=self, **options)
 
     def dry_run_unblock(self, **investigation: Any) -> Coroutine[Any, Any, None]:
         return self.dry_run()(**investigation)
@@ -224,9 +274,9 @@ class ProductionVerifier:
 class ProductionClock:
     """``ClockPort`` on the real clocks.
 
-    ``content_mtime`` and ``cpu_ticks`` resolve ``liveness.newest_content_mtime``
-    and ``liveness.verify_tree_cpu_ticks`` the way the verify resolvers do,
-    for the same reason.
+    ``content_mtime`` and ``cpu_ticks`` resolve ``liveness.newest_content_mtime`` and
+    ``liveness.verify_tree_cpu_ticks`` as the verify resolvers do, for the same reason;
+    both are blocking host I/O (a ``/proc`` walk, a worktree walk), so they run off the loop thread.
     """
 
     content_mtime: Resolver[Callable[[Path], float | None]]
@@ -238,11 +288,11 @@ class ProductionClock:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def newest_content_mtime(self, root: Path) -> float | None:
-        return self.content_mtime()(root)
+    async def newest_content_mtime(self, root: Path) -> float | None:
+        return await asyncio.to_thread(self.content_mtime(), root)
 
-    def verify_cpu_ticks(self, root: Path) -> int | None:
-        return self.cpu_ticks()(root)
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
+        return await asyncio.to_thread(self.cpu_ticks(), root)
 
     async def sleep(self, secs: float) -> None:
         await asyncio.sleep(secs)
@@ -252,6 +302,9 @@ class ProductionClock:
     ) -> set[asyncio.Future[Any]]:
         done, _ = await asyncio.wait(aws, timeout=timeout)
         return done
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return asyncio.timeout(secs)
 
 
 @dataclasses.dataclass(frozen=True)

@@ -1,0 +1,24 @@
+{
+  "task_id": "11000",
+  "reason": "net-additive: same-host re-run probe, main-tip check and no-result re-arm for the drift check",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py",
+      "baseline": 34,
+      "current": 42
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py::_run_drift_check",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5710,
+      "current": 5718
+    }
+  ]
+}

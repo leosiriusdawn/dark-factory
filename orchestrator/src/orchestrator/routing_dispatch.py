@@ -1,12 +1,12 @@
 """Shared out-of-band routing helper (task η, plans/adaptive-model-routing-prd.md).
 
-Five LLM dispatch sites resolve their route OUTSIDE ``TaskWorkflow._invoke``:
-the steward main invoke and its inner triage (``steward.py``), the deep
-reviewer (``review_checkpoint.py``), the module tagger (``harness.py``), and
-the autonomous dry-run unblock hook (``dry_run_unblock.py``). Task ε adopted
+Three LLM dispatch sites resolve their route OUTSIDE ``TaskWorkflow._invoke``:
+the steward main invoke (``steward.py``), the deep reviewer
+(``review_checkpoint.py``), and the autonomous dry-run unblock hook
+(``dry_run_unblock.py``). Task ε adopted
 ``orchestrator.routing.resolve_route`` inside ``_invoke``; task γ gave
 ``_invoke`` a ``routing_decision`` event + ``metadata.routing`` mirror
-(``workflow.py::_record_routing_decision``). This module gives the five
+(``workflow.py::_record_routing_decision``). This module gives the three
 out-of-band sites the SAME behaviour through one shared async helper
 (``resolve_and_record_route``) rather than N copied emit/mirror blocks
 (design-invariant: no-lockstep-duplication).
@@ -22,6 +22,11 @@ Why a new module (not ``routing.py`` or ``workflow.py``):
   ``AgentRole``) — not callable from the out-of-band classes, which have no
   ``AgentRole`` and heterogeneous per-site context.
 
+The event also carries ``prompt_digest``, the digest of the system prompt the
+caller sends with the role's briefing templates, or null when it cannot be
+computed
+(``orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role_or_none``).
+
 ``resolve_and_record_route`` replicates ``_record_routing_decision``'s three
 independent failure boundaries so telemetry never crashes a caller: the
 decision-record build is wrapped in try/except (a bad mock/field swallows the
@@ -34,6 +39,13 @@ boundary under harness-backend-reconnect-pi).
 Backend NOTE: ``_invoke`` keeps its own inline resolve+record copy for now
 (``workflow.py`` is locked out of this task); a documented follow-up can
 dedupe it onto this helper.
+
+The module also holds ``plan_shape_fields``, the ``PlanShape`` -> recorded
+fields derivation that both recorders (``resolve_and_record_route`` and
+``workflow.py::TaskWorkflow._record_routing_decision``) splat into
+``RoutingDecisionMirror``. It shapes the routing record, not the resolution,
+so it lives here with the record rather than beside ``PlanShape`` in
+``routing.py``.
 """
 
 from __future__ import annotations
@@ -42,10 +54,11 @@ import hashlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from shared.task_metadata import RoutingDecisionMirror, RoutingState
 
+from orchestrator.agents.prompt_digest import digest_for_role_or_none
 from orchestrator.event_store import EventType
 from orchestrator.routing import RouteInputs, resolve_route
 
@@ -54,6 +67,7 @@ if TYPE_CHECKING:
 
     from orchestrator.config import OrchestratorConfig
     from orchestrator.routing import PlanShape, RoleDefaults, RoutingDecision
+    from orchestrator.workflow_types import WorkflowState
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +116,27 @@ async def _ceiling_spend_by_model(
     return spend
 
 
+class PlanShapeFields(TypedDict):
+    """The plan shape a routing decision records: what the resolver saw."""
+
+    plan_steps: int | None
+    plan_modules: int | None
+
+
+def plan_shape_fields(plan_shape: PlanShape | None) -> PlanShapeFields:
+    """Derive the recorded plan-shape fields from the resolver's ``PlanShape``.
+
+    The one home of this derivation for both recorders: this module's
+    ``resolve_and_record_route`` and ``workflow.py::TaskWorkflow._record_routing_decision``.
+    """
+    if plan_shape is None:
+        return {'plan_steps': None, 'plan_modules': None}
+    return {
+        'plan_steps': plan_shape.step_count,
+        'plan_modules': len(plan_shape.module_paths),
+    }
+
+
 def _out_of_band_inputs_digest(
     role_name: str,
     task_id: str,
@@ -131,6 +166,7 @@ def _out_of_band_inputs_digest(
 async def resolve_and_record_route(
     *,
     role_name: str,
+    system_prompt: str,
     role_defaults: RoleDefaults,
     config: OrchestratorConfig,
     task_id: str | None = None,
@@ -142,6 +178,7 @@ async def resolve_and_record_route(
     in_memory_task: dict | None = None,
     cost_store: Any | None = None,
     applied_budget_usd: float | None = None,
+    phase: WorkflowState | None = None,
 ) -> RoutingDecision:
     """Resolve one out-of-band invocation's route and record the decision.
 
@@ -155,20 +192,23 @@ async def resolve_and_record_route(
     Parameters
     ----------
     role_name:
-        The dispatch role name (``'steward'``/``'triage'``/``'deep_reviewer'``/
-        ``'module_tagger'``/``'unblock_auto'``) — resolve_route's layer key and
+        The dispatch role name (``'steward'``/``'deep_reviewer'``/
+        ``'unblock_auto'``) — resolve_route's layer key and
         the ``model_overrides`` lookup key.
+    system_prompt:
+        The system prompt this invocation sends; digested with the role's
+        briefing templates into the event's ``prompt_digest``.
     role_defaults:
         The layer-4, always-available base (``RoleDefaults``) — from the site's
-        ``AgentRole`` dataclass defaults, or (module_tagger/unblock_auto) from
+        ``AgentRole`` dataclass defaults, or (unblock_auto) from
         the site's dedicated config block.
     config:
         The ``OrchestratorConfig`` snapshot resolve_route reads.
     task_id / task_metadata:
         Present for the genuinely per-task sites (steward, unblock_auto);
         ``task_metadata`` carries ``model_overrides``/``routing`` for the
-        override + tier layers. ``None`` (project-level deep_reviewer, batch
-        module_tagger) degrades to empty metadata.
+        override + tier layers. ``None`` (project-level deep_reviewer)
+        degrades to empty metadata.
     plan_shape / modules:
         Optional plan context (the out-of-band sites generally have neither);
         fed to policy-rule plan conditions + the inputs digest.
@@ -192,6 +232,12 @@ async def resolve_and_record_route(
         reading the advisory ``budget_usd`` as the enforced ceiling. ``None``
         (every other site) → the applied cap IS ``decision.budget_usd`` → no
         annotation, byte-equivalent event.
+    phase:
+        The workflow phase the dispatch runs in, stamped on the
+        ``routing_decision`` event row's ``phase`` column. A caller that also
+        emits its own ``invocation_end`` row (steward, unblock_auto) passes the
+        phase that row carries.
+        ``None`` (project-level deep_reviewer) leaves the column NULL.
     """
     md: Mapping[str, Any] = task_metadata or {}
     routing_state = RoutingState.from_metadata(dict(md))
@@ -231,6 +277,7 @@ async def resolve_and_record_route(
             rejected=list(decision.rejected),
             routing_tier=routing_state.routing_tier,
             decided_at=datetime.now(UTC).isoformat(),
+            **plan_shape_fields(plan_shape),
         )
     except Exception:
         logger.warning(
@@ -242,8 +289,12 @@ async def resolve_and_record_route(
     if event_store is not None:
         # Derived from `mirror` (not hand-duplicated) so the event payload and
         # the metadata.routing mirror below are two serializations of the one
-        # record + the event-only `inputs_digest`.
-        event_data = {**mirror.model_dump(), 'inputs_digest': digest}
+        # record + the event-only `inputs_digest` and `prompt_digest`.
+        event_data = {
+            **mirror.model_dump(),
+            'inputs_digest': digest,
+            'prompt_digest': digest_for_role_or_none(role_name, system_prompt),
+        }
         if applied_budget_usd is not None:
             # This site enforces a per-invocation cap distinct in kind from the
             # resolver's advisory budget_usd (see the `applied_budget_usd`
@@ -255,6 +306,7 @@ async def resolve_and_record_route(
         event_store.emit(
             EventType.routing_decision,
             task_id=task_id,
+            phase=phase.value if phase is not None else None,
             role=role_name,
             data=event_data,
         )
@@ -266,8 +318,8 @@ async def resolve_and_record_route(
     if in_memory_task is not None:
         in_memory_task.setdefault('metadata', {})['routing'] = new_state_dump
     # Persisted mirror only when this site is genuinely per-task (has BOTH a
-    # scheduler and a task_id): the batch module_tagger passes a scheduler but
-    # task_id=None, and the steward has a task_id but no scheduler.
+    # scheduler and a task_id): the steward has a task_id but no scheduler,
+    # and a caller passing a scheduler with task_id=None gets no mirror.
     if scheduler is not None and task_id is not None:
         try:
             await scheduler.update_task(

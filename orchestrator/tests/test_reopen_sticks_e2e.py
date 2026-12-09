@@ -58,13 +58,13 @@ from escalation.queue import EscalationQueue
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.provenance_conflict import ProvenanceConflictSink, stale_evidence_fingerprint
 from orchestrator.scheduler import Scheduler, StaleEvidenceRejection
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 # Bridge-substituted agent_id for every dispatch_tool('set_task_status', ...)
 # call. The real Scheduler.set_task_status sends agent_id='orchestrator'; this

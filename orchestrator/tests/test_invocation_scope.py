@@ -12,16 +12,16 @@ from pathlib import Path
 import pytest
 
 from orchestrator.agents.invocation_scope import InvocationScope, invocation_scope
-from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, ROLES
+from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, MERGER, ROLES
 from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals.profile import apply_eval_profile
 
 
 @pytest.mark.parametrize('role', list(ROLES.values()), ids=list(ROLES))
-def test_production_default_scope_is_each_roles_own(tmp_path: Path, role) -> None:
-    config = OrchestratorConfig(project_root=tmp_path)
-    assert config.strict_mcp_config is False
-    assert config.sandbox.enabled is True
+def test_non_strict_sandboxed_config_scope_is_each_roles_own(tmp_path: Path, role) -> None:
+    config = OrchestratorConfig(
+        project_root=tmp_path, strict_mcp_config=False, sandbox=SandboxConfig(enabled=True),
+    )
 
     scope = invocation_scope(config, role)
 
@@ -51,8 +51,14 @@ def test_sandbox_disabled_leaves_sandboxed_role_ungated(tmp_path: Path) -> None:
 def test_unsandboxed_role_is_ungated_even_with_sandbox_enabled(tmp_path: Path) -> None:
     config = OrchestratorConfig(project_root=tmp_path, sandbox=SandboxConfig(enabled=True))
 
-    assert ARCHITECT.sandboxed is False
-    assert invocation_scope(config, ARCHITECT).sandbox_modules is None
+    assert MERGER.sandboxed is False
+    assert invocation_scope(config, MERGER).sandbox_modules is None
+
+
+def test_architect_gets_the_empty_list_gate_with_sandbox_enabled(tmp_path: Path) -> None:
+    config = OrchestratorConfig(project_root=tmp_path, sandbox=SandboxConfig(enabled=True))
+
+    assert invocation_scope(config, ARCHITECT).sandbox_modules == []
 
 
 def test_sandbox_modules_is_a_fresh_list_per_access() -> None:

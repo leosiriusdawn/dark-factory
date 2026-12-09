@@ -23,9 +23,12 @@ Shape contract (returned by collect_scheduler_state):
 
     modules: list[dict]  — one per unique module path that appears in any lock set:
         path        str
-        holder      str | None   task_id of in-flight holder, or None
+        holders     list[str]    every in-flight holder's task_id, sorted
+        holder      str | None   holders[0], for display, or None
+        at_holder_limit bool     True iff the holders fill the key's holder limit
         holder_live bool | None  True/False iff a holder exists and the live set
-                                 is known; None otherwise (unknown, never departed)
+                                 is known (True when ANY holder is live); None
+                                 otherwise (unknown, never departed)
         contention  int          count of tasks whose lock_set includes this path
         sorted by contention desc, ties broken alphabetically by path
 
@@ -36,10 +39,14 @@ Shape contract (returned by collect_scheduler_state):
 
     offline_projects: list[str]  — project labels that failed to respond
 
-    paused_projects: list[dict]  — projects whose scheduler is park-stop paused.
-        Each entry: {'project': str, 'reason': str | None}
-        Empty list when no project is paused or snapshots lack the is_paused key
-        (safe degradation for pre-upgrade on-disk snapshots).
+    paused_projects: list[dict]  — projects whose scheduler is paused, in root order.
+        Each entry: {'project': str, 'reason': str | None,
+        'pause_class': str | None, 'snapshot_at': str | None (ISO),
+        'snapshot_age_s': float | None, 'pause_disagreement': bool}.
+        Read from each configured root's local files by
+        ``shared.scheduler_state.read_scheduler_state_checked``, so the runs.db
+        pause row corrects a stale snapshot, independent of fused-memory
+        reachability. Empty when no root's files say paused.
 
     recovery_events: dict[str, list[dict]]  — sweep events that are NOT
         ``task_skipped``, keyed by project label.  Each row is the raw event
@@ -74,25 +81,29 @@ import logging
 import os
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 from shared.locking import files_to_modules, modules_conflict
 from shared.scheduler_state import (
+    CheckedSchedulerState,
     MalformedSnapshotError,
     OverrideRecord,
     SchedulerStateSnapshot,
+    read_scheduler_state_checked,
 )
 
 from dashboard.config import DashboardConfig
 from dashboard.data.active_tasks import collect_tasks_with_counts
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.lock_contention import holder_of, lock_wanters
+from dashboard.data.lock_contention import key_holders_in, lock_wanters
 from dashboard.data.mcp_fanout import TTLCache, fanout_label, first_success
 from dashboard.data.memory import mcp_tool_call
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_snapshot import SnapshotHealth, classify
 from dashboard.data.utils import resolve_now
+from dashboard.project_labels import ProjectLabels
 
 logger = logging.getLogger(__name__)
 
@@ -315,13 +326,13 @@ async def get_scheduler_snapshot(
 
 def _module_contention_counts(
     rows: list[dict],
-    current_holders: Mapping[str, str],
+    snapshot: SchedulerStateSnapshot,
     *,
     project: str | None = None,
     park_stacks: _ParkStacks | None = None,
     live_task_ids: set[str] | None = None,
 ) -> list[dict]:
-    """Build a sorted module-contention list from task rows and current holders.
+    """Build a sorted module-contention list from task rows and the snapshot's lock holders.
 
     For each module path that appears in any task's ``lock_set`` **or** in
     ``park_stacks`` keys, count how many live tasks include it and attach park
@@ -329,27 +340,27 @@ def _module_contention_counts(
     ``dashboard/src/dashboard/data/lock_contention.py``'s, the rule the PRD
     view's contention line shares.
 
-    The holder for a module is resolved via the shared hierarchical prefix rule
+    A module's holders are resolved via the shared hierarchical prefix rule
     (``modules_conflict``), not dict-equality, so a holder key that is a
     sub-``lock_depth`` parent of the module still matches.  Both *rows*'
-    ``lock_set`` and *current_holders* keys are normalized module locks.
+    ``lock_set`` and the snapshot's held keys are normalized module locks.
     The same rule is used to match *park_stacks* keys to contended paths so
     park and holder resolution stay consistent.
 
     Args:
         rows:            Task row dicts, each with ``task_id`` and ``lock_set``
                          (normalized module locks).
-        current_holders: ``{module_path: task_id}`` from the scheduler snapshot
-                         (module keys normalized to lock_depth).
+        snapshot:        The project's scheduler snapshot: who holds each key
+                         (``holders_by_key``) and its holder limit
+                         (``holder_limit``), module keys normalized to lock_depth.
         project:         Optional project label to tag each module entry with.
                          Module paths are NOT globally unique (two projects can
                          each have ``src/utils.py``), so we propagate the
                          owning project label on every module so the merge
                          step can key by ``(project, path)`` without conflating
                          unrelated contention.  When set and a holder exists,
-                         ``holder_project`` is also populated — the snapshot's
-                         ``current_holders`` map only contains task_ids from
-                         the same project root.
+                         ``holder_project`` is also populated — the snapshot
+                         only names task_ids from the same project root.
         park_stacks:     Optional ``{module_key: [entry, ...]}`` from
                          ``snapshot.park_stacks``.  Each stack is in
                          bottom→top order (``stack[-1]`` is the active top).
@@ -365,12 +376,16 @@ def _module_contention_counts(
                          ``park_stacks`` is also ``None``.
 
     Returns:
-        ``[{path, holder, contention, project, holder_project, holder_live,
-            parked_by, parked_by_project, parked_owner_live, park_stack}, ...]``
+        ``[{path, holders, holder, at_holder_limit, contention, project,
+            holder_project, holder_live, parked_by, parked_by_project,
+            parked_owner_live, park_stack}, ...]``
         sorted by contention descending, ties broken alphabetically by path.
 
-        holder_live  bool | None  True/False iff a holder exists and
-                     *live_task_ids* was supplied
+        holders          list[str]    every task holding a conflicting key, sorted
+        holder           str | None   holders[0], for display
+        at_holder_limit  bool         True iff the holders fill the key's limit
+        holder_live      bool | None  True iff ANY holder is in *live_task_ids*;
+                         None unless a holder exists and *live_task_ids* was supplied
 
         New additive fields (inert when *park_stacks* is ``None``):
           parked_by        str | None  active-top park owner (stack[-1]) if any
@@ -402,12 +417,14 @@ def _module_contention_counts(
     }
     all_paths = contended_paths | park_only_keys
 
+    holders_of = key_holders_in(snapshot)
     result: list[dict] = []
     for path in all_paths:
         count = counts.get(path, 0)
-        holder = holder_of(path, current_holders)
+        held = holders_of(path)
+        holder = held.holders[0] if held.holders else None
         holder_live = (
-            (holder in live_task_ids)
+            any(h in live_task_ids for h in held.holders)
             if (holder is not None and live_task_ids is not None)
             else None
         )
@@ -438,14 +455,16 @@ def _module_contention_counts(
 
         result.append({
             'path': path,
+            'holders': list(held.holders),
             'holder': holder,
+            'at_holder_limit': held.at_limit,
             'contention': count,
             # `project` scopes this module entry; `holder_project` qualifies
             # the holder task_id since taskmaster ids are project-scoped.
             'project': project,
             'holder_project': project if holder else None,
-            # The holder's liveness against the same live_task_ids that sets
-            # parked_owner_live; None when unknown.
+            # Whether any holder is live, against the same live_task_ids that
+            # sets parked_owner_live; None when unknown.
             'holder_live': holder_live,
             # Park ownership — additive fields; inert when park_stacks is None.
             'parked_by': parked_by,
@@ -744,8 +763,8 @@ async def collect_scheduler_state(
     For each project root:
       - Calls ``get_scheduler_state`` and ``get_scheduler_events`` via
         ``mcp_tool_call``.
-      - Joins with ``collect_tasks_with_counts`` output for task metadata and
-        lock sets.
+      - Joins with the shaped rows its ``collect_tasks_with_counts`` unit
+        carries, for task metadata and lock sets.
       - Composes rows, module contention list, and per-task event sparklines.
 
     *now* is resolved ONCE (via :func:`dashboard.data.utils.resolve_now`) at
@@ -763,10 +782,9 @@ async def collect_scheduler_state(
         pin_queue:        Pin-queue list from snapshot.
         events_by_task:   ``{task_id: sparkline_dict}``; empty when no history.
         offline_projects: Project labels that failed to respond.
-        paused_projects:  List of ``{'project': label, 'reason': str|None}`` dicts
-                          for projects whose scheduler is park-stop paused.
-                          Empty list when no project is paused or the snapshot
-                          lacks ``is_paused`` (pre-upgrade on-disk degradation).
+        paused_projects:  One dict per paused root, in root order, read from
+                          every configured root's local files whether or not
+                          fused-memory answers (see module docstring).
         recovery_events:  ``{project_label: [event_row, ...]}`` for every sweep
                           event that is NOT ``task_skipped``.  Present-with-``[]``
                           means the project answered and had no sweeps; ABSENT
@@ -787,8 +805,9 @@ async def collect_scheduler_state(
     since = effective_now - timedelta(hours=1)
 
     # Fetch active tasks (for lock sets and titles).
-    all_active, snapshots = await collect_tasks_with_counts(client, config, now=effective_now)
+    snapshots = await collect_tasks_with_counts(client, config, now=effective_now)
     health = {label: classify(snapshot) for label, snapshot in snapshots.items()}
+    rows_by_label = {label: snapshot.rows.value or [] for label, snapshot in snapshots.items()}
     offline_projects: list[str] = [
         label for label, h in health.items() if h is SnapshotHealth.OFFLINE
     ]
@@ -907,7 +926,6 @@ async def collect_scheduler_state(
     # multi-project dashboards).  The React lookup in tab_scheduler.jsx uses
     # `${row.project}/${row.task_id}` to match this key.
     all_events_by_task: dict[str, dict] = {}
-    all_paused_projects: list[dict] = []
     # Keyed by project label; see the shape contract in the module docstring —
     # present-with-[] means "read succeeded, no sweeps", absent means offline.
     all_recovery_events: dict[str, list[dict]] = {}
@@ -928,14 +946,15 @@ async def collect_scheduler_state(
             offline_projects.append(label)
             continue
 
-        if snapshot.is_paused:
-            all_paused_projects.append({
-                'project': label,
-                'reason': snapshot.pause_reason,
-            })
-
-        # Build task lookup from active_tasks for this project
-        project_active = [t for t in all_active if t.get('project') == label]
+        # This root's shaped rows come from its own unit.
+        project_active = rows_by_label.get(label)
+        if project_active is None:
+            logger.warning(
+                'collect_tasks_with_counts returned no unit for %s, though it '
+                'promises one per configured root; showing no active tasks for it',
+                label,
+            )
+            project_active = []
 
         # Enrich active tasks with raw task_id, project label, and project_root
         # for snapshot lookups and downstream override POSTs.
@@ -958,7 +977,7 @@ async def collect_scheduler_state(
             })
 
         # Compose rows — normalize footprints to the scheduler's lock_depth so
-        # row lock_set values match the snapshot's current_holders keys.  Older
+        # row lock_set values match the snapshot's held keys.  Older
         # snapshots without lock_depth degrade to the default depth of 2.
         depth = snapshot.lock_depth if snapshot.lock_depth is not None else _DEFAULT_LOCK_DEPTH
         rows = _compose_rows(enriched, snapshot, depth, now=effective_now)
@@ -981,7 +1000,7 @@ async def collect_scheduler_state(
         # get an entry (contention: 0) and every module entry carries
         # parked_by/park_stack (PRD §5 read-seam contract, task γ B1/B2).
         modules = _module_contention_counts(
-            rows, snapshot.current_holders,
+            rows, snapshot,
             project=label,
             park_stacks=park_stacks,
             live_task_ids=live_task_ids,
@@ -1058,16 +1077,51 @@ async def collect_scheduler_state(
                 task_events, since=since, until=effective_now
             )
 
+    paused_projects = await _paused_projects(config.all_project_roots, labels, now=effective_now)
+
     return (
         all_rows,
         all_modules,
         all_pin_queue,
         all_events_by_task,
         offline_projects,
-        all_paused_projects,
+        paused_projects,
         all_recovery_events,
         degraded_projects,
     )
+
+
+async def _paused_projects(
+    roots: Sequence[Path], labels: ProjectLabels, *, now: datetime,
+) -> list[dict]:
+    """Every paused root's entry, in root order, from its local files.
+
+    A root whose read raises is logged and skipped, so collect_scheduler_state
+    still never raises.
+    """
+    results = await asyncio.gather(
+        *(asyncio.to_thread(read_scheduler_state_checked, Path(root), now=now) for root in roots),
+        return_exceptions=True,
+    )
+    entries: list[dict] = []
+    for root, result in zip(roots, results, strict=True):
+        if isinstance(result, BaseException):
+            logger.warning('reading the scheduler state of %s raised: %r', root, result)
+            continue
+        if result.is_paused:
+            entries.append(_paused_entry(labels.of(root), result))
+    return entries
+
+
+def _paused_entry(label: str, state: CheckedSchedulerState) -> dict:
+    return {
+        'project': label,
+        'reason': state.pause_reason,
+        'pause_class': state.pause_class,
+        'snapshot_at': state.snapshot_at.isoformat() if state.snapshot_at is not None else None,
+        'snapshot_age_s': state.snapshot_age_s,
+        'pause_disagreement': state.pause_disagreement,
+    }
 
 
 def _merge_module_lists(
@@ -1094,6 +1148,8 @@ def _merge_module_lists(
             merged[key]['contention'] += m['contention']
             if m.get('holder'):
                 merged[key]['holder'] = m['holder']
+                merged[key]['holders'] = m['holders']
+                merged[key]['at_holder_limit'] = m['at_holder_limit']
                 # holder_project must travel with holder so the React side
                 # can build the composite ${holder_project}/${holder} key
                 # used to look up sparklines and joined row metadata.

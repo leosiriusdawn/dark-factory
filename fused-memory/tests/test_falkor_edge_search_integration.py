@@ -17,13 +17,20 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
-from typing import TypeVar
+from dataclasses import dataclass, replace
+from typing import Any, TypeVar
 
 import pytest
 import pytest_asyncio
 from _falkor_index_live import live_backends, scratch_graphs
-from _falkor_plans import explain, non_leaf_scans, peak_records_produced, profile, spy_on_queries
+from _falkor_plans import (
+    explain,
+    non_leaf_scans,
+    peak_records_produced,
+    profile,
+    spy_on_queries,
+    spy_on_replies,
+)
 from _fm_falkor_live import await_index_operational, falkor_skipif
 from _query_recorder import IssuedQuery, recording_driver
 from falkordb.asyncio.graph import AsyncGraph
@@ -102,15 +109,23 @@ def seed_edges_cypher(endpoint_label: str) -> str:
     )
 
 
+def canary_fact(edge: SeededEdge) -> str:
+    return f'{CANARY_TOKEN} fact {edge.uuid}'
+
+
 async def seed_edges(
-    graph: AsyncGraph, group_id: str, endpoint_label: str, edges: list[SeededEdge]
+    graph: AsyncGraph,
+    group_id: str,
+    endpoint_label: str,
+    edges: list[SeededEdge],
+    fact_of: Callable[[SeededEdge], str] = canary_fact,
 ) -> None:
     rows = [
         {
             'uuid': edge.uuid,
             'source_node_uuid': edge.source_node_uuid,
             'target_node_uuid': edge.target_node_uuid,
-            'fact': f'{CANARY_TOKEN} fact {edge.uuid}',
+            'fact': fact_of(edge),
             'fact_embedding': list(edge.fact_embedding),
         }
         for edge in edges
@@ -161,26 +176,72 @@ async def live_backend_factory(mock_config):
 
 
 @pytest_asyncio.fixture
-async def seed_ring(scratch, live_backend_factory) -> Callable[[int], Awaitable[SeededGraph]]:
+async def provision(live_backend_factory) -> Callable[[str, AsyncGraph], Awaitable[GraphDriver]]:
+    """``provision(name, graph)``: the production index sweep over a seeded graph, and its hardened driver.
+
+    Seeding creates the graph KEY, which the provisioning sweep requires.
+    """
+
+    async def provisioned(name: str, graph: AsyncGraph) -> GraphDriver:
+        backend = live_backend_factory({name})
+        await backend.provision_registered_graphs()
+        await await_index_operational(graph)
+        return live_backend_factory.driver_of(backend).clone(name)
+
+    return provisioned
+
+
+@pytest_asyncio.fixture
+async def seed_ring(scratch, provision) -> Callable[[int], Awaitable[SeededGraph]]:
     """``seed(count)``: a ring of *count* Entity edges plus an off-label twin, production-provisioned."""
 
     async def seed(count: int) -> SeededGraph:
         name, graph = scratch('ring')
         ring = ring_edges(count)
         off_label_edge = off_label_twin(ring[0])
-        # Seeding also creates the graph KEY, which the provisioning sweep requires.
         await seed_edges(graph, name, 'Entity', ring)
         await seed_edges(graph, name, 'CanaryEndpoint', [off_label_edge])
-        backend = live_backend_factory({name})
-        await backend.provision_registered_graphs()
-        await await_index_operational(graph)
         return SeededGraph(
             name=name,
             graph=graph,
-            driver=live_backend_factory.driver_of(backend).clone(name),
+            driver=await provision(name, graph),
             entity_edges={edge.uuid: edge for edge in ring},
             off_label_edge=off_label_edge,
         )
+
+    return seed
+
+
+@dataclass(frozen=True)
+class FactGraph:
+    name: str
+    graph: AsyncGraph
+    driver: GraphDriver
+
+    async def bm25_ranking(self, query: str, limit: int) -> list[str]:
+        """The uuids graphiti's edge BM25 leg returns for *query*, best first."""
+        edges = await search_utils.edge_fulltext_search(
+            self.driver, query, SearchFilters(), [self.name], limit
+        )
+        return [edge.uuid for edge in edges]
+
+    async def retire(self, uuids: Iterable[str]) -> None:
+        """Set ``invalid_at`` on the edges *uuids*, as graphiti does when it retires a fact."""
+        await self.graph.query(
+            'MATCH ()-[e:RELATES_TO]->() WHERE e.uuid IN $uuids SET e.invalid_at = $retired_at',
+            {'uuids': list(uuids), 'retired_at': SEEDED_AT},
+        )
+
+
+@pytest_asyncio.fixture
+async def seed_facts(scratch, provision) -> Callable[[dict[str, str]], Awaitable[FactGraph]]:
+    """``seed(facts)``: one ring Entity edge per ``{uuid: fact}`` item, production-provisioned."""
+
+    async def seed(facts: dict[str, str]) -> FactGraph:
+        name, graph = scratch('facts')
+        edges = [replace(edge, uuid=uuid) for edge, uuid in zip(ring_edges(len(facts)), facts, strict=True)]
+        await seed_edges(graph, name, 'Entity', edges, lambda edge: facts[edge.uuid])
+        return FactGraph(name=name, graph=graph, driver=await provision(name, graph))
 
     return seed
 
@@ -313,6 +374,75 @@ class TestEdgeFulltextLeg:
         rewritten = {edge.uuid for edge in edges}
         assert rewritten == {edge.uuid for edge in builtin_edges} == set(seeded.entity_edges)
         assert seeded.off_label_edge.uuid not in rewritten
+
+
+# --- BM25 ranking ------------------------------------------------------------
+
+# Measured on scratch FalkorDB 41800 (task 9542): the union alone ranks long-id
+# 21st for IDENTIFIER_QUERY, with or without the (@group_id:...) prefix.
+IDENTIFIER_FACTS = {
+    **{f'prose-{i}': 'task context decisions related' for i in range(20)},
+    'long-id': (
+        'AllAccountsCappedException catch sites were added in the production orchestrator'
+        ' via ticket 877 commit 371d4763 after the usage cap work landed'
+    ),
+    'filler-1': 'unrelated filler sentence one',
+    'filler-2': 'unrelated filler sentence two',
+}
+IDENTIFIER_QUERY = 'task 877 context and related decisions'
+
+# Measured on scratch FalkorDB 41800 (task 9542): each outscores long-id on the
+# union, 1.0 against 0.167.
+RETIRED_IDENTIFIER_FACTS = {f'retired-{i}': f'Task 877 retired fact {i}' for i in range(5)}
+
+
+class TestEdgeFulltextRanking:
+    @pytest.mark.asyncio
+    async def test_an_edge_matching_every_identifier_outranks_prose_edges(self, seed_facts):
+        seeded = await seed_facts(IDENTIFIER_FACTS)
+
+        ranking = await seeded.bm25_ranking(IDENTIFIER_QUERY, 5)
+
+        assert ranking[0] == 'long-id', ranking
+
+    @pytest.mark.asyncio
+    async def test_retired_edges_are_not_promoted(self, seed_facts):
+        retired = dict(list(RETIRED_IDENTIFIER_FACTS.items())[:2])
+        seeded = await seed_facts({**IDENTIFIER_FACTS, **retired})
+        await seeded.retire(retired)
+
+        ranking = await seeded.bm25_ranking(IDENTIFIER_QUERY, 5)
+
+        assert ranking[0] == 'long-id', ranking
+
+    @pytest.mark.asyncio
+    async def test_the_tier_fits_the_leg_on_its_live_edges(self, seed_facts):
+        """Five retired edges and long-id would overflow a 5-row leg; long-id alone fits."""
+        seeded = await seed_facts({**IDENTIFIER_FACTS, **RETIRED_IDENTIFIER_FACTS})
+        await seeded.retire(RETIRED_IDENTIFIER_FACTS)
+
+        ranking = await seeded.bm25_ranking(IDENTIFIER_QUERY, 5)
+
+        assert ranking[0] == 'long-id', ranking
+
+    @pytest.mark.asyncio
+    async def test_identifiers_are_conjunctive(self, seed_facts):
+        seeded = await seed_facts(IDENTIFIER_FACTS)
+
+        ranking = await seeded.bm25_ranking('task 877 999 context and related decisions', 5)
+
+        assert 'long-id' not in ranking, ranking
+
+    @pytest.mark.asyncio
+    async def test_tier_and_union_queries_plan_without_a_per_row_scan(self, seed_facts):
+        seeded = await seed_facts(IDENTIFIER_FACTS)
+        issued = spy_on_queries(seeded.driver)
+
+        await seeded.bm25_ranking(IDENTIFIER_QUERY, 5)
+        plans = [await explain(seeded.graph, query) for query in issued]
+
+        assert len(plans) == 2, 'the tier query, then the union'
+        assert [non_leaf_scans(plan) for plan in plans] == [[], []], [str(plan) for plan in plans]
 
 
 # --- Cosine leg ---------------------------------------------------------------
@@ -682,3 +812,113 @@ class TestNodeBfsLeg:
 
         rewritten = {node.uuid for node in nodes}
         assert rewritten == {node.uuid for node in builtin_nodes} == set(BFS_LABELLED_NODES)
+
+
+# --- No embedding vector in any reply -----------------------------------------
+
+# Not a graphiti stopword, alphanumeric, and a single RediSearch token.
+NODE_CANARY_TOKEN = 'nodesearchcanary'
+
+SEED_NODE_SEARCH_CYPHER = (
+    'UNWIND $nodes AS node MATCH (n:Entity {uuid: node.uuid}) '
+    'SET n.summary = $summary, n.name_embedding = vecf32(node.embedding)'
+)
+
+EMBEDDING_KEYS = ('fact_embedding', 'name_embedding')
+
+
+@pytest_asyncio.fixture
+async def seed_searchable_nodes(seed_ring) -> Callable[[int], Awaitable[SeededGraph]]:
+    """``seed(count)``: ``seed_ring`` whose ring nodes also carry a ring name_embedding and a canary summary."""
+
+    async def seed(count: int) -> SeededGraph:
+        seeded = await seed_ring(count)
+        await seeded.graph.query(
+            SEED_NODE_SEARCH_CYPHER,
+            {
+                'nodes': [
+                    {'uuid': f'node-{i}', 'embedding': list(ring_embedding(i, count))}
+                    for i in range(1, count + 1)
+                ],
+                'summary': f'{NODE_CANARY_TOKEN} summary',
+            },
+        )
+        return seeded
+
+    return seed
+
+
+def node_similarity_leg(group_id: str, limit: int) -> NodeSearchLeg:
+    return lambda driver: search_utils.node_similarity_search(
+        driver, list(SIMILARITY_QUERY_VECTOR), SearchFilters(), [group_id], limit, SIMILARITY_MIN_SCORE
+    )
+
+
+def node_fulltext_leg(group_id: str, limit: int) -> NodeSearchLeg:
+    return lambda driver: search_utils.node_fulltext_search(
+        driver, NODE_CANARY_TOKEN, SearchFilters(), [group_id], limit
+    )
+
+
+# Edge legs return EntityEdges and node legs EntityNodes; every assertion reads only uuid and model_dump.
+EmbeddingFreeLeg = Callable[[str], Callable[[GraphDriver], Awaitable[list[Any]]]]
+
+EMBEDDING_FREE_LEGS: dict[str, EmbeddingFreeLeg] = {
+    'edge_fulltext': lambda group_id: bm25_leg(group_id, 1000),
+    'edge_similarity': lambda group_id: similarity_leg(group_id, 1000),
+    'edge_bfs': lambda group_id: bfs_leg(group_id, 1000),
+    'node_fulltext': lambda group_id: node_fulltext_leg(group_id, 1000),
+    'node_similarity': lambda group_id: node_similarity_leg(group_id, 1000),
+    'node_bfs': lambda group_id: node_bfs_leg([group_id], 1000),
+}
+
+
+def embeddings_in(replies: list[list[dict]]) -> list[tuple[str, str]]:
+    """``(key, record uuid)`` for every embedding a reply record's ``attributes`` carries."""
+    return [
+        (key, record['uuid'])
+        for records in replies
+        for record in records
+        for key in EMBEDDING_KEYS
+        if (record.get('attributes') or {}).get(key) is not None
+    ]
+
+
+@pytest.mark.parametrize('leg', sorted(EMBEDDING_FREE_LEGS))
+class TestRepliesCarryNoEmbedding:
+    @pytest.mark.asyncio
+    async def test_no_reply_record_carries_an_embedding(self, seed_searchable_nodes, leg: str):
+        seeded = await seed_searchable_nodes(50)
+        replies = spy_on_replies(seeded.driver)
+
+        rows = await EMBEDDING_FREE_LEGS[leg](seeded.name)(seeded.driver)
+
+        assert rows, 'else no record could carry an embedding'
+        assert embeddings_in(replies) == []
+
+    @pytest.mark.asyncio
+    async def test_builtin_replies_carry_the_embedding(self, seed_searchable_nodes, leg: str):
+        """Negative control: the seeded rows hold vectors, so the assertion above discriminates."""
+        seeded = await seed_searchable_nodes(50)
+        builtin = without_search_interface(seeded.driver)
+        replies = spy_on_replies(builtin)
+
+        await EMBEDDING_FREE_LEGS[leg](seeded.name)(builtin)
+
+        assert embeddings_in(replies) != []
+
+    @pytest.mark.asyncio
+    async def test_parses_the_rows_graphiti_builtin_cypher_parses(
+        self, seed_searchable_nodes, leg: str
+    ):
+        seeded = await seed_searchable_nodes(50)
+
+        rows, builtin_rows = await hardened_and_builtin_rows(
+            seeded, EMBEDDING_FREE_LEGS[leg](seeded.name)
+        )
+
+        assert rows
+        assert {row.uuid: row.model_dump() for row in rows} == {
+            row.uuid: row.model_dump() for row in builtin_rows
+        }
+

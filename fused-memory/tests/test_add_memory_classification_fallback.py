@@ -12,8 +12,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
 from _sdk_client_stubs import completion_client, raising_client
+from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 
 from fused_memory.middleware import _folded_escalation
 from fused_memory.models.enums import ClassificationFallback, MemoryCategory
@@ -44,16 +47,30 @@ def _journal() -> MagicMock:
     return journal
 
 
-def _service(config, journal: MagicMock, openai_client: MagicMock | None) -> MemoryService:
-    svc = MemoryService(config)
-    svc.mem0 = MagicMock()
-    svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
-    svc.mem0.count_by_metadata = AsyncMock(return_value=0)
-    svc.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+def _queued_service(
+    config, build_memory_service, journal: MagicMock, openai_client: MagicMock | None,
+    *, known_projects: dict[str, str] | None = None, graphiti: MagicMock | None = None,
+) -> MemoryService:
+    svc = build_memory_service(
+        config, graphiti=graphiti, mem0=MagicMock(), write_journal=journal,
+        known_projects=known_projects,
+    )
+    injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
+    injected_backends(svc).mem0.count_by_metadata = AsyncMock(return_value=0)
+    injected_backends(svc).mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    svc.classifier = WriteClassifier(config, openai_client=openai_client)
+    return svc
+
+
+def _service(
+    config, build_memory_service, journal: MagicMock, openai_client: MagicMock | None,
+    *, known_projects: dict[str, str] | None = None,
+) -> MemoryService:
+    svc = _queued_service(
+        config, build_memory_service, journal, openai_client, known_projects=known_projects,
+    )
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
-    svc.classifier = WriteClassifier(config, openai_client=openai_client)
-    svc.set_write_journal(journal)  # type: ignore[arg-type]
     return svc
 
 
@@ -79,15 +96,31 @@ def _fails_once_per_fact() -> AsyncMock:
     return AsyncMock(side_effect=add)
 
 
+# Both episode-path drains overran poll_until's 10s default in full-suite xdist verifies (esc-8417-2, task 7715).
+_DRAIN_OVERRAN_UNDER_LOAD_S = 10.0
+_DRAIN_BUDGET_S = _DRAIN_OVERRAN_UNDER_LOAD_S * UNDER_LOAD_HEADROOM_FACTOR
+
+
 async def _drain(service: MemoryService, *, completed: int) -> None:
     queue = service.durable_queue
-    assert queue is not None
+    last_counts: dict = {}
 
-    async def _done() -> bool:
-        stats = await queue.get_stats()
-        return stats['counts'].get('completed') == completed
+    async def _reached_or_unreachable() -> bool:
+        nonlocal last_counts
+        last_counts = (await queue.get_stats())['counts']
+        return last_counts.get('completed', 0) >= completed or bool(last_counts.get('dead'))
 
-    await poll_until(_done, message=f'the queue never completed {completed} item(s)')
+    try:
+        await poll_until(_reached_or_unreachable, timeout=_DRAIN_BUDGET_S)
+    except AssertionError as exc:
+        raise AssertionError(
+            f'the queue never completed {completed} item(s) within {_DRAIN_BUDGET_S}s; '
+            f'last counts={last_counts}'
+        ) from exc
+    assert last_counts.get('completed') == completed, (
+        f'the queue can no longer complete exactly {completed} item(s); '
+        f'last counts={last_counts}'
+    )
 
 
 def _add_memory_params(journal: MagicMock) -> list[dict]:
@@ -99,7 +132,7 @@ def _add_memory_params(journal: MagicMock) -> list[dict]:
 
 
 def _pending(tmp_path: Path) -> list:
-    from escalation.queue import EscalationQueue  # noqa: PLC0415
+    from escalation.queue import EscalationQueue
 
     return EscalationQueue(tmp_path / 'data' / 'escalations').get_pending()
 
@@ -121,22 +154,25 @@ def failing_client() -> MagicMock:
 
 
 @pytest.fixture
-def service(llm_config, journal, failing_client) -> MemoryService:
-    return _service(llm_config, journal, failing_client)
+def service(llm_config, build_memory_service, journal, failing_client) -> MemoryService:
+    return _service(llm_config, build_memory_service, journal, failing_client)
 
 
 @pytest_asyncio.fixture
-async def queued_service(llm_config, journal, failing_client, tmp_path):
-    """The service over a REAL durable queue, so add_episode's facts run as queued writes."""
-    svc = _service(llm_config, journal, failing_client)
-    svc.graphiti = MagicMock()
-    svc.graphiti.initialize = AsyncMock()
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti.close = AsyncMock()
-    svc.graphiti._require_client = MagicMock()
-    svc.mem0.close = AsyncMock()
-    svc.set_known_projects({'p1': str(tmp_path)})
+async def queued_service(llm_config, build_memory_service, journal, failing_client, tmp_path):
+    """The service over a REAL durable queue, so add_episode's facts run as queued writes.
+
+    Its per-write timeout is widened to the drain budget, so load can slow a
+    write but never turn it into a timeout retry that the tests would count.
+    """
+    llm_config.queue.write_timeout_seconds = _DRAIN_BUDGET_S
+    svc = _queued_service(
+        llm_config, build_memory_service, journal, failing_client,
+        known_projects={'p1': str(tmp_path)}, graphiti=mock_memory_backends()['graphiti'],
+    )
+    injected_backends(svc).mem0.close = AsyncMock()
     await svc.initialize()
+    await svc.start()
     yield svc
     await svc.close()
 
@@ -174,9 +210,12 @@ class TestTheResponseReportsTheFallback:
         failing_client.chat.completions.create.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_real_classification_is_not_a_fallback(self, llm_config, journal):
+    async def test_a_real_classification_is_not_a_fallback(
+        self, llm_config, build_memory_service, journal,
+    ):
         service = _service(
             llm_config,
+            build_memory_service,
             journal,
             completion_client(
                 '{"primary": "decisions_and_rationale", "secondary": null, '
@@ -196,8 +235,8 @@ class TestTheResponseReportsTheFallback:
 
 class TestHeuristicOnlyMode:
     @pytest.mark.asyncio
-    async def test_no_confident_match_is_reported(self, mock_config, journal):
-        service = _service(mock_config, journal, openai_client=None)
+    async def test_no_confident_match_is_reported(self, mock_config, build_memory_service, journal):
+        service = _service(mock_config, build_memory_service, journal, openai_client=None)
 
         response = await service.add_memory(
             _NO_HEURISTIC_MATCH, category=None, project_id='p1',
@@ -210,9 +249,13 @@ class TestHeuristicOnlyMode:
 
     @_needs_escalation
     @pytest.mark.asyncio
-    async def test_no_confident_match_never_escalates(self, mock_config, journal, tmp_path):
-        service = _service(mock_config, journal, openai_client=None)
-        service.set_known_projects({'p1': str(tmp_path)})
+    async def test_no_confident_match_never_escalates(
+        self, mock_config, build_memory_service, journal, tmp_path,
+    ):
+        service = _service(
+            mock_config, build_memory_service, journal, openai_client=None,
+            known_projects={'p1': str(tmp_path)},
+        )
 
         for _ in range(DEFAULT_THRESHOLD + 1):
             await service.add_memory(_NO_HEURISTIC_MATCH, category=None, project_id='p1')
@@ -224,9 +267,12 @@ class TestHeuristicOnlyMode:
 class TestTheStormAlarmIsWired:
     @pytest.mark.asyncio
     async def test_an_add_memory_burst_files_one_escalation_without_blocking(
-        self, service, tmp_path,
+        self, llm_config, build_memory_service, journal, failing_client, tmp_path,
     ):
-        service.set_known_projects({'p1': str(tmp_path)})
+        service = _service(
+            llm_config, build_memory_service, journal, failing_client,
+            known_projects={'p1': str(tmp_path)},
+        )
 
         responses = [
             await service.add_memory(_NO_HEURISTIC_MATCH, category=None, project_id='p1')
@@ -245,7 +291,7 @@ class TestTheEpisodePathFeedsTheStormAlarm:
         self, queued_service, journal, tmp_path,
     ):
         facts = [f'{_NO_HEURISTIC_MATCH} {n}' for n in range(DEFAULT_THRESHOLD)]
-        queued_service.graphiti.add_episode.return_value = _extracting(*facts)
+        injected_backends(queued_service).graphiti.add_episode.return_value = _extracting(*facts)
 
         await queued_service.add_episode('an episode', project_id='p1')
         await _drain(queued_service, completed=1 + len(facts))
@@ -258,11 +304,11 @@ class TestTheEpisodePathFeedsTheStormAlarm:
     @pytest.mark.asyncio
     async def test_a_retried_fact_is_counted_once(self, queued_service, tmp_path):
         facts = [f'{_NO_HEURISTIC_MATCH} {n}' for n in range(DEFAULT_THRESHOLD - 1)]
-        queued_service.graphiti.add_episode.return_value = _extracting(*facts)
-        queued_service.mem0.add = _fails_once_per_fact()
+        injected_backends(queued_service).graphiti.add_episode.return_value = _extracting(*facts)
+        injected_backends(queued_service).mem0.add = _fails_once_per_fact()
 
         await queued_service.add_episode('an episode', project_id='p1')
         await _drain(queued_service, completed=1 + len(facts))
 
-        assert queued_service.mem0.add.await_count == 2 * len(facts)
+        assert injected_backends(queued_service).mem0.add.await_count == 2 * len(facts)
         assert _pending(tmp_path) == []

@@ -39,16 +39,15 @@ done the check. The denylist (``L2_AUTO_CLOSE_DENY_CATEGORIES`` /
 ``L2_AUTO_CLOSE_DENY_ROLES``) is applied BEFORE the allowlist, guaranteeing
 the born-at-L2 human gates (the design_concern / milestone_gate /
 milestone_check_failed / milestone_check_stalled / curator_adjudication_missing
-categories, and the ``orchestrator-deterministic`` sentinel role) are never
-auto-closable even
-when a class predicate would otherwise match. That guarantee belongs to the
+/ review_due categories, and the ``orchestrator-deterministic`` sentinel role)
+are never auto-closable even when a class predicate would otherwise match. That guarantee belongs to the
 MCP ``resolve_issue`` path. Direct-queue paths also auto-close L2s, gated by
 MEMBERSHIP rather than by class, so the category denylist does not bind them:
 
 - ``orchestrator/src/orchestrator/sentinel_alarm_wrappers.py::discharge_sentinel_wrappers``,
-  called by ``recovery_emission.py::resolve_recovery_veto_streak_escalation``
-  and ``zero_progress_requeue.py::resolve_zero_progress_requeue_alert``,
-  resolves an L2 of ANY category whose every member is an already-resolved
+  called by ``recovery_emission.py::resolve_recovery_veto_streak_escalation``,
+  ``zero_progress_requeue.py::resolve_zero_progress_requeue_alert`` and
+  ``progress_age.py::ProgressAgeDetector``, resolves an L2 of ANY category whose every member is an already-resolved
   alarm of the resolving detector's own class;
 - ``orchestrator/src/orchestrator/offline_lane_escalations.py::release_lane_record``
   resolves an L2 whose only member is the lane's own released record.
@@ -59,7 +58,7 @@ Task 4541 adds ``PROMOTE_SENTINEL_BOUND_ROLES``, keyed on the agent_role of
 the records being PROMOTED rather than on the caller's identity, so unlike
 the tables above it binds header-less callers too. Tasks 6861 and 5880 bind
 the offline lane's records and the zero-progress requeue alarm by the same
-rule.
+rule, and task 3171 the progress-age alarm.
 
 Task 8422 adds ``POLICY_TABLE`` (PRD ``plans/decision-stream-prd.md`` §5.1):
 the ONE enumeration of escalation policy classes. Each :class:`PolicyRow`
@@ -71,6 +70,12 @@ given queue is a per-queue :class:`ClassSwitch` held outside this module.
 Two more identified callers read it: ``EXECUTOR_IDENTITY`` (levels {0,1,2},
 every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
 (full levels, denied only by :func:`coordinator_denied`).
+
+Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
+auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
+directly or through an L2's cascade, enforced by
+``escalation/src/escalation/policy_gate.py::residue_close_refusal`` from ``resolve_issue`` and,
+for the executor's claim, ``claim_policy_class``.
 """
 
 from __future__ import annotations
@@ -86,6 +91,7 @@ from escalation.action_effects import ACTION_EFFECTS
 from escalation.categories import EscalationCategory, require_registered_category
 from escalation.models import Escalation
 from escalation.store_identity import QueueKind
+from escalation.triage_ack import TRIAGE_ACK_STALENESS
 
 # Must equal orchestrator.harness._WATCHER_ESCALATION_HEADERS['X-Escalation-Identity'].
 # Duplicated (not imported) to preserve the escalation -> orchestrator layer
@@ -109,6 +115,28 @@ ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
 
+# The identified automated seats. The policies below that refuse them are
+# denylists and fail open, so a new rotation identity must join this set.
+AUTOMATED_SEATS: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+
+# Identities refused when they assert ruled_by_human=True: no automated seat is
+# a human (plans/instruments-honesty-prd.md decision 9).
+RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+# No automated seat can run `/cancel-with-children <parent> --late`, the only disposition
+# of a residue record's children (plans/cancel-with-children-prd.md §4.11, D8).
+RESIDUE_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+
+def residue_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:
+    """The pending cancel-children residue records among *records* that *identity* may not archive.
+
+    The caller passes the resolve or claim target plus its readable cascade members; order is kept.
+    """
+    if identity not in RESIDUE_CLOSE_FORBIDDEN:
+        return ()
+    return tuple(record for record in records if record.status == 'pending' and record.cancel_children)
+
 # Identities permitted to mint a new L2 via promote_to_l2. Header-less
 # (absent identity) callers are unaffected — this only gates identified
 # callers not in this set. The coordinator is a member because PRD §3
@@ -125,8 +153,9 @@ PROMOTE_ALLOWED: frozenset[str] = frozenset({
 # on that task, so the alarm about a hold becomes part of the hold
 # (esc-5469-11).
 # Must equal orchestrator.recovery_emission.RECOVERY_VETO_STREAK_ROLE,
-# orchestrator.offline_lane_escalations.LANE_ESCALATION_ROLE and
-# orchestrator.zero_progress_requeue.ZERO_PROGRESS_REQUEUE_ROLE; the full WHY is
+# orchestrator.offline_lane_escalations.LANE_ESCALATION_ROLE,
+# orchestrator.zero_progress_requeue.ZERO_PROGRESS_REQUEUE_ROLE and
+# orchestrator.progress_age.PROGRESS_AGE_ROLE; the full WHY is
 # at orchestrator/src/orchestrator/recovery_emission.py::
 # RECOVERY_VETO_STREAK_SENTINEL_PREFIX. Duplicated (not imported) to preserve
 # the escalation -> orchestrator layer direction; each member is pinned in
@@ -135,6 +164,7 @@ PROMOTE_SENTINEL_BOUND_ROLES: frozenset[str] = frozenset({
     'orchestrator-recovery-veto-streak',
     'orchestrator-offline-lane',
     'orchestrator-zero-progress-requeue',
+    'orchestrator-progress-age',
 })
 
 
@@ -162,10 +192,11 @@ L2_AUTO_CLOSE_ACTION: str = 'close_only'
 # resolution text said the curator work was "deliberately NOT executed"). Like
 # 'milestone_check_failed' it is ALSO covered today by L2_AUTO_CLOSE_DENY_ROLES
 # (it files under agent_role='orchestrator-deterministic'), and is listed here
-# for that same defense-in-depth reason.
+# for that same defense-in-depth reason. 'review_due' is the runner-filed human
+# gate of a trigger chain, held for the same reason.
 #
 # Every member is spelled through the registry, so a misspelling fails at
-# import instead of silently ending the denial. The four RUNNER-FILED members
+# import instead of silently ending the denial. The five RUNNER-FILED members
 # are additionally held in lockstep with their named constants in
 # ``orchestrator.deterministic_runner`` by the function-local orchestrator
 # imports in ``tests/test_authority.py``, per the layer-direction rule in this
@@ -178,6 +209,8 @@ L2_AUTO_CLOSE_DENY_CATEGORIES: frozenset[str] = frozenset({
     # The stall escalation of a re-arming predicate (PRD completion-driven-triggers C1).
     EscalationCategory.MILESTONE_CHECK_STALLED,
     EscalationCategory.CURATOR_ADJUDICATION_MISSING,
+    # The human gate of a trigger chain (PRD completion-driven-triggers C4).
+    EscalationCategory.REVIEW_DUE,
 })
 
 # Agent roles that are NEVER auto-closable regardless of category/evidence —
@@ -201,10 +234,9 @@ HOST_FILER_ROLES: frozenset[str] = frozenset({
 # Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
 EXECUTOR_DENY_ROLES: frozenset[str] = L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES
 
-# How long an executor claim stays fresh. The code home of the triage-ack
-# freshness window that skills/escalation-watcher-auto/SKILL.md "Triage-ack
-# freshness contract" states in prose.
-CLAIM_TTL = timedelta(hours=6)
+# How long an executor claim stays fresh: it expires with the triage-ack
+# freshness window (plans/decision-stream-prd.md §3 decision 4).
+CLAIM_TTL = TRIAGE_ACK_STALENESS
 
 
 # ---------------------------------------------------------------------------
@@ -226,16 +258,15 @@ class ClassSwitch(StrEnum):
 class PolicyAction(StrEnum):
     """Every act a policy row may authorise.
 
-    ``close_only``, ``resume`` and ``abandon`` are ``resolve_issue`` actions;
-    the rest are task-side or infra acts the executor performs before it
-    resolves. ``park`` and ``restart`` are absent on purpose: no class is ever
-    granted them. ``update_task_amendment`` is the shadow codec's existing
+    ``close_only`` and ``resume`` are ``resolve_issue`` actions; the rest are
+    task-side or infra acts the executor performs before it resolves.
+    ``park``, ``restart`` and ``abandon`` are absent on purpose: no class is
+    ever granted them. ``update_task_amendment`` is the shadow codec's existing
     spelling of "amend the task record", reused rather than re-coined.
     """
 
     CLOSE_ONLY = 'close_only'
     RESUME = 'resume'
-    ABANDON = 'abandon'
     DONE_FLIP = 'done_flip'
     UPDATE_TASK_AMENDMENT = 'update_task_amendment'
     ADD_DEPENDENCY = 'add_dependency'
@@ -244,6 +275,21 @@ class PolicyAction(StrEnum):
     B3_APPLY = 'b3_apply'
     REPLAY_DEAD_LETTERS = 'replay_dead_letters'
     REPROBE_QUARANTINE = 'reprobe_quarantine'
+
+
+# The acts the ratified skeleton counts as reversible
+# (docs/escalation-standing-policy.md '## Reversible actions').
+REVERSIBLE_POLICY_ACTIONS: frozenset[PolicyAction] = frozenset({
+    PolicyAction.CLOSE_ONLY,
+    PolicyAction.RESUME,
+    PolicyAction.ADD_DEPENDENCY,
+    PolicyAction.UPDATE_TASK_AMENDMENT,
+    PolicyAction.FILE_TASK,
+})
+
+# Not reversible, but stampable under a named waiver (Leo, 2026-11-04;
+# plans/decision-stream-prd.md §3 decision 7).
+REVERSIBILITY_WAIVED_ACTIONS: frozenset[PolicyAction] = frozenset({PolicyAction.DONE_FLIP})
 
 
 _RESOLVE_ACTIONS: frozenset[str] = frozenset(action for action, _, _ in ACTION_EFFECTS)
@@ -317,8 +363,8 @@ class PolicyRow:
 
     @property
     def reversible(self) -> bool:
-        """False only for a done flip (waived, Leo 2026-11-04; PRD §3 decision 7)."""
-        return PolicyAction.DONE_FLIP not in self.actions
+        """True iff every act the row allows is reversible; a waived act does not make a row reversible."""
+        return self.actions <= REVERSIBLE_POLICY_ACTIONS
 
     @property
     def audit_full_until(self) -> int:
@@ -410,15 +456,6 @@ _MOVED_ROWS: tuple[PolicyRow, ...] = (
         _actions(_A.UPDATE_TASK_AMENDMENT, _A.CLOSE_ONLY),
         (_any_of(_TASK_CITE), _any_of(r'status\s*[=:]\s*pending'), _any_of(r'\bappend')),
     ),
-    # Item 11, class 1a's TRUE arm.
-    PolicyRow(
-        'completion_claim_true', _categories(_C.UNVERIFIED_COMPLETION_CLAIM),
-        _actions(_A.ABANDON),
-        (
-            _any_of(r'status\s*[=:]\s*done'), _any_of(*_ANCESTOR),
-            _any_of(r'no dependents'), _any_of(r'rev-list\s+--count'),
-        ),
-    ),
     # The three task-2630 carve-out classes; L2_AUTO_CLOSE_ALLOWLIST below
     # orders them for the auto-watcher.
     #
@@ -461,22 +498,28 @@ _MOVED_ROWS: tuple[PolicyRow, ...] = (
     # load-bearing part is the preposition+token STRUCTURE, which the casual
     # phrasing this anchor exists to reject never produces.
     #
-    # This class shares its INTENT with harness._revalidate_open_l2 — a subject
-    # that has gone terminal or moved on moots the escalation — but is NOT a
-    # mirror of it, in three ways (verified against harness.py
-    # _revalidate_open_l2 at main 6ee3eaec25):
+    # This class shares its INTENT with the harness moot sweep
+    # (orchestrator/src/orchestrator/escalation_moot.py::judge, applied by
+    # orchestrator/src/orchestrator/escalation_moot_sweep.py::MootSweep) — a
+    # subject that has gone terminal or moved on moots the escalation — but is
+    # NOT a mirror of it, in three ways (task 3587):
     #   - Independent mechanism, no shared code: the harness sweep closes
-    #     IN-PROCESS via self._escalation_queue.resolve(...) under the
-    #     'harness-escalation-revalidation-sweep' role. It never issues an HTTP
-    #     resolve_issue, so it never reaches l2_auto_close_class at all.
-    #   - Strictly wider on CATEGORY: since task 2724 landed, the harness sweep
-    #     is ALLOWLIST-gated on config.escalation_revalidation_allowlist
-    #     (default {task_failure, stranded_blocked}); this class is
-    #     category-AGNOSTIC modulo L2_AUTO_CLOSE_DENY_CATEGORIES.
-    #   - Strictly wider on EVIDENCE: the harness closes only on a live batch
-    #     get_statuses read showing the subject 'done'/'cancelled'; this class
-    #     also accepts a cited re-scoped / re-dispatched citation, which the
-    #     harness never checks.
+    #     IN-PROCESS via queue.resolve(...) under the
+    #     'harness-escalation-revalidation-sweep' role, at L1 and L2. It never
+    #     issues an HTTP resolve_issue, so it never reaches
+    #     l2_auto_close_class at all.
+    #   - Strictly wider on CATEGORY: the harness sweep is ALLOWLIST-gated on
+    #     config.escalation_revalidation_allowlist (default {task_failure,
+    #     stranded_blocked, milestone_gate}) plus harness-filed landing-keyed
+    #     infra_issue records and successor-owned or human-ruled info
+    #     records, and closes a cluster L2 only when every pending
+    #     member is moot on its own task; this class is category-AGNOSTIC
+    #     modulo L2_AUTO_CLOSE_DENY_CATEGORIES.
+    #   - Strictly wider on EVIDENCE: the harness closes only on a live
+    #     get_statuses read showing the subject done or cancelled, or on a
+    #     merge marker for a branch no workflow is still finishing; this
+    #     class also accepts a cited re-scoped / re-dispatched citation, which
+    #     the harness never checks.
     # It is therefore the WIDEST auto-close door in the carve-out — weigh any
     # further loosening of it against that.
     #

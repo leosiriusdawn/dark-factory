@@ -35,6 +35,25 @@ from graphiti_core.cross_encoder.client import CrossEncoderClient
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.llm_client import LLMClient
 
+# Suite-wide git isolation (task 3355, incident esc-3072-3).  The verify lane
+# runs `cd fused-memory && uv run pytest tests/`, which makes rootdir the
+# SUBPROJECT — the repo-root conftest.py is never loaded, so each test-root
+# conftest wires the defence itself.  APPEND the repo root, never insert(0, ...):
+# at sys.path[0] it would make the subproject directories resolve as namespace
+# packages pointing at the project folder instead of src/<pkg>/, beating the
+# inserts below.
+if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
+    sys.path.append(str(REPO_ROOT))
+
+from df_pytest_cost_class import arm_cost_class_enforcement
+from df_pytest_isolation import (
+    arm_leaked_drain_process_guard,
+    arm_test_root_isolation,
+    arm_usage_gate_sweep_confinement,
+    reject_unsafe_basetemp,
+)
+from df_verify_cache_plugin import arm_verify_cache_plugin
+
 # Make this file's directory importable by test modules so
 # `from _fm_helpers import ...` resolves regardless of whether pytest
 # is invoked from the subproject root or the workspace root.
@@ -53,27 +72,16 @@ _shared_src = os.path.join(
 if _shared_src not in sys.path:
     sys.path.insert(0, _shared_src)
 
-# Make the sibling 'escalation' workspace package importable without installing it.
-# curator_escalator.py uses a try/except guard (HAS_ESCALATION) — adding the src
-# path here (before test files are collected) ensures the guard resolves to True so
-# tests that exercise the escalation-routing branch can actually run.
+# Likewise insert this worktree's escalation/src at the front of sys.path so
+# that `import escalation` loads the local code rather than whatever editable
+# install the uv workspace has pinned to another tree (mirrors the shared/src
+# insertion above).
 _escalation_src = os.path.join(
     os.path.dirname(os.path.dirname(_tests_dir)),  # workspace root
     'escalation', 'src',
 )
 if _escalation_src not in sys.path:
     sys.path.insert(0, _escalation_src)
-
-# Suite-wide git isolation (task 3355, incident esc-3072-3).  The verify lane
-# runs `cd fused-memory && uv run pytest tests/`, which makes rootdir the
-# SUBPROJECT — the repo-root conftest.py is never loaded, so each test-root
-# conftest wires the defence itself.  APPEND the repo root, never insert(0, ...):
-# at sys.path[0] it would make the subproject directories resolve as namespace
-# packages pointing at the project folder instead of src/<pkg>/, beating the
-# inserts above.
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.append(str(REPO_ROOT))
 
 from _fm_helpers import (  # noqa: E402
     complete_paged_read,
@@ -83,14 +91,8 @@ from _fm_helpers import (  # noqa: E402
     resolve_xdist_worker_id,
 )
 from _graphiti_fake import FakeGraphitiClient  # noqa: E402
-from df_pytest_isolation import (  # noqa: E402
-    _df_claude_binary_unset,  # noqa: F401  — the binding IS the wiring  # debt: task 6997
-    _df_deploy_clocks_unwritten,  # noqa: F401  — the binding IS the wiring
-    _df_git_ceiling_at_basetemp,  # noqa: F401  — the binding IS the wiring
-    _df_git_env_hermetic,  # noqa: F401  — the binding IS the wiring
-    arm_leaked_drain_process_guard,
-    arm_usage_gate_sweep_confinement,
-    reject_unsafe_basetemp,
+from shared.pytest_fake_clock import (  # noqa: E402  # debt: ticket tkt_0RX7VH710F56TR7A4GHW9M6WNK
+    fake_clock as fake_clock,
 )
 
 from fused_memory.backends.graphiti_client import GraphitiBackend  # noqa: E402
@@ -108,7 +110,7 @@ from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV  # noqa: E402
 
 
 def pytest_configure(config):
-    """Session-start hooks: basetemp safety, the drain-leak guard, UsageGate sweep confinement, async-httpx leak tracking.
+    """Session-start hooks: basetemp safety, the suite-wide defences, UsageGate sweep confinement, async-httpx leak tracking.
 
     ``track_async_httpx_clients()`` runs HERE — at session start, before
     collection — rather than lazily from a fixture, so clients constructed at
@@ -119,14 +121,36 @@ def pytest_configure(config):
     httpx-reaping fixtures, are imported function-locally because a
     module-level import after this file's ``sys.path`` setup would need a new
     ``E402`` suppression, which ``scripts/inline_suppressions.py`` refuses.
+
+    ``_aim_falkordb_at_scratch`` ends the session with a usage error (exit 4)
+    when it is aimed at the production FalkorDB, or, under the offline lane,
+    when the scratch FalkorDB is unreachable (task 7792).
     """
     reject_unsafe_basetemp(config)
+    arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients
     from shared import usage_gate
 
     arm_usage_gate_sweep_confinement(config, usage_gate)
     track_async_httpx_clients()
+    _aim_falkordb_at_scratch()
+
+
+def _aim_falkordb_at_scratch() -> None:
+    """Importing ``_fm_falkor_live`` resolves the scratch endpoint, so the import is where production is refused."""
+    from fused_memory.config.falkordb_endpoints import ProductionFalkorDBTarget
+
+    try:
+        from _fm_falkor_live import ScratchFalkorDBUnreachable, prepare_scratch_falkordb_session
+    except ProductionFalkorDBTarget as error:
+        raise pytest.UsageError(str(error)) from None
+    try:
+        prepare_scratch_falkordb_session(os.environ)
+    except ScratchFalkorDBUnreachable as error:
+        raise pytest.UsageError(str(error)) from None
 
 
 @pytest.fixture(scope='session')
@@ -284,9 +308,16 @@ def _isolate_fm_config(monkeypatch, tmp_path):
     since mutating ``os.environ`` while iterating it raises.  The YAML's own
     interpolation surface, which pydantic never sees, is covered by the
     path-leaf pin above: ``setenv`` overwrites an inherited value.
+    ``OVERLAY_ENV_VAR`` is a fourth env surface the model-field-derived scrub
+    cannot see, and operators export it during the embedder soak, so it is
+    deleted by name, and imported function-locally for the reason
+    ``pytest_configure``'s docstring gives.
     """
+    from fused_memory.config.overlay import OVERLAY_ENV_VAR
+
     for inherited in [name for name in os.environ if _reads_as_a_config_override(name)]:
         monkeypatch.delenv(inherited, raising=False)
+    monkeypatch.delenv(OVERLAY_ENV_VAR, raising=False)
 
     for name, layout in _FM_CONFIG_PATH_INTERPOLATIONS.items():
         monkeypatch.setenv(name, str(tmp_path / layout))
@@ -519,7 +550,7 @@ def _reap_leaked_async_httpx_clients_sync():
     if _leaked_async_httpx_clients():
         try:
             asyncio.run(reap_leaked_async_httpx_clients())
-        except Exception as exc:  # noqa: BLE001 — a backstop must not fail the test
+        except Exception as exc:  # a backstop must not fail the test
             warnings.warn(
                 f'async-httpx drain fallback failed: {exc!r}. The sync arm '
                 f'closes clients from a throwaway asyncio.run loop, so an '
@@ -594,13 +625,18 @@ def make_backend():
     make_backend_over_fake_graphiti.
 
     ``driver=`` replaces the default MagicMock driver; make_graph_driver builds one.
+    ``graph_access=`` injects the provider every raw Cypher call resolves its
+    graph through; ``_graph_access_fake.FakeGraphAccess`` is the test one.
     For a real driver and spec'd sub-clients, use make_wired_backend.
     """
-    def _factory(config, *, registered_graph_ids=(), driver=None) -> GraphitiBackend:
+    def _factory(
+        config, *, registered_graph_ids=(), driver=None, graph_access=None,
+    ) -> GraphitiBackend:
         backend = GraphitiBackend.with_driver(
             config,
             MagicMock() if driver is None else driver,
             registered_graph_ids=registered_graph_ids,
+            graph_access=graph_access,
         )
         backend.client = MagicMock()
         return backend
@@ -609,25 +645,74 @@ def make_backend():
 
 
 @pytest.fixture
+def build_memory_service(make_backend):
+    """Factory fixture: the one way a test builds a real ``MemoryService``.
+
+    Returns ``_factory(config, *, graphiti=None, mem0=None, write_journal=None,
+    known_projects=None, taskmaster=None, planned_registry=None, **optional)``.
+    Defaults: ``graphiti`` is ``make_backend(config)``; ``mem0`` is the lazy
+    config-built ``Mem0Backend``; ``write_journal`` is an
+    ``AsyncMock(spec=WriteJournal)``; ``known_projects`` is ``{}``;
+    ``taskmaster`` and ``planned_registry`` are unwired.  ``**optional``
+    forwards ``recon_journal``, ``recon_ledger``, ``mem0_retry_policy`` and
+    ``queue_clock``.  It never calls ``initialize()``.  A test that asserts
+    journaling passes a real ``WriteJournal`` over ``tmp_path``, as
+    ``tests/test_journaling_integration.py``'s ``write_journal`` fixture does.
+    The service's backends are private: the factory records the two it
+    injected, so ``_injected_backends.injected_backends(service)`` returns them.
+    """
+    from _injected_backends import InjectedBackends, record_injected
+
+    from fused_memory.backends.mem0_client import Mem0Backend
+    from fused_memory.services.memory_service import MemoryService
+    from fused_memory.services.write_journal import WriteJournal
+
+    def _factory(
+        config,
+        *,
+        graphiti=None,
+        mem0=None,
+        write_journal=None,
+        known_projects=None,
+        taskmaster=None,
+        planned_registry=None,
+        **optional,
+    ) -> MemoryService:
+        backends = InjectedBackends(
+            graphiti=make_backend(config) if graphiti is None else graphiti,
+            mem0=Mem0Backend(config) if mem0 is None else mem0,
+        )
+        service = MemoryService(
+            config,
+            write_journal=AsyncMock(spec=WriteJournal) if write_journal is None else write_journal,
+            known_projects={} if known_projects is None else known_projects,
+            graphiti=backends.graphiti,
+            mem0=backends.mem0,
+            taskmaster=taskmaster,
+            planned_registry=planned_registry,
+            **optional,
+        )
+        record_injected(service, backends)
+        return service
+
+    return _factory
+
+
+@pytest.fixture
 def make_graph_driver():
     """Factory fixture: returns a callable(graphs) -> a real _MultiTenantFalkorDriver over *graphs*.
 
-    The driver runs over a FalkorDB double whose ``select_graph(name)`` answers
-    ``graphs[name]``; names are the canonical group ids the backend selects.  Pass
-    it as ``make_backend(config, driver=...)`` instead of assigning
-    ``backend._driver._get_graph``.
+    The driver runs over ``fake_falkordb(graphs)``, which answers
+    ``select_graph(name)`` and ``list_graphs()`` from *graphs*; names are the
+    canonical group ids the backend selects.  Pass the driver as
+    ``make_backend(config, driver=...)``.
     """
+    from _graph_access_fake import fake_falkordb
+
     from fused_memory.backends.graphiti_client import _MultiTenantFalkorDriver
 
     def _factory(graphs: Mapping[str, Any]) -> _MultiTenantFalkorDriver:
-        def _select(name: str) -> Any:
-            if name not in graphs:
-                raise KeyError(f'no graph wired for {name!r}; wired: {sorted(graphs)}')
-            return graphs[name]
-
-        falkor = MagicMock()
-        falkor.select_graph.side_effect = _select
-        return _MultiTenantFalkorDriver(falkor_db=falkor)
+        return _MultiTenantFalkorDriver(falkor_db=fake_falkordb(graphs))
 
     return _factory
 
@@ -691,8 +776,8 @@ def make_backend_over_fake_graphiti():
     ) -> GraphitiBackend:
         backend = GraphitiBackend(config, registered_graph_ids=registered_graph_ids)
         backend.client = fake  # type: ignore[assignment]
-        backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]
-        backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]
+        backend._client_for = MagicMock(return_value=fake)  # type: ignore[method-assign]  # debt: task 12925
+        backend._driver_for = MagicMock(return_value=None)  # type: ignore[method-assign]  # debt: task 12925
         install_identity_mocks(backend)  # type: ignore[arg-type]
         return backend
 
@@ -804,12 +889,43 @@ def make_fake_maintenance_service():
     """Factory fixture: returns a callable(mock_cfg, mock_service) -> async context manager."""
     def _factory(mock_cfg, mock_service):
         @asynccontextmanager
-        async def fake(config_path):
+        async def fake(config_path=None, *, config=None, open_as=None, recon_ledger=None):
             yield mock_cfg, mock_service
 
         return fake
 
     return _factory
+
+
+@pytest.fixture
+def stub_maintenance_backends(monkeypatch):
+    """Replace the backend classes maintenance_stores builds with MagicMock classes.
+
+    For a test that replaces the MemoryService class on its home module and
+    hands the factory a stub config the real backends could not be built
+    from. Returns the (GraphitiBackend, Mem0Backend) class doubles.
+    """
+    graphiti_cls, mem0_cls = MagicMock(name='GraphitiBackend'), MagicMock(name='Mem0Backend')
+    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', graphiti_cls)
+    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', mem0_cls)
+    return graphiti_cls, mem0_cls
+
+
+@pytest.fixture
+def make_fake_maintenance_stores():
+    """Factory fixture: callable(mock_cfg, mock_service, *, graphiti=None, mem0=None,
+    write_journal=None) -> a ``FakeMaintenanceStores`` stand-in for ``maintenance_stores``.
+
+    The sibling of make_fake_maintenance_service, and the one stand-in for the
+    store factory (``_maintenance_stores_over.fake_maintenance_stores``). It
+    yields one ``MaintenanceStores`` whatever it is entered with, exposed as
+    ``.stores``; ``.opened_as`` records each entry's ``open_as`` and
+    ``.closes`` counts the exits. Unnamed handles default to MagicMock
+    backends and an ``AsyncMock(spec=WriteJournal)``.
+    """
+    from _maintenance_stores_over import fake_maintenance_stores
+
+    return fake_maintenance_stores
 
 
 @pytest.fixture
@@ -942,7 +1058,7 @@ def _integration_collection_lease(request):
         yield
         return
 
-    from _fm_helpers import load_script_module  # noqa: PLC0415
+    from _fm_helpers import load_script_module
 
     reaper = load_script_module(
         Path(__file__).parent.parent / 'scripts' / 'cleanup_test_collections.py',

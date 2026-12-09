@@ -12,6 +12,8 @@ import orchestrator_projects
 import pytest
 from orchestrator_projects import ProjectTarget, UnitScan, resolve_targets, scan_units
 
+pytestmark = [pytest.mark.whole_tree_guard]
+
 CONFIG_NAME = 'dark-factory-orchestrator.yaml'
 
 

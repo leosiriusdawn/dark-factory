@@ -12,15 +12,17 @@ mid-cycle cannot leak a phantom-busy entry.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from fused_memory.models.reconciliation import StageReport
-from fused_memory.reconciliation.active_runs import ActiveRunRegistry
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry, CycleProgress
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation._cycle_progress_fixtures import FakeClock
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
 
 RUN_ID = "run-abc"
@@ -110,6 +112,128 @@ def test_snapshot_returns_json_serializable_independent_copies():
 
 
 # ---------------------------------------------------------------------------
+# Progress stamps (task 3767): every entry carries the instant it last
+# advanced and the run whose stage CLI is executing, which the cycle-progress
+# alarm ages. snapshot() keeps its 4-key /health shape.
+# ---------------------------------------------------------------------------
+
+
+def test_track_entry_stamps_progress_at_entry():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    entered_at = clock()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        clock.advance(5)
+        assert reg.progress_snapshot() == (
+            CycleProgress(
+                project_id=PROJECT_ID,
+                run_id=RUN_ID,
+                started_at=STARTED_AT,
+                stage=None,
+                stage_run_id=RUN_ID,
+                progressed_at=entered_at,
+            ),
+        )
+
+
+def test_handle_stage_moves_progress_and_keeps_health_shape():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT) as active:
+        moved_to = clock.advance(30)
+        active.stage("memory_consolidator")
+        (progress,) = reg.progress_snapshot()
+        assert progress.stage == "memory_consolidator"
+        assert progress.progressed_at == moved_to
+        assert reg.snapshot() == [{
+            "project_id": PROJECT_ID,
+            "run_id": RUN_ID,
+            "stage": "memory_consolidator",
+            "started_at": STARTED_AT,
+        }]
+
+
+def test_enter_stage_sets_stage_stage_run_id_and_progress():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        moved_to = clock.advance(90)
+        reg.enter_stage(RUN_ID, "task_knowledge_sync", stage_run_id="child-run")
+        (progress,) = reg.progress_snapshot()
+        assert progress.stage == "task_knowledge_sync"
+        assert progress.stage_run_id == "child-run"
+        assert progress.progressed_at == moved_to
+
+
+def test_enter_stage_on_untracked_run_is_a_noop():
+    clock = FakeClock()
+    reg = ActiveRunRegistry(clock=clock)
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        before = reg.progress_snapshot()
+        clock.advance(10)
+        reg.enter_stage("not-tracked", "integrity_check", stage_run_id="x")
+        assert reg.progress_snapshot() == before
+    reg.enter_stage(RUN_ID, "integrity_check", stage_run_id="x")
+    assert reg.progress_snapshot() == ()
+
+
+def test_cycle_progress_is_frozen_and_cleared_on_exit():
+    reg = ActiveRunRegistry(clock=FakeClock())
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        (progress,) = reg.progress_snapshot()
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            progress.__setattr__("stage", "MUTATED")
+    assert reg.progress_snapshot() == ()
+    with pytest.raises(ValueError), reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        raise ValueError("boom")
+    assert reg.progress_snapshot() == ()
+
+
+# ---------------------------------------------------------------------------
+# project_of (task 4868): the submit_task boundary names a filing's origin
+# project from the in-flight run its _causation_id carries. A remediation-pass
+# stage is handed its own run id, so the lookup matches stage_run_id too.
+# ---------------------------------------------------------------------------
+
+
+def test_project_of_tracked_run_is_its_project():
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        assert reg.project_of(RUN_ID) == PROJECT_ID
+
+
+def test_project_of_executing_stage_run_id_is_its_cycles_project():
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        reg.enter_stage(RUN_ID, "task_knowledge_sync", stage_run_id="child-run")
+        assert reg.project_of("child-run") == PROJECT_ID
+
+
+def test_project_of_id_no_cycle_carries_is_none():
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        assert reg.project_of("not-tracked") is None
+
+
+def test_project_of_is_none_once_the_cycle_exits():
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        pass
+    assert reg.project_of(RUN_ID) is None
+
+
+def test_registry_clock_is_injected_or_tz_aware_utc_by_default():
+    clock = FakeClock()
+    assert ActiveRunRegistry(clock=clock).clock is clock
+    reg = ActiveRunRegistry()
+    with reg.track(RUN_ID, PROJECT_ID, STARTED_AT):
+        (progress,) = reg.progress_snapshot()
+    assert progress.progressed_at.tzinfo is not None
+    assert progress.progressed_at.utcoffset() == timedelta(0)
+    assert reg.clock().utcoffset() == timedelta(0)
+
+
+# ---------------------------------------------------------------------------
 # Integration: the REAL ReconciliationHarness must open the registry while
 # run_full_cycle runs and clear it on every exit path.
 #
@@ -175,6 +299,30 @@ async def test_run_full_cycle_populates_registry_per_stage_and_clears_on_return(
         ]
         # Cleared once the cycle returns — no phantom-busy entry lingers.
         assert harness.recon_busy_snapshot() == []
+
+
+@pytest.mark.asyncio
+async def test_project_of_run_resolves_each_stages_run_id_while_the_cycle_runs(
+    tmp_path, monkeypatch
+):
+    """Each stage's agent sends the run_id it was handed as its _causation_id;
+    project_of_run maps that id to the cycle's project while the cycle runs,
+    and to None once it returns."""
+    async with _open_cycle_harness(tmp_path) as harness:
+        projects: list[str | None] = []
+
+        async def capture(
+            self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+        ):
+            projects.append(harness.project_of_run(run_id))
+            return _empty_report(self.stage_id)
+
+        stub_stage_runs(monkeypatch, capture)
+
+        run = await harness.run_full_cycle("test-project", "test-trigger")
+
+        assert projects == ["test-project"] * 3
+        assert harness.project_of_run(run.id) is None
 
 
 @pytest.mark.asyncio

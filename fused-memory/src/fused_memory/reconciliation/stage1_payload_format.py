@@ -9,17 +9,24 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
-from fused_memory.models.reconciliation import ContextItem, ReconciliationEvent, Watermark
+from fused_memory.models.reconciliation import (
+    ContextFetchFailure,
+    ContextItem,
+    ReconciliationEvent,
+    Watermark,
+)
 from fused_memory.reconciliation.child_memory_link import render_parent_link
 from fused_memory.reconciliation.dangling_citation import render_dangling_citation_line
-from fused_memory.reconciliation.task_filter import strip_snapshot_lines
 from fused_memory.utils.clip_disclosure import elide_text
 
 logger = logging.getLogger(__name__)
 
 _RECORD_BODY_CHARS = 2_000  # basis: plans/recon-evidence-caps-measurement-2026-10.md
+
+CONTEXT_FETCH_FAILED_HEADING = 'Context fetch failed'
 
 
 def to_utc(dt: datetime) -> datetime:
@@ -69,7 +76,7 @@ def is_newer_than_watermark(raw_ts: str | None, watermark: datetime) -> bool:
     Comparing these values as STRINGS is wrong: ``str(datetime)`` renders
     with a space separator (``'2026-08-20 12:00:00+00:00'``) while
     ``created_at`` values produced by
-    ``services/memory_service.py::_created_at_to_utc_iso`` use ``T``
+    ``services/store_records.py::created_at_to_utc_iso`` use ``T``
     (``'2026-08-20T01:52:27+00:00'``) — a lexical ``>`` then short-circuits
     at the separator and degenerates to date-granularity (task 4574).
 
@@ -96,52 +103,53 @@ def append_note(body: str, note: str) -> str:
     return f'{body}\n\n{note}' if note else body
 
 
-def format_episodes(episodes: list[dict]) -> tuple[str, int]:
+def format_episodes(episodes: list[dict]) -> str:
     if not episodes:
-        return 'No new episodes.', 0
+        return 'No new episodes.'
     lines = []
-    total_stripped = 0
     for ep in episodes:
-        raw = ep.get('content') or ''
-        cleaned, n = strip_snapshot_lines(raw)
-        total_stripped += n
-        content = elide_text(cleaned, _RECORD_BODY_CHARS, field='content').text
+        content = elide_text(ep.get('content') or '', _RECORD_BODY_CHARS, field='content').text
         lines.append(f'- [{ep.get("uuid", "?")}] {ep.get("created_at", "?")}: {content}')
-    return '\n'.join(lines), total_stripped
+    return '\n'.join(lines)
 
 
-def format_memories(memories: list[dict]) -> tuple[str, int]:
+def format_memories(memories: list[dict]) -> str:
     if not memories:
-        return 'No memories.', 0
+        return 'No memories.'
     lines = []
-    total_stripped = 0
     for m in memories:
-        raw = m.get('memory') or ''
-        cleaned, n = strip_snapshot_lines(raw)
-        total_stripped += n
-        content = elide_text(cleaned, _RECORD_BODY_CHARS, field='content').text
+        content = elide_text(m.get('memory') or '', _RECORD_BODY_CHARS, field='content').text
         meta = m.get('metadata', {}) or {}
         cat = meta.get('category', '?')
         lines.append(f'- [{m.get("id", "?")}]{render_parent_link(meta)} ({cat}): {content}')
-    return '\n'.join(lines), total_stripped
+    return '\n'.join(lines)
 
 
-def format_context_items(items: dict[str, ContextItem]) -> tuple[str, int]:
-    """Format context items grouped by source, stripping count-snapshot lines."""
+def format_context_items(items: dict[str, ContextItem]) -> str:
+    """Format context items grouped by source."""
     if not items:
-        return 'No related context.', 0
+        return 'No related context.'
     by_source: dict[str, list[ContextItem]] = {}
     for item in items.values():
         by_source.setdefault(item.source, []).append(item)
     sections = []
-    total_stripped = 0
     for source, source_items in sorted(by_source.items()):
         sections.append(f'**{source}** ({len(source_items)})')
-        for item in source_items:
-            cleaned, n = strip_snapshot_lines(item.formatted)
-            total_stripped += n
-            sections.append(cleaned)
-    return '\n'.join(sections), total_stripped
+        sections.extend(item.formatted for item in source_items)
+    return '\n'.join(sections)
+
+
+def format_context_fetch_failures(failures: Sequence[ContextFetchFailure]) -> str:
+    """Name each event whose related context is unknown; '' when every fetch succeeded."""
+    if not failures:
+        return ''
+    lines = [f'**{CONTEXT_FETCH_FAILED_HEADING}** ({len(failures)})']
+    lines.extend(f'- [{f.event_type}] {f.event_id}: {f.error}' for f in failures)
+    lines.append(
+        'The related context for these events is UNKNOWN, not absent: do not infer '
+        'from its absence that no duplicate, contradiction or related record exists.'
+    )
+    return '\n'.join(lines)
 
 
 def format_findings(findings: list[dict]) -> str:

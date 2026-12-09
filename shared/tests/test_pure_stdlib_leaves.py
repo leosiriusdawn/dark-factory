@@ -37,7 +37,7 @@ DESIGN.
 
 References:
   - shared/tests/test_verify_admission.py:188 (``python -c`` child pattern)
-  - shared/tests/silent_fallthrough_scan.py (stdlib AST scanner + contract)
+  - tests/repo_guards/silent_fallthrough_scan.py (stdlib AST scanner + contract)
 """
 
 from __future__ import annotations
@@ -52,6 +52,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # Same src-root expression as shared/tests/conftest.py and
 # test_public_api.py:255 — read the LOCAL tree, never an installed copy.
 _SRC = Path(__file__).resolve().parent.parent / 'src'
@@ -60,20 +62,30 @@ _SRC = Path(__file__).resolve().parent.parent / 'src'
 #: See the module docstring: this list is a contract, not a snapshot.
 PURE_STDLIB_LEAVES = (
     'agent_result',
+    'agentic_turns',
     'asyncio_tasks',
+    'backends',
     'branch_names',
+    'cgroup_slice',
+    'cgroup_stats',
+    'claude_executable',
     'cli_boundary',
     'config_dir',
+    'escalation_layout',
     'eval_lane',
     'git_async',
     'governed_exceptions',
+    'host_half',
+    'junit_cases',
     'locking',
     'mcp_envelope',
     'mcp_idempotency',
     'merge_subject',
     'neutral_cwd',
+    'pidfd',
     'plan_deviation',
     'proc_group',
+    'proc_liveness',
     'process_cost',
     'process_identity',
     'project_id',
@@ -92,26 +104,48 @@ PURE_STDLIB_LEAVES = (
     'ratchet',
     'reify_checkout',
     'safe_io',
+    'sandbox',
+    'sandbox.backends',
+    'sandbox.bwrap',
+    'sandbox.landlock',
+    'sandbox.landlock_exec',
     'secret_env',
     'secret_redaction',
     'session_liveness',
+    'spawned_from',
+    'sqlite_durability',
     'streak',
     'task_claimant',
+    'task_created_at',
+    'task_fields',
     'task_metadata_wire',
     'task_statuses',
     'task_store_schema',
     'task_text_fingerprint',
+    'task_timestamp',
     'task_transitions',
     'tasks_db_readonly',
+    'testing_ceiling_anchors',
+    'testing_code_writer_contract',
     'testing_fake_claude',
+    'testing_fake_clock',
     'testing_mcp_stub',
-    'testing_reify_layout',
+    'testing_own_time',
+    'testing_repo_wide_tests',
+    'testing_sandbox',
+    'testing_sockets',
     'testing_streams',
+    'testing_timeout_headroom',
     'testing_timeout_markers',
     'testing_virtual_clock',
     'timestamps',
     'transcript_archive',
+    'transcript_fields',
     'verify_admission',
+    'verify_scope_tag',
+    'watchdog_bounds',
+    'whole_tree_guard_family',
+    'write_queue_statuses',
 )
 
 # Child program: snapshot sys.modules, import argv[1], report the top-level

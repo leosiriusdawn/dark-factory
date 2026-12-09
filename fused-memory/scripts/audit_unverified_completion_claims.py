@@ -21,6 +21,10 @@ retrospective half: it re-runs that same detection vocabulary — IMPORTED, neve
 re-derived — over the historical Graphiti corpus and reports what a gate would
 have caught.
 
+Since task 12460 a claim about a task, such as record 1 above, is no longer
+judged here or by the gate: a write's reply reports the task's live status
+instead.
+
 Safety
 ------
 This script has NO mutation path at all. There is no ``--apply``, no
@@ -39,14 +43,8 @@ each authority names how it is read:
   than client-promised, through
   ``fused_memory/backends/falkor_read_only.py::ReadOnlyGraphReader``. Never
   ``MemoryService`` / ``GraphitiBackend``, whose handles can write.
-* **tasks.db** — ``shared/src/shared/tasks_db_readonly.py::connect_ro``, an
-  explicitly read-only ``file:...?mode=ro`` sqlite URI
-  (:func:`_read_task_statuses_readonly`). NOT ``SqliteTaskBackend``: its read
-  path opens a READ/WRITE connection and applies WAL pragmas plus a schema
-  migration to whatever tasks.db it is pointed at, which for a cross-project
-  claim is another project's live database.
-* **tickets.db** — likewise ``mode=ro`` (:func:`_read_ticket_rows_readonly`).
-  NOT ``TicketStore``: ``TicketStore.initialize()`` mkdirs the parent, runs
+* **tickets.db** — an explicitly read-only ``file:...?mode=ro`` sqlite URI
+  (:func:`_read_ticket_rows_readonly`). NOT ``TicketStore``: ``TicketStore.initialize()`` mkdirs the parent, runs
   ``CREATE TABLE``/``ALTER TABLE``/``CREATE INDEX`` and commits.
 * **git** — the imported ``make_commit_probe``, which shells
   ``git cat-file -e`` (read-only) and never raises.
@@ -85,16 +83,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from shared.project_layout import tasks_db
-from shared.tasks_db_readonly import connect_ro
-
 from fused_memory.backends.falkor_read_only import ReadOnlyGraphReader
+from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.services.completion_claim_gate import (
     UNRESOLVABLE,
     ClaimVerdict,
     CompletionClaim,
     extract_completion_claims,
+    judged_claims,
     verify_claims,
 )
 
@@ -241,11 +238,12 @@ def scan_records(
     known_project_ids: frozenset[str] | set[str],
     categories: frozenset[str] = IN_SCOPE_CATEGORIES,
 ) -> list[ScannedRecord]:
-    """Run the IMPORTED extractor over every in-scope record that makes a claim.
+    """Run the IMPORTED extractor over every in-scope record that makes a judged claim.
 
-    Records outside *categories* are skipped, and records yielding no claims are
-    dropped entirely — this is a report of problems, so a record with nothing to
-    say does not appear.
+    Records outside *categories* are skipped, the extracted claims are filtered
+    by :func:`~fused_memory.services.completion_claim_gate.judged_claims`, and
+    records left with no judged claim are dropped entirely — this is a report
+    of problems, so a record with nothing to say does not appear.
 
     The extractor comes from
     :mod:`fused_memory.services.completion_claim_gate`; this module contributes
@@ -264,11 +262,11 @@ def scan_records(
     for record in records:
         if record.category not in categories:
             continue
-        claims = extract_completion_claims(
+        claims = judged_claims(extract_completion_claims(
             record.text,
             default_project_id=record.project_id or default_project_id,
             known_project_ids=known_project_ids,
-        )
+        ))
         if not claims:
             continue
         scanned.append(ScannedRecord(record=record, claims=tuple(claims)))
@@ -280,7 +278,7 @@ def scan_records(
 
 
 # --------------------------------------------------------------------------- #
-# Adjudication (pure and sync — the three authorities are INJECTED probes)
+# Adjudication (pure and sync — the two authorities are INJECTED probes)
 # --------------------------------------------------------------------------- #
 
 #: Verdict statuses, ordered so a mismatch always sorts ahead of an
@@ -457,7 +455,6 @@ class Finding:
 def adjudicate(
     scanned: Iterable[ScannedRecord],
     *,
-    task_status_probe: Callable[[str, str | None], str | None],
     ticket_probe: Callable[[str], dict[str, Any] | None | Any],
     commit_probe: Callable[[str, str | None], bool | None],
 ) -> list[Finding]:
@@ -465,7 +462,7 @@ def adjudicate(
 
     The verdicts come from the IMPORTED
     :func:`~fused_memory.services.completion_claim_gate.verify_claims`, with the
-    three tri-state probes passed through unchanged — so this sweep and the
+    two tri-state probes passed through unchanged — so this sweep and the
     write-time gate cannot disagree about what a given authority answer means.
 
     Verified claims are DROPPED: this is a report of problems, and listing the
@@ -477,14 +474,13 @@ def adjudicate(
     provides (:623-639) — a reader can see what was claimed, what was checked
     and what was actually there without re-running anything.
 
-    Pure and sync. Probes are injected, so no Taskmaster, no ticket DB and no
-    git are required to exercise this layer.
+    Pure and sync. Probes are injected, so no ticket DB and no git are
+    required to exercise this layer.
     """
     findings: list[Finding] = []
     for item in scanned:
         verdicts: list[ClaimVerdict] = verify_claims(
             list(item.claims),
-            task_status_probe=task_status_probe,
             ticket_probe=ticket_probe,
             commit_probe=commit_probe,
         )
@@ -528,15 +524,17 @@ def adjudicate(
 
 CAVEATS: tuple[str, ...] = (
     'RETROSPECTIVE BIAS, FALSE NEGATIVES: the write-time gate reads each '
-    'authority AT WRITE TIME; this sweep reads it TODAY. A claim written while '
-    'its task was still in-progress VERIFIES today if that task has since gone '
-    'terminal, so the sweep systematically under-counts. A low mismatch count '
-    'is therefore NOT evidence the corpus is clean.',
-    "RETROSPECTIVE BIAS, FALSE POSITIVES: 'cancelled' is in "
-    'shared.task_statuses.TERMINAL, so a claim about work that was later '
-    'CANCELLED reads as verified here even though the work never landed.',
-    'UNVERIFIABLE INDICTS NOBODY: a task deleted since, a garbage-collected '
-    'commit, or an expired ticket all read as unverifiable through no fault of '
+    'authority AT WRITE TIME; this sweep reads it TODAY. A claim naming a '
+    'commit or ticket that did not exist yet when it was written VERIFIES '
+    'today if it has been created since, so the sweep systematically '
+    'under-counts. A low mismatch count is therefore NOT evidence the corpus '
+    'is clean.',
+    'SCOPE, TASK CLAIMS: a claim about a task is not judged (task 12460), so '
+    'no finding names a task; a write reply reports the task\'s live status '
+    'instead.',
+    'UNVERIFIABLE INDICTS NOBODY: a garbage-collected commit, an unregistered '
+    'repository, or an unreadable ticket registry all read as unverifiable '
+    'through no fault of '
     "the writer. 'unverifiable' and 'mismatch' are different facts and are "
     'never summed in this report.',
     'COVERAGE, STORE: this sweep covers GRAPHITI EPISODES only. A '
@@ -622,7 +620,7 @@ def build_report(
     unverifiable because a false positive costs one ``source_description``
     prefix. A batch report has inverted economics: across thousands of
     historical episodes the unverifiable bucket dominates for reasons that
-    indict nobody — tasks purged, commits gc'd, tickets expired — and a report
+    indict nobody — commits gc'd, registries unreadable — and a report
     that lists all of it inline is unread, which is the failure mode that let
     the original incident sit unnoticed. So only mismatches are LISTED by
     default, but BOTH buckets are unconditionally COUNTED and ``truncated_by``
@@ -975,14 +973,13 @@ logger = logging.getLogger('audit_unverified_completion_claims')
 
 @dataclass(frozen=True, slots=True)
 class Probes:
-    """The three authority probes, resolved EAGERLY and passed as one facade.
+    """The two authority probes, resolved EAGERLY and passed as one facade.
 
     Injected exactly as ``audit_found_on_main_provenance`` injects its
     ``GitFacts`` facade, which is what lets ``_run`` be exercised end-to-end
-    with no Taskmaster, no ticket DB and no git.
+    with no ticket DB and no git.
     """
 
-    task_status_probe: Callable[[str, str | None], str | None]
     ticket_probe: Callable[[str], dict[str, Any] | None | Any]
     commit_probe: Callable[[str, str | None], bool | None]
 
@@ -1002,7 +999,7 @@ def _load_config(config_path: str | None = None) -> Any:
     (config/schema.py:2047) — so this script does not invent a second
     config-resolution path that could drift from the server's.
     """
-    from fused_memory.config.schema import FusedMemoryConfig  # noqa: PLC0415
+    from fused_memory.config.schema import FusedMemoryConfig
 
     if config_path:
         os.environ['CONFIG_PATH'] = str(config_path)
@@ -1027,10 +1024,6 @@ def _resolve_uri(args: argparse.Namespace) -> str | None:
         return None
 
 
-#: The tag context every in-tree caller reads under
-#: (``sqlite_task_backend.DEFAULT_TAG``, :127).
-TASKS_DEFAULT_TAG = 'master'
-
 #: sqlite's default SQLITE_MAX_VARIABLE_NUMBER on older builds is 999, so the
 #: batched ``IN`` clauses are chunked well under it rather than assuming the
 #: 32766 of newer ones.
@@ -1042,17 +1035,13 @@ def _readonly_connect(db_path: Path) -> Any:
 
     ``mode=ro`` is enforced by sqlite itself: the connection cannot create the
     file, cannot migrate it, and cannot write a byte. That matters because this
-    sweep answers cross-project claims and therefore opens OTHER projects'
-    live databases while their orchestrators are running — the in-tree helpers
-    (``SqliteTaskBackend``, ``TicketStore``) would each open a read/write
-    connection and apply schema work as a side effect of merely reading.
+    sweep answers cross-project claims and therefore opens the shared live
+    registry while every orchestrator is running — the in-tree
+    ``TicketStore`` would open a read/write connection and apply schema work
+    as a side effect of merely reading.
 
     Raises on a missing/unopenable file; every caller maps that to
     UNVERIFIABLE rather than to an accusation.
-
-    The task store opens through
-    ``shared/src/shared/tasks_db_readonly.py::connect_ro`` instead, whose
-    remedies are worded for a task store, so tickets.db keeps this opener.
     """
     if not db_path.exists():
         raise FileNotFoundError(str(db_path))
@@ -1065,51 +1054,6 @@ def _chunked(values: list[str], size: int = _SQL_CHUNK) -> Iterable[list[str]]:
     """Yield *values* in ``size``-sized chunks (empty input yields nothing)."""
     for start in range(0, len(values), size):
         yield values[start:start + size]
-
-
-def _read_task_statuses_readonly(
-    project_root: str, ids: Iterable[str]
-) -> dict[str, str]:
-    """Return ``{id: status}`` from *project_root*'s tasks.db, READ-ONLY.
-
-    Mirrors the SQL and coercions of
-    ``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_read_status_map``
-    — same table, same ``tag`` filter, same int cast of the ids, same ``NULL``
-    -> ``'unknown'`` rule — but over a ``connect_ro`` connection, which CANNOT
-    write and refuses a wrong file with a named reason. Non-numeric ids are dropped exactly as
-    that helper drops them, and an id with no row is simply absent from the
-    result, which the probe reports as unresolvable.
-
-    Raises on any sqlite failure or ``connect_ro`` refusal; the caller maps
-    that to UNVERIFIABLE for the whole project rather than to a false
-    accusation against its writers.
-    """
-    int_ids: list[str] = []
-    for raw in ids:
-        try:
-            int_ids.append(str(int(str(raw))))
-        except (TypeError, ValueError):
-            continue
-    if not int_ids:
-        return {}
-
-    conn = connect_ro(tasks_db(project_root))
-    conn.row_factory = sqlite3.Row
-    statuses: dict[str, str] = {}
-    try:
-        for chunk in _chunked(int_ids):
-            placeholders = ','.join('?' * len(chunk))
-            rows = conn.execute(
-                f'SELECT id, status FROM tasks WHERE tag = ? AND id IN ({placeholders})',
-                (TASKS_DEFAULT_TAG, *chunk),
-            ).fetchall()
-            for row in rows:
-                statuses[str(row['id'])] = (
-                    row['status'] if row['status'] is not None else 'unknown'
-                )
-    finally:
-        conn.close()
-    return statuses
 
 
 def _read_ticket_rows_readonly(
@@ -1148,7 +1092,7 @@ def _read_ticket_rows_readonly(
 
 
 async def _build_ticket_probe(
-    db_path: Path, refs: Iterable[str]
+    db_path: Path | None, refs: Iterable[str]
 ) -> Callable[[str], dict[str, Any] | None | Any]:
     """Build the ticket probe, probing store AVAILABILITY exactly once.
 
@@ -1171,6 +1115,12 @@ async def _build_ticket_probe(
     registry as a side effect of opening it — a write, in a script whose whole
     premise is that it performs none.
     """
+    if db_path is None:
+        logger.warning(
+            'no ticket db path; every ticket claim is UNVERIFIABLE (never a mismatch)'
+        )
+        return lambda _ref: UNRESOLVABLE
+
     rows: dict[str, dict[str, Any] | None] = {}
     available = False
     try:
@@ -1199,54 +1149,6 @@ async def _build_ticket_probe(
     return probe
 
 
-async def _build_task_status_probe(
-    project_roots: dict[str, str], refs_by_project: dict[str | None, set[str]]
-) -> Callable[[str, str | None], str | None]:
-    """Build the task-status probe from ONE batched read per claimed project.
-
-    Batched rather than one read per claim (which would multiply authority
-    traffic by the claim count for no gain), and scoped to the CLAIMED project
-    rather than the writer's (a sha or task id claimed for dark_factory is not
-    answered by reify's tree). An absent key is the unresolvable signal.
-
-    The read runs over :func:`_read_task_statuses_readonly` rather than
-    ``SqliteTaskBackend.get_statuses``. The backend's read path opens a
-    READ/WRITE connection first (``_get_write_access``: WAL pragmas + schema
-    migration) and is never closed, leaking its aiosqlite worker threads — and
-    a sweep answering cross-project claims points it at OTHER projects' live
-    databases while their orchestrators are running. ``mode=ro`` makes the
-    read-only claim in this module's docstring true of the task authority too,
-    not just of the graph.
-    """
-    resolved: dict[tuple[str | None, str], str] = {}
-    for project, refs in refs_by_project.items():
-        root = project_roots.get(project) if project else None
-        if not root:
-            logger.warning(
-                'project %r is not registered; %d task claim(s) are UNVERIFIABLE',
-                project, len(refs),
-            )
-            continue
-        try:
-            statuses = await asyncio.to_thread(
-                _read_task_statuses_readonly, root, sorted(refs)
-            )
-        except Exception:
-            logger.warning(
-                'read-only status read failed for project %r; %d task claim(s) '
-                'are UNVERIFIABLE', project, len(refs), exc_info=True,
-            )
-            continue
-        for key, value in (statuses or {}).items():
-            if isinstance(value, str):
-                resolved[(project, str(key))] = value
-
-    def probe(ref: str, project_id: str | None) -> str | None:
-        return resolved.get((project_id, ref))
-
-    return probe
-
-
 def _build_commit_probe(
     project_roots: dict[str, str],
 ) -> Callable[[str, str | None], bool | None]:
@@ -1257,7 +1159,7 @@ def _build_commit_probe(
     miss only when all of them answered. Delegating keeps the sweep and the
     write path on one definition of "this commit does not exist".
     """
-    from fused_memory.services.completion_claim_gate import (  # noqa: PLC0415
+    from fused_memory.services.completion_claim_gate import (
         make_registry_commit_probe,
     )
 
@@ -1275,7 +1177,7 @@ def _default_project_roots() -> dict[str, str]:
     claim against the wrong tree.
     """
     try:
-        from fused_memory.models.scope import (  # noqa: PLC0415
+        from fused_memory.models.scope import (
             build_known_projects_map,
         )
 
@@ -1362,30 +1264,24 @@ async def _run(
         categories=categories,
     )
 
-    # ---- resolve the three authorities ONCE, eagerly, batched -------------- #
+    # ---- resolve the two authorities ONCE, eagerly, batched ---------------- #
     if probes is None:
         project_roots = _default_project_roots()
-        refs_by_project: dict[str | None, set[str]] = {}
-        ticket_refs: list[str] = []
-        for item in scanned:
-            for claim in item.claims:
-                if claim.subject == 'task':
-                    refs_by_project.setdefault(claim.project_id, set()).add(claim.ref)
-                elif claim.subject == 'ticket':
-                    ticket_refs.append(claim.ref)
+        ticket_refs = [
+            claim.ref
+            for item in scanned
+            for claim in item.claims
+            if claim.subject == 'ticket'
+        ]
         probes = Probes(
-            task_status_probe=await _build_task_status_probe(
-                project_roots, refs_by_project
-            ),
             ticket_probe=await _build_ticket_probe(
-                Path(_default_ticket_db_path(args.config)), ticket_refs
+                _default_ticket_db_path(args.config), ticket_refs
             ),
             commit_probe=_build_commit_probe(project_roots),
         )
 
     findings = adjudicate(
         scanned,
-        task_status_probe=probes.task_status_probe,
         ticket_probe=probes.ticket_probe,
         commit_probe=probes.commit_probe,
     )
@@ -1518,11 +1414,12 @@ def vars_of(finding: Finding) -> dict[str, Any]:
     }
 
 
-def _default_ticket_db_path(config_path: str | None = None) -> str:
-    """The shared tickets.db path, best effort.
+def _default_ticket_db_path(config_path: str | None = None) -> Path | None:
+    """The shared tickets.db path as the server resolves it, or ``None``.
 
-    Missing is a NORMAL outcome here, not an error: it lands every ticket claim
-    on UNVERIFIABLE via :func:`_build_ticket_probe`.
+    ``None`` means the config could not be loaded, so no path is known; the
+    caller lands every ticket claim on UNVERIFIABLE via
+    :func:`_build_ticket_probe` rather than guessing a path.
 
     *config_path* is threaded EXPLICITLY rather than inherited from the
     ``CONFIG_PATH`` env var :func:`_load_config` sets: that side effect only
@@ -1532,15 +1429,10 @@ def _default_ticket_db_path(config_path: str | None = None) -> str:
     dir.
     """
     try:
-        config = _load_config(config_path)
-        recon = getattr(config, 'reconciliation', None)
-        data_dir = getattr(recon, 'data_dir', None) if recon else None
-        # tickets.db is a sibling of reconciliation.db inside the recon data
-        # dir — the construction at server/main.py:1546.
-        return str(Path(data_dir or './data') / 'tickets.db')
+        return resolve_data_dir(_load_config(config_path)) / 'tickets.db'
     except Exception:
         logger.warning('could not resolve the ticket db path', exc_info=True)
-    return str(Path('./data') / 'tickets.db')
+        return None
 
 
 def main() -> int:
