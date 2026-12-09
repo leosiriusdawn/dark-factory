@@ -214,6 +214,8 @@ class TestParseAuditFindings:
 _REIFY_ROOT = Path(os.environ.get('REIFY_ROOT', '/home/leo/src/reify'))
 _REIFY_AUDIT = _REIFY_ROOT / 'target' / 'release' / 'reify-audit'
 _BASELINE_GEN = _REIFY_ROOT / 'target' / 'release' / 'ptodo-baseline-gen'
+#: Each reify binary the pin runs, with the status-source flag it gained in reify task 8811.
+_REIFY_BINARY_STATUS_FLAGS = ((_REIFY_AUDIT, '--statuses-file'), (_BASELINE_GEN, '--fused-memory-url'))
 #: Own-time budget for one reify binary run over the seeded repo; measured at well under a second.
 _REIFY_BINARY_OWN_TIME_BUDGET_SECS = 60.0
 
@@ -264,9 +266,15 @@ class TestFingerprintMatchesReifyBaselineGen:
 
     @pytest.fixture(autouse=True)
     def _require_reify_binaries(self):
-        for binary in (_REIFY_AUDIT, _BASELINE_GEN):
+        for binary, flag in _REIFY_BINARY_STATUS_FLAGS:
             if not os.access(binary, os.X_OK):
                 pytest.skip(f'{binary} is not an executable reify release binary')
+            usage = run_on_own_time([str(binary), '--help'], budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS)
+            if flag not in usage.stdout + usage.stderr:
+                pytest.skip(
+                    f'{binary} predates reify task 8811: its --help names no {flag}. '
+                    f'Rebuild it with `cargo build --release -p reify-audit` in {_REIFY_ROOT}'
+                )
 
     def test_parsed_fingerprints_equal_baseline_gen_output(self, tmp_path):
         repo = tmp_path / 'repo'
