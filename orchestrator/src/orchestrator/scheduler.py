@@ -54,6 +54,7 @@ from shared.mcp_envelope import (
     tool_text_blocks,
 )
 from shared.mcp_idempotency import maybe_inject_client_op_id
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
 from shared.project_layout import scheduler_state_json
 from shared.psi import PsiSample, read_psi_sample
 from shared.scheduler_state import (
@@ -142,6 +143,7 @@ from orchestrator.lock_table import (
 )
 from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
+from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
@@ -3022,6 +3024,26 @@ class Scheduler:
         await self.set_task_claimant(task_id, claimant_run_id=None, heartbeat_at=None)
         await self.set_task_status(task_id, status)
 
+    async def stamp_rejoin_then_pend(self, task_id: str, stamp: RejoinStamp) -> RejoinWrite:
+        """Write *stamp* into the task's ``merge_rejoin`` record, then clear its claim and pend it.
+
+        At the rejoin bound nothing is written. A stamp that does not reach the
+        store raises :class:`RejoinStampUnwritten` before any status write, so a
+        pended task always carries its stamp (plans/one-merge-request-per-task-prd.md D18).
+        """
+        read = await self.read_task(task_id)
+        if not isinstance(read, TaskFound):
+            raise RejoinStampUnwritten(task_id, f'its row could not be read: {read!r:.300}')
+        record = MergeRejoinRecord.from_metadata(read.task.get('metadata') or {}).rejoined(stamp)
+        if record is None:
+            return RejoinWrite.BOUND_REACHED
+        if not await self.update_task(
+            task_id, {MERGE_REJOIN_METADATA_KEY: record.to_metadata()}, metadata_mode='merge',
+        ):
+            raise RejoinStampUnwritten(task_id, 'update_task failed or was refused')
+        await self.clear_claim_then_set_status(task_id, TaskStatus.PENDING)
+        return RejoinWrite.PENDED
+
     async def mark_done(
         self,
         task_id: str,
@@ -3048,6 +3070,30 @@ class Scheduler:
         await self.set_task_status(
             task_id, 'done', done_provenance=provenance,
         )
+        await self._clear_merge_rejoin(task_id)
+
+    async def _clear_merge_rejoin(self, task_id: str) -> None:
+        """Best-effort: a landing ends the rejoin bound's count, so reset the task's ``merge_rejoin`` record."""
+        cleared = MergeRejoinRecord().to_metadata()
+        try:
+            task = await self.get_task(task_id)
+            stored = ((task or {}).get('metadata') or {}).get(MERGE_REJOIN_METADATA_KEY, cleared)
+            if stored == cleared:
+                return
+            written = await self.update_task(
+                task_id, {MERGE_REJOIN_METADATA_KEY: cleared}, metadata_mode='merge',
+            )
+        except Exception:
+            logger.warning(
+                'Task %s is done, but clearing its %s record raised',
+                task_id, MERGE_REJOIN_METADATA_KEY, exc_info=True,
+            )
+            return
+        if not written:
+            logger.warning(
+                'Task %s is done, but clearing its %s record did not reach the store',
+                task_id, MERGE_REJOIN_METADATA_KEY,
+            )
 
     async def get_status(self, task_id: str) -> str | None:
         """Return the current status of ``task_id``, or ``None`` on failure.
