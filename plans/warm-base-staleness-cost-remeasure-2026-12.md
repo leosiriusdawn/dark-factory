@@ -280,3 +280,76 @@ Hand check (git, by hand): task lint `_lane-38`, head 2d8c623d3a, started
 first-parent commits past the basecommit. The stale diff touches 7 crates
 (closure 33), the own diff touches `reify-solver-elastic` (closure 27), and
 stale-only is 6. All three equal `step3.csv` (4, 6, 27).
+
+## Does promote by need hold, and what N
+
+Promote by need is already implemented. Task 6696's ruling 2 is
+`orchestrator/src/orchestrator/warm_base_promote.py::decide_promote`, with
+`git.warm_base_promote_max_landings_behind` (default 50; reify does not set
+it) and `git.warm_base_promote_on_change_paths` (Cargo.lock, toolchain and
+cargo config: promote at once).
+
+**Inputs** (measured over the 4.696-day window unless marked):
+
+| input | value | rule |
+|---|---|---|
+| L | 37.3 landings/day | 175 first-parent commits on reify main in the window |
+| S | task 16.0, spec 11.3, probe 5.3 seeds/day | distinct seeds reaching a verify (driftcheck 0.9, left out) |
+| P, stall | 332 s (5 min 32 s) | gen.660 birth to `.basecommit` stamp. The journal shows only "warm-base promote: 02e4efa3b4… due (behind, landings_behind=150, build_inputs_changed=False); refresh succeeded" at 17:34:57Z (read). The 6696 samples were 8 min 08 s and 9 min 25 s (read). Promote CPU is not measurable: the refresh runs in the orchestrator's cgroup. |
+| s, point | task +2.3, spec +18.0, probe −22.0 CPU-s per seed per commit | step-3 scope-CPU slopes, test + lint legs; s·S = 123 CPU-s/day per commit |
+| s, 95% upper | task 25.0, spec 43.0, probe 10.9 | bootstrap upper ends; s·S = 942 |
+
+**Exchange assumption.** One second of merge-lane stall costs k CPU-s: the
+merge-side verify capacity left idle while the promote is awaited inline.
+k = 8 is the default here (C's assumed cores per build), and the range shown
+is 1–32.
+
+**Model:** C(N) = s·S·N/2 + P·k·L/N, so N* = sqrt(2·P·k·L / (s·S)).
+
+| k | N*, upper s (conservative) | N*, point s | C_upper(N*) | C_upper(50) | stall at N* |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 5.1 | 14.2 | 1.3 CPU-h/day | 6.6 | 40 min/day |
+| 8 | **14.5** | 40.1 | 3.8 | 7.1 | 14 min/day |
+| 32 | 29.0 | 80.3 | 7.6 | 8.7 | 7 min/day |
+
+The slower 6696 promotes (488 s and 565 s) give N* of 17.6 and 18.9 at
+k = 8. Plug-back check: sqrt(2 × 332 × 8 × 37.27 / 942) = sqrt(210.2) =
+14.5.
+
+**The step is outside this model.** Step 2 shows the dominant staleness
+cost is a step at behind ≥ 1: about +395 CPU-s per lint leg, and a test-leg
+build of 1,503 s against 246 s. No N above 0 avoids it. From a base at tip,
+27 or more crates are dirty after a mean of 2.0 landings (p50 1, max 9;
+measured over the 175 landings). Only N = 0 avoids it, and then only for
+probe lanes: task and spec lanes rebuild their own closure (p50 27 crates)
+anyway. N = 0 means 37 promotes a day, or 3.4 h/day of merge-lane stall at
+332 s each. Against that it saves at most the probe step on 5.3 seeds/day:
+about 0.6 CPU-h/day of lint, plus an unmeasured test step. That is not worth
+it at any k ≥ 1.
+
+**Verdict.**
+
+- Promote by need holds. The linear slope is not distinguishable from 0 in
+  four of six classes, and the step cannot be bought down at any N > 0.
+- The conservative N is about 15 (k = 8). The upper-bound model says N = 50
+  costs at most 3.3 CPU-h/day more than N = 15 (0.4% of 32 cores). The
+  point estimate puts N* at 40 at k = 8 and at 50 for k ≈ 12. So keeping
+  **N = 50** is supported for k ≥ 12 at the point estimate, and costs at
+  most 3.3 CPU-h/day if the true slope is at its 95% upper end.
+- Below k ≈ 1 or above k ≈ 95, the upper-bound N* leaves the 5–50 band. N
+  is otherwise set by evidence reach (the largest behind observed is 171)
+  and by the at-once dependency trigger, not by build cost.
+- This holds on present evidence only. The behind-0 baseline is one seed,
+  and the test-leg step is unmeasured in CPU.
+
+**The rule never ran in the window (inferred from code and ledger).**
+`orchestrator/src/orchestrator/git_ops.py::GitOps::promote_warm_base_if_due`
+offers a build only from the persistent `_merge-verify` lane. The window has
+no `_merge-verify` verify row, so no landing was offered. That is why the
+base is still gen.660:
+
+- it is 175 commits behind, well past N = 50;
+- Cargo.lock has differed from it since 12-05 12:10Z, which should have
+  promoted it at once.
+
+So for now N is moot. Whether the policy runs at all decides freshness.
