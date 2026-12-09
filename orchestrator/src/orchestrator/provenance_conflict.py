@@ -42,6 +42,7 @@ __all__ = [
     'PROVENANCE_CONFLICT_AGENT_ROLE',
     'PROVENANCE_CONFLICT_CATEGORY',
     'ProvenanceConflictSink',
+    'evidence_proven_stale',
     'stale_evidence_fingerprint',
 ]
 
@@ -110,6 +111,17 @@ def _parse_reopen_at(value: object) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def evidence_proven_stale(exc: StaleEvidenceRejection) -> bool:
+    """True when *exc*'s own dates show its evidence commit predates ``reopen_at``.
+
+    That is the gate's date-comparison verdict; its fail-closed verdict (the
+    evidence date was unresolvable, reaching us as ``'None'``) proves nothing.
+    """
+    evidence_at = _parse_reopen_at(exc.evidence_committed_at)
+    reopen_at = _parse_reopen_at(exc.reopen_at)
+    return evidence_at is not None and reopen_at is not None and evidence_at < reopen_at
 
 
 def _reopen_at_matches(caller_value: object, memo_value: str) -> bool:
