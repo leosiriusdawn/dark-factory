@@ -84,3 +84,93 @@ cb24012c60 for the 6696 study (measured, `graph_C.py`).
    `verify.sh lint` scope, started 0.02 s before the ledger start and ended
    29.96 s after the ledger end (rule: −5..+300 s, ≤ 300 s). "Consumed 8min
    46.606s CPU time" = 526.606 s, the script's value.
+
+## Is the forced rebuild gone?
+
+This section decides how the staleness result below may be read. Per run,
+"units" are `fingerprint.units_written_since_seed − unattributed_writes.units`.
+The fingerprint scan runs at finalize. `unattributed_writes` covers units
+written after the seed and before this run's first cargo step, so for a
+lane's second leg it already holds the first leg's writes. The difference is
+therefore a per-run count for either leg, with no cumulative correction
+(reify `docs/notes/verify-instrumentation-ledger.md`, "The block"). Task
+lanes run test then lint. `_spec`, `_mainprobe` and `_driftcheck` lanes run
+lint then test.
+
+**(a) Units per leg** (measured; first record per (seed, action), build
+finished; p50 [bootstrap 95% CI]). "Wide" = own-diff closure 0 or 20+, so
+the verify spans the workspace. "Leaf" = own closure 1–19, a scoped verify.
+gen.642 = seeds exited 11-14 to 11-17 13:04:51Z.
+
+| class, action | gen.642 | gen.660 |
+|---|---|---|
+| task test, wide | n=75, 678 [676, 686] | n=57, 725 [708, 733] |
+| task lint, wide | n=81, 664 [662, 703] | n=60, 736 [713, 744] |
+| task test, leaf | n=11, 38 [30, 61] | n=13, 25 [19, 85] |
+| task lint, leaf | n=11, 85 [72, 94] | n=13, 84 [81, 87] |
+| spec lint | n=25, 733 [733, 753] | n=48, 783 [781, 872] |
+| spec test | n=20, 1,133 [770, 1,134] | n=26, 1,196 [1,172, 1,219] |
+| mainprobe lint, behind ≥ 1 | — | n=24, 783 [776, 872] |
+| mainprobe test, behind ≥ 1 | — | n=8, 1,173 [820, 1,214] |
+| **mainprobe lint, behind 0** | — | **n=1, 57** |
+| **mainprobe test, behind 0** | — | **n=1, 54** |
+
+The ~700-per-leg figure did not fall; it rose by about 50, in line with the
+graph growing from 39 to 44 crates. The plan-time probe (task lint 714 vs
+663, test 708 vs 677, spec lint 782 vs 733, any build state) agrees. But one
+seed, `_mainprobe-122d2386`, built the basecommit itself (behind 0, own
+change empty). It wrote 57 units in lint and 54 in test, with build walls of
+97 s and 246 s. The next probes, at behind 1 and 2, wrote 763 lint units.
+The first commit past the base (1ff45cb74f) changes `reify-core/src/kernel.rs`,
+and `reify-core`'s reverse closure is 33 of 44 crates. The stale closure is
+33–35 crates in every first record from behind 1 onwards; only the two
+behind-0 records have 0 (measured, `stale.py`).
+
+**(b) Lane mtimes.** No lane qualifies at the snapshot. Every task lane was
+reseeded between 2026-12-09 09:44Z and 10:31Z, and none had verified since
+(measured from the `.seed-stamp.json` files against the ledger). The
+plan-time observation stands as read: in `_lane-16`, seeded 12-09 01:13Z
+and verified 03:15Z, `grammar.js` and `scanner.c` still read 2020-01-01
+after the verify.
+
+**(c) `ensure` and logs** (measured). The `ensure` preflight wall is p50
+0.50 s for lint and 0.58 s for test (max 4.3 s) on gen.660, against 0.47 s and
+0.55 s on gen.642. `ensure` was always cheap; its cost landed downstream. The
+window has 68 local attempt logs, 26 lint and 21 test among them:
+
+- none prints "forcing rebuild", "Re-forcing" or "force was already
+  applied";
+- 76 local and laptop logs print "FRESH — every built archive matches";
+- 19 of 26 lint logs and 2 of 21 test logs still contain
+  `Compiling tree-sitter-reify`.
+
+`tree-sitter-reify` depends only on `workspace-feature-union` and
+`reify-exec-lookup`, and it is outside the closure of a reify-core change.
+Its source and those two crates are unchanged from 02e4efa3b4 to main except
+one test file. So these lines come from a rebuild that is not source
+staleness. Hypothesis: they are the ~55 units the behind-0 seed wrote.
+
+**(d) Base.** `target.gen.660` holds 10 debug and 4 release
+`tree-sitter-reify-*` dirs. 11 of them are build-script *compile* dirs. The
+other 3 (2 debug, 1 release) are run dirs, and each one's
+`out/tree_sitter_inputs.stamp` holds the basecommit's grammar.js
+(`cfb2a9d6…`) and scanner.c (`fad058ab…`) hashes. So no run dir is stale;
+listing and `sha256sum` only. The script's `check` mode removes its
+run-window epoch file, so it was not run.
+
+**Verdict.**
+
+- Trigger A (`ensure` re-forcing after a seed) is gone.
+- Trigger B (the infra test touching the lane's `grammar.js`) is gone. Task
+  10144 moved those cases onto fixture crates (read from its diff), and the
+  behind-0 merge-role test leg wrote 54 units.
+- What remains of the ~700 per leg is **not a floor from another source. It
+  is the staleness itself.** Nearly every landing touches `reify-core` or a
+  crate near it, so one commit of staleness already dirties 33 of 44 crates.
+  Staleness cost is therefore a **step at behind ≥ 1, not a slope per
+  commit**. A flat slope below shows that the step saturates. It does not
+  show that staleness costs nothing.
+- A residual of about 55 units per leg, cause unknown, is present even at
+  behind 0. It includes the `tree-sitter-reify` build script in lint. It was
+  not investigated, per the brief.
+- Caveat: the behind-0 contrast rests on one seed.
