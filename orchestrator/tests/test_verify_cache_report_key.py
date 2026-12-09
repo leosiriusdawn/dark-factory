@@ -13,14 +13,6 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import git_env_with_ceiling
 from _verify_cache_source_fixtures import MemoryTree, dedent_source
-from orchestrator.verify_cache.report_key import (
-    Access,
-    AccessKind,
-    KeyObservation,
-    ObservedCode,
-    WidestKey,
-    reporting_key,
-)
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache import tree_objects
@@ -31,6 +23,14 @@ from orchestrator.verify_cache.definition_graph import (
     build_graph,
 )
 from orchestrator.verify_cache.graph_parts import PartStore
+from orchestrator.verify_cache.report_key import (
+    Access,
+    AccessKind,
+    KeyObservation,
+    ObservedCode,
+    WidestKey,
+    reporting_key,
+)
 from orchestrator.verify_cache.tree_objects import DirectoryEntry, Gitlink, TreeReadError
 
 pytestmark = pytest.mark.medium

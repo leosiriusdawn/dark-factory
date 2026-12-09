@@ -286,6 +286,7 @@ class TestDirectoryEntries:
         (linked / 'pkg' / 'd.txt').write_text('d\n')
         beside = _tree_with_gitlinks(linked, {'vendor/lib': _C1})
 
+        assert before is not None
         assert (await tree_objects.directory_entries(linked, deeper, ['pkg']))['pkg'] == before
         assert (await tree_objects.directory_entries(linked, beside, ['pkg']))['pkg'] == (
             *before[:1], DirectoryEntry('d.txt', EntryType.FILE), *before[1:],
