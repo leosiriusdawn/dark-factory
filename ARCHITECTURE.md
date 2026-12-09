@@ -246,8 +246,8 @@ default `.worktrees`), alongside ephemeral merge/probe/sweep worktrees
 (pre-created, reused worktrees) exist in code (`warm_lane_pool.py`) but
 default off and are not enabled for this project.
 
-An OS-level write sandbox for the implementer, debugger and simple_task
-agents is **enabled per project** (`SandboxConfig`,
+An OS-level write sandbox for the implementer, debugger, simple_task,
+architect, reviewer_comprehensive and judge agents is **enabled per project** (`SandboxConfig`,
 `agents/sandbox_dispatch.py`). The shipped default stays off; a project
 enables it with a `sandbox:` block (this fleet's convention is to pin
 `backend: landlock`), and one that declares none inherits `enabled: false`
@@ -818,20 +818,21 @@ most for reasoning about safety:
   `done`/`blocked`/etc. indirectly, through the workflow's own choke points
   (`_mark_blocked`, `_finalise_merged_done`, `DeterministicRunner`) — no
   other agent can unilaterally declare a task's fate.
-- **`sandboxed=True`** is set on `implementer`, `debugger` and
-  `simple_task`. For those roles it is an OS-enforced write boundary in
+- **`sandboxed=True`** is set on `implementer`, `debugger`, `simple_task`,
+  `architect`, `reviewer_comprehensive` and `judge` (the last three since
+  task 3262). For those roles it is an OS-enforced write boundary in
   every project that enables the sandbox (Landlock; census:
   `docs/sandbox-fleet-status.md`), not just a scope declaration. §9 lists
   what it does not cover.
 
 | Role | Stage | Purpose | Model / effort / budget / turns |
 |---|---|---|---|
-| `architect` | PLAN | Explores the codebase, verifies premises, builds the TDD plan | opus / xhigh / $15 / 180 |
+| `architect` | PLAN | Explores the codebase, verifies premises, builds the TDD plan; sandboxed | opus / xhigh / $15 / 180 |
 | `implementer` | EXECUTE | RED test → GREEN implementation → commit, per plan step; sandboxed | sonnet / xhigh / $10 / 80 (routed to opus above ~12 steps or ~3 modules) |
 | `debugger` | VERIFY failure loop | Fixes test/lint/typecheck failures with minimal changes; sandboxed | sonnet / xhigh / $5 / 50 |
-| `reviewer_comprehensive` | REVIEW | Sole reviewer: test quality, reuse, architecture, performance, robustness; read-only | opus / xhigh / $12 / 90 (config resolves `reviewer_comprehensive` → the `reviewer` config key) |
+| `reviewer_comprehensive` | REVIEW | Sole reviewer: test quality, reuse, architecture, performance, robustness; read-only; sandboxed | opus / xhigh / $12 / 90 (config resolves `reviewer_comprehensive` → the `reviewer` config key) |
 | `resettled_adjudicator` (defined in `agents/resettled_adjudicator.py`, outside `ROLES`) | REVIEW amendment rounds while `suppress_resettled_review_suggestions` is on (shipped default true); `workflow.py::TaskWorkflow._adjudicate_resettled` | Classification only, no tools: per current-round review suggestion, whether it re-flags one a prior round resolved; fails safe to emitting it | sonnet / high / $2 / 30 / 1200s (no `defaults.yaml` models/effort/budgets/max_turns row: its `AgentRole` literals, copied from the reviewer builder, plus workflow's role-default effort; timeout from `timeouts.resettled_adjudicator`) |
-| `judge` | Post-EXECUTE-iteration, evals only (never in production) | Read-only completion verdict on the diff vs. the plan | sonnet / medium / $0.50 / 15 |
+| `judge` | Post-EXECUTE-iteration, evals only (never in production) | Read-only completion verdict on the diff vs. the plan; sandboxed | sonnet / medium / $0.50 / 15 |
 | `merger` | Merge-conflict resolution | Conservative conflict resolution with a drop-aware protocol | opus / xhigh / $5 / 50 |
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
 | `deep_reviewer` | ReviewCheckpoint (every ~40 merges) | Cross-task integration review; can file its own tasks/escalations | opus / xhigh / $15 / 100 |
@@ -1203,12 +1204,13 @@ capture (crashes, startup, stack traces).
 Being direct about what's built but not (yet) turned on, so you don't assume
 a defense is active when it isn't:
 
-- **The OS sandbox confines writes only, and only for three roles.**
-  `implementer`, `debugger` and `simple_task` run under Landlock in
+- **The OS sandbox confines writes only, and only for six roles.**
+  `implementer`, `debugger`, `simple_task`, `architect`,
+  `reviewer_comprehensive` and `judge` run under Landlock in
   projects that enable it (the census lists which; a project without a
   `sandbox:` block runs them unconfined), with the whole worktree as their
-  write scope. Reads and network are unscoped, and `merger`, `steward` and
-  `architect` Bash are not confined
+  write scope. Reads and network are unscoped, and `merger` and `steward`
+  are not confined
   (`plans/os-sandbox-worktree-containment-prd.md` §"Out of scope
   (explicit)"). A landlock backend that fails its probe refuses
   sandboxed-role dispatches rather than running them unconfined;

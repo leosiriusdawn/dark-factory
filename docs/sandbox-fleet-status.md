@@ -10,7 +10,8 @@ rather than restating it. Decisions (D1–D13) are those of
 **Enabled on every running factory target that declares a `sandbox:` block**,
 for the sandboxed roles: those with `sandboxed=True` in
 `orchestrator/src/orchestrator/agents/roles.py`, which today are implementer,
-debugger and simple_task (D3). A running target with no block (Census lists
+debugger, simple_task (D3), architect, reviewer_comprehensive and judge (task
+3262). A running target with no block (Census lists
 any) inherits the shipped `enabled: false` (see Standing exceptions) and
 runs those roles unconfined.
 Dispatch goes through
@@ -60,7 +61,9 @@ resolve through the same shared function and refuse with
   additionally gets the main checkout's `.git` plus its declared docs paths,
   so the hook-gated direct-main docs commit works without a steward fallback
   (PRD §Docs-only main grant).
-- merger, steward and architect Bash are not confined.
+- merger and steward are not confined.
+- architect, reviewer and judge Bash is confined since task 3262, so a raw
+  `sqlite3` write to `.taskmaster/tasks/tasks.db` from them fails read-only.
 
 ## Tool caches
 
@@ -95,7 +98,12 @@ resolve through the same shared function and refuse with
 - **Project-owned.** A var that also relocates config, installed tools, data
   or a build's identity is never set by the harness. A project that needs one
   sets it in `role_env_overrides`, and in `verify_env` as well when build
-  identity couples:
+  identity couples. Its `role_env_overrides` entry must name every sandboxed
+  role (the `sandboxed=True` set in `roles.py`), since a role it misses writes
+  the home-dir cache and fails read-only. Task 3262 grew that set; its
+  follow-ups are know_live:613 (`GRADLE_USER_HOME` for architect, reviewer and
+  judge) and stream_touch:776 (`CARGO_HOME` for reviewer_comprehensive and
+  judge):
   - `CARGO_HOME`: reify keeps the agent and verify values in lockstep, because
     cargo's fingerprint embeds the registry source path. A harness default
     would dirty every registry dep in a `target/` shared with verify.

@@ -102,8 +102,10 @@ User-observable:
 3. **Role scope: implementer + debugger + SIMPLE_TASK.** SIMPLE_TASK is an
    implementer with a smaller pipeline (`roles.py:1412`, same
    Edit/Write/Bash surface + per-step commit contract) — inclusion is
-   `sandboxed=True` on the role. MERGER/STEWARD/architect-Bash: out of scope
-   (§Out of scope).
+   `sandboxed=True` on the role. MERGER/STEWARD: out of scope
+   (§Out of scope). Task 3262 extends the role scope to the read-mostly
+   architect, reviewer_comprehensive and judge, whose Bash was otherwise
+   unconfined under bypassPermissions (it closes their raw `tasks.db` write).
 4. **Fail posture: fail-closed.** `enabled` + `role.sandboxed` + resolved
    backend unavailable → **refuse the invocation** and escalate (mirror
    `RemediationSandboxUnavailable`). `backend: none` remains an explicit
@@ -411,8 +413,9 @@ table being machine-pinned by α4's matrix. No waivers needed.
 
 ## Out of scope (explicit)
 
-- **MERGER / STEWARD / architect-Bash sandboxing** — merger's rebase `.git`
-  surface needs its own trace; steward has full authority by design.
+- **MERGER / STEWARD sandboxing** — merger's rebase `.git` surface needs its
+  own trace; steward has full authority by design. (Architect-Bash left this
+  list when task 3262 sandboxed architect, reviewer_comprehensive and judge.)
 - **Module/plan-granular tightening** — δ1 books the analysis; not designed
   here.
 - **Read containment / secret scoping** — whole FS stays readable (incl.
