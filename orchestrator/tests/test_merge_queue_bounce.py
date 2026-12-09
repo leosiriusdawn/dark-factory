@@ -71,6 +71,7 @@ from orchestrator.merge_lane.worker import (
     MergeOutcome,
     MergeRequest,
 )
+from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
 from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker
 from orchestrator.workflow import evaluate_merge_thrash
 
@@ -744,6 +745,34 @@ class TestBounceBookkeeping:
             'bounce count must be 0 after escalation: record_bounce() increments, '
             'then clear() resets so a later resubmission starts fresh'
         )
+
+    async def test_a_wedged_rebase_escalates_instead_of_raising(
+        self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+    ) -> None:
+        """A bounce rebase whose abort left the worktree mid-rebase takes the
+        escalation path, naming the wedge, and never breaks the acquire loop."""
+        req = _make_req('591', '591', config, git_repo)
+        buffers = _lane_buffers(req)
+        tracker = _make_tracker(
+            git_ops, lane_buffers=buffers, frozen_tip='deadbeefcafe5697',
+        )
+        tracker.graph = _conflicting(req)
+        tracker.signature = ((req.request_id,), 'abc123')
+        git_ops.rebase_onto_main = AsyncMock(  # type: ignore[method-assign]
+            side_effect=WedgedWorktreeError(AbortOutcome(
+                verb='rebase', worktree=req.worktree, rc=128, stdout='',
+                stderr='fatal: injected', wedged=True,
+            )),
+        )
+
+        await tracker.bounce_conflicting_suffix_items()
+
+        assert req.result.done(), 'expected the escalation to resolve the future'
+        outcome = req.result.result()
+        assert outcome.status == 'blocked'
+        assert str(req.worktree) in outcome.reason
+        assert 'mid-rebase' in outcome.reason
+        assert tracker.bounce_registry.count('591') == 0
 
     async def test_get_main_sha_failure_leaves_items_untouched(
         self,
