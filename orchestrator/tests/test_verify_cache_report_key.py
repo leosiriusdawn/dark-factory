@@ -400,3 +400,111 @@ class TestMemoryTreeParity:
 
         assert memory_key == git_key
 
+
+
+_WIDEST_TEST = 'tests/test_widest.py'
+_SVC = dedent_source(
+    '''
+    from app.helper import H
+
+
+    class O:
+        x = H
+
+
+    def run(name):
+        return getattr(O, name, 1)
+    '''
+)
+_WIDEST_FILES: dict[str, bytes] = {
+    _WIDEST_TEST: dedent_source(
+        '''
+        from app.svc import run
+
+
+        def test_widest():
+            assert run('x')
+        '''
+    ),
+    'app/__init__.py': b'',
+    'app/svc.py': _SVC,
+    'app/helper.py': b'H = 1\n',
+    'app/other.py': b'O2 = 1\n\n\ndef work():\n    return 1\n',
+}
+
+
+def _widest_tree() -> MemoryTree:
+    return MemoryTree(_WIDEST_FILES)
+
+
+def _widest_observation(*, place: bool = True) -> KeyObservation:
+    executed = {ObservedCode(_WIDEST_TEST, 'test_widest')}
+    if place:
+        executed.add(ObservedCode('app/svc.py', 'run'))
+    return KeyObservation(
+        test_file=_WIDEST_TEST,
+        executed=frozenset(executed),
+        loads_started=frozenset({_WIDEST_TEST, 'app/__init__.py', 'app/svc.py'}),
+        worker_loaded=frozenset({'app/__init__.py', 'app/svc.py', 'app/other.py'}),
+    )
+
+
+_OTHER_SURFACE_EDIT = {'app/other.py': _WIDEST_FILES['app/other.py'] + b'NEW = 2\n'}
+_OTHER_BODY_EDIT = {'app/other.py': b'O2 = 1\n\n\ndef work():\n    return 2\n'}
+_HELPER_SURFACE_EDIT = {'app/helper.py': b'H = 1\nH2 = 2\n'}
+
+
+class TestWidest:
+    def test_off_the_widest_key_all_three_forms_are_equal(self, tmp_path):
+        observation = _widest_observation(place=False)
+
+        keys = {widest: _key(_widest_tree(), observation, tmp_path, widest) for widest in (None, *WidestKey)}
+
+        assert len(set(keys.values())) == 1
+
+    def test_the_worker_key_moves_for_a_loaded_files_surface_and_holds_for_its_bodies(self, tmp_path):
+        observation = _widest_observation()
+        base = _key(_widest_tree(), observation, tmp_path, WidestKey.WORKER)
+
+        assert _key(_widest_tree().edited(_OTHER_SURFACE_EDIT), observation, tmp_path, WidestKey.WORKER) != base
+        assert _key(_widest_tree().edited(_OTHER_BODY_EDIT), observation, tmp_path, WidestKey.WORKER) == base
+
+    def test_the_imports_key_moves_for_a_reached_files_surface_and_holds_for_an_unreached_one(self, tmp_path):
+        observation = _widest_observation()
+        base = _key(_widest_tree(), observation, tmp_path, WidestKey.IMPORTS)
+
+        assert _key(_widest_tree().edited(_HELPER_SURFACE_EDIT), observation, tmp_path, WidestKey.IMPORTS) != base
+        assert _key(_widest_tree().edited(_OTHER_SURFACE_EDIT), observation, tmp_path, WidestKey.IMPORTS) == base
+
+    @pytest.mark.parametrize('edit', [_HELPER_SURFACE_EDIT, _OTHER_SURFACE_EDIT], ids=['helper', 'other'])
+    def test_the_narrow_key_holds_for_either_surface_edit(self, tmp_path, edit):
+        observation = _widest_observation()
+
+        assert _key(_widest_tree().edited(edit), observation, tmp_path) == _key(_widest_tree(), observation, tmp_path)
+
+    def test_a_worker_loaded_file_the_tree_no_longer_has_moves_the_worker_key(self, tmp_path):
+        observation = _widest_observation()
+        removed = _widest_tree().edited({'app/other.py': None})
+
+        assert _key(removed, observation, tmp_path, WidestKey.WORKER) != _key(
+            _widest_tree(), observation, tmp_path, WidestKey.WORKER,
+        )
+
+    def test_the_contracts_string_spelling_is_accepted(self, tmp_path):
+        observation = _widest_observation()
+        graph = _graph(_widest_tree().tree, _widest_tree(), tmp_path)
+
+        assert reporting_key(observation, graph, _widest_tree(), 'worker') == reporting_key(
+            observation, graph, _widest_tree(), WidestKey.WORKER,
+        )
+
+    def test_a_test_whose_place_is_removed_leaves_the_widest_key(self, tmp_path):
+        observation = _widest_observation()
+        literal = _widest_tree().edited({'app/svc.py': _SVC.replace(b'getattr(O, name, 1)', b"getattr(O, 'x', 1)")})
+        with_place = _key(_widest_tree(), observation, tmp_path, WidestKey.WORKER)
+
+        without_place = _key(literal, observation, tmp_path, WidestKey.WORKER)
+
+        assert without_place != with_place
+        assert without_place == _key(literal, observation, tmp_path)
+        assert with_place != _key(_widest_tree(), observation, tmp_path)
