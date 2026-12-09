@@ -279,6 +279,8 @@ class PlannedRun:
     selected by the base rule. **Invariant: every key is a scoped target**,
     pinned by tests for the reason above. It is provenance, so
     ``verify_evidence.plan_hash`` ignores it like ``reason``.
+    ``widened_to_full_suite`` is the one way to unscope a run, and it clears
+    both ``scoped_targets`` and ``kept_by``.
     """
 
     module_prefix: str
@@ -298,6 +300,10 @@ class PlannedRun:
             'scoped_targets': list(self.scoped_targets),
             'kept_by': [[target, str(reason)] for target, reason in self.kept_by],
         }
+
+    def widened_to_full_suite(self, reason: str) -> PlannedRun:
+        """This run unscoped to its full suite, so it names and keeps no targets."""
+        return replace(self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=())
 
 
 @dataclass(frozen=True)
