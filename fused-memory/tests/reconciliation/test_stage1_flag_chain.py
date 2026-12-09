@@ -142,6 +142,45 @@ async def test_chain_publishes_a_zero_stat_for_each_task_state_and_systemic_filt
 
 
 @pytest.mark.asyncio
+async def test_chain_publishes_a_zero_stat_for_each_count_snapshot_authorship_and_task_text_filter():
+    unrelated = _flag('100', 'missing_deliverable')
+
+    outcome = await _run(
+        [unrelated],
+        _context(_taskmaster_returning({'id': '100', 'title': 'real task 100', 'status': 'pending'})),
+    )
+
+    assert [f['task_id'] for f in outcome.kept_flags] == ['100']
+    for stat_key in (
+        'stale_count_snapshot_corrections_dropped',
+        'style_only_authorship_flags_dropped',
+        'accounted_cluster_growth_flags_dropped',
+        'already_recorded_caveat_flags_dropped',
+    ):
+        assert outcome.stats[stat_key] == 0, stat_key
+
+
+@pytest.mark.asyncio
+async def test_chain_publishes_stale_count_snapshot_drop_count():
+    stale_snapshot = {
+        'task_id': '7',
+        'flag_type': 'stale_count_snapshot',
+        'description': (
+            'Task count snapshot reads 634 done / 607 total '
+            'but should be 635 done / 608 total'
+        ),
+    }
+    unrelated = _flag('100', 'missing_deliverable')
+
+    outcome = await _run(
+        [stale_snapshot, unrelated], _context(_taskmaster_returning(PRESENT_TASK)),
+    )
+
+    assert [f['flag_type'] for f in outcome.kept_flags] == ['missing_deliverable']
+    assert outcome.stats['stale_count_snapshot_corrections_dropped'] == 1
+
+
+@pytest.mark.asyncio
 async def test_resolving_drops_are_acknowledged_and_dedup_suppressions_are_not():
     resolved = _flag('3438', 'task_absent')
     suppressed = _flag('200', 'missing_deliverable')
