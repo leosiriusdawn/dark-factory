@@ -959,6 +959,11 @@ class TestModelOverridesShapeAuthority:
         with pytest.raises(ValueError, match='triage'):
             validate_model_overrides({'triage': 'haiku'})
 
+    def test_retired_module_tagger_pin_still_validates(self):
+        """Old pins are re-carried by metadata amendments
+        (plans/module-tagger-retirement-prd.md decision 5)."""
+        assert validate_model_overrides({'module_tagger': 'haiku'}) is None
+
     def test_non_string_value_raises(self):
         with pytest.raises(ValueError):
             validate_model_overrides({'implementer': 123})
@@ -2068,12 +2073,12 @@ class TestParseMetadataFailurePolicy:
     def test_files_tagged_at_metadata_key_is_blessed(self):
         """The module tagger's tagged-at sentinel must not census-warn (task 2561).
 
-        files_tagged_at is a new *_at timestamp sentinel (alongside
-        gate_escalated_at / before_done_ran_at / combined_at) written by
-        Harness._tag_task_modules on every tagging pass, including
-        empty-prediction and omitted-task writes. Unblessed, every real
-        tagger write would emit a code=unknown_key census line. RED until
-        'files_tagged_at' is added to _BLESSED_METADATA_KEYS.
+        files_tagged_at is a *_at timestamp sentinel (alongside
+        gate_escalated_at / before_done_ran_at / combined_at). Its writer,
+        the module tagger, was deleted by task 4523, so the key stays
+        blessed for historical records only: hundreds of existing task
+        records carry it, and unblessed, every read of one would emit a
+        code=unknown_key census line.
         """
         _, warnings = parse_metadata(
             {'files_tagged_at': '2026-07-16T00:00:00+00:00'}, direction='read'
@@ -3092,43 +3097,34 @@ class TestRegistryKeyOwnershipGuard:
         )
 
 
-class TestFilesTaggedEmptyBlessed:
-    """Task 3122: the module tagger's affirmative "no local file" verdict.
+class TestFilesTaggedEmptyUnblessed:
+    """``files_tagged_empty`` is no longer a blessed metadata key.
 
-    Written unconditionally as a bool on every tagged task by
-    ``Harness._tag_task_modules``, in the SAME payload and by the same line
-    of code as its already-blessed ``files_tagged_at`` sibling.
-
-    That write path is INERT today — ``harness._MODULE_TAGGER_ENABLED`` is
-    False (task 4523) — so this pins the blessing, not live traffic. The
-    blessing lands per plans/module-tagger-retirement-prd.md decision 4's
-    ratified ordering (3122 first, then 4523 deletes the write path); see
-    the comment beside the key in ``shared/src/shared/task_metadata.py``.
+    Its only writer, task 3122's addition to the module tagger
+    (``Harness._tag_task_modules``), landed while the tagger was switched off
+    and was deleted with it by task 4523. No task record ever carried the
+    key: a read-only count over the 12 live task stores on 2026-12-05 found
+    none. So the key
+    census-warns like any other unknown key, while its sibling
+    ``files_tagged_at`` stays blessed for the historical records that carry it.
     """
 
     def _unknown_key_fields(self, blob: dict) -> set[str]:
         _, warnings = parse_metadata(blob, direction='write')
         return {w.field for w in warnings if w.code == 'unknown_key'}
 
-    def test_no_unknown_key_warning_for_the_pair(self):
+    def test_files_tagged_empty_is_an_unknown_key(self):
         fields = self._unknown_key_fields({
             'files_tagged_empty': True,
             'files_tagged_at': '2026-07-26T14:59:34',
         })
-        assert 'files_tagged_empty' not in fields
-        # Control: the already-blessed sibling stays clean too.
+        assert 'files_tagged_empty' in fields
+        # Control: the historical sibling stays blessed.
         assert 'files_tagged_at' not in fields
 
     @pytest.mark.parametrize('value', [True, False])
-    def test_both_bool_values_are_accepted(self, value):
-        """False is the COMMON case — the key is written unconditionally."""
-        assert 'files_tagged_empty' not in self._unknown_key_fields(
-            {'files_tagged_empty': value},
-        )
-
-    @pytest.mark.parametrize('value', [True, False])
-    def test_round_trips_through_the_model(self, value):
-        """Invariant I1: a blessed key survives parse -> dump unchanged."""
+    def test_an_unknown_key_still_round_trips(self, value):
+        """Invariant I1: an unknown key is warned, never dropped."""
         model, _ = parse_metadata(
             {'files_tagged_empty': value,
              'files_tagged_at': '2026-07-26T14:59:34'},
@@ -3137,12 +3133,3 @@ class TestFilesTaggedEmptyBlessed:
         dumped = model.model_dump()
         assert dumped['files_tagged_empty'] is value
         assert dumped['files_tagged_at'] == '2026-07-26T14:59:34'
-
-    def test_an_adjacent_unblessed_key_still_warns(self):
-        """Negative control: the parser is not vacuously permissive."""
-        fields = self._unknown_key_fields({
-            'files_tagged_empty': True,
-            'files_tagged_nonsense': True,
-        })
-        assert 'files_tagged_nonsense' in fields
-        assert 'files_tagged_empty' not in fields
