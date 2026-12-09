@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -17,15 +18,18 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+import verify_command_invariants as vci
+from fleet_chain_suites import fleet_pytest_suite_names, shell_clauses
+from module_budget_family import published_pairs
 from review_all_program_fixture import PROGRAM_DIR, REPO_ROOT
-from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT, min_leg_budget_for_ceiling
 from shared.testing_own_time import ProcessTreeOwnTimeClock
 from shared.testing_timeout_markers import verify_cli_timeout
 
 from df_pytest_isolation import run_in_new_session_while_progressing
 
 if TYPE_CHECKING:
-    from orchestrator.config import ModuleConfig
+    from orchestrator.config import ModuleConfig, OrchestratorConfig
 
 pytestmark = [
     pytest.mark.whole_tree_guard,
@@ -44,7 +48,7 @@ WALK_OWN_TIME_BUDGET_SECS = 240
 # pytest-timeout's wall cap on the walk tests is only a backstop; the own-time budget decides their verdict.
 WALK_WALL_BACKSTOP_IN_OWN_TIME_BUDGETS = 9
 WALK_WALL_BACKSTOP_SECS = WALK_WALL_BACKSTOP_IN_OWN_TIME_BUDGETS * WALK_OWN_TIME_BUDGET_SECS
-WALK_RUNNING_LEGS = ('tests/scripts', 'scripts')
+THIS_TREE = Path(__file__).parent.relative_to(REPO_ROOT).as_posix()
 
 
 def _walk_cwd_env(tmp_path: Path, scratch: Path | None = None) -> tuple[Path, dict[str, str]]:
@@ -253,23 +257,50 @@ def test_a_walk_that_never_exits_is_stopped_on_its_own_time(tmp_path: Path) -> N
     assert any(pid in note for note in raised.value.__notes__), raised.value.__notes__
 
 
+def _walk_running_legs(
+    module_configs: dict[str, ModuleConfig], root_config: OrchestratorConfig,
+) -> dict[str, tuple[str, float | None]]:
+    """Each verify leg whose test command runs this module's tree: its command and verify budget, by leg name."""
+    root_budget = root_config.verify_command_timeout_secs
+    legs = {prefix: (config.test_command, config.verify_command_timeout_secs) for prefix, config in module_configs.items()}
+    legs['the repo-root fallback chain'] = (root_config.test_command, root_budget)
+    legs['the merge gate history leg'] = (root_config.merge_gate_history_test_command, root_budget)
+    return {
+        leg: (command, budget) for leg, (command, budget) in legs.items()
+        if command and THIS_TREE in fleet_pytest_suite_names(command)
+    }
+
+
+def _per_test_caps(test_command: str) -> list[int | None]:
+    return [verify_cli_timeout(shlex.join(clause)) for clause, _ in shell_clauses(test_command) if vci.PYTEST in clause]
+
+
 def test_the_walks_wall_backstop_outlasts_the_verify_cap_and_fits_the_legs_ceiling(
     discover_module_configs: Callable[[], dict[str, ModuleConfig]],
+    root_config: OrchestratorConfig,
 ) -> None:
-    configs = discover_module_configs()
-    for leg in WALK_RUNNING_LEGS:
-        test_command = configs[leg].test_command
-        assert test_command is not None, f'leg {leg!r} declares no test_command'
-        cap = verify_cli_timeout(test_command)
-        assert cap is not None and cap < WALK_WALL_BACKSTOP_SECS, (
-            f'leg {leg!r} caps each test at {cap}s of wall clock, at or above the walk tests\' backstop of '
+    legs = _walk_running_legs(discover_module_configs(), root_config)
+    assert {THIS_TREE, 'the repo-root fallback chain'} <= legs.keys(), legs
+    published = published_pairs()
+    for leg, (test_command, budget) in sorted(legs.items()):
+        caps = _per_test_caps(test_command)
+        assert caps and all(cap is not None and cap < WALK_WALL_BACKSTOP_SECS for cap in caps), (
+            f'leg {leg!r} caps each test at {caps}s of wall clock, not all below the walk tests\' backstop of '
             f'{WALK_WALL_BACKSTOP_SECS}s, so pytest-timeout\'s wall clock, not the walk\'s own-time budget, '
             'decides their verdict'
         )
+        if leg in published:
+            worst = published[leg].worst
+            assert worst is not None, f'leg {leg!r} publishes no literal worst green run'
+            needed = min_leg_budget_for_ceiling(worst, WALK_WALL_BACKSTOP_SECS)
+            assert budget is not None and needed <= budget, (
+                f'leg {leg!r} budgets {budget}s, below the {needed}s a hang reaching the walk tests\' backstop '
+                'needs after its worst green run, so the hang would surface as an unattributed infra_timeout'
+            )
     assert WALK_WALL_BACKSTOP_SECS <= WHOLE_TREE_SCAN_TEST_TIMEOUT, (
         f'the walk tests\' backstop of {WALK_WALL_BACKSTOP_SECS}s passes {WHOLE_TREE_SCAN_TEST_TIMEOUT}s, the '
         'longest per-test ceiling the legs running this module already budget for (gated by '
         'tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry); '
-        'a longer backstop could outlast the leg\'s verify budget, so a hang would surface as an unattributed '
+        'a longer backstop could outlast a leg\'s verify budget, so a hang would surface as an unattributed '
         'infra_timeout'
     )
