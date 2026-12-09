@@ -19,6 +19,7 @@ from fused_memory.server.topic_ordinal import (
     TopicOrdinal,
     TopicOrdinalAllocator,
     TopicOrdinalUnavailable,
+    ordinal_topic,
 )
 
 PROJECT = 'dark_factory'
@@ -218,3 +219,36 @@ class TestFailOpen:
         outcome = await _allocate(allocator, _FakeReader(_legacy_rows(25)))
 
         assert outcome.ordinal == 26
+
+
+_TOPIC_META = {'topic': TOPIC}
+
+
+@pytest.mark.parametrize(
+    ('metadata', 'category', 'dual_write', 'expected'),
+    [
+        pytest.param(_TOPIC_META, 'procedural_knowledge', False, TOPIC, id='procedural'),
+        pytest.param(_TOPIC_META, 'preferences_and_norms', False, TOPIC, id='preferences'),
+        pytest.param(_TOPIC_META, 'observations_and_summaries', False, TOPIC, id='observations'),
+        pytest.param(
+            _TOPIC_META, 'decisions_and_rationale', True, TOPIC, id='graphiti-dual-write',
+        ),
+        pytest.param(None, 'procedural_knowledge', False, None, id='no-metadata'),
+        pytest.param({'source': 'notes'}, 'procedural_knowledge', False, None, id='no-topic'),
+        pytest.param({'topic': 7}, 'procedural_knowledge', False, None, id='non-str-topic'),
+        pytest.param(
+            {'topic': 'Not A Slug'}, 'procedural_knowledge', False, None, id='invalid-slug',
+        ),
+        pytest.param(_TOPIC_META, None, False, None, id='no-category'),
+        pytest.param(_TOPIC_META, None, True, None, id='no-category-dual-write'),
+        pytest.param(
+            _TOPIC_META, 'decisions_and_rationale', False, None, id='graphiti-decisions',
+        ),
+        pytest.param(_TOPIC_META, 'entities_and_relations', False, None, id='graphiti-entities'),
+        pytest.param(_TOPIC_META, 'temporal_facts', False, None, id='graphiti-temporal'),
+    ],
+)
+def test_only_a_valid_topic_on_an_explicit_mem0_write_is_numbered(
+    metadata, category, dual_write, expected,
+):
+    assert ordinal_topic(metadata, category=category, dual_write=dual_write) == expected
