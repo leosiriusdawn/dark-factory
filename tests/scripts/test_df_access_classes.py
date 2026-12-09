@@ -9,12 +9,16 @@ from pathlib import PurePosixPath
 
 import pytest
 
+import df_access_classes as access_classes
 from df_access_classes import (
+    Access,
+    AccessClass,
     Connection,
     Layout,
     PathAccess,
     PathAccessKind,
     ProcessTree,
+    Row,
     TrackedTree,
     TreeEntry,
     UnixSocket,
@@ -160,3 +164,84 @@ def test_the_top_directory_is_tracked_even_in_an_empty_tree() -> None:
     empty = TrackedTree(files=frozenset(), gitlinks=frozenset())
 
     assert empty.entry(P('.')) is TreeEntry.DIRECTORY
+
+
+LAYOUT = Layout(**LAYOUT_FIELDS)
+PROCESS_TREE = ProcessTree(bound_ports=frozenset({8123}), oldpwd=P('/home/u/src/main'))
+REPO = str(ROOT)
+
+
+def _read(path: str, *, found: bool = True) -> PathAccess:
+    return PathAccess(path=P(path), kind=PathAccessKind.READ, found=found)
+
+
+def _listing(path: str, *, found: bool = True) -> PathAccess:
+    return PathAccess(path=P(path), kind=PathAccessKind.LISTING, found=found)
+
+
+def _probe(path: str, *, found: bool = True) -> PathAccess:
+    return PathAccess(path=P(path), kind=PathAccessKind.PROBE, found=found)
+
+
+CHECKOUT_CASES: list[tuple[str, Access, Row, AccessClass]] = [
+    ('listing-of-a-tracked-directory', _listing(f'{REPO}/pkg'), Row.TRACKED_DIRECTORY_LISTING, AccessClass.KEYABLE_BY_NAMES),
+    ('listing-of-the-top-directory', _listing(REPO), Row.TRACKED_DIRECTORY_LISTING, AccessClass.KEYABLE_BY_NAMES),
+    ('listing-of-a-submodule', _listing(f'{REPO}/graphiti'), Row.SUBMODULE, AccessClass.KEYABLE_BY_GITLINK),
+    ('read-of-a-submodule', _read(f'{REPO}/graphiti'), Row.SUBMODULE, AccessClass.KEYABLE_BY_GITLINK),
+    ('probe-of-a-submodule', _probe(f'{REPO}/graphiti'), Row.SUBMODULE, AccessClass.KEYABLE_BY_GITLINK),
+    ('read-beneath-a-submodule', _read(f'{REPO}/graphiti/x/y.py'), Row.SUBMODULE, AccessClass.KEYABLE_BY_GITLINK),
+    (
+        'read-beneath-a-submodule-found-nothing',
+        _read(f'{REPO}/graphiti/x/y.py', found=False),
+        Row.SUBMODULE,
+        AccessClass.KEYABLE_BY_GITLINK,
+    ),
+    ('read-of-a-tracked-file', _read(f'{REPO}/pkg/a.py'), Row.TRACKED_FILE, AccessClass.KEYABLE_BY_CONTENT),
+    ('probe-of-a-tracked-file', _probe(f'{REPO}/pkg/a.py'), Row.TRACKED_FILE, AccessClass.KEYABLE_BY_CONTENT),
+    ('probe-of-a-tracked-directory', _probe(f'{REPO}/pkg/sub'), Row.TRACKED_DIRECTORY, AccessClass.KEYABLE_BY_PRESENCE),
+    (
+        'probe-of-an-absent-repo-path',
+        _probe(f'{REPO}/pkg/c.py', found=False),
+        Row.ABSENT_IN_CHECKOUT,
+        AccessClass.KEYABLE_BY_PRESENCE,
+    ),
+    ('listing-of-a-pycache', _listing(f'{REPO}/pkg/__pycache__'), Row.TOOL_CACHE, AccessClass.IGNORED),
+    (
+        'read-beneath-a-nested-pycache',
+        _read(f'{REPO}/pkg/sub/__pycache__/b.cpython-313.pyc'),
+        Row.TOOL_CACHE,
+        AccessClass.IGNORED,
+    ),
+    ('read-beneath-the-pytest-cache', _read(f'{REPO}/.pytest_cache/v/cache/nodeids'), Row.TOOL_CACHE, AccessClass.IGNORED),
+    ('listing-of-the-ruff-cache', _listing(f'{REPO}/.ruff_cache'), Row.TOOL_CACHE, AccessClass.IGNORED),
+    ('probe-beneath-the-hypothesis-store', _probe(f'{REPO}/.hypothesis/examples'), Row.TOOL_CACHE, AccessClass.IGNORED),
+    ('probe-of-the-git-entry', _probe(f'{REPO}/.git'), Row.GIT_ENTRY_PROBE, AccessClass.IGNORED),
+    ('read-of-git-head', _read(f'{REPO}/.git/HEAD'), Row.GIT_STORE, AccessClass.DEFECT),
+    ('read-of-a-git-ref', _read(f'{REPO}/.git/refs/heads/main'), Row.GIT_STORE, AccessClass.DEFECT),
+    ('read-of-a-git-object', _read(f'{REPO}/.git/objects/ab/cd'), Row.GIT_STORE, AccessClass.DEFECT),
+    ('listing-of-the-git-entry', _listing(f'{REPO}/.git'), Row.GIT_STORE, AccessClass.DEFECT),
+    ('read-of-untracked-state', _read(f'{REPO}/data/x.json'), Row.UNTRACKED_STATE, AccessClass.DEFECT),
+    ('listing-of-an-untracked-directory', _listing(f'{REPO}/data'), Row.UNTRACKED_STATE, AccessClass.DEFECT),
+    (
+        'read-in-the-checkout-venv',
+        _read(f'{REPO}/.venv/lib/python3.13/site-packages/x.py'),
+        Row.TOOLCHAIN,
+        AccessClass.IGNORED,
+    ),
+    (
+        'read-in-uv-managed-interpreters',
+        _read('/home/u/.local/share/uv/python/cpython-3.13.9-linux-x86_64-gnu/lib/python3.13/os.py'),
+        Row.TOOLCHAIN,
+        AccessClass.IGNORED,
+    ),
+]
+CASES = CHECKOUT_CASES
+
+
+@pytest.mark.parametrize(
+    ('access', 'row', 'access_class'),
+    [pytest.param(access, row, access_class, id=case_id) for case_id, access, row, access_class in CASES],
+)
+def test_an_access_is_classified_by_its_row(access: Access, row: Row, access_class: AccessClass) -> None:
+    assert access_classes.classify(access, LAYOUT, PROCESS_TREE) is row
+    assert row.access_class is access_class
