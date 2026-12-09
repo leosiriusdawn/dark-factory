@@ -3006,23 +3006,6 @@ class TestBenchSiteSharesTheAlarmPredicate:
 # ---------------------------------------------------------------------------
 
 
-class _RunnerNoProbeClean:
-    """Remote-runner double that exposes health() but NO probe_clean attribute.
-
-    Pins the ``getattr``-tolerant contract: a runner that does not implement the
-    optional cleanliness probe is treated as clean, so lightweight doubles and
-    non-ssh runners never become permanently unrecoverable.
-    """
-
-    def __init__(self, *, healthy: bool = True):
-        self._healthy = healthy
-        self.health_calls = 0
-
-    async def health(self) -> bool:
-        self.health_calls += 1
-        return self._healthy
-
-
 @pytest.mark.asyncio
 class TestReprobeIsTrackerDriven:
     """_reprobe_quarantined_hosts candidacy comes from the RU tracker (task 3043 INV-B).
@@ -3124,22 +3107,6 @@ class TestReprobeIsTrackerDriven:
 
         host = scene.host('parked-host')
         assert (host['slot_state'], host['quarantined'], host['streak']) == ('free', False, None)
-
-    async def test_runner_without_probe_clean_is_treated_as_clean(self, tmp_path):
-        """A parked host whose runner has no probe_clean attribute still recovers."""
-        runner = _RunnerNoProbeClean(healthy=True)
-        assert not hasattr(runner, 'probe_clean'), 'fixture precondition'
-        alloc = _FakeAllocatorForReprobe(
-            {}, unquarantined={'simple-host': runner}, parked={'simple-host'}
-        )
-        scene = _scene_on_double(tmp_path, alloc, 'simple-host')
-
-        await scene.sweep(advance=300.0)
-
-        assert runner.health_calls == 1
-        assert alloc.readmitted == ['simple-host'], (
-            'a runner without the optional cleanliness probe must not be unrecoverable'
-        )
 
     async def test_unparked_host_is_not_gated_on_probe_clean(self, tmp_path):
         """The probe_clean gate applies ONLY to a PARKED slot."""
@@ -3646,39 +3613,6 @@ class TestReprobeCompatAndErrorPaths:
         )
         assert recs[0].levelno >= logging.ERROR
         assert recs[0].exc_info is not None, 'logger.exception must attach the traceback'
-
-    # -- (f) PARKED + runner without probe_clean is loud (amend of #7) ---------
-
-    async def test_parked_host_without_probe_clean_readmits_but_warns(self, tmp_path, caplog):
-        """Fail-OPEN, never SILENT: the weakest evidence must be audible.
-
-        Refusing would make such a host permanently non-acquirable — the strand
-        class this task removes — and the arm is unreachable against a real
-        HostAllocator (cancel_and_release calls probe_clean() unconditionally on
-        the very path that PARKs).  So it stays permissive, and WARNs.
-        """
-        runner = _RunnerNoProbeClean(healthy=True)
-        alloc = _FakeAllocatorForReprobe(
-            {}, unquarantined={'simple-host': runner}, parked={'simple-host'},
-        )
-        scene = _scene_on_double(tmp_path, alloc, 'simple-host')
-
-        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
-            await scene.sweep(advance=60.0)
-
-        assert alloc.readmitted == ['simple-host'], 'must stay recoverable'
-        warns = [
-            r for r in _mq_records_naming(caplog, 'simple-host')
-            if r.levelno >= logging.WARNING
-        ]
-        assert len(warns) == 1, (
-            'un-PARKing on reachability ALONE must be audible; got '
-            f'{[(r.levelname, r.getMessage()) for r in _mq_records_naming(caplog, "simple-host")]}'
-        )
-        assert _RunnerNoProbeClean.__name__ in warns[0].getMessage(), (
-            'the WARNING must name the runner type, so a future runner class '
-            f'that reaches this arm is identifiable; got {warns[0].getMessage()!r}'
-        )
 
     # -- (g) the still-unreachable record is RATE-LIMITED (amend of #10) -------
 

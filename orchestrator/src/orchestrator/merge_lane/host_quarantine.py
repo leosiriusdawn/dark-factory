@@ -636,17 +636,15 @@ class HostQuarantine:
 
         1. Probes via :meth:`probe_host` — ``runner.health()`` for an 'ru'
            bench, ensure-gate for a 'skew' one; a sticky bench is not probed.
-        2. **On success** (host recovered): if the slot is PARKED and the runner
-           exposes ``probe_clean``, re-admission additionally requires a clean
-           probe — PARK means "the cancel RPC failed, so a stale verify may
-           still be running there", and freeing the slot on mere reachability
-           could double-dispatch onto a host still churning on the previous
-           merge.  A dirty host stays tracked and parked so the NEXT sweep
-           retries it.  A PARKED host whose runner does NOT expose the optional
-           probe is re-admitted on reachability alone but **loudly** (WARNING) —
-           see the inline note: refusing would make it permanently
-           non-acquirable, and the arm is unreachable against a real
-           ``HostAllocator``.  Otherwise the host is **re-admitted** via
+        2. **On success** (host recovered): if the slot is PARKED,
+           re-admission additionally requires a clean ``probe_clean()`` —
+           PARK means "the cancel RPC failed, so a stale verify may still be
+           running there", and freeing the slot on mere reachability could
+           double-dispatch onto a host still churning on the previous merge.
+           A dirty host, or one whose runner cannot answer the probe, stays
+           tracked and parked so the NEXT sweep retries it, as in
+           ``HostAllocator.reprobe_parked_slots``.  Otherwise the host is
+           **re-admitted** via
            ``allocator.readmit`` — which un-quarantines *and* un-PARKs; plain
            ``clear_quarantine`` cannot recover a PARKED slot, since
            ``acquire_remote`` additionally requires ``_SLOT_FREE`` — then
@@ -809,23 +807,7 @@ class HostQuarantine:
         return True
 
     async def _parked_slot_is_clean(self, name: str, runner: Any, downtime_s: float) -> bool:
-        _probe_clean = getattr(runner, 'probe_clean', None)
-        if _probe_clean is None:
-            # FAIL-OPEN, but never SILENTLY (task 3043 amend).  Refusing would
-            # make such a host PERMANENTLY non-acquirable; and against a real
-            # HostAllocator it is unreachable, since cancel_and_release (the
-            # only PARK writer) calls probe_clean() on that very path.
-            logger.warning(
-                'reprobe: host %r is reachable again after %.0fs and its '
-                'slot is PARKED, but its runner (%s) exposes no '
-                'probe_clean() — re-admitting on reachability ALONE; a '
-                'stale verify could still be running there',
-                name,
-                downtime_s,
-                type(runner).__name__,
-            )
-            return True
-        if await _probe_clean():
+        if await runner.probe_clean():
             return True
         logger.info(
             'reprobe: host %r is reachable again after %.0fs but its '
