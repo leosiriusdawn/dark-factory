@@ -1,4 +1,8 @@
-"""The implementer shadow runner: production's plan run as a frozen-plan cell in its own detached worktree (task 5388)."""
+"""The implementer shadow runner: production's plan run as a frozen-plan cell in its own detached worktree (task 5388).
+
+The runner reads no plan: it freezes the one the request carries, production's
+plan as the coordinator read it at the PLAN -> EXECUTE edge (task 13285).
+"""
 
 from __future__ import annotations
 
@@ -52,6 +56,10 @@ def _production_plan() -> dict:
     return copy.deepcopy({**PLAN, 'task_id': '4242'})
 
 
+_AS_PRODUCTION: Any = object()
+"""A request's default plan: production's, as the coordinator hands it over."""
+
+
 def _cell(
     base_sha: str, *, shape: ShadowShape = ShadowShape.IMPLEMENTER, candidate: EvalConfig = _CANDIDATE,
 ) -> ShadowCell:
@@ -85,25 +93,28 @@ class _Rig:
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(self.repo))
         self.base: OrchestratorConfig = load_config(config_path)
         self.results = ResultStore(tmp_path / 'results')
-        self.plans: dict[str, dict | None] = {'4242': _production_plan()}
         self.gate: UsageGate | None = None
 
     def runner(self) -> ImplementerShadowRunner:
         return ImplementerShadowRunner(
             self.base,
             usage_gate=self.gate,
-            production_plan=self.plans.get,
             results=self.results,
             verify_commands=lambda _project: dict(_GATES),
         )
 
     def request(
-        self, *, shape: ShadowShape = ShadowShape.IMPLEMENTER, candidate: EvalConfig = _CANDIDATE,
+        self,
+        *,
+        shape: ShadowShape = ShadowShape.IMPLEMENTER,
+        candidate: EvalConfig = _CANDIDATE,
+        plan: dict | None = _AS_PRODUCTION,
     ) -> CellRequest:
         return CellRequest(
             cell=_cell(self.base_sha, shape=shape, candidate=candidate),
             task=dict(_TASK),
             candidate=candidate,
+            plan=_production_plan() if plan is _AS_PRODUCTION else plan,
         )
 
     def worktrees(self) -> str:
@@ -133,7 +144,25 @@ async def test_prepare_cuts_a_detached_worktree_at_the_base_with_the_production_
     assert cell_id not in _git(rig.repo, 'for-each-ref').stdout
     fixture = runner.load_task(_fixture_of(worktree))
     assert fixture['id'] == f'shadow_4242_{cell_id}'
-    assert fixture['plan'] == {**_production_plan(), 'task_id': fixture['id']}
+    assert request.plan is not None
+    assert fixture['plan'] == {**fresh_plan(request.plan), 'task_id': fixture['id']}
+
+
+@pytest.mark.asyncio
+async def test_prepare_freezes_the_plan_the_request_carries(rig: _Rig) -> None:
+    carried = _production_plan()
+    carried['steps'][0] = {
+        **carried['steps'][0], 'status': 'done', 'commit': 'a' * 40,
+        'deviations': [{'kind': 'other', 'observed': 'production saw this'}],
+    }
+    carried['steps'].append({'id': 'step-3', 'type': 'impl', 'description': 'only in the carried plan'})
+    carried['prerequisites'] = [{'id': 'pre-1', 'status': 'done', 'commit': 'b' * 40}]
+    request = rig.request(plan=carried)
+
+    worktree = await rig.runner().prepare(request)
+
+    fixture = runner.load_task(_fixture_of(worktree))
+    assert fixture['plan'] == {**fresh_plan(carried), 'task_id': fixture['id']}
 
 
 def test_a_fresh_plan_reopens_every_item_without_touching_its_input() -> None:
@@ -165,10 +194,8 @@ def test_a_fresh_plan_carries_none_of_productions_deviation_records() -> None:
 
 @pytest.mark.asyncio
 async def test_a_missing_production_plan_is_refused_before_any_worktree_exists(rig: _Rig) -> None:
-    rig.plans['4242'] = None
-
     with pytest.raises(ProductionPlanMissing, match='4242'):
-        await rig.runner().prepare(rig.request())
+        await rig.runner().prepare(rig.request(plan=None))
 
     assert not eval_worktree_root(rig.repo).exists()
 
