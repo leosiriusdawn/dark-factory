@@ -1,10 +1,12 @@
 """A recorded verify writes its legs' per-test outcomes into the verify outcome store.
 
-End to end through the public ``verify.run_scoped_verification``: a real pytest
-leg over a tmp fixture project, read back only through
-``verify_outcome_store``'s queries. A run records exactly when it has an
-archive destination and a task id, and its ``VerifyResult.run_key`` names the
-store rows, the archived plan and the verify event alike.
+Two subjects. First, end to end through the public
+``verify.run_scoped_verification``: a real pytest leg over a tmp fixture
+project, read back only through ``verify_outcome_store``'s queries. A run
+records exactly when it has an archive destination and a task id, and its
+``VerifyResult.run_key`` names the store rows, the archived plan and the verify
+event alike. Second, the hand-off that gets a merge chain's task ids onto those
+rows: ``verify_runner.LocalRunner`` passes its chain to the scoped verify it runs.
 """
 
 from __future__ import annotations
@@ -115,17 +117,19 @@ class _Project:
         return asyncio.run(run_scoped_verification(self.worktree, self.config, [], None, **arguments))
 
 
-def _today() -> datetime:
-    return datetime.now(UTC)
-
-
 def _node_totals(project: _Project, node_id: str) -> list[verify_outcome_store.NodeTotals] | None:
-    today = _today().date()
-    return verify_outcome_store.node_totals(project.store, node_id, since=today, until=today)
+    """*node_id*'s totals in a store this test alone wrote, over days either side of today.
+
+    The window spans midnight, so a verify recorded just before it still counts.
+    """
+    today = datetime.now(UTC).date()
+    return verify_outcome_store.node_totals(
+        project.store, node_id, since=today - timedelta(days=1), until=today + timedelta(days=1),
+    )
 
 
 def _non_passing(project: _Project) -> list[verify_outcome_store.NonPassingExecution] | None:
-    now = _today()
+    now = datetime.now(UTC)
     return verify_outcome_store.non_passing(
         project.store, since=now - timedelta(hours=1), until=now + timedelta(hours=1),
     )
