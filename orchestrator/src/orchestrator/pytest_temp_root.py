@@ -3,11 +3,13 @@
 Without one, every pytest session a leg spawns shares the host's default temp
 root and its exit hook deletes other sessions' leftovers outside any test
 timeout. Why: task 10939 (esc-6986-4,
-plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B). A leg also removes
-the roots that legs killed without unwinding left behind, once they are older
-than STALE_ROOT_AGE_SECS (task 12088). Roots sit at <tmp>/dfpt-<uid>/<4 hex>,
-short enough for a socket in a test's tmp_path to fit the AF_UNIX path limit
-(task 12494); the pre-12494 <tmp>/df-pytest-temproots-<uid> dir is reaped the
+plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B). A leg that ends
+normally also starts removing the roots that legs killed without unwinding
+left behind, once they are older than STALE_ROOT_AGE_SECS (task 12088), on a
+daemon thread it does not wait for (task 13270); a process that exits
+mid-reap leaves a .reaping-* entry for a later reap. Roots sit at
+<tmp>/dfpt-<uid>/<4 hex>, short enough for a socket in a test's tmp_path to
+fit the AF_UNIX path limit (task 12494); the pre-12494 <tmp>/df-pytest-temproots-<uid> dir is reaped the
 same way and removed once empty. Every pytest session under a root keeps its
 numbered dir until the leg removes the root, so a later session in the leg
 never deletes an earlier one's tree (task 11079).
@@ -24,6 +26,7 @@ import shlex
 import shutil
 import stat
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
@@ -162,7 +165,7 @@ def _remove_tree(path: Path) -> None:
         logger.warning('could not fully remove private pytest temp root %s', path)
 
 
-def _reap_stale_roots(parent: Path) -> None:
+def _reap_stale_roots_in(parent: Path) -> None:
     """Remove each real directory in *parent* older than STALE_ROOT_AGE_SECS; symlinks and files are left alone."""
     try:
         _require_private_dir(parent)
@@ -198,14 +201,28 @@ def _claim_if_stale(entry: os.DirEntry[str], cutoff: float) -> Path | None:
 def _retire_legacy_roots_dir(legacy: Path) -> None:
     if not os.path.lexists(legacy):
         return
-    _reap_stale_roots(legacy)
+    _reap_stale_roots_in(legacy)
     with contextlib.suppress(OSError):
         os.rmdir(legacy)
 
 
-def _reap_on_leg_exit(roots_dir: Path) -> None:
-    _reap_stale_roots(roots_dir)
+def reap_stale_roots(roots_dir: Path) -> None:
+    """Remove every root in *roots_dir* older than STALE_ROOT_AGE_SECS, then retire the legacy roots dir beside it; never raises."""
+    _reap_stale_roots_in(roots_dir)
     _retire_legacy_roots_dir(_legacy_roots_dir_beside(roots_dir))
+
+
+def _reap_logging_any_failure(roots_dir: Path) -> None:
+    try:
+        reap_stale_roots(roots_dir)
+    except Exception:
+        logger.exception('reaping stale private pytest temp roots in %s failed', roots_dir)
+
+
+def _start_reaping(roots_dir: Path) -> None:
+    threading.Thread(
+        target=_reap_logging_any_failure, args=(roots_dir,), name='pytest-temp-root-reap', daemon=True,
+    ).start()
 
 
 async def _remove_through_cancels(loop: asyncio.AbstractEventLoop, path: Path) -> None:
@@ -223,8 +240,9 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
     Cancelling the leg, even repeatedly, cuts short neither the allocation nor
     the removal, so a cancelled leg ends with its root gone. Both run as plain
     executor futures, which nothing cancels, not even ``asyncio.run``'s teardown.
-    A leg that leaves without an exception then reaps its stale siblings; a
-    cancel meanwhile ends the leg's wait, not the reap.
+    A leg that leaves without an exception then starts reaping its stale
+    siblings on a daemon thread it does not wait for, so no leg's latency
+    includes another leg's leftovers (task 13270).
     """
     loop = asyncio.get_running_loop()
     allocation = loop.run_in_executor(None, _allocate_or_warn)
@@ -236,4 +254,4 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
         if allocation.done() and (path := allocation.result()) is not None:
             await _remove_through_cancels(loop, path)
     if root.path is not None:
-        await loop.run_in_executor(None, _reap_on_leg_exit, root.path.parent)
+        _start_reaping(root.path.parent)
