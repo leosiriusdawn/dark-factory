@@ -92,7 +92,7 @@ class TestGetEdgeDetail:
         with pytest.raises(EdgeNotFoundError) as raised:
             await backend.get_edge_detail(_EDGE, group_id='test')
 
-        assert _EDGE in str(raised.value)
+        assert str(raised.value) == f'edge {_EDGE} not found'
 
     @pytest.mark.asyncio
     async def test_two_rows_for_one_uuid_raise(self, make_backend, mock_config) -> None:

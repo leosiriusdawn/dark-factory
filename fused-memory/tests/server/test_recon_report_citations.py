@@ -19,9 +19,12 @@ import logging
 from unittest.mock import patch
 
 import pytest
+from _edge_detail_builder import edge_detail
 from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
 from mcp.server.fastmcp.exceptions import ToolError
+
+from fused_memory.backends.edge_detail import EdgeDetail
 
 # ---------------------------------------------------------------------------
 # Shared fakes
@@ -35,7 +38,7 @@ class _FakeMemoryService:
         self,
         *,
         entity_nodes: list[dict] | None = None,
-        edge_result: dict | None = None,
+        edge_result: EdgeDetail | None = None,
         edge_raises=None,
         memory_result: dict | None = None,
         memory_raises=None,
@@ -65,7 +68,7 @@ class _FakeMemoryService:
         self.get_entity_calls.append((name, project_id))
         return {'nodes': self._entity_nodes, 'edges': []}
 
-    async def get_edge(self, edge_uuid: str, project_id: str) -> dict:
+    async def get_edge(self, edge_uuid: str, project_id: str) -> EdgeDetail:
         self.get_edge_calls.append((edge_uuid, project_id))
         if self._edge_raises is not None:
             raise self._edge_raises
@@ -255,7 +258,7 @@ class TestCiteEdge:
 
     def _fake(self, *, edge_result=None, edge_raises=None):
         return _FakeMemoryService(
-            edge_result=edge_result or {'uuid': self._VALID_UUID, 'name': 'test-edge', 'fact': 'some fact'},
+            edge_result=edge_result or edge_detail(uuid=self._VALID_UUID, name='test-edge', fact='some fact'),
             edge_raises=edge_raises,
         )
 
@@ -335,7 +338,7 @@ class TestCiteEdge:
     async def test_happy_path_returns_edge_uuid_and_fact(self):
         """Happy path returns {edge_uuid, fact_text_snapshot}."""
         state, run_id, finding_id, _ = self._state_and_finding(
-            edge_result={'uuid': self._VALID_UUID, 'name': 'rel', 'fact': 'some fact'}
+            edge_result=edge_detail(uuid=self._VALID_UUID, name='rel', fact='some fact')
         )
 
         result = await state.cite_edge(run_id, finding_id, self._VALID_UUID)
@@ -346,7 +349,7 @@ class TestCiteEdge:
     @pytest.mark.asyncio
     async def test_happy_path_mutates_cited_edges(self):
         state, run_id, finding_id, _ = self._state_and_finding(
-            edge_result={'uuid': self._VALID_UUID, 'name': 'rel', 'fact': 'some fact'}
+            edge_result=edge_detail(uuid=self._VALID_UUID, name='rel', fact='some fact')
         )
 
         await state.cite_edge(run_id, finding_id, self._VALID_UUID)
@@ -3718,7 +3721,7 @@ class TestUuidCaseInsensitive:
     async def test_cite_edge_accepts_uppercase_uuid(self):
         """cite_edge with all-caps UUID must NOT return invalid_uuid_shape."""
         fake = _FakeMemoryService(
-            edge_result={'uuid': self._UUID_UPPER, 'name': 'E', 'fact': 'fact-text'},
+            edge_result=edge_detail(uuid=self._UUID_UPPER, name='E', fact='fact-text'),
         )
         state, run_id, finding_id = _make_state_with_finding(memory_service=fake)
 
@@ -3736,7 +3739,7 @@ class TestUuidCaseInsensitive:
     async def test_cite_edge_cited_edges_gains_citation_for_uppercase_uuid(self):
         """cited_edges must include the citation when UUID is all-caps."""
         fake = _FakeMemoryService(
-            edge_result={'uuid': self._UUID_UPPER, 'name': 'E', 'fact': 'fact-text'},
+            edge_result=edge_detail(uuid=self._UUID_UPPER, name='E', fact='fact-text'),
         )
         state, run_id, finding_id = _make_state_with_finding(memory_service=fake)
 

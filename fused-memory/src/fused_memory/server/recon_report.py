@@ -2393,11 +2393,11 @@ class ReconReportState:
             return _ERR_SERVICE_UNAVAILABLE.copy()
 
         try:
-            result = await self._memory_service.get_edge(edge_uuid, finding_entry.project_id)
+            detail = await self._memory_service.get_edge(edge_uuid, finding_entry.project_id)
         except EdgeNotFoundError:
             return _ERR_EDGE_NOT_FOUND.copy()
 
-        citation = {'edge_uuid': edge_uuid, 'fact_text_snapshot': result['fact']}
+        citation = {'edge_uuid': edge_uuid, 'fact_text_snapshot': detail.fact}
         finding.cited_edges.append(citation)
         self._persist_run(run_id)
         return citation

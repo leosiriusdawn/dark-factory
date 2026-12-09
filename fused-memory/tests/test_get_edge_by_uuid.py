@@ -65,16 +65,11 @@ class TestGetEdgeByUuid:
 
     @pytest.mark.asyncio
     async def test_a_miss_replies_with_an_error_dict(self, service):
-        _backend_read(service).side_effect = EdgeNotFoundError(
-            f'RELATES_TO edge not found: {EDGE_UUID}',
-        )
+        _backend_read(service).side_effect = EdgeNotFoundError(EDGE_UUID)
 
         result = await _call(service, EDGE_UUID)
 
-        assert result == {
-            'error': f'RELATES_TO edge not found: {EDGE_UUID}',
-            'error_type': 'EdgeNotFoundError',
-        }
+        assert result == {'error': f'edge {EDGE_UUID} not found', 'error_type': 'EdgeNotFoundError'}
 
     @pytest.mark.asyncio
     async def test_a_prefix_is_refused_before_any_read(self, service):

@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import pytest
+from _edge_detail_builder import edge_detail
 
 # ---------------------------------------------------------------------------
 # step-1: Config schema — RED until step-2 adds the field
@@ -482,7 +483,7 @@ class _WTFakeMemoryService:
 
     def __init__(self):
         self.entity_nodes = [{'uuid': 'a1b2c3d4-e5f6-7890-abcd-ef1234567890', 'name': 'Foo'}]
-        self.edge_result = {'fact': 'fact text'}
+        self.edge_result = edge_detail(fact='fact text')
         self.memory_result = {'fingerprint': 'fp'}
 
     async def get_entity(self, name, project_id):

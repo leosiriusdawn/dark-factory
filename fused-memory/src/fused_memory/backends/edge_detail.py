@@ -51,7 +51,7 @@ async def read_edge_detail(reader: Any, edge_uuid: str) -> EdgeDetail:
     result = await reader.ro_query(_EDGE_DETAIL_CYPHER, {'uuid': edge_uuid})
     rows = result.result_set
     if not rows:
-        raise EdgeNotFoundError(f'RELATES_TO edge not found: {edge_uuid}')
+        raise EdgeNotFoundError(edge_uuid)
     if len(rows) > 1:
         raise RuntimeError(
             f'RELATES_TO edge uuid {edge_uuid!r} matched {len(rows)} rows; edge uuids '
