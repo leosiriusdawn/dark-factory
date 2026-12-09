@@ -91,6 +91,47 @@ class Scope:
 
 
 MODULE_QUALNAME = '<module>'
+MODULE_GETATTR_QUALNAME = '__getattr__'
+
+
+class FallbackReason(StrEnum):
+    """Why a place forces the widest key (PRD A7.5): a lookup no static reading can follow."""
+
+    COMPUTED_GETATTR = 'computed_getattr'
+    COMPUTED_HASATTR = 'computed_hasattr'
+    COMPUTED_SETATTR = 'computed_setattr'
+    COMPUTED_DELATTR = 'computed_delattr'
+    DUNDER_DICT = 'dunder_dict'
+    VARS = 'vars'
+    GLOBALS = 'globals'
+    LOCALS = 'locals'
+    EVAL = 'eval'
+    EXEC = 'exec'
+    COMPUTED_IMPORT = 'computed_import'
+    MODULE_GETATTR = 'module_getattr'
+
+
+@dataclass(frozen=True, order=True)
+class Place:
+    path: str
+    qualname: str
+    reason: FallbackReason
+
+
+_NAMED_LOOKUPS = MappingProxyType({
+    'getattr': FallbackReason.COMPUTED_GETATTR,
+    'hasattr': FallbackReason.COMPUTED_HASATTR,
+    'setattr': FallbackReason.COMPUTED_SETATTR,
+    'delattr': FallbackReason.COMPUTED_DELATTR,
+})
+_NAMESPACE_CALLS = MappingProxyType({
+    'vars': FallbackReason.VARS,
+    'globals': FallbackReason.GLOBALS,
+    'locals': FallbackReason.LOCALS,
+    'eval': FallbackReason.EVAL,
+    'exec': FallbackReason.EXEC,
+})
+_IMPORT_CALLS = frozenset({'import_module', '__import__'})
 
 _ANONYMOUS_COMPONENTS = frozenset({'<locals>', '<lambda>', '<genexpr>', '<listcomp>', '<setcomp>', '<dictcomp>'})
 
@@ -113,6 +154,7 @@ class SourceModel:
     uses: Mapping[str, frozenset[tuple[str, ...]]]
     functions: Mapping[str, Function]
     classes: tuple[str, ...]
+    places: tuple[tuple[str, FallbackReason], ...]
     _binders: Mapping[str, tuple[Binder, ...]] = field(init=False, compare=False, repr=False)
     _scopes: Mapping[str, ScopeKind] = field(init=False, compare=False, repr=False)
 
@@ -157,7 +199,7 @@ def model(source: bytes) -> SourceModel:
         return _modelled(ast.parse(source))
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
         return SourceModel(
-            syntax_error=f'{type(exc).__name__}: {exc}', statements=(), uses={}, functions={}, classes=()
+            syntax_error=f'{type(exc).__name__}: {exc}', statements=(), uses={}, functions={}, classes=(), places=()
         )
 
 
@@ -179,7 +221,45 @@ def _modelled(tree: ast.Module) -> SourceModel:
         uses={name: frozenset(rests) for name, rests in sorted(uses.items())},
         functions={qualname: _function(qualname, nodes) for qualname, nodes in sorted(definitions.items())},
         classes=tuple(scope.qualname for scope in scopes if isinstance(scope.node, ast.ClassDef)),
+        places=_places(scopes),
     )
+
+
+def fallback_places(model: SourceModel, path: str) -> tuple[Place, ...]:
+    """Every fall-back place of the file at *path*, sorted and distinct."""
+    return tuple(sorted({Place(path, qualname, reason) for qualname, reason in model.places}))
+
+
+def _places(scopes: list[_ScopeNodes]) -> tuple[tuple[str, FallbackReason], ...]:
+    found = {(scope.qualname, reason) for scope in scopes for node in scope.own if (reason := _site_reason(node))}
+    if any(scope.kind is ScopeKind.FUNCTION and scope.qualname == MODULE_GETATTR_QUALNAME for scope in scopes):
+        found.add((MODULE_GETATTR_QUALNAME, FallbackReason.MODULE_GETATTR))
+    return tuple(sorted(found))
+
+
+def _site_reason(node: ast.AST) -> FallbackReason | None:
+    if isinstance(node, ast.Attribute):
+        return FallbackReason.DUNDER_DICT if node.attr == '__dict__' else None
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    called = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
+    if isinstance(func, ast.Name) and called in _NAMED_LOOKUPS:
+        return None if _literal_argument(node, 1) else _NAMED_LOOKUPS[called]
+    if isinstance(func, ast.Name) and called in _NAMESPACE_CALLS:
+        return _NAMESPACE_CALLS[called]
+    if called in _IMPORT_CALLS:
+        return None if _literal_argument(node, 0) else FallbackReason.COMPUTED_IMPORT
+    return None
+
+
+def _literal_argument(call: ast.Call, position: int) -> bool:
+    """Whether *call*'s positional argument at *position* is a string literal, with no starred argument before it."""
+    args = call.args
+    if len(args) <= position or any(isinstance(arg, ast.Starred) for arg in args[: position + 1]):
+        return False
+    argument = args[position]
+    return isinstance(argument, ast.Constant) and isinstance(argument.value, str)
 
 
 def _statement(node: ast.stmt) -> Statement:
