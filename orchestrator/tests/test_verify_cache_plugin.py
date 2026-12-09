@@ -255,7 +255,7 @@ class TestModesFromEnviron:
         modes = plugin.modes_from_environ({plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(tmp_path)})
 
         assert modes.record_dir == tmp_path
-        assert modes.observes
+        assert modes.records_or_enforces
 
     @pytest.mark.parametrize(('role', 'enforced'), [('task', True), ('merge', False)])
     def test_enforcement_is_armed_for_the_task_role_only(self, role, enforced):
@@ -263,11 +263,11 @@ class TestModesFromEnviron:
 
         assert modes.enforce is enforced
 
-    def test_observe_traces_tests_and_arms_no_access_observer(self):
+    def test_observe_traces_tests_and_neither_records_nor_enforces(self):
         modes = plugin.modes_from_environ({plugin.OBSERVE_ENV: '1'})
 
         assert modes.observe_tests
-        assert not modes.observes
+        assert not modes.records_or_enforces
 
     @pytest.mark.parametrize('variable', [plugin.RECORD_ENV, plugin.ENFORCE_ENV, plugin.OBSERVE_ENV])
     @pytest.mark.parametrize('value', ['yes', '2', 'true'])

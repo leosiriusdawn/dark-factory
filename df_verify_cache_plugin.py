@@ -171,7 +171,7 @@ class Modes:
     observe_tests: bool = False
 
     @property
-    def observes(self) -> bool:
+    def records_or_enforces(self) -> bool:
         return self.record_dir is not None or self.enforce
 
 
@@ -291,19 +291,21 @@ def arm_verify_cache_plugin(config: pytest.Config) -> None:
         return
     config.addinivalue_line('markers', _MARKER_LINE)
     modes = modes_from_environ(os.environ)
-    if modes.observes:
+    if modes.records_or_enforces:
         plugin = _VerifyCachePlugin(modes)
         config.pluginmanager.register(plugin, PLUGIN_NAME)
         config.add_cleanup(interception.listen(_OBSERVED_KINDS, plugin._on_call))
-    if modes.observe_tests:
+    if modes.observe_tests or modes.replay is not None:
         config.pluginmanager.register(_SessionEnvHidden(), _SESSION_ENV_HIDER_NAME)
+    if modes.observe_tests:
         df_test_observer.arm(config, REPO_ROOT)
     if modes.replay is not None:
         config.pluginmanager.register(_ReplayPlugin(read_replay_manifest(modes.replay), config), REPLAY_PLUGIN_NAME)
 
 
 class _SessionEnvHidden:
-    """Hides _SESSION_ONLY_ENV from each item of a session that traces its tests, so no child process observes."""
+    """Hides _SESSION_ONLY_ENV from each item of a session that traces its tests or replays, so no child process
+    observes or replays; a recording or enforcing session's own plugin hides them itself."""
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
@@ -769,14 +771,6 @@ class _ReplayPlugin:
         if replayed:
             config.hook.pytest_deselected(items=replayed)
             items[:] = kept
-
-    @pytest.hookimpl(wrapper=True)
-    def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
-        hidden = _hide_session_env()
-        try:
-            return (yield)
-        finally:
-            os.environ.update(hidden)
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         if self._workeroutput is not None:
