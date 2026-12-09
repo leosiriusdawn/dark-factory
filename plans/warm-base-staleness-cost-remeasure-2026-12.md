@@ -19,22 +19,28 @@ record, [i] inferred.
 
 - **The forced tree-sitter rebuild is gone** [m]. Of 68 window attempt logs,
   none prints a force or re-force message, and the base's 3 run dirs carry
-  the basecommit's input hashes. One seed was built at the basecommit itself,
-  and it wrote 57 units in lint and 54 in test. Under gen.642 every wide seed
-  wrote about 700 per leg.
+  the basecommit's input hashes. On gen.660 itself, the one seed built at the
+  basecommit wrote 57 units in lint and 54 in test, while gen.660 seeds at
+  behind ≥ 1 wrote 725 or more per wide leg. So the ~700 tracks staleness, not a
+  floor. A residual of about 55 units per leg at behind 0 is unexplained; it
+  includes a `tree-sitter-reify` compile in 19 of 26 lint logs, which is not
+  source staleness.
 - **Staleness now costs a step, not a slope** [m]. One commit past the base,
   33 of 44 crates are dirty, and a lint leg writes about 763 units. Scope CPU
   goes from 175 to 570 CPU-s (+395, n=1 at behind 0). Test build wall goes
-  from 246 s to 1,503 s. Above behind 1 the slopes are within noise in every
-  class: task test +2.55 ± 10.1 CPU-s/commit [−17.5, +24.5], spec test
-  +17.9 ± 13.0 [−1.3, +42.7], spec lint +0.16 ± 0.08 [+0.04, +0.29].
+  from 246 s to 1,503 s. Above behind 1 the per-commit slopes are small:
+  every CI either spans 0 or bounds the effect to under a CPU-second or a few
+  build-seconds per commit. Examples: task test +2.55 ± 10.1 CPU-s/commit
+  [−17.5, +24.5], spec test +17.9 ± 13.0 [−1.3, +42.7], spec lint +0.16 ±
+  0.08 [+0.04, +0.29], probe lint build +3.57 ± 1.46 s [+1.71, +6.17].
 - **Promote by need holds** [m]. No N > 0 avoids the step. N = 0 would cost
   3.4 h/day of merge-lane stall to save at most about 0.6 CPU-h/day of probe
   lint plus an unmeasured test step.
 - **N: keep 50** (the conservative N* is 14.5 at k = 8). At the slopes' 95%
-  upper ends, N = 50 costs at most 3.3 CPU-h/day more than N = 15. The point
-  estimate puts N* at 50 for k ≈ 12. Outside k ≈ 1 to 95 the upper-bound N*
-  leaves the 5–50 band.
+  upper ends and k = 8, N = 50 costs at most 3.3 CPU-h/day more than N = 15.
+  For any k from 0 to 95 the excess over the model's N* is at most 6.5
+  CPU-h/day (upper slopes) or 2.7 (point). N* reaches 50 at k ≈ 12 (point)
+  and k ≈ 95 (upper); above 95, evidence reach sets N, not build cost.
 - **Biggest caveat** [i]. The promote rule is only ever offered a
   `_merge-verify` build, and no `_merge-verify` verify ran in the window. So
   the base sat 175 commits behind, with Cargo.lock changed, and was never
@@ -127,7 +133,7 @@ p50 [bootstrap 95% CI] [m]. "Wide" means own closure 0 or 20+; "leaf" means
 - **`ensure` and logs** [m].
   - `ensure` wall p50 is 0.50 s for lint and 0.58 s for test (gen.642: 0.47
     and 0.55).
-  - Of 68 local attempt logs (26 lint, 21 test), none prints "forcing
+  - Of 68 local attempt logs (26 lint, 21 test, 21 type), none prints "forcing
     rebuild", "Re-forcing" or "already applied". 76 logs, laptop ones
     included, print "FRESH".
   - 19 of 26 lint logs and 2 of 21 test logs still compile
@@ -218,7 +224,7 @@ CPU-min/commit.
 
 - **Second method.** OLS and the bin difference agree in sign for every
   build row except probe test (n=9, both CIs span 0). They disagree for task
-  test and probe test scope CPU, where both CIs span 0. Where both put the CI
+  test and task lint scope CPU, where both CIs span 0. Where both put the CI
   on one side of 0, the effect is seconds per run.
 - **The step** (n=1 at behind 0): about +395 CPU-s and +160 s of build per
   lint leg. The test step shows in build wall (246 → 1,503 s) and in units
@@ -283,10 +289,21 @@ anyway. N = 0 means 37 promotes a day, 3.4 h/day of stall. It saves at most
 
 - Promote by need holds.
 - Keep N = 50. N = 15 would save at most 3.3 CPU-h/day (0.4% of 32 cores).
-- That holds for k from about 1 to 95 at the upper-bound slopes, and for k ≥
-  12 at the point estimate. Beyond that range, N is set by evidence reach
-  (behind up to 171 observed) and by the at-once dependency arm, not by
-  build cost.
+- Robustness, by one criterion, the excess C(50) − C(N*) [m, from the
+  model]:
+  - The model's own N* reaches 50 at k ≈ 12 (point slopes) and k ≈ 95
+    (upper slopes). Below those, 50 is above N*, and it rests on the step
+    argument and on that excess.
+  - At the upper slopes the excess is at most 3.3 CPU-h/day for k from 8 to
+    95, and at most 6.5 CPU-h/day (0.85% of 32 cores) for any k from 0 to
+    95. At the point slopes it is at most 2.7 CPU-h/day over the same 0–95.
+  - At k < 1, stall is valued below one CPU-s per second, and the
+    upper-slope N* falls below 5. The excess then nears its 6.5 CPU-h/day
+    ceiling (s·S·25), so whether to cut N there is a ruling on k
+    (Question 3), not a measurement.
+  - At k > 95, N* is above 50 even at the upper slopes. N is then set by
+    evidence reach (no slope is observed beyond behind 171) and by the
+    at-once dependency arm, not by build cost.
 - This rests on present evidence only: a one-seed step baseline, and no
   test-step CPU.
 
@@ -336,4 +353,8 @@ follows:
 - `_mainprobe-<hex>` and `_driftcheck-<hex>` lane classes were added;
 - the graph is parsed at 02e4efa3b4.
 
-`join.py`, `stale.py`, `step3.py`, `fit3.py` and `model4.py` were added.
+`units.py`, `join.py`, `stale.py`, `step3.py`, `fit3.py` and `model4.py`
+were added. The added scripts, and the intermediate CSVs such as
+`step3.csv`, were left in volatile `/tmp/wb10623/` and are not preserved.
+Once `/tmp` is cleared, sections 2–4 can be re-derived only by rewriting
+them from the rules stated above, starting from seat K's scripts.
