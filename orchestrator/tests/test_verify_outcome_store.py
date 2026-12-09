@@ -15,7 +15,9 @@ from pathlib import Path
 import pytest
 from shared.project_layout import verify_outcomes_db
 
+from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_outcome_store import (
+    LOCAL_RUNNER,
     FileLastRun,
     FileRunTotals,
     NodeExecution,
@@ -388,3 +390,7 @@ class TestRecordLegInputs:
         )
         assert ok is False
         assert run_identity(db, run.run_key) is None
+
+
+def test_the_local_runner_is_the_host_pools_local_name() -> None:
+    assert HostPool.local_name == LOCAL_RUNNER

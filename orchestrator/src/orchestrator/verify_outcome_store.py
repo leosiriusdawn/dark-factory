@@ -32,6 +32,7 @@ from typing import TypeVar
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 __all__ = [
+    'LOCAL_RUNNER',
     'FileLastRun',
     'FileRunTotals',
     'NodeExecution',
@@ -124,6 +125,9 @@ CREATE INDEX IF NOT EXISTS idx_test_non_passing_test ON test_non_passing(test);
 """
 
 _ID_LOOKUP_CHUNK = 500
+
+#: The runner name of a verify run in the recording process.
+LOCAL_RUNNER = 'local'
 
 
 class Stage(StrEnum):
