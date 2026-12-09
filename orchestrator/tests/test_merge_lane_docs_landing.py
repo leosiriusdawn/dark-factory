@@ -493,18 +493,20 @@ class _Lane:
         return await wait_responsive(req.result, timeout=_SETTLE_SECS, label=f'{req.task_id} outcome')
 
     async def docs_waiting_for_a_host(self) -> tuple[MergeRequest, MergeRequest, MergeRequest]:
-        """Code requests A (local) and B (remote) verifying, held, and docs-only D waiting for the local host.
-
-        Needs a lane started with *remote_release*, so B stays verifying on the remote.
-        """
+        """Code requests A (local) and B (remote) verifying, held, and docs-only D waiting for the local host."""
         req_a = await self.submit('dl-a', _CODE_CHANGE)
         await poll_responsive(lambda: self.state_of(req_a) == 'verifying', timeout=_SETTLE_SECS, label='A to verify')
         req_b = await self.submit('dl-b', {'pkg/src/pkg/second.py': 'second = 1\n'})
-        await poll_responsive(lambda: self.state_of(req_b) == 'verifying', timeout=_SETTLE_SECS, label='B to verify')
+        await poll_responsive(
+            lambda: self.state_of(req_b) == 'verifying', timeout=_SETTLE_SECS, label='B to verify, held on the remote',
+        )
         req_d = await self.submit('dl-d', _DOCS_CHANGE)
         assert req_d.lane == 'docs'
         await poll_responsive(
             lambda: self.state_of(req_d) == 'awaiting_host', timeout=_SETTLE_SECS, label='D to wait for a host',
+        )
+        assert self.rows(EventType.merge_verify, req_b) == [], (
+            'B already verified: it must stay held on the remote, so pass remote_release to _running_lane'
         )
         return req_a, req_b, req_d
 
