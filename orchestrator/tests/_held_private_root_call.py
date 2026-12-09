@@ -26,8 +26,9 @@ _T = TypeVar('_T')
 class Hold:
     """A held call as the test's event loop sees it: awaitable entry and finish, and its release."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop, held_dir: Path) -> None:
         self._loop = loop
+        self._held_dir = held_dir
         self._entered = asyncio.Event()
         self._finished = asyncio.Event()
         self._released = threading.Event()
@@ -36,10 +37,10 @@ class Hold:
         self._released.set()
 
     async def entered(self) -> None:
-        await wait_responsive(self._entered.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='a held call to enter')
+        await wait_responsive(self._entered.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label=f'a held call directly in {self._held_dir} to enter')
 
     async def finished(self) -> None:
-        await wait_responsive(self._finished.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label='a held call to finish')
+        await wait_responsive(self._finished.wait(), timeout=LEG_STEP_TIMEOUT_SECS, label=f'a held call directly in {self._held_dir} to finish')
 
     def run_held(self, target: Path, call: Callable[[], _T]) -> _T:
         self._loop.call_soon_threadsafe(self._entered.set)
@@ -60,7 +61,7 @@ def held_under_private_roots(
     every other call passes straight through. Leaving the block releases every held call."""
     real = getattr(module, name)
     held_dir = private_roots_dir() if under is None else under
-    hold = Hold(asyncio.get_running_loop())
+    hold = Hold(asyncio.get_running_loop(), held_dir)
 
     def held(target: Any, *args: Any, **kwargs: Any) -> Any:
         if not isinstance(target, (str, os.PathLike)) or Path(target).parent != held_dir or unless(Path(target)):
