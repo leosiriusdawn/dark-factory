@@ -94,8 +94,8 @@ class TestReconFlagMarkerWriteGate:
         """Same source/kind metadata but non-recon agent_id -> allowed through.
 
         The gate must NOT fire for agent_ids that don't start with
-        'recon-stage-' (consistent with the sibling count_snapshot/
-        mixed_framing guards — non-recon agents are unaffected).
+        'recon-stage-' (consistent with the sibling mixed_framing guard —
+        non-recon agents are unaffected).
         """
         mock_service = AsyncMock()
         _mem_result = MagicMock()

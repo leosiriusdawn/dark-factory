@@ -343,6 +343,7 @@ class TestRetiredReconStatusGates:
     @staticmethod
     async def _in_progress_task(store: TaskFactsStore, interceptor: AsyncMock) -> str:
         task_id = await store.add('Ship the fix', status='in-progress')
+        # Reproduces the retired premature-completion gate's trigger, so a revived gate fails these tests.
         interceptor.get_statuses = AsyncMock(return_value={task_id: 'in-progress'})
         return task_id
 

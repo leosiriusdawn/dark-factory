@@ -13,8 +13,8 @@ order). Distinct from the task 2319/2351 WRITE-TIME under-invalidation guard
 (``_invalidate_stale_superseded_ttl_edges`` in memory_service.py), which only
 fires when a NEW conflicting episode is written — a consumed/expired override
 with no new write never trips it. This module is the recurring deterministic
-sweep that closes that gap, in the shape task 2613's sweep set: pure lexical
-extractor(s) + pure decision core + best-effort async orchestrator.
+sweep that closes that gap: pure lexical extractor(s) + pure decision core +
+best-effort async orchestrator.
 
 Design decisions (captured in plan.json):
 
@@ -38,17 +38,15 @@ Design decisions (captured in plan.json):
   OR (TTL edge whose live ``ttl_until`` has elapsed). A task still present with
   any live override never selects — conservative under-invalidation
   (self-heals next cycle) is the correct bias for an irreversible
-  invalidation, mirroring 2613's invalidate-only-on-positively-terminal
-  fail-safe.
+  invalidation: an edge is retired only on a positive staleness answer.
 - Subject task_id is extracted lexically from LLM-generated edge fact text:
   gate on the "priority override" phrase, then a SINGLE ``TASK_REF_RE``
-  subject id; multi-subject and no-subject facts are never candidates
-  (mirrors 2613's count-only exclusion).
+  subject id; multi-subject and no-subject facts are never candidates,
+  because a fact naming several tasks cannot be judged stale by one of them.
 - The live overrides-DB read is replicated in-module via
   ``shared.async_sqlite_base`` plumbing (no orchestrator import, no
   ``server.tools`` import — that would create an import cycle), injectable
-  into the orchestrator for hermetic tests (mirroring how 2613 injects
-  ``taskmaster``).
+  into the orchestrator so tests run hermetically without a live database.
 
 Best-effort throughout: a transient read failure aborts the cycle no-op (self-heals next cycle); a
 per-edge ``update_edge`` failure does NOT abort the loop;
@@ -128,14 +126,15 @@ def extract_priority_override_task_id(fact: str) -> int | None:
     - *fact* has no single distinct extractable subject: either zero
       ``TASK_REF_RE`` ids, or two-or-more distinct ids (a multi-subject event
       record). Requiring exactly one distinct subject excludes multi-id
-      records from candidacy, mirroring 2613's count-only exclusion.
+      records from candidacy: one subject's state cannot decide a fact
+      that names several.
 
     Algorithm:
       1. Gate on ``_PRIORITY_OVERRIDE_GATE_RE`` against the raw fact text;
          short-circuit to None when absent.
       2. Collect ``TASK_REF_RE`` subject ids ('task N' / 'df N' / '#N' /
-         'task/N' — the shared task-reference grammar 2613 and recon_prose_grammar
-         already use, so this stays in sync if that grammar changes; the
+         'task/N' — the shared task-reference grammar recon_prose_grammar
+         owns, so this stays in sync if that grammar changes; the
          slash form was admitted by task 3403). Return the id iff
          exactly one distinct id is present, else None. Bare digits without a
          task/df/# prefix (dates, TTL seconds, pin orders) are never
@@ -214,7 +213,7 @@ def select_stale_priority_override_edges(
     ``ttl_until``) is never selected. A transient read gap or still-live
     override can only UNDER-select (self-heals next cycle), never wrongly
     retire a valid edge — the correct fail-safe bias for an irreversible
-    invalidation, mirroring 2613's invalidate-only-on-positively-terminal.
+    invalidation: only a positive staleness answer retires an edge.
 
     Args:
         edges: Candidate edges (as returned by ``flatten_dedup_edges``).
@@ -418,8 +417,8 @@ async def sweep_stale_priority_override_edges(
         run_id: Reconciliation run id, threaded through as update_edge's
             causation_id.
         read_live: Async live-override reader; defaults to
-            ``read_live_override_state``. Injected in tests (mirroring how
-            2613 injects ``taskmaster``). Resolved at call time (not as a
+            ``read_live_override_state``. Injected in tests so they need
+            no live overrides database. Resolved at call time (not as a
             bound default) so a monkeypatch of the module-level
             ``read_live_override_state`` is honored by the default path.
         now: Invalidation + TTL-comparison timestamp; defaults to

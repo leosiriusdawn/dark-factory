@@ -317,8 +317,7 @@ class TestAddMemoryNearDuplicateGate:
         A write that omits category (auto-classified downstream by the
         service) is not covered by this write-time guard. This is
         best-effort scoping, mirroring the explicit-category pattern the
-        existing recon-stage guards (count_snapshot / mixed_temporal_framing
-        / conflicting_task_status) already use.
+        recon-stage mixed_temporal_framing guard already uses.
         """
         mock_service = AsyncMock()
         mock_service.search.return_value = [search_candidate(id_='m1', score=0.97)]

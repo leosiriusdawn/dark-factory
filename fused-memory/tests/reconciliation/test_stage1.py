@@ -3103,7 +3103,7 @@ class TestDegenerateTaskNodeSweepGuards:
 
 
 # ---------------------------------------------------------------------------
-# task 2613 step-11 (RED) / step-12 (GREEN): stale status-snapshot edge sweep wiring
+# Stage 1 runs no status-snapshot sweep (task 10087)
 # ---------------------------------------------------------------------------
 
 
