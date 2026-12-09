@@ -203,7 +203,7 @@ citation re-enters the SAME resolver, so both producers inherit one status
 policy, one done-suppression ceiling and one set of ``stats`` counters
 rather than forking a second.  Discovery is HIT-only, FOREIGN-only, scoped
 to flags whose text actually ASSERTS nothing has been filed
-(:func:`_asserts_never_tracked` — the complaint class the gate answers, not
+(:func:`asserts_never_tracked` — the complaint class the gate answers, not
 every carried-forward flag), prefers an OPEN match over an already-``done``
 one, and is lazy (a cycle with no qualifying flag issues zero ``get_tasks``
 calls), and its citation is an in-memory gate input that never reaches the
@@ -397,6 +397,16 @@ from fused_memory.reconciliation.task_corroboration import (
     confirm_task_present,
     corroborate_task_lookups,
     safe_get_task,
+)
+from fused_memory.reconciliation.tracked_task_terms import (
+    ABANDONED_TASK_STATUS_VALUES,
+    NON_CANCELLED_TASK_STATUSES,
+    CoverageMatch,
+    TrackedTask,
+    asserts_never_tracked,
+    extract_tracked_task_terms,
+    match_extracted_tracked_tasks,
+    significant_terms,
 )
 from fused_memory.utils.async_utils import gather_collect
 
@@ -1572,7 +1582,7 @@ async def dedup_flags(
     # flag while pinning tens of MB live for the whole call.  Populated LAZILY
     # — a cycle with no qualifying flag never touches it, so it stays empty and
     # no get_tasks call is issued at all.
-    discovery_tracked_terms: dict[str, list[_TrackedTask] | None] = {}
+    discovery_tracked_terms: dict[str, list[TrackedTask] | None] = {}
     for flag in flags:
         sig = compute_marker_signature(flag, project_id=project_id)
         if sig is None:
@@ -2988,28 +2998,6 @@ def _cited_task_corroborated(cited: dict[str, Any], get_task_result: object) -> 
     )
 
 
-#: Task statuses that mean the work was ABANDONED rather than merely filed
-#: (task 4381 amendment).  This is the NAMED SEAM the module's two
-#: cross-project guards share, and it exists because the semantics being
-#: encoded are "this status means the work was FILED and not abandoned" —
-#: which a "everything except CANCELLED" derivation gets backwards for any
-#: future abandonment-flavoured member (``rejected``, ``wontfix``,
-#: ``obsolete``).  Such a status would otherwise SILENTLY gain suppression
-#: power over a never-tracked finding, which is exactly the permanent-
-#: silencing failure mode the CANCELLED exclusion exists to prevent.  Adding
-#: one is now a one-line edit here rather than a behavioural change nobody
-#: reviewed.
-_ABANDONED_TASK_STATUSES: frozenset[TaskStatus] = frozenset({TaskStatus.CANCELLED})
-
-#: The raw string values of :data:`_ABANDONED_TASK_STATUSES`, for comparing
-#: against a backend-supplied ``status`` string.  (``TaskStatus`` is a
-#: ``StrEnum``, so this is equality-compatible with the members themselves;
-#: the explicit projection keeps the intent legible at the call site.)
-_ABANDONED_TASK_STATUS_VALUES: frozenset[str] = frozenset(
-    s.value for s in _ABANDONED_TASK_STATUSES
-)
-
-
 async def _safe_get_task_or_none(
     taskmaster: Any,
     task_id: Any,
@@ -3079,7 +3067,7 @@ def _cited_fix_task_live(cited: dict[str, Any], get_task_result: object) -> bool
        indistinguishable from it.
     2. **The status policy is "filed and not abandoned"** (Leo's ruling,
        2026-08-17, task 4381 / esc-3841-1).  Any status outside
-       :data:`_ABANDONED_TASK_STATUS_VALUES` counts, INCLUDING ``pending`` and
+       :data:`ABANDONED_TASK_STATUS_VALUES` counts, INCLUDING ``pending`` and
        ``blocked``: the complaint these findings raise is literally "no fix
        task has been filed", which a filed-but-unstarted task already answers.
        An ABANDONED (today: ``cancelled``) task must NOT count — treating it as
@@ -3120,7 +3108,7 @@ def _cited_fix_task_live(cited: dict[str, Any], get_task_result: object) -> bool
         return False
     # confirm_task_present already proved get_task_result is a dict.
     status = get_task_result.get('status')  # type: ignore[union-attr]
-    return isinstance(status, str) and status not in _ABANDONED_TASK_STATUS_VALUES
+    return isinstance(status, str) and status not in ABANDONED_TASK_STATUS_VALUES
 
 
 class _LiveFixTask(NamedTuple):
@@ -3454,285 +3442,6 @@ async def filter_false_phantom_task_creation_flags(
 # Already-tracked systemic-pattern guard (task-2416)
 # --------------------------------------------------------------------------- #
 
-#: Every task status EXCEPT ``cancelled`` — the "filed and not cancelled"
-#: vocabulary :func:`filter_already_tracked_systemic_patterns` queries with,
-#: superseding task 2416's original ``statuses=['done']`` pin under Leo's
-#: 2026-08-17 ruling (task 4381 / esc-3841-1): a task that has merely been
-#: FILED already answers a finding whose complaint is that no task was filed,
-#: while a CANCELLED one must never suppress or the complaint is silenced
-#: forever.
-#:
-#: DERIVED from ``shared.task_statuses.TaskStatus`` (the closed status
-#: vocabulary) minus the NAMED abandonment set
-#: :data:`_ABANDONED_TASK_STATUSES`, rather than hardcoded as a literal or
-#: spelled as an inline ``is not CANCELLED`` test.  A status added to the
-#: vocabulary later is therefore included here automatically, while a future
-#: ABANDONMENT status is excluded by a one-line edit at the named seam instead
-#: of silently gaining suppression power over never-tracked findings (task 4381
-#: amendment).  Sorted for a stable, assertable ordering.
-_NON_CANCELLED_TASK_STATUSES: list[str] = sorted(
-    s.value for s in TaskStatus if s not in _ABANDONED_TASK_STATUSES
-)
-
-#: Fixed lexicon of phrases that assert an idea/pattern was never converted
-#: into a tracked task.  Case-insensitive substring match
-#: (:func:`_asserts_never_tracked`), mirroring
-#: _CORRECTION_LANGUAGE_SUBSTRINGS' fixed-lexicon approach.
-#:
-#: **Every entry MUST retain a negation token** ('no ', 'never', or 'not ').
-#: Because matching is plain case-insensitive substring containment, an
-#: entry that drops its negation matches the OPPOSITE claim: e.g. 'fix task
-#: has been filed' (no negation) matches 'A fix task has been filed for
-#: this recurring finding' — a finding announcing that a task DOES exist —
-#: which would let this filter DROP a real, unresolved complaint and
-#: silence it permanently. This is why 'has been filed', 'task has been
-#: filed' and 'fix task has been filed' are deliberately NOT entries here,
-#: even though they would otherwise widen coverage.
-#:
-#: The seven task-4711 entries below ('no task has been filed' ..
-#: 'task has not been filed') were added to reach the "no fix task has
-#: been filed" complaint class — the wording of Leo's 2026-08-17 ruling on
-#: gate 3841, from the originating know_live flag e3527208 / dark_factory
-#: task 598 — which the original five "never .../no tracked task" entries
-#: did not match. Two other candidates were considered and deliberately
-#: EXCLUDED as over-broad: 'untracked' (matches unrelated findings like
-#: 'The git working tree has untracked files ...' — cf. flag_types
-#: untracked_process_gap, git_working_tree_missing_operator_decision) and
-#: 'no task' (matches 'This flag has no task_id attached, so Stage 2
-#: cannot route it.'). See TestNeverTrackedLexiconWidening in
-#: test_flag_dedup.py for the reproduced counterexamples backing both
-#: exclusions.
-#:
-#: task-4711 REVIEW-AMENDMENT narrowing: the entries below are not the
-#: literal wording first landed. 'no fix task has been filed' was dropped
-#: — it is entirely subsumed by 'no fix task has been' (any text
-#: containing the former already contains the latter), so keeping both was
-#: dead weight in the frozenset. The bare 'no fix task', 'no follow-up
-#: task' and 'not been filed' entries were over-broad generics of exactly
-#: the kind excluded above, reproduced as false candidates: 'no fix task'
-#: matched 'The flag has no fix task id recorded in metadata.';
-#: 'no follow-up task' matched 'No follow-up task ordering is enforced by
-#: the scheduler.'; 'not been filed' matched 'The escalation record shows
-#: the decision has not been filed yet.' (subject is a decision, not a
-#: task). Anchoring each to '...has been'/'task has not been filed'
-#: preserves the originating wording (still reachable as a substring)
-#: while excluding all three counterexamples. An unhyphenated 'no follow
-#: up task has been' variant sits alongside the hyphenated one since
-#: matching is plain substring containment with no whitespace/punctuation
-#: normalisation.
-#:
-#: _STOPWORDS is deliberately NOT extended with 'fix' even though it is now
-#: boilerplate from the "no fix task has been filed" wrapper: stopwording a
-#: term shrinks the denominator of every candidate's coverage computation,
-#: which makes the filter strictly LOOSER (more false drops) for every
-#: caller of _significant_terms, not just this widened class.
-_NEVER_TRACKED_PHRASES: frozenset[str] = frozenset({
-    'never converted to a tracked task',
-    'was never converted to a task',
-    'never tracked',
-    'never filed as a task',
-    'no tracked task',
-    # task 4711 additions, re-anchored by the review-amendment pass — see
-    # the docstring above for the negation-token invariant and the
-    # deliberately excluded/narrowed 'untracked', 'no task', bare 'no fix
-    # task', bare 'no follow-up task' and bare 'not been filed'.
-    'no task has been filed',
-    'no fix task has been',
-    'no follow-up task has been',
-    'no follow up task has been',
-    'no task exists',
-    'never been filed',
-    'task has not been filed',
-})
-
-#: Small English + domain stopword set for _significant_terms.  The domain
-#: words (e.g. 'never', 'tracked', 'task', 'idea') are deliberately excluded
-#: from the key-term set because they are boilerplate from the never-tracked
-#: assertion wrapper itself, not part of the distinctive idea a candidate
-#: finding is about — keeping them would dilute coverage matching against an
-#: unrelated done task that happens to also mention "task".
-_STOPWORDS: frozenset[str] = frozenset({
-    # Common English stopwords.
-    'the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'at', 'for',
-    'is', 'are', 'was', 'were', 'be', 'been', 'being', 'this', 'that',
-    'these', 'those', 'with', 'as', 'by', 'from', 'it', 'its', 'into',
-    'over', 'than', 'then', 'not', 'no', 'but', 'if', 'so', 'do', 'does',
-    'has', 'have', 'had', 'will', 'would', 'should', 'could', 'can', 'may',
-    'about', 'each', 'every', 'any', 'all', 'more', 'most', 'such', 'via',
-    'once', 'again', 'also', 'out', 'up', 'down',
-    # Domain / boilerplate words from the never-tracked assertion wrapper.
-    'never', 'tracked', 'track', 'task', 'tasks', 'converted', 'convert',
-    'idea', 'pattern', 'systemic', 'filed', 'file', 'finding', 'findings',
-})
-
-#: Splits on runs of non-alphanumeric characters — underscore and punctuation
-#: are both treated as separators so identifier-style terms like
-#: 'project_status_correction' or 'get_statuses' split into their component
-#: words, which is what lets them overlap with a done task's prose title/
-#: description.
-_TERM_SPLIT_RE: re.Pattern[str] = re.compile(r'[^a-z0-9]+')
-
-
-class _CoverageMatch(NamedTuple):
-    """The best already-tracked task covering one systemic-pattern candidate."""
-
-    project_id: str
-    task_id: Any
-    coverage: float
-    #: The matched task's ``status`` as the bulk listing reported it, or
-    #: ``None`` when it carried none (task 4864 amendment).  Read only by the
-    #: discovery path's non-``done`` preference — see
-    #: :func:`_match_extracted_tracked_tasks`' *prefer_non_done*.  Defaulted so
-    #: every pre-existing construction of this tuple is unaffected.
-    status: str | None = None
-
-
-class _TrackedTask(NamedTuple):
-    """One already-filed task, reduced to exactly what coverage matching needs.
-
-    :func:`_extract_tracked_task_terms` turns a fetched task dict into one of
-    these and drops the dict, so a project's multi-MB payload becomes
-    garbage-collectable as soon as its terms are extracted — including when a
-    caller RETAINS the result for a whole batch, as ``dedup_flags``' discovery
-    memo does.
-    """
-
-    project_id: str
-    task_id: Any
-    status: str | None
-    terms: set[str]
-
-
-def _extract_tracked_task_terms(
-    project_ids: list[str],
-    project_task_lists: list[list[Any] | None],
-) -> list[list[_TrackedTask] | None]:
-    """Extract each task's key terms, per project, aligned with *project_ids*.
-
-    The EXPENSIVE half of coverage matching, split out of
-    :func:`_match_already_tracked_candidates` so a caller matching MANY
-    candidates against the SAME backlog pays for it once rather than once per
-    candidate (task 4864 amendment).  Measured against the live dark_factory
-    backlog, term extraction alone is ~0.6s of blocking CPU for ~4.2k tasks /
-    ~8MB of description text, multiplied by the number of known projects
-    queried; memoising the raw task lists instead of these terms does NOT
-    avoid that cost, it only avoids the re-fetch.
-
-    A ``None`` entry in *project_task_lists* means that project's lookup
-    FAILED and is preserved as ``None`` in the result, so a caller can still
-    distinguish "every project errored" from "every project is empty" after
-    the raw lists are gone.  Tasks that are not dicts, that carry an ABANDONED
-    status (:data:`_ABANDONED_TASK_STATUS_VALUES` — belt-and-braces, since the
-    query already excludes them, so that a backend ignoring the ``statuses``
-    kwarg still cannot permanently silence a complaint), or whose title +
-    description yield no key terms at all cannot match and are dropped here.
-
-    Pure, sync, no I/O, no logging — safe to hand to :func:`asyncio.to_thread`
-    — and never raises.
-    """
-    extracted: list[list[_TrackedTask] | None] = []
-    for project_id, tasks in zip(project_ids, project_task_lists, strict=True):
-        if tasks is None:
-            extracted.append(None)
-            continue
-        tracked: list[_TrackedTask] = []
-        for task in tasks:
-            if not isinstance(task, dict):
-                continue
-            status = task.get('status')
-            if isinstance(status, str) and status in _ABANDONED_TASK_STATUS_VALUES:
-                continue
-            task_terms = _significant_terms(
-                f"{task.get('title') or ''} {task.get('description') or ''}"
-            )
-            if not task_terms:
-                continue
-            tracked.append(_TrackedTask(
-                project_id,
-                task.get('id'),
-                status if isinstance(status, str) else None,
-                task_terms,
-            ))
-        extracted.append(tracked)
-    return extracted
-
-
-def _match_extracted_tracked_tasks(
-    tracked: list[_TrackedTask],
-    candidate_terms: list[set[str]],
-    min_key_terms: int,
-    match_coverage: float,
-    min_task_term_precision: float,
-    *,
-    prefer_non_done: bool = False,
-) -> dict[int, _CoverageMatch]:
-    """Return ``{candidate index -> best covering task}`` over pre-extracted *tracked*.
-
-    The CHEAP half of coverage matching: the O(candidates x tasks)
-    set-intersection sweep, with no term extraction at all (that is
-    :func:`_extract_tracked_task_terms`, whose result a batching caller
-    memoises).
-
-    A candidate with fewer than *min_key_terms* distinct terms (or none at all,
-    which would otherwise divide by zero) is never matched — too little signal
-    to trust a coverage match.  A task qualifies only when it covers at least
-    *match_coverage* of the candidate's terms AND at least
-    *min_task_term_precision* of the task's own terms come from that overlap.
-
-    Among qualifying tasks the highest coverage wins, ties going to the first
-    seen.  When *prefer_non_done* is set, a non-``done`` qualifying task
-    outranks a ``done`` one REGARDLESS of coverage (task 4864 amendment): the
-    discovery path feeds its single match to a gate whose ``done`` branch is
-    bounded to :data:`_MAX_DONE_FIX_TASK_SUPPRESSION_CYCLES` cycles, so letting
-    a marginally-better ``done`` task beat a still-open one would burn that
-    ceiling and re-assert the finding — logging "the cited fix task is done yet
-    the finding keeps recurring" — while an OPEN fix task for it sits in the
-    same backlog.  Off by default, so
-    :func:`filter_already_tracked_systemic_patterns`, which only asks whether
-    the idea is tracked AT ALL, keeps its pure highest-coverage semantics.
-
-    Pure, sync, no I/O, no logging (the caller owns the drop log so it stays on
-    the event loop) — never raises.
-    """
-    def _rank(match: _CoverageMatch) -> tuple[int, float]:
-        """Sort key ``(open_rank, coverage)``.
-
-        *open_rank* is constant unless *prefer_non_done*, in which case a
-        ``done`` task ranks below every non-``done`` one at any coverage.
-        """
-        open_rank = (
-            0 if (prefer_non_done and match.status == TaskStatus.DONE.value) else 1
-        )
-        return (open_rank, match.coverage)
-
-    matches: dict[int, _CoverageMatch] = {}
-    for index, finding_terms in enumerate(candidate_terms):
-        if not finding_terms or len(finding_terms) < min_key_terms:
-            continue
-        best: _CoverageMatch | None = None
-        for entry in tracked:
-            overlap = len(finding_terms & entry.terms)
-            coverage = overlap / len(finding_terms)
-            if coverage < match_coverage:
-                continue
-            # Precision floor: an overlap that clears match_coverage can still
-            # be incidental if the task's own description is large and generic
-            # (reviewer_comprehensive, task 2416 amendment) — a qualifying task
-            # must also derive a meaningful share of its own terms from the
-            # overlap, not just happen to contain it somewhere in a much
-            # larger, unrelated body of text.
-            if overlap / len(entry.terms) < min_task_term_precision:
-                continue
-            match = _CoverageMatch(
-                entry.project_id, entry.task_id, coverage, entry.status,
-            )
-            if best is None or _rank(match) > _rank(best):
-                best = match
-        if best is not None:
-            matches[index] = best
-    return matches
-
-
 def _match_already_tracked_candidates(
     project_ids: list[str],
     project_task_lists: list[list[Any] | None],
@@ -3740,7 +3449,7 @@ def _match_already_tracked_candidates(
     min_key_terms: int,
     match_coverage: float,
     min_task_term_precision: float,
-) -> dict[int, _CoverageMatch]:
+) -> dict[int, CoverageMatch]:
     """Return ``{candidate index -> best covering task}`` for the drops to make.
 
     The whole CPU-bound half of :func:`filter_already_tracked_systemic_patterns`
@@ -3751,8 +3460,8 @@ def _match_already_tracked_candidates(
     loop for seconds on any cycle that has a never-tracked candidate.
 
     Since task 4864 this is a thin composition of
-    :func:`_extract_tracked_task_terms` and
-    :func:`_match_extracted_tracked_tasks` — behaviour identical, but the two
+    :func:`extract_tracked_task_terms` and
+    :func:`match_extracted_tracked_tasks` — behaviour identical, but the two
     halves are separately callable so ``dedup_flags``' discovery path can
     memoise the expensive extraction across a batch instead of repeating it per
     flag.  Those two docstrings carry the measurements and the full semantics.
@@ -3765,50 +3474,19 @@ def _match_already_tracked_candidates(
     """
     tracked = [
         entry
-        for per_project in _extract_tracked_task_terms(
+        for per_project in extract_tracked_task_terms(
             project_ids, project_task_lists,
         )
         if per_project is not None
         for entry in per_project
     ]
-    return _match_extracted_tracked_tasks(
+    return match_extracted_tracked_tasks(
         tracked,
         candidate_terms,
         min_key_terms,
         match_coverage,
         min_task_term_precision,
     )
-
-
-def _asserts_never_tracked(text: str) -> bool:
-    """Return True iff *text* asserts that an idea/pattern was never tracked as a task.
-
-    Case-insensitive substring match against the fixed lexicon
-    :data:`_NEVER_TRACKED_PHRASES`, mirroring :func:`_has_correction_language`'s
-    fixed-lexicon substring approach.
-
-    Pure, sync, no I/O.
-    """
-    if not text:
-        return False
-    lowered = text.lower()
-    return any(phrase in lowered for phrase in _NEVER_TRACKED_PHRASES)
-
-
-def _significant_terms(text: str) -> set[str]:
-    """Extract the distinctive lowercase key terms from *text*.
-
-    Lowercases *text*, splits on runs of non-alphanumeric characters (see
-    :data:`_TERM_SPLIT_RE`), then drops stopwords (:data:`_STOPWORDS`) and
-    tokens shorter than 3 characters.  Returns a deduped set — callers only
-    ever measure set overlap (coverage), never sequence.
-
-    Pure, sync, no I/O.
-    """
-    if not text:
-        return set()
-    tokens = _TERM_SPLIT_RE.split(text.lower())
-    return {t for t in tokens if len(t) >= 3 and t not in _STOPWORDS}
 
 
 #: The ``flag_type`` spellings of a systemic-pattern finding.  The filter drops
@@ -3828,7 +3506,7 @@ def _is_systemic_pattern_candidate(flag: dict[str, Any]) -> bool:
     :data:`SYSTEMIC_PATTERN_FAMILY` matches its ``flag_type`` (LLM-authored
     flags may carry the finding kind under either field — checking both is
     robust to shaping/naming drift) AND its ``description`` asserts
-    never-tracked language per :func:`_asserts_never_tracked`.
+    never-tracked language per :func:`asserts_never_tracked`.
 
     Pure, sync, no I/O.
     """
@@ -3837,7 +3515,7 @@ def _is_systemic_pattern_candidate(flag: dict[str, Any]) -> bool:
         or SYSTEMIC_PATTERN_FAMILY.matches(flag.get('flag_type'))
     ):
         return False
-    return _asserts_never_tracked(flag.get('description') or '')
+    return asserts_never_tracked(flag.get('description') or '')
 
 
 async def filter_already_tracked_systemic_patterns(
@@ -3862,13 +3540,13 @@ async def filter_already_tracked_systemic_patterns(
     there are ZERO candidates in the batch this returns immediately WITHOUT
     issuing any ``get_tasks`` call at all.
 
-    A candidate whose :func:`_significant_terms` count is below
+    A candidate whose :func:`significant_terms` count is below
     ``min_key_terms`` is KEPT unconditionally, with no match attempted —
     too few distinctive terms to trust a coverage match.  Otherwise, fetches
     each known project's non-cancelled tasks ONCE via ``taskmaster.get_tasks(
-    project_root, statuses=_NON_CANCELLED_TASK_STATUSES)`` and precomputes
+    project_root, statuses=NON_CANCELLED_TASK_STATUSES)`` and precomputes
     each task's key terms from ``title`` + ``description``
-    (:func:`_significant_terms`).  A candidate is DROPPED iff some tracked
+    (:func:`significant_terms`).  A candidate is DROPPED iff some tracked
     task's key terms cover at least ``match_coverage`` (fraction) of the
     candidate's own key terms (extracted from its ``description``):
     ``|finding_terms ∩ task_terms| / |finding_terms|``, AND that same task's
@@ -3899,7 +3577,7 @@ async def filter_already_tracked_systemic_patterns(
     filter.  ``cancelled`` is the one excluded status: a cancelled task means
     the work was explicitly abandoned, so letting it suppress would silence
     the complaint forever.  The vocabulary is DERIVED from
-    :data:`_NON_CANCELLED_TASK_STATUSES` (itself derived from
+    :data:`NON_CANCELLED_TASK_STATUSES` (itself derived from
     ``shared.task_statuses.TaskStatus``), and a task whose ``status`` is
     ``'cancelled'`` is ALSO skipped client-side, so a backend that ignores
     the ``statuses`` kwarg still cannot cause a false suppression.
@@ -3969,7 +3647,7 @@ async def filter_already_tracked_systemic_patterns(
     for i, flag in enumerate(flags):
         if _is_systemic_pattern_candidate(flag):
             candidate_positions.append(i)
-            candidate_terms.append(_significant_terms(flag.get('description') or ''))
+            candidate_terms.append(significant_terms(flag.get('description') or ''))
 
     if not candidate_positions:
         # No candidates at all — skip the get_tasks fan-out entirely, not just
@@ -3996,7 +3674,7 @@ async def filter_already_tracked_systemic_patterns(
         """
         try:
             result = await taskmaster.get_tasks(
-                project_root, statuses=_NON_CANCELLED_TASK_STATUSES,
+                project_root, statuses=NON_CANCELLED_TASK_STATUSES,
             )
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
             raise
@@ -4090,7 +3768,7 @@ async def _discover_foreign_fix_task_citations(
     project_id: str,
     candidates: list[dict[str, Any]],
     *,
-    tracked_terms_cache: dict[str, list[_TrackedTask] | None] | None = None,
+    tracked_terms_cache: dict[str, list[TrackedTask] | None] | None = None,
     get_task_cache: dict[tuple[str, str], Any] | None = None,
     min_key_terms: int = _DISCOVERY_MIN_KEY_TERMS,
     match_coverage: float = _DISCOVERY_MATCH_COVERAGE,
@@ -4125,20 +3803,20 @@ async def _discover_foreign_fix_task_citations(
     HIT at all — strictly worse than the inertness this fixes.  This function
     therefore takes the flags read-only and never mutates them.
 
-    **Reused wholesale**: :func:`_significant_terms` for candidate terms and
+    **Reused wholesale**: :func:`significant_terms` for candidate terms and
     :func:`_match_already_tracked_candidates` for the matching sweep — the
     same pure, ``asyncio.to_thread``-safe matcher
     :func:`filter_already_tracked_systemic_patterns` uses, called off the
     event loop for the same reason (~0.6s of blocking CPU per project on a
     real backlog), including its client-side
-    :data:`_ABANDONED_TASK_STATUS_VALUES` skip so a backend that ignores the
+    :data:`ABANDONED_TASK_STATUS_VALUES` skip so a backend that ignores the
     ``statuses`` kwarg still cannot let a CANCELLED task be discovered and
     silence a complaint forever.
 
     **CANDIDACY IS NARROWED TO THE COMPLAINT CLASS THE GATE ANSWERS**
     (task 4864 amendment).  A candidate is only matched when its description
     actually ASSERTS that nothing has been filed, per
-    :func:`_asserts_never_tracked` — the same lexicon
+    :func:`asserts_never_tracked` — the same lexicon
     :func:`_is_systemic_pattern_candidate` uses, widened by task 4711 to reach
     the "no fix task has been filed" wording.  Without that predicate this
     would apply to EVERY carried-forward flag, replacing the citation path's
@@ -4150,7 +3828,7 @@ async def _discover_foreign_fix_task_citations(
     the flags that actually make the assertion.
 
     **A ``done`` match NEVER beats an open one** (*prefer_non_done*, see
-    :func:`_match_extracted_tracked_tasks`).  Exactly one citation is
+    :func:`match_extracted_tracked_tasks`).  Exactly one citation is
     synthesised per candidate, and the gate bounds a ``done`` fix task to
     :data:`_MAX_DONE_FIX_TASK_SUPPRESSION_CYCLES` cycles — so a marginally
     better-covering ``done`` task winning over a still-open one would burn that
@@ -4196,13 +3874,13 @@ async def _discover_foreign_fix_task_citations(
             batch shape is kept because the reused matcher is batch-shaped and
             a single ``to_thread`` hop can serve any number of candidates.
         tracked_terms_cache: OPTIONAL ``project_id ->
-            list[_TrackedTask] | None`` memo shared by the caller across every
+            list[TrackedTask] | None`` memo shared by the caller across every
             flag in one batch, so N qualifying flags fetch AND term-extract
             each project's backlog ONCE, not N times.  It holds the EXTRACTED
             TERMS rather than the raw ``get_tasks`` payloads deliberately
             (task 4864 amendment): extraction — not the fetch — is the
             expensive half (~0.6s of blocking CPU per ~4.2k-task project, see
-            :func:`_extract_tracked_task_terms`), so memoising the payloads
+            :func:`extract_tracked_task_terms`), so memoising the payloads
             alone would still pay it once per flag while additionally pinning
             tens of MB of task dicts live for the whole ``dedup_flags`` call.
             A failed lookup caches ``None`` and is not retried within the
@@ -4237,8 +3915,8 @@ async def _discover_foreign_fix_task_citations(
     for flag in candidates:
         description = (flag.get('description') or '') if isinstance(flag, dict) else ''
         candidate_terms.append(
-            _significant_terms(description)
-            if _asserts_never_tracked(description)
+            significant_terms(description)
+            if asserts_never_tracked(description)
             else set()
         )
     if not any(len(terms) >= min_key_terms for terms in candidate_terms):
@@ -4269,7 +3947,7 @@ async def _discover_foreign_fix_task_citations(
         """
         try:
             result = await taskmaster.get_tasks(
-                project_root, statuses=_NON_CANCELLED_TASK_STATUSES,
+                project_root, statuses=NON_CANCELLED_TASK_STATUSES,
             )
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
             raise
@@ -4300,7 +3978,7 @@ async def _discover_foreign_fix_task_citations(
         # after.  Memoising `fetched` instead would re-extract every task of
         # every foreign project for every qualifying flag.
         extracted = await asyncio.to_thread(
-            _extract_tracked_task_terms,
+            extract_tracked_task_terms,
             [cited_project_id for cited_project_id, _root in uncached],
             fetched,
         )
@@ -4322,9 +4000,9 @@ async def _discover_foreign_fix_task_citations(
     # The coverage sweep is still pure CPU over every extracted task; run it
     # OFF the event loop exactly as the sibling filter does.  prefer_non_done
     # keeps an already-`done` task from beating a still-open one — see
-    # _match_extracted_tracked_tasks.
+    # match_extracted_tracked_tasks.
     matches = await asyncio.to_thread(
-        _match_extracted_tracked_tasks,
+        match_extracted_tracked_tasks,
         [entry for tracked in per_project if tracked is not None for entry in tracked],
         candidate_terms,
         min_key_terms,

@@ -9540,9 +9540,8 @@ class TestDiscoverForeignFixTaskCitations:
     async def test_matching_foreign_task_yields_citation_with_live_title(self):
         """(i) HEADLINE: a candidate covered by a live FOREIGN task produces a
         ``{project_id, task_id, title}`` citation, titled from the LIVE record."""
-        from fused_memory.reconciliation.tracked_task_terms import NON_CANCELLED_TASK_STATUSES
-
         from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
+        from fused_memory.reconciliation.tracked_task_terms import NON_CANCELLED_TASK_STATUSES
 
         flag = self._candidate()
         taskmaster = self._taskmaster({'/df': [self._covering_task()]})
@@ -9677,9 +9676,8 @@ class TestDiscoverForeignFixTaskCitations:
         """(iv) A candidate with fewer than ``min_key_terms`` distinctive terms
         is never matched — too little signal to trust a coverage match — and
         because no candidate qualifies, no ``get_tasks`` call is issued."""
-        from fused_memory.reconciliation.tracked_task_terms import significant_terms
-
         from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
+        from fused_memory.reconciliation.tracked_task_terms import significant_terms
 
         thin = self._candidate(description='No fix task has been filed.')
         assert len(significant_terms(thin['description'])) < 4, (
@@ -9827,12 +9825,11 @@ class TestDiscoverForeignFixTaskCitations:
     async def test_candidate_that_asserts_nothing_is_not_discovered_for(self):
         """(vii) A finding that never says "no fix task has been filed" is not
         answered with "one is filed", however well its wording overlaps."""
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
         from fused_memory.reconciliation.tracked_task_terms import (
             asserts_never_tracked,
             significant_terms,
         )
-
-        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
 
         # The fixture must fail ONLY the candidacy predicate — if it were also
         # below min_key_terms this test would pass for the wrong reason.
@@ -9912,13 +9909,12 @@ class TestDiscoverForeignFixTaskCitations:
     @pytest.mark.asyncio
     async def test_open_match_wins_over_a_better_covering_done_match(self):
         """(viii) The open task is cited even though the done one covers more."""
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
         from fused_memory.reconciliation.tracked_task_terms import (
             extract_tracked_task_terms,
             match_extracted_tracked_tasks,
             significant_terms,
         )
-
-        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
 
         backlog = [self.BETTER_COVERING_DONE_TASK, self.OPEN_TASK]
         # Prove the fixture is the adversarial one: on COVERAGE alone the done
@@ -10032,9 +10028,8 @@ class TestNeverTrackedLexiconWidening:
         """(1) UNIT: asserts_never_tracked recognises the task-named
         originating phrasing directly, and _is_systemic_pattern_candidate
         reaches it via a realistic full-length flag description."""
-        from fused_memory.reconciliation.tracked_task_terms import asserts_never_tracked
-
         from fused_memory.reconciliation.flag_dedup import _is_systemic_pattern_candidate
+        from fused_memory.reconciliation.tracked_task_terms import asserts_never_tracked
 
         assert asserts_never_tracked('no fix task has been filed') is True
 
