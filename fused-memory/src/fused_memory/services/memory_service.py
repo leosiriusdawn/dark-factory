@@ -29,7 +29,6 @@ from fused_memory.backends.graphiti_client import (
     read_entity_nodes_checked,
 )
 from fused_memory.backends.graphiti_entity_types import entity_types_for
-from fused_memory.backends.llm_token_usage import TokenMeasurement
 from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     Mem0Backend,
@@ -118,7 +117,7 @@ from fused_memory.services.episode_identity import (
     EpisodeWriteResult,
 )
 from fused_memory.services.id_resolver import IdResolver
-from fused_memory.services.journaled_ops import journaled_op
+from fused_memory.services.journaled_ops import EventSink, journaled_backend_call, journaled_op
 from fused_memory.services.mem0_add_outcome import (
     RAISED_MEM0_ADD,
     Mem0AddOutcome,
@@ -211,7 +210,7 @@ logger = logging.getLogger(__name__)
 # FalkorDB/Qdrant localhost driver teardown completes in well under 1s; 3s gives
 # headroom under load while capping a hung network-driver close so no single
 # backend can consume the whole shutdown budget or starve the durable-flush
-# SQLite closes (_write_journal/_event_buffer) that run after it. The paired
+# SQLite closes (_write_journal/the event buffer) that run after it. The paired
 # outer step budget lives in server/main.py as _MEMORY_CLOSE_STEP_TIMEOUT and
 # must dominate MemoryService.close_budget_secs() (guarded by TestShutdownBudgetArithmetic).
 _SUBCLOSE_TIMEOUT = 3.0
@@ -580,11 +579,6 @@ async def _listed(
         return None, str(exc) or type(exc).__name__
 
 
-def _elapsed_ms_since(started: float) -> float:
-    """Milliseconds since a ``time.perf_counter()`` reading, to 3 decimals."""
-    return round((time.perf_counter() - started) * 1000, 3)
-
-
 class MemoryService:
     """Central orchestration — fused read/write across Graphiti + Mem0."""
 
@@ -653,7 +647,7 @@ class MemoryService:
         self.durable_queue.register_callback(
             QueueCallback.REFRESH_ENTITY_SUMMARIES, self._refresh_summaries_callback
         )
-        self._event_buffer: EventBuffer | None = None
+        self._events = EventSink()
         self._write_journal = write_journal
         self.taskmaster = taskmaster
         self.planned_episode_registry = planned_registry
@@ -735,7 +729,7 @@ class MemoryService:
         """Wire the reconciliation event buffer: the one setter allowed, and only before start()."""
         if self.durable_queue.started:
             raise RuntimeError('event_buffer wired after start()')
-        self._event_buffer = buffer
+        self._events.wire(buffer)
 
     @property
     def write_journal(self) -> WriteJournal:
@@ -769,10 +763,6 @@ class MemoryService:
         entity-mint burst alarm.
         """
         return self._entity_mint_storm_counters.tracked_agents
-
-    async def _emit_event(self, event: ReconciliationEvent) -> None:
-        if self._event_buffer:
-            await self._event_buffer.push(event)
 
     async def _count_parked_writes(self) -> int:
         return (await self.durable_queue.get_stats())['counts'].get('parked', 0)
@@ -945,7 +935,7 @@ class MemoryService:
             ('graphiti', self._graphiti, _SUBCLOSE_TIMEOUT),
             ('mem0', self._mem0, _SUBCLOSE_TIMEOUT),
             ('write_journal', self._write_journal, _SUBCLOSE_TIMEOUT),
-            ('event_buffer', self._event_buffer, _SUBCLOSE_TIMEOUT),
+            ('event_buffer', self._events.buffer, _SUBCLOSE_TIMEOUT),
             ('planned_episode_registry', self.planned_episode_registry, _SUBCLOSE_TIMEOUT),
             ('classifier', self.classifier, _POOL_RELEASE_TIMEOUT),
             ('router', self.router, _POOL_RELEASE_TIMEOUT),
@@ -978,72 +968,6 @@ class MemoryService:
         return self._graphiti.identity_lock(
             group_id, timeout=self.config.identity_lock.acquire_timeout_seconds,
         )
-
-    async def _journaled_backend_call(
-        self,
-        write_op_id: str | None,
-        causation_id: str | None,
-        backend: str,
-        operation: str,
-        payload: dict[str, Any],
-        coro: Any,
-        *,
-        token_probe: Callable[[], contextlib.AbstractAsyncContextManager[TokenMeasurement]]
-        | None = None,
-        on_landed: Callable[[], None] | None = None,
-    ) -> Any:
-        """Execute a backend call and log to write journal.
-
-        Every backend inherits ``duration_ms`` (the awaited call's wall time,
-        on success and failure alike) from this choke point, with no
-        per-call-site opt-in. A ``token_probe`` window wraps only the awaited
-        call, and the LLM tokens it measured are journaled with the row. A
-        probe that fails to open is journaled as this call's failure, and
-        ``coro`` is closed unawaited. Only a failed or cancelled BACKEND call
-        is journaled as a failure: an interrupted success-row write journals
-        nothing rather than a false failure. ``on_landed`` lets a queue
-        executor declare the moment its write landed: it runs once the call
-        returns, before its success row is journaled.
-        """
-        measurement = TokenMeasurement()
-        started = time.perf_counter()
-        try:
-            async with (
-                token_probe() if token_probe is not None else contextlib.nullcontext(measurement)
-            ) as measurement:
-                result = await coro
-        except (Exception, asyncio.CancelledError) as e:
-            if asyncio.iscoroutine(coro):
-                coro.close()
-            await self._write_journal.log_backend_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend=backend,
-                operation=operation,
-                payload=payload,
-                success=False,
-                error=f'{type(e).__name__}: {e}',
-                duration_ms=_elapsed_ms_since(started),
-                llm_tokens=measurement.usage,
-                llm_tokens_by_model=measurement.by_model,
-            )
-            raise
-        duration_ms = _elapsed_ms_since(started)
-        if on_landed is not None:
-            on_landed()
-        await self._write_journal.log_backend_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend=backend,
-            operation=operation,
-            payload=payload,
-            result_summary=str(result)[:500] if result else None,
-            success=True,
-            duration_ms=duration_ms,
-            llm_tokens=measurement.usage,
-            llm_tokens_by_model=measurement.by_model,
-        )
-        return result
 
     async def _record_queue_terminal_outcome(
         self,
@@ -1322,7 +1246,8 @@ class MemoryService:
         # Graphiti-only critical section — _execute_mem0_write never acquires
         # this lock (B3). This is the ONE unbounded holder (D8).
         async with self._graphiti.identity_lock(group_id, timeout=None):
-            result = await self._journaled_backend_call(
+            result = await journaled_backend_call(
+                self._write_journal,
                 write_op_id=envelope.write_op_id,
                 causation_id=envelope.causation_id,
                 backend='graphiti',
@@ -1470,7 +1395,8 @@ class MemoryService:
             agent_id=envelope.agent_id, session_id=envelope.session_id,
             causation_id=causation_id, write_op_id=envelope.write_op_id,
         ) as op:
-            result = await self._journaled_backend_call(
+            result = await journaled_backend_call(
+                self._write_journal,
                 write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='mem0',
@@ -1536,7 +1462,8 @@ class MemoryService:
             agent_id=scope.agent_id, session_id=scope.session_id,
             causation_id=causation_id, write_op_id=value.envelope.write_op_id,
         ) as op:
-            result = await self._journaled_backend_call(
+            result = await journaled_backend_call(
+                self._write_journal,
                 write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='mem0',
@@ -1834,7 +1761,7 @@ class MemoryService:
             )
             op.result_summary = {'episode_id': episode_id, 'status': 'queued'}
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.episode_added,
             source=EventSource.agent,
@@ -2157,7 +2084,7 @@ class MemoryService:
             if failure:
                 op.fail(failure)
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.memory_added,
             source=EventSource.agent,
@@ -2344,7 +2271,8 @@ class MemoryService:
                 zero_ids_anomalous = True
             case _:
                 assert_never(write_method)
-        raw = await self._journaled_backend_call(
+        raw = await journaled_backend_call(
+            self._write_journal,
             write_op_id=write_op_id,
             causation_id=causation_id,
             backend='mem0',
@@ -2687,7 +2615,7 @@ class MemoryService:
             if leg.error:
                 _event_payload['error'] = leg.error
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.memory_added,
             source=EventSource.agent,
@@ -4545,7 +4473,8 @@ class MemoryService:
             agent_id=agent_id, session_id=session_id, causation_id=causation_id,
         ) as op:
             if source == SourceStore.graphiti:
-                await self._journaled_backend_call(
+                await journaled_backend_call(
+                    self._write_journal,
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     backend='graphiti',
@@ -4555,7 +4484,8 @@ class MemoryService:
                 )
                 result = {'status': 'deleted', 'store': 'graphiti', 'id': memory_id}
             else:
-                del_result = await self._journaled_backend_call(
+                del_result = await journaled_backend_call(
+                    self._write_journal,
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     backend='mem0',
@@ -4568,7 +4498,7 @@ class MemoryService:
                     result['cascaded_child_ids'] = cascaded_child_ids
             op.result_summary = result
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.memory_deleted,
             source=EventSource.agent,
@@ -4830,7 +4760,7 @@ class MemoryService:
         # Placement mirrors add_memory's (see the note at its call site):
         # AFTER the §5(c) read leg's existence check and the delta, so the
         # EFFECTIVE post-patch custom subset is what gets judged; BEFORE
-        # `scope` and every _journaled_backend_call below, so a rejection can
+        # `scope` and every journaled_backend_call below, so a rejection can
         # never leave a journal row or a half-applied patch behind.
         #
         # GATED ON A METADATA DELTA EXISTING. A content-only amend leaves the
@@ -4898,7 +4828,8 @@ class MemoryService:
                 # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
                 # mem0-owned keys are deliberately NOT forwarded because mem0
                 # restores or recomputes each of them itself.
-                result_data = await self._journaled_backend_call(
+                result_data = await journaled_backend_call(
+                    self._write_journal,
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     backend='mem0',
@@ -5003,7 +4934,8 @@ class MemoryService:
                         memory_id, list(metadata_delete_keys or ()), scope,
                     )
 
-                await self._journaled_backend_call(
+                await journaled_backend_call(
+                    self._write_journal,
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     backend='mem0',
@@ -5026,7 +4958,7 @@ class MemoryService:
         # consolidator to re-read — announcing it would be noise on a channel
         # whose consumers act on changed CONTENT.
         if content is not None or emit_event:
-            await self._emit_event(ReconciliationEvent(
+            await self._events.emit(ReconciliationEvent(
                 id=str(uuid_mod.uuid4()),
                 type=EventType.memory_updated,
                 source=EventSource.agent,
@@ -5106,7 +5038,8 @@ class MemoryService:
             'update_edge', params, source=_source, project_id=project_id,
             agent_id=agent_id, session_id=session_id, causation_id=causation_id,
         ) as op:
-            result_data = await self._journaled_backend_call(
+            result_data = await journaled_backend_call(
+                self._write_journal,
                 write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='graphiti',
@@ -5183,7 +5116,7 @@ class MemoryService:
                     )
             op.result_summary = result
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.memory_updated,
             source=EventSource.agent,
@@ -5253,7 +5186,7 @@ class MemoryService:
         # downstream reconciliation for an edge that did not change. The journal
         # still records the (successful) no-op call as an accurate audit trail.
         if result.get('moved'):
-            await self._emit_event(ReconciliationEvent(
+            await self._events.emit(ReconciliationEvent(
                 id=str(uuid_mod.uuid4()),
                 type=EventType.memory_updated,
                 source=EventSource.agent,
@@ -5516,7 +5449,8 @@ class MemoryService:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            await self._journaled_backend_call(
+            await journaled_backend_call(
+                self._write_journal,
                 write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='graphiti',
@@ -5563,7 +5497,8 @@ class MemoryService:
             'redact_episode_content', params, source=_source, project_id=project_id,
             agent_id=agent_id, session_id=session_id, causation_id=causation_id,
         ) as op:
-            result_data = await self._journaled_backend_call(
+            result_data = await journaled_backend_call(
+                self._write_journal,
                 write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='graphiti',

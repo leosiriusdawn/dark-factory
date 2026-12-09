@@ -167,7 +167,7 @@ async def patch_memory_metadata(
     patch a consolidation makes — the retain tag, the child reparent, the
     supersedes narrowing. MemoryNotFound and authorization refusals are
     RETURNED as ``{'error_type': ...}``; every other failure is RAISED
-    through ``_journaled_backend_call``. Both collapse to one normalized
+    through ``services/journaled_ops.py::journaled_backend_call``. Both collapse to one normalized
     ``{'error', 'error_type'}`` dict, which each caller decorates with its
     own keys. Guarding only one shape would record a refusal as a success,
     or let one Qdrant timeout flatten an envelope describing records that
