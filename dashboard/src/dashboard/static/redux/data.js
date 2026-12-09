@@ -233,6 +233,8 @@ window.DF_DATA = {
   //   row from a backend that emits it: dashboard/src/dashboard/data/
   //   deferral_summary.py's {label, state, age_seconds, needs_human, detail},
   //   or null when the row carries no record.
+  //   `deps` are {id, done}, titled client-side from the dep's own row
+  //   (task_row_cells.js::titledDeps).
   //   `agent` is worktree PRESENCE (it stays truthy after the agent dies);
   //   `stranded` (task 3543) is the independent liveness verdict, computed
   //   server-side from the claim columns via shared.task_claimant.is_stranded.
