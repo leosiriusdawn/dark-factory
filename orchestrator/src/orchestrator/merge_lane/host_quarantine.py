@@ -89,7 +89,7 @@ class HostQuarantine:
         self,
         *,
         clock: ClockPort,
-        allocator: Callable[[], HostAllocator | None],
+        allocator: Callable[[], object],
         event_store: Callable[[], EventStore | None],
         escalation_queue: Callable[[], Any],
         deployed_sha: DeployedSha | None,

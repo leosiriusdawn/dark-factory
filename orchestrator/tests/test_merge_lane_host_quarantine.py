@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar
 
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA
@@ -108,7 +108,7 @@ class _Scene:
         self.events = _Events()
         self.escalations = EscalationQueue(tmp_path / 'escalations')
         self.remotes: dict[str, _UnprobeableRemote] = {name: remote_type(name) for name in hosts}
-        self.allocator: HostAllocator | None = None
+        self.allocator: HostAllocator | _NotAHostAllocator | None = None
         self.holders: dict[str, str] = {}
         self.quarantine = HostQuarantine(
             clock=self.clock,
@@ -295,8 +295,8 @@ async def test_a_parked_slot_whose_runner_cannot_probe_clean_stays_parked(tmp_pa
 
 
 def _swap_in_a_proxy(scene: _Scene) -> None:
-    assert scene.allocator is not None
-    scene.allocator = cast(HostAllocator, _NotAHostAllocator(scene.allocator))
+    assert isinstance(scene.allocator, HostAllocator)
+    scene.allocator = _NotAHostAllocator(scene.allocator)
 
 
 @pytest.mark.asyncio
