@@ -174,3 +174,109 @@ run-window epoch file, so it was not run.
   behind 0. It includes the `tree-sitter-reify` build script in lint. It was
   not investigated, per the brief.
 - Caveat: the behind-0 contrast rests on one seed.
+
+## Build cost against staleness, by lane class
+
+Rules (measured; `step3.py`, `fit3.py`):
+
+- Rows are the first build-finished record per (seed, action), with failed
+  verdicts kept.
+- `behind` is the first-parent count from basecommit to the staleness tip.
+  The tip is merge-base(head, main as of the run's start) for task lanes,
+  head^1 for `_spec`, and head for `_mainprobe` and `_driftcheck`.
+- `stale_only` is the stale closure minus the own closure. Own is
+  tip..head, so it is empty for probes.
+- Slopes are OLS on behind ≥ 1, ± SE, with a bootstrap 95% CI. "Ctrl" adds
+  own closure as a regressor.
+- "Step" is the behind-0 probe against behind ≥ 1. Behind bins are 0 /
+  1–19 / 20–49 / 50–99 / 100+, as n/p50.
+
+Task lanes start at behind 4 (no task forked closer to the base). Task own
+closure p50 is 27 and stale_only p50 is 8. Spec has the same own closure
+p50; probes have none. `stale_root` (Cargo.lock or root Cargo.toml changed
+since the basecommit; the first such landing was e4bcb0c8a5 on 12-05
+12:10Z) holds for 57 of 73 task lint, 54 of 70 task test, 39 of 48 spec
+lint, 20 of 26 spec test and 16 of 25 probe lint records. It is collinear
+with behind ≥ 20 and cannot be separated from it.
+
+**Build-phase wall (s)**
+
+| class | n | 0 | 1–19 | 20–49 | 50–99 | 100+ | slope s/commit | ctrl own | 100+ − 1–19 [CI] |
+|---|---:|---|---|---|---|---|---|---|---|
+| task test | 70 | – | 14/958 | 10/913 | 22/1393 | 24/813 | −3.00 ± 1.77 [−5.70, −0.35] | −1.64 ± 1.63 | −145 [−570, +138] |
+| task lint | 73 | – | 14/403 | 11/363 | 24/768 | 24/308 | −0.61 ± 0.94 [−2.13, +1.16] | +0.10 ± 0.88 | −95 [−495, +123] |
+| spec test | 26 | – | 4/1529 | 4/1231 | 8/1488 | 10/1417 | −0.01 ± 2.32 [−2.30, +2.62] | −0.24 ± 2.36 | −113 [−285, +116] |
+| spec lint | 48 | – | 5/260 | 8/215 | 17/205 | 18/201 | −0.04 ± 0.54 [−0.58, +0.70] | −0.04 ± 0.55 | −59 [−113, −9] |
+| probe test | 9 | 1/246 | 3/1503 | 1/1471 | 1/1890 | 3/1385 | +0.77 ± 2.22 [−3.58, +4.96] | – | −118 [−568, +671] |
+| probe lint | 25 | 1/97 | 6/256 | 4/226 | 6/1082 | 8/437 | +3.57 ± 1.46 [+1.71, +6.17] | – | +181 [+72, +466] |
+
+**Matched verify-scope CPU (CPU-s)**
+
+| class | 0 | 1–19 | 20–49 | 50–99 | 100+ | slope CPU-s/commit | ctrl own | 100+ − 1–19 [CI] |
+|---|---|---|---|---|---|---|---|---|
+| task test | – | 14/10527 | 10/10363 | 22/10280 | 22/10518 | +2.55 ± 10.08 [−17.5, +24.5] | +10.5 ± 9.5 | −8 [−2,910, +306] |
+| task lint | – | 14/537 | 11/530 | 24/542 | 24/543 | −0.24 ± 0.35 [−0.91, +0.45] | +0.16 ± 0.29 | +5 [−93, +38] |
+| spec test | – | 4/24140 | 4/21211 | 8/18175 | 10/24710 | +17.9 ± 13.0 [−1.3, +42.7] | +12.3 ± 10.0 | +570 [−1, +1,520] |
+| spec lint | – | 5/579 | 8/578 | 17/563 | 18/587 | +0.16 ± 0.08 [+0.04, +0.29] | +0.16 ± 0.07 | +8 [−5, +36] |
+| probe test | 1/18677 | 3/23923 | 1/24272 | 1/24543 | 3/19035 | −22.4 ± 16.7 [−51.7, +10.2] | – | −4,888 [−6,082, +1,484] |
+| probe lint | 1/175 | 6/570 | 4/571 | 6/569 | 7/589 | +0.38 ± 0.14 [+0.10, +0.68] | – | +19 [−5, +92] |
+
+**Units written** rise by about 1 per commit in spec and probe lint (+1.01 ±
+0.08 and +0.97 ± 0.10; 763 at 1–19, 874 at 100+). They are flat in task
+lanes (+0.33 ± 0.67 lint, −0.47 ± 0.68 test). The probes' 57/54 at behind 0
+are the step.
+
+**gen.642, from C's Q2 (read):**
+
+| class | build min/commit | scope CPU-min/commit |
+|---|---|---|
+| task test | −0.020 ± 0.012 | −0.22 ± 0.15 |
+| task lint | −0.0085 ± 0.0076 | +0.003 ± 0.005 |
+| spec test | +0.011 ± 0.020 | −0.71 ± 0.37 |
+| spec lint | +0.0005 ± 0.0035 | +0.001 ± 0.002 |
+
+In the same units, gen.660 gives task test −0.050 build min/commit and
++0.04 CPU-min/commit, and spec lint +0.003 CPU-min/commit. All are within
+noise of gen.642: no per-commit cost then or now.
+
+**Second method (sign agreement).** The OLS slope and the high-minus-low bin
+difference agree in sign for every build-wall row except probe test, n=9,
+where both CIs span 0. They disagree in sign for task test and probe test
+scope CPU, and both CIs span 0 there. Where both methods put the CI on one
+side of 0 (probe lint build, spec lint scope CPU), the effect is a few
+seconds per run.
+
+**The step, n=1 at behind 0 (measured).** A probe lint leg at behind 0 used
+175 CPU-s, 97 s of build wall and 57 units. At behind ≥ 1 the p50 was 570
+CPU-s, 256 s and 763 units, so the step is about +395 CPU-s and +160 s per
+lint leg. Test-leg scope CPU is dominated by test execution: the 100+ bin,
+19,035, sits below behind ≥ 1's 23,923. So the test step cannot be read
+from CPU. It shows in build wall (246 s against 1,503 s) and in units (54
+against 1,172).
+
+**sccache-server CPU** is Δcompiler_write_duration summed over cargo steps,
+× calibration, kept only where max other_verify_runs ≤ 1 (ruling D10). The
+calibration measured now is 1.69 CPU-s per compile-second over the server's
+lifetime: CPUUsageNSec 6,895,219 s ÷ compiler_write_duration 4,083,636 s, at
+10:42:18Z. K's was 1.7 (range 1.0–2.2). The two-sample window ratio is in
+"Re-measure". The window runs mostly 2–4 concurrent verifies, so few records
+qualify:
+
+- task test, n=11 (1–19: 1, 50–99: 1, 100+: 9), p50 697 CPU-s at 100+,
+  slope −4.3 ± 4.0;
+- task lint, n=8, all at 100+, p50 146;
+- spec lint, n=6, 55 → 97;
+- probe lint, n=1;
+- spec, probe and driftcheck test, n ≤ 1.
+
+These are too few to fit or to compare against the step.
+
+**stale_root.** There is no separate effect to report: dependency drift
+starts on 12-05 and every later record carries it. The `on_change_paths` arm
+(below) exists for correctness, not for build cost.
+
+Hand check (git, by hand): task lint `_lane-38`, head 2d8c623d3a, started
+12-05 00:51Z. Main then was 7b829c6112 and the merge-base fc3a33e449, 4
+first-parent commits past the basecommit. The stale diff touches 7 crates
+(closure 33), the own diff touches `reify-solver-elastic` (closure 27), and
+stale-only is 6. All three equal `step3.csv` (4, 6, 27).
