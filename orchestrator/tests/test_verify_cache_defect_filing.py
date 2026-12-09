@@ -290,6 +290,7 @@ class TestRow45:
 
         by_key = {_key(row): row for row in rows}
         for outcome in filed.of(FilingState.FILED):
+            assert outcome.task_id is not None
             task = fake.task(outcome.task_id)
             row = by_key[outcome.key]
             assert task['metadata'] == {
