@@ -689,11 +689,13 @@ Conventions:
 - Task status transitions (done/blocked/cancelled/deferred) trigger targeted reconciliation.
   Tasks may carry memory_hints (search queries plus entity names): prefetch them with search
   and get_entity.
-- A bare "The operation timed out." is your MCP client's own deadline (60 s in Claude Code);
-  this server sent nothing. A deadline-bound read such as get_task answers first with
+- A bare "The operation timed out." is your MCP client's own deadline (60 s in Claude Code); you
+  got no reply. A deadline-bound read such as get_task answers first with
   error_type=ReadDeadlineExceeded: the server is up, so retry after retry_after_s. After a bare
-  timeout, call get_wal_status (no I/O). If it answers, only that call was slow: retry once. A
-  second bare timeout means the server is wedged: stop and report it; do not vary the arguments.
+  timeout, call get_wal_status (no I/O); if it answers, the server is up: retry a READ once. A
+  timed-out WRITE may still land: check (search, get_task) before retrying, unless it carried a
+  client_op_id (set_task_status, update_task, add_dependency, remove_dependency): repeat it with
+  the same client_op_id. Stop at a second bare timeout and report it; do not vary the arguments.
 
 Memory categories (primary store in parentheses):
 """
