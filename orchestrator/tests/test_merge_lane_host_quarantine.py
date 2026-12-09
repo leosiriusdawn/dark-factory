@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA
@@ -28,6 +28,7 @@ from escalation.queue import EscalationQueue
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
+from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.remote_gate import ReapStamp, RunnerUnavailableKind
 from orchestrator.verify_runner import HostAllocator, RunnerUnavailable
 
@@ -83,6 +84,16 @@ class _Events(EventStore):
 
     def of(self, event_type: Any) -> list[dict[str, Any]]:
         return [data for kind, data in self.events if kind == event_type]
+
+
+class _NotAHostAllocator:
+    """Forwards every allocator method to a real HostAllocator without being one."""
+
+    def __init__(self, inner: HostAllocator) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class _Scene:
@@ -281,6 +292,38 @@ async def test_a_parked_slot_whose_runner_cannot_probe_clean_stays_parked(tmp_pa
     assert scene.allocator.is_parked(_HOST) is True
     assert scene.quarantine.unavailability(_HOST) is not None
     assert scene.handed_out() is None
+
+
+def _swap_in_a_proxy(scene: _Scene) -> None:
+    assert scene.allocator is not None
+    scene.allocator = cast(HostAllocator, _NotAHostAllocator(scene.allocator))
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_reprobes_nothing_over_an_allocator_that_is_not_a_host_allocator(
+    scene: _Scene, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scene.bench()
+    _swap_in_a_proxy(scene)
+
+    with caplog.at_level(logging.WARNING, logger=_LANE_LOGGER):
+        await scene.sweep()
+
+    assert scene.remotes[_HOST].probes == []
+    assert scene.quarantine.unavailability(_HOST) is not None
+    [warning] = [r for r in caplog.records if r.name == _LANE_LOGGER]
+    assert warning.args == (1, _HOST), 'the WARNING carries the tracked count and names'
+
+
+def test_readmit_host_refuses_an_allocator_that_is_not_a_host_allocator(scene: _Scene) -> None:
+    scene.bench()
+    _swap_in_a_proxy(scene)
+
+    assert scene.quarantine.readmit_host(
+        _HOST, now=scene.clock.now(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE,
+    ) is False
+    assert scene.quarantine.unavailability(_HOST) is not None
+    assert scene.quarantine.is_quarantined(_HOST)
 
 
 @pytest.mark.asyncio
