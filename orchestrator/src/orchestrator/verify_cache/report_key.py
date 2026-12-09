@@ -13,7 +13,13 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal, Protocol
 
-from orchestrator.verify_cache.definition_graph import Closure, DefinitionGraph, StartSet, closure
+from orchestrator.verify_cache.definition_graph import (
+    Closure,
+    DefinitionGraph,
+    StartSet,
+    closure,
+    import_reach,
+)
 from orchestrator.verify_cache.source_model import ScopeKind, digest_of_values
 from orchestrator.verify_cache.tree_objects import DirectoryEntry, Gitlink
 
@@ -101,14 +107,34 @@ def reporting_key(
     tree_reader: AccessReader,
     widest: WidestKey | Literal['worker', 'imports'] | None,
 ) -> str:
-    """The reporting key of *observation* at `graph.tree`; *widest* None is the narrow key."""
+    """The reporting key of *observation* at `graph.tree`; *widest* None is the narrow key, and a test whose
+    closure has no fall-back place keys the same under every *widest*."""
+    widest = None if widest is None else WidestKey(widest)
     found = closure(graph, _start_set(observation, graph))
-    return digest_of_values(
-        'reporting-key',
-        found.rule_version,
-        _closure_values(found),
-        _data(observation.accesses, graph.tree, tree_reader),
+    narrow = ('reporting-key', found.rule_version, _closure_values(found), _data(observation.accesses, graph.tree, tree_reader))
+    if widest is None or not found.places:
+        return digest_of_values(*narrow)
+    return digest_of_values(*narrow, _fallback_values(observation, graph, found, widest))
+
+
+def _fallback_values(
+    observation: KeyObservation, graph: DefinitionGraph, found: Closure, widest: WidestKey,
+) -> tuple[object, ...]:
+    """The closure's places and the import surface of each file of the widest file set (None when absent)."""
+    places = tuple(sorted((place.path, place.qualname, place.reason.value) for place in found.places))
+    surfaces = tuple(
+        ('surface', path, graph.files[path].import_surface if path in graph.files else None)
+        for path in sorted(_widest_files(observation, graph, widest))
     )
+    return places, surfaces
+
+
+def _widest_files(observation: KeyObservation, graph: DefinitionGraph, widest: WidestKey) -> frozenset[str]:
+    match widest:
+        case WidestKey.WORKER:
+            return observation.worker_loaded
+        case WidestKey.IMPORTS:
+            return import_reach(graph, [observation.test_file, *_conftest_slots(observation.test_file)])
 
 
 def _start_set(observation: KeyObservation, graph: DefinitionGraph) -> StartSet:
