@@ -135,7 +135,9 @@ class CodeSite:
         if self.anchor.startswith(_RESERVED_PREFIXES):
             raise ValueError(f'a code site anchor must not carry a slug: or child: prefix: {self.anchor!r}')
         _refuse_unless_normal(self.anchor)
-        path = self.anchor.partition('::')[0]
+        path, frame, member = self.anchor.partition('::')
+        if frame and not (path and member):
+            raise ValueError(f'a code site anchor must name a path and a member either side of "::": {self.anchor!r}')
         if path.startswith('/'):
             raise ValueError(f'a code site anchor must be repo-relative, not absolute: {self.anchor!r}')
         if '..' in path.split('/'):
@@ -155,8 +157,19 @@ class ChildReadSite:
                 'a child-read site program must be non-empty, without ":" or whitespace: '
                 f'{self.program!r}'
             )
+        if self.program.startswith('/'):
+            raise ValueError(
+                'a child-read site program is written repo-relative when tracked and by its file name '
+                f'otherwise, never absolute: {self.program!r}'
+            )
         if not self.path:
             raise ValueError(f'a child-read site must name the path its program reads: {self.path!r}')
+        home = str(Path.home())
+        if self.path == home or self.path.startswith(f'{home}/'):
+            raise ValueError(
+                "a child-read site path under the user's home is written '~/...', "
+                f'the same on every host and session: {self.path!r}'
+            )
         _refuse_unless_normal(self.anchor)
 
     @property

@@ -385,7 +385,8 @@ form. A file a child process reads is anchored `child:<program>:<path>`
 it is tracked and by its file name otherwise. The path is written `~/…`
 under the user's home, repo-relative inside the checkout and absolute
 otherwise. So the key is reproducible from the row and the same on every
-host. An anchor is already in §2's normal form; the helper refuses one that
+host. The helper refuses an absolute program and a path in the home not
+written `~/…`. An anchor is already in §2's normal form; the helper refuses one that
 is not (a pytest node id `path::Class::test` is written `path::Class.test`).
 The area is §3's rule applied to the anchor. A `child:` anchor lies
 under no member and takes `repo`.

@@ -106,6 +106,8 @@ class TestCodeSiteRefusals:
         ' orchestrator/src/orchestrator/config.py',
         'orchestrator/src/orchestrator/config.py ',
         'orchestrator/tests/test_x.py::TestA::test_b',
+        'orchestrator/tests/test_x.py::',
+        '::TestA.test_b',
         '',
     ])
     def test_an_anchor_outside_the_code_site_form_is_refused(self, anchor: str) -> None:
@@ -129,6 +131,7 @@ class TestChildReadSiteRefusals:
         ('git', '42', "'child:git:42'"),
         ('git', '~/.gitconfig ', "'child:git:~/.gitconfig '"),
         ('git', 'a::b::c', "'child:git:a::b::c'"),
+        ('/usr/bin/git', '~/.gitconfig', "'/usr/bin/git'"),
     ])
     def test_a_site_whose_anchor_is_not_reproducible_is_refused(
         self, program: str, path: str, named: str,
@@ -137,6 +140,30 @@ class TestChildReadSiteRefusals:
             ChildReadSite(program=program, path=path)
 
         assert named in str(refusal.value)
+
+    @pytest.mark.parametrize('under_home', ['', '/.gitconfig', '/.config/git/config'])
+    def test_a_path_in_the_home_is_refused_unless_written_with_a_tilde(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, under_home: str,
+    ) -> None:
+        monkeypatch.setenv('HOME', str(tmp_path))
+        path = f'{tmp_path}{under_home}'
+
+        with pytest.raises(ValueError, match='~/') as refusal:
+            ChildReadSite(program='git', path=path)
+
+        assert repr(path) in str(refusal.value)
+
+    @pytest.mark.parametrize(('program', 'path'), [
+        ('git', '~/.gitconfig'),
+        ('scripts/verify_cache/probe.sh', 'orchestrator/pyproject.toml'),
+        ('git', '/etc/gitconfig'),
+    ])
+    def test_the_contract_forms_are_not_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str, path: str,
+    ) -> None:
+        monkeypatch.setenv('HOME', str(tmp_path))
+
+        assert ChildReadSite(program=program, path=path).anchor == f'child:{program}:{path}'
 
 
 class TestDefectRowRefusals:
