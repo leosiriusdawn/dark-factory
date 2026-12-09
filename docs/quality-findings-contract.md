@@ -84,6 +84,9 @@ key in `area`, so keys join across instruments. One rule maps a path to an
 area — the project's `review/briefing.yaml` subproject whose member
 directory contains the path, with the project's `/review-all` overlay
 naming the rule for paths under no member — and every instrument uses it.
+One implementation applies it: `shared/src/shared/finding_area.py`, whose
+`load_area_map(project_root)` returns an `AreaMap` whose `area_of(anchor)`
+gives the area.
 A project whose briefing omits a workspace member has a briefing defect,
 fixed with `/review-briefing`, not a new area list.
 
