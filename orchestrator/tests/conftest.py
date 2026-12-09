@@ -1027,9 +1027,10 @@ def _no_stale_root_reap_on_leg_exit(monkeypatch, request):
     thread, and the thread's failure lands in that test's ``caplog``.
     Guard: ``test_pytest_temp_root.py::test_a_leg_in_an_unmarked_test_starts_no_stale_root_reap``.
     """
-    if request.node.get_closest_marker('real_stale_root_reap'):
-        return
-    monkeypatch.setattr('orchestrator.pytest_temp_root._start_reaping', lambda roots_dir: None)
+    _patch_unless_marked(
+        monkeypatch, request, 'real_stale_root_reap',
+        'orchestrator.pytest_temp_root._start_reaping', lambda roots_dir: None,
+    )
 
 
 @pytest.fixture(autouse=True)
