@@ -9,7 +9,9 @@ import pytest
 from _verify_cache_source_fixtures import dedent_source
 
 from orchestrator.verify_cache.source_model import (
+    FallbackReason,
     ImportBinding,
+    Place,
     Reference,
     Scope,
     ScopeKind,
@@ -17,6 +19,7 @@ from orchestrator.verify_cache.source_model import (
     StarImport,
     Statement,
     StatementKind,
+    fallback_places,
     model,
 )
 
@@ -396,3 +399,106 @@ def f():
 '''
         pairs = {(binding.name, rest) for binding, rest in _model(text).functions['f'].local_imports}
         assert pairs == {('a', ('b', 'x')), ('d', ('y',)), ('unused', ())}
+
+
+def _places(text: str, path: str = 'pkg/mod.py') -> tuple[Place, ...]:
+    return fallback_places(_model(text), path)
+
+
+class TestFallbackPlaces:
+    @pytest.mark.parametrize(
+        ('call', 'reason'),
+        [
+            ('getattr(o, name)', FallbackReason.COMPUTED_GETATTR),
+            ("getattr(o, f'x_{n}')", FallbackReason.COMPUTED_GETATTR),
+            ('getattr(*pair)', FallbackReason.COMPUTED_GETATTR),
+            ('hasattr(o, name)', FallbackReason.COMPUTED_HASATTR),
+            ('setattr(o, name, 1)', FallbackReason.COMPUTED_SETATTR),
+            ('delattr(o, name)', FallbackReason.COMPUTED_DELATTR),
+            ('o.__dict__', FallbackReason.DUNDER_DICT),
+            ("vars(o)['k']", FallbackReason.VARS),
+            ('vars()', FallbackReason.VARS),
+            ('globals()', FallbackReason.GLOBALS),
+            ('locals()', FallbackReason.LOCALS),
+            ('eval(text)', FallbackReason.EVAL),
+            ('exec(text)', FallbackReason.EXEC),
+            ('importlib.import_module(name)', FallbackReason.COMPUTED_IMPORT),
+            ('import_module(name)', FallbackReason.COMPUTED_IMPORT),
+            ('__import__(name)', FallbackReason.COMPUTED_IMPORT),
+        ],
+    )
+    def test_each_reason_is_listed_under_its_function(self, call: str, reason: FallbackReason) -> None:
+        assert _places(f'def f(o, name, n, pair, text):\n    return {call}\n') == (Place('pkg/mod.py', 'f', reason),)
+
+    def test_a_dunder_dict_store_is_listed(self) -> None:
+        text = 'class C:\n    def m(self):\n        self.__dict__[\'k\'] = 1\n'
+        assert _places(text) == (Place('pkg/mod.py', 'C.m', FallbackReason.DUNDER_DICT),)
+
+    def test_a_loop_variable_over_a_literal_tuple_is_still_computed(self) -> None:
+        text = "def f(row):\n    for column in ('a', 'b'):\n        getattr(row, column)\n"
+        assert _places(text) == (Place('pkg/mod.py', 'f', FallbackReason.COMPUTED_GETATTR),)
+
+    def test_a_post_init_getattr_is_listed_under_the_method(self) -> None:
+        text = 'class C:\n    def __post_init__(self):\n        for name in self.names:\n            getattr(self, name)\n'
+        assert _places(text) == (Place('pkg/mod.py', 'C.__post_init__', FallbackReason.COMPUTED_GETATTR),)
+
+    def test_a_module_getattr_is_listed(self) -> None:
+        text = 'def __getattr__(name):\n    raise AttributeError(name)\n'
+        assert _places(text) == (Place('pkg/mod.py', '__getattr__', FallbackReason.MODULE_GETATTR),)
+
+    def test_a_method_named_getattr_is_not_a_module_getattr(self) -> None:
+        assert _places('class C:\n    def __getattr__(self, name):\n        return 1\n') == ()
+
+    @pytest.mark.parametrize(
+        'call',
+        [
+            "getattr(o, 'x')",
+            "getattr(o, 'x', None)",
+            "hasattr(o, 'x')",
+            "setattr(o, 'x', 1)",
+            "importlib.import_module('pkg.mod')",
+            "__import__('pkg')",
+            'operator.attrgetter(name)',
+            'self.vars()',
+            'self.eval(text)',
+        ],
+    )
+    def test_literal_or_unrelated_calls_are_not_listed(self, call: str) -> None:
+        assert _places(f'def f(self, o, name, text):\n    return {call}\n') == ()
+
+    def test_the_place_is_the_enclosing_scope(self) -> None:
+        text = '''\
+X = globals()
+
+
+class C:
+    Y = vars()
+
+    def m(self):
+        return locals()
+
+
+def f():
+    def g(name):
+        return getattr(f, name)
+    return lambda name: getattr(g, name)
+'''
+        assert _places(text) == (
+            Place('pkg/mod.py', '<module>', FallbackReason.GLOBALS),
+            Place('pkg/mod.py', 'C', FallbackReason.VARS),
+            Place('pkg/mod.py', 'C.m', FallbackReason.LOCALS),
+            Place('pkg/mod.py', 'f', FallbackReason.COMPUTED_GETATTR),
+            Place('pkg/mod.py', 'f.<locals>.g', FallbackReason.COMPUTED_GETATTR),
+        )
+
+    def test_places_are_sorted_and_distinct(self) -> None:
+        text = 'def f(o, a, b):\n    getattr(o, a)\n    getattr(o, b)\n    return eval(a)\n'
+        places = _places(text)
+        assert places == tuple(sorted(set(places)))
+        assert len(places) == 2
+
+    def test_unparsed_source_lists_nothing(self) -> None:
+        assert fallback_places(model(b'def f(:\n'), 'x.py') == ()
+
+    def test_every_place_carries_the_path_given(self) -> None:
+        assert {place.path for place in _places('X = globals()\nY = eval(s)\n', 'other/path.py')} == {'other/path.py'}
