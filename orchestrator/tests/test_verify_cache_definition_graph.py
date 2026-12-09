@@ -15,10 +15,14 @@ from _verify_cache_source_fixtures import MemoryTree, dedent_source, git_blob_id
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.definition_graph import (
+    ClosureItem,
     DefinitionGraph,
     GraphBuildError,
+    ItemKind,
+    StartSet,
     Target,
     build_graph,
+    closure,
 )
 from orchestrator.verify_cache.graph_parts import PartStore
 from orchestrator.verify_cache.source_model import (
@@ -290,3 +294,95 @@ class TestResolution:
     @pytest.mark.parametrize('name', ['os', 'dumps'])
     def test_a_module_outside_the_tree_resolves_to_none(self, graph: DefinitionGraph, name: str) -> None:
         assert self._resolve(graph, 'pkg/src/app/main.py', name, ('path',)) is None
+
+
+_ROW_40_FILES: dict[str, bytes] = {
+    'a.py': dedent_source(
+        '''
+        from b import g
+        K = 1
+
+        def f():
+            return K, g
+        '''
+    ),
+    'b.py': dedent_source(
+        '''
+        from c import T
+
+        def g(t: T) -> int:
+            return t.m(1)
+        '''
+    ),
+    'c.py': dedent_source(
+        '''
+        class T:
+            x: int = 0
+
+            def m(self, y: int) -> int:
+                return y + self.x
+        '''
+    ),
+}
+
+_ROW_40_START = StartSet(executed={'a.py': frozenset({'f'})})
+
+
+def _shape(items: Iterable[ClosureItem]) -> set[tuple[ItemKind, str, str]]:
+    return {(item.kind, item.path, item.name) for item in items}
+
+
+class TestClosureRow40:
+    """Boundary row 40: the key holds for body edits off the executed path and moves for interface edits."""
+
+    def _items(self, store: PartStore, changes: Mapping[str, bytes | None] | None = None) -> frozenset[ClosureItem]:
+        tree = MemoryTree(_ROW_40_FILES).edited(changes or {})
+        return closure(_build(tree, store), _ROW_40_START).items
+
+    def _edit(self, path: str, old: str, new: str) -> dict[str, bytes | None]:
+        source = _ROW_40_FILES[path].decode()
+        assert old in source
+        return {path: source.replace(old, new).encode()}
+
+    def test_the_base_closure(self, tmp_path: Path) -> None:
+        result = closure(_build(MemoryTree(_ROW_40_FILES), _store(tmp_path)), _ROW_40_START)
+        assert result.rule_version == RULE_VERSION
+        assert _shape(result.items) == {
+            (ItemKind.FUNCTION_BODY, 'a.py', 'f'),
+            (ItemKind.DEFINITION, 'a.py', 'f'),
+            (ItemKind.DEFINITION, 'a.py', 'K'),
+            (ItemKind.DEFINITION, 'a.py', 'g'),
+            (ItemKind.DEFINITION, 'b.py', 'g'),
+            (ItemKind.DEFINITION, 'b.py', 'T'),
+            (ItemKind.DEFINITION, 'c.py', 'T'),
+        }
+
+    @pytest.mark.parametrize(
+        ('path', 'old', 'new'),
+        [('b.py', 'return t.m(1)', 'return t.m(2)'), ('c.py', 'return y + self.x', 'return y - self.x')],
+        ids=['g-body', 'T.m-body'],
+    )
+    def test_the_key_holds_for_a_body_edit_off_the_executed_path(
+        self, tmp_path: Path, path: str, old: str, new: str
+    ) -> None:
+        store = _store(tmp_path)
+        assert self._items(store, self._edit(path, old, new)) == self._items(store)
+
+    @pytest.mark.parametrize(
+        ('path', 'old', 'new', 'moved'),
+        [
+            ('a.py', 'K = 1', 'K = 2', 'K'),
+            ('b.py', 'def g(t: T) -> int:', 'def g(t: T, u: int = 0) -> int:', 'g'),
+            ('c.py', 'x: int = 0', 'x: int = 1', 'T'),
+            ('c.py', 'def m(self, y: int) -> int:', 'def m(self, y: str) -> int:', 'T'),
+        ],
+        ids=['K', 'g-signature', 'T-field', 'T.m-signature'],
+    )
+    def test_the_key_moves_only_in_the_edited_definition(
+        self, tmp_path: Path, path: str, old: str, new: str, moved: str
+    ) -> None:
+        store = _store(tmp_path)
+        before = self._items(store)
+        after = self._items(store, self._edit(path, old, new))
+        assert _shape(before ^ after) == {(ItemKind.DEFINITION, path, moved)}
+        assert len(before ^ after) == 2
