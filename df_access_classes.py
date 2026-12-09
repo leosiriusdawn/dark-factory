@@ -7,6 +7,7 @@ could key the access by. Classification is pure and lexical: it reads no file an
 from __future__ import annotations
 
 import enum
+import ipaddress
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import PurePosixPath
@@ -231,8 +232,10 @@ def classify(access: Access, layout: Layout, process_tree: ProcessTree) -> Row:
     match access:
         case PathAccess():
             return _classify_path(access, layout, process_tree)
-        case Connection() | UnixSocket():
-            return Row.OTHER_CONNECTION
+        case Connection():
+            return _classify_connection(access, process_tree)
+        case UnixSocket():
+            return _classify_unix_socket(access, layout)
 
 
 def _classify_path(access: PathAccess, layout: Layout, process_tree: ProcessTree) -> Row:
@@ -282,3 +285,29 @@ def _classify_found_probe_outside(path: PurePosixPath, layout: Layout, process_t
     if any(anchor != path and anchor.is_relative_to(path) for anchor in anchors):
         return Row.PASSED_THROUGH
     return Row.UNLISTED_OUTSIDE_PATH
+
+
+def _classify_connection(connection: Connection, process_tree: ProcessTree) -> Row:
+    if _is_loopback(connection.host) and connection.port in process_tree.bound_ports:
+        return Row.OWN_LOOPBACK_PORT
+    return Row.OTHER_CONNECTION
+
+
+def _is_loopback(host: str) -> bool:
+    if host == 'localhost':
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
+
+
+def _classify_unix_socket(socket: UnixSocket, layout: Layout) -> Row:
+    if socket.path in NAME_SERVICE_CACHE_SOCKETS:
+        return Row.NAME_SERVICE_CACHE
+    if socket.path is not None and socket.path.is_relative_to(layout.test_temp):
+        return Row.OWN_UNIX_SOCKET
+    return Row.OTHER_CONNECTION
