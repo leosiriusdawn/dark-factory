@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 from _git_fixtures import seed_repo
-from _worktree_registrations import lane_admin_dir
+from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import PROTECTED_PREFIXES, GitOps, WorktreeKind
@@ -25,15 +25,6 @@ def _git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ['git', *args], cwd=repo, check=True, capture_output=True, text=True,
     ).stdout.strip()
-
-
-def _registered(repo: Path) -> set[str]:
-    porcelain = _git(repo, 'worktree', 'list', '--porcelain')
-    return {
-        str(Path(line.removeprefix('worktree ')).resolve())
-        for line in porcelain.splitlines()
-        if line.startswith('worktree ')
-    }
 
 
 def _mid_add_sibling(repo: Path, git_ops: GitOps) -> Path:
@@ -70,7 +61,7 @@ class TestCulpritScanKind:
 
         async def _inside() -> tuple[Path, str, bool]:
             async with git_ops.ephemeral_worktree(WorktreeKind.CULPRIT_SCAN, sha) as tree:
-                return tree, _git(tree, 'rev-parse', 'HEAD'), str(tree.resolve()) in _registered(repo)
+                return tree, _git(tree, 'rev-parse', 'HEAD'), str(tree.resolve()) in registered_worktree_paths(repo)
 
         tree, head, registered = asyncio.run(_inside())
 
@@ -80,7 +71,7 @@ class TestCulpritScanKind:
         assert registered
         assert not tree.exists()
         assert not tree.with_name(f'{tree.name}.lock').exists()
-        assert str(tree.resolve()) not in _registered(repo)
+        assert str(tree.resolve()) not in registered_worktree_paths(repo)
 
     def test_a_scan_tree_git_cannot_remove_leaves_no_registration(self, tmp_path: Path) -> None:
         repo = seed_repo(tmp_path / 'repo')
@@ -101,7 +92,7 @@ class TestCulpritScanKind:
         assert (sibling / 'commondir').read_text(encoding='utf-8') == ''
         assert not tree.with_name(f'{tree.name}.lock').exists()
         shutil.rmtree(sibling)
-        assert str(tree.resolve()) not in _registered(repo)
+        assert str(tree.resolve()) not in registered_worktree_paths(repo)
 
 
 def _leak(repo: Path, git_ops: GitOps, name: str, *, lock: bool) -> Path:
@@ -125,7 +116,7 @@ class TestReclaimLeaked:
 
         assert reclaimed == (tree,)
         assert not tree.exists()
-        assert str(tree.resolve()) not in _registered(repo)
+        assert str(tree.resolve()) not in registered_worktree_paths(repo)
         assert not tree.with_name('_culpritscan-dead.lock').exists()
 
     def test_a_leaked_tree_git_cannot_remove_is_deregistered(self, tmp_path: Path) -> None:
@@ -143,7 +134,7 @@ class TestReclaimLeaked:
         assert not admin.exists()
         assert (sibling / 'commondir').read_text(encoding='utf-8') == ''
         shutil.rmtree(sibling)
-        assert str(tree.resolve()) not in _registered(repo)
+        assert str(tree.resolve()) not in registered_worktree_paths(repo)
 
     def test_a_live_tree_is_untouched(self, tmp_path: Path) -> None:
         repo = seed_repo(tmp_path / 'repo')
@@ -167,11 +158,11 @@ class TestReclaimLeaked:
 
         assert asyncio.run(git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN)) == ()
         assert probe.is_dir()
-        assert str(probe.resolve()) in _registered(repo)
+        assert str(probe.resolve()) in registered_worktree_paths(repo)
 
         assert asyncio.run(git_ops.reclaim_leaked(WorktreeKind.MAIN_PROBE)) == (probe,)
         assert not probe.exists()
-        assert str(probe.resolve()) not in _registered(repo)
+        assert str(probe.resolve()) not in registered_worktree_paths(repo)
 
     def test_an_orphan_lock_file_is_removed(self, tmp_path: Path) -> None:
         repo = seed_repo(tmp_path / 'repo')
