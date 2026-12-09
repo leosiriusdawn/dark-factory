@@ -1287,10 +1287,10 @@ class TestGateReverifyDoesNotParkTheLoop:
                 ),
             )
             assert lane.remote.run_merge_verify.await_count == 1, (
-                f"the gate must find {GATE_WAITER}'s first laptop verify running; if it "
-                f"tears the waiter down before that verify starts, the waiter's re-dispatch "
-                f"is the laptop's FIRST verify and the await_count >= 2 barrier below can "
-                f'never hold. await_count={lane.remote.run_merge_verify.await_count} '
+                f"exactly one laptop verify ({GATE_WAITER}'s first) must be running before "
+                f'the gate is released; a second one means the waiter was re-dispatched, or '
+                f'something else ran on the laptop, before the gate fired. '
+                f'await_count={lane.remote.run_merge_verify.await_count} '
                 f'{lane.observed()}'
             )
             await _land_another_foreign_commit(lane.git_ops.project_root)
