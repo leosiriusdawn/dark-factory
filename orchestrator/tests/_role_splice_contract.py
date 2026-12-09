@@ -104,7 +104,7 @@ def is_sandboxed_writer(role: AgentRole) -> bool:
     read-only roles (architect, reviewer, judge) disallow Edit and are told
     they are read-only, so that guidance would be dead weight in their prompts.
     """
-    return role.sandboxed and 'Edit' not in role.disallowed_tools
+    return role.sandboxed and role.edits_files
 
 
 #: Every role whose system_prompt is literal text a splice reliably reaches (not PromptSpec-backed), derived from ROLES.

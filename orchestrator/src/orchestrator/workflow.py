@@ -15790,14 +15790,19 @@ class TaskWorkflow:
         # on a malformed worktree (fail-loud; the fail-closed
         # backend-unavailable posture is a separate concern, not folded in here).
         # A docs-only declared scope also grants the main checkout's .git and
-        # those paths: write_set.py::compute_write_set owns that gate.
+        # those paths: write_set.py::compute_write_set owns that gate. Only a
+        # role that edits files is handed the scope; the read-only roles never
+        # commit to main (task 3262).
         sandbox_modules = scope.sandbox_modules
         sandbox_extras = None
         tool_env: dict[str, str] = {}
         if sandbox_modules is not None:
             write_set = compute_write_set(
                 cwd, task_id=self.task_id, task_root=self._artifact_roots(cwd)[1],
-                declared_files=self._task_files or task_metadata.get('files'),
+                declared_files=(
+                    (self._task_files or task_metadata.get('files')) if role.edits_files
+                    else None
+                ),
             )
             tool_env = sandbox_tool_env(write_set)
             if write_set.docs_main_paths:

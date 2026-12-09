@@ -130,6 +130,15 @@ class AgentRole:
         return not self.mcp_grants_outside_families
 
     @property
+    def edits_files(self) -> bool:
+        """Whether this role may edit files: it is not denied Edit.
+
+        The read-only roles (architect, the reviewers, judge) are, and their
+        prompts tell them so.
+        """
+        return 'Edit' not in self.disallowed_tools
+
+    @property
     def plan_tools_grants(self) -> frozenset[str]:
         """The plan-tools tool names this role is granted: its allowed_tools
         under the plan_tools family prefix, with the prefix stripped."""

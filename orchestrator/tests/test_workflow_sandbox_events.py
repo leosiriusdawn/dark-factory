@@ -387,6 +387,21 @@ class TestInvokeForwardsDeclaredFiles:
         assert '42' in grant_logs[0]
         assert SIMPLE_TASK.name in grant_logs[0]
 
+    @pytest.mark.parametrize(
+        'role', [ARCHITECT, REVIEWER_COMPREHENSIVE, JUDGE], ids=lambda r: r.name,
+    )
+    async def test_a_read_only_role_gets_no_docs_only_main_grant(
+        self, tmp_path, monkeypatch, role,
+    ):
+        # The read-only sandboxed roles never commit to main, so a docs-only
+        # task's main-checkout rows are not theirs (task 3262).
+        seen = await _declared_files_seen(
+            tmp_path, monkeypatch, role=role,
+            plan={'files': ['docs/a.md']}, metadata_files=['docs/a.md'],
+            write_set=make_write_set(tmp_path),
+        )
+        assert seen == [None]
+
 
 async def _env_overrides_seen(
     tmp_path: Path, monkeypatch, role, *,

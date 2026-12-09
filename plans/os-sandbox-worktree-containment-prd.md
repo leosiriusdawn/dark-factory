@@ -178,7 +178,9 @@ admin name (`.git` file → `gitdir`), main-repo common `.git` dir, task id,
 The two conditional rows exist only when
 `orchestrator/src/orchestrator/agents/docs_scope.py::docs_only_paths(declared_files)`
 is non-empty, where the declared files are the plan's `files`, else the
-task's `metadata.files`. `project_root` itself is never granted as a docs
+task's `metadata.files`, and only for a role that edits files
+(`AgentRole.edits_files`): the read-only sandboxed roles never commit to
+main, so they never get them (task 3262). `project_root` itself is never granted as a docs
 path, and neither is any path that lies in or contains `.git`,
 `.taskmaster`, the lane base (the worktree's parent, from
 `git.worktree_dir`) or the `.task-meta` base, so rows 2 and 2b stay the

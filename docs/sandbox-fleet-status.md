@@ -57,10 +57,11 @@ resolve through the same shared function and refuse with
 
 - Writes only: the whole filesystem stays readable, and network is unscoped.
 - The write scope is the whole worktree (D1). Tightening it to the plan's files
-  was declined, not deferred: task 2916 (δ1) records why. A docs-only task
-  additionally gets the main checkout's `.git` plus its declared docs paths,
+  was declined, not deferred: task 2916 (δ1) records why. On a docs-only
+  task the roles that edit files (implementer, debugger, simple_task)
+  additionally get the main checkout's `.git` plus its declared docs paths,
   so the hook-gated direct-main docs commit works without a steward fallback
-  (PRD §Docs-only main grant).
+  (PRD §Docs-only main grant). The read-only roles never get that grant.
 - merger and steward are not confined.
 - architect, reviewer and judge Bash is confined since task 3262, so a raw
   `sqlite3` write to `.taskmaster/tasks/tasks.db` from them fails read-only.
