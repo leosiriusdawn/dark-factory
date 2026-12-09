@@ -150,7 +150,6 @@ def build_shadow_coordinator(
         logger.warning('shadow eval: no coordinator this run, missing %s', missing)
         return None
     project_id = config.fused_memory.project_id
-    read_production_plan = production_plan_reader(git_ops)
     deps = ShadowCoordinatorDeps(
         store=run_store,
         events=event_store,
@@ -158,7 +157,6 @@ def build_shadow_coordinator(
         runner=ImplementerShadowRunner(
             config,
             usage_gate=usage_gate,
-            production_plan=read_production_plan,
             results=ResultStore(Path(config.project_root) / SHADOW_RESULTS_DIR),
         ),
         escalate=storm_escalator(escalation_queue, project_id),
@@ -167,7 +165,7 @@ def build_shadow_coordinator(
         read_host_sample=functools.partial(read_psi_sample, project_id=project_id),
         psi_config=config.psi_admission,
         read_task=scheduler.read_task,
-        read_production_plan=read_production_plan,
+        read_production_plan=production_plan_reader(git_ops),
     )
     try:
         return ShadowCoordinator(

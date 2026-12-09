@@ -68,10 +68,10 @@ class ShapeNotWired(ValueError):
 
 
 class ProductionPlanMissing(LookupError):
-    """Production has no accepted plan for the task, so there is nothing to re-run."""
+    """Production had no plan for the task at the PLAN -> EXECUTE edge, so there is nothing to re-run."""
 
     def __init__(self, task_id: str) -> None:
-        super().__init__(f'no production plan.json for task {task_id!r}')
+        super().__init__(f'production had no plan for task {task_id!r} at the PLAN -> EXECUTE edge')
         self.task_id = task_id
 
 
@@ -116,13 +116,11 @@ class ImplementerShadowRunner:
         base_config: OrchestratorConfig,
         *,
         usage_gate: UsageGate | None,
-        production_plan: Callable[[str], dict | None],
         results: ResultStore,
         verify_commands: Callable[[str], dict[str, str]] = live_verify_commands,
     ) -> None:
         self._base_config = base_config
         self._usage_gate = usage_gate
-        self._production_plan = production_plan
         self._results = results
         self._verify_commands = verify_commands
 
@@ -138,11 +136,11 @@ class ImplementerShadowRunner:
         return worktree
 
     def _fixture(self, request: CellRequest) -> dict:
-        """The cell's fixture, its plan production's own, reopened and owned by the fixture id."""
+        """The cell's fixture, its plan the one the request carries, reopened and owned by the fixture id."""
         cell = request.cell
         if cell.shape is not ShadowShape.IMPLEMENTER:
             raise ShapeNotWired(cell.shape)
-        plan = self._production_plan(cell.task_id)
+        plan = request.plan
         if plan is None:
             raise ProductionPlanMissing(cell.task_id)
         fixture = build_live_fixture(
