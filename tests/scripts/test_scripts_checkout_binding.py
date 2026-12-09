@@ -249,7 +249,6 @@ _BOUND_SCRIPTS = (
     'inline_suppressions',
     'gen_dashboard_task_vocab',
     'suite_census',
-    'trial_module_tagger_haiku',
 )
 
 _IMPORT_THEN_PRINT_MEMBER_FILES = (
