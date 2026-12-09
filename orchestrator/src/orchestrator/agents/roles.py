@@ -1099,6 +1099,7 @@ ARCHITECT = AgentRole(
     default_budget=5.0,
     default_max_turns=50,
     mcp_families=frozenset({'orchestrator', 'plan_tools'}),
+    sandboxed=True,
 )
 
 
@@ -1450,6 +1451,7 @@ def build_reviewer_role(
         default_budget=2.0,
         default_max_turns=30,
         mcp_families=frozenset({'verdict_tools'}),
+        sandboxed=True,
         prompt_spec=spec,
         prompt_harness_version=_REVIEWER_PROMPT_HARNESS_VERSIONS[briefing],
     )
@@ -1567,6 +1569,7 @@ verdict as prose or JSON — the tool call is how your verdict is recorded.
     # 'verdict_tools' is declared because of the submit_completion_verdict
     # grant above (PRD task β, task 2482).
     mcp_families=frozenset({'verdict_tools'}),
+    sandboxed=True,
 )
 
 
