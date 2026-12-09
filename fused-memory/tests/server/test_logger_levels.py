@@ -13,16 +13,23 @@ _PREFIX = 'fm_test_logger_levels'
 _MODULE_LOGGER = 'fused_memory.server.logger_levels'
 
 
+def _prefixed_loggers():
+    return {
+        name: logger
+        for name, logger in logging.root.manager.loggerDict.items()
+        if name.startswith(_PREFIX) and isinstance(logger, logging.Logger)
+    }
+
+
 @pytest.fixture
 def restore_levels():
-    """Record the root level and every touched logger's level; put them back on teardown."""
+    """Put the root level and every test-prefixed logger, however a test created it, back on teardown."""
     root = logging.getLogger()
     saved_root_level = root.level
-    names = [f'{_PREFIX}.{case}' for case in ('a', 'b', 'child', 'sibling', 'untouched')]
-    saved = {name: logging.getLogger(name).level for name in names}
+    saved = {name: logger.level for name, logger in _prefixed_loggers().items()}
     yield
-    for name, level in saved.items():
-        logging.getLogger(name).setLevel(level)
+    for name, logger in _prefixed_loggers().items():
+        logger.setLevel(saved.get(name, logging.NOTSET))
     root.setLevel(saved_root_level)
 
 
@@ -64,14 +71,13 @@ def test_one_info_line_per_override_names_logger_and_level(restore_levels, caplo
     assert f'{_PREFIX}.b' in messages[1] and 'ERROR' in messages[1]
 
 
-def test_empty_mapping_changes_nothing_and_logs_nothing(restore_levels, caplog):
-    untouched = logging.getLogger(f'{_PREFIX}.untouched')
-    before = untouched.level
-
+def test_empty_mapping_creates_no_logger_and_logs_nothing(restore_levels, caplog):
     with caplog.at_level(logging.DEBUG, logger=_MODULE_LOGGER):
+        loggers_before = set(logging.root.manager.loggerDict)
         apply_logger_levels({})
+        loggers_after = set(logging.root.manager.loggerDict)
 
-    assert untouched.level == before
+    assert loggers_after == loggers_before
     assert _records_from(caplog, _MODULE_LOGGER) == []
 
 

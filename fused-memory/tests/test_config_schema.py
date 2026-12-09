@@ -190,23 +190,15 @@ class TestServerConfigLogLevels:
         }
         assert ServerConfig(log_levels=levels).log_levels == levels
 
-    def test_unknown_level_name_is_rejected_informatively(self):
+    @pytest.mark.parametrize('bad', ['chatty', 'debug'])
+    def test_level_name_outside_the_exact_stdlib_names_is_rejected_informatively(self, bad):
         with pytest.raises(ValidationError) as excinfo:
             ServerConfig.model_validate(
-                {'log_levels': {'fused_memory.recon_state.event_journal': 'chatty'}}
+                {'log_levels': {'fused_memory.recon_state.event_journal': bad}}
             )
         message = str(excinfo.value)
         assert 'log_levels' in message
-        assert 'chatty' in message
-
-    def test_lowercase_level_name_is_rejected(self):
-        with pytest.raises(ValidationError) as excinfo:
-            ServerConfig.model_validate(
-                {'log_levels': {'fused_memory.recon_state.event_journal': 'debug'}}
-            )
-        message = str(excinfo.value)
-        assert 'log_levels' in message
-        assert 'debug' in message
+        assert bad in message
 
     def test_env_json_merges_with_yaml_server_block_and_keeps_name_case(self, tmp_path, monkeypatch):
         config_file = tmp_path / 'config.yaml'

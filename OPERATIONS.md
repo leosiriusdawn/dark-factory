@@ -4692,8 +4692,11 @@ code home is
 applies it once at startup, after the code-owned pins in
 `fused-memory/src/fused_memory/server/main.py`, so an entry overrides them
 (`fused-memory/src/fused_memory/server/logger_levels.py::apply_logger_levels`).
-The root level stays INFO, so only the named logger gets louder. The key is
-restart-tier: `mcp__fused-memory__reload_config` lists a change to it under
+The root level stays INFO, so only the named logger, and those of its
+descendants that set no level of their own, get louder. An entry for a parent
+such as `fused_memory` makes its whole subtree that loud and can flood the
+journal, so name the narrowest module logger, as the example below does. The
+key is restart-tier: `mcp__fused-memory__reload_config` lists a change to it under
 `restart_required`.
 
 A permanent setting goes in `fused-memory/config/config.yaml` under `server:`,
@@ -4717,9 +4720,12 @@ scripts/restart-fused-memory.sh
 The single quotes around the whole assignment are required. Unquoted, systemd
 strips the JSON's inner double quotes.
 
-To confirm it took effect, look in `journalctl --user -u fused-memory` for the
-startup line `Logger level override: fused_memory.recon_state.event_journal=DEBUG`.
-For task 9749's post-deploy signal, then look for EventJournal lines ending
+To confirm the config was read, look in `journalctl --user -u fused-memory` for
+the startup line `Logger level override: fused_memory.recon_state.event_journal=DEBUG`.
+That line does not check the logger name: a misspelt name is accepted and
+printed the same way, and reaches a logger nothing writes to. The real
+confirmation is the named logger's own DEBUG lines. For task 9749's
+post-deploy signal, those are EventJournal lines ending
 `on thread event-journal-writer...`.
 
 To remove it, delete that one file, then run `systemctl --user daemon-reload`
