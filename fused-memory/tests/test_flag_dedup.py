@@ -3762,7 +3762,7 @@ class TestCitedTaskTitleTruncationParity:
     """A citation the gate's OWN sanitizer truncated must still corroborate.
 
     ``_sanitize_cited_tasks`` truncates every string value to
-    ``_MAX_CITED_TASK_STR_CHARS`` (200), but the live record's ``title`` used
+    ``MAX_CITED_TASK_STR_CHARS`` (200), but the live record's ``title`` used
     to be compared UNTRUNCATED — so the gate mutated a perfectly good citation
     into one that could never match its own live task.  Every real title in
     this factory is well under the cap, so this is not about ordinary titles:
@@ -3779,7 +3779,7 @@ class TestCitedTaskTitleTruncationParity:
 
     PROJECT = 'know_live'
     KNOWN = {'dark_factory': '/df'}
-    #: 250 chars — comfortably past _MAX_CITED_TASK_STR_CHARS (200).
+    #: 250 chars — comfortably past MAX_CITED_TASK_STR_CHARS (200).
     LONG_TITLE = 'Fix the cross-project fix-task citation-suppression gate ' + ('x' * 193)
 
     @staticmethod
@@ -3797,26 +3797,24 @@ class TestCitedTaskTitleTruncationParity:
 
     def test_sanitizer_actually_truncates_the_long_title(self):
         """Premise check: without this the parity assertions below are vacuous."""
-        from fused_memory.reconciliation.flag_dedup import _MAX_CITED_TASK_STR_CHARS
+        from fused_memory.reconciliation.task_corroboration import MAX_CITED_TASK_STR_CHARS
 
-        assert len(self.LONG_TITLE) > _MAX_CITED_TASK_STR_CHARS
+        assert len(self.LONG_TITLE) > MAX_CITED_TASK_STR_CHARS
         cited = self._cited(self.LONG_TITLE)
-        assert len(cited['title']) == _MAX_CITED_TASK_STR_CHARS, (
+        assert len(cited['title']) == MAX_CITED_TASK_STR_CHARS, (
             f'the fixture must exercise the truncation path; got {cited!r}'
         )
         assert cited['title'] != self.LONG_TITLE
 
     def test_truncated_citation_still_corroborates_untruncated_live_title(self):
         """THE DEFECT: the sanitizer's own mutation must not break matching."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _cited_task_corroborated,
-            _titles_corroborate,
-        )
+        from fused_memory.reconciliation.flag_dedup import _cited_task_corroborated
+        from fused_memory.reconciliation.task_corroboration import titles_corroborate
 
         cited = self._cited(self.LONG_TITLE)
         live = {'id': 3839, 'title': self.LONG_TITLE, 'status': 'pending'}
 
-        assert _titles_corroborate(cited['title'], live['title']) is True, (
+        assert titles_corroborate(cited['title'], live['title']) is True, (
             'a citation truncated by the gate\'s OWN sanitizer must still '
             f'corroborate the live record it was copied from; got {cited!r}'
         )
@@ -3870,7 +3868,7 @@ class TestCitedTaskTitleTruncationParity:
         """Companion: the fix must not degrade into "any long title matches".
 
         Two 250-char titles differing WITHIN the first
-        ``_MAX_CITED_TASK_STR_CHARS`` characters.
+        ``MAX_CITED_TASK_STR_CHARS`` characters.
 
         WEAKENED FROM step-1, deliberately (task 4864 step-2).  This assertion
         was first written with the two titles differing only PAST character
@@ -3885,17 +3883,17 @@ class TestCitedTaskTitleTruncationParity:
         below, which is the case that genuinely separates symmetric truncation
         from a prefix rule.
         """
-        from fused_memory.reconciliation.flag_dedup import (
-            _MAX_CITED_TASK_STR_CHARS,
-            _titles_corroborate,
+        from fused_memory.reconciliation.task_corroboration import (
+            MAX_CITED_TASK_STR_CHARS,
+            titles_corroborate,
         )
 
         cited = self._cited(self.LONG_TITLE)
         other = 'A completely different long task title ' + ('z' * 211)
-        assert len(other) > _MAX_CITED_TASK_STR_CHARS
-        assert other[:_MAX_CITED_TASK_STR_CHARS] != self.LONG_TITLE[:_MAX_CITED_TASK_STR_CHARS]
+        assert len(other) > MAX_CITED_TASK_STR_CHARS
+        assert other[:MAX_CITED_TASK_STR_CHARS] != self.LONG_TITLE[:MAX_CITED_TASK_STR_CHARS]
 
-        assert _titles_corroborate(cited['title'], other) is False, (
+        assert titles_corroborate(cited['title'], other) is False, (
             f'two genuinely different long titles must not corroborate; got {other!r}'
         )
 
@@ -3908,13 +3906,13 @@ class TestCitedTaskTitleTruncationParity:
         that distinguishes the two candidate fixes, so it is kept regardless of
         how the past-the-cap case above resolves.
         """
-        from fused_memory.reconciliation.flag_dedup import _titles_corroborate
+        from fused_memory.reconciliation.task_corroboration import titles_corroborate
 
         cited = self._cited('Fix the gate')
         assert cited['title'] == 'Fix the gate', 'a short title must not be truncated'
         live_title = 'Fix the gate ' + ('y' * 300)
 
-        assert _titles_corroborate(cited['title'], live_title) is False, (
+        assert titles_corroborate(cited['title'], live_title) is False, (
             f'a long live title must not be corroborated by a short prefix; got {live_title!r}'
         )
 
@@ -10708,12 +10706,10 @@ class TestCrossProjectGateAmendments:
     def test_long_cited_title_is_truncated_for_the_payload(self):
         """The persisted anchor round-trips every cycle, so it must be bounded in
         BYTES as well as in entry count."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _MAX_CITED_TASK_STR_CHARS,
-            _sanitize_cited_tasks,
-        )
+        from fused_memory.reconciliation.flag_dedup import _sanitize_cited_tasks
+        from fused_memory.reconciliation.task_corroboration import MAX_CITED_TASK_STR_CHARS
 
-        long_title = 'x' * (_MAX_CITED_TASK_STR_CHARS + 500)
+        long_title = 'x' * (MAX_CITED_TASK_STR_CHARS + 500)
         result = _sanitize_cited_tasks({
             'cited_tasks': [{'project_id': 'p', 'task_id': '1', 'title': long_title}],
         })
@@ -10721,7 +10717,7 @@ class TestCrossProjectGateAmendments:
         assert result is not None and len(result) == 1, (
             f'the entry must survive, truncated rather than dropped; got {result!r}'
         )
-        assert result[0]['title'] == 'x' * _MAX_CITED_TASK_STR_CHARS, (
+        assert result[0]['title'] == 'x' * MAX_CITED_TASK_STR_CHARS, (
             'a pathologically long title must be truncated to the ceiling; got '
             f'{len(result[0]["title"])} chars'
         )

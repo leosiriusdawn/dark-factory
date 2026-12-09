@@ -18,11 +18,14 @@ import pytest
 from fused_memory.backends.task_backend_errors import TaskmasterError
 from fused_memory.reconciliation.flag_dedup import confirm_task_absent
 from fused_memory.reconciliation.task_corroboration import (
+    MAX_CITED_TASK_STR_CHARS,
     LookupVerdict,
     TaskLookup,
     confirm_task_present,
     corroborate_task_lookups,
     safe_get_task,
+    safe_get_task_or_none,
+    titles_corroborate,
 )
 
 # ---------------------------------------------------------------------------
@@ -195,6 +198,119 @@ class TestSafeGetTask:
         assert result == {'error': 'backend down', 'error_type': 'RuntimeError'}
         assert confirm_task_present(result) is False
         assert confirm_task_absent(result) is False
+
+
+# ---------------------------------------------------------------------------
+# safe_get_task_or_none — the presence-only fetch
+# ---------------------------------------------------------------------------
+
+
+class TestSafeGetTaskOrNone:
+    """``safe_get_task_or_none(taskmaster, task_id, project_root, *, log_event)``.
+
+    The presence-only sibling of ``safe_get_task``: the raw result passes
+    through untouched, and ANY raised exception becomes ``None`` plus one
+    WARNING under the caller's own *log_event*.
+    """
+
+    LOGGER = 'fused_memory.reconciliation.task_corroboration'
+
+    @pytest.mark.asyncio
+    async def test_returns_task_record_unchanged(self):
+        record = {'id': '3045', 'title': 'A real task', 'status': 'done'}
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(return_value=record)
+
+        result = await safe_get_task_or_none(
+            taskmaster, '3045', '/repo/df', log_event='test.lookup_failed',
+        )
+
+        assert result is record
+
+    @pytest.mark.asyncio
+    async def test_returns_error_dict_unchanged(self):
+        error_dict = {
+            'error': 'TASKMASTER_TOOL_ERROR: No tasks found for ID(s): 9999',
+            'error_type': 'TaskmasterError',
+        }
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(return_value=error_dict)
+
+        result = await safe_get_task_or_none(
+            taskmaster, '9999', '/repo/df', log_event='test.lookup_failed',
+        )
+
+        assert result is error_dict
+
+    @pytest.mark.asyncio
+    async def test_forwards_task_id_and_project_root_positionally(self):
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(return_value={'id': '7'})
+
+        await safe_get_task_or_none(
+            taskmaster, 7, '/repo/other', log_event='test.lookup_failed',
+        )
+
+        taskmaster.get_task.assert_awaited_once_with(7, '/repo/other')
+
+    @pytest.mark.asyncio
+    async def test_raised_exception_returns_none_and_warns_once(self, caplog):
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(side_effect=RuntimeError('backend down'))
+
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER):
+            result = await safe_get_task_or_none(
+                taskmaster, '3045', '/repo/df', log_event='test.lookup_failed',
+            )
+
+        assert result is None
+        warnings = [
+            r for r in caplog.records
+            if r.name == self.LOGGER and r.levelno == logging.WARNING
+        ]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert message.startswith('test.lookup_failed')
+        assert 'task_id=3045' in message
+
+
+# ---------------------------------------------------------------------------
+# titles_corroborate — symmetric truncated title equality
+# ---------------------------------------------------------------------------
+
+
+class TestTitlesCorroborate:
+    """``titles_corroborate(cited_title, live_title)``: both sides truncated to
+    ``MAX_CITED_TASK_STR_CHARS``, then casefolded and whitespace-collapsed,
+    then compared for equality."""
+
+    def test_equal_after_casefold_and_whitespace_collapse(self):
+        assert titles_corroborate('Fix  the Cache', 'fix the\tcache') is True
+
+    def test_different_titles_do_not_corroborate(self):
+        assert titles_corroborate('Fix the cache', 'Fix the scheduler') is False
+
+    @pytest.mark.parametrize(
+        ('cited', 'live'),
+        [
+            (None, 'Fix the cache'),
+            ('Fix the cache', None),
+            (42, 'Fix the cache'),
+            ('Fix the cache', 42),
+            ('   ', 'Fix the cache'),
+            ('Fix the cache', ''),
+        ],
+        ids=['cited-none', 'live-none', 'cited-int', 'live-int', 'cited-blank', 'live-blank'],
+    )
+    def test_missing_non_str_or_blank_side_is_false(self, cited, live):
+        assert titles_corroborate(cited, live) is False
+
+    def test_titles_differing_only_past_the_cap_corroborate(self):
+        prefix = 'x' * MAX_CITED_TASK_STR_CHARS
+        assert titles_corroborate(prefix + ' cited tail', prefix + ' live tail') is True
+
+    def test_short_title_does_not_match_a_longer_live_title_it_begins(self):
+        assert titles_corroborate('Fix the cache', 'Fix the cache and the scheduler') is False
 
 
 # ---------------------------------------------------------------------------
