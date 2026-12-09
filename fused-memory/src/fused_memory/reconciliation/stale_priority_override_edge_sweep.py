@@ -13,9 +13,8 @@ order). Distinct from the task 2319/2351 WRITE-TIME under-invalidation guard
 (``_invalidate_stale_superseded_ttl_edges`` in memory_service.py), which only
 fires when a NEW conflicting episode is written — a consumed/expired override
 with no new write never trips it. This module is the recurring deterministic
-sweep that closes that gap, mirroring task 2613's
-``stale_status_snapshot_edge_sweep`` precedent exactly (pure lexical
-extractor(s) + pure decision core + best-effort async orchestrator).
+sweep that closes that gap, in the shape task 2613's sweep set: pure lexical
+extractor(s) + pure decision core + best-effort async orchestrator.
 
 Design decisions (captured in plan.json):
 
@@ -51,9 +50,7 @@ Design decisions (captured in plan.json):
   into the orchestrator for hermetic tests (mirroring how 2613 injects
   ``taskmaster``).
 
-Best-effort throughout (modelled on
-``stale_status_snapshot_edge_sweep.sweep_stale_status_snapshot_edges``): a
-transient read failure aborts the cycle no-op (self-heals next cycle); a
+Best-effort throughout: a transient read failure aborts the cycle no-op (self-heals next cycle); a
 per-edge ``update_edge`` failure does NOT abort the loop;
 ``asyncio.CancelledError`` / ``KeyboardInterrupt`` / ``SystemExit`` are
 re-raised unchanged.
@@ -73,12 +70,37 @@ from shared.async_sqlite_base import apply_full_durability_pragmas, connect_daem
 from fused_memory.backends.graphiti_client import apply_incompleteness_policy
 from fused_memory.models.scope import resolve_main_checkout
 from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
-from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
-    _SWEEP_AGENT_ID,
-    flatten_dedup_edges,
-)
 
 logger = logging.getLogger(__name__)
+
+# Written to update_edge's agent_id — identifies this sweep's writes in the
+# write journal / audit trail, mirroring degenerate_task_node_sweep's
+# convention of stamping a stable, identifiable actor.
+_SWEEP_AGENT_ID = 'recon-stage-memory_consolidator'
+
+
+def flatten_dedup_edges(grouped: dict[str, list[dict]]) -> list[dict]:
+    """Flatten get_all_valid_edges' dict[entity_uuid, list[EdgeDict]] shape.
+
+    ``GraphitiBackend.get_all_valid_edges``'s undirected MATCH pattern
+    double-attributes each directed edge under both its source and target
+    entity UUID. This flattens the grouping and dedups by ``edge['uuid']``,
+    keeping the first-seen occurrence, so each edge is considered exactly
+    once by the rest of the sweep.
+
+    Pure: no I/O, no side effects.
+    """
+    seen: set[str] = set()
+    result: list[dict] = []
+    for edges in grouped.values():
+        for edge in edges:
+            uuid = edge['uuid']
+            if uuid in seen:
+                continue
+            seen.add(uuid)
+            result.append(edge)
+    return result
+
 
 # --------------------------------------------------------------------------- #
 # extract_priority_override_task_id — pure lexical extraction
@@ -337,12 +359,10 @@ async def read_live_override_state(project_root: str) -> dict[str, dict]:
 # --------------------------------------------------------------------------- #
 
 # This sweep's completeness pair as MemoryConsolidator spells it onto
-# ``report.stats``.  Same rationale, same shape and same two-layer note as the
-# pair beside the task 2613 sweep (see
-# ``stale_status_snapshot_edge_sweep.STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY``);
-# the KEY SETS are INDEPENDENT, so a truncated corpus for one sweep never
-# marks the other.  (amendment, reviewer_comprehensive pattern-consistency
-# finding, task 4386)
+# ``report.stats``, once it has prefixed the short keys ``enumeration_complete``
+# / ``enumeration_incomplete_kind`` that the sweep itself returns. Whole
+# literals, not prefix concatenations, so a key stays greppable from a log
+# line back to here. (task 4386)
 
 PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY: str = (
     'stale_priority_override_edges_enumeration_complete'
@@ -436,10 +456,6 @@ async def sweep_stale_priority_override_edges(
         specific kind. ``PagedRead.reason`` is deliberately NOT surfaced —
         the backend documents its wording as an unstable diagnostic
         interface.
-
-        Both keys carry the SAME contract as
-        ``stale_status_snapshot_edge_sweep``'s pair of the same names, so a
-        consumer reading both sweeps applies one rule rather than two.
     """
     stats = {
         'scanned': 0,

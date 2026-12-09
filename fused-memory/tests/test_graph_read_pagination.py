@@ -1466,9 +1466,9 @@ class TestIncompleteEnumerationErrorType:
     def test_subclasses_exception_not_baseexception(self):
         """MUST be an ``Exception``, or it escapes every caller's handler.
 
-        Both reconciliation sweeps catch ``Exception`` while deliberately
+        The reconciliation sweeps catch ``Exception`` while deliberately
         re-raising ``CancelledError``/``KeyboardInterrupt``/``SystemExit``
-        (stale_status_snapshot_edge_sweep.py, stale_priority_override_edge_sweep.py).
+        (stale_priority_override_edge_sweep.py among them).
         Deriving from ``BaseException`` would turn a handled per-cycle error
         into an unhandled crash that escapes those handlers — converting a
         self-healing degradation into an outage.
