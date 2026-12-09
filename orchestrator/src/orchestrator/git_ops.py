@@ -9189,7 +9189,7 @@ class GitOps:
             # restored) work on the ASSIGNED lane for human recovery,
             # mirroring the raise-not-destroy contract of the
             # orphan-checkout RuntimeError guards above (~4013). Scoped to
-            # BranchResetError only — every other exception (seed/
+            # the types in this tuple — every other exception (seed/
             # worktree-add failure, absent seed script, a WorktreeConflict-
             # Error from commit(), etc.) still flows through the broad
             # handler below unchanged.
@@ -11072,10 +11072,10 @@ class GitOps:
         rebases the branch in *worktree* onto that ref instead.  This is used
         by ``stack_train_branches`` to chain members into a linear stack.
 
-        Returns True on success; False when the rebase failed or was refused
-        and nothing is left in progress.  Raises ``WedgedWorktreeError`` when
-        the guarded abort failed and left the rebase in progress, so the
-        caller must not verify or build on the tree.
+        Returns True on success; False when the rebase failed and its abort
+        left nothing in progress, or when a rebase already in progress refused
+        it (see below).  Raises ``WedgedWorktreeError`` when the abort failed
+        and left the rebase in progress: do not verify or build on the tree.
 
         It never aborts a rebase it did not start (task 10991).  Rebase state
         already in *worktree* is classified first by

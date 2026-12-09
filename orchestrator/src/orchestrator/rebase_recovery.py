@@ -989,7 +989,7 @@ class AbortOutcome:
     """What one guarded ``git <verb> --abort`` in *worktree* left behind.
 
     ``wedged`` means the abort failed AND the interrupted operation is still
-    on disk, so the worktree is half-applied rather than clean.
+    on disk, or the worktree could not be inspected to rule that out.
     """
 
     verb: str
@@ -1026,8 +1026,8 @@ class WedgedWorktreeError(RuntimeError):
         failure = (outcome.stderr or outcome.stdout).strip() or 'no output'
         super().__init__(
             f'The abort of git {outcome.verb} failed in {outcome.worktree} '
-            f'(rc {outcome.rc}: {failure}); the interrupted {outcome.verb} is '
-            'still in progress and the worktree is not clean. '
+            f'(rc {outcome.rc}: {failure}); the interrupted {outcome.verb} is still '
+            'in progress, or the worktree could not be inspected to rule it out. '
             f'{abort_recovery_hint(outcome.worktree, outcome.verb)}',
         )
         self.outcome = outcome
@@ -1169,13 +1169,13 @@ def _present(git_dir: Path, names: Iterable[str]) -> tuple[str, ...]:
 def operation_still_in_progress(worktree: Path) -> bool:
     """Does *worktree* still carry an interrupted git operation?
 
-    Answers the question a failed abort cannot: ``git rebase --abort`` exits
-    non-zero BOTH when it could not undo an interrupted rebase AND when there
-    was no rebase to undo ("fatal: No rebase in progress?").  Only the first is
-    a wedged worktree; the second is the ordinary outcome of aborting
-    defensively, or of a rebase that failed BEFORE it started one (an unstaged
-    change, a bad revision).  Warning about the second would cry wolf on a
-    routine path and, worse, assert a half-applied tree that does not exist.
+    Any operation counts, whatever started it: this is the predicate for
+    refusing to start or settle a replay.  Whether a failed abort left the
+    worktree wedged is :func:`verb_still_in_progress`'s question, answered
+    once inside :func:`guarded_abort` as :attr:`AbortOutcome.wedged`, because
+    ``git rebase --abort`` also exits non-zero when there was no rebase to
+    undo, and a leftover marker of another operation is not the abort's.
+    Read that field after an abort rather than re-deriving it with this.
 
     Unresolvable answers TRUE: a worktree this cannot inspect is unknown, and
     an unknown one is reported rather than passed over in silence -- the same
@@ -1258,7 +1258,7 @@ def _interrupted_operation(worktree: Path) -> InterruptedOperation | None:
     """What *worktree* has left half-done, or ``None`` for nothing or unknown.
 
     Unresolvable answers ``None`` here, unlike
-    :func:`_operation_still_in_progress`: every caller of this reader is about
+    :func:`operation_still_in_progress`: every caller of this reader is about
     to MOVE something, and a worktree that cannot be identified is not one to
     move anything out of.  One probe, then pure filesystem reads.  A path that
     is not a directory -- a lane not created yet -- is answered without the

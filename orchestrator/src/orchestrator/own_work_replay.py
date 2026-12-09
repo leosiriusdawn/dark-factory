@@ -178,7 +178,7 @@ async def abort_own_work_replay(run: GitRunner, paused: OwnWorkReplay) -> OwnWor
     is left as it was; ABORTED means the branch is back on its old tip."""
     replay = _paused_range(paused, 'abort')
     aborted = await guarded_abort('rebase', replay.worktree, run)
-    problem = await _left_after_abort(run, replay)
+    problem = await _left_after_abort(run, replay, wedged=aborted.wedged)
     if problem is None:
         return replay.result(ReplayOutcome.ABORTED)
     return replay.result(
@@ -200,11 +200,11 @@ def _paused_range(replay: OwnWorkReplay, verb: str) -> _Range:
     )
 
 
-async def _left_after_abort(run: GitRunner, replay: _Range) -> str | None:
-    """What is wrong after an abort, or None when nothing is in progress and
-    HEAD is back on the old tip."""
-    if await asyncio.to_thread(operation_still_in_progress, replay.worktree):
-        return f'the rebase is still in progress in {replay.worktree}'
+async def _left_after_abort(run: GitRunner, replay: _Range, *, wedged: bool) -> str | None:
+    """What is wrong after an abort, or None when it did not wedge and HEAD is
+    back on the old tip."""
+    if wedged:
+        return f'the rebase is still in progress in {replay.worktree}, or it could not be inspected'
     try:
         head = await _head(run, replay.worktree)
     except GitReadError as exc:
