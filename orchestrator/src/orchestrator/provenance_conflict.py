@@ -338,11 +338,21 @@ class ProvenanceConflictSink:
             gate_source=gate_source,
         )
 
-    def should_skip(self, task_id: str, *, reopen_at: str | object = _UNKNOWN_REOPEN) -> bool:
+    def should_skip(
+        self,
+        task_id: str,
+        *,
+        reopen_at: str | object = _UNKNOWN_REOPEN,
+        evidence_commit: str | None = None,
+    ) -> bool:
         """True while a conflict is memo'd for *task_id* — the caller must not retry.
 
         Invalidates (returns False) when:
         - no rejection has been memo'd for this task, OR
+        - *evidence_commit* is given and differs from the memo'd one: a memo
+          holds only writes citing its own evidence commit, matching the
+          ``(task_id, evidence_commit)`` dedupe fingerprint. The memo is
+          kept, since writers citing its evidence still need the hold, OR
         - *reopen_at* is given and differs from the memo'd value (the task
           was reopened again since the conflict was recorded — a fresh
           write attempt is warranted). Compared via ``_reopen_at_matches``
@@ -375,7 +385,9 @@ class ProvenanceConflictSink:
         memo = self._memo.get(task_id)
         if memo is None:
             return False
-        memo_reopen_at, _evidence_commit, escalation_id = memo
+        memo_reopen_at, memo_evidence_commit, escalation_id = memo
+        if evidence_commit is not None and evidence_commit != memo_evidence_commit:
+            return False
         if reopen_at is not _UNKNOWN_REOPEN and not _reopen_at_matches(reopen_at, memo_reopen_at):
             del self._memo[task_id]
             return False
