@@ -2196,13 +2196,13 @@ class TestProjectIdValidation(BaseStageValidationTest):
 
         Overridden only for this class, whose success-path tests assert a WHOLE
         ``result.stats`` dict and so are the only ones here that observe what the
-        two stale-edge sweeps contribute.
+        stale-edge sweep contributes.
 
         ``_mock_stage_deps`` hands back a bare ``AsyncMock`` memory_service, so
         ``enumerate_valid_edges`` would otherwise be an AUTO-CREATED
         child whose return value unpacks as ``grouped, paged = <AsyncMock>`` and
-        raises ValueError.  Both sweeps catch that INSIDE their own try and
-        return normally with ``errors=1``, so the stage would report a *failed*
+        raises ValueError.  The sweep catches that INSIDE its own try and
+        returns normally with ``errors=1``, so the stage would report a *failed*
         corpus read as if this test had asked for one.  Stubbing an empty,
         proven-complete read instead makes the outcome deterministic rather than
         leaving it to auto-mock semantics — the same closure applied to
@@ -2389,30 +2389,14 @@ class TestProjectIdValidation(BaseStageValidationTest):
             **auto_consolidation_initial_stats(),
             'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
-            # THIRTEEN keys from the two stale-edge sweeps, not the four this
-            # task added (task 4386).  The count is what needs explaining: the
-            # consolidator's per-sweep `else:` branch copies out the WHOLE key
-            # set — 9 for the status-snapshot sweep, 4 for the priority-override
-            # sweep — and before this task these tests never reached that branch
-            # at all, so none of the 7 pre-existing keys appeared here either.
-            # They did not reach it because this class's memory_service is a bare
-            # AsyncMock: under the old `get_all_valid_edges` shim the auto-mocked
-            # read blew up OUTSIDE the sweep's try, escaped the sweep, and was
-            # swallowed by the consolidator's `except:` — which sets no stat at
-            # all.  The mock_deps override above now stubs an empty,
-            # proven-complete read, so both sweeps complete honestly over an
-            # empty corpus and report it.  Hence every count 0, and
+            # Four keys from the one remaining stale-edge sweep, the
+            # priority-override sweep. The consolidator's `else:` branch copies
+            # out its WHOLE key set. This class's memory_service is a bare
+            # AsyncMock, so the mock_deps override above stubs an empty,
+            # proven-complete edge read: the sweep completes honestly over an
+            # empty corpus and reports it. Hence every count 0, and
             # `enumeration_complete` True (a corpus WAS observed, and it was
             # whole) with no incompleteness kind.
-            'stale_status_snapshot_edges_invalidated': 0,
-            'stale_status_snapshot_edges_scanned': 0,
-            'stale_status_snapshot_edges_candidates': 0,
-            'stale_status_snapshot_edges_errors': 0,
-            'stale_blocked_edges_superseded': 0,
-            'stale_blocked_edges_supersede_errors': 0,
-            'stale_blocked_edges_supersede_skipped': 0,
-            'stale_status_snapshot_edges_enumeration_complete': True,
-            'stale_status_snapshot_edges_enumeration_incomplete_kind': None,
             'stale_priority_override_edges_invalidated': 0,
             'stale_priority_override_edges_scanned': 0,
             'stale_priority_override_edges_enumeration_complete': True,
@@ -2617,30 +2601,14 @@ class TestProjectIdValidation(BaseStageValidationTest):
             **auto_consolidation_initial_stats(),
             'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
-            # THIRTEEN keys from the two stale-edge sweeps, not the four this
-            # task added (task 4386).  The count is what needs explaining: the
-            # consolidator's per-sweep `else:` branch copies out the WHOLE key
-            # set — 9 for the status-snapshot sweep, 4 for the priority-override
-            # sweep — and before this task these tests never reached that branch
-            # at all, so none of the 7 pre-existing keys appeared here either.
-            # They did not reach it because this class's memory_service is a bare
-            # AsyncMock: under the old `get_all_valid_edges` shim the auto-mocked
-            # read blew up OUTSIDE the sweep's try, escaped the sweep, and was
-            # swallowed by the consolidator's `except:` — which sets no stat at
-            # all.  The mock_deps override above now stubs an empty,
-            # proven-complete read, so both sweeps complete honestly over an
-            # empty corpus and report it.  Hence every count 0, and
+            # Four keys from the one remaining stale-edge sweep, the
+            # priority-override sweep. The consolidator's `else:` branch copies
+            # out its WHOLE key set. This class's memory_service is a bare
+            # AsyncMock, so the mock_deps override above stubs an empty,
+            # proven-complete edge read: the sweep completes honestly over an
+            # empty corpus and reports it. Hence every count 0, and
             # `enumeration_complete` True (a corpus WAS observed, and it was
             # whole) with no incompleteness kind.
-            'stale_status_snapshot_edges_invalidated': 0,
-            'stale_status_snapshot_edges_scanned': 0,
-            'stale_status_snapshot_edges_candidates': 0,
-            'stale_status_snapshot_edges_errors': 0,
-            'stale_blocked_edges_superseded': 0,
-            'stale_blocked_edges_supersede_errors': 0,
-            'stale_blocked_edges_supersede_skipped': 0,
-            'stale_status_snapshot_edges_enumeration_complete': True,
-            'stale_status_snapshot_edges_enumeration_incomplete_kind': None,
             'stale_priority_override_edges_invalidated': 0,
             'stale_priority_override_edges_scanned': 0,
             'stale_priority_override_edges_enumeration_complete': True,

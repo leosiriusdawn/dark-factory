@@ -73,10 +73,6 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
 )
-from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
-    STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY,
-    STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
-)
 from fused_memory.reconciliation.task_filter import FilteredTaskTree, TaskTreeUnavailableReason
 from fused_memory.services.landed_on_main import LandingVerdict
 from fused_memory.services.live_workflow_detector import WorkflowLiveness
@@ -3111,42 +3107,27 @@ class TestDegenerateTaskNodeSweepGuards:
 # ---------------------------------------------------------------------------
 
 
-class TestStaleStatusSnapshotEdgeSweepWiring:
-    """MemoryConsolidator.run() must invoke sweep_stale_status_snapshot_edges
-    against self.memory/self.taskmaster/self.project_id/self.project_root, and
-    surface its stats as report.stats['stale_status_snapshot_edges_invalidated']
-    / report.stats['stale_status_snapshot_edges_scanned'].
+class TestStatusSnapshotSweepRetired:
+    """A Stage-1 run no longer sweeps task-status snapshot edges.
 
-    RED until step-12 wires sweep_stale_status_snapshot_edges into run().
+    Live task facts are shown beside memory at recall
+    (plans/live-task-facts-at-recall-prd.md, task 10087), so status text in
+    memory is history and nothing retires it. The report carries none of the
+    retired sweep's stats.
     """
 
     @pytest.mark.asyncio
-    async def test_run_invalidates_stale_edge_and_surfaces_stats(self):
-        """One stale edge (references done task 142) + one healthy edge
-        (references still-pending task 999). run() must invalidate only the
-        stale edge (via the real sweep_stale_status_snapshot_edges orchestration,
-        exercised end-to-end through the wired backend calls) and surface both
-        stats keys."""
+    async def test_a_full_run_publishes_no_status_snapshot_sweep_stats(self):
         stage = make_consolidator(project_root='/tmp/reify')
-
-        stale_edge = {
-            'uuid': 'edge-stale', 'fact': 'Task 142 is an active pending task', 'name': '',
-        }
-        healthy_edge = {
-            'uuid': 'edge-healthy', 'fact': 'Task 999 is an active pending task', 'name': '',
-        }
         stage.memory.enumerate_valid_edges = AsyncMock(
             return_value=(
-                {'entity-a': [stale_edge, healthy_edge]},
-                complete_paged_read(rows_seen=2),
+                {'entity-a': [{'uuid': 'edge-stale', 'fact': 'Task 142 is pending', 'name': ''}]},
+                complete_paged_read(rows_seen=1),
             ),
         )
         assert stage.taskmaster is not None  # AsyncMock() from make_consolidator
-        stage.taskmaster.get_statuses = AsyncMock(
-            return_value={'142': 'done', '999': 'pending'},
-        )
+        stage.taskmaster.get_statuses = AsyncMock(return_value={'142': 'done'})
         stage.memory.update_edge = AsyncMock()
-
         base_report = StageReport(
             stage=StageId.memory_consolidator,
             started_at=datetime.now(UTC),
@@ -3161,307 +3142,16 @@ class TestStaleStatusSnapshotEdgeSweepWiring:
                 events=[],
                 watermark=Watermark(project_id='test_project'),
                 prior_reports=[],
-                run_id='run-2613-step11a',
+                run_id='run-10087',
             )
 
-        stage.memory.update_edge.assert_awaited_once()
-        assert stage.memory.update_edge.await_args is not None
-        update_call = stage.memory.update_edge.await_args
-        assert update_call.args[0] == 'edge-stale', (
-            f'Expected update_edge awaited for the stale edge uuid only, got {update_call!r}'
+        retired = sorted(
+            key for key in report.stats
+            if key.startswith(('stale_status_snapshot_edges_', 'stale_blocked_edges_'))
         )
-
-        assert report.stats.get('stale_status_snapshot_edges_invalidated') == 1, (
-            f"Expected report.stats['stale_status_snapshot_edges_invalidated'] == 1; "
-            f'got stats={report.stats!r}. '
-            'RED: sweep_stale_status_snapshot_edges is not yet wired into run().'
-        )
-        assert report.stats.get('stale_status_snapshot_edges_scanned') == 2, (
-            f"Expected report.stats['stale_status_snapshot_edges_scanned'] == 2; "
-            f'got stats={report.stats!r}'
-        )
-        assert report.stats.get('stale_status_snapshot_edges_candidates') == 1, (
-            f'Expected the one stale edge surfaced as a candidate; '
-            f'got stats={report.stats!r}'
-        )
-        assert report.stats.get('stale_status_snapshot_edges_errors') == 0, (
-            f'Expected the error counter surfaced at 0 on a clean run rather '
-            f'than absent; got stats={report.stats!r}'
-        )
-        assert (
-            report.stats.get(STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY) is True
-        ), (
-            'A proven-complete read must be surfaced as True — the consolidator '
-            'extracts sweep stats key by key, so a key it does not name dies at '
-            f'that boundary and never reaches the ledger; got stats={report.stats!r}'
-        )
-        assert (
-            report.stats.get(STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY)
-            is None
-        ), f'A complete read has no incompleteness kind; got stats={report.stats!r}'
-
-    @staticmethod
-    def _stale_and_healthy_consolidator():
-        stage = make_consolidator(project_root='/tmp/reify')
-        stale_edge = {
-            'uuid': 'edge-stale', 'fact': 'Task 142 is an active pending task', 'name': '',
-        }
-        healthy_edge = {
-            'uuid': 'edge-healthy', 'fact': 'Task 999 is an active pending task', 'name': '',
-        }
-        stage.memory.enumerate_valid_edges = AsyncMock(
-            return_value=(
-                {'entity-a': [stale_edge, healthy_edge]},
-                complete_paged_read(rows_seen=2),
-            ),
-        )
-        assert stage.taskmaster is not None  # AsyncMock() from make_consolidator
-        stage.taskmaster.get_statuses = AsyncMock(
-            return_value={'142': 'done', '999': 'pending'},
-        )
-        return stage
-
-    @staticmethod
-    async def _run_with_empty_base_report(stage, run_id):
-        base_report = StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[],
-            stats={},
-        )
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            return await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id=run_id,
-            )
-
-    @pytest.mark.asyncio
-    async def test_invalidation_failure_is_visible_in_stats(self):
-        """A sweep that errored on every edge must not read as healthy. (task 4851)
-
-        With only 'invalidated' surfaced, a 0 there reads identically as
-        'nothing was stale' and 'every invalidation failed' — the blind spot
-        task 3079 hit. Surfacing candidates and errors beside it also pins
-        the sweep's documented identity invalidated == candidates - errors
-        at the stats layer.
-        """
-        stage = self._stale_and_healthy_consolidator()
-        stage.memory.update_edge = AsyncMock(side_effect=RuntimeError('graphiti down'))
-
-        report = await self._run_with_empty_base_report(stage, 'run-4851-invalidation-fails')
-
-        assert report.stats.get('stale_status_snapshot_edges_invalidated') == 0
-        assert report.stats.get('stale_status_snapshot_edges_candidates') == 1, (
-            f'got stats={report.stats!r}'
-        )
-        assert report.stats.get('stale_status_snapshot_edges_errors') == 1, (
-            f'got stats={report.stats!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_enumeration_failure_inside_the_sweep_surfaces_errors_not_absence(self):
-        """A read failure the sweep SWALLOWS still yields present keys. (task 4851)
-
-        The sweep catches its own enumeration failure and returns errors=1,
-        so the keys are present: errors 1, candidates 0, and an UNKNOWN
-        enumeration_complete. Contrast
-        test_sweep_failure_is_swallowed_and_other_stats_remain_intact, where
-        the sweep itself RAISES and no key is set at all.
-        """
-        stage = self._stale_and_healthy_consolidator()
-        stage.memory.enumerate_valid_edges = AsyncMock(
-            side_effect=RuntimeError('falkordb down'),
-        )
-        stage.memory.update_edge = AsyncMock()
-
-        report = await self._run_with_empty_base_report(stage, 'run-4851-enumeration-fails')
-
+        assert retired == [], f'got stats={report.stats!r}'
+        assert 'stale_priority_override_edges_scanned' in report.stats, report.stats
         stage.memory.update_edge.assert_not_awaited()
-        assert report.stats.get('stale_status_snapshot_edges_errors') == 1, (
-            f'got stats={report.stats!r}'
-        )
-        assert report.stats.get('stale_status_snapshot_edges_candidates') == 0, (
-            f'got stats={report.stats!r}'
-        )
-        assert STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY in report.stats
-        assert report.stats[STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY] is None
-
-    @pytest.mark.asyncio
-    async def test_run_retires_a_stale_blocked_assertion_and_supersedes_it(self):
-        """The headline stat assertion for task 3037.
-
-        One blocked-assertion edge whose task has since been unblocked to
-        'pending', beside a genuinely-still-blocked control edge. run() must
-        retire ONLY the unblocked one — end-to-end through the real
-        sweep_stale_status_snapshot_edges orchestration and the wired backend
-        calls — and surface it in
-        report.stats['stale_status_snapshot_edges_invalidated'].
-
-        This is the reading the task was filed against: the sweep reported
-        invalidated=0 of 6312 scanned on a cycle where a blocked edge WAS
-        retired, because the terminal-only selection rule never selected it
-        and the Stage-1 agent had to retire it ad hoc via the MCP tool —
-        where no sweep counter can observe it. Routing the blocked rule
-        through the same counted loop is what makes the stat true.
-
-        report.stats['stale_blocked_edges_superseded'] is asserted on the
-        same run so the new deterministic step's OWN effect is observable in
-        Stage-1 stats, not merely inside the sweep's return value.
-        """
-        stage = make_consolidator(project_root='/tmp/reify')
-
-        unblocked_edge = {
-            'uuid': 'edge-2848',
-            'fact': 'Task 2848 remains blocked as of 2026-07-22',
-            'name': '',
-        }
-        still_blocked_edge = {
-            'uuid': 'edge-3001', 'fact': 'Task 3001 is blocked.', 'name': '',
-        }
-        stage.memory.enumerate_valid_edges = AsyncMock(
-            return_value=(
-                {'entity-a': [unblocked_edge, still_blocked_edge]},
-                complete_paged_read(rows_seen=2),
-            ),
-        )
-        assert stage.taskmaster is not None  # AsyncMock() from make_consolidator
-        stage.taskmaster.get_statuses = AsyncMock(
-            return_value={'2848': 'pending', '3001': 'blocked'},
-        )
-        stage.memory.update_edge = AsyncMock()
-        stage.memory.add_memory = AsyncMock()
-
-        base_report = StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[],
-            stats={},
-        )
-
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-3037-wiring',
-            )
-
-        stage.memory.update_edge.assert_awaited_once()
-        assert stage.memory.update_edge.await_args is not None
-        assert stage.memory.update_edge.await_args.args[0] == 'edge-2848', (
-            'Expected update_edge awaited for the unblocked task\'s edge only — '
-            'the still-blocked control edge must survive; got '
-            f'{stage.memory.update_edge.await_args!r}'
-        )
-
-        assert report.stats.get('stale_status_snapshot_edges_invalidated') == 1, (
-            "Expected report.stats['stale_status_snapshot_edges_invalidated'] == 1 "
-            f'for the blocked->pending retirement; got stats={report.stats!r}. '
-            'A 0 here is the 0-of-N reading this task was filed against.'
-        )
-        assert report.stats.get('stale_status_snapshot_edges_scanned') == 2
-
-        assert report.stats.get('stale_blocked_edges_superseded') == 1, (
-            "Expected report.stats['stale_blocked_edges_superseded'] == 1 so the "
-            "new deterministic step's own effect is observable in Stage-1 stats; "
-            f'got stats={report.stats!r}'
-        )
-
-        # The superseding write's two failure modes are surfaced beside its
-        # success count, so a 0 there is readable. Without them an operator
-        # cannot tell "nothing needed superseding" from "every write failed"
-        # or "the per-cycle ceiling truncated them" — the log is the channel
-        # this task established is insufficient. (amendment,
-        # reviewer_comprehensive observability finding)
-        assert report.stats.get('stale_blocked_edges_supersede_errors') == 0, (
-            f'Expected the supersede-failure counter surfaced at 0 on a clean '
-            f'run rather than absent; got stats={report.stats!r}'
-        )
-        assert report.stats.get('stale_blocked_edges_supersede_skipped') == 0, (
-            f'Expected the ceiling-truncation counter surfaced at 0 on a clean '
-            f'run rather than absent; got stats={report.stats!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_sweep_failure_is_swallowed_and_other_stats_remain_intact(self):
-        """sweep_stale_status_snapshot_edges raising must not blow up run() or
-        blank other stats — mirrors the degenerate-sweep backstop.
-
-        RED: the sweep call has no try/except yet, so the RuntimeError propagates
-        out of stage.run() instead of being swallowed.
-        """
-        stage = make_consolidator(project_root='/tmp/reify')
-
-        incident_flag = {
-            'task_id': None,
-            'flag_type': 'count_snapshot_mismatch',
-            'description': (
-                'Snapshot edge for autopilot_video reports 634/607 but is off by 1; '
-                'should be 635/608 to match the Active Task Tree header.'
-            ),
-            'suggested_action': 'Correct the snapshot edge to 635/608.',
-        }
-        base_report = StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[incident_flag],
-            stats={},
-        )
-        dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
-        sweep_mock = AsyncMock(side_effect=RuntimeError('graphiti backend down'))
-
-        with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
-            patch(
-                'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
-                new=dedup_mock,
-            ),
-            patch(
-                'fused_memory.reconciliation.stages.memory_consolidator.'
-                'sweep_stale_status_snapshot_edges',
-                new=sweep_mock,
-            ),
-        ):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-2613-step11b',
-            )
-
-        assert isinstance(report, StageReport), (
-            'run() must still return a StageReport when the sweep raises. '
-            'RED: the sweep call is not yet wrapped in a best-effort try/except.'
-        )
-        assert report.stats.get('stale_count_snapshot_corrections_dropped') == 1, (
-            'The stale-snapshot-correction post-processor must still have run and set '
-            f'its stat even though the sweep raised; got stats={report.stats!r}'
-        )
-        assert 'stale_status_snapshot_edges_invalidated' not in report.stats, (
-            'A raised sweep must not leave a partial/incorrect '
-            'stale_status_snapshot_edges_invalidated stat'
-        )
-        assert 'stale_status_snapshot_edges_scanned' not in report.stats
-        for key in (
-            'stale_status_snapshot_edges_candidates',
-            'stale_status_snapshot_edges_errors',
-            'stale_blocked_edges_superseded',
-            'stale_blocked_edges_supersede_errors',
-            'stale_blocked_edges_supersede_skipped',
-        ):
-            assert key not in report.stats, (
-                f'The stat {key!r} follows the same convention as its '
-                'siblings: a failed sweep sets NO key at all, rather than a 0 '
-                'that would read as "the sweep ran and found nothing"'
-            )
 
 
 class TestStalePriorityOverrideEdgeSweepWiring:
@@ -3548,22 +3238,18 @@ class TestStalePriorityOverrideEdgeSweepWiring:
     @pytest.mark.asyncio
     async def test_sweep_failure_is_swallowed_and_other_stats_remain_intact(self):
         """sweep_stale_priority_override_edges raising must not blow up run()
-        or blank other stats — mirrors the 2613 / degenerate-sweep backstop.
-
-        RED: the sweep call has no try/except yet (nor is the sweep imported
-        into memory_consolidator), so the patch target does not exist.
+        or blank other stats — mirrors the degenerate-sweep backstop.
         """
-        stage = make_consolidator(project_root='/tmp/reify')
-
-        # The task 2613 stale-status-snapshot sweep runs immediately before the
-        # 2781 sweep and is NOT patched here, so it exercises the real
-        # orchestration. Give it an empty valid-edge set so it succeeds (0
-        # scanned) and sets its stat — that stat is the "other post-processing
-        # was untouched" proof asserted below. Without this mock the 2613 sweep
-        # itself fails on an unconfigured enumerate_all_valid_edges and never
-        # sets it.
-        stage.memory.enumerate_valid_edges = AsyncMock(
-            return_value=({}, complete_paged_read()),
+        # A terminal task gives the degenerate task-node sweep, which runs
+        # before this one, something to scan; its stat is the "other
+        # post-processing was untouched" proof asserted below.
+        stage = make_consolidator(
+            project_root='/tmp/reify',
+            filtered_task_tree=FilteredTaskTree(done_tasks=[{'id': 148}]),
+        )
+        degenerate_mock = AsyncMock(
+            return_value={'scanned': 1, 'degenerate': 0, 'deleted': 0, 'errors': 0,
+                          'lock_busy_skipped': 0, 'refused': 0}
         )
 
         base_report = StageReport(
@@ -3581,6 +3267,10 @@ class TestStalePriorityOverrideEdgeSweepWiring:
                 'fused_memory.reconciliation.stages.memory_consolidator.'
                 'sweep_stale_priority_override_edges',
                 new=sweep_mock,
+            ),
+            patch(
+                'fused_memory.reconciliation.stages.memory_consolidator.sweep_degenerate_task_nodes',
+                new=degenerate_mock,
             ),
         ):
             report = await run_stage(
@@ -3612,11 +3302,11 @@ class TestStalePriorityOverrideEdgeSweepWiring:
             PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY
             not in report.stats
         )
-        # Proof other post-processing was untouched: the task 2613 sweep (which
-        # runs immediately before this one) still set its stat.
-        assert 'stale_status_snapshot_edges_scanned' in report.stats, (
-            'The task 2613 sweep must still have run and set its stat even '
-            f'though the 2781 sweep raised; got stats={report.stats!r}'
+        # Proof other post-processing was untouched: the degenerate task-node
+        # sweep (which runs before this one) still set its stat.
+        assert report.stats.get('degenerate_task_nodes_scanned') == 1, (
+            'The degenerate task-node sweep must still have run and set its stat '
+            f'even though the 2781 sweep raised; got stats={report.stats!r}'
         )
 
 
@@ -3627,16 +3317,8 @@ class TestSweepEnumerationCompletenessWiring:
     by key, so a key the extraction block does not name dies right there and
     never reaches the ledger, the journal or the judge — which would leave the
     signal computed and thrown away. These tests pin the boundary itself.
-
-    They also pin that the two sweeps' key sets are INDEPENDENT: a truncated
-    corpus for one sweep says nothing about the other's, and marking both
-    would be a false claim about a read that was in fact complete. (This file
-    already asserts that shape of cross-sweep independence for ``scanned``.)
     """
 
-    STALE_STATUS_EDGE = {
-        'uuid': 'edge-stale', 'fact': 'Task 142 is an active pending task', 'name': '',
-    }
     STALE_OVERRIDE_EDGE = {
         'uuid': 'edge-po-stale',
         'fact': "Set priority override for task 5166: {'boost_tier': 'high'}",
@@ -3664,134 +3346,32 @@ class TestSweepEnumerationCompletenessWiring:
             )
 
     @pytest.mark.asyncio
-    async def test_incomplete_read_surfaces_false_and_the_kind_for_both_sweeps(self):
+    async def test_incomplete_read_surfaces_false_and_the_kind(self):
         """An EMPIRICALLY incomplete read reaches report.stats as False + kind.
 
-        Both sweeps read the SAME enumeration here, so both report the
-        truncation. `errors` stays 0 on both — an empirical incompleteness is
-        not a failure, it is a partial corpus — which is precisely why the
-        counters alone could not have carried this and a dedicated key was
-        needed.
+        `errors` stays 0 — an empirical incompleteness is not a failure, it is
+        a partial corpus — which is precisely why the counters alone could
+        not have carried this and a dedicated key was needed.
         """
         stage = make_consolidator(project_root='/tmp/reify')
         stage.memory.enumerate_valid_edges = AsyncMock(
             return_value=(
-                {'entity-a': [self.STALE_STATUS_EDGE, self.STALE_OVERRIDE_EDGE]},
-                incomplete_paged_read(INCOMPLETE_SHORT_READ, rows_seen=2, expected_rows=90),
+                {'entity-a': [self.STALE_OVERRIDE_EDGE]},
+                incomplete_paged_read(INCOMPLETE_SHORT_READ, rows_seen=1, expected_rows=90),
             ),
         )
-        assert stage.taskmaster is not None  # AsyncMock() from make_consolidator
-        stage.taskmaster.get_statuses = AsyncMock(return_value={'142': 'done'})
         stage.memory.update_edge = AsyncMock()
 
         report = await self._run(stage)
 
-        for prefix in ('stale_status_snapshot_edges', 'stale_priority_override_edges'):
-            assert report.stats.get(f'{prefix}_enumeration_complete') is False, (
-                f'Expected {prefix} to report the partial corpus as False; '
-                f'got stats={report.stats!r}'
-            )
-            assert (
-                report.stats.get(f'{prefix}_enumeration_incomplete_kind')
-                == INCOMPLETE_SHORT_READ
-            ), (
-                f'Expected {prefix} to carry the stable discriminator; '
-                f'got stats={report.stats!r}'
-            )
-
-    @pytest.mark.asyncio
-    async def test_a_truncated_read_for_one_sweep_does_not_mark_the_other(self):
-        """Key sets are per-sweep, so one truncation cannot smear onto the other.
-
-        Constructed by making the enumeration return a TRUNCATED read the
-        first time (the status sweep) and a COMPLETE one the second (the
-        priority sweep), which is possible because the two sweeps issue
-        separate reads. Marking both would assert incompleteness about a read
-        that was in fact complete — exactly the false claim the tri-state
-        exists to avoid.
-        """
-        stage = make_consolidator(project_root='/tmp/reify')
-        stage.memory.enumerate_valid_edges = AsyncMock(
-            side_effect=[
-                (
-                    {'entity-a': [self.STALE_STATUS_EDGE]},
-                    incomplete_paged_read(
-                        INCOMPLETE_SHORT_READ, rows_seen=1, expected_rows=90,
-                    ),
-                ),
-                ({'entity-a': [self.STALE_OVERRIDE_EDGE]}, complete_paged_read(rows_seen=1)),
-            ],
-        )
-        assert stage.taskmaster is not None  # AsyncMock() from make_consolidator
-        stage.taskmaster.get_statuses = AsyncMock(return_value={'142': 'done'})
-        stage.memory.update_edge = AsyncMock()
-
-        report = await self._run(stage)
-
-        assert (
-            report.stats.get(STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY) is False
-        ), f'The truncated read belongs to the status sweep; got stats={report.stats!r}'
-        assert (
-            report.stats.get(PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY) is True
-        ), (
-            "The priority sweep's own read was complete and must not inherit the "
-            f'other sweep truncation; got stats={report.stats!r}'
+        assert report.stats.get(PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY) is False, (
+            f'Expected the partial corpus to be reported as False; got stats={report.stats!r}'
         )
         assert (
-            report.stats.get(
-                PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY
-            ) is None
-        ), f'A complete read has no kind to report; got stats={report.stats!r}'
+            report.stats.get(PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY)
+            == INCOMPLETE_SHORT_READ
+        ), f'Expected the stable discriminator; got stats={report.stats!r}'
 
-    @pytest.mark.asyncio
-    async def test_a_raised_status_sweep_sets_none_of_its_enumeration_keys(self):
-        """A raised sweep sets NO stat for this cycle, enumeration keys included.
-
-        ABSENT rather than ``False``: ``False`` would claim a corpus was
-        observed and found incomplete, which is not what happened. This
-        extends the existing "no stat set for this cycle" convention the
-        try/except/else blocks enforce, rather than carving an exception into
-        it for the new keys.
-        """
-        stage = make_consolidator(project_root='/tmp/reify')
-        sweep_mock = AsyncMock(side_effect=RuntimeError('graphiti backend down'))
-
-        with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report()),
-            ),
-            patch(
-                'fused_memory.reconciliation.stages.memory_consolidator.'
-                'sweep_stale_status_snapshot_edges',
-                new=sweep_mock,
-            ),
-        ):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-4386',
-            )
-
-        assert (
-            STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY not in report.stats
-        ), (
-            'A raised sweep must leave its enumeration keys absent, not False; '
-            f'got stats={report.stats!r}'
-        )
-        assert (
-            STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY
-            not in report.stats
-        )
-        # Proof the rest of the cycle was untouched: the priority sweep, which
-        # runs immediately after, still set its own enumeration key.
-        assert (
-            PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY in report.stats
-        ), (
-            'The priority sweep must still have run and set its key even though '
-            f'the status sweep raised; got stats={report.stats!r}'
-        )
 
 
 # ---------------------------------------------------------------------------
