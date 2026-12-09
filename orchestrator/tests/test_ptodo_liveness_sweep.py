@@ -14,7 +14,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sqlite3
 import stat
 import subprocess
 from dataclasses import dataclass
@@ -27,6 +26,7 @@ from escalation.queue import EscalationQueue
 from shared.proc_group import scan_process_groups_under_path
 from shared.task_metadata import parse_metadata
 from shared.task_submit import SubmitFailed, SubmittedTask
+from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_own_time import run_on_own_time
 
 from orchestrator.ptodo_liveness_sweep import (
@@ -223,7 +223,19 @@ def _git(repo: Path, *args: str) -> None:
     subprocess.run(['git', *args], cwd=repo, env=git_env_with_ceiling(repo), check=True, capture_output=True)
 
 
-def _seed_reify_shaped_repo(repo: Path) -> Path:
+#: The one recorded fused-memory get_statuses reply both reify binaries read the seeded tasks' statuses from.
+_FIXTURE_STATUSES_REPLY = {'statuses': {'4242': 'done', '5151': 'pending'}}
+
+
+@dataclass(frozen=True)
+class _ReifyFixtures:
+    """The untracked fixture files a reify-audit ``--tasks-file`` run over the seeded repo reads."""
+
+    tasks_file: Path
+    statuses_file: Path
+
+
+def _seed_reify_shaped_repo(repo: Path) -> _ReifyFixtures:
     """A git repo holding the four things reify-audit's PTODO lanes need to run hermetically."""
     repo.mkdir()
     subprocess.run(['git', 'init', '-b', 'main', str(repo)], check=True, capture_output=True)
@@ -235,27 +247,16 @@ def _seed_reify_shaped_repo(repo: Path) -> Path:
     _git(repo, 'add', 'src')
     _git(repo, 'commit', '--no-verify', '-m', 'seed')
 
-    db_path = repo / '.taskmaster' / 'tasks' / 'tasks.db'
-    db_path.parent.mkdir(parents=True)
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute('CREATE TABLE tasks (id INTEGER, tag TEXT, status TEXT, metadata TEXT)')
-        conn.executemany(
-            'INSERT INTO tasks VALUES (?, ?, ?, ?)',
-            [(4242, 'master', 'done', '{}'), (5151, 'master', 'pending', '{}')],
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
     tasks_file = repo / 'tasks-fixture.json'
     tasks_file.write_text(json.dumps([{
         'task_id': '5151', 'status': 'pending', 'files': [], 'done_provenance': None, 'title': 'fixture',
         'prd': None, 'consumer_ref': None, 'audit_foundation': None, 'done_at': None,
     }]), encoding='utf-8')
+    statuses_file = repo / 'statuses-fixture.json'
+    statuses_file.write_text(json.dumps(_FIXTURE_STATUSES_REPLY), encoding='utf-8')
     (repo / 'data' / 'orchestrator').mkdir(parents=True)
     (repo / 'data' / 'orchestrator' / 'runs.db').touch()
-    return tasks_file
+    return _ReifyFixtures(tasks_file=tasks_file, statuses_file=statuses_file)
 
 
 class TestFingerprintMatchesReifyBaselineGen:
@@ -269,26 +270,29 @@ class TestFingerprintMatchesReifyBaselineGen:
 
     def test_parsed_fingerprints_equal_baseline_gen_output(self, tmp_path):
         repo = tmp_path / 'repo'
-        tasks_file = _seed_reify_shaped_repo(repo)
+        fixtures = _seed_reify_shaped_repo(repo)
         env = git_env_with_ceiling(repo)
-        env.pop('REIFY_PTODO_TASKS_DB', None)
 
         audit = run_on_own_time(
             [
                 str(_REIFY_AUDIT), '--project-root', str(repo), '--pattern', 'PTODO', '--require-tasks-db',
-                '--tasks-file', str(tasks_file),
+                '--tasks-file', str(fixtures.tasks_file), '--statuses-file', str(fixtures.statuses_file),
             ],
             budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS, cwd=repo, env=env,
         )
-        baseline = run_on_own_time(
-            [str(_BASELINE_GEN), '--project-root', str(repo)],
-            budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS, cwd=repo, env=env,
-        )
+        with StubMcpServer(stateful=False, payload=_FIXTURE_STATUSES_REPLY) as fused_memory:
+            baseline = run_on_own_time(
+                [str(_BASELINE_GEN), '--project-root', str(repo), '--fused-memory-url', f'{fused_memory.url}/mcp'],
+                budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS, cwd=repo, env=env,
+            )
         baseline.check_returncode()
 
         parsed = parse_audit_findings(audit.stderr)
         assert parsed, f'reify-audit exited {audit.returncode} with no DB-dependent findings:\n{audit.stderr}'
-        assert {f.fingerprint for f in parsed} == set(baseline.stdout.splitlines())
+        assert {f.fingerprint for f in parsed} == set(baseline.stdout.splitlines()), (
+            f'get_statuses calls: {fused_memory.tool_call_arguments("get_statuses")}\n'
+            f'ptodo-baseline-gen stderr:\n{baseline.stderr}'
+        )
 
 
 #: fused-memory/src/fused_memory/server/tools.py::RESULT_BYTE_BUDGET: a lookup row over it comes back elided.
