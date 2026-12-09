@@ -88,20 +88,12 @@ def _dedupe_config() -> DedupeConfig:
     )
 
 
-def _parse_reopen_at(value: object) -> datetime | None:
-    """Best-effort parse of a ``reopen_at`` value to an aware UTC datetime.
+def _parse_aware_utc(value: object) -> datetime | None:
+    """Best-effort parse of an ISO-8601 string to an aware datetime.
 
-    ``should_skip``'s memo comparison receives ``reopen_at`` strings from
-    two different code paths: the memo'd side originates from the
-    fused-memory interceptor's rejection payload (``StaleEvidenceRejection.
-    reopen_at``), and the caller-supplied side is typically a live
-    ``metadata.get('reopen_at')`` read (e.g. harness.py's dispatch-gate and
-    stranded-sweep call sites). Both are stamped from the same underlying
-    ``metadata.reopen_at`` field, so raw string equality is exact today —
-    but this parses both sides as a defensive guard against any future
-    ISO-8601 formatting drift between the two read paths (trailing ``Z``
-    vs. ``+00:00``, microsecond precision, …). Returns ``None`` for
-    anything not confidently parseable (non-string, empty, malformed).
+    Accepts a trailing ``Z``; a naive value is read as UTC. Returns ``None``
+    for anything not confidently parseable (non-string, empty, malformed,
+    or the ``'None'`` a JSON null becomes on the way through the scheduler).
     """
     if not isinstance(value, str) or not value:
         return None
@@ -119,27 +111,33 @@ def evidence_proven_stale(exc: StaleEvidenceRejection) -> bool:
     That is the gate's date-comparison verdict; its fail-closed verdict (the
     evidence date was unresolvable, reaching us as ``'None'``) proves nothing.
     """
-    evidence_at = _parse_reopen_at(exc.evidence_committed_at)
-    reopen_at = _parse_reopen_at(exc.reopen_at)
+    evidence_at = _parse_aware_utc(exc.evidence_committed_at)
+    reopen_at = _parse_aware_utc(exc.reopen_at)
     return evidence_at is not None and reopen_at is not None and evidence_at < reopen_at
 
 
 def _reopen_at_matches(caller_value: object, memo_value: str) -> bool:
     """True when *caller_value* denotes the same instant as *memo_value*.
 
-    Tries exact string equality first (the common, expected case — see
-    ``_parse_reopen_at``). Falls back to a parsed-instant comparison so
-    ``should_skip`` is not defeated by incidental ISO-8601 formatting
-    drift between the memo'd and caller-supplied ``reopen_at`` strings. An
-    unparseable *caller_value* keeps the (already negative) raw-string
-    verdict — never less safe than a plain ``==``.
+    ``should_skip``'s memo comparison receives ``reopen_at`` strings from
+    two different code paths: the memo'd side originates from the
+    fused-memory interceptor's rejection payload (``StaleEvidenceRejection.
+    reopen_at``), and the caller-supplied side is typically a live
+    ``metadata.get('reopen_at')`` read (e.g. harness.py's dispatch-gate and
+    stranded-sweep call sites). Both are stamped from the same underlying
+    ``metadata.reopen_at`` field, so exact string equality, tried first, is
+    the common case. The parsed-instant fallback guards against ISO-8601
+    formatting drift between the two read paths (trailing ``Z`` vs.
+    ``+00:00``, microsecond precision, …). An unparseable *caller_value*
+    keeps the (already negative) raw-string verdict — never less safe than
+    a plain ``==``.
     """
     if caller_value == memo_value:
         return True
-    parsed_caller = _parse_reopen_at(caller_value)
+    parsed_caller = _parse_aware_utc(caller_value)
     if parsed_caller is None:
         return False
-    return parsed_caller == _parse_reopen_at(memo_value)
+    return parsed_caller == _parse_aware_utc(memo_value)
 
 
 def _record_binds(record: Any, reopen_at: object) -> bool:
