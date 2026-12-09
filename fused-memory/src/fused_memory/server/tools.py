@@ -256,6 +256,12 @@ from fused_memory.server.task_facts_reply import (
 )
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
+from fused_memory.server.topic_ordinal import (
+    TOPIC_ORDINAL_ACK_KEY,
+    TOPIC_ORDINAL_METADATA_KEY,
+    TopicOrdinalAllocator,
+    ordinal_topic,
+)
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
     FAIL_OPEN_ESCALATION_ID_KEY,
@@ -1583,6 +1589,8 @@ def create_mcp_server(
     # or between tests — the same reasoning
     # Mem0UpdateStormEscalator's per-instance state is built on.
     _triage_fail_open_counter = TriageFailOpenCounter()
+    # One per server for the same reason: its high-water must not bleed.
+    _topic_ordinals = TopicOrdinalAllocator()
 
     async def _file_triage_fail_open_storm(storm: dict, project_id: str) -> str | None:
         """File the fail-open storm escalation for every project in the window.
@@ -4075,6 +4083,18 @@ def create_mcp_server(
             cleaned_meta.pop(TRIAGE_CONTESTED_METADATA_KEY, None)
             # Only services/supersession_mark.py::mark_superseded may write this.
             cleaned_meta.pop(SUPERSEDED_BY_METADATA_KEY, None)
+            # Only the topic_ordinal.py allocation below may write this.
+            cleaned_meta.pop(TOPIC_ORDINAL_METADATA_KEY, None)
+        ordinal_topic_slug = ordinal_topic(cleaned_meta, category=category, dual_write=dual_write)
+        topic_ordinal = (
+            None
+            if ordinal_topic_slug is None
+            else await _topic_ordinals.allocate(
+                memory_service, project_id=project_id, topic=ordinal_topic_slug,
+            )
+        )
+        if topic_ordinal is not None:
+            cleaned_meta = topic_ordinal.stamped(cleaned_meta)
         # An ATTACH outcome reroutes this same write into a child of the memory
         # it restates: same content, same category, same agent, plus the parent
         # link. It does NOT touch the canonical — triage issues no
@@ -4288,6 +4308,8 @@ def create_mcp_server(
             ack[UNVERIFIED_CLAIM_TAG] = _report_unverified_claims(
                 unverified_flag, agent_id, project_id,
             )
+        if topic_ordinal is not None:
+            ack[TOPIC_ORDINAL_ACK_KEY] = topic_ordinal.to_ack()
         if triage_decision is not None:
             # Purely ADDITIVE over the AddMemoryResponse: every existing caller
             # reads those fields and must keep working untouched.
