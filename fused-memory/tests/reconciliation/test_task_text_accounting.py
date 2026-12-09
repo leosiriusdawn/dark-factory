@@ -521,11 +521,10 @@ class TestFilterAccountedClusterGrowthFlags:
     @pytest.mark.asyncio
     async def test_task_not_found_error_keeps_the_flag(self):
         """(c) SqliteTaskBackend RAISES for a missing id — it does not return a dict."""
+        from fused_memory.backends.task_backend_errors import TaskNotFoundError
         from fused_memory.reconciliation.flag_filters.task_text_accounting import (
             filter_accounted_cluster_growth_flags,
         )
-
-        from fused_memory.backends.task_backend_errors import TaskNotFoundError
 
         flag = self._make_growth_flag()
         taskmaster = AsyncMock()
