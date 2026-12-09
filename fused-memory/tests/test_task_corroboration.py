@@ -14,9 +14,9 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from fused_memory.reconciliation.flag_filters.task_state_refutations import confirm_task_absent
 
 from fused_memory.backends.task_backend_errors import TaskmasterError
+from fused_memory.reconciliation.flag_filters.task_state_refutations import confirm_task_absent
 from fused_memory.reconciliation.task_corroboration import (
     MAX_CITED_TASK_STR_CHARS,
     LookupVerdict,

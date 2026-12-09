@@ -399,11 +399,10 @@ class TestFilterFalseAbsenceFlags:
         RED: confirm_task_absent does not yet accept error_type ==
         'TaskNotFoundError', so the flag is dropped as inconclusive.
         """
+        from fused_memory.backends.task_backend_errors import TaskNotFoundError
         from fused_memory.reconciliation.flag_filters.task_state_refutations import (
             filter_false_absence_flags,
         )
-
-        from fused_memory.backends.task_backend_errors import TaskNotFoundError
 
         taskmaster = AsyncMock()
         taskmaster.get_task = AsyncMock(
