@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import posixpath
 import tomllib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -26,6 +26,7 @@ from orchestrator.verify_cache.source_model import (
     ImportBinding,
     Place,
     SourceModel,
+    StarImport,
     Statement,
     StatementKind,
     digest_of_values,
@@ -54,6 +55,13 @@ class GraphFile:
     path: str
     oid: str
     model: SourceModel
+
+    @property
+    def import_surface(self) -> str:
+        """The digest of the file with every function body cut; its blob oid when it does not parse."""
+        if self.model.syntax_error:
+            return self.oid
+        return digest_of_values(*(statement.digest for statement in self.model.statements))
 
 
 @dataclass(frozen=True)
@@ -481,12 +489,44 @@ class _Walk:
         self._pending.extend(_KeyFunction(path, q) for q in sorted(self._start.ran_at_load.get(path, frozenset())))
 
     def _follow_runtime_imports(self, path: str, source: SourceModel) -> None:
-        """Top-level imports and side-statement imports outside a TYPE_CHECKING guard; never function-local ones."""
-        for statement in source.statements:
-            for binding in statement.imports:
-                if not binding.type_checking:
-                    rests = sorted(source.uses.get(binding.name) or {()})
-                    self._pending.extend(_import_follows(path, binding, rests))
+        for binding in _runtime_imports(source):
+            if isinstance(binding, ImportBinding):
+                rests = sorted(source.uses.get(binding.name) or {()})
+                self._pending.extend(_import_follows(path, binding, rests))
+
+
+def _runtime_imports(source: SourceModel) -> Iterator[ImportBinding | StarImport]:
+    """Top-level imports and side-statement imports outside a TYPE_CHECKING guard; never function-local ones."""
+    for statement in source.statements:
+        for found in (*statement.imports, *statement.stars):
+            if not found.type_checking:
+                yield found
+
+
+def import_reach(graph: DefinitionGraph, roots: Iterable[str]) -> frozenset[str]:
+    """The *roots* in the graph and every graph file their runtime imports load, transitively."""
+    reached = {root for root in roots if root in graph.files}
+    pending = sorted(reached)
+    while pending:
+        for loaded in _loaded_files(graph, pending.pop()):
+            if loaded not in reached:
+                reached.add(loaded)
+                pending.append(loaded)
+    return frozenset(reached)
+
+
+def _loaded_files(graph: DefinitionGraph, path: str) -> Iterator[str]:
+    """The graph files the runtime imports of the file at *path* load: each package on the way, the module, and a
+    from-imported submodule."""
+    for found in _runtime_imports(graph.files[path].model):
+        parts = _parts(found.module)
+        modules = ['.'.join(parts[:depth]) for depth in range(0 if found.level else 1, len(parts) + 1)]
+        if isinstance(found, ImportBinding) and found.imported is not None:
+            modules.append(f'{found.module}.{found.imported}')
+        for module in modules:
+            loaded = graph.module_file(path, module, found.level)
+            if loaded is not None:
+                yield loaded
 
 
 def _import_follows(path: str, binding: ImportBinding, rests: Iterable[tuple[str, ...]]) -> list[_Follow]:
