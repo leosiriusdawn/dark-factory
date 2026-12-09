@@ -352,10 +352,11 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 
 from shared.task_statuses import TaskStatus
@@ -384,7 +385,7 @@ from fused_memory.reconciliation.flag_record_contract import (
     canonical_flag_types,
     normalize_flag_record_metadata,
 )
-from fused_memory.reconciliation.flag_shape import collect_str_values, contains_any_casefolded
+from fused_memory.reconciliation.flag_shape import collect_str_values
 from fused_memory.reconciliation.internal_writers import is_internal_writer
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_TOKEN_FAMILIES,
@@ -801,37 +802,31 @@ async def _record_partial_hits(
 # (stamps-omitted) match path: an LLM-emitted recon flag that omits the
 # structured entity_uuid/grounds stamps is matched to an active standing
 # decision by (a) recovering every UUID it cites anywhere in its free text and
-# (b) gating on whether its flag_type belongs to the decision's grounds→token
-# family. See filter_entity_standing_decisions (step-4/6) for the composition.
+# (b) gating on whether the decision's grounds family in
+# ENTITY_STANDING_GROUNDS_FAMILIES matches its flag_type. See
+# filter_entity_standing_decisions (step-4/6) for the composition.
 # --------------------------------------------------------------------------- #
 
-def _flag_type_in_grounds_family(flag_type: Any, grounds: Any) -> bool:
-    """Return True iff *flag_type* belongs to *grounds*' bound token family.
+#: Drift signal shared by every grounds family: each grounds classifies a
+#: complaint about one entity, so a flag_type naming an entity, topic or edge
+#: that holds no stem is probably meant for the family.
+_ENTITY_GROUNDS_DRIFT_TOKENS = frozenset({'entity', 'topic', 'edge'})
 
-    Guards a non-``str``/empty *flag_type* → ``False``. Looks up the token
-    family bound to *grounds* in
-    :data:`~fused_memory.reconciliation.standing_decision_constants.GROUNDS_TOKEN_FAMILIES`;
-    an unknown/empty grounds (no bound family) → ``False``. Otherwise returns
-    True when any family stem is a casefolded SUBSTRING of the whole
-    *flag_type*.
-
-    Substring, NOT ``_``-split token equality (unlike
-    :func:`canonical_flag_type_family`, whose splitter this deliberately does
-    not reuse): the family is a list of stems precisely so ``'conflat'`` can
-    match ``topic_conflation`` and ``'size'`` can match ``oversized_entity``,
-    neither of which is a whole ``_``-delimited token. Splitting first would
-    silently narrow the gate to the stems that happen to be complete words.
-
-    The safety of a substring test therefore rests entirely on the family
-    holding stems that appear in NO unrelated flag_type — the property
-    ``GROUNDS_TOKEN_FAMILIES``' own comment makes a precondition of adding one.
-    A stem that is a common word (``count``, ``scope``) matches unrelated
-    findings and, for an entity under an active decision, DROPS them. Pure,
-    sync, no I/O.
-    """
-    if not isinstance(flag_type, str) or not flag_type:
-        return False
-    return contains_any_casefolded(flag_type, GROUNDS_TOKEN_FAMILIES.get(grounds) or ())
+#: One STEMS family per grounds, derived from GROUNDS_TOKEN_FAMILIES, the stems'
+#: one home.  Stems rather than canonical tokens, so ``'conflat'`` matches
+#: ``topic_conflation`` and ``'size'`` matches ``oversized_entity``, neither a
+#: whole ``_``-delimited token.  A substring gate is safe only while no stem
+#: appears in an unrelated flag_type, the precondition GROUNDS_TOKEN_FAMILIES'
+#: comment sets for adding one: under an active decision a match is DROPPED.
+ENTITY_STANDING_GROUNDS_FAMILIES: Mapping[str, FlagTypeFamily] = MappingProxyType({
+    grounds: FlagTypeFamily(
+        name=grounds,
+        spellings=frozenset(stems),
+        drift_tokens=_ENTITY_GROUNDS_DRIFT_TOKENS,
+        match=FamilyMatch.STEMS,
+    )
+    for grounds, stems in GROUNDS_TOKEN_FAMILIES.items()
+})
 
 
 @dataclass(frozen=True)
@@ -894,8 +889,8 @@ def _match_entity_standing_decision(
     -only).
 
     FALLBACK (stamps omitted): the flag's free text cites exactly ONE distinct
-    UUID, that UUID names an active row, AND the flag's ``flag_type`` belongs to
-    that row's grounds token family. The exactly-one-UUID gate is the escape
+    UUID, that UUID names an active row, AND that row's grounds family in
+    :data:`ENTITY_STANDING_GROUNDS_FAMILIES` matches the flag's ``flag_type``. The exactly-one-UUID gate is the escape
     hatch protecting this low-signal free-text guess — a second cited UUID
     (≈ an edge/new-fact citation) means "never suppress via fallback". Together
     with the active-row requirement and the token-family gate, this preserves
@@ -913,8 +908,10 @@ def _match_entity_standing_decision(
     if len(uuids) == 1:
         sole = next(iter(uuids))
         row = active_by_uuid.get(sole)
-        if row is not None and _flag_type_in_grounds_family(
-            flag.get('flag_type'), row.flag_type
+        if (
+            row is not None
+            and (family := ENTITY_STANDING_GROUNDS_FAMILIES.get(row.flag_type)) is not None
+            and family.matches(flag.get('flag_type'))
         ):
             return sole
     return None
@@ -1027,6 +1024,11 @@ async def filter_entity_standing_decisions(
     ``expires_at``, so the two are string-comparable; tests inject a fixed
     value.
 
+    With at least one decision indexed, logs
+    ``reconciliation.entity_standing_decision_filter_possible_drift`` once for
+    each grounds those decisions bind, naming every flag_type that carries the
+    family's drift tokens but no stem.
+
     Returns an :class:`EntityStandingSuppressionResult`; the caller assigns
     ``kept_flags`` back to ``items_flagged`` and reads ``suppressed_by_decision``
     for the stat / storm escalation. Suppression is NOT resolution — the caller
@@ -1081,6 +1083,11 @@ async def filter_entity_standing_decisions(
             grounds_by_decision={},
             suppression_evaluated=True,
         )
+    for grounds in sorted({row.flag_type for row in active_by_uuid.values()}):
+        if (family := ENTITY_STANDING_GROUNDS_FAMILIES.get(grounds)) is not None:
+            family.log_drift(
+                flags, log_event='reconciliation.entity_standing_decision_filter_possible_drift',
+            )
 
     kept: list[dict[str, Any]] = []
     suppressed_by_decision: dict[str, int] = {}
