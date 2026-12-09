@@ -1279,6 +1279,13 @@ class TestGateReverifyDoesNotParkTheLoop:
                 expected=f'{GATE_WAITER} dispatched to the free laptop',
                 why="the verifier loop is blocked on the head's dispatched rebased-commit verify.",
             )
+            assert lane.remote.run_merge_verify.await_count == 1, (
+                f"the gate must find {GATE_WAITER}'s first laptop verify running; if it "
+                f"tears the waiter down before that verify starts, the waiter's re-dispatch "
+                f"is the laptop's FIRST verify and the await_count >= 2 barrier below can "
+                f'never hold. await_count={lane.remote.run_merge_verify.await_count} '
+                f'{lane.observed()}'
+            )
             await _land_another_foreign_commit(lane.git_ops.project_root)
 
             verifier.gate_release.set()
