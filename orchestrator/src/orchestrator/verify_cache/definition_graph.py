@@ -14,6 +14,7 @@ import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Protocol
 
@@ -23,6 +24,9 @@ from orchestrator.verify_cache.source_model import (
     ImportBinding,
     Place,
     SourceModel,
+    Statement,
+    StatementKind,
+    digest_of_values,
     fallback_places,
     model,
 )
@@ -75,33 +79,40 @@ class DefinitionGraph:
 
     def resolve(self, path: str, binding: ImportBinding, rest: tuple[str, ...]) -> Target | None:
         """Where *binding* in the file at *path*, read through attribute chain *rest*, leads; None outside the tree."""
-        base = self._base(path, binding)
+        located = self.locate(path, binding, rest)
+        return None if located is None else located[0]
+
+    def locate(
+        self, path: str, binding: ImportBinding, rest: tuple[str, ...]
+    ) -> tuple[Target, tuple[str, ...]] | None:
+        """`resolve`'s target with the part of *rest* still to be read off the target's name."""
+        base = self._base(path, binding.module, binding.level)
         if base is None:
             return None
         statement_module = _join(base, *_parts(binding.module))
         if binding.imported is not None:
             submodule = _join(statement_module, binding.imported)
             if not self._is_module(submodule):
-                return self._target(statement_module, binding.imported)
+                return self._located(statement_module, binding.imported, rest)
             location = submodule
         elif binding.alias:
             location = statement_module
         else:
             location = _join(base, binding.module.split('.')[0])
-        for component in rest:
+        for index, component in enumerate(rest):
             if not self._is_module(_join(location, component)):
-                return self._target(location, component)
+                return self._located(location, component, rest[index + 1 :])
             location = _join(location, component)
-        return self._target(location, None)
+        return self._located(location, None, ())
 
-    def _base(self, path: str, binding: ImportBinding) -> str | None:
-        """The directory the import's own module is found under, or None when it is no module of the tree."""
-        if binding.level:
+    def _base(self, path: str, module: str, level: int) -> str | None:
+        """The directory an import's own *module* is found under, or None when it is no module of the tree."""
+        if level:
             package = posixpath.dirname(path)
-            for _ in range(binding.level - 1):
+            for _ in range(level - 1):
                 package = posixpath.dirname(package)
             return package
-        parts = _parts(binding.module)
+        parts = _parts(module)
         candidates = [*self._own_directories(path), '', *self.import_roots]
         for found in (self._module_file, self._is_module):
             for candidate in candidates:
@@ -125,9 +136,11 @@ class DefinitionGraph:
         """A module file, or a directory of the tree (a namespace package)."""
         return self._module_file(location) is not None or location in self._directories
 
-    def _target(self, location: str, name: str | None) -> Target | None:
+    def _located(
+        self, location: str, name: str | None, rest: tuple[str, ...]
+    ) -> tuple[Target, tuple[str, ...]] | None:
         module_file = self._module_file(location)
-        return None if module_file is None else Target(module_file, name)
+        return None if module_file is None else (Target(module_file, name), rest)
 
 
 def _ancestors(path: str) -> list[str]:
@@ -202,3 +215,188 @@ def _refuse_on_loop_thread(what: str) -> None:
     except RuntimeError:
         return
     raise GraphBuildError(f'{what} called on an event-loop thread (INV-8): run it in the lane process or a worker thread')
+
+
+class ItemKind(StrEnum):
+    WHOLE_FILE = 'whole_file'
+    ABSENT_FILE = 'absent_file'
+    DEFINITION = 'definition'
+    SIDE_STATEMENTS = 'side_statements'
+    FUNCTION_BODY = 'function_body'
+
+
+_PER_NAME_KINDS = frozenset({ItemKind.DEFINITION, ItemKind.SIDE_STATEMENTS, ItemKind.FUNCTION_BODY})
+
+
+@dataclass(frozen=True, order=True)
+class ClosureItem:
+    """One hashed piece of a closure; `name` is '' for a file-level item, `digest` '' for an absent file."""
+
+    kind: ItemKind
+    path: str
+    name: str
+    digest: str
+
+
+@dataclass(frozen=True)
+class Closure:
+    rule_version: int
+    items: frozenset[ClosureItem]
+    places: frozenset[Place]
+
+
+def _frozen_qualnames(mapping: Mapping[str, Iterable[str]]) -> Mapping[str, frozenset[str]]:
+    return MappingProxyType({path: frozenset(names) for path, names in sorted(mapping.items())})
+
+
+@dataclass(frozen=True)
+class StartSet:
+    """What a test ran: executed functions, files keyed whole, modules whose loading started, load-time functions."""
+
+    executed: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    whole: frozenset[str] = frozenset()
+    loads_started: frozenset[str] = frozenset()
+    ran_at_load: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'executed', _frozen_qualnames(self.executed))
+        object.__setattr__(self, 'whole', frozenset(self.whole))
+        object.__setattr__(self, 'loads_started', frozenset(self.loads_started))
+        object.__setattr__(self, 'ran_at_load', _frozen_qualnames(self.ran_at_load))
+
+
+def closure(graph: DefinitionGraph, start: StartSet) -> Closure:
+    """The least fixed point of PRD A7.5's closure rule from *start* on *graph*."""
+    return _Walk(graph, start).run()
+
+
+@dataclass(frozen=True)
+class _KeyFunction:
+    path: str
+    qualname: str
+
+
+@dataclass(frozen=True)
+class _Define:
+    path: str
+    name: str
+
+
+@dataclass(frozen=True)
+class _FollowName:
+    path: str
+    name: str
+    rest: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Follow:
+    path: str
+    binding: ImportBinding
+    rest: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _Enter:
+    path: str
+
+
+_Task = _KeyFunction | _Define | _FollowName | _Follow | _Enter
+
+
+class _Walk:
+    """A worklist over monotone rules: no rule blocks another, so the result does not depend on the order."""
+
+    def __init__(self, graph: DefinitionGraph, start: StartSet) -> None:
+        self._graph = graph
+        self._start = start
+        self._items: set[ClosureItem] = set()
+        self._places: set[Place] = set()
+        self._done: set[_Task] = set()
+        self._pending: list[_Task] = []
+
+    def run(self) -> Closure:
+        for path, qualnames in self._start.executed.items():
+            self._pending.extend(_KeyFunction(path, qualname) for qualname in sorted(qualnames))
+        while self._pending:
+            task = self._pending.pop()
+            if task not in self._done:
+                self._done.add(task)
+                self._apply(task)
+        return Closure(rule_version=RULE_VERSION, items=frozenset(self._items), places=frozenset(self._places))
+
+    def _apply(self, task: _Task) -> None:
+        match task:
+            case _KeyFunction(path, qualname):
+                self._key_function(path, qualname)
+            case _Define(path, name):
+                self._define(path, name)
+            case _FollowName(path, name, rest):
+                self._follow_name(path, name, rest)
+            case _Follow(path, binding, rest):
+                self._follow(path, binding, rest)
+            case _Enter(path):
+                self._enter(path)
+
+    def _model(self, path: str) -> SourceModel | None:
+        graph_file = self._graph.files.get(path)
+        return None if graph_file is None else graph_file.model
+
+    def _key_function(self, path: str, qualname: str) -> None:
+        source = self._model(path)
+        function = None if source is None else source.functions.get(qualname)
+        if source is None or function is None:
+            return
+        self._items.add(ClosureItem(ItemKind.FUNCTION_BODY, path, qualname, function.body_digest))
+        self._places.update(Place(path, q, reason) for q, reason in source.places if q == qualname)
+        self._pending.append(_Enter(path))
+        for reference in function.references:
+            self._reach(path, source, reference.root, reference.rest)
+        self._pending.extend(_Follow(path, binding, rest) for binding, rest in function.local_imports)
+        self._reach(path, source, function.top_level, ())
+
+    def _reach(self, path: str, source: SourceModel, name: str, rest: tuple[str, ...]) -> None:
+        """A name the file at *path* refers to; one it does not bind is a builtin or undefined and is not followed."""
+        if source.binders(name):
+            self._pending.extend([_Define(path, name), _FollowName(path, name, rest)])
+
+    def _define(self, path: str, name: str) -> None:
+        source = self._model(path)
+        binders = () if source is None else source.binders(name)
+        if source is None or not binders:
+            return
+        digest = digest_of_values(*(binder.digest for binder in binders))
+        self._items.add(ClosureItem(ItemKind.DEFINITION, path, name, digest))
+        self._pending.append(_Enter(path))
+        for binder in binders:
+            if isinstance(binder, Statement):
+                for reference in binder.references:
+                    self._reach(path, source, reference.root, reference.rest)
+
+    def _follow_name(self, path: str, name: str, rest: tuple[str, ...]) -> None:
+        source = self._model(path)
+        for binder in () if source is None else source.binders(name):
+            bindings = [binder] if isinstance(binder, ImportBinding) else [b for b in binder.imports if b.name == name]
+            self._pending.extend(_Follow(path, binding, rest) for binding in bindings)
+
+    def _follow(self, path: str, binding: ImportBinding, rest: tuple[str, ...]) -> None:
+        located = self._graph.locate(path, binding, rest)
+        if located is None:
+            return
+        target, remaining = located
+        source = self._model(target.path)
+        if target.name is None or source is None or source.syntax_error or not source.binders(target.name):
+            return
+        self._pending.extend([_Define(target.path, target.name), _FollowName(target.path, target.name, remaining)])
+
+    def _enter(self, path: str) -> None:
+        source = self._model(path)
+        if source is None:
+            return
+        side = [statement for statement in source.statements if statement.kind is StatementKind.SIDE]
+        if side:
+            digest = digest_of_values(*(statement.digest for statement in side))
+            self._items.add(ClosureItem(ItemKind.SIDE_STATEMENTS, path, '', digest))
+        for statement in side:
+            for reference in statement.references:
+                self._reach(path, source, reference.root, reference.rest)
