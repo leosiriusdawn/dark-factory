@@ -72,8 +72,8 @@ _LegRun = Callable[[str, MergeVerifySpec], Awaitable[VerifyResult]]
 
 @dataclass(frozen=True)
 class DriftCheckPorts:
-    """What the drift check reads from the lane, each resolved when it is used, and how long
-    it waits (*sleep*) before it reports an overdue slot claim."""
+    """What the drift check reads from the lane, each resolved when it is used, and how it
+    waits (*sleep*) before it reports an overdue slot claim."""
 
     git_ops: Callable[[], GitOps]
     allocator: Callable[[OrchestratorConfig], HostAllocator]
@@ -156,14 +156,25 @@ def _hosts_line(allocator: HostAllocator) -> str:
     return '; '.join(_host_line(host) for host in allocator.host_states())
 
 
-def _starved_waits_on(sample: DriftSample | None, allocator: HostAllocator) -> str:
-    """What a starved check waits on: a sample to settle it, or its pending legs' hosts."""
+def _starved_waits_on(
+    sample: DriftSample | None, allocator: HostAllocator, running_on: list[str],
+) -> str:
+    """What a starved check waits on: a sample to settle it, or its pending legs' hosts.
+
+    *running_on* names the hosts whose slot a leg holds now, so a leg that is
+    verifying reads apart from one still waiting for its slot.
+    """
+    hosts = f'(hosts: {_hosts_line(allocator)})'
     if sample is None:
-        return "it is unsampled: no landing has rested on a remote host's verdict on main since it fell owed"
+        return (
+            "it is unsampled: no landing has rested on a remote host's verdict on main "
+            f'since it fell owed {hosts}'
+        )
     legs = [str(leg) for leg in sample.pending_legs]
+    running = f'a leg is running on {running_on}' if running_on else 'no leg holds a slot'
     return (
-        f'commit {sample.merge_sha} still owes legs {legs}, its remote leg on {sample.remote_host} '
-        f'(hosts: {_hosts_line(allocator)})'
+        f'commit {sample.merge_sha} still owes legs {legs}, its remote leg on {sample.remote_host}; '
+        f'{running} {hosts}'
     )
 
 
@@ -344,7 +355,9 @@ class DriftCheck:
             'Drift check starved: owed for %d counted landings past the one that owed it '
             '(cadence %d); %s',
             state.owed_landings, config.verify_drift_check_every_n_lands,
-            _starved_waits_on(state.sample, self._ports.allocator(config)),
+            _starved_waits_on(
+                state.sample, self._ports.allocator(config), [held.lease.name for held in self._held],
+            ),
         )
 
     def _probe_envs(self, config: OrchestratorConfig, task_id: str) -> None:
@@ -404,9 +417,9 @@ class DriftCheck:
 
     async def _check(self, config: OrchestratorConfig, sample: DriftSample) -> None:
         allocator = self._ports.allocator(config)
-        sample = self._claimable_remote_leg(allocator, sample)
-        run = _SampleRun.of(config, sample, allocator)
         try:
+            sample = self._move_remote_leg_if_unclaimable(allocator, sample)
+            run = _SampleRun.of(config, sample, allocator)
             result = await self._detector(run).check(sample.merge_sha, run.spec, probe=self._probe(run))
         except _DriftLegHeld as held:
             logger.info(
@@ -422,7 +435,7 @@ class DriftCheck:
             return
         self._record_outcome(sample, result)
 
-    def _claimable_remote_leg(self, allocator: HostAllocator, sample: DriftSample) -> DriftSample:
+    def _move_remote_leg_if_unclaimable(self, allocator: HostAllocator, sample: DriftSample) -> DriftSample:
         """*sample* with its owed remote leg moved to an eligible remote when its host cannot be claimed."""
         because = _owed_remote_leg_unclaimable_because(allocator, sample)
         eligible = None if because is None else allocator.unleased_remote()

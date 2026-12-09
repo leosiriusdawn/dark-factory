@@ -268,13 +268,15 @@ def _remote_double(name: str, verify: AsyncMock) -> MagicMock:
 
 @dataclasses.dataclass
 class _ManualWindow:
-    """The drift check's sleep port: it records each window asked for and ends when *elapse* is set."""
+    """The drift check's sleep port: it records each window asked for, sets *asked*, and ends when *elapse* is set."""
 
     requested: list[float] = dataclasses.field(default_factory=list)
+    asked: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     elapse: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
 
     async def __call__(self, secs: float) -> None:
         self.requested.append(secs)
+        self.asked.set()
         await self.elapse.wait()
 
 
@@ -1547,6 +1549,7 @@ class TestAStarvedCheckWarns:
             assert 'owed for 2 counted landings' in starved
             assert 'cadence 2' in starved
             assert "no landing has rested on a remote host's verdict on main" in starved
+            assert 'hosts: local (free); laptop (free)' in starved
 
             await _land_and_finish(scene, check, _local_verdict('l6'))
 
@@ -1574,6 +1577,7 @@ class TestAStarvedCheckWarns:
             assert 'drift-sha' in starved
             assert "['local']" in starved
             assert 'laptop' in starved
+            assert 'no leg holds a slot' in starved
             assert verifier.entered_count == 0
 
             scene.halt = False
@@ -1587,6 +1591,27 @@ class TestAStarvedCheckWarns:
 
         assert scene.store.load() == DriftCheckState(land_count=6, owed=True, owed_landings=0)
         assert len(_lane_warnings(caplog)) == 1, 'a new owed check starts a new episode'
+
+    async def test_a_starved_check_whose_leg_is_verifying_says_where_it_runs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        gate, entered = asyncio.Event(), asyncio.Event()
+        check = scene.check(FakeVerifier(default=hangs_until(gate, entered=entered)))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(check, _laptop_verdict())
+            await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='drift local leg entered')
+            await scene.land(check, _local_verdict('l1'))
+
+            (starved,) = _lane_warnings(caplog)
+            assert "a leg is running on ['local']" in starved
+            assert 'local (busy' in starved
+
+            gate.set()
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
 
     async def test_an_uncounted_landing_never_advances_the_count(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
@@ -1625,7 +1650,7 @@ class TestAnOverdueSlotWaitWarns:
         assert merge is not None
 
         legs = await scene.land(scene.check(), _laptop_verdict())
-        await _until(lambda: bool(scene.window.requested))
+        await scene.window.asked.wait()
 
         assert scene.window.requested == [5400]
         await scene.allocator.release(merge)
@@ -1641,9 +1666,8 @@ class TestAnOverdueSlotWaitWarns:
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
             legs = await scene.land(scene.check(), _laptop_verdict())
             assert legs is not None
-            await _until(lambda: bool(scene.window.requested))
+            await scene.window.asked.wait()
             scene.window.elapse.set()
-            await _until(lambda: bool(_lane_warnings(caplog)))
             await _settle()
 
             (overdue,) = _lane_warnings(caplog)
@@ -1668,7 +1692,7 @@ class TestAnOverdueSlotWaitWarns:
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
             legs = await scene.land(scene.check(), _laptop_verdict())
-            await _until(lambda: bool(scene.window.requested))
+            await scene.window.asked.wait()
             await scene.allocator.release(merge)
             await _finished(legs)
             scene.window.elapse.set()
@@ -1700,9 +1724,8 @@ class TestAnOverdueSlotWaitWarns:
         with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
             legs = await scene.land(scene.check(), _laptop_verdict())
             assert legs is not None
-            await _until(lambda: bool(scene.window.requested))
+            await scene.window.asked.wait()
             scene.window.elapse.set()
-            await _until(lambda: bool(_lane_warnings(caplog)))
             await _settle()
 
             (overdue,) = _lane_warnings(caplog)

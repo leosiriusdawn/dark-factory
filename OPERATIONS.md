@@ -2729,7 +2729,9 @@ first comes 20 counted landings after the check fell owed, and the count
 survives a restart. It says either that the check is unsampled (no landing has
 rested on a remote host's verdict on main since it fell owed: every remote
 quarantined, or the lane verifying locally), or which commit and legs it waits
-on, the remote leg's host, and every host's slot state and quarantine. A leg
+on, the remote leg's host, and whether a leg is verifying now (naming the
+hosts whose slot it holds) or no leg holds a slot. Either way it ends with
+every host's slot state and quarantine. A leg
 whose slot claim outlasts one merge verify's per-command budget logs one
 WARNING naming the commit, the leg, its host and that host's slot state. The
 budget is the longest command timeout a merge verify can be granted, the same
