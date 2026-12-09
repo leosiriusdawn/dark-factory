@@ -515,6 +515,26 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
     exhaustion belong to task 7994. The eval-exclusivity ruling above covers the GLM Coding Plan
     only; nothing is ruled for the Token Plan.
 
+    **Amended 2026-12-08 (task 7994).** Credits come from the candidate's own implementer and
+    debugger invocations (`EvalMetrics.candidate_usage`), never the workflow totals, which include
+    the reviewers and the judge. Tokens map as miss = input + cache_create, hit = cache_read,
+    out = output; the MiMo Code arm emits the same mapping
+    (`plans/mimo-code-harness-probe-2026-11.md` §(f)), so one rule covers both harnesses. The
+    tariff lives in `orchestrator/src/orchestrator/evals/credits.py::CREDIT_TARIFFS`, paired with
+    the `subscription` price rows by a pin test. GLM: off-peak is charged at 50% outside
+    Mon–Fri 06:00–10:00 UTC, applied only when the whole run is off-peak; list rates are used,
+    and the 2026-11-24 to 2026-12-24 GLM-5.3-Flash promotion is not applied. MiMo's 0.8 off-peak
+    promotion is not applied, because the probe note could not confirm it live. MiMo exhaustion
+    fails safe: no exhaustion response has been captured, so any HTTP refusal of the last
+    candidate invocation, on a run that did not reach DONE, settles `credits_exhausted` until a
+    real response is captured and the classifier narrowed. A refusal the run recovered from, meaning
+    one followed by any later implementer or debugger invocation, never brakes: each persisted
+    refusal carries `later_candidate_invocations`, and only the one at 0 is classified
+    (`orchestrator/src/orchestrator/evals/metrics.py::terminal_refusal`). The capture is the cell result's
+    `candidate_refusals` plus the shadow runner's WARNING. The classifier seam is
+    `orchestrator/src/orchestrator/evals/credit_exhaustion.py`, keyed by credit plan, where task
+    7530 adds GLM.
+
 ## Pre-conditions for activating
 
 - Tasks **4757** and **3096** landed (isolation). Phase 1 leaves may proceed; Phase 2's

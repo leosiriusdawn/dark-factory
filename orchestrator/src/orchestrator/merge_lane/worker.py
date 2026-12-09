@@ -313,6 +313,7 @@ from orchestrator.merge_verify_facts import (
 )
 from orchestrator.narrow_gate_class import GateMiss
 from orchestrator.narrow_gate_delta import train_exclusions
+from orchestrator.provenance_conflict import evidence_proven_stale
 from orchestrator.rebase_recovery import WedgedWorktreeError
 from orchestrator.scheduler import StaleEvidenceRejection
 from orchestrator.task_priority import TaskPriorityLookup
@@ -2386,41 +2387,36 @@ async def reconcile_landed_row(
       transient MCP failure): fail-safe, leave the row unconsumed for the
       next startup to retry rather than guessing done-or-not (no
       phantom-done, no premature prune).
-    * ``'stale_conflict'`` (task 2677) — the found_on_main provenance-
-      integrity gate refused the RC-2 done-write: ``scheduler.mark_done``
-      raised ``StaleEvidenceRejection`` because ``row.advanced_sha`` predates
-      the task's most recent ``reopen_at``. The row is left unconsumed (like
-      ``'skipped'``) — the task is NOT done, so pruning it would lose the
-      only record of the crash-window intent — and the rejection is routed
-      to *provenance_conflict_sink* (a dedupe-guarded, born-at-L2
-      escalation) instead of propagating to :func:`reconcile_landed_outbox`'s
-      generic ``'errors'`` tally. When *provenance_conflict_sink* is
-      ``None`` (bare callers/tests), the exception is RE-RAISED — preserving
-      the pre-task-2677 propagate-and-tally-as-``'errors'`` behavior. A
-      ``should_skip`` pre-check guards the ``mark_done`` attempt itself so a
-      repeat pass at an unchanged ``reopen_at`` short-circuits straight to
-      ``'stale_conflict'`` without re-attempting the already-rejected write.
-      Unlike the harness's dispatch-gate and stranded-sweep call sites, this
-      pre-check does NOT pass ``reopen_at`` (see the inline comment above the
-      call) — a ``LandedRow`` carries no task metadata, so this site cannot
-      self-heal via ``should_skip``'s reopen_at-change invalidation arm; it
-      relies solely on the escalation-resolved arm (an operator resolving the
-      ``provenance_conflict`` escalation). Known limitation, not a bug: a
-      task genuinely re-landed against a newer ``reopen_at`` stays gated
-      here until that manual step, trading a rare extra scheduler round
-      trip (fetching the task just to read ``reopen_at``) for this one-time
-      operator action (reviewer_comprehensive amendment, task 2677,
-      robustness_self_heal_gap).
+    * ``'pruned_stale_evidence'`` (task 13178) — the found_on_main
+      provenance-integrity gate refused the RC-2 done-write
+      (``StaleEvidenceRejection``) and the rejection's own dates PROVE
+      ``row.advanced_sha`` predates the task's ``reopen_at``
+      (:func:`~orchestrator.provenance_conflict.evidence_proven_stale`). That
+      refusal is permanent: the evidence commit is fixed and ``reopen_at``
+      only moves forward. So once *provenance_conflict_sink* has durably
+      filed its born-at-L2 ``provenance_conflict``, the row is consumed and
+      the write is never retried, so :func:`reconcile_landed_task` no
+      longer withholds the task. The harness's already-landed dispatch gate
+      still holds a non-deterministic task under its own arbitration hold
+      while that L2 is pending.
+    * ``'stale_conflict'`` (task 2677) — the same refusal when it proves
+      nothing (the gate failed closed on an unresolvable evidence date), or
+      when no escalation queue is bound yet so the L2 is not durable. The
+      row is left unconsumed and the task gated. With
+      *provenance_conflict_sink* ``None`` (bare callers/tests) the exception
+      is RE-RAISED instead, preserving the pre-task-2677
+      propagate-and-tally-as-``'errors'`` behavior. A ``should_skip``
+      pre-check keyed on ``row.advanced_sha`` short-circuits a repeat pass
+      here while the memo'd L2 is pending.
 
-      Operator runbook: once the flagged evidence is confirmed current (or
-      superseded by a fresh, valid landing), resolve the pending
-      ``provenance_conflict`` L2 escalation (e.g. via ``resolve_issue``) —
-      ``should_skip``'s escalation-resolved arm then makes the very next
-      reconcile pass retry the write automatically. No task-status re-pend
-      is required for this gate: unlike the delivered-checks dependency
-      gate's re-pend recipe, ``resolve_issue`` alone is sufficient here
-      because ``should_skip`` reads the escalation's own status, not the
-      task's.
+      Operator runbook: a proven-stale row was disposed of when its L2 was
+      filed, so resolving that L2 retries nothing. If the reopen was wrong
+      and the landing should complete the task, the arbitrating session
+      issues the done-write itself with
+      ``done_provenance.stale_evidence_override`` (PRD
+      ``plans/found-on-main-provenance-integrity-prd.md`` R5). Only a row
+      held on an unproven verdict is retried, on the first pass after its L2
+      is resolved (e.g. via ``resolve_issue``).
     * ``'delivered_checks_withheld'`` (task 3057) — the delivered-capability
       guard refused the RC-2 done-write: git ancestry proves the branch tip
       reached ``main_sha``, but the task's declared
@@ -2457,22 +2453,14 @@ async def reconcile_landed_row(
     if status in WORKFLOW_PRESERVE_STATUSES:
         outbox.consume(row.task_id)
         return 'already_done_pruned'
-    # task 2677 amendment (reviewer_comprehensive #2): intentionally omits
-    # reopen_at here, unlike the harness's dispatch-gate and stranded-sweep
-    # should_skip call sites — a LandedRow (task_id/branch_tip_sha/
-    # advanced_sha/landed_at) carries no task metadata. Amended by task 3057:
-    # this function DOES now make a scheduler round-trip for metadata, but
-    # only on the delivered-checks path below — i.e. only when the guard is
-    # ARMED *and* the row already reached RC-2, which is once per
-    # crash-recovered landing, never on the hot dispatch path (the
-    # overwhelmingly common no-row case returns at the caller's lookup with
-    # zero I/O). Widening it to also feed should_skip's reopen_at arm was NOT
-    # in 3057's scope, so this site still cannot self-heal on a fresh
-    # reopen_at; it only re-attempts once the provenance_conflict escalation
-    # is resolved. See the docstring above for the full rationale.
+    # A LandedRow carries no task metadata, so no reopen_at is passed. Keying
+    # on the evidence commit keeps a stale sibling's memo from holding a
+    # re-landing at fresh evidence.
     if (
         provenance_conflict_sink is not None
-        and provenance_conflict_sink.should_skip(row.task_id)
+        and provenance_conflict_sink.should_skip(
+            row.task_id, evidence_commit=row.advanced_sha,
+        )
     ):
         return 'stale_conflict'
     # task 3057 — delivered-capability guard on the RC-2 done-write. Ancestry
@@ -2525,19 +2513,10 @@ async def reconcile_landed_row(
     try:
         await scheduler.mark_done(row.task_id, kind='merged', sha=row.advanced_sha)
     except StaleEvidenceRejection as exc:
-        if provenance_conflict_sink is None:
-            raise
-        provenance_conflict_sink.record_from_rejection(
-            exc, gate_source='landed-reconcile-rc2',
+        return _settle_stale_rejection(
+            row, exc, outbox=outbox,
+            provenance_conflict_sink=provenance_conflict_sink,
         )
-        logger.warning(
-            'reconcile_landed_row: task %s done_evidence_stale — evidence %s '
-            '(%s) predates reopen_at %s; filed provenance_conflict escalation '
-            'instead of marking done',
-            row.task_id, exc.evidence_commit, exc.evidence_committed_at,
-            exc.reopen_at,
-        )
-        return 'stale_conflict'
     try:
         outbox.consume(row.task_id)
     except Exception:
@@ -2563,6 +2542,40 @@ async def reconcile_landed_row(
             row.task_id, exc_info=True,
         )
     return 'marked_done'
+
+
+def _settle_stale_rejection(
+    row: LandedRow,
+    exc: StaleEvidenceRejection,
+    *,
+    outbox: LandedOutbox,
+    provenance_conflict_sink: Any,
+) -> str:
+    """Dispose of an RC-2 ``done_evidence_stale`` refusal; see :func:`reconcile_landed_row`."""
+    if provenance_conflict_sink is None:
+        raise exc
+    escalation_id = provenance_conflict_sink.record_from_rejection(
+        exc, gate_source='landed-reconcile-rc2',
+    )
+    if escalation_id is not None and evidence_proven_stale(exc):
+        outbox.consume(row.task_id)
+        logger.warning(
+            'reconcile_landed_row: task %s done_evidence_stale — evidence %s '
+            '(%s) predates reopen_at %s; filed provenance_conflict %s and '
+            'pruned the landed row, so the write will not be retried',
+            row.task_id, exc.evidence_commit, exc.evidence_committed_at,
+            exc.reopen_at, escalation_id,
+        )
+        return 'pruned_stale_evidence'
+    logger.warning(
+        'reconcile_landed_row: task %s done_evidence_stale — evidence %s '
+        '(%s), reopen_at %s; staleness unproven or the provenance_conflict '
+        'is not durable (escalation %s), so the landed row is retained and '
+        'the write retried once that escalation resolves or a queue binds',
+        row.task_id, exc.evidence_commit, exc.evidence_committed_at,
+        exc.reopen_at, escalation_id,
+    )
+    return 'stale_conflict'
 
 
 async def reconcile_landed_task(
@@ -2597,16 +2610,19 @@ async def reconcile_landed_task(
     startup reconciler converge through one done-write path and can never
     diverge.
 
-    Returns ``True`` ⟺ ``row.advanced_sha`` is an ancestor of ``main`` ⟺ the
-    task must NOT be dispatched — the disposition (drive to done via
-    ``'marked_done'``, preserve via ``'already_done_pruned'``, fail-safe wait
-    via ``'skipped'``, or gate via ``'stale_conflict'`` — task 2677: a
-    contested task under provenance-conflict arbitration must never
-    dispatch) has already happened inline via ``reconcile_landed_row``.
+    Returns ``True`` ⟺ ``row.advanced_sha`` is an ancestor of ``main`` and
+    the landing still settles the task ⟺ the task must NOT be dispatched —
+    the disposition (drive to done via ``'marked_done'``, preserve via
+    ``'already_done_pruned'``, fail-safe wait via ``'skipped'``, or gate via
+    ``'stale_conflict'`` — task 2677: a contested task under
+    provenance-conflict arbitration must never dispatch) has already
+    happened inline via ``reconcile_landed_row``.
     Returns ``False`` when there is no row, when the row's disposition is
     ``'pruned_not_landed'`` — the task never actually landed (crash before
     the CAS advance), so it stays normally dispatchable and its stale row
-    has already been pruned — or when it is ``'delivered_checks_withheld'``
+    has already been pruned — when it is ``'pruned_stale_evidence'``
+    (task 13178): the landing predates a deliberate reopen, so the task
+    must run again — or when it is ``'delivered_checks_withheld'``
     (task 3057): the RC-2 done-write was refused because the task's declared
     ``metadata.delivered_checks`` are not verifiably on main, and the correct
     recovery is precisely to DISPATCH so an agent delivers them. Gating there
@@ -2627,7 +2643,9 @@ async def reconcile_landed_task(
         check_timeout_secs=check_timeout_secs,
         delivered_checks_enabled=delivered_checks_enabled,
     )
-    return disposition not in ('pruned_not_landed', 'delivered_checks_withheld')
+    return disposition not in (
+        'pruned_not_landed', 'pruned_stale_evidence', 'delivered_checks_withheld',
+    )
 
 
 async def reconcile_landed_outbox(
@@ -2649,8 +2667,9 @@ async def reconcile_landed_outbox(
     tallied under ``'errors'`` while the remaining rows still get reconciled.
     *provenance_conflict_sink* (task 2677), when given, is threaded straight
     through to :func:`reconcile_landed_row` so a ``done_evidence_stale``
-    rejection reports the honest ``'stale_conflict'`` disposition below
-    instead of falling into the generic ``'errors'`` tally; ``None``
+    rejection reports the honest ``'pruned_stale_evidence'`` or
+    ``'stale_conflict'`` disposition below instead of falling into the
+    generic ``'errors'`` tally; ``None``
     preserves the pre-task-2677 propagate-and-tally-as-``'errors'`` behavior.
 
     RESOLVED (task 2681/ζ, extended by task 2280 — was a KNOWN LIMITATION of
@@ -2690,6 +2709,7 @@ async def reconcile_landed_outbox(
         'already_done_pruned': 0,
         'skipped': 0,
         'stale_conflict': 0,
+        'pruned_stale_evidence': 0,
         'delivered_checks_withheld': 0,
         'errors': 0,
     }

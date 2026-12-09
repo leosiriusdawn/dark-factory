@@ -80,10 +80,12 @@ from .metrics import (
     DispatchRecord,
     EndpointKind,
     EvalMetrics,
+    ProviderRefusalRecord,
     ReviewRoundStamps,
     RoleUnderTest,
     TaintStamps,
     bridge_stamps,
+    candidate_refusals,
     candidate_usage,
     compute_composite,
     dispatched_models,
@@ -826,6 +828,7 @@ async def _cell_metrics(
             'dispatched_models': _dispatched_models_or_none(workflow),
             **_bridge_stamps_or_unrecorded(workflow),
             **_taint_stamps_or_unrecorded(workflow),
+            **_candidate_refusals_or_unrecorded(workflow, role),
             **_review_rounds_or_unrecorded(workflow),
         }
     return metrics.to_dict()
@@ -855,6 +858,19 @@ def _taint_stamps_or_unrecorded(workflow: TaskWorkflow) -> TaintStamps | dict[st
         return workflow_taint_stamps(workflow.metrics.failed_invocations)
     except Exception as e:
         logger.warning(f'Failed-invocation record unreadable: {e}')
+        return {}
+
+
+def _candidate_refusals_or_unrecorded(
+    workflow: TaskWorkflow, role: RoleUnderTest,
+) -> dict[str, list[ProviderRefusalRecord]]:
+    """The workflow's candidate refusals, or none (not recorded) when reading its record raised."""
+    try:
+        return {'candidate_refusals': candidate_refusals(
+            workflow.metrics.invocation_usages, workflow.metrics.failed_invocations, role,
+        )}
+    except Exception as e:
+        logger.warning(f'Failed-invocation record unreadable for candidate refusals: {e}')
         return {}
 
 
@@ -963,6 +979,9 @@ async def collect_metrics(
         dispatched_models=dispatched,
         role_usage=usage_by_role,
         candidate_usage=candidate_usage(usage_by_role, role),
+        candidate_refusals=candidate_refusals(
+            wf_metrics.invocation_usages, wf_metrics.failed_invocations, role,
+        ),
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
     _warn_refused_cell(task.get('id', '?'), taint)

@@ -9,15 +9,19 @@ cells, so any number of cells run at once.
 Waiting on a usage cap belongs to the borrowed gate and
 ``invoke_with_cap_retry``. The runner only reports how the run ended: a cell
 that spent the cap-wait sanity bound, or that its provider refused on a limit,
-is excluded rather than scored.
+is excluded rather than scored. A subscription cell is charged the credits of
+its candidate's own tokens, and ends ``credits_exhausted`` when its plan's
+classifier reads the refusal of its last candidate invocation as exhaustion (``evals/credit_exhaustion.py``).
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -26,9 +30,13 @@ from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.roles import IMPLEMENTER
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import OrchestratorConfig
+from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.credit_exhaustion import exhausting_refusal
+from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
-from orchestrator.evals.metrics import EvalMetrics
+from orchestrator.evals.metrics import EvalMetrics, ProviderRefusalRecord, reached_done
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import CAP_PATIENCE_SPENT_OUTCOME, PROVIDER_LIMIT_OUTCOME
 from orchestrator.evals.shadow_invocation import run_shadow_eval
@@ -38,7 +46,8 @@ from orchestrator.evals.snapshots import (
     eval_worktree_root,
 )
 from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
-from orchestrator.shadow_types import ShadowShape
+from orchestrator.shadow_types import CostBasis, ShadowShape
+from orchestrator.time_sources import resolve_wall_time_source
 from orchestrator.tree_removal import remove_tree
 
 __all__ = [
@@ -48,6 +57,8 @@ __all__ = [
     'ShapeNotWired',
     'fresh_plan',
 ]
+
+logger = logging.getLogger(__name__)
 
 SHADOW_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
 """A cell's wall-clock ceiling: never shorter than a cap wait the gate may legitimately sit out (task 11768 replaces it)."""
@@ -121,13 +132,64 @@ def _served_model(metrics: EvalMetrics) -> str | None:
     return next((record['served_model_id'] for record in records if record['served_model_id']), None)
 
 
-def _run_outcome(result: EvalResult, results: ResultStore) -> CellRunOutcome:
+def _run_end(
+    outcome: str, metrics: EvalMetrics, candidate: EvalConfig,
+) -> tuple[RunEnd, ProviderRefusalRecord | None]:
+    """How the run ended, with the refusal that ended it CREDITS_EXHAUSTED (None for any other end)."""
+    if outcome == CAP_PATIENCE_SPENT_OUTCOME:
+        return RunEnd.USAGE_CAP, None
+    if not reached_done(outcome):
+        refusal = exhausting_refusal(candidate.model, metrics.candidate_refusals or ())
+        if refusal is not None:
+            return RunEnd.CREDITS_EXHAUSTED, refusal
+    return _RUN_ENDS.get(outcome, RunEnd.COMPLETED), None
+
+
+def _cost_credits(request: CellRequest, metrics: EvalMetrics, started_at: datetime, ended_at: datetime) -> float:
+    """The credits the candidate's own tokens cost on its plan; 0.0 for a metered cell."""
+    cell_id = request.cell.cell_id
+    if request.cell.cost_basis is not CostBasis.SUBSCRIPTION:
+        return 0.0
+    usage = metrics.candidate_usage
+    if usage is None:
+        logger.warning(f'Shadow cell {cell_id}: no candidate usage recorded, its credits are unmeasured (0.0)')
+        return 0.0
+    model = request.candidate.model
+    charge = credits_for_usage(
+        model,
+        TokenUsage(
+            input_tokens=usage['input_tokens'], output_tokens=usage['output_tokens'],
+            cache_read_tokens=usage['cache_read_tokens'], cache_create_tokens=usage['cache_create_tokens'],
+        ),
+        started_at=started_at, ended_at=ended_at,
+    )
+    logger.info(
+        f'Shadow cell {cell_id}: {model} charged {charge.credits} credits at coefficient {charge.coefficient}'
+    )
+    return charge.credits
+
+
+def _log_exhaustion(request: CellRequest, refusal: ProviderRefusalRecord, result_path: Path) -> None:
+    logger.warning(
+        f'Shadow cell {request.cell.cell_id}: {request.candidate.model} plan read as credits_exhausted '
+        f'from its {refusal["role"]} refusal, HTTP {refusal["status"]}: {refusal["message"]} (result {result_path})'
+    )
+
+
+def _run_outcome(
+    request: CellRequest, result: EvalResult, results: ResultStore, started_at: datetime, ended_at: datetime,
+) -> CellRunOutcome:
     metrics = EvalMetrics.from_dict(result.metrics)
+    end, exhausting = _run_end(result.outcome, metrics, request.candidate)
+    result_path = results.path_for(result)
+    if exhausting is not None:
+        _log_exhaustion(request, exhausting, result_path)
     return CellRunOutcome(
-        end=_RUN_ENDS.get(result.outcome, RunEnd.COMPLETED),
+        end=end,
         metrics=metrics,
-        result_path=results.path_for(result),
+        result_path=result_path,
         cost_usd=metrics.cost_usd,
+        cost_credits=_cost_credits(request, metrics, started_at, ended_at),
         served_model=_served_model(metrics),
     )
 
@@ -142,7 +204,9 @@ class ImplementerShadowRunner:
         usage_gate: UsageGate | None,
         results: ResultStore,
         verify_commands: Callable[[str], dict[str, str]] = live_verify_commands,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
+        self._clock = resolve_wall_time_source(clock)
         self._base_config = base_config
         self._usage_gate = usage_gate
         self._results = results
@@ -180,6 +244,7 @@ class ImplementerShadowRunner:
         return {**fixture, 'plan': {**fixture['plan'], 'task_id': fixture['id']}}
 
     async def run(self, request: CellRequest, worktree: Path) -> CellRunOutcome:
+        started_at = self._clock()
         result = await run_shadow_eval(
             _fixture_path(worktree),
             request.candidate,
@@ -189,7 +254,7 @@ class ImplementerShadowRunner:
             store=self._results,
             timeout_override=SHADOW_CELL_CEILING_MINUTES,
         )
-        return _run_outcome(result, self._results)
+        return _run_outcome(request, result, self._results, started_at, self._clock())
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
         await _remove_cell(self._base_config.project_root, worktree.parent)

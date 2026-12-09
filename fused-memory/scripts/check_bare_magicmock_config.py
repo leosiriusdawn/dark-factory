@@ -686,7 +686,7 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_queue_request_liveness.py': 10,
     'orchestrator/tests/test_offline_lane.py': 10,
     'orchestrator/tests/test_live_merge_worker.py': 6,
-    'orchestrator/tests/test_merge_queue.py': 6,
+    'orchestrator/tests/test_merge_queue.py': 5,
     'orchestrator/tests/test_verify_admission_integration_gate.py': 5,
     'orchestrator/tests/test_background_service.py': 4,
     'orchestrator/tests/test_harness_lifecycle_registry.py': 4,
