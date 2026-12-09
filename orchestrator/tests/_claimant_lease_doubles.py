@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import enum
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-_ABSENT: Any = object()
+
+class _Absent(enum.Enum):
+    ABSENT = enum.auto()
+
 
 RowHook = Callable[[str], Awaitable[None]]
 
@@ -37,15 +41,15 @@ class FakeClaimantRows:
         self,
         task_id: str,
         *,
-        claimant_run_id: str | None = _ABSENT,
-        heartbeat_at: str | None = _ABSENT,
+        claimant_run_id: str | None | _Absent = _Absent.ABSENT,
+        heartbeat_at: str | None | _Absent = _Absent.ABSENT,
     ) -> None:
         if self.write_hook is not None:
             await self.write_hook(task_id)
         fields: dict[str, Any] = {}
-        if claimant_run_id is not _ABSENT:
+        if claimant_run_id is not _Absent.ABSENT:
             fields['claimant_run_id'] = claimant_run_id
-        if heartbeat_at is not _ABSENT:
+        if heartbeat_at is not _Absent.ABSENT:
             fields['heartbeat_at'] = heartbeat_at
         self.writes.append((task_id, fields))
         self.rows.setdefault(task_id, {}).update(fields)
