@@ -10,11 +10,14 @@ tracer makes no filesystem call once armed. Importing this module has no side ef
 """
 from __future__ import annotations
 
+import functools
+import operator
 import os
 import sys
-from collections.abc import Generator, Mapping
+import threading
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
-from types import CodeType, MappingProxyType
+from types import CodeType, FrameType, MappingProxyType
 from typing import Any
 
 import pytest
@@ -73,6 +76,10 @@ class FunctionTracer:
         self._tool_id = tool_id
         self._first_party = first_party
         self._disable = monitoring.DISABLE
+        events = monitoring.events
+        self._callbacks: Mapping[int, Callable[..., object]] = MappingProxyType({
+            events.PY_START: self._on_start, events.PY_RESUME: self._on_start, events.PY_THROW: self._on_throw,
+        })
         self._current: _Codes | None = None
         self._finished: list[ItemFunctions] = []
         self._armed = False
@@ -88,16 +95,16 @@ class FunctionTracer:
             return
         self._armed = False
         self._current = None
-        monitoring, events = self._monitoring, self._monitoring.events
-        monitoring.set_events(self._tool_id, 0)
-        monitoring.register_callback(self._tool_id, events.PY_START, None)
-        monitoring.free_tool_id(self._tool_id)
+        self._monitoring.set_events(self._tool_id, 0)
+        for event in self._callbacks:
+            self._monitoring.register_callback(self._tool_id, event, None)
+        self._monitoring.free_tool_id(self._tool_id)
 
     def _start(self) -> None:
-        monitoring, events = self._monitoring, self._monitoring.events
         self._armed = True
-        monitoring.register_callback(self._tool_id, events.PY_START, self._on_start)
-        monitoring.set_events(self._tool_id, events.PY_START)
+        for event, callback in self._callbacks.items():
+            self._monitoring.register_callback(self._tool_id, event, callback)
+        self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._callbacks))
 
     def _on_start(self, code: CodeType, offset: int) -> object:
         current = self._current
@@ -105,9 +112,17 @@ class FunctionTracer:
             current[id(code)] = code
         return self._disable
 
+    def _on_throw(self, code: CodeType, offset: int, exception: BaseException) -> None:
+        """Never returns DISABLE: PY_THROW cannot be disabled, and asking raises ValueError into the
+        monitored code (the test's own ``close()`` or ``cancel()``) and removes the callback."""
+        current = self._current
+        if current is not None:
+            current[id(code)] = code
+
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
         codes: _Codes = {}
+        threads = _other_threads_code()
         self._current = codes
         self._monitoring.restart_events()
         try:
@@ -115,12 +130,27 @@ class FunctionTracer:
         finally:
             self._current = None
             self._finished.append(
-                ItemFunctions(item.nodeid, self._functions(codes), frozenset(), MappingProxyType({})),
+                ItemFunctions(item.nodeid, self._functions(codes), self._functions(threads), MappingProxyType({})),
             )
 
     def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
         named = (self._first_party.function(code) for code in codes.copy().values())
         return frozenset(function for function in named if function is not None)
+
+
+def _other_threads_code() -> _Codes:
+    """The code of every frame on every other live thread's stack: a function a thread is parked
+    in never starts or resumes again, so only its stack shows it."""
+    this_thread = threading.get_ident()
+    codes: _Codes = {}
+    for thread, top in sys._current_frames().items():
+        if thread == this_thread:
+            continue
+        frame: FrameType | None = top
+        while frame is not None:
+            codes[id(frame.f_code)] = frame.f_code
+            frame = frame.f_back
+    return codes
 
 
 class _FirstParty:
