@@ -465,8 +465,9 @@ async def test_a_real_mimo_cell_is_charged_for_its_implementer_and_debugger_toke
     agents = AgentStub()
 
     async def with_tokens(*args: Any, **kwargs: Any):
+        this_call = len(agents.calls)
         result = await agents.invoke_agent(*args, **kwargs)
-        return dataclasses.replace(result, **_ROLE_TOKENS.get(agents.calls[-1], _NON_CANDIDATE_TOKENS))
+        return dataclasses.replace(result, **_ROLE_TOKENS.get(agents.calls[this_call], _NON_CANDIDATE_TOKENS))
 
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', with_tokens)
     monkeypatch.setattr(
@@ -491,8 +492,11 @@ async def test_a_mimo_refusal_the_run_recovered_from_is_scored_not_braked(
     refused = AgentResult(success=False, output='API Error: 503 upstream', api_error_status=503)
 
     async def first_implementer_refused(*args: Any, **kwargs: Any):
+        this_call = len(agents.calls)
         result = await agents.invoke_agent(*args, **kwargs)
-        first_implementer = agents.calls[-1] == 'implementer' and agents.calls.count('implementer') == 1
+        first_implementer = (
+            agents.calls[this_call] == 'implementer' and 'implementer' not in agents.calls[:this_call]
+        )
         return refused if first_implementer else result
 
     monkeypatch.setattr('orchestrator.workflow.invoke_agent', first_implementer_refused)
