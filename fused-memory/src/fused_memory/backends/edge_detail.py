@@ -20,6 +20,10 @@ _EDGE_DETAIL_CYPHER = (
 )
 
 
+class EdgeUuidNotUniqueError(RuntimeError):
+    """More than one RELATES_TO edge carries the uuid; edge uuids are unique graph-wide (tasks 2207/2210)."""
+
+
 @dataclass(frozen=True, kw_only=True)
 class EdgeEndpoint:
     uuid: str
@@ -46,14 +50,14 @@ async def read_edge_detail(reader: Any, edge_uuid: str) -> EdgeDetail:
 
     Raises:
         EdgeNotFoundError: no RELATES_TO edge has that uuid.
-        RuntimeError: more than one does.
+        EdgeUuidNotUniqueError: more than one does.
     """
     result = await reader.ro_query(_EDGE_DETAIL_CYPHER, {'uuid': edge_uuid})
     rows = result.result_set
     if not rows:
         raise EdgeNotFoundError(edge_uuid)
     if len(rows) > 1:
-        raise RuntimeError(
+        raise EdgeUuidNotUniqueError(
             f'RELATES_TO edge uuid {edge_uuid!r} matched {len(rows)} rows; edge uuids '
             f'are unique graph-wide (tasks 2207/2210), so repair the duplicate uuids'
         )

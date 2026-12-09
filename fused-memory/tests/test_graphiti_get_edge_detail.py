@@ -13,7 +13,7 @@ import pytest
 from _graph_access_fake import FakeGraphAccess
 from graphiti_core.errors import EdgeNotFoundError
 
-from fused_memory.backends.edge_detail import EdgeDetail, EdgeEndpoint
+from fused_memory.backends.edge_detail import EdgeDetail, EdgeEndpoint, EdgeUuidNotUniqueError
 
 _EDGE = '71416f6c-0908-45ef-9e93-56bc86fca820'
 
@@ -98,7 +98,7 @@ class TestGetEdgeDetail:
     async def test_two_rows_for_one_uuid_raise(self, make_backend, mock_config) -> None:
         backend, _ = _backend(make_backend, mock_config, [_row(), _row(fact='twin')])
 
-        with pytest.raises(RuntimeError) as raised:
+        with pytest.raises(EdgeUuidNotUniqueError) as raised:
             await backend.get_edge_detail(_EDGE, group_id='test')
 
         assert _EDGE in str(raised.value)

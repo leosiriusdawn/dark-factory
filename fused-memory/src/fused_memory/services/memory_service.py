@@ -3216,7 +3216,8 @@ class MemoryService:
     async def get_edge(self, edge_uuid: str, project_id: str) -> EdgeDetail:
         """The RELATES_TO edge *edge_uuid*, active or retired, with its endpoints.
 
-        Raises EdgeNotFoundError on a miss.
+        Raises EdgeNotFoundError on a miss, EdgeUuidNotUniqueError when more
+        than one edge carries the uuid.
         """
         return await self._graphiti.get_edge_detail(edge_uuid, group_id=project_id)
 

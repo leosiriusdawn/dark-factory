@@ -25,7 +25,7 @@ from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
 from mcp.server.fastmcp.exceptions import ToolError
 
-from fused_memory.backends.edge_detail import EdgeDetail
+from fused_memory.backends.edge_detail import EdgeDetail, EdgeUuidNotUniqueError
 
 # ---------------------------------------------------------------------------
 # Shared fakes
@@ -331,6 +331,22 @@ class TestCiteEdge:
         )
         await state.cite_edge(run_id, finding_id, self._VALID_UUID)
 
+        report = state.get_assembled_report(run_id, 'reconciler')
+        assert report is not None
+        assert report['flagged_items'][0]['cited_edges'] == []
+
+    @pytest.mark.asyncio
+    async def test_a_uuid_shared_by_two_edges_is_a_structured_error_and_cites_nothing(self):
+        duplicate = EdgeUuidNotUniqueError(f'RELATES_TO edge uuid {self._VALID_UUID!r} matched 2 rows')
+        state, run_id, finding_id, _ = self._state_and_finding(edge_raises=duplicate)
+
+        result = await state.cite_edge(run_id, finding_id, self._VALID_UUID)
+
+        assert result == {
+            'error': 'edge_uuid_not_unique',
+            'error_type': 'ReconReportEdgeUuidNotUnique',
+            'detail': str(duplicate),
+        }
         report = state.get_assembled_report(run_id, 'reconciler')
         assert report is not None
         assert report['flagged_items'][0]['cited_edges'] == []
