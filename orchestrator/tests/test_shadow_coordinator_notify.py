@@ -219,6 +219,20 @@ class TestNotifiesAreSynchronousAndSafe:
         assert cell.reason == 'cancelled_at_shutdown'
 
 
+@pytest.mark.asyncio
+class TestJoin:
+    async def test_join_returns_when_a_trigger_ended_in_the_loop_turn_join_was_called(self, rig):
+        rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.PLAN)
+        # One loop turn: the trigger's only step ends it first, so join runs
+        # while its done-callback is still queued for the next turn.
+        await asyncio.sleep(0)
+        await rig.coordinator.join()
+
+        assert rig.reader.reads == []
+        assert rig.plans.reads == []
+        assert _cells(rig) == []
+
+
 _ACCEPTED_PLAN = {
     'task_id': _TASK,
     '_session_id': f'{_TASK}-planning',
