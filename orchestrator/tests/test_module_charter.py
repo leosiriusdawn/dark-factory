@@ -4,8 +4,8 @@ coarsen at READ only).
 
 derive_modules and sanitize_files_for_persist replace 4+ per-site
 re-implementations of the strip_directory_locks -> files_to_modules(depth)
-pipeline (see scheduler.py._get_modules / handle_blast_radius_expansion and
-harness.py._tag_task_modules for the call sites this module consolidates).
+pipeline (see scheduler.py._get_modules / handle_blast_radius_expansion for
+the call sites this module consolidates).
 """
 
 from __future__ import annotations

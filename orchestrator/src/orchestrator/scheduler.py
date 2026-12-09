@@ -4724,8 +4724,8 @@ class Scheduler:
             Explicit merge mode forwarded to fused-memory (#1827 contract).
             ``'merge'`` (default): shallow last-write-wins — omitted keys are
             preserved, supplied keys overwrite wholesale.  This is the #4271
-            fix: no-append callers (prd-tagger, module-tagger, auto-eval
-            back-link) now preserve sibling keys like _causation_id and
+            fix: no-append callers (prd-tagger, auto-eval back-link) now
+            preserve sibling keys like _causation_id and
             memory_hints instead of silently clobbering them.  Passing
             ``'merge'`` together with ``append=True`` is a contradiction and
             raises :class:`ValueError` — see the ``append`` parameter below.
@@ -10711,13 +10711,13 @@ class Scheduler:
     ) -> list[str]:
         """The ONLY call site that assigns into ``self._module_cache``.
 
-        Every derive-and-cache path (``_get_modules``, both the success and
-        acquire-failure branches of ``handle_blast_radius_expansion``,
-        ``seed_modules``) routes through here so the cache has a single
-        writer.  Before task 2122, ``_get_modules`` derived
-        without caching while ``handle_blast_radius_expansion`` and
-        ``Harness._tag_task_modules`` each wrote ``_module_cache`` directly —
-        three independent writers that could diverge.  The terminal/redispatch
+        Every derive-and-cache path (``_get_modules`` and both the success
+        and acquire-failure branches of ``handle_blast_radius_expansion``)
+        routes through here so the cache has a single writer.  Before task
+        2122, ``_get_modules`` derived without caching while
+        ``handle_blast_radius_expansion`` and the retired harness module
+        tagger each wrote ``_module_cache`` directly — three independent
+        writers that could diverge.  The terminal/redispatch
         eviction sweep's ``self._module_cache.pop(tid_str, None)`` is a
         delete, not a write, and does not violate this invariant.
 
@@ -10782,17 +10782,3 @@ class Scheduler:
         if not files:
             return []
         return derive_modules(files, self.config.lock_depth, task_id=str(task.get('id', '')))
-
-    def seed_modules(self, task_id: str, files: list[str]) -> list[str]:
-        """Public entry point for the harness module-tagger.
-
-        Derives modules from *files* via ``derive_modules`` (the α strip
-        applies) and, when non-empty, writes them through the single
-        cache-writing seam (``_write_module_cache``).  An empty derivation
-        (an all-directory charter) is NOT cached — parity with
-        ``_get_modules``'s fall-through to the task-<id> fallback.
-        """
-        derived = derive_modules(files, self.config.lock_depth, task_id=task_id)
-        if derived:
-            self._write_module_cache(task_id, derived, source_files=None)
-        return derived

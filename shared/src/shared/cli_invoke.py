@@ -2695,8 +2695,8 @@ async def invoke_with_cap_retry(
     attempt that carries no session id.  An exception from it propagates, and
     that attempt is not dispatched.
 
-    *label* identifies the caller in log messages (e.g. "Module tagging",
-    "Task 7 [implementer]").
+    *label* identifies the caller in log messages (e.g. "Review checkpoint
+    [<review_id>]", "Task 7 [implementer]").
 
     When *cost_store* is provided, every dispatched attempt, including a
     superseded one and one followed by a raise, is recorded as its own row via

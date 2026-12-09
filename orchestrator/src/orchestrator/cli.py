@@ -300,13 +300,11 @@ def main(verbose: bool):
 @click.option('--force-dirty-start', is_flag=True,
               help='project_root with uncommitted changes always starts; this '
                    'silently skips filing the born-at-L2 cleanup escalation')
-@click.option('--retag-modules', is_flag=True,
-              help='Force re-tag all non-done/cancelled tasks with code modules')
 @click.option('--until-idle', is_flag=True,
               help='Exit when the task queue drains (default: run forever, '
                    'idling for newly-scheduled tasks)')
 def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str | None,
-        force_dirty_start: bool, retag_modules: bool, until_idle: bool):
+        force_dirty_start: bool, until_idle: bool):
     """Run the orchestrator against a PRD, or execute existing tasks if no PRD given."""
     from orchestrator.deployed_sha import (
         RUN_STARTUP_MODULE,
@@ -365,7 +363,6 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
         return await harness.run(
             prd, dry_run=dry_run, delay_secs=delay_secs,
             force_dirty_start=force_dirty_start,
-            retag_modules=retag_modules,
             until_idle=until_idle,
             apply_project_slice_weight=True,
         )

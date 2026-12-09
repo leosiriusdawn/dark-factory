@@ -285,7 +285,6 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
     h.git_ops.worktree_base = tmp_path / '.worktrees'
 
     h._dismiss_stale_escalations = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()

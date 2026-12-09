@@ -2394,7 +2394,6 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple:
     # Mock all startup side-effect methods not under call-order observation.
     h._start_escalation_server = AsyncMock()
     h._start_merge_worker = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()

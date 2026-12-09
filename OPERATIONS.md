@@ -3749,8 +3749,8 @@ a bind change is restart-only in both processes (the orchestrator's
 
 A full restart is expensive by comparison: a graceful stop (SIGTERM, up to
 90s before SIGKILL) cancels in-flight agent tasks and verify suites, then
-the cold start pays a warm-lane reseed, a module-tagger pass, and up to a
-few minutes waiting on fused-memory to answer. For a pure tuning-knob
+the cold start pays a warm-lane reseed and up to a few minutes waiting on
+fused-memory to answer. For a pure tuning-knob
 change, reload buys you all of that for free — reserve a restart for
 red-tier changes.
 
@@ -4095,7 +4095,8 @@ and a `simple_saturated` flag. The event row's `phase` column carries the
 workflow phase the invocation ran in (the live phase inside a task
 workflow, `escalated` for the steward, `blocked` for unblock_auto),
 so a per-role cap or cost cohort splits by phase from `runs.db` alone; it
-is NULL for the project-level deep_reviewer and the batch module_tagger.
+is NULL for the project-level deep_reviewer (and historical module_tagger
+rows).
 In-workflow roles, the steward and unblock_auto also emit an
 `invocation_end` row with the same phase. Today this is
 what you read directly (`routing_decision` events, `metadata.routing` per

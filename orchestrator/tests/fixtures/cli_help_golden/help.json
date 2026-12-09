@@ -444,10 +444,6 @@
         "project_root with uncommitted changes always starts; this silently skips filing the born-at-L2 cleanup escalation"
       ],
       [
-        "--retag-modules",
-        "Force re-tag all non-done/cancelled tasks with code modules"
-      ],
-      [
         "--until-idle",
         "Exit when the task queue drains (default: run forever, idling for newly-scheduled tasks)"
       ],

@@ -21,13 +21,14 @@ absent, ``None``, or empty-dict ``model_overrides`` is valid, so every
 existing caller that never sets it is unaffected.
 
 CAVEAT — a role key accepted by this shape guard is not automatically
-*effective*: ``shared.task_metadata.KNOWN_ROLE_NAMES`` also includes a
-few collapsed ``ModelsConfig`` keys ('reviewer', 'module_tagger')
-that the orchestrator resolver never matches against (it keys strictly on
-the full dispatch ``role_name``, e.g. 'reviewer_comprehensive'). An
-override pinned under one of those collapsed keys passes here but is
-silently inert at resolve time — see the ``KNOWN_ROLE_NAMES`` docstring in
-``shared/task_metadata.py`` for the full explanation.
+*effective*: ``shared.task_metadata.KNOWN_ROLE_NAMES`` also includes the
+collapsed ``ModelsConfig`` key 'reviewer' and the retired names in
+``shared.task_metadata.RETIRED_ROLE_NAMES``, which the orchestrator resolver
+never matches against (it keys strictly on the full dispatch ``role_name``,
+e.g. 'reviewer_comprehensive'). An override pinned under one of those keys
+passes here but is silently inert at resolve time — see the
+``KNOWN_ROLE_NAMES`` comment in ``shared/task_metadata.py`` for the full
+explanation.
 """
 
 from __future__ import annotations

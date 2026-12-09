@@ -2753,7 +2753,6 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     h._start_escalation_server = AsyncMock()
     h._start_merge_worker = AsyncMock()
     h._dismiss_stale_escalations = AsyncMock()
-    h._tag_task_modules = AsyncMock()
 
     # Provide one pending task so the "no pending tasks" check passes.
     # get_statuses is used by the startup block (post-step-16);
