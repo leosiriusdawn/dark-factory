@@ -9159,10 +9159,14 @@ class GitOps:
             )
             return WorktreeInfo(path=lane, base_commit=base_commit, reify_debug_port=port)
 
-        except (BranchResetError, branch_stack.RestackFailed):
+        except (
+            BranchResetError, branch_stack.RestackFailed,
+            rebase_recovery.WedgedWorktreeError,
+        ):
             # A RestackFailed keeps its type the same way, so a re-stack
             # conflict requeues and a stopped re-stack blocks, on the
-            # retained lane (task 10473).
+            # retained lane (task 10473).  So does a WedgedWorktreeError, so
+            # a resume rebase left in progress blocks to a human (task 5697).
             #
             # task 2403 (reviewer_comprehensive error_handling finding): a
             # BranchResetError raised by _reuse_warm_lane's guarded rebase

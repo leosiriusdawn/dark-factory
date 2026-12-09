@@ -325,6 +325,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
     )
 
     from orchestrator.branch_stack import RestackBlocked, RestackConflict
+    from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.git_ops import (
         BranchResetError,
         CitationPatternInvalid,
@@ -638,6 +639,19 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
             reason_prefix='Branch reset: rebase wiped committed task work',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        # WedgedWorktreeError (task 5697): a rebase whose guarded abort failed
+        # and left it in progress.  The workflow sites (_rebase_before_enqueue,
+        # _handle_blocking_dep_report, _inter_iteration_rebase,
+        # _resolve_and_resubmit and the resume paths) have no local handler,
+        # so run()'s generic fallback routes the error through this row.
+        WedgedWorktreeError: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Wedged worktree: rebase abort failed and left the rebase in progress',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # Re-cut rulings (task 3154): a human ruled "re-cut fresh off main",
