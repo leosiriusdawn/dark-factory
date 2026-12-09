@@ -2,8 +2,8 @@
 
 Implements ``shadow_eval.ShadowRunner`` (``plans/live-shadow-eval-prd.md``,
 task 5388). A cell is prepared as a detached eval worktree at the cell's base
-with its fixture beside it, run through ``run_shadow_eval``, and released by
-removing both. The runner holds no state between calls and none shared across
+with its fixture beside it in a directory of the cell's own, run through
+``run_shadow_eval``, and released by removing that whole directory. The runner holds no state between calls and none shared across
 cells, so any number of cells run at once.
 
 Waiting on a usage cap belongs to the borrowed gate and
@@ -35,6 +35,7 @@ from orchestrator.evals.shadow_invocation import run_shadow_eval
 from orchestrator.evals.snapshots import cleanup_eval_worktree, create_eval_worktree
 from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ShadowShape
+from orchestrator.tree_removal import remove_tree
 
 __all__ = [
     'SHADOW_CELL_CEILING_MINUTES',
@@ -91,6 +92,19 @@ def _fixture_path(worktree: Path) -> Path:
     return worktree.parent / _FIXTURE_NAME
 
 
+async def _remove_cell(project_root: Path, worktree: Path) -> None:
+    """Remove the cell's worktree, then its directory, fixture included.
+
+    When git refuses to let the worktree go, the directory is left whole, so
+    the worktree, its registration and its fixture stay coherent for a later
+    ``git worktree remove``.
+    """
+    await cleanup_eval_worktree(project_root, worktree)
+    if worktree.exists():
+        return
+    await remove_tree(worktree.parent, ignore_errors=True)
+
+
 def _served_model(metrics: EvalMetrics) -> str | None:
     """The model the provider reported serving the implementer, None when no dispatch observed one."""
     records = (metrics.dispatched_models or {}).get(IMPLEMENTER.name, [])
@@ -131,7 +145,7 @@ class ImplementerShadowRunner:
         try:
             _fixture_path(worktree).write_text(json.dumps(fixture, indent=2))
         except Exception:
-            await cleanup_eval_worktree(project_root, worktree)
+            await _remove_cell(project_root, worktree)
             raise
         return worktree
 
@@ -168,5 +182,4 @@ class ImplementerShadowRunner:
         return _run_outcome(result, self._results)
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
-        await cleanup_eval_worktree(self._base_config.project_root, worktree)
-        _fixture_path(worktree).unlink(missing_ok=True)
+        await _remove_cell(self._base_config.project_root, worktree)
