@@ -22,10 +22,10 @@ from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from fused_memory.backends.graphiti_client import GraphitiBackend
 from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.models.scope import Scope
+from fused_memory.services.graph_mutations import RemoveEdgesResult
 from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.memory_service import (
     MemoryService,
-    RemoveEdgesResult,
     StoreInventory,
 )
 from fused_memory.services.write_journal import WriteJournal
@@ -334,6 +334,7 @@ _REACH_EXEMPT_FILES = frozenset({_BACKEND_OWNER, 'config/schema.py'})
 _MUTATOR_ALLOWED_FILES = frozenset({
     _BACKEND_OWNER,
     'services/episode_identity.py',
+    'services/graph_mutations.py',
     'services/corroboration_commentary.py',
 })
 _MUTATOR_ALLOWED_DIRS = ('backends/', 'arm_harness/')
@@ -489,6 +490,7 @@ class TestBoundary16OverTheTree:
         assert {
             _BACKEND_OWNER,
             'services/episode_identity.py',
+            'services/graph_mutations.py',
             'reconciliation/degenerate_task_node_sweep.py',
             'maintenance/reindex.py',
         } <= rels
@@ -515,8 +517,9 @@ class TestBoundary16OverTheTree:
         }
         assert hits == {}
 
-    def test_episode_identity_names_no_service(self):
-        source = (_PACKAGE_ROOT / 'services' / 'episode_identity.py').read_text()
+    @pytest.mark.parametrize('collaborator', ['episode_identity.py', 'graph_mutations.py'])
+    def test_a_service_collaborator_names_no_service(self, collaborator):
+        source = (_PACKAGE_ROOT / 'services' / collaborator).read_text()
         assert 'MemoryService' not in source
         assert 'memory_service' not in source
 
