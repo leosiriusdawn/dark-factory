@@ -85,12 +85,12 @@ class TestDeadlineExpiry:
     @pytest.mark.asyncio
     async def test_a_loop_blocked_past_the_deadline_shows_as_loop_overshoot(self):
         async def body() -> None:
-            time.sleep(0.2)
+            time.sleep(0.04)
             await stall_forever()
 
-        reply = (await exceeded_by(ReadDeadline(deadline_s=0.01, retry_after_s=1.0), body)).to_error_dict()
+        reply = (await exceeded_by(ReadDeadline(deadline_s=0.001, retry_after_s=1.0), body)).to_error_dict()
 
-        assert reply['loop_overshoot_s'] >= 0.15
+        assert reply['loop_overshoot_s'] >= 0.03
 
 
 @pytest.mark.asyncio
