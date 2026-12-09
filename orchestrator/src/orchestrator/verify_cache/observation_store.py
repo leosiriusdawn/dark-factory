@@ -5,18 +5,26 @@ from __future__ import annotations
 import json
 import os
 import resource
+import shutil
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import TypeVar
 
+from shared.project_layout import CheckoutRootError, main_checkout_of, orchestrator_data_dir
 from shared.safe_io import atomic_write_text
 
 from orchestrator.offline_lane_records import EndedBy
 from orchestrator.verify_cache.wire import typed_field, wire_fields
+
+STORE_DIRNAME = 'verify-cache-observations'
+
+#: How long a run directory is kept, by its own mtime: past the fourteen days of observed passes
+#: the stage-1 capstone counts (plans/verify-result-cache-prd-a7-per-test.md A7.10), with room to re-check late.
+RETENTION = timedelta(days=30)
 
 RECORD_FORMAT = 1
 _RECORD_NAME = 'pass.json'
@@ -140,6 +148,14 @@ def _stamp(started_at: datetime) -> str:
 
 
 @dataclass(frozen=True)
+class Pruned:
+    """The run directories one prune removed, and each it could not remove with why."""
+
+    removed: tuple[Path, ...]
+    failed: tuple[tuple[Path, str], ...]
+
+
+@dataclass(frozen=True)
 class ObservationStore:
     """The store's root: one sub-directory per audit run, a detect's holding its pass record."""
 
@@ -154,15 +170,50 @@ class ObservationStore:
 
     def records(self) -> tuple[PassRecord, ...]:
         """Every pass directory's record, oldest pass first; a directory without one (a confirm's) is skipped."""
-        if not self.root.is_dir():
-            return ()
         paths = [Path(entry.path) / _RECORD_NAME for entry in self._run_directories()]
         found = [_read_record(path) for path in paths if path.is_file()]
         return tuple(sorted(found, key=lambda record: record.started_at))
 
+    def prune(self, now: datetime) -> Pruned:
+        """Remove every run directory last modified more than RETENTION before *now*, each on its own.
+
+        A directory that cannot be removed is left and reported; a failure to list the root raises OSError.
+        """
+        cutoff = (now - RETENTION).timestamp()
+        removed: list[Path] = []
+        failed: list[tuple[Path, str]] = []
+        for entry in self._run_directories():
+            path = Path(entry.path)
+            try:
+                if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                    shutil.rmtree(path)
+                    removed.append(path)
+            except OSError as exc:
+                failed.append((path, f'{type(exc).__name__}: {exc}'))
+        return Pruned(tuple(removed), tuple(failed))
+
     def _run_directories(self) -> list[os.DirEntry[str]]:
+        """The root's real sub-directories; none when the root does not exist yet."""
+        if not self.root.is_dir():
+            return []
         with os.scandir(self.root) as entries:
             return [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
+
+
+@dataclass(frozen=True)
+class StoreMissing:
+    """Why a tree has no observation store."""
+
+    reason: str
+
+
+def store_of(tree: Path) -> ObservationStore | StoreMissing:
+    """The observation store in the data directory of *tree*'s main checkout, so it outlives a recycled lane tree."""
+    try:
+        checkout = main_checkout_of(tree)
+    except CheckoutRootError as exc:
+        return StoreMissing(f'no main checkout for {tree}: {exc}')
+    return ObservationStore(orchestrator_data_dir(checkout) / STORE_DIRNAME)
 
 
 def _read_record(path: Path) -> PassRecord:
