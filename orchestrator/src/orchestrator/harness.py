@@ -14327,7 +14327,7 @@ class Harness:
         logger.info(
             '_reconcile_landed_outbox: pruned_not_landed=%d marked_done=%d '
             'already_done_pruned=%d skipped=%d stale_conflict=%d '
-            'delivered_checks_withheld=%d errors=%d',
+            'pruned_stale_evidence=%d delivered_checks_withheld=%d errors=%d',
             report.get('pruned_not_landed', 0),
             report.get('marked_done', 0),
             report.get('already_done_pruned', 0),
@@ -14335,6 +14335,7 @@ class Harness:
             report.get('stale_conflict', 0),
             # .get(..., 0) like its siblings: a report dict from an older or
             # foreign reconciler must not abort startup over a telemetry field.
+            report.get('pruned_stale_evidence', 0),
             report.get('delivered_checks_withheld', 0),
             report.get('errors', 0),
         )
@@ -14362,10 +14363,10 @@ class Harness:
 
         Passes the shared ``self._provenance_conflict_sink`` through to
         :func:`reconcile_landed_task` (task 2677): a ``done_evidence_stale``
-        rejection of the inline done-write now reports ``'stale_conflict'``
-        rather than propagating, and ``reconcile_landed_task`` maps that
-        disposition to ``True`` too — a contested task must not dispatch
-        while under arbitration, same as an already-landed one.
+        rejection of the inline done-write no longer propagates. One the gate
+        proves stale disposes of the row as ``'pruned_stale_evidence'`` and
+        the reopened task dispatches (task 13178); only an unproven verdict
+        reports ``'stale_conflict'``, which gates like an already-landed task.
 
         ARMS the RC-2 delivered-capability guard (task 3057) from live
         config, exactly as :meth:`_reconcile_landed_outbox` does — the two
