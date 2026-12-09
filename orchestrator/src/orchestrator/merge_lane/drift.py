@@ -45,7 +45,7 @@ from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, Dr
 from orchestrator.merge_lane.liveness import drift_check_lane
 from orchestrator.merge_lane.types import LeaseActivity, LeaseRow
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
-from orchestrator.verify import VerifyResult
+from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
 from orchestrator.verify_plan import effective_merge_module_configs, merge_breadth_is_full
 from orchestrator.verify_runner import (
     DriftCheckResult,
@@ -71,7 +71,8 @@ _LegRun = Callable[[str, MergeVerifySpec], Awaitable[VerifyResult]]
 
 @dataclass(frozen=True)
 class DriftCheckPorts:
-    """What the drift check reads from the lane, each resolved when it is used."""
+    """What the drift check reads from the lane, each resolved when it is used, and how long
+    it waits (*sleep*) before it reports an overdue slot claim."""
 
     git_ops: Callable[[], GitOps]
     allocator: Callable[[OrchestratorConfig], HostAllocator]
@@ -80,6 +81,7 @@ class DriftCheckPorts:
     escalation_queue: Callable[[], Any]
     on_unavailable: RunnerUnavailableSink
     halted: Callable[[], bool]
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
 class _DriftLegRunner:
@@ -145,7 +147,7 @@ def _sample_for(
 
 def _host_line(host: dict) -> str:
     quarantined = ', quarantined' if host['quarantined'] else ''
-    return f"{host['name']} {host['slot_state']}{quarantined}"
+    return f"{host['name']} ({host['slot_state']}{quarantined})"
 
 
 def _hosts_line(allocator: HostAllocator) -> str:
@@ -451,14 +453,33 @@ class DriftCheck:
         """
         if self._ports.halted():
             raise _DriftLegHeld('the merge queue is halted')
-        if leg is DriftLeg.LOCAL:
-            lease = await run.allocator.acquire_local_when_free(lambda: None)
-        else:
-            lease = await self._claim_remote(run)
+        watcher = asyncio.create_task(self._report_when_overdue(run, leg))
+        try:
+            lease = await self._claimed(run, leg)
+        finally:
+            watcher.cancel()
         if self._ports.halted():
             await run.allocator.release(lease)
             raise _DriftLegHeld('the merge queue halted while the leg waited for its slot')
         return lease
+
+    async def _claimed(self, run: _SampleRun, leg: DriftLeg) -> HostLease:
+        if leg is DriftLeg.LOCAL:
+            return await run.allocator.acquire_local_when_free(lambda: None)
+        return await self._claim_remote(run)
+
+    async def _report_when_overdue(self, run: _SampleRun, leg: DriftLeg) -> None:
+        """WARN once if *leg*'s claim outlasts the longest command timeout a merge verify can be granted."""
+        window = merge_verify_command_budget_secs(run.config, run.module_configs)
+        await self._ports.sleep(window)
+        host = run.host(leg)
+        state = next((h for h in run.allocator.host_states() if h['name'] == host), None)
+        logger.warning(
+            'Drift check of commit %s: its %s leg has waited %.0fs, one merge verify\'s budget, '
+            'for a slot on %s; it still waits and holds no slot',
+            run.sample.merge_sha, leg, window,
+            host if state is None else _host_line(state),
+        )
 
     async def _claim_remote(self, run: _SampleRun) -> HostLease:
         host = run.sample.first_host
