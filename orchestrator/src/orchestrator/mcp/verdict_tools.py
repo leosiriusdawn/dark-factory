@@ -40,11 +40,12 @@ from shared.mcp_markup_middleware import (
     HostAttribution,
     MarkupGuardMiddleware,
     RepairPolicy,
+    ResiduePreservation,
 )
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 
-from orchestrator.artifacts import TaskArtifacts, _validate_verdict_role
-from orchestrator.mcp import markup_journal, markup_sink
+from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts, _validate_verdict_role
+from orchestrator.mcp import markup_journal, markup_outbox, markup_sink
 from orchestrator.review_issue_contract import (
     REQUIRED_ISSUE_FIELDS,
     REVIEW_ISSUE_OFF_CONTRACT_FACT,
@@ -353,6 +354,46 @@ def _markup_fact_journal(
     )
 
 
+def _markup_outbox(artifacts: TaskArtifacts) -> markup_outbox.MarkupOutbox:
+    """verdict-tools' outbox under the task root, filed under this server's spec."""
+    return markup_outbox.MarkupOutbox(
+        root=artifacts.artifact_path(MARKUP_OUTBOX), spec=MARKUP_SINK_SPEC,
+    )
+
+
+def _markup_outbox_sink(
+    artifacts: TaskArtifacts,
+    loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
+    """Build verdict-tools' emitter for a launch that cannot write the queue: it spools."""
+    return markup_outbox.outbox_escalation_sink(
+        _markup_outbox(artifacts),
+        worktree=artifacts.worktree,
+        subject_task_id=lambda: _markup_subject_task_id(artifacts),
+        loss_sink=loss_sink,
+    )
+
+
+def deliver_markup_outbox(
+    artifacts: TaskArtifacts,
+    *,
+    resolve_project_root: Callable[[Path], Path | None] = (
+        markup_sink.resolve_project_root
+    ),
+) -> markup_outbox.OutboxDelivery:
+    """File what a sandboxed verdict-tools spooled for *artifacts* into the queue.
+
+    Resolved through the same seams the direct sink files through, so a relayed
+    record is the record the direct path would have filed.
+    """
+    return markup_outbox.deliver_outbox(
+        _markup_outbox(artifacts),
+        worktree=artifacts.worktree,
+        resolve_root=resolve_project_root,
+        open_channel=markup_sink.open_escalation_channel,
+    )
+
+
 def create_server(
     artifacts: TaskArtifacts,
     role: str,
@@ -361,6 +402,7 @@ def create_server(
     resolve_project_root: Callable[[Path], Path | None] = (
         markup_sink.resolve_project_root
     ),
+    markup_outbox: bool = False,
 ) -> FastMCP:
     """Create the verdict-tools MCP server with EXACTLY ONE tool registered,
     selected by *role*.
@@ -368,6 +410,10 @@ def create_server(
     *resolve_project_root* maps the worktree to the checkout whose escalation
     queue and markup journal both channels file into; it runs lazily, on the
     first markup event, never at construction.
+
+    *markup_outbox* spools the guard's escalation records under the task root
+    instead of filing them, for a sandboxed launch that cannot write the queue
+    (task 3262). The fact journal stays direct either way.
     """
     mcp = FastMCP('verdict-tools')
 
@@ -480,12 +526,15 @@ def create_server(
         policy=RepairPolicy.FORWARD_REPAIR,
         exempt_tools=frozenset(),
         fact_sink=fact_journal,
-        escalation_sink=markup_sink.make_escalation_sink(
-            worktree=artifacts.worktree,
-            spec=MARKUP_SINK_SPEC,
-            subject_task_id=lambda: _markup_subject_task_id(artifacts),
-            loss_sink=fact_journal,
-            resolve_root=resolve_project_root,
+        escalation_sink=(
+            _markup_outbox_sink(artifacts, fact_journal) if markup_outbox
+            else markup_sink.make_escalation_sink(
+                worktree=artifacts.worktree,
+                spec=MARKUP_SINK_SPEC,
+                subject_task_id=lambda: _markup_subject_task_id(artifacts),
+                loss_sink=fact_journal,
+                resolve_root=resolve_project_root,
+            )
         ),
         host_attribution=lambda: HostAttribution(agent_role=role),
     ))
@@ -607,6 +656,17 @@ def _artifacts_from_args(
     startup with a clear message, instead of surfacing as an opaque
     ValueError on every subsequent tool call.
     """
+    return _launch_from_namespace(_cli_parser().parse_args(argv))
+
+
+def server_from_argv(argv: list[str] | None = None) -> FastMCP:
+    """The server a stdio launch with *argv* serves, over its artifacts."""
+    args = _cli_parser().parse_args(argv)
+    artifacts, role, session_id = _launch_from_namespace(args)
+    return create_server(artifacts, role, session_id, markup_outbox=args.markup_outbox)
+
+
+def _cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='Verdict-tools MCP server (stdio)')
     parser.add_argument(
         '--worktree', type=Path, required=True,
@@ -637,8 +697,19 @@ def _artifacts_from_args(
         '--session-id', type=str, default='',
         help='Optional session id recorded in the verdict envelope.',
     )
-    args = parser.parse_args(argv)
+    parser.add_argument(
+        '--markup-outbox', action='store_true',
+        help=(
+            "Spool the markup guard's escalation records under the task root "
+            'instead of filing them. The orchestrator passes it for sandboxed '
+            "invocations, whose server cannot write the main checkout's "
+            'escalation queue, and delivers the outbox afterwards.'
+        ),
+    )
+    return parser
 
+
+def _launch_from_namespace(args: argparse.Namespace) -> tuple[TaskArtifacts, str, str]:
     try:
         _validate_verdict_role(args.verdict_role)
     except ValueError as exc:
@@ -659,8 +730,7 @@ def _artifacts_from_args(
 
 def main() -> None:
     """Parse CLI args and run the stdio MCP server."""
-    artifacts, role, session_id = _artifacts_from_args()
-    server = create_server(artifacts, role, session_id)
+    server = server_from_argv()
     # show_banner=False suppresses FastMCP's decorative startup banner and its
     # synchronous PyPI update-check (check_for_newer_version -> httpx.get). That
     # check runs on the stdio startup path BEFORE the MCP initialize handshake;

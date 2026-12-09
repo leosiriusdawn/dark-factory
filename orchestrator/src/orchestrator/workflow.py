@@ -202,6 +202,9 @@ from orchestrator.main_health_fix_owner import (
     verify_failure_key,
 )
 from orchestrator.mcp.plan_tools import deliver_markup_outbox
+from orchestrator.mcp.verdict_tools import (
+    deliver_markup_outbox as deliver_verdict_markup_outbox,
+)
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
 from orchestrator.merge_halt_escalation import (
     MergeHaltEscalationText,
@@ -492,6 +495,7 @@ def _inject_plan_tools_mcp(
 
 def _inject_verdict_tools_mcp(
     mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
+    markup_outbox: bool,
 ) -> dict:
     """Inject the verdict-tools stdio MCP server entry into *mcp_config*.
 
@@ -524,12 +528,17 @@ def _inject_verdict_tools_mcp(
     spawn site — see that function's docstring (task 2482 design_decisions
     #4) for why this is an intentional v1 scope boundary rather than an
     oversight.
+
+    *markup_outbox* is required, as it is for ``_inject_plan_tools_mcp``: it
+    launches the server with ``--markup-outbox``, which a sandboxed reviewer
+    or judge needs (task 3262).
     """
     if not mcp_config:
         mcp_config = {'mcpServers': {}}
     mcp_config.setdefault('mcpServers', {})[VERDICT_TOOLS_MCP_SERVER] = verdict_tools_mcp_server(
         _ORCH_PROJECT_DIR, cwd, role.name, python_executable=sys.executable,
         meta_root=_meta_root_for_worktree(cwd), task_root=task_root,
+        markup_outbox=markup_outbox,
     )
     return mcp_config
 
@@ -567,9 +576,10 @@ def compose_invocation_mcp_config(
     truthy ``--mcp-config``, so a strict role whose families composed no
     servers gets the zero-server config, not the worktree's ambient one.
 
-    A *sandboxed* invocation's plan-tools cannot write the main checkout's
-    escalation queue, so it spools its markup escalation records to the
-    task-root outbox, which ``TaskWorkflow._invoke`` delivers (task 7927).
+    A *sandboxed* invocation's plan-tools and verdict-tools cannot write the
+    main checkout's escalation queue, so each spools its markup escalation
+    records to the task-root outbox, which ``TaskWorkflow._invoke`` delivers
+    (tasks 7927, 3262).
     """
     mcp_config = None
     if 'orchestrator' in role.mcp_families and mcp is not None:
@@ -579,7 +589,9 @@ def compose_invocation_mcp_config(
             mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
         )
     if 'verdict_tools' in role.mcp_families and cwd:
-        mcp_config = _inject_verdict_tools_mcp(mcp_config, cwd, role, task_root=task_root)
+        mcp_config = _inject_verdict_tools_mcp(
+            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
+        )
     if strict_mcp_config and not mcp_config:
         mcp_config = no_mcp_servers_config()
     return mcp_config
@@ -16192,19 +16204,29 @@ class TaskWorkflow:
             raise
         finally:
             sidecar.close(cancelled=cancelled)
-            # A sandboxed plan-tools spools the markup escalation records it
-            # cannot file (task 7927). Delivered after EVERY invocation, so a
-            # leftover from an earlier failed delivery goes out too, and
-            # synchronously, so a shutdown cancellation cannot skip it. That
-            # blocks the loop only while entries wait: one git rev-parse and
-            # the queue's fsync'd writes
+            # A sandboxed plan-tools or verdict-tools spools the markup
+            # escalation records it cannot file (tasks 7927, 3262). Delivered
+            # after EVERY invocation, so a leftover from an earlier failed
+            # delivery goes out too, and synchronously, so a shutdown
+            # cancellation cannot skip it. That blocks the loop only while
+            # entries wait: one git rev-parse and the queue's fsync'd writes
             # (orchestrator/src/orchestrator/mcp/markup_sink.py::queue_delivery).
+            # Each server's outbox has its own guard, so one failed delivery
+            # cannot skip the other.
             if self.artifacts is not None:
                 try:
                     deliver_markup_outbox(self.artifacts)
                 except Exception:
                     logger.warning(
                         'Task %s: delivering the plan-tools markup outbox failed; '
+                        'its entries stay for the next invocation',
+                        self.task_id, exc_info=True,
+                    )
+                try:
+                    deliver_verdict_markup_outbox(self.artifacts)
+                except Exception:
+                    logger.warning(
+                        'Task %s: delivering the verdict-tools markup outbox failed; '
                         'its entries stay for the next invocation',
                         self.task_id, exc_info=True,
                     )
