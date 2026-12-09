@@ -681,29 +681,6 @@ def _item_commit(item: SpeculativeItem) -> str | None:
     return item.merge_result.merge_commit if isinstance(item, RealMergeItem) else None
 
 
-async def _resolve_commit_tree(git_ops: GitOps, commit: str) -> str | None:
-    """Return the tree SHA for *commit* (``git rev-parse <commit>^{tree}``).
-
-    Returns the tree SHA string on success, or None on any git error.
-    Callers that use this to gate a skip-verify decision must treat None as
-    fail-closed (i.e., verify rather than skip).
-    """
-    if not commit:
-        return None
-    rc, out, err = await _run(
-        ['git', 'rev-parse', f'{commit}^{{tree}}'],
-        cwd=git_ops.project_root,
-    )
-    if rc != 0:
-        logger.warning(
-            '_resolve_commit_tree: git rev-parse %s^{tree} failed '
-            '(rc=%d, stderr=%s); failing closed',
-            commit[:8], rc, err.strip(),
-        )
-        return None
-    return out.strip() or None
-
-
 ABANDONED_REASON_PREFIX = 'Post-merge verify timed out'
 """Prefix of the ``MergeOutcome.reason`` string emitted by the merge-queue
 loop-breaker.  Downstream classifiers (task steward, dashboard) use this to
