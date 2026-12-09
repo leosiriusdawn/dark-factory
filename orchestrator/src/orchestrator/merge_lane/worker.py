@@ -2395,7 +2395,10 @@ async def reconcile_landed_row(
       refusal is permanent: the evidence commit is fixed and ``reopen_at``
       only moves forward. So once *provenance_conflict_sink* has durably
       filed its born-at-L2 ``provenance_conflict``, the row is consumed and
-      the write is never retried; the reopened task dispatches.
+      the write is never retried, so :func:`reconcile_landed_task` no
+      longer withholds the task. The harness's already-landed dispatch gate
+      still holds a non-deterministic task under its own arbitration hold
+      while that L2 is pending.
     * ``'stale_conflict'`` (task 2677) — the same refusal when it proves
       nothing (the gate failed closed on an unresolvable evidence date), or
       when no escalation queue is bound yet so the L2 is not durable. The
@@ -2566,10 +2569,11 @@ def _settle_stale_rejection(
         return 'pruned_stale_evidence'
     logger.warning(
         'reconcile_landed_row: task %s done_evidence_stale — evidence %s '
-        '(%s) predates reopen_at %s; filed provenance_conflict escalation '
-        'instead of marking done',
+        '(%s), reopen_at %s; staleness unproven or the provenance_conflict '
+        'is not durable (escalation %s), so the landed row is retained and '
+        'the write retried once that escalation resolves or a queue binds',
         row.task_id, exc.evidence_commit, exc.evidence_committed_at,
-        exc.reopen_at,
+        exc.reopen_at, escalation_id,
     )
     return 'stale_conflict'
 

@@ -14363,10 +14363,13 @@ class Harness:
 
         Passes the shared ``self._provenance_conflict_sink`` through to
         :func:`reconcile_landed_task` (task 2677): a ``done_evidence_stale``
-        rejection of the inline done-write no longer propagates. One the gate
-        proves stale disposes of the row as ``'pruned_stale_evidence'`` and
-        the reopened task dispatches (task 13178); only an unproven verdict
-        reports ``'stale_conflict'``, which gates like an already-landed task.
+        rejection of the inline done-write no longer propagates. A rejection
+        the gate proves stale disposes of the row as
+        ``'pruned_stale_evidence'``, so this gate no longer withholds the
+        task (task 13178). :meth:`_already_landed_dispatch_gate` still holds
+        a non-deterministic task under its own arbitration hold while that
+        L2 is pending. Only an unproven verdict reports ``'stale_conflict'``,
+        which gates like an already-landed task.
 
         ARMS the RC-2 delivered-capability guard (task 3057) from live
         config, exactly as :meth:`_reconcile_landed_outbox` does — the two
