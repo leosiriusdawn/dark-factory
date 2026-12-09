@@ -215,8 +215,8 @@ _RESOLUTION_FILES: dict[str, bytes] = {
         from .. import config
         from . import thing
         from . import sibling as sib_module
-        from ..config import Cfg
-        from .sibling import S
+        from .. config import Cfg
+        from . sibling import S
         '''
     ),
     'pkg/src/nsp/inner.py': b'K = 1\n',

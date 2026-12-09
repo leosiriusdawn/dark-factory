@@ -28,8 +28,8 @@ _CORPUS = dedent_source(
     import os.path as osp
     import pkg.sub.leaf
     from . import sibling
-    from ..parent import Base as ParentBase, helper
-    from .stars import *
+    from .. parent import Base as ParentBase, helper
+    from . stars import *
     from typing import TYPE_CHECKING
     import typing
 

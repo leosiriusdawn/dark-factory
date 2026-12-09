@@ -529,7 +529,7 @@ _WIRE_CORPUS = '''\
 """Corpus."""
 import os.path as osp
 from . import sibling
-from .pkg import *
+from . pkg import *
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
