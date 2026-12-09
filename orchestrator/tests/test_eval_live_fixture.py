@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator.config import load_config
+from orchestrator.evals.architect_eval import architect_invocation
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import (
     build_live_fixture,
@@ -74,6 +75,14 @@ def live_plan() -> dict:
             {'id': 'step-2', 'description': 'GREEN', 'status': 'pending'},
         ],
     }
+
+
+PRODUCTION_ARCHITECT_TURNS = 180
+
+
+def _architect_turns_for(shape: ShadowShape) -> dict:
+    """The turn ceiling a shape's builder call must carry: only the architect shape takes one."""
+    return {'max_architect_turns': PRODUCTION_ARCHITECT_TURNS} if shape is ShadowShape.ARCHITECT else {}
 
 
 class TestBuildLiveFixtureKeySurface:
@@ -223,11 +232,14 @@ class TestBuildLiveFixtureRefuses:
         # legs that were not configured as intended, with nothing in the
         # record to show it.
         with pytest.raises(ValueError, match=str(shape.value)):
-            self._build(tmp_path, shape=shape, plan=live_plan())
+            self._build(
+                tmp_path, shape=shape, plan=live_plan(), **_architect_turns_for(shape),
+            )
 
     @pytest.mark.parametrize('shape', [ShadowShape.ARCHITECT, ShadowShape.END_TO_END])
     def test_plan_forbidden_shape_with_no_plan_is_accepted(self, tmp_path, shape):
-        assert self._build(tmp_path, shape=shape, plan=None)['plan'] is None
+        fixture = self._build(tmp_path, shape=shape, plan=None, **_architect_turns_for(shape))
+        assert fixture['plan'] is None
 
     @pytest.mark.parametrize(
         'shape', ['Implementer', 'consequence', '', 'plan', 'end_to_end']
@@ -560,6 +572,83 @@ class TestLiveFixtureRoundTrip:
         # worktree, so the plan reaching it intact is the whole point.
         loaded = self._round_trip(tmp_path)
         assert loaded.get('plan') == live_plan()
+
+
+class TestArchitectTurnCeiling:
+    """A live architect cell runs at PRODUCTION's architect turn ceiling.
+
+    ``architect_eval.py::architect_invocation`` falls back to 50 turns when the
+    fixture carries no ``max_architect_turns``, while production's architect
+    runs at ``max_turns.architect``. A leg-1 cell is paired against production,
+    so the fallback would manufacture truncated or plan-less outcomes.
+    """
+
+    def _build(self, tmp_path, *, shape=ShadowShape.ARCHITECT, **overrides):
+        kwargs = {
+            'base_sha': BASE_SHA,
+            'project_root': tmp_path,
+            'plan': live_plan() if shape.requires_plan else None,
+            'verify_commands': default_verify_commands('df'),
+            'shape': shape,
+            'cell_id': '01JCELL',
+        }
+        kwargs.update(overrides)
+        return build_live_fixture(live_task(), **kwargs)
+
+    def test_the_architect_shape_emits_the_callers_turn_ceiling(self, tmp_path):
+        fixture = self._build(tmp_path, max_architect_turns=PRODUCTION_ARCHITECT_TURNS)
+        assert fixture['max_architect_turns'] == PRODUCTION_ARCHITECT_TURNS
+
+    def test_the_architect_shape_emits_exactly_the_eight_keys_and_the_ceiling(self, tmp_path):
+        fixture = self._build(tmp_path, max_architect_turns=PRODUCTION_ARCHITECT_TURNS)
+        assert set(fixture) == {
+            'id',
+            'name',
+            'project_root',
+            'pre_task_commit',
+            'task_definition',
+            'verify_commands',
+            'modules',
+            'plan',
+            'max_architect_turns',
+        }
+
+    def test_the_architect_shape_without_a_ceiling_is_refused(self, tmp_path):
+        with pytest.raises(ValueError, match='50'):
+            self._build(tmp_path, max_architect_turns=None)
+
+    @pytest.mark.parametrize(
+        'turns', [0, -1, 1.5, '180', True], ids=['zero', 'negative', 'float', 'str', 'bool'],
+    )
+    def test_a_non_positive_or_non_int_ceiling_is_refused(self, tmp_path, turns):
+        with pytest.raises(ValueError, match='max_architect_turns'):
+            self._build(tmp_path, max_architect_turns=turns)
+
+    @pytest.mark.parametrize(
+        'shape',
+        [ShadowShape.IMPLEMENTER, ShadowShape.ARCHITECT_CONSEQUENCE, ShadowShape.END_TO_END],
+    )
+    def test_a_shape_whose_runner_never_reads_the_ceiling_refuses_one(self, tmp_path, shape):
+        with pytest.raises(ValueError, match='max_architect_turns'):
+            self._build(tmp_path, shape=shape, max_architect_turns=PRODUCTION_ARCHITECT_TURNS)
+
+    def test_the_ceiling_reaches_the_architect_invocation(self, tmp_path):
+        checkout = tmp_path / 'checkout'
+        checkout.mkdir()
+        fixture = self._build(
+            tmp_path, project_root=checkout, max_architect_turns=PRODUCTION_ARCHITECT_TURNS,
+        )
+        fixture_path = tmp_path / 'shadow.json'
+        fixture_path.write_text(json.dumps(fixture))
+
+        invocation = architect_invocation(
+            load_task(fixture_path),
+            EvalConfig('architect-probe', 'claude', 'opus', 'xhigh'),
+            'PROMPT',
+            checkout,
+        )
+
+        assert invocation['max_turns'] == PRODUCTION_ARCHITECT_TURNS
 
 
 class TestLiveVerifyCommands:
