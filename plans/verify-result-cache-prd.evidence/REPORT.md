@@ -51,6 +51,7 @@ this order:
 | the main checkout | `<main-checkout>` | the production checkout of the repository |
 | any other home path | `~` | for example `~/.gitconfig`, `~/.local/bin/uv` |
 | a lint-suppression comment on a line of a script (the `noqa` kind) | removed, keeping any note that followed it | the repository's suppression ratchet counts every such comment in a tracked file; these scripts are a record and are not linted |
+| the file name `check.out` in `recursive-closure/` | `check.out.txt` | the repository's list of file extensions does not know `.out`; the content is unchanged |
 
 One consequence to know: after the replacement, `tracing-pilot/digest.py` holds `CHECKOUT_ANCESTORS = {'/', '/home', '~', '~/.cache', '<scratch>'}`,
 which is no longer the set of folders the script compared against. The search for what remains is in section 6.

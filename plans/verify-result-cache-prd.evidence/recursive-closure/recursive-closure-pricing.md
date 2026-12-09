@@ -295,7 +295,7 @@ over (`306f607`), not the recording tree (`77417b`).
 
 `check.py` recomputes the headline figures straight from the saved matrices (`inv/*.npz`, `fallback/flags.npz`), with the weights
 read from `fn/results.json` rather than `fn/tables.py`, and compares them with `pooled.json`; every row matches to 1e-9
-(`check.out`): base 87.74 / 78.68; WIDE 84.50 / 71.69; R-s1 79.77 / 66.97; R-s1 planning 70.26 to 75.65 (orch 50.47 to 61.16);
+(`check.out.txt`): base 87.74 / 78.68; WIDE 84.50 / 71.69; R-s1 79.77 / 66.97; R-s1 planning 70.26 to 75.65 (orch 50.47 to 61.16);
 R-s1-runs 83.36, planning 73.42 to 78.70; R-noann-runs 83.90, planning 73.98 to 79.13. The build cost figures come from
 `buildcost.json` and `buildcost_noadd.json`.
 
@@ -306,6 +306,6 @@ All under `<scratch>/closure2/`:
   `price.py <module>` (all designs for one module → `results/<module>.json`, `inv/<module>.npz`), `pool.py` (→ `pooled.json`),
   `extras.py` (base with import-time sites; static counts → `extras.json`), `buildcost.py` / `buildcost_noadd.py`
   (→ `buildcost.json`, `buildcost_noadd.json`), `trace.py` (prints the path by which a test reaches a definition), `check.py`
-  (→ `check.out`), `logs_*.log`, `run_price.out`, `pass1/` (superseded first run).
+  (→ `check.out.txt`), `logs_*.log`, `run_price.out`, `pass1/` (superseded first run).
 - Re-run: `cd` there, then `GIT_OPTIONAL_LOCKS=0 PYTHONDONTWRITEBYTECODE=1 nice -n 19 <main-checkout>/.venv/bin/python -B
   price.py <module>` for each of the nine modules, then `pool.py`, `extras.py`, `check.py`; `buildcost.py`, `buildcost_noadd.py`.
