@@ -243,11 +243,11 @@ def _site_reason(node: ast.AST) -> FallbackReason | None:
     if not isinstance(node, ast.Call):
         return None
     func = node.func
+    if isinstance(func, ast.Name) and (lookup := _NAMED_LOOKUPS.get(func.id)) is not None:
+        return None if _literal_argument(node, 1) else lookup
+    if isinstance(func, ast.Name) and (namespace := _NAMESPACE_CALLS.get(func.id)) is not None:
+        return namespace
     called = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else None
-    if isinstance(func, ast.Name) and called in _NAMED_LOOKUPS:
-        return None if _literal_argument(node, 1) else _NAMED_LOOKUPS[called]
-    if isinstance(func, ast.Name) and called in _NAMESPACE_CALLS:
-        return _NAMESPACE_CALLS[called]
     if called in _IMPORT_CALLS:
         return None if _literal_argument(node, 0) else FallbackReason.COMPUTED_IMPORT
     return None
