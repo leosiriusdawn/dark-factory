@@ -392,6 +392,46 @@ class TestFakeClockSleeps:
             await asyncio.gather(forever, return_exceptions=True)
 
 
+
+class TestFakeClockDeadline:
+    """``deadline`` on the fake every merge-lane test injects.
+
+    The fake's own semantics are the subject: a deadline it hands out is
+    never scheduled, so it cannot race whatever real work runs under it,
+    and ``expire_deadline`` lands it at the point a test chooses.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_fake_deadline_is_never_scheduled_and_records_the_request(self) -> None:
+        clock = FakeClock()
+        async with clock.deadline(0.01) as entered:
+            await asyncio.sleep(0)
+            assert entered.when() is None
+        assert clock.deadlines == [0.01]
+
+    @pytest.mark.asyncio
+    async def test_expire_deadline_lands_the_entered_deadline_as_timeout_error(self) -> None:
+        clock = FakeClock()
+        with pytest.raises(TimeoutError):
+            async with clock.deadline(3600.0):
+                clock.expire_deadline()
+                await asyncio.get_running_loop().create_future()
+
+    @pytest.mark.asyncio
+    async def test_expire_deadline_lands_the_most_recent_deadline(self) -> None:
+        clock = FakeClock()
+        clock.deadline(10.0)
+        with pytest.raises(TimeoutError):
+            async with clock.deadline(20.0):
+                clock.expire_deadline()
+                await asyncio.get_running_loop().create_future()
+        assert clock.deadlines == [10.0, 20.0]
+
+    @pytest.mark.asyncio
+    async def test_expire_deadline_without_a_requested_deadline_is_loud(self) -> None:
+        with pytest.raises(RuntimeError):
+            FakeClock().expire_deadline()
+
 class TestRealPacedVerifyClock:
     """``real_paced_verify_clock``: a healthy-verify clock whose sleeps and
     polls take their full requested period, so a started lane's sleeping loops
