@@ -1275,9 +1275,16 @@ class TestGateReverifyDoesNotParkTheLoop:
             first_rebased_sha = await rev_parse(verifier.worktree_of(GATED_HEAD), 'HEAD')
             await lane.enqueue(GATE_WAITER)
             await lane.settle(
-                lambda: _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER],
-                expected=f'{GATE_WAITER} dispatched to the free laptop',
-                why="the verifier loop is blocked on the head's dispatched rebased-commit verify.",
+                lambda: (
+                    _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER]
+                    and lane.remote.run_merge_verify.await_count >= 1
+                ),
+                expected=f'{GATE_WAITER} verifying on the laptop',
+                why=(
+                    "the lane holds the laptop lease before the waiter's verify starts; the "
+                    "gate must tear down a running verify for the waiter's re-dispatch to be "
+                    "the laptop's second verify."
+                ),
             )
             assert lane.remote.run_merge_verify.await_count == 1, (
                 f"the gate must find {GATE_WAITER}'s first laptop verify running; if it "
