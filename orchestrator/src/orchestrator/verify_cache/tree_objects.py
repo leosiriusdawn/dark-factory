@@ -188,6 +188,36 @@ async def _tree_listing(repo: Path, tree_oid: str) -> tuple[_ListedEntry, ...]:
     return tuple(entries)
 
 
+@dataclass(frozen=True)
+class SyncTreeReader:
+    """The module's reads for a synchronous caller off any event loop (the lane's report process)."""
+
+    repo: Path
+
+    def keyed_ids(self, tree: str, paths: Iterable[str]) -> dict[str, str | None]:
+        _refuse_on_loop_thread('keyed_ids')
+        return asyncio.run(keyed_ids(self.repo, tree, paths))
+
+    def directory_entries(self, tree: str, paths: Iterable[str]) -> dict[str, tuple[DirectoryEntry, ...] | None]:
+        _refuse_on_loop_thread('directory_entries')
+        return asyncio.run(directory_entries(self.repo, tree, paths))
+
+    def gitlinks(self, tree: str, paths: Iterable[str]) -> dict[str, Gitlink | None]:
+        _refuse_on_loop_thread('gitlinks')
+        return asyncio.run(gitlinks(self.repo, tree, paths))
+
+
+def _refuse_on_loop_thread(read: str) -> None:
+    """INV-8: a blocking read never runs on an event-loop thread; checked before any coroutine exists."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    raise TreeReadError(
+        f'INV-8: SyncTreeReader.{read} called on an event-loop thread: await tree_objects.{read} there instead',
+    )
+
+
 async def _objects(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, tuple[str, str] | None]:
     """{path: (object id, object type)} for each of *paths* in *tree*, None where absent."""
     wanted = list(dict.fromkeys(paths))
