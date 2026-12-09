@@ -57,22 +57,40 @@ from pathlib import Path
 from orchestrator.verify import LaunchRefused, _run_cmd
 
 cwd = Path(sys.argv[1])
-spawn_kwargs = json.loads(sys.argv[2])
+run_kwargs = json.loads(sys.argv[2])
+cmd = sys.argv[3]
+fds_run_out = sys.argv[4]
+soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
 
 
 def open_fds():
     return sorted(os.listdir('/proc/self/fd'))
 
 
-async def main():
-    await _run_cmd('true', cwd, timeout=30, **spawn_kwargs)
-    fds_before = open_fds()
+def cap_at_the_lowest_free_fd():
     lowest_free_fd = os.open(os.devnull, os.O_RDONLY)
     os.close(lowest_free_fd)
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (lowest_free_fd, hard))
+
+
+def capping_once_spawned(spawn):
+    async def spawn_then_cap(*args, **kwargs):
+        proc = await spawn(*args, **kwargs)
+        cap_at_the_lowest_free_fd()
+        return proc
+    return spawn_then_cap
+
+
+async def main():
+    await _run_cmd('true', cwd, timeout=30, **run_kwargs)
+    fds_before = open_fds()
+    if fds_run_out == 'at_launch':
+        cap_at_the_lowest_free_fd()
+    else:
+        asyncio.create_subprocess_shell = capping_once_spawned(asyncio.create_subprocess_shell)
+        asyncio.create_subprocess_exec = capping_once_spawned(asyncio.create_subprocess_exec)
     try:
-        outcome = await _run_cmd('true', cwd, timeout=30, **spawn_kwargs)
+        outcome = await _run_cmd(cmd, cwd, timeout=30, **run_kwargs)
     finally:
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
     rc, output, timed_out = outcome
@@ -87,23 +105,54 @@ asyncio.run(main())
 """
 
 
-def _spawn_at_the_fd_limit(cwd: Path, spawn_kwargs: dict[str, object]) -> dict:
+def _run_when_fds_run_out(
+    cwd: Path, run_kwargs: dict[str, object], cmd: str, *, fds_run_out: str,
+) -> dict:
+    """Run *cmd* through _run_cmd in a child interpreter whose open-file limit is
+    capped at its lowest free fd ``at_launch`` or ``once_spawned``."""
     child = run_on_own_time(
-        [sys.executable, '-c', _CHILD, str(cwd), json.dumps(spawn_kwargs)],
+        [sys.executable, '-c', _CHILD, str(cwd), json.dumps(run_kwargs), cmd, fds_run_out],
         budget=_CHILD_OWN_TIME_BUDGET_SECS,
     )
     assert child.returncode == 0, child.stderr
     return json.loads(child.stdout)
 
 
-class TestSpawnRefusedForWantOfFds:
+@pytest.fixture(params=[pytest.param(False, id='unstreamed'), pytest.param(True, id='streamed')])
+def run_kwargs(
+    request: pytest.FixtureRequest, tmp_path: Path, spawn_kwargs: dict[str, object],
+) -> dict[str, object]:
+    """spawn_kwargs, streaming to a log as every production leg does, or not."""
+    return {**spawn_kwargs, 'log_path': str(tmp_path / 'leg.log')} if request.param else spawn_kwargs
 
-    def test_is_a_launch_refusal_that_leaves_no_fd_open(self, tmp_path, spawn_kwargs):
-        report = _spawn_at_the_fd_limit(tmp_path, spawn_kwargs)
+
+class TestLaunchRefusedForWantOfFds:
+
+    def test_is_a_launch_refusal_that_never_starts_the_command_and_leaves_no_fd_open(
+        self, tmp_path, run_kwargs,
+    ):
+        report = _run_when_fds_run_out(tmp_path, run_kwargs, 'touch ran', fds_run_out='at_launch')
 
         assert report['launch_refused'] is True, report
         assert (report['rc'], report['timed_out']) == (1, False), report
         assert 'Too many open files' in report['output'], report
+        assert not (tmp_path / 'ran').exists()
+        assert report['fds_after'] == report['fds_before']
+
+
+class TestFdsRunningOutOnceSpawned:
+
+    def test_do_not_fail_a_streamed_leg(self, tmp_path, spawn_kwargs):
+        log = tmp_path / 'leg.log'
+
+        report = _run_when_fds_run_out(
+            tmp_path, {**spawn_kwargs, 'log_path': str(log)}, 'echo out', fds_run_out='once_spawned',
+        )
+
+        assert (report['launch_refused'], report['rc'], report['output'], report['timed_out']) == (
+            False, 0, 'out\n', False,
+        ), report
+        assert log.read_text() == 'out\n'
         assert report['fds_after'] == report['fds_before']
 
 
@@ -152,10 +201,12 @@ def burst_legs(spawn_kwargs: dict[str, object]) -> list[tuple[str, float, tuple[
     return _BURST_LEGS if spawn_kwargs['use_cgroup_scope'] else [*_BURST_LEGS, _TIMEOUT_LEG]
 
 
+@pytest.mark.timing(
+    reason="the sleep-30 leg drives _run_cmd's timeout teardown; the burst's fd table is checked after it",
+)
 class TestBurstLeavesNoFdOpen:
 
     @pytest.mark.asyncio
-    @pytest.mark.timeout(30)
     async def test_concurrent_streamed_legs_return_the_fd_table_to_baseline(
         self, tmp_path, spawn_kwargs, burst_legs,
     ):

@@ -7178,10 +7178,10 @@ async def _discover_relocated_scopes(
 
 class LaunchRefused(NamedTuple):
     """The triple ``_run_cmd`` returns when the command never started: its
-    systemd-run scope launcher exited without exec'ing it, or the spawn raised
-    an infra-class OSError (``_INFRA_ERRNOS``, e.g. EMFILE) before any process
-    existed. *output* is the launcher's own or the spawn error's, so
-    ``classify_leg`` makes the leg ENV_TRANSIENT."""
+    systemd-run scope launcher exited without exec'ing it, or opening its stream
+    log or its spawn raised an infra-class OSError (``_INFRA_ERRNOS``, e.g.
+    EMFILE) before any process existed. *output* is the launcher's own or the
+    launch error's, so ``classify_leg`` makes the leg ENV_TRANSIENT."""
 
     rc: int
     output: str
@@ -7201,7 +7201,7 @@ def _failed_outcome(cmd: str, exc: Exception, *, spawned: bool) -> tuple[int, st
     if spawned or not _is_infra_oserror(exc):
         return 1, output, False
     logger.warning(
-        'verify command %r never started: its spawn raised %s (open-file limit %s)',
+        'verify command %r never started: its launch raised %s (open-file limit %s)',
         cmd, exc, current_open_file_limit(),
     )
     return LaunchRefused(1, output)
@@ -7244,8 +7244,8 @@ async def _run_cmd(
 
     The triple is a ``LaunchRefused`` when the command never started: its
     scope launcher exited without exec'ing it (``scope_launch_handshake.py``),
-    or the spawn raised an infra-class OSError (``_INFRA_ERRNOS``) before any
-    process existed.
+    or opening its stream log or its spawn raised an infra-class OSError
+    (``_INFRA_ERRNOS``) before any process existed.
 
     A scoped command with a *capture* records its C4 resources
     (``orchestrator/src/orchestrator/verify_command_resources.py``).
@@ -7274,12 +7274,13 @@ async def _run_cmd(
     project slice, and None omits it. Each *memory_properties* entry is added as
     ``-p <entry>``; the default ``()`` adds none.
 
-    When *log_path* is provided, subprocess output is streamed (read in 4 KiB
-    chunks and flushed) to that file as it arrives, so a timeout-killed child
-    leaves the partial buffer on disk instead of producing a 0-byte file.  The
-    accumulated buffer is also returned via the second tuple slot, identical
-    to the legacy ``proc.communicate()`` contract.  When *log_path* is None
-    no file is created.
+    When *log_path* is provided, it is opened before the spawn and subprocess
+    output is streamed (read in 4 KiB chunks and flushed) to that file as it
+    arrives, so a timeout-killed child leaves the partial buffer on disk
+    instead of producing a 0-byte file.  The accumulated buffer is also
+    returned via the second tuple slot, identical to the legacy
+    ``proc.communicate()`` contract.  When *log_path* is None no file is
+    created.
 
     When *clock_stop* is provided AND *log_path* is not None, the streamed
     path uses a marker-aware state machine instead of the single
@@ -7363,60 +7364,62 @@ async def _run_cmd(
     launched_at = clock()
     wall_deadline = launched_at + timeout
     try:
-        if scope_unit is not None:
-            # Launch inside a transient --user scope (its own cgroup) so a
-            # timeout/cancel can reap the WHOLE subtree by cgroup.  --scope runs
-            # bash as a direct child of systemd-run, inheriting our cwd/env and
-            # forwarding stdio to our pipe; --collect auto-removes the scope when
-            # it exits (no unit leak on the normal-completion path).
-            handshake = ScopeLaunchHandshake()
-            if capture is not None:
-                capture.launched(scope_unit)
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *_scope_launch_argv(scope_unit, slice_name, cpu_weight, memory_properties),
-                    '/bin/bash', '-c',
-                    handshake.payload(cmd if capture is None else capture.wrap(cmd)),
+        # The log opens before the spawn, so a refused open finds no process: a
+        # launch refusal.  Leaving the ``with`` closes it even when
+        # wait_for/CancelledError unwinds the try, and before the except arms
+        # run, so a failing close (a write that hit ENOSPC) is the leg's failure.
+        with contextlib.ExitStack() as log_closer:
+            log_fh = None if log_path is None else log_closer.enter_context(open(log_path, 'wb'))
+            if scope_unit is not None:
+                # Launch inside a transient --user scope (its own cgroup) so a
+                # timeout/cancel can reap the WHOLE subtree by cgroup.  --scope runs
+                # bash as a direct child of systemd-run, inheriting our cwd/env and
+                # forwarding stdio to our pipe; --collect auto-removes the scope when
+                # it exits (no unit leak on the normal-completion path).
+                handshake = ScopeLaunchHandshake()
+                if capture is not None:
+                    capture.launched(scope_unit)
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        *_scope_launch_argv(scope_unit, slice_name, cpu_weight, memory_properties),
+                        '/bin/bash', '-c',
+                        handshake.payload(cmd if capture is None else capture.wrap(cmd)),
+                        cwd=str(cwd),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        env=subprocess_env,
+                        start_new_session=True,
+                        pass_fds=handshake.pass_fds,
+                    )
+                finally:
+                    handshake.release_writer()
+                if capture is not None:
+                    watcher = asyncio.create_task(
+                        watch_relocations(proc, launched_in=scope_unit, capture=capture)
+                    )
+            else:
+                proc = await asyncio.create_subprocess_shell(
+                    cmd,
                     cwd=str(cwd),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
+                    executable='/bin/bash',
                     env=subprocess_env,
                     start_new_session=True,
-                    pass_fds=handshake.pass_fds,
                 )
-            finally:
-                handshake.release_writer()
-            if capture is not None:
-                watcher = asyncio.create_task(
-                    watch_relocations(proc, launched_in=scope_unit, capture=capture)
+            # Capture pgid at spawn; start_new_session guarantees pgid == pid.
+            pgid = proc.pid
+
+            if log_fh is None:
+                stdout, _ = await asyncio.wait_for(
+                    proc.communicate(), timeout=wall_deadline - clock(),
                 )
-        else:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                cwd=str(cwd),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                executable='/bin/bash',
-                env=subprocess_env,
-                start_new_session=True,
-            )
-        # Capture pgid at spawn; start_new_session guarantees pgid == pid.
-        pgid = proc.pid
+                rc = proc.returncode if proc.returncode is not None else 1
+                return _exited_outcome(rc, stdout.decode(errors='replace'), handshake)
 
-        if log_path is None:
-            stdout, _ = await asyncio.wait_for(
-                proc.communicate(), timeout=wall_deadline - clock(),
-            )
-            rc = proc.returncode if proc.returncode is not None else 1
-            return _exited_outcome(rc, stdout.decode(errors='replace'), handshake)
-
-        # Streamed path: chunked read + per-chunk flush so the kill on timeout
-        # cannot strand the partial output in kernel buffers.  The ``with``
-        # block guarantees the FD closes even when wait_for/CancelledError
-        # unwinds through the outer try; the close happens before the except
-        # handler runs, which is exactly what we want.
-        buf = bytearray()
-        with open(log_path, 'wb') as log_fh:
+            # Streamed path: chunked read + per-chunk flush so the kill on timeout
+            # cannot strand the partial output in kernel buffers.
+            buf = bytearray()
             assert proc.stdout is not None
             if clock_stop is None:
                 # ── Legacy streamed path (unchanged) ────────────────────────
