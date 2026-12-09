@@ -325,7 +325,6 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
     )
 
     from orchestrator.branch_stack import RestackBlocked, RestackConflict
-    from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.git_ops import (
         BranchResetError,
         CitationPatternInvalid,
@@ -352,6 +351,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         WorktreeMissing,
     )
     from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere
+    from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.recut_ruling import RecutRulingUnreadable, RecutRulingViolation
     from orchestrator.verify import VerifyInfraError
 
