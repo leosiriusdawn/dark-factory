@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _fake_task_server import FakeTaskServer
 from shared.finding_key import finding_key
 
 from orchestrator.verify_cache.defect_filing import (
@@ -12,12 +15,19 @@ from orchestrator.verify_cache.defect_filing import (
     CodeSite,
     DefectRow,
     DefectTable,
+    Filed,
+    FilingRun,
+    FilingState,
     Instrument,
     Severity,
+    file_rows,
+    read_run_record,
     row_key,
     run_record_path,
     severity_of,
 )
+
+pytestmark = pytest.mark.medium
 
 _MEMBERS = ('orchestrator', 'fused-memory', 'shared')
 
@@ -176,3 +186,171 @@ class TestInstrument:
         assert run_record_path(tmp_path, Instrument.REPORT) == (
             tmp_path / 'data' / 'verify_cache' / 'defect_filing' / 'verify-cache-report.json'
         )
+
+
+# --- whole attempts over the fake task server ---------------------------------
+
+T0 = datetime(2026, 12, 1, 6, 0, tzinfo=UTC)
+CAP = 10
+WINDOW_HOURS = 24
+H2_HOLD = "under the user's home before the home switch (H2)"
+
+
+def _run(tmp_path: Path, at: datetime, run_id: str = 'run-1') -> FilingRun:
+    return FilingRun(
+        project_root=tmp_path, instrument=Instrument.REPORT, run_id=run_id, at=at, area_rule=RULE,
+    )
+
+
+def _numbered_rows(count: int, holds: Sequence[int] = ()) -> list[DefectRow]:
+    """*count* table-1 rows; row i reaches i % 3 + 1 tests summing 10 * (i + 1) seconds."""
+    return [
+        DefectRow(
+            site=CodeSite(f'orchestrator/src/orchestrator/module_{i:02d}.py::Thing.method'),
+            table=DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT,
+            tests=tuple(f'orchestrator/tests/test_m{i:02d}.py::test_{n}' for n in range(i % 3 + 1)),
+            seconds=10.0 * (i + 1),
+            statement=f'module {i:02d} reads the user git configuration at import',
+            hold=H2_HOLD if i in holds else None,
+        )
+        for i in range(count)
+    ]
+
+
+def _key(row: DefectRow) -> str:
+    return row_key(row, RULE)
+
+
+def _largest(rows: Sequence[DefectRow], count: int) -> list[DefectRow]:
+    return sorted(rows, key=lambda row: (-row.seconds, _key(row)))[:count]
+
+
+async def _attempt(url: str, rows: Sequence[DefectRow], run: FilingRun) -> Filed:
+    return await file_rows(url, rows, cap=CAP, since_last_filing_hours=WINDOW_HOURS, run=run)
+
+
+class TestRow45:
+    """Forty rows, six runs a day: at most ten tasks, never one for a keyed or held site."""
+
+    KEYED_PENDING = (39, 30, 5)
+    KEYED_CANCELLED = 38
+    HELD = (37, 20, 10, 0)
+
+    def _seeded(self, fake: FakeTaskServer) -> list[DefectRow]:
+        rows = _numbered_rows(40, holds=self.HELD)
+        for i in self.KEYED_PENDING:
+            fake.seed('pending', {'x_finding_key': [_key(rows[i])]})
+        fake.seed('cancelled', {'x_finding_key': _key(rows[self.KEYED_CANCELLED])})
+        return rows
+
+    def _fileable(self, rows: list[DefectRow]) -> list[DefectRow]:
+        skipped = {*self.KEYED_PENDING, self.KEYED_CANCELLED, *self.HELD}
+        return [row for i, row in enumerate(rows) if i not in skipped]
+
+    @pytest.mark.asyncio
+    async def test_six_runs_in_a_day_file_ten_tasks_and_never_a_keyed_or_held_site(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        rows = self._seeded(fake)
+        never = {
+            _key(rows[i])
+            for i in (*self.KEYED_PENDING, self.KEYED_CANCELLED, *self.HELD)
+        }
+
+        with fake.serve() as server:
+            attempts = [
+                await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=4 * n), f'run-{n}'))
+                for n in range(6)
+            ]
+
+        expected = {_key(row) for row in _largest(self._fileable(rows), CAP)}
+        created = fake.created_tasks()
+        assert len(created) == CAP
+        assert {task['metadata']['x_finding_key'][0] for task in created} == expected
+        assert never.isdisjoint(fake.submitted_keys())
+        assert all(a.counts()[FilingState.NOT_YET_FILED] == 22 for a in attempts)
+        first, last = attempts[0], attempts[-1]
+        assert first.counts()[FilingState.FILED] == CAP
+        assert first.counts()[FilingState.ALREADY_KEYED] == 4
+        assert first.counts()[FilingState.HELD] == 4
+        assert {o.task_id for o in first.of(FilingState.FILED)} == {task['id'] for task in created}
+        assert last.counts()[FilingState.ALREADY_KEYED] == 14
+        assert last.counts()[FilingState.HELD] == 4
+        assert last.counts()[FilingState.FILED] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_filed_task_carries_the_key_the_run_and_the_source(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = self._seeded(fake)
+        run = _run(tmp_path, T0)
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, rows, run)
+
+        by_key = {_key(row): row for row in rows}
+        for outcome in filed.of(FilingState.FILED):
+            task = fake.task(outcome.task_id)
+            row = by_key[outcome.key]
+            assert task['metadata'] == {
+                'x_finding_key': [outcome.key],
+                'x_finding_run': run.run_id,
+                'source': 'verify-cache-report',
+            }
+            assert task['priority'] == severity_of(row).value
+            assert row.site.anchor in task['title']
+            assert row.statement in task['description']
+            assert outcome.key in task['description']
+            assert f'Tests affected: {len(row.tests)}' in task['description']
+
+    @pytest.mark.asyncio
+    async def test_the_window_reopens_after_the_interval(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = self._seeded(fake)
+
+        with fake.serve() as server:
+            for n in range(6):
+                await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=4 * n)))
+            seventh = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=24)))
+
+        largest = _largest(self._fileable(rows), 2 * CAP)
+        assert {o.key for o in seventh.of(FilingState.FILED)} == {_key(row) for row in largest[CAP:]}
+        assert seventh.counts()[FilingState.NOT_YET_FILED] == 12
+        assert len(fake.created_tasks()) == 2 * CAP
+
+    @pytest.mark.asyncio
+    async def test_the_run_record_holds_the_stamp_and_the_attempt(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = self._seeded(fake)
+
+        with fake.serve() as server:
+            await _attempt(server.url, rows, _run(tmp_path, T0))
+
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_filing_at == T0
+        assert record.last_attempt is not None
+        assert record.last_attempt.server_answered is True
+        assert record.last_attempt.submitted == CAP
+        assert record.last_attempt.lookup_calls >= 40
+
+
+class TestRefusedBeforeAnyCall:
+    @pytest.mark.asyncio
+    async def test_a_row_of_another_instrument_is_refused(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        census_row = _row(table=DefectTable.CENSUS_HOME_AND_GIT)
+
+        with fake.serve() as server, pytest.raises(ValueError, match='kind:census-home-and-git'):
+            await _attempt(server.url, [census_row], _run(tmp_path, T0))
+
+        assert fake.calls() == ()
+
+    @pytest.mark.asyncio
+    async def test_two_rows_with_one_key_are_refused(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        twin = _row(seconds=5.0)
+
+        with fake.serve() as server, pytest.raises(ValueError, match=_key(twin)):
+            await _attempt(server.url, [_row(seconds=1.0), twin], _run(tmp_path, T0))
+
+        assert fake.calls() == ()
