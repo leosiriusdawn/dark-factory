@@ -62,6 +62,7 @@ from fused_memory.config.schema import (
     DEFAULT_CONFIG_PATH,
     FusedMemoryConfig,
     ProceduralTopicCluster,
+    ServerConfig,
 )
 from fused_memory.embedder.endpoint_probe import EmbedderEndpointProbe
 from fused_memory.embedder.status import embedder_identity_status
@@ -240,6 +241,7 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_topic_cluster_autoseed_enabled,
     resolve_topic_guard_clusters,
 )
+from fused_memory.server.read_deadline import ReadDeadline
 from fused_memory.server.rejected_write_recording import record_rejected_write
 from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
@@ -324,6 +326,7 @@ from fused_memory.services.store_records import metadata_row_text
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
 from fused_memory.utils.mem0_content_keys import payload_without_text
+from fused_memory.utils.stage_trace import mark_stage
 from fused_memory.utils.validation import (
     PathShapedProjectIdError,
     canonicalize_project_id,
@@ -1507,10 +1510,12 @@ def create_mcp_server(
     id_resolver: IdResolver | None = None,
     markup_residue_spool: MarkupResidueSpool | None = None,
     embedder_probe: EmbedderEndpointProbe | None = None,
+    read_deadline: ReadDeadline | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools."""
 
     mcp = FastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
+    _read_deadline = read_deadline or ReadDeadline.from_config(ServerConfig())
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
     _taskmaster_configured = task_interceptor is not None
@@ -9612,31 +9617,43 @@ def create_mcp_server(
         The response carries ``task_text_fp``, the fingerprint of its
         description+details: pass it to ``update_task`` as ``expected_text_fp``.
 
+        A read that does not finish within the server's read deadline is answered
+        with ``error_type`` ``ReadDeadlineExceeded``, carrying ``stage``,
+        ``elapsed_s``, ``loop_overshoot_s``, ``retry_safe`` and ``retry_after_s``.
+        The server is up, since it sent that reply, and the read is safe to retry
+        after ``retry_after_s``.
+
         Args:
             id: Task ID (e.g., "15", "15.2")
             project_root: Absolute path to project root
             tag: Tag context (optional)
         """
-        _normalized = _normalize_project_root(project_root)
-        if isinstance(_normalized, dict):
-            return _normalized
-        project_root = _normalized
-        result = await task_interceptor.get_task(task_id=id, project_root=project_root, tag=tag)
-        if isinstance(result, dict) and 'error' not in result:
-            pid = resolve_project_id(project_root)
-            # Shallow copy to avoid mutating a potentially shared/cached interceptor dict.
-            result = {
-                **result,
-                'project_id': pid,
-                'project_root': project_root,
-                TASK_TEXT_FP_KEY: text_fp_of(result),
-            }
-            await _log_read(
-                'get_task',
-                project_id=pid,
-                result_summary={'project_id': pid, 'task_id': id},
-            )
-        return result
+        async with _read_deadline.scope('get_task'):
+            with mark_stage('resolve_project_root'):
+                _normalized = await asyncio.to_thread(_normalize_project_root, project_root)
+            if isinstance(_normalized, dict):
+                return _normalized
+            project_root = _normalized
+            with mark_stage('task_store'):
+                result = await task_interceptor.get_task(
+                    task_id=id, project_root=project_root, tag=tag,
+                )
+            if isinstance(result, dict) and 'error' not in result:
+                pid = resolve_project_id(project_root)
+                # Shallow copy to avoid mutating a potentially shared/cached interceptor dict.
+                result = {
+                    **result,
+                    'project_id': pid,
+                    'project_root': project_root,
+                    TASK_TEXT_FP_KEY: text_fp_of(result),
+                }
+                with mark_stage('journal_log'):
+                    await _log_read(
+                        'get_task',
+                        project_id=pid,
+                        result_summary={'project_id': pid, 'task_id': id},
+                    )
+            return result
 
     @mcp.tool()
     @mcp_tool_errors()

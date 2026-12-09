@@ -65,6 +65,7 @@ from fused_memory.server.logger_levels import apply_logger_levels  # noqa: E402 
 from fused_memory.server.markup_residue_spool import (  # noqa: E402  # debt: task 10130
     MarkupResidueSpool,
 )
+from fused_memory.server.read_deadline import ReadDeadline  # noqa: E402  # debt: task 10130
 from fused_memory.server.tools import (  # noqa: E402
     create_mcp_server,
     per_use_prefix_resolver,
@@ -1000,6 +1001,7 @@ async def run_server():
         recon_journal=recon_journal,
         markup_residue_spool=markup_residue_spool,
         embedder_probe=embedder_probe,
+        read_deadline=ReadDeadline.from_config(config.server),
     )
 
     # The ToolManager.call_tool wrappers, in the ONE order that works. The
