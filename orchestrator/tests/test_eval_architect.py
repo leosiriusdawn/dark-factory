@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import logging
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -1485,7 +1486,9 @@ class TestPersistedScoringFieldsAreStable:
 # ---------------------------------------------------------------------------
 
 
-def _sandboxed_orch(project_root: Path, *, backend: str = 'landlock') -> OrchestratorConfig:
+def _sandboxed_orch(
+    project_root: Path, *, backend: Literal['auto', 'bwrap', 'landlock', 'none'] = 'landlock',
+) -> OrchestratorConfig:
     return OrchestratorConfig(
         project_root=project_root, sandbox=SandboxConfig(enabled=True, backend=backend),
     )
