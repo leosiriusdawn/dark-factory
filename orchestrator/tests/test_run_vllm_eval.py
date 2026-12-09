@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import types
+from enum import Enum, EnumType
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1946,6 +1947,15 @@ class TestPreflightBaseline:
 
 
 _EXCLUDED_CELL_DEFECT = "followup:5388:esc-5388-2-eval-outcome-enum"
+_PLAIN_STATUS_ON_PYTHON_3_11_DEFECT = "review:13287:0555d0b48b4e"
+_ENUM_CONTAINS = EnumType.__contains__
+
+
+def _enum_containment_as_on_python_3_11(cls: EnumType, member: object) -> bool:
+    """``member in SomeEnum`` as Python 3.11 runs it: an operand that is not an Enum raises."""
+    if not isinstance(member, Enum):
+        raise TypeError(f"unsupported operand type(s) for 'in': '{type(member).__qualname__}' and 'EnumType'")
+    return _ENUM_CONTAINS(cls, member)
 
 
 def _make_summary(status: str, **overrides) -> EvalSummary:
@@ -2057,6 +2067,15 @@ class TestSummaryAndExit:
         out = capsys.readouterr().out
         assert "EVAL CRASHED" in out
         assert "error=boom" in out
+
+    @pytest.mark.defect(_PLAIN_STATUS_ON_PYTHON_3_11_DEFECT)
+    @pytest.mark.parametrize(("status", "line"), [("cancelled", "EVAL FAILED"), ("crashed", "EVAL CRASHED")])
+    def test_a_plain_status_logs_under_python_3_11_enum_containment(self, capsys, monkeypatch, status, line):
+        monkeypatch.setattr(EnumType, "__contains__", _enum_containment_as_on_python_3_11)
+
+        log_one_summary(_make_summary(status, error="boom"))
+
+        assert line in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
