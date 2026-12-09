@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -9,6 +10,7 @@ import pytest
 from _routing_graph import NODE_NAME_READ, RoutingGraph, entity_edge, service_over
 from _task_facts_store import TaskFactsStore
 from mcp.server.fastmcp import FastMCP
+from orchestrator.agents.memory_recall import render_entity_block
 
 from server.task_facts_harness import served, task_facts_store_fixture
 
@@ -90,4 +92,48 @@ class TestSearchReplyOverTheGraph:
                 'ref': f'{PROJECT}:999999', 'binding': 'mentioned', 'result_ids': ['e2'],
                 'lookup': 'no_such_task',
             },
+        ]
+
+
+_DATED_FACTS = {
+    'e-reviewed': ('was reviewed.', '2026-09-02T10:00:00+00:00'),
+    'e-merged': ('was merged.', '2026-09-14T07:58:01.179808+00:00'),
+    'e-filed': ('was filed.', '2026-08-30T09:00:00+00:00'),
+}
+
+
+class TestEntityReplyIntoTheBriefing:
+    @pytest.mark.asyncio
+    async def test_b9_dated_edges_reach_the_briefing_newest_first(
+        self, store: TaskFactsStore, mock_config, make_backend, build_memory_service,
+    ):
+        task_id = await store.add('Date the graph edges')
+        store.merge(task_id, 'da7ed0e5')
+        name = f'Task {task_id}'
+        graph = RoutingGraph([
+            ('{name: $name}', lambda _p: [['n-task', name, 'Carries its history as edges.', ['Entity']]]),
+            ('RELATES_TO', lambda _p: [
+                [uuid, f'{name} {fact}', 'RELATES', valid_at, None]
+                for uuid, (fact, valid_at) in _DATED_FACTS.items()
+            ]),
+        ])
+        service, _backend = service_over(mock_config, make_backend, build_memory_service, graph, group=PROJECT)
+        server, _interceptor = served(store, service)
+
+        reply = await server._tool_manager.call_tool('get_entity', {'name': name, 'project_id': PROJECT})
+
+        assert {edge['uuid']: edge['temporal']['valid_at'] for edge in reply['edges']} == {
+            uuid: valid_at for uuid, (_fact, valid_at) in _DATED_FACTS.items()
+        }
+        first = reply['task_facts']['tasks'][0]
+        assert (first['ref'], first['binding'], first['lookup'], first['status']) == (
+            f'{PROJECT}:{task_id}', 'structural', 'found', 'done',
+        )
+
+        block = render_entity_block(json.loads(json.dumps(reply)), name)
+
+        assert [line for line in block.splitlines() if line.startswith(f'- {name} was ')] == [
+            f'- {name} was merged. (2026-09-14)',
+            f'- {name} was reviewed. (2026-09-02)',
+            f'- {name} was filed. (2026-08-30)',
         ]
