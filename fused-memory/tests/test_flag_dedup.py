@@ -8581,6 +8581,23 @@ def _make_never_tracked_flag() -> dict:
     }
 
 
+def _covering_task(*, task_id: str, status: str) -> dict:
+    """A task whose title and description cover :func:`_make_never_tracked_flag`'s terms."""
+    return {
+        'id': task_id,
+        'status': status,
+        'title': (
+            'Diff project_status_correction cache against live get_statuses '
+            'every cycle'
+        ),
+        'description': (
+            'Implemented a periodic diff of the cached project_status_correction '
+            'value against a live get_statuses call each cycle to catch drift and '
+            'correct stale cache entries before they propagate.'
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -8712,22 +8729,7 @@ class TestFilterAlreadyTrackedSystemicPatterns:
         flag = _make_never_tracked_flag()
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '1938',
-                    'status': 'done',
-                    'title': (
-                        'Diff project_status_correction cache against live '
-                        'get_statuses every cycle'
-                    ),
-                    'description': (
-                        'Implemented a periodic diff of the cached '
-                        'project_status_correction value against a live '
-                        'get_statuses call each cycle to catch drift and correct '
-                        'stale cache entries before they propagate.'
-                    ),
-                },
-            ],
+            'tasks': [_covering_task(task_id='1938', status='done')],
         })
 
         result = await filter_already_tracked_systemic_patterns(
@@ -9214,22 +9216,7 @@ class TestFilterAlreadyTrackedSystemicPatterns:
 
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '1938',
-                    'status': 'done',
-                    'title': (
-                        'Diff project_status_correction cache against live '
-                        'get_statuses every cycle'
-                    ),
-                    'description': (
-                        'Implemented a periodic diff of the cached '
-                        'project_status_correction value against a live '
-                        'get_statuses call each cycle to catch drift and correct '
-                        'stale cache entries before they propagate.'
-                    ),
-                },
-            ],
+            'tasks': [_covering_task(task_id='1938', status='done')],
         })
 
         flags = [benign1, candidate_a, benign2, candidate_b, benign3]
@@ -9257,22 +9244,7 @@ class TestSystemicPatternFamily:
     def _covering_taskmaster() -> AsyncMock:
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '1938',
-                    'status': 'done',
-                    'title': (
-                        'Diff project_status_correction cache against live '
-                        'get_statuses every cycle'
-                    ),
-                    'description': (
-                        'Implemented a periodic diff of the cached '
-                        'project_status_correction value against a live '
-                        'get_statuses call each cycle to catch drift and correct '
-                        'stale cache entries before they propagate.'
-                    ),
-                },
-            ],
+            'tasks': [_covering_task(task_id='1938', status='done')],
         })
         return taskmaster
 
@@ -9371,22 +9343,6 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
     RED until step-14 rewrites the filter and migrates every call site.
     """
 
-    def _make_covering_task(self, task_id: str = '3839', status: str = 'pending') -> dict:
-        """A task whose title+description covers the never-tracked finding's terms."""
-        return {
-            'id': task_id,
-            'status': status,
-            'title': (
-                'Diff project_status_correction cache against live get_statuses '
-                'every cycle'
-            ),
-            'description': (
-                'Implemented a periodic diff of the cached project_status_correction '
-                'value against a live get_statuses call each cycle to catch drift and '
-                'correct stale cache entries before they propagate.'
-            ),
-        }
-
     # ---- (a) status policy -------------------------------------------------
 
     @pytest.mark.asyncio
@@ -9439,7 +9395,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
         flag = _make_never_tracked_flag()
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_covering_task(task_id=task_id, status=status)],
+            'tasks': [_covering_task(task_id=task_id, status=status)],
         })
 
         result = await filter_already_tracked_systemic_patterns(
@@ -9464,7 +9420,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
 
         def _by_root(root, **kwargs):
             if root == '/kl':
-                return {'tasks': [self._make_covering_task(task_id='598')]}
+                return {'tasks': [_covering_task(task_id='598', status='pending')]}
             return {'tasks': []}
 
         taskmaster = AsyncMock()
@@ -9496,7 +9452,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
         flag = _make_never_tracked_flag()
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_covering_task(task_id='3839', status='cancelled')],
+            'tasks': [_covering_task(task_id='3839', status='cancelled')],
         })
 
         result = await filter_already_tracked_systemic_patterns(
@@ -9549,7 +9505,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
         def _by_root(root, **kwargs):
             if root == '/kl':
                 raise RuntimeError('know_live backend down')
-            return {'tasks': [self._make_covering_task()]}
+            return {'tasks': [_covering_task(task_id='3839', status='pending')]}
 
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(side_effect=_by_root)
@@ -10235,8 +10191,8 @@ class TestNeverTrackedLexiconWidening:
     def _make_covering_task(self, status: str = 'pending') -> dict:
         """A task whose title+description covers _DROP_DESCRIPTION's terms.
 
-        Mirrors TestFilterAlreadyTrackedSystemicPatternsCrossProject's
-        _make_covering_task shape, adapted to the remediation-payload prose
+        Mirrors the module-level _covering_task shape, adapted to the
+        remediation-payload prose
         (MEASURED: 10 task terms, 8 overlap with the 9 finding terms above).
         *status* is parameterised (default 'pending') so the
         permanent-silencing guard below can reuse this same covering-task

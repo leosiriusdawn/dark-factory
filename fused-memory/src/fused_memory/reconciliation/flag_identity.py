@@ -459,9 +459,10 @@ class FlagTypeFamily:
     - ``CANONICAL`` (default): any spelling :func:`canonical_flag_type_family`
       collapses onto a listed one.  A non-empty ``unseen_spelling_tokens``
       also admits a never-observed spelling whose tokens include all of them.
-    - ``EXACT``: the listed spellings verbatim.  Use it where the filter
-      gates an irreversible write, so what it admits never widens past the
-      measured spellings.
+    - ``EXACT``: the listed spellings verbatim.  It protects a filter where a
+      MATCH triggers the irreversible outcome, so that outcome never widens
+      past the measured spellings.  For a fail-closed gate, where a non-match
+      bypasses the check, it weakens protection instead.
     - ``STEMS``: ``spellings`` are casefolded stems, and a ``flag_type``
       matches when its casefolded text contains any one of them.
     """
@@ -548,10 +549,12 @@ class FlagTypeFamily:
         ]
         if unmatched:
             logger.info(
-                '%s family=%s unmatched_flag_types=%s known_types=%s '
-                '— add the spelling to that FlagTypeFamily if drift confirmed',
+                '%s family=%s match=%s unmatched_flag_types=%s spellings=%s '
+                "— if drift confirmed, add the spelling or stem where the family's "
+                'spellings are defined',
                 log_event,
                 self.name,
+                self.match,
                 unmatched,
                 sorted(self.spellings),
             )

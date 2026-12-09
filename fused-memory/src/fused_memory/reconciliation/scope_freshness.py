@@ -119,9 +119,9 @@ than relying on this default.
 """
 
 
-#: The ``flag_type`` spellings of a cross-project finding.  A member is only
-#: routed through the freshness pre-check, never dropped, so respellings are
-#: admitted.
+#: The ``flag_type`` spellings of a cross-project finding.  A member is at
+#: most skipped, only on a positive freshness confirmation and for fewer than
+#: ``max_consecutive_skips`` cycles in a row, so respellings are admitted.
 CROSS_PROJECT_SCOPE_FAMILY = FlagTypeFamily(
     name='cross_project',
     spellings=frozenset({'cross_project'}),

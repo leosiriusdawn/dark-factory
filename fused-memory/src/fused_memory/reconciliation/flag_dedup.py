@@ -2753,10 +2753,11 @@ async def filter_stale_bulk_get_statuses_flags(
 # Absence guard helpers
 # --------------------------------------------------------------------------- #
 
-#: Flag types that assert a task is absent or phantom.  Stage 2 may act on a
-#: kept one with delete_memory, which is irreversible, so the family is EXACT:
-#: what it admits never widens past the measured spellings (PRD S13 D3,
-#: task 7388).
+#: Flag types that assert a task is absent or phantom.  Held EXACT because
+#: PRD S13 D3 pins it, pending the esc-9734-1 follow-up.  EXACT does not
+#: protect delete_memory here: filter_false_absence_flags is fail-closed only
+#: for a flag it admits, so a respelling it does not admit reaches Stage 2
+#: without the get_task check, guarded only by Stage 2's own pre-check.
 TASK_ABSENCE_FAMILY = FlagTypeFamily(
     name='task_absence',
     spellings=frozenset({'task_absent', 'phantom_task', 'orphaned_knowledge'}),

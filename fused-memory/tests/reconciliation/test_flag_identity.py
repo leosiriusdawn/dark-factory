@@ -665,6 +665,23 @@ class TestFlagTypeFamilyMatchModes:
         assert 'family=size_like' in messages[0]
         assert "unmatched_flag_types=['high_entity_edge_count']" in messages[0]
 
+    @pytest.mark.parametrize('mode', list(FamilyMatch))
+    def test_log_drift_names_the_mode_beside_the_spellings_it_reads(self, mode, caplog):
+        family = FlagTypeFamily(
+            name='m',
+            spellings=frozenset({'task_absent', 'phantom'}),
+            drift_tokens=frozenset({'orphan'}),
+            match=mode,
+        )
+
+        with caplog.at_level(logging.INFO):
+            family.log_drift([{'flag_type': 'orphaned_thing'}], log_event='reconciliation.x')
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert len(messages) == 1, messages
+        assert f"match={mode.value} unmatched_flag_types=['orphaned_thing'] " in messages[0]
+        assert "spellings=['phantom', 'task_absent']" in messages[0]
+
     def test_stems_log_drift_is_silent_when_every_token_bearer_holds_a_stem(self, caplog):
         flags = [{'flag_type': 'Topic-Conflation'}, {'flag_type': 'oversized_entity'}]
 
@@ -691,6 +708,16 @@ class TestFlagTypeFamilyMatchModes:
                 spellings=frozenset({'w_x'}),
                 drift_tokens=frozenset({'w'}),
                 unseen_spelling_tokens=frozenset({'w'}),
+                match=mode,
+            )
+
+    @pytest.mark.parametrize('mode', ['exact', None])
+    def test_construction_rejects_a_mode_that_is_not_a_family_match(self, mode):
+        with pytest.raises(ValueError, match=rf"'w'.*match must be a FamilyMatch.*{mode!r}"):
+            FlagTypeFamily(
+                name='w',
+                spellings=frozenset({'w_x'}),
+                drift_tokens=frozenset({'w'}),
                 match=mode,
             )
 
