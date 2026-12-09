@@ -430,6 +430,32 @@ async def test_a_leg_cancelled_while_it_reaps_a_stale_root_ends_without_waiting_
     assert list(private_roots_dir().iterdir()) == []
 
 
+async def test_a_leg_ending_does_not_wait_for_a_stale_roots_removal_and_the_removal_still_finishes(
+    temp_dir: Path,
+) -> None:
+    _stale_empty_root()
+    own_roots: list[Path] = []
+
+    async def leg() -> None:
+        async with private_pytest_temp_root() as root:
+            assert root.path is not None
+            own_roots.append(root.path)
+
+    with held_under_private_roots(os, 'rmdir', unless=lambda path: path in own_roots) as hold:
+        task = asyncio.create_task(leg())
+        await hold.entered()
+        await wait_responsive(
+            asyncio.wait([task]), timeout=LEG_STEP_TIMEOUT_SECS,
+            label='the leg to end while its reap of a stale root is still held',
+        )
+        task.result()
+        assert list(private_roots_dir().iterdir()), 'the reap finished before it was released'
+        hold.release()
+        await hold.finished()
+
+    assert list(private_roots_dir().iterdir()) == []
+
+
 async def test_a_roots_dir_opened_to_other_users_during_a_leg_is_not_reaped_and_is_named_in_a_warning(
     temp_dir: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
