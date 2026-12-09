@@ -579,6 +579,30 @@ detail as redundant.\
 """
 
 
+# Single-sourced per INV-5 `no-lockstep-duplication`: every stage prompt interpolates this
+# section, and tests/test_edge_absence_guidance.py pins that wiring. Reword HERE only. A
+# plain (non-f) string, so no literal braces; it names tools but never calls them
+# (test_recon_report_guidance_drift.py).
+EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE = """\
+## An Edge Missing From get_entity Is Not a Duplicate Node
+`mcp__fused-memory__get_entity` returns only ACTIVE edges, on both its exact and its \
+fuzzy branch: an edge with `invalid_at` set is left out, and the fuzzy branch also ranks \
+semantically and stops at `edge_limit`. So an edge that `cite_edge` or `search` shows \
+exists, but that no get_entity result for its named nodes contains, is most often just \
+retired. That absence is never evidence of a duplicate, orphaned or detached Entity node.
+
+Before filing or relaying any finding that alleges such a node, read the edge with \
+`mcp__fused-memory__get_edge_by_uuid` (cite_edge's response carries the same record \
+under `edge`). It returns the edge's real `source` and `target` endpoints, each a uuid \
+and name taken from graph topology, plus `active` and `invalid_at`.
+- `active` false: the absence is explained, so file nothing about node identity.
+- Endpoints equal to the nodes get_entity resolved: nothing is duplicated.
+
+Duplicate same-name nodes appear directly as several entries in get_entity's own \
+`nodes` list. That is the duplicate-node signal, not an edge count.\
+"""
+
+
 # Canonical finding-provenance metadata keys (esc-3796-1, task 4373).
 #
 # The recon prompts have always mandated CAPTURING a Stage-1 `finding_id`, but

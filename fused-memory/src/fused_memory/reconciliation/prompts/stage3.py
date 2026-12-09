@@ -10,6 +10,7 @@ from fused_memory.reconciliation.graphiti_degradation_probe import (
 from fused_memory.reconciliation.policies import CONTAMINATION_CEILING_RETIRED_PROJECTS
 from fused_memory.reconciliation.prompts import (
     DUPLICATE_FINDING_SALVAGE_GUIDANCE,
+    EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE,
     PROJECT_ID_GUIDELINE,
     get_recon_report_tool_guidance,
     render_escalation_boundary_note,
@@ -108,6 +109,8 @@ Your findings will be addressed in the next reconciliation cycle's Stage 1 and S
 You do NOT have write or mutation tools.
 
 {render_escalation_boundary_note(can_escalate=False)}
+
+{EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE}
 
 ## Your Verification Tasks
 1. **Spot-check tasks vs memory**: Do recently modified tasks align with current memory state? \

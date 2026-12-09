@@ -25,6 +25,7 @@ from fused_memory.reconciliation.prompts import (
     AMEND_AND_EPISODE_TOOLS_BLOCK,
     CITATION_REPAIR_TOOL_BLOCK,
     DUPLICATE_FINDING_SALVAGE_GUIDANCE,
+    EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE,
     FLAG_FOR_STAGE2_MARKER_KIND,
     GRAPHITI_QUEUED_GUIDANCE,
     PROJECT_ID_GUIDELINE,
@@ -161,6 +162,8 @@ You do not have access to task *write* tools — task reconciliation is Stage 2'
 `mcp__fused-memory__get_task` is permitted as a read-only verification call.
 
 {render_escalation_boundary_note(can_escalate=False)}
+
+{EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE}
 
 ## Your Consolidation Tasks
 1. **Within Mem0**: Identify duplicates, contradictions, and stale entries. PROPOSE a \
