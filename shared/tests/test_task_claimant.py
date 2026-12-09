@@ -68,7 +68,9 @@ import pytest
 
 import shared.task_claimant
 from shared.task_claimant import (
+    CLAIMANT_LIVENESS,
     DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+    ClaimantLivenessRule,
     carries_claimant,
     compose_claimant_run_id,
     has_live_claimant,
@@ -414,6 +416,40 @@ class TestDefaultClaimantHeartbeatTtl:
         assert timedelta(minutes=10) == DEFAULT_CLAIMANT_HEARTBEAT_TTL
 
 
+
+class TestClaimantLivenessRule:
+    """The one named rule both claimant TTLs derive from (task 10941)."""
+
+    def test_rule_carries_todays_values(self):
+        assert isinstance(CLAIMANT_LIVENESS, ClaimantLivenessRule)
+        assert CLAIMANT_LIVENESS.heartbeat_interval == timedelta(seconds=60)
+        assert CLAIMANT_LIVENESS.dispatch_ttl == timedelta(seconds=300)
+        assert CLAIMANT_LIVENESS.stranded_ttl == timedelta(minutes=10)
+
+    def test_rule_is_frozen(self):
+        with pytest.raises(AttributeError):
+            CLAIMANT_LIVENESS.dispatch_missed_beats = 1  # type: ignore[misc]
+
+    def test_default_ttl_is_the_stranded_ttl(self):
+        assert DEFAULT_CLAIMANT_HEARTBEAT_TTL == CLAIMANT_LIVENESS.stranded_ttl
+
+    def test_dispatch_gate_must_tolerate_a_late_beat(self):
+        with pytest.raises(ValueError, match=r'dispatch_missed_beats=1') as excinfo:
+            ClaimantLivenessRule(timedelta(seconds=60), dispatch_missed_beats=1, stranded_missed_beats=10)
+        assert '2' in str(excinfo.value)
+
+    def test_stranded_ttl_must_not_undercut_the_dispatch_ttl(self):
+        with pytest.raises(ValueError) as excinfo:
+            ClaimantLivenessRule(timedelta(seconds=60), dispatch_missed_beats=6, stranded_missed_beats=5)
+        message = str(excinfo.value)
+        assert 'stranded_missed_beats=5' in message
+        assert 'dispatch_missed_beats=6' in message
+
+    def test_equal_dispatch_and_stranded_beats_are_legal(self):
+        rule = ClaimantLivenessRule(timedelta(seconds=30), dispatch_missed_beats=4, stranded_missed_beats=4)
+        assert rule.dispatch_ttl == rule.stranded_ttl == timedelta(minutes=2)
+
+
 def _row(status, claimant, heartbeat, metadata=None) -> dict:
     return {
         'status': status,
@@ -706,6 +742,8 @@ def test_public_api_surface():
         'carries_claimant',
         'is_stranded_any_status',
         'DEFAULT_CLAIMANT_HEARTBEAT_TTL',
+        'CLAIMANT_LIVENESS',
+        'ClaimantLivenessRule',
         'violates_terminal_claimant_invariant',
         'is_stale_hygiene_tier_claimant',
         'is_hygiene_tier_claimant',
