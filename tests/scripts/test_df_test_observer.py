@@ -33,6 +33,7 @@ class _Collector:
         self.repo_root = repo_root
         self.started: FunctionTracer | df_test_observer.NotObserving | None = None
         self.records: dict[str, ItemFunctions] = {}
+        self.registered: object = None
         self.observer_calls: list[interception.Call] = []
 
     def pytest_configure(self, config: pytest.Config) -> None:
@@ -40,6 +41,7 @@ class _Collector:
         config.add_cleanup(interception.listen(_GUARDED_KINDS, self._on_call))
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        self.registered = session.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
         if isinstance(self.started, FunctionTracer):
             self.records = {record.nodeid: record for record in self.started.take()}
 
@@ -55,9 +57,12 @@ def _names(functions: Collection[FunctionId]) -> set[tuple[str, str]]:
     return {(function.path, function.qualname) for function in functions}
 
 
+def _monitoring() -> Any:
+    return getattr(sys, 'monitoring', None)
+
+
 def _tool_count(name: str) -> int:
-    monitoring: Any = getattr(sys, 'monitoring', None)
-    return sum(monitoring.get_tool(tool) == name for tool in range(6))
+    return sum(_monitoring().get_tool(tool) == name for tool in range(6))
 
 
 @pytest.fixture
@@ -390,3 +395,40 @@ class TestAWiderFixturesWorkIsTheFixtures:
         self, records: dict[str, ItemFunctions],
     ) -> None:
         assert not {'shared_session', 'per_module'} & {work.argname for work in records['test_two'].fixtures}
+
+
+class TestAFailedStartIsNotObservingAndSaysSo:
+    """I20: a tracer that cannot start leaves the session as it was, and says so on stderr."""
+
+    _SAID = 'df-test-observer: not observing:'
+
+    @staticmethod
+    def _run(inner: pytest.Pytester) -> tuple[_Collector, pytest.RunResult]:
+        inner.makepyfile(**{'pkg/helpers': _HELPERS, 'test_inner': _TESTS})
+        collector = _Collector(inner.path)
+        return collector, inner.runpytest_inprocess(plugins=[collector])
+
+    def test_every_tool_id_held_elsewhere(self, inner: pytest.Pytester) -> None:
+        monitoring = _monitoring()
+        held = [tool for tool in df_test_observer.TOOL_IDS if monitoring.get_tool(tool) is None]
+        try:
+            for tool in held:
+                monitoring.use_tool_id(tool, 'held-by-test')
+            collector, result = self._run(inner)
+        finally:
+            for tool in held:
+                monitoring.free_tool_id(tool)
+        result.assert_outcomes(passed=2)
+        assert isinstance(collector.started, df_test_observer.NotObserving)
+        assert all(str(tool) in collector.started.reason for tool in df_test_observer.TOOL_IDS)
+        assert 'held-by-test' in collector.started.reason
+        assert [line for line in result.errlines if line.startswith(self._SAID)] == [f'{self._SAID} {collector.started.reason}']
+        assert collector.registered is None
+
+    def test_no_monitoring_hook(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delattr(sys, 'monitoring')
+        collector, result = self._run(inner)
+        result.assert_outcomes(passed=2)
+        assert isinstance(collector.started, df_test_observer.NotObserving)
+        assert 'sys.monitoring' in collector.started.reason
+        assert collector.registered is None
