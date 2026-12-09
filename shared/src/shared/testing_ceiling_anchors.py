@@ -99,7 +99,7 @@ WHOLE_TREE_SCAN_MEASURED_WORST_SECS = 291.23
 # worst is still 184.34 (task 5254).  The worst run is kept, never the
 # freshest.  280.12 x 8 = 2240.96, rounded up to a whole minute.  Task 13349
 # addendum of the corpus.
-MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 2160
+MAGICMOCK_REPO_SCAN_TEST_TIMEOUT = 2280
 MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS = 280.12
 
 # Unmarked tests, which run under [tool.pytest.ini_options].timeout:
