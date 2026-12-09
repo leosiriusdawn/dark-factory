@@ -19,12 +19,14 @@ from orchestrator.evals.compare import (
     TaskAssessment,
     compare_models,
     format_comparison_markdown,
+    pick_best_result,
 )
 from orchestrator.evals.measurement import (
     MeasurementStage,
     Unmeasured,
     UnmeasuredCause,
 )
+from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.results import EvalResult
 
 _SYNTHESIS = {
@@ -260,3 +262,55 @@ async def test_markdown_renders_a_measured_synthesis(
     ):
         assert text in markdown.split(heading, 1)[1]
     assert _overview_row(markdown, 'Unmeasured') == ['Unmeasured', '0']
+
+
+_EXCLUDED_CELL_DEFECT = 'followup:5388:esc-5388-2-eval-outcome-enum'
+
+
+def _cell(tmp_path: Path, config: str, outcome: str, **metrics: Any) -> EvalResult:
+    return EvalResult(
+        task_id='t1', config_name=config, outcome=outcome, metrics=metrics,
+        worktree_path=str(tmp_path / 'absent' / f't1-{config}-{outcome}'),
+    )
+
+
+@pytest.mark.defect(_EXCLUDED_CELL_DEFECT)
+def test_an_excluded_cell_is_never_picked_over_a_measured_one(tmp_path: Path) -> None:
+    capped = _cell(tmp_path, 'cfgA', EvalOutcome.PROVIDER_LIMIT, lines_changed=50, composite_score=0.0)
+    blocked = _cell(tmp_path, 'cfgA', EvalOutcome.BLOCKED, lines_changed=0)
+
+    assert pick_best_result([capped, blocked]) is blocked
+
+
+@pytest.mark.defect(_EXCLUDED_CELL_DEFECT)
+def test_a_group_of_only_excluded_cells_has_no_pick(tmp_path: Path) -> None:
+    cells = [
+        _cell(tmp_path, 'cfgA', EvalOutcome.CAP_PATIENCE_SPENT, lines_changed=10),
+        _cell(tmp_path, 'cfgA', EvalOutcome.PROVIDER_LIMIT, lines_changed=20),
+    ]
+
+    assert pick_best_result(cells) is None
+
+
+@pytest.mark.defect(_EXCLUDED_CELL_DEFECT)
+@pytest.mark.asyncio
+async def test_a_task_whose_group_holds_only_excluded_cells_is_no_contest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def no_assessor(**kwargs: Any) -> AgentResult:
+        pytest.fail('an excluded cell was sent to the assessor')
+
+    monkeypatch.setattr(compare, 'invoke_agent', no_assessor)
+    results = [
+        _cell(tmp_path, 'cfgA', EvalOutcome.PROVIDER_LIMIT, composite_score=0.0),
+        _cell(tmp_path, 'cfgB', EvalOutcome.DONE, composite_score=0.6),
+    ]
+
+    report = await compare_models(results, ['cfgA'], ['cfgB'], {'t1': {'id': 't1', 'name': 'Task t1'}})
+
+    assert report.no_contest == 1
+    assert report.assessments == []
+    assert report.synthesis is None
+    assert (report.wins_a, report.wins_b, report.ties, report.unmeasured) == (0, 0, 0, 0)
+    assert report.avg_score_a == 0.0
+    assert report.avg_score_b == 0.6
