@@ -27,6 +27,8 @@ from df_access_classes import (
     UnixSocket,
 )
 
+pytestmark = pytest.mark.whole_tree_guard
+
 P = PurePosixPath
 REPO_ROOT = Path(__file__).parents[2]
 
