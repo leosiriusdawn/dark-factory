@@ -116,6 +116,8 @@ async def test_a_stale_cherry_pick_marker_beside_a_refused_rebase_is_not_a_wedge
 
     assert await ops.rebase_onto_main(wt) is False
     assert not _rebase_dir(wt).exists()
+    assert (tmp_path / 'bin' / 'matched').exists(), 'the guarded abort never ran'
+    assert (wt / git(wt, 'rev-parse', '--git-path', 'CHERRY_PICK_HEAD')).exists()
 
 
 async def test_rebase_preserving_task_commits_propagates_the_wedge(
