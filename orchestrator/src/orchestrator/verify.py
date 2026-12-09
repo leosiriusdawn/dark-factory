@@ -11,6 +11,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -57,7 +58,9 @@ if TYPE_CHECKING:
 from shared.asyncio_tasks import gather_unwound
 from shared.cgroup_slice import project_slice_name
 from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
+from shared.git_async import run_git
 from shared.proc_group import terminate_process_group
+from shared.project_layout import verify_outcomes_db
 from shared.psi import cpu_some10_or_none, read_psi_sample
 from shared.python_env import without_python_env_selection
 from shared.secret_env import without_account_pool
@@ -66,12 +69,14 @@ from shared.verify_admission import acquire_task_slot, is_gated_role, nice_prefi
 from shared.verify_scope_tag import scope_tag_for, verify_scope_unit_name
 
 from orchestrator import (
+    junit_executions,
     main_probe_units,
     narrow_gate_delta,
     narrow_gate_plan,
     remote_gate,
     verify_evidence,
     verify_fallback_floor,
+    verify_outcome_store,
     verify_plan,
 )
 from orchestrator.cargo_scope import discover_workspace_crates, files_to_crates
@@ -1641,14 +1646,26 @@ class NodeIdResult:
     ``_NODE_ID_DETAIL_MAX_CHARS``; ``''`` for a pass, a skip, or an id no
     testcase reported. It is NOT pytest's captured stdout/stderr:
     ``junit_logging`` is not enabled.
+
+    ``seconds`` is the junit ``time`` summed over every testcase of the id.
     """
 
     status: NodeIdStatus
     detail: str = ''
+    seconds: float = field(default=0.0, compare=False)
 
 
 def _by_node_id_precedence(result: NodeIdResult) -> int:
     return _NODE_ID_STATUS_PRECEDENCE.index(result.status)
+
+
+def _junit_testcase_seconds(testcase: ET.Element) -> float:
+    """The testcase's ``time``; a missing, unparseable, non-finite or negative one reads as 0.0."""
+    try:
+        seconds = float(testcase.get('time', '0'))
+    except ValueError:
+        return 0.0
+    return seconds if math.isfinite(seconds) and seconds >= 0 else 0.0
 
 
 def _junit_outcome_detail(outcome: ET.Element) -> str:
@@ -1657,13 +1674,19 @@ def _junit_outcome_detail(outcome: ET.Element) -> str:
 
 
 def _junit_testcase_result(testcase: ET.Element) -> NodeIdResult:
+    seconds = _junit_testcase_seconds(testcase)
     failure = testcase.find('failure')
     if failure is not None:
-        return NodeIdResult('fail', _junit_outcome_detail(failure))
+        return NodeIdResult('fail', _junit_outcome_detail(failure), seconds)
     error = testcase.find('error')
     if error is not None:
-        return NodeIdResult('error', _junit_outcome_detail(error))
-    return NodeIdResult('skipped' if _junit_testcase_never_ran(testcase) else 'pass')
+        return NodeIdResult('error', _junit_outcome_detail(error), seconds)
+    return NodeIdResult('skipped' if _junit_testcase_never_ran(testcase) else 'pass', seconds=seconds)
+
+
+def _folded_node_id_result(prior: NodeIdResult, result: NodeIdResult) -> NodeIdResult:
+    winner = min(prior, result, key=_by_node_id_precedence)
+    return replace(winner, seconds=prior.seconds + result.seconds)
 
 
 def _junit_testcase_results(path: Path) -> dict[str, NodeIdResult] | None:
@@ -1675,7 +1698,8 @@ def _junit_testcase_results(path: Path) -> dict[str, NodeIdResult] | None:
     spelling of :func:`_extract_test_ids_from_junit`. pytest writes a test that
     fails and then errors in teardown as two testcases with one id; repeats
     fold by ``_NODE_ID_STATUS_PRECEDENCE``, keeping the winning testcase's
-    detail, so that test stays ``'fail'`` with its failure text.
+    detail and summing their seconds, so that test stays ``'fail'`` with its
+    failure text and its whole duration.
     """
     try:
         root = ET.parse(path).getroot()
@@ -1688,7 +1712,7 @@ def _junit_testcase_results(path: Path) -> dict[str, NodeIdResult] | None:
         testcase_id = _junit_testcase_id(testcase)
         result = _junit_testcase_result(testcase)
         prior = results.get(testcase_id)
-        results[testcase_id] = result if prior is None else min(prior, result, key=_by_node_id_precedence)
+        results[testcase_id] = result if prior is None else _folded_node_id_result(prior, result)
     return results
 
 
@@ -3970,6 +3994,39 @@ def _archive_collection_map(live_map: Path, archived_map: Path) -> None:
         )
 
 
+def _record_leg_outcomes(
+    report: Path,
+    run: verify_outcome_store.RunIdentity,
+    *,
+    worktree: Path,
+    module_prefix: str | None,
+    segment_label: str | None,
+    db_path: Path,
+) -> None:
+    """Record one junit report's tests under *run* in the verify outcome store; never raises.
+
+    A report that does not parse records nothing, so a leg that died before
+    writing one leaves no row behind.
+    """
+    try:
+        results = _junit_testcase_results(report)
+        if results is None:
+            return
+        verify_outcome_store.record_leg(
+            db_path, run,
+            leg=module_prefix or verify_evidence.GLOBAL_MODULE,
+            segment=segment_label,
+            executions=junit_executions.leg_executions(
+                results, worktree=worktree, module_prefix=module_prefix,
+            ),
+            recorded_at=datetime.now(UTC),
+        )
+    except Exception:  # observability may not fail a verify
+        logger.warning(
+            '_record_leg_outcomes: could not record %s into %s', report, db_path, exc_info=True,
+        )
+
+
 def _write_json_artifact(path: Path, payload: dict, caller: str) -> 'Path | None':
     """Write *payload* to *path* as indented UTF-8 JSON, or warn and return None."""
     try:
@@ -3990,8 +4047,12 @@ def _persist_verify_plan(
     attempt_id: 'int | None',
     task_id: 'str | None',
     archive_root: 'Path | None',
+    run_key: 'str | None' = None,
 ) -> None:
     """Persist the derived verify plan as an attempt artefact, green or red.
+
+    A recorded run's *run_key* is written into both copies, so the plan joins
+    the run's rows in the verify outcome store (verify_outcome_store.py).
 
     ``PlannedRun.reason`` — why a leg ran full-suite rather than file-scoped —
     otherwise reaches only the ``Verify plan:`` log line.  The archive copy is
@@ -4008,6 +4069,8 @@ def _persist_verify_plan(
     """
     if plan_dict is None:
         return
+    if run_key is not None:
+        plan_dict = {**plan_dict, 'run_key': run_key}
     if attempt_id is not None and (worktree / '.task').is_dir():
         _write_json_artifact(
             worktree / '.task' / 'verify' / f'attempt-{attempt_id}.plan.json',
@@ -5699,6 +5762,9 @@ class VerifyResult:
     # Off-wire, since the paths are this host's; a runner ships their cut
     # tables as `case_timings` instead (orchestrator/src/orchestrator/leg_timings.py).
     junit_reports: tuple[JunitReportRef, ...] = remote_gate.off_wire_field(default=(), compare=False)
+    # Task 12332: the key of this run's rows in orchestrator/src/orchestrator/verify_outcome_store.py,
+    # None when the run was not eligible to record; off-wire because a runner records no rows.
+    run_key: str | None = remote_gate.off_wire_field(default=None, compare=False)
     case_timings: tuple[LegCaseTimings, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
@@ -8445,8 +8511,12 @@ async def run_verification(
     admission_request: AdmissionRequest | None = None,
     junit_report: Path | None = None,
     in_verify_cache: bool = False,
+    outcome_run: verify_outcome_store.RunIdentity | None = None,
 ) -> VerifyResult:
     """Run test suite, linter, and type checker. Return structured result.
+
+    *outcome_run* names the run each archived junit report's tests are
+    recorded under in the verify outcome store; None records nothing.
 
     *in_verify_cache* is True when the verify joined the verify-result cache:
     only then is the ``cache_record`` built, saying what each leg that ran
@@ -9483,6 +9553,13 @@ async def run_verification(
             report, archive_root, task_id, _archive_attempt_id(attempt_id),
             module_prefix=module_prefix, segment_label=segment_label,
         )
+        if outcome_run is not None:
+            await asyncio.to_thread(
+                _record_leg_outcomes,
+                report, outcome_run,
+                worktree=worktree, module_prefix=module_prefix, segment_label=segment_label,
+                db_path=verify_outcomes_db(config.project_root),
+            )
     failing_test_ids_by_module = (
         {module_prefix: failing_test_ids}
         if module_prefix is not None and failing_test_ids is not None
@@ -10641,10 +10718,17 @@ async def run_scoped_verification(
     narrow_gate: NarrowGateDecision | None = None,
     only_modules: frozenset[str] | None = None,
     only_units: frozenset[str] | None = None,
+    chain_task_ids: tuple[str, ...] | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
     A narrow *narrow_gate* at role ``'merge'`` runs exactly its plan instead (docs/narrow-merge-gate.md).
+
+    A verify with an *archive_root* and a *task_id* records its tests in the
+    verify outcome store (verify_outcome_store.py) under a fresh run key, which
+    the result carries as ``run_key`` and the archived plan as ``'run_key'``.
+    *chain_task_ids* (role ``'merge'`` only) names the merge chain the run
+    verifies. Any other verify records nothing and returns ``run_key`` None.
 
     *only_modules* (role ``'task'`` only) makes the module-config branch run only the
     executed modules it names, each exactly as the full plan scopes it, and run them
@@ -10707,6 +10791,11 @@ async def run_scoped_verification(
             f'with only_modules={sorted(only_modules)!r}',
         )
     _check_only_units(only_units, role=role, only_modules=only_modules)
+    if chain_task_ids is not None and role != 'merge':
+        raise ValueError(
+            f'chain_task_ids name the merge chain a merge verify runs, so they need role=\'merge\': '
+            f'got role={role!r} with chain_task_ids={chain_task_ids!r}',
+        )
     if admission_plan is None:
         admission_plan = begin_plan(role, task_id=task_id)
     elif (admission_plan.role, admission_plan.task_id) != (role, task_id):
@@ -10714,6 +10803,13 @@ async def run_scoped_verification(
             f'an admission plan must carry its verify role and task: plan role='
             f'{admission_plan.role!r}, task_id={admission_plan.task_id!r}; verify role='
             f'{role!r}, task_id={task_id!r}',
+        )
+    outcome_run = None
+    if archive_root is not None and task_id is not None:
+        outcome_run = await _outcome_run(
+            worktree, config,
+            run_key=verify_outcome_store.new_run_key(),
+            role=role, task_id=task_id, attempt_id=attempt_id, chain_task_ids=chain_task_ids,
         )
     scoped_verify = _run_scoped_verification_body(
         worktree, config, module_configs, task_files,
@@ -10730,8 +10826,61 @@ async def run_scoped_verification(
         narrow_gate=narrow_gate,
         only_modules=only_modules,
         only_units=only_units,
+        outcome_run=outcome_run,
     )
-    return await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
+    result = await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
+    return replace(result, run_key=None if outcome_run is None else outcome_run.run_key)
+
+
+async def _outcome_run(
+    worktree: Path,
+    config: OrchestratorConfig,
+    *,
+    run_key: str,
+    role: Literal['merge', 'task'],
+    task_id: str,
+    attempt_id: int | None,
+    chain_task_ids: tuple[str, ...] | None,
+) -> verify_outcome_store.RunIdentity | None:
+    """The identity a recorded verify's rows carry; None, recording nothing, when it cannot be built.
+
+    The base sha is a task run's only, derived as ``GitOps.merge_base_with_main``
+    derives the one the task verify dispatch records.
+    """
+    sha_query = _worktree_git_sha(worktree, 'rev-parse', 'HEAD')
+    if role == 'task':
+        sha, base_sha = await asyncio.gather(
+            sha_query, _worktree_git_sha(worktree, 'merge-base', config.git.main_branch, 'HEAD'),
+        )
+    else:
+        sha, base_sha = await sha_query, None
+    try:
+        return verify_outcome_store.RunIdentity(
+            run_key=run_key,
+            stage=verify_outcome_store.Stage(role),
+            runner=verify_outcome_store.LOCAL_RUNNER,
+            task_id=task_id,
+            attempt=_archive_attempt_id(attempt_id),
+            sha=sha,
+            base_sha=base_sha,
+            chain_task_ids=chain_task_ids,
+        )
+    except (TypeError, ValueError):  # observability may not fail a verify
+        logger.warning('_outcome_run: verify run %s records nothing', run_key, exc_info=True)
+        return None
+
+
+_OUTCOME_GIT_TIMEOUT_SECS = 30.0
+
+
+async def _worktree_git_sha(worktree: Path, *args: str) -> str | None:
+    """The sha a git query answers in *worktree*; None when it fails."""
+    try:
+        result = await run_git(['git', *args], cwd=worktree, timeout=_OUTCOME_GIT_TIMEOUT_SECS)
+    except Exception:  # observability may not fail a verify
+        logger.warning('_worktree_git_sha: git %s failed in %s', ' '.join(args), worktree, exc_info=True)
+        return None
+    return result.stdout if result.ok and result.stdout else None
 
 
 async def _run_scoped_verification_body(
@@ -10753,9 +10902,11 @@ async def _run_scoped_verification_body(
     narrow_gate: NarrowGateDecision | None = None,
     only_modules: frozenset[str] | None = None,
     only_units: frozenset[str] | None = None,
+    outcome_run: verify_outcome_store.RunIdentity | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
+    run_key = None if outcome_run is None else outcome_run.run_key
     scope_cargo_enabled = config.scope_cargo
     _fanout_sem = _module_fanout_semaphore(config, role)
     in_verify_cache = _joined_cache_access(config, role, verify_cache) is not None
@@ -10769,6 +10920,7 @@ async def _run_scoped_verification_body(
             role=role,
             admission_request=plan_request(admission_plan, None if mc is None else mc.prefix, scope_kind),
             in_verify_cache=in_verify_cache,
+            outcome_run=outcome_run,
         )
 
     async def _verify_module(mc: ModuleConfig | None, scope_kind: str | None = None) -> 'VerifyResult':
@@ -10877,7 +11029,7 @@ async def _run_scoped_verification_body(
                         plan_dict = plan.to_dict()
                         _persist_verify_plan(
                             plan_dict, worktree, attempt_id=attempt_id,
-                            task_id=task_id, archive_root=archive_root,
+                            task_id=task_id, archive_root=archive_root, run_key=run_key,
                         )
                         aggregated = await _execute(plan, scoped, _verify_planned(plan))
                         aggregated.plan = plan_dict
@@ -10911,6 +11063,7 @@ async def _run_scoped_verification_body(
             lambda plan, scoped: _execute(plan, scoped, _verify_planned(plan)),
             lambda plan_dict: _persist_verify_plan(
                 plan_dict, worktree, attempt_id=attempt_id, task_id=task_id, archive_root=archive_root,
+                run_key=run_key,
             ),
         )
         if narrowed is not None:
@@ -11120,7 +11273,7 @@ async def _run_scoped_verification_body(
                 logger.info('Verify plan: %s', plan_dict)
                 _persist_verify_plan(
                     plan_dict, worktree, attempt_id=attempt_id,
-                    task_id=task_id, archive_root=archive_root,
+                    task_id=task_id, archive_root=archive_root, run_key=run_key,
                 )
                 # Reverse-dependency test widening (task 2607): the plan
                 # above is authoritative for file-classification scope (task
@@ -11354,7 +11507,7 @@ async def _run_scoped_verification_body(
                     logger.info('Verify plan: %s', plan_dict)
                 _persist_verify_plan(
                     plan_dict, worktree, attempt_id=attempt_id,
-                    task_id=task_id, archive_root=archive_root,
+                    task_id=task_id, archive_root=archive_root, run_key=run_key,
                 )
                 fallback_scope_kind = _test_scope_kind(fallback_plan, fallback.prefix)
 
@@ -11389,6 +11542,7 @@ async def _run_scoped_verification_body(
                         segment_chained_test=role != 'merge',
                         admission_request=plan_request(admission_plan, fallback.prefix, fallback_scope_kind),
                         in_verify_cache=in_verify_cache,
+                        outcome_run=outcome_run,
                     )
 
                 fallback_result = await _execute(fallback_plan, [fallback], _verify_fallback)

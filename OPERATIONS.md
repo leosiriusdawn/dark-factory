@@ -415,16 +415,18 @@ after 14 days without a write.
 Red verifies archive their per-leg `attempt-N[.<module>].<label>-<ts>.log`
 output and an `attempt-N[.<module>].summary-<ts>.json` beside it; GREEN and
 red alike archive `attempt-N.plan-<ts>.json` (the scope decision — which
-legs ran full-suite rather than file-scoped, and why) and, on the merge
-lane, a gzipped `attempt-N[.<module>].junit-<ts>.xml.gz` per-test report.
+legs ran full-suite rather than file-scoped, and why) and a gzipped
+`attempt-N[.<module>].junit-<ts>.xml.gz` per-test report: every task verify
+with an attempt id archives one (task 11794), and so does every merge verify
+under `merge_verify_breadth: full`.
 The greens are deliberate: a failures-only corpus answers questions about
 cost and scope with a red-conditioned sample.
 
 Three things a census must not assume:
 
-- **Junit exists only under `merge_verify_breadth: full`.** That is the
+- **Merge junit exists only under `merge_verify_breadth: full`.** That is the
   shipped default (`orchestrator/src/orchestrator/defaults.yaml`). A project
-  that opts down to `scoped` archives plans and logs but no junit at all.
+  that opts down to `scoped` archives plans and logs but no merge junit.
 - **The stem joins per-ATTEMPT, not per-module.** Merge verifies carry no
   attempt id, so their files stem at `attempt-1`. Logs and junit carry a
   `.<module>` infix; the plan does not — under per-module fan-out one plan
@@ -443,6 +445,126 @@ Retention is one policy for the whole tree: `.log`, `.json` and `.gz` are
 deleted past 30 days, then oldest-first until the tree is under 500MB
 (`verify.py::_prune_archive`). `flaky-ledger.jsonl` sits one level up, in
 `data/verify-logs/` itself, and is deliberately outside that sweep.
+
+### The per-test outcome store (`data/orchestrator/verify_outcomes.db`)
+
+Every test a recorded verify leg ran, kept past the verify-logs junit
+archive (30 days nominal, about 9 days under its size cap; task 12332). The
+code is `orchestrator/src/orchestrator/verify_outcome_store.py`; its path
+comes from `shared/src/shared/project_layout.py::verify_outcomes_db`.
+
+**What writes it.** A verify leg run by `verify.py::run_scoped_verification`
+with both `archive_root` and `task_id` set records each junit report it
+archives, at the moment it archives it, off the event loop. A recording
+failure logs a WARNING and never fails the verify. The verify does wait for
+each write, which follows the leg's gzip: about 0.5 s for a 13,000-test leg,
+plus up to the store's 5 s sqlite busy timeout when other legs and verifies
+hold its write lock. A write that waits longer is lost with that WARNING, so
+under heavy concurrent verify load the store can miss legs. That covers:
+
+- local task verifies with an attempt id (the workflow's and
+  `task_verify_dispatch`'s local path), stage `task`;
+- local merge verifies through `verify_runner.py::LocalRunner` under
+  `merge_verify_breadth: full`, the remote cross-check's local trust anchor
+  included, stage `merge`.
+
+Nothing else writes rows yet: remote and laptop runners (and so host
+preflights, which dispatch only to remote runners), on-main probes, the
+history leg (`merge_lane/history_leg.py`), the merge-lane gates that call
+`run_verification` directly, and the CLI `verify-merge` path. Their absence
+from the store is not evidence a verify did not run. Every row's `runner` is
+`local` today.
+
+**Tables and keys.**
+
+| Table | One row per | Key |
+|---|---|---|
+| `verify_run` | recorded verify run: `stage`, `runner`, `task_id`, `attempt` (1 for a merge verify), `sha` (the worktree HEAD), `base_sha` (task stage only: `git merge-base <main> HEAD`), `chain_task_ids` (merge stage: JSON array of the chain's task ids), `recorded_at` (its first leg) | `run_key` (unique), `id` |
+| `test_file` | test file, repo-relative path | `id`; `path` unique |
+| `test_node` | test, repo-relative pytest node id, its `file` and `function` (the node id without its `[param]` suffix) | `id`; `node_id` unique |
+| `test_day` | test × UTC day × stage × runner × leg, with summed counters | `(test, day, stage, runner, leg)` |
+| `test_file_run` | test file × run × leg, with summed counters | `(file, run, leg)` |
+| `test_non_passing` | failing or erroring execution: `leg`, `segment`, `outcome`, `exc_type`, `message` (first line, at most 500 chars) | `id` |
+
+`leg` is the leg's module prefix (`orchestrator`, `tests/scripts`, …), or
+`__global__` for a leg with none. `segment` is the segment label of a
+segmented leg, NULL otherwise. Every timestamp is UTC ISO-8601.
+
+**Counters.** `executions` counts every testcase, skips included; `failures`,
+`errors` and `skips` count those outcomes; `seconds` sums junit time (setup,
+call and teardown). A test that fails and then errors in teardown is one
+`fail` execution carrying both testcases' seconds. Only `fail` and `error` are
+non-passing and get a `test_non_passing` row; skips are counted, never listed.
+A file-run is green when no leg of that run failed or errored it. That green
+covers only the tests the run executed: tests the per-test verify cache
+replayed, and tests a failed-only retry or a narrow merge gate left out, are
+absent from the run, not passed in it. Compare `test_file_run.executions`
+across runs to spot a partial one.
+
+**The two-leg duplicate.** A merge verify runs the `tests/scripts` ids in two
+legs, the scripts leg and the tests/scripts leg. Both executions are kept,
+told apart by `leg`, which is part of both aggregate keys: both really ran and
+cost real seconds. To count distinct executions, pick one leg.
+
+**The run key.** A run with both `archive_root` and `task_id` mints one
+`run_key`. It is on `verify_run`, in the archived `attempt-N.plan-<ts>.json`
+as `run_key`, and in `workflow_verify` and `merge_verify` event data as
+`run_key`. The key is None exactly when the run was not eligible to record
+(no `archive_root` or no `task_id`). A key with no `verify_run` row means no
+leg reached the store: no report was written (no attempt id, `scoped` merge
+breadth, a killed leg), it did not parse, or the write failed. The key is off
+the remote wire, so a remote verdict's events carry None. A task-role red
+emits no `workflow_verify` row, so for it the archived plan's `run_key` is the
+join to the store.
+
+**The queries.** Read them through the API
+(`verify_outcome_store.node_totals`, `file_last_runs`, `file_run_totals`,
+`non_passing`, and `run_identity` for one run key), or read-only from a shell
+at the main checkout:
+
+```bash
+# node_totals: one test's counters per stage, runner and leg over a day range
+sqlite3 -readonly data/orchestrator/verify_outcomes.db "
+SELECT d.stage, d.runner, d.leg, SUM(d.executions), SUM(d.failures), SUM(d.errors),
+       SUM(d.skips), ROUND(SUM(d.seconds), 1)
+FROM test_day d JOIN test_node n ON n.id = d.test
+WHERE n.node_id = 'orchestrator/tests/test_verify.py::test_example'
+  AND d.day BETWEEN '2026-12-01' AND '2026-12-09'
+GROUP BY d.stage, d.runner, d.leg;"
+
+# file_last_runs: per stage, a file's last run and last green run
+sqlite3 -readonly data/orchestrator/verify_outcomes.db "
+SELECT r.stage, MAX(r.recorded_at) AS last_run,
+       MAX(CASE WHEN g.non_passing = 0 THEN r.recorded_at END) AS last_green
+FROM (SELECT fr.run, SUM(fr.failures + fr.errors) AS non_passing
+      FROM test_file_run fr JOIN test_file f ON f.id = fr.file
+      WHERE f.path = 'orchestrator/tests/test_verify.py' GROUP BY fr.run) g
+JOIN verify_run r ON r.id = g.run
+GROUP BY r.stage;"
+
+# file_run_totals: the costliest files per run since a day
+sqlite3 -readonly data/orchestrator/verify_outcomes.db "
+SELECT f.path, r.stage, r.runner, COUNT(DISTINCT fr.run) AS runs, SUM(fr.executions),
+       ROUND(SUM(fr.seconds) / COUNT(DISTINCT fr.run), 1) AS secs_per_run
+FROM verify_run r JOIN test_file_run fr ON fr.run = r.id JOIN test_file f ON f.id = fr.file
+WHERE r.recorded_at >= '2026-12-01'
+GROUP BY f.path, r.stage, r.runner ORDER BY secs_per_run DESC LIMIT 20;"
+
+# non_passing: every fail and error since a moment, with its run
+sqlite3 -readonly data/orchestrator/verify_outcomes.db "
+SELECT np.recorded_at, r.stage, r.task_id, r.sha, np.leg, n.node_id, np.outcome,
+       np.exc_type, np.message
+FROM test_non_passing np JOIN verify_run r ON r.id = np.run JOIN test_node n ON n.id = np.test
+WHERE np.recorded_at >= '2026-12-08' ORDER BY np.recorded_at, np.id;"
+```
+
+**Growth and retention.** Projected from the 2026-11-20..29 verify volume:
+`test_day` at most about 190-250k rows a day, `test_file_run` about 50k,
+`test_non_passing` about 30, `verify_run` about 7.5k a month. That is about
+0.4-0.5 GB a month for local runs alone, and up to about 1.2-1.5 GB a month
+once remote runners record. Nothing prunes the store yet: the verify-logs cap
+and `verify.py::_prune_archive` do not touch it, and its retention policy is
+task 13392.
 
 ### Per-leg pytest temp roots (tasks 10939, 11079)
 
