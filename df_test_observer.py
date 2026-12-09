@@ -1,0 +1,158 @@
+"""The function tracer: which first-party functions each test item ran, recorded on the
+interpreter's monitoring hook (``sys.monitoring``, PEP 669); leaf O2 of
+plans/verify-result-cache-prd-a7-per-test.md.
+
+``arm`` takes a monitoring tool id for one pytest session. Each item opens a window,
+and the monitoring callbacks add each code object that starts to run to the open
+window. When the item ends its window is frozen into an ``ItemFunctions``, which
+``FunctionTracer.take`` drains. A code object is named only then, lexically, so the
+tracer makes no filesystem call once armed. Importing this module has no side effect.
+"""
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Generator, Mapping
+from dataclasses import dataclass
+from types import CodeType, MappingProxyType
+from typing import Any
+
+import pytest
+
+TOOL_NAME = PLUGIN_NAME = 'df-test-observer'
+#: The monitoring tool ids sys.monitoring leaves unnamed: the named ones stay free for the tools that expect them.
+TOOL_IDS = (3, 4)
+
+#: The code objects a window saw, keyed by identity: equal code objects from two files must both stay.
+_Codes = dict[int, CodeType]
+
+
+@dataclass(frozen=True)
+class FunctionId:
+    """A first-party function: its repository-relative POSIX path, qualified name and def line."""
+
+    path: str
+    qualname: str
+    firstlineno: int
+
+
+@dataclass(frozen=True)
+class ItemFunctions:
+    """What one test item ran, by pytest's rootdir-relative node id."""
+
+    nodeid: str
+    functions: frozenset[FunctionId]
+    thread_functions: frozenset[FunctionId]
+    fixtures: Mapping[Any, frozenset[FunctionId]]
+
+
+@dataclass(frozen=True)
+class NotObserving:
+    """The tracer did not start, and why."""
+
+    reason: str
+
+
+def arm(config: pytest.Config, repo_root: str | os.PathLike[str]) -> FunctionTracer | NotObserving:
+    """Start tracing first-party code under *repo_root* for *config*'s session, until its cleanup."""
+    monitoring: Any = getattr(sys, 'monitoring', None)
+    tool_id = next(tool for tool in TOOL_IDS if monitoring.get_tool(tool) is None)
+    monitoring.use_tool_id(tool_id, TOOL_NAME)
+    tracer = FunctionTracer(monitoring, tool_id, _FirstParty(repo_root))
+    tracer._start()
+    config.pluginmanager.register(tracer, PLUGIN_NAME)
+    config.add_cleanup(tracer.stop)
+    return tracer
+
+
+class FunctionTracer:
+    """The armed tracer, registered with pytest under PLUGIN_NAME."""
+
+    def __init__(self, monitoring: Any, tool_id: int, first_party: _FirstParty) -> None:
+        self._monitoring = monitoring
+        self._tool_id = tool_id
+        self._first_party = first_party
+        self._disable = monitoring.DISABLE
+        self._current: _Codes | None = None
+        self._finished: list[ItemFunctions] = []
+        self._armed = False
+
+    def take(self) -> tuple[ItemFunctions, ...]:
+        """Every item finished since the last take, in the order they finished."""
+        finished, self._finished = tuple(self._finished), []
+        return finished
+
+    def stop(self) -> None:
+        """Release the tool id and its callbacks; a second stop does nothing."""
+        if not self._armed:
+            return
+        self._armed = False
+        self._current = None
+        monitoring, events = self._monitoring, self._monitoring.events
+        monitoring.set_events(self._tool_id, 0)
+        monitoring.register_callback(self._tool_id, events.PY_START, None)
+        monitoring.free_tool_id(self._tool_id)
+
+    def _start(self) -> None:
+        monitoring, events = self._monitoring, self._monitoring.events
+        self._armed = True
+        monitoring.register_callback(self._tool_id, events.PY_START, self._on_start)
+        monitoring.set_events(self._tool_id, events.PY_START)
+
+    def _on_start(self, code: CodeType, offset: int) -> object:
+        current = self._current
+        if current is not None:
+            current[id(code)] = code
+        return self._disable
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
+        codes: _Codes = {}
+        self._current = codes
+        self._monitoring.restart_events()
+        try:
+            return (yield)
+        finally:
+            self._current = None
+            self._finished.append(
+                ItemFunctions(item.nodeid, self._functions(codes), frozenset(), MappingProxyType({})),
+            )
+
+    def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
+        named = (self._first_party.function(code) for code in codes.copy().values())
+        return frozenset(function for function in named if function is not None)
+
+
+class _FirstParty:
+    """Names a code object's function when its file is first-party: under the repository
+    root, outside the interpreter's install, and not this module. Lexical and cached per
+    filename, so naming makes no filesystem call."""
+
+    def __init__(self, repo_root: str | os.PathLike[str]) -> None:
+        given = os.path.normpath(os.path.abspath(repo_root))
+        self._roots = tuple(dict.fromkeys((given, os.path.realpath(given))))
+        prefixes = {os.path.normpath(sys.prefix), os.path.normpath(sys.exec_prefix)}
+        self._installs = tuple(
+            prefix for prefix in prefixes if not any(_within(root, prefix) for root in self._roots)
+        )
+        self._own = os.path.normpath(__file__)
+        self._paths: dict[str, str | None] = {}
+
+    def function(self, code: CodeType) -> FunctionId | None:
+        filename = code.co_filename
+        if filename not in self._paths:
+            self._paths[filename] = self._repo_path(os.path.normpath(filename))
+        path = self._paths[filename]
+        return None if path is None else FunctionId(path, code.co_qualname, code.co_firstlineno)
+
+    def _repo_path(self, filename: str) -> str | None:
+        if filename == self._own or any(_within(filename, install) for install in self._installs):
+            return None
+        for root in self._roots:
+            if filename != root and _within(filename, root):
+                return filename[len(root.rstrip(os.sep)) + 1:].replace(os.sep, '/')
+        return None
+
+
+def _within(path: str, directory: str) -> bool:
+    return path == directory or path.startswith(directory.rstrip(os.sep) + os.sep)

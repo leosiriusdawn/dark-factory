@@ -11,6 +11,7 @@ import sys
 from collections.abc import Collection
 from pathlib import Path
 from types import FrameType
+from typing import Any
 
 import pytest
 
@@ -55,7 +56,8 @@ def _names(functions: Collection[FunctionId]) -> set[tuple[str, str]]:
 
 
 def _tool_count(name: str) -> int:
-    return sum(sys.monitoring.get_tool(tool) == name for tool in range(6))
+    monitoring: Any = getattr(sys, 'monitoring', None)
+    return sum(monitoring.get_tool(tool) == name for tool in range(6))
 
 
 @pytest.fixture
