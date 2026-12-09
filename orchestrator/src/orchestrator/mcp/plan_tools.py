@@ -61,7 +61,13 @@ from shared.mcp_markup_middleware import (
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.plan_deviation import DeviationRecord, UnknownDeviationKind
 
-from orchestrator import plan_decisions, plan_descope, premise_correction, quarantine_provenance
+from orchestrator import (
+    grant_edits,
+    plan_decisions,
+    plan_descope,
+    premise_correction,
+    quarantine_provenance,
+)
 from orchestrator.artifacts import (
     MARKUP_OUTBOX,
     Plan,
@@ -766,62 +772,9 @@ def _drop_plan_file(
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
         return {'status': 'error', 'message': 'No plan exists.'}
-
-    # Every refusal below returns BEFORE any artifacts.write_plan_model call — the
-    # module-wide convention that a refusal envelope always implies no write.
-    if not reason or not reason.strip():
-        return _with_markup_repairs(
-            {
-                'status': 'error',
-                'message': (
-                    f'Cannot drop {path!r} without a reason. Every drop must '
-                    'record WHY the entry was in scope and WHY the branch '
-                    'legitimately needed no edit to it — a drop with no '
-                    'recorded reason is the falsified provenance this tool '
-                    'exists to avoid.'
-                ),
-            },
-            markup_facts,
-        )
-
-    current = _coerce_files(plan.get('files'))
-    if path not in current:
-        return _with_markup_repairs(
-            {
-                'status': 'error',
-                'message': (
-                    f'{path!r} is not in the plan files list, so there is '
-                    'nothing to drop and no declaration to explain. Current '
-                    f'files: {current!r}'
-                ),
-            },
-            markup_facts,
-        )
-
-    # Scoped HERE rather than left to _confirm_plan's own empty-files check:
-    # the narrowing pass's dropping option never calls confirm_plan() at all,
-    # so that check never fires on this route.
-    if len(current) <= 1:
-        return _with_markup_repairs(
-            {
-                'status': 'error',
-                'message': (
-                    f'Refusing to drop {path!r}: it is the last file in the '
-                    'plan, and the plan must never be narrowed to an empty '
-                    'files list — an empty list is not a narrowed plan, it is '
-                    'an unchecked one. If nothing in the plan legitimately '
-                    'remains, call confirm_plan() instead and let the '
-                    'escalation triage the scope.'
-                ),
-            },
-            markup_facts,
-        )
-
-    plan['files'] = [f for f in current if f != path]
-    plan.setdefault('dropped_files', []).append({
-        'path': path,
-        'reason': reason,
-    })
+    refusal = _drop_file_from(plan, path, reason)
+    if refusal is not None:
+        return _with_markup_repairs({'status': 'error', 'message': refusal}, markup_facts)
     artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
     return _with_markup_repairs(
         {
@@ -830,6 +783,92 @@ def _drop_plan_file(
             'total_dropped': len(plan['dropped_files']),
             'files': len(plan['files']),
         },
+        markup_facts,
+    )
+
+
+def _drop_file_from(
+    plan: dict[str, Any],
+    path: str,
+    reason: str,
+    provenance: Mapping[str, str] = MappingProxyType({}),
+) -> str | None:
+    """Drop *path* from *plan* with *reason* and *provenance*, or return why not, mutating nothing.
+
+    The one home of the drop rules: a reason is required, the path must be
+    declared, and the plan is never narrowed to an empty files list.
+    """
+    if not reason or not reason.strip():
+        return (
+            f'Cannot drop {path!r} without a reason. Every drop must '
+            'record WHY the entry was in scope and WHY the branch '
+            'legitimately needed no edit to it — a drop with no '
+            'recorded reason is the falsified provenance this tool '
+            'exists to avoid.'
+        )
+
+    current = _coerce_files(plan.get('files'))
+    if path not in current:
+        return (
+            f'{path!r} is not in the plan files list, so there is '
+            'nothing to drop and no declaration to explain. Current '
+            f'files: {current!r}'
+        )
+
+    # Scoped HERE rather than left to _confirm_plan's own empty-files check:
+    # the narrowing pass's dropping option never calls confirm_plan() at all,
+    # so that check never fires on this route.
+    if len(current) <= 1:
+        return (
+            f'Refusing to drop {path!r}: it is the last file in the '
+            'plan, and the plan must never be narrowed to an empty '
+            'files list — an empty list is not a narrowed plan, it is '
+            'an unchecked one. If nothing in the plan legitimately '
+            'remains, call confirm_plan() instead and let the '
+            'escalation triage the scope.'
+        )
+
+    plan['files'] = [f for f in current if f != path]
+    plan.setdefault('dropped_files', []).append({'path': path, 'reason': reason, **provenance})
+    return None
+
+
+@_plan_mutation
+def _close_grant_step_unchanged(
+    artifacts: TaskArtifacts,
+    step_id: str,
+    confirmed_by_step: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Close pending grant step *step_id* without an edit, citing done step *confirmed_by_step*.
+
+    Drops each granted file the plan still declares through :func:`_drop_file_from`
+    and marks the grant step done at the confirming step's commit, in one write:
+    any refusal leaves plan.json unwritten (task 13175).
+    """
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists.'}
+    try:
+        closure = grant_edits.grant_closure(
+            plan, step_id=step_id, confirmed_by_step=confirmed_by_step, reason=reason,
+        )
+    except grant_edits.GrantClosureRefused as refused:
+        return _with_markup_repairs({'status': 'error', 'message': str(refused)}, markup_facts)
+    provenance = {'grant_step': step_id, 'confirmed_by_step': confirmed_by_step}
+    for path in closure.files:
+        refusal = _drop_file_from(plan, path, reason, provenance)
+        if refusal is not None:
+            return _with_markup_repairs({'status': 'error', 'message': refusal}, markup_facts)
+    grant_step = next(
+        item for column in ('prerequisites', 'steps') for item in plan.get(column) or []
+        if isinstance(item, dict) and item.get('id') == step_id
+    )
+    grant_step['status'] = 'done'
+    grant_step['commit'] = closure.commit
+    artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(
+        {'status': 'ok', 'step_id': step_id, 'commit': closure.commit, 'dropped': list(closure.files)},
         markup_facts,
     )
 
@@ -1963,6 +2002,33 @@ def _server_with_every_tool(
         # prose, exactly the leak class that guard exists for. A later
         # refactor to a batch/map signature would silently drop the guard.
         return _drop_plan_file(artifacts, path, reason)
+
+    @tool
+    @accepts_markup_override
+    def close_grant_step_unchanged(
+        step_id: str,
+        confirmed_by_step: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Close a pending grant step whose granted files a done step already confirmed need no change.
+
+        Use it only on a pending ``grant-<escalation id>`` step, and only when
+        a DONE plan step (cite it as ``confirmed_by_step``) already confirmed
+        that the granted files need no change. It drops each granted file the
+        plan still declares with your reason (``dropped_files`` keeps the
+        grant step and the confirming step beside it) and marks the grant step
+        done at the confirming step's commit. Do not make a cosmetic edit to
+        satisfy a grant step instead.
+
+        Args:
+            step_id: The pending grant step's id (``grant-<escalation id>``).
+            confirmed_by_step: The done, non-grant plan step that found the
+                granted files need no change.
+            reason: One line: why the granted files need no edit.
+        """
+        # Flat str parameters DELIBERATELY, as drop_plan_file: only flat
+        # strings get MarkupGuardMiddleware's inbound coverage.
+        return _close_grant_step_unchanged(artifacts, step_id, confirmed_by_step, reason)
 
     @tool
     @accepts_markup_override
