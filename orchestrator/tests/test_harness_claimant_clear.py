@@ -35,7 +35,9 @@ def config(tmp_path: Path) -> OrchestratorConfig:
     return OrchestratorConfig(project_root=tmp_path)
 
 
-def _make_harness(config: OrchestratorConfig, scheduler: Scheduler) -> Harness:
+def _make_harness(
+    config: OrchestratorConfig, scheduler: Scheduler, merge_requests: InFlightMergeRegistry | None = None,
+) -> Harness:
     """Build a minimal Harness for driving _run_slot directly.
 
     Mirrors test_harness_reblock_guard.py's ``_make_harness`` (Harness.__new__
@@ -62,7 +64,7 @@ def _make_harness(config: OrchestratorConfig, scheduler: Scheduler) -> Harness:
     harness.usage_gate = MagicMock()
     harness._merge_queue = asyncio.Queue()
     harness._merge_worker = None
-    harness._merge_inflight_registry = InFlightMergeRegistry()
+    harness._merge_inflight_registry = merge_requests or InFlightMergeRegistry()
     harness._task_verify_dispatcher = MagicMock()
     harness._verify_cache = MagicMock()
     harness.event_store = None
@@ -242,7 +244,8 @@ class TestQueuedMergeKeepsItsClaim:
     ):
         scheduler = _make_scheduler(config)
         log = _record_row_writes(scheduler, monkeypatch)
-        harness = _make_harness(config, scheduler)
+        merge_requests = InFlightMergeRegistry()
+        harness = _make_harness(config, scheduler, merge_requests)
         task_id = 'claimant-merge-queued'
 
         async def _workflow_stamps_its_own_identity() -> None:
@@ -256,7 +259,7 @@ class TestQueuedMergeKeepsItsClaim:
         )
         assignment = _dispatched(scheduler, task_id)
         request = asyncio.get_running_loop().create_future()
-        assert harness._merge_inflight_registry.acquire(task_id, task_id, request, request_id='req-1')
+        assert merge_requests.acquire(task_id, task_id, request, request_id='req-1')
 
         try:
             await harness._run_slot(assignment, SlotLease(task_id, harness.scheduler, asyncio.Semaphore(1)))

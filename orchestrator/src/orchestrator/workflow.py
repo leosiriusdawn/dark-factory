@@ -2019,9 +2019,6 @@ class TaskWorkflow:
         # workflow is constructed without a harness (e.g. some tests/evals);
         # compose_claimant_run_id callers treat that as an empty component.
         self._process_run_id: str | None = run_id
-        # Background asyncio.Task running _claimant_heartbeat_loop, started
-        # right after the dispatch stamp and cancelled in run()'s finally.
-        self._claimant_heartbeat_task: asyncio.Task | None = None
 
     @property
     def _filing_claimant_run_id(self) -> str:
@@ -3222,13 +3219,11 @@ class TaskWorkflow:
         # compares the two WHOLE, so they must not be able to drift; the
         # property's docstring also carries the `or ''` KNOWN HAZARD note that
         # used to live here.
+        # orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease refreshes the heartbeat from here on (task 10941).
         await self.scheduler.set_task_status(
             self.task_id, 'in-progress',
             claimant_run_id=self._filing_claimant_run_id,
             heartbeat_at=datetime.now(UTC).isoformat(),
-        )
-        self._claimant_heartbeat_task = asyncio.create_task(
-            self._claimant_heartbeat_loop(),
         )
 
         # Create worktree (captures base commit for stable diffs).
@@ -3368,100 +3363,6 @@ class TaskWorkflow:
                 ['git', 'rm', '-r', '--cached', '--', '.task/'],
                 cwd=self.worktree,
             )
-
-    async def _claimant_heartbeat_loop(self) -> None:
-        """Background loop refreshing heartbeat_at on a bounded cadence.
-
-        PRD task-status-authority C4/D4 (task 2188, omega1): guarantees the
-        claimant's heartbeat stays fresh even across one long phase (e.g. a
-        30-minute execute-agent call), which a phase-transition hook alone
-        would miss. Deliberately uses ``scheduler.set_task_claimant`` — never
-        ``set_task_status`` — so this refresh never re-triggers the
-        status-FSM/reconciliation. ``claimant_run_id`` is intentionally NOT
-        passed on each tick: this is a refresh of liveness, not a re-stamp of
-        identity. Runs until cancelled by :meth:`_stop_claimant_heartbeat`, or
-        returns at its first tick after the workflow enters DONE. Every path
-        reaches DONE only once the done row is confirmed, eval mode (which
-        writes no row) aside. Task 4667; why the stop sits after, never
-        before, that write: ``docs/prds/claimant-invariant-enforcement.md``
-        §"Contract (B+H)".
-        ``scheduler.set_task_claimant`` is itself best-effort, so a transient
-        failure here just means the next tick tries again.
-        """
-        # Defensive interval guard (task 2780): read the cadence once and bail
-        # loudly if it is not a positive real number. The only real-world
-        # trigger is a fully-mocked OrchestratorConfig in tests — production
-        # config is pydantic-schema-validated, so this branch is unreachable in
-        # prod and there is zero prod behaviour change. Without it, a bare
-        # MagicMock interval reaches ``asyncio.sleep(<MagicMock>)``, whose
-        # ``if delay <= 0`` raises ``TypeError: '<=' not supported between
-        # instances of MagicMock and int`` (MagicMock's comparison dunders
-        # default to NotImplemented) onto the (often shared, xdist) event loop,
-        # polluting a later innocent test. The ``isinstance`` check is FIRST so
-        # a MagicMock short-circuits (via ``or``) before the ``<= 0`` comparison
-        # that would itself raise that guarded TypeError. The heartbeat refresh
-        # is already documented as best-effort, so not running it under an
-        # invalid interval is safe; the WARNING keeps the exit loud
-        # (no-silent-fail-soft). Note: the cadence is read ONCE here rather than
-        # per iteration, so a mid-loop hot-reload of
-        # ``claimant_heartbeat_interval_secs`` does not take effect until the
-        # loop is next (re)started. This is intentional and harmless — the loop
-        # is per-task and short-lived, the interval is not a documented
-        # hot-reload knob, and reading once keeps the guard and the sleep using
-        # a single consistent value.
-        interval = self.config.claimant_heartbeat_interval_secs
-        if not isinstance(interval, (int, float)) or interval <= 0:
-            logger.warning(
-                'Task %s: claimant_heartbeat_interval_secs is not a positive '
-                'number (%r) — heartbeat loop exiting without running',
-                self.task_id,
-                interval,
-            )
-            return
-        while True:
-            await asyncio.sleep(interval)
-            if self.state is WorkflowState.DONE:
-                return
-            await self.scheduler.set_task_claimant(
-                self.task_id, heartbeat_at=datetime.now(UTC).isoformat(),
-            )
-
-    async def _stop_claimant_heartbeat(self) -> None:
-        """Cancel and await the heartbeat loop task, if one was started.
-
-        Called first from :meth:`_on_terminal_cleanups` (before the harness
-        clears the claimant at slot release) so the loop can never race that
-        slot-release clear with a re-stamp. The earlier terminal-write clear
-        has no such guarantee: the loop's DONE exit stops only ticks started
-        after DONE, and a tick already in flight at the done write can still
-        re-stamp ``heartbeat_at`` after it, which is why C4-E1 stays narrowed
-        to ``claimant_run_id`` (``docs/prds/claimant-invariant-enforcement.md``
-        §"Contract (B+H)"). A no-op when the loop was never started (e.g.
-        dispatch raised before reaching that point).
-
-        W9-θ: this now runs as the first entry of the ordered ``on_terminal``
-        list (moved out of ``_drive()``'s own ``finally``), so an unexpected
-        failure inside the loop itself (vs. the expected ``CancelledError``
-        from the ``.cancel()`` above) would otherwise propagate out of
-        ``CancellationScope.supervise`` and abort every LATER cleanup entry —
-        including lane release.  The loop's own refresh call is already
-        documented as best-effort; catching-and-logging here extends that
-        same guarantee to the loop's teardown, so one bad heartbeat tick can
-        never take down the rest of terminal cleanup.
-        """
-        if self._claimant_heartbeat_task is None:
-            return
-        self._claimant_heartbeat_task.cancel()
-        try:
-            await self._claimant_heartbeat_task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.exception(
-                f'Task {self.task_id}: claimant heartbeat loop failed '
-                f'(non-fatal — continuing terminal cleanup)'
-            )
-        self._claimant_heartbeat_task = None
 
     async def _drive(  # pyright: ignore[reportGeneralTypeIssues]
         self,
@@ -4089,13 +3990,10 @@ class TaskWorkflow:
         has stopped (:meth:`_disposition_info_l0s`); *drive_outcomes* is the
         cell ``run()`` fills with ``_drive()``'s outcome, read at exit time.
 
-        Replaces ``_drive()``'s old ``finally`` block (W9-θ): the same five
-        cleanups, in the same order (``stop_claimant_heartbeat`` first —
-        task 2188, PRD task-status-authority C4/D4 — so the heartbeat loop
-        can never race the harness's post-release claimant clear with a
-        stray refresh), relocated here so any long ``await`` anywhere inside
-        the scope is cancellable by construction, without needing its own
-        opt-in.
+        Replaces ``_drive()``'s old ``finally`` block (W9-θ): the same
+        cleanups, in the same order, relocated here so any long ``await``
+        anywhere inside the scope is cancellable by construction, without
+        needing its own opt-in.
 
         The ``release_lane`` entry is the kind-aware 1:1 replacement for the
         deleted ``sys.exc_info()`` ``_hard_cancel`` sniff (which used to
@@ -4115,9 +4013,6 @@ class TaskWorkflow:
         ``release_lane_for_terminal_task`` is a true no-op (no disk scan, no
         redundant ``cleanup_worktree``/``git branch -D`` retry).
         """
-        async def _stop_heartbeat(_kind: Literal['hard', 'soft'] | None) -> None:
-            await self._stop_claimant_heartbeat()
-
         async def _stop_steward(_kind: Literal['hard', 'soft'] | None) -> None:
             if self._steward:
                 await self._steward.stop()
@@ -4151,7 +4046,6 @@ class TaskWorkflow:
             self._cleanup_config_dir()
 
         return [
-            ('stop_claimant_heartbeat', _stop_heartbeat),
             ('stop_steward', _stop_steward),
             ('disposition_info_l0s', _disposition),
             ('cleanup_done_worktree', _cleanup_worktree),
