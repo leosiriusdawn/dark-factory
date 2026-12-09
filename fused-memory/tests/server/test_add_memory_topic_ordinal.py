@@ -18,6 +18,7 @@ from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_ordinal import (
     TOPIC_ORDINAL_ACK_KEY,
     TOPIC_ORDINAL_METADATA_KEY,
+    TopicOrdinalUnavailableReason,
 )
 from server.write_triage_harness import (
     TOPIC_MATCH_CONTENT,
@@ -101,6 +102,22 @@ class TestTopicWritesAreNumbered:
         assert persisted[TOPIC_ORDINAL_METADATA_KEY] == 26
 
     @pytest.mark.asyncio
+    async def test_the_standalone_fallback_after_a_failed_attach_keeps_the_stamp(self):
+        mock_service = _service(members=25)
+        mock_service.search.return_value = [search_candidate('canonical-A', 0.97)]
+        landed = configure_pass_through_add_memory(mock_service)
+        mock_service.add_memory.side_effect = [RuntimeError('attach write failed'), landed]
+        server = create_mcp_server(mock_service)
+
+        ack = await _call(server)
+
+        assert mock_service.add_memory.await_count == 2
+        fallback = mock_service.add_memory.await_args_list[1].kwargs['metadata']
+        assert fallback[TOPIC_ORDINAL_METADATA_KEY] == 26
+        assert PARENT_ID_KEY not in fallback
+        assert ack[TOPIC_ORDINAL_ACK_KEY]['ordinal'] == 26
+
+    @pytest.mark.asyncio
     async def test_sequential_writes_on_one_server_are_numbered_apart(self):
         mock_service = _service(members=25)
         server = create_mcp_server(mock_service)
@@ -120,6 +137,20 @@ class TestWritesOutsideATopicAreNotNumbered:
 
         ack = await _call(server, metadata={'source': 'notes'})
 
+        mock_service.get_memories_by_metadata.assert_not_awaited()
+        assert TOPIC_ORDINAL_ACK_KEY not in ack
+        assert TOPIC_ORDINAL_METADATA_KEY not in _persisted_metadata(mock_service)
+
+    @pytest.mark.asyncio
+    async def test_a_topic_write_that_never_reaches_mem0_reads_nothing_and_stamps_nothing(
+        self,
+    ):
+        mock_service = _service()
+        server = create_mcp_server(mock_service)
+
+        ack = await _call(server, category='decisions_and_rationale')
+
+        mock_service.add_memory.assert_awaited_once()
         mock_service.get_memories_by_metadata.assert_not_awaited()
         assert TOPIC_ORDINAL_ACK_KEY not in ack
         assert TOPIC_ORDINAL_METADATA_KEY not in _persisted_metadata(mock_service)
@@ -176,5 +207,6 @@ class TestAnUnreadableTopicStillWrites:
 
         mock_service.add_memory.assert_awaited_once()
         assert TOPIC_ORDINAL_METADATA_KEY not in _persisted_metadata(mock_service)
-        assert ack[TOPIC_ORDINAL_ACK_KEY]['topic'] == _TOPIC
-        assert ack[TOPIC_ORDINAL_ACK_KEY]['unavailable']
+        assert ack[TOPIC_ORDINAL_ACK_KEY] == {
+            'topic': _TOPIC, 'unavailable': TopicOrdinalUnavailableReason.READ_FAILED.value,
+        }
