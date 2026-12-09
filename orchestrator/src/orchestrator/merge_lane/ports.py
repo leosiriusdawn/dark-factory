@@ -146,9 +146,9 @@ class ClockPort(Protocol):
 
     def monotonic(self) -> float: ...
 
-    def newest_content_mtime(self, root: Path) -> float | None: ...
+    async def newest_content_mtime(self, root: Path) -> float | None: ...
 
-    def verify_cpu_ticks(self, root: Path) -> int | None: ...
+    async def verify_cpu_ticks(self, root: Path) -> int | None: ...
 
     async def sleep(self, secs: float) -> None: ...
 
@@ -269,9 +269,9 @@ class ProductionVerifier:
 class ProductionClock:
     """``ClockPort`` on the real clocks.
 
-    ``content_mtime`` and ``cpu_ticks`` resolve ``liveness.newest_content_mtime``
-    and ``liveness.verify_tree_cpu_ticks`` the way the verify resolvers do,
-    for the same reason.
+    ``content_mtime`` and ``cpu_ticks`` resolve ``liveness.newest_content_mtime`` and
+    ``liveness.verify_tree_cpu_ticks`` as the verify resolvers do, for the same reason;
+    both are blocking host I/O (a ``/proc`` walk, a worktree walk), so run off the loop thread.
     """
 
     content_mtime: Resolver[Callable[[Path], float | None]]
@@ -283,11 +283,11 @@ class ProductionClock:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def newest_content_mtime(self, root: Path) -> float | None:
-        return self.content_mtime()(root)
+    async def newest_content_mtime(self, root: Path) -> float | None:
+        return await asyncio.to_thread(self.content_mtime(), root)
 
-    def verify_cpu_ticks(self, root: Path) -> int | None:
-        return self.cpu_ticks()(root)
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
+        return await asyncio.to_thread(self.cpu_ticks(), root)
 
     async def sleep(self, secs: float) -> None:
         await asyncio.sleep(secs)

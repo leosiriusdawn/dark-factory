@@ -1344,10 +1344,10 @@ class _ShortSleepClock:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def newest_content_mtime(self, root: Path) -> float | None:
+    async def newest_content_mtime(self, root: Path) -> float | None:
         return None
 
-    def verify_cpu_ticks(self, root: Path) -> int | None:
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
         return None
 
     async def sleep(self, secs: float) -> None:

@@ -519,8 +519,8 @@ class InflightVerifyRun:
         lane, clock = self._lane, self._lane.clock
         watch = VerifyProgressWatch.start(
             clock.monotonic(),
-            cpu_ticks=clock.verify_cpu_ticks(self._merge_wt),
-            content_mtime=clock.newest_content_mtime(self._merge_wt),
+            cpu_ticks=await clock.verify_cpu_ticks(self._merge_wt),
+            content_mtime=await clock.newest_content_mtime(self._merge_wt),
         )
         probe_secs = self._progress_probe_secs()
         while True:
@@ -534,7 +534,7 @@ class InflightVerifyRun:
             if lane.halt.is_operator_halted:
                 return await self._abort_operator_halt()
             now = clock.monotonic()
-            watch = watch.observe(
+            watch = await watch.observe(
                 now,
                 dispatch_live=remote_dispatch_live(self._lease),
                 probe_every_secs=probe_secs,
