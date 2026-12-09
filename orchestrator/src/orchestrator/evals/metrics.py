@@ -25,7 +25,7 @@ from .measurement import UnmeasuredRecord, workflow_invocation_errors
 from .plan_predicates import is_scorable_plan
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable, Mapping, Sequence
 
     # TYPE_CHECKING only, deliberately: this module must not gain a RUNTIME
     # import of orchestrator.artifacts. read_decline_artifacts below reaches
@@ -135,6 +135,8 @@ class ProviderRefusalRecord(TypedDict):
     role: str
     status: int
     message: str
+    # Candidate-role invocations returned after this one; 0 means it was the run's last.
+    later_candidate_invocations: int
 
 
 REFUSAL_MESSAGE_CHARS = 2000
@@ -575,24 +577,46 @@ def workflow_taint_stamps(failures: tuple[FailedInvocation, ...]) -> TaintStamps
 
 
 def candidate_refusals(
-    failures: tuple[FailedInvocation, ...], role: RoleUnderTest,
+    usages: tuple[InvocationUsage, ...], failures: tuple[FailedInvocation, ...], role: RoleUnderTest,
 ) -> list[ProviderRefusalRecord]:
     """In dispatch order, each of *failures* that a provider refused with an HTTP status
-    while running one of *role*'s candidate workflow roles.
+    while running one of *role*'s candidate workflow roles, counting the candidate-role
+    *usages* that returned after it.
 
-    Raises TypeError for anything that is not a tuple.
+    Raises TypeError for an argument that is not a tuple, and ValueError for a failure
+    whose ``invocation_index`` does not name a usage of its own role.
     """
-    if not isinstance(failures, tuple):
-        raise TypeError(f'not a tuple of failed invocations: {failures!r}')
+    for name, value in (('invocation usages', usages), ('failed invocations', failures)):
+        if not isinstance(value, tuple):
+            raise TypeError(f'not a tuple of {name}: {value!r}')
     candidate_roles = CANDIDATE_WORKFLOW_ROLES[role]
     return [
         ProviderRefusalRecord(
             role=f.role, status=f.result.api_error_status,
             message=(f.result.output or '')[:REFUSAL_MESSAGE_CHARS],
+            later_candidate_invocations=_later_candidate_invocations(usages, f, candidate_roles),
         )
         for f in failures
         if f.role in candidate_roles and f.result.api_error_status is not None
     ]
+
+
+def _later_candidate_invocations(
+    usages: tuple[InvocationUsage, ...], failure: FailedInvocation, candidate_roles: frozenset[str],
+) -> int:
+    index = failure.invocation_index
+    usage_role = usages[index].route.role_name if 0 <= index < len(usages) else None
+    if usage_role != failure.role:
+        raise ValueError(
+            f'failed invocation {index} ran {failure.role!r}, '
+            f'but its usage is {usage_role or "no usage"!r}',
+        )
+    return sum(1 for usage in usages[index + 1:] if usage.route.role_name in candidate_roles)
+
+
+def terminal_refusal(refusals: Sequence[ProviderRefusalRecord]) -> ProviderRefusalRecord | None:
+    """The refusal of the run's last candidate invocation, or None when that invocation was not refused."""
+    return next((r for r in refusals if r['later_candidate_invocations'] == 0), None)
 
 
 def _parse_terminal_stamp(value: object) -> datetime | None:

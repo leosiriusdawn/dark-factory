@@ -866,7 +866,9 @@ def _candidate_refusals_or_unrecorded(
 ) -> dict[str, list[ProviderRefusalRecord]]:
     """The workflow's candidate refusals, or none (not recorded) when reading its record raised."""
     try:
-        return {'candidate_refusals': candidate_refusals(workflow.metrics.failed_invocations, role)}
+        return {'candidate_refusals': candidate_refusals(
+            workflow.metrics.invocation_usages, workflow.metrics.failed_invocations, role,
+        )}
     except Exception as e:
         logger.warning(f'Failed-invocation record unreadable for candidate refusals: {e}')
         return {}
@@ -977,7 +979,9 @@ async def collect_metrics(
         dispatched_models=dispatched,
         role_usage=usage_by_role,
         candidate_usage=candidate_usage(usage_by_role, role),
-        candidate_refusals=candidate_refusals(wf_metrics.failed_invocations, role),
+        candidate_refusals=candidate_refusals(
+            wf_metrics.invocation_usages, wf_metrics.failed_invocations, role,
+        ),
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
     _warn_refused_cell(task.get('id', '?'), taint)

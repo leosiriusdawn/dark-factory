@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 
 from orchestrator.evals.credits import CREDIT_TARIFFS, CreditPlan
-from orchestrator.evals.metrics import ProviderRefusalRecord
+from orchestrator.evals.metrics import ProviderRefusalRecord, terminal_refusal
 
 ExhaustionClassifier = Callable[[ProviderRefusalRecord], bool]
 
@@ -31,9 +31,11 @@ def exhaustion_classifier(plan: CreditPlan) -> ExhaustionClassifier | None:
 
 
 def plan_exhausted(model: str, refusals: Sequence[ProviderRefusalRecord]) -> bool:
-    """Whether *model*'s credit plan says the last of *refusals* means the plan is exhausted."""
+    """Whether *model*'s credit plan says the refusal of the run's last candidate invocation
+    means the plan is exhausted. A run whose last candidate invocation was not refused is not."""
     tariff = CREDIT_TARIFFS.get(model)
     classifier = exhaustion_classifier(tariff.plan) if tariff is not None else None
-    if classifier is None or not refusals:
+    terminal = terminal_refusal(refusals)
+    if classifier is None or terminal is None:
         return False
-    return classifier(refusals[-1])
+    return classifier(terminal)

@@ -11,7 +11,7 @@ Waiting on a usage cap belongs to the borrowed gate and
 that spent the cap-wait sanity bound, or that its provider refused on a limit,
 is excluded rather than scored. A subscription cell is charged the credits of
 its candidate's own tokens, and ends ``credits_exhausted`` when its plan's
-classifier reads the last refusal as exhaustion (``evals/credit_exhaustion.py``).
+classifier reads the refusal of its last candidate invocation as exhaustion (``evals/credit_exhaustion.py``).
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.credit_exhaustion import plan_exhausted
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
-from orchestrator.evals.metrics import EvalMetrics, reached_done
+from orchestrator.evals.metrics import EvalMetrics, reached_done, terminal_refusal
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import CAP_PATIENCE_SPENT_OUTCOME, PROVIDER_LIMIT_OUTCOME
 from orchestrator.evals.shadow_invocation import run_shadow_eval
@@ -165,7 +165,8 @@ def _cost_credits(request: CellRequest, metrics: EvalMetrics, started_at: dateti
 
 
 def _log_exhaustion(request: CellRequest, metrics: EvalMetrics, result_path: Path) -> None:
-    refusal = (metrics.candidate_refusals or [])[-1]
+    refusal = terminal_refusal(metrics.candidate_refusals or ())
+    assert refusal is not None, 'credits_exhausted is only read from a terminal refusal'
     logger.warning(
         f'Shadow cell {request.cell.cell_id}: {request.candidate.model} plan read as credits_exhausted '
         f'from its {refusal["role"]} refusal, HTTP {refusal["status"]}: {refusal["message"]} (result {result_path})'
