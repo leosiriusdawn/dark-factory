@@ -37,8 +37,8 @@ _LANE_LOGGER = 'orchestrator.merge_lane'
 _STILL_DOWN = 'still unavailable'
 
 
-class _Remote:
-    """A remote verify host whose probe answers the test sets."""
+class _UnprobeableRemote:
+    """A remote verify host whose probe answers the test sets, and whose cancel fails."""
 
     is_local: ClassVar[bool] = False
 
@@ -56,12 +56,19 @@ class _Remote:
     async def ensure_gate(self, *, event_store: Any = None, task_id: str | None = None) -> None:
         self.probes.append('ensure')
 
-    async def probe_clean(self) -> bool:
-        return True
+    async def cancel_verify(self) -> int:
+        return 1
 
     async def reap_idle_gates(self) -> ReapStamp | None:
         self.reaps += 1
         return self.reap_reading
+
+
+class _Remote(_UnprobeableRemote):
+    """A remote verify host that can also say whether a stale verify still runs there."""
+
+    async def probe_clean(self) -> bool:
+        return True
 
 
 class _Events(EventStore):
@@ -83,12 +90,13 @@ class _Scene:
         self, tmp_path: Path, *, hosts: tuple[str, ...] = (_HOST,),
         shared_set: set[str] | None = None,
         on_host_readmitted: Callable[[str], None] | None = None,
+        remote_type: type[_UnprobeableRemote] = _Remote,
     ) -> None:
         self.tmp_path = tmp_path
         self.clock = FakeClock()
         self.events = _Events()
         self.escalations = EscalationQueue(tmp_path / 'escalations')
-        self.remotes = {name: _Remote(name) for name in hosts}
+        self.remotes: dict[str, _UnprobeableRemote] = {name: remote_type(name) for name in hosts}
         self.allocator: HostAllocator | None = None
         self.holders: dict[str, str] = {}
         self.quarantine = HostQuarantine(
@@ -257,6 +265,22 @@ async def test_the_throttle_restarts_with_each_new_episode(
     scene.bench()
     await scene.sweep()
     assert _still_down_levels(caplog) == [logging.INFO]
+
+
+@pytest.mark.asyncio
+async def test_a_parked_slot_whose_runner_cannot_probe_clean_stays_parked(tmp_path: Path) -> None:
+    scene = _Scene(tmp_path, remote_type=_UnprobeableRemote)
+    assert scene.allocator is not None
+    lease = scene.allocator.acquire_remote()
+    assert lease is not None
+    await scene.allocator.cancel_and_release(lease, max_attempts=0)
+    scene.bench()
+
+    await scene.sweep()
+
+    assert scene.allocator.is_parked(_HOST) is True
+    assert scene.quarantine.unavailability(_HOST) is not None
+    assert scene.handed_out() is None
 
 
 @pytest.mark.asyncio
