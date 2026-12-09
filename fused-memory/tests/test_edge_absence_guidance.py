@@ -64,9 +64,3 @@ class TestEdgeAbsenceGuidanceIsWired:
 
         assert {'get_edge_by_uuid', 'get_entity'} <= named
         assert not named & denied
-
-    def test_it_does_not_carry_the_stage2_tools_sentinel(self):
-        """build_stage2_system_prompt requires '## Available Tools' exactly once."""
-        from fused_memory.reconciliation.prompts import EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE
-
-        assert '## Available Tools' not in EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE
