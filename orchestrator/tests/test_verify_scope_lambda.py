@@ -182,6 +182,44 @@ class TestRoleBreadthExecutionGoldens:
         )
 
     @pytest.mark.asyncio
+    async def test_task_role_family_spans_every_directory_the_test_command_collects(
+        self, tmp_path: Path,
+    ):
+        """Task 8503: through the real worktree lister, a scripts-shaped
+        module's family includes the guards under BOTH of its collected
+        directories, and no unmarked test joins it."""
+        guard_source = 'import pytest\npytestmark = pytest.mark.whole_tree_guard\n\ndef test_g():\n    pass\n'
+        tree = {
+            'scripts/tests/test_s_guard.py': guard_source,
+            'tests/scripts/test_t_guard.py': guard_source,
+            'tests/scripts/test_t_plain.py': 'def test_plain():\n    pass\n',
+            'scripts/tool.py': 'def tool():\n    return 1\n',
+        }
+        for relative, content in tree.items():
+            path = tmp_path / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        mc = ModuleConfig(
+            prefix='scripts',
+            test_command='uv run --project shared pytest tests/scripts/ scripts/tests/',
+        )
+        config = OrchestratorConfig(project_root=tmp_path)
+        config._module_configs = {'scripts': mc}
+
+        mock_run_verification = _run_verification_spy()
+        with patch.object(verify, 'run_verification', new=mock_run_verification):
+            result = await run_scoped_verification(
+                tmp_path, config, [mc], task_files=['scripts/tool.py'], role='task',
+            )
+
+        assert result.passed
+        (executed,) = _executed_module_configs(mock_run_verification)
+        assert executed.test_command is not None
+        assert 'tests/scripts/test_t_guard.py' in executed.test_command, executed.test_command
+        assert 'scripts/tests/test_s_guard.py' in executed.test_command, executed.test_command
+        assert 'test_t_plain.py' not in executed.test_command, executed.test_command
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize('role', ['task', 'merge'])
     async def test_docs_only_diff_zero_run_verification_calls(
         self, tmp_path: Path, role: Literal['task', 'merge'],

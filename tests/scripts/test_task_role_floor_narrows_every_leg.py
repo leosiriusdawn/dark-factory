@@ -81,15 +81,16 @@ def _task_role_pytest_run(mc: ModuleConfig, touched: str) -> PlannedRun:
     return run
 
 
-@pytest.mark.parametrize(('prefix', 'min_family_size'), [
-    pytest.param('orchestrator', 10, id='orchestrator'),
-    pytest.param('shared', 20, id='shared'),
-    pytest.param('fused-memory', 68, id='fused-memory'),
-    pytest.param('scripts', 63, id='scripts'),
+@pytest.mark.parametrize(('prefix', 'roots', 'min_family_size'), [
+    pytest.param('orchestrator', ('orchestrator/tests/',), 10, id='orchestrator'),
+    pytest.param('shared', ('shared/tests/',), 20, id='shared'),
+    pytest.param('fused-memory', ('fused-memory/tests/',), 68, id='fused-memory'),
+    pytest.param('scripts', ('scripts/tests/', 'tests/scripts/'), 63, id='scripts'),
 ])
 def test_the_task_role_floor_narrows_to_the_guard_family(
     discover_module_configs: Callable[[], dict[str, ModuleConfig]],
     prefix: str,
+    roots: tuple[str, ...],
     min_family_size: int,
 ) -> None:
     mc = discover_module_configs()[prefix]
@@ -102,7 +103,7 @@ def test_the_task_role_floor_narrows_to_the_guard_family(
     assert '— not narrowed' not in run.reason, run.reason
     outside_the_family = [
         target for target in run.scoped_targets
-        if not target.startswith(f'{prefix}/tests/') or not is_whole_tree_guard_module(_read(target))
+        if not target.startswith(roots) or not is_whole_tree_guard_module(_read(target))
     ]
     assert not outside_the_family, outside_the_family
     assert len(run.scoped_targets) >= min_family_size, (
@@ -111,14 +112,6 @@ def test_the_task_role_floor_narrows_to_the_guard_family(
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        'known gap, task 8503: the scripts leg enumerates its family from scripts/tests '
-        'only, though its test_command also collects tests/scripts. Fixing it XPASSes '
-        'this test; then drop the xfail.'
-    ),
-)
 def test_the_scripts_floor_runs_the_tests_scripts_guards(
     discover_module_configs: Callable[[], dict[str, ModuleConfig]],
 ) -> None:
@@ -126,6 +119,7 @@ def test_the_scripts_floor_runs_the_tests_scripts_guards(
 
     run = _task_role_pytest_run(mc, _first_production_file('scripts'))
 
-    assert any(target.startswith('tests/scripts/') for target in run.scoped_targets), (
-        list(run.scoped_targets)
-    )
+    for root in ('tests/scripts/', 'scripts/tests/'):
+        assert any(target.startswith(root) for target in run.scoped_targets), (
+            root, list(run.scoped_targets),
+        )

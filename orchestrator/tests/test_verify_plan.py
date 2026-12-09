@@ -1160,6 +1160,63 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
         assert run.scope_kind is ScopeKind.FILE_SCOPED
         assert run.scoped_targets == (_TOUCHED_TEST, *_GUARD_FAMILY)
 
+    # Task 8503: a module's family is drawn from every path its own
+    # test_command collects, not from <prefix>/tests alone.
+    _SCRIPTS_GUARD = 'scripts/tests/test_scripts_guard.py'
+    _TESTS_SCRIPTS_GUARD = 'tests/scripts/test_tests_scripts_guard.py'
+    _SCRIPTS_TREE = {
+        _SCRIPTS_GUARD: _GUARD_MARK_SOURCE,
+        _TESTS_SCRIPTS_GUARD: _GUARD_MARK_SOURCE,
+        'scripts/tests/test_scripts_plain.py': 'def test_plain():\n    pass\n',
+        'tests/scripts/test_tests_scripts_plain.py': 'def test_plain():\n    pass\n',
+    }
+
+    def _scripts_pytest_run(self, test_command: str) -> PlannedRun:
+        reader, list_py_under = _guard_family_seams(self._SCRIPTS_TREE)
+        mc = ModuleConfig(prefix='scripts', test_command=test_command)
+        plan = derive_verify_plan(
+            ['scripts/some_tool.py'], [mc], None, reader, role='task',
+            list_py_under=list_py_under,
+        )
+        run = _run_for(plan, 'scripts', 'pytest:')
+        assert run is not None
+        return run
+
+    def test_a_two_target_command_narrows_to_guards_from_both_directories(self):
+        run = self._scripts_pytest_run(
+            'uv run --project shared pytest tests/scripts/ scripts/tests/ --tb=short -q',
+        )
+        assert run.scope_kind is ScopeKind.FILE_SCOPED, run.reason
+        assert run.scoped_targets == (self._SCRIPTS_GUARD, self._TESTS_SCRIPTS_GUARD)
+
+    def test_the_family_comes_only_from_directories_the_test_command_collects(self):
+        """The family must stay a subset of the suite the module runs."""
+        run = self._scripts_pytest_run('uv run --project shared pytest tests/scripts/')
+        assert run.scoped_targets == (self._TESTS_SCRIPTS_GUARD,)
+
+    def test_a_target_resolves_against_the_command_directory_and_drops_its_node_id(self):
+        reader, list_py_under = _guard_family_seams()
+        mc = ModuleConfig(
+            prefix='orchestrator',
+            test_command='uv run --directory orchestrator pytest tests/test_guard_a.py::test_x',
+        )
+        plan = derive_verify_plan(
+            SOURCE_ONLY_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
+        )
+        run = _run_for(plan, 'orchestrator', 'pytest:')
+        assert run is not None
+        assert run.scoped_targets == (_GUARD_A,)
+
+    def test_a_command_naming_no_target_enumerates_the_prefix_tests_tree(self):
+        reader, list_py_under = _guard_family_seams()
+        mc = ModuleConfig(prefix='orchestrator', test_command='uv run --directory orchestrator pytest')
+        plan = derive_verify_plan(
+            SOURCE_ONLY_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
+        )
+        run = _run_for(plan, 'orchestrator', 'pytest:')
+        assert run is not None
+        assert run.scoped_targets == _GUARD_FAMILY
+
 
 # ---------------------------------------------------------------------------
 # derive_verify_plan: merge role + merge_verify_breadth fork (λ, task 2589 step-5: RED)
@@ -2892,7 +2949,7 @@ class TestPlanRecordScopedTargets:
             type_check_command=MODULE_LINT_COMMANDS['orchestrator'].replace(
                 'ruff check', 'npx pyright',
             ),
-            test_command='uv run pytest tests/ --timeout=300',
+            test_command='uv run --directory orchestrator pytest tests/ --timeout=300',
         )
 
         # -- role='merge': both slots FILE_SCOPED, and their records differ. --
