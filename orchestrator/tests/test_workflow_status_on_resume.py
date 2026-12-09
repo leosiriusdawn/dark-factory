@@ -229,8 +229,9 @@ def _make_granting_steward(
     can be exercised end-to-end via ``workflow.run()``.
 
     By default it resolves inside ``start()``, before the wait records which
-    rulings are this round's. *during_the_wait* resolves after a short delay
-    instead, as a live steward does, so the grant answers this round.
+    rulings are this round's. *during_the_wait* resolves once the wait's entry
+    scan of resolved records has run, as a live steward does, so the grant
+    answers this round.
     """
 
     class _FakeSteward:
@@ -247,12 +248,29 @@ def _make_granting_steward(
 
         async def start(self) -> None:
             if during_the_wait:
-                self._resolving = asyncio.create_task(self._resolve_after_a_delay())
+                entry_scanned = self._signal_the_wait_entry_scan()
+                self._resolving = asyncio.create_task(self._resolve_after(entry_scanned))
             else:
                 self._resolve()
 
-        async def _resolve_after_a_delay(self) -> None:
-            await asyncio.sleep(0.05)
+        @staticmethod
+        def _signal_the_wait_entry_scan() -> asyncio.Event:
+            loop = asyncio.get_running_loop()
+            entry_scanned = asyncio.Event()
+            unwrapped = queue.get_by_task
+
+            def get_by_task(*args, **kwargs):
+                found = unwrapped(*args, **kwargs)
+                if kwargs.get('status') == 'resolved':
+                    vars(queue).pop('get_by_task', None)
+                    loop.call_soon_threadsafe(entry_scanned.set)
+                return found
+
+            queue.get_by_task = get_by_task  # type: ignore[method-assign]
+            return entry_scanned
+
+        async def _resolve_after(self, entry_scanned: asyncio.Event) -> None:
+            await entry_scanned.wait()
             self._resolve()
 
         def _resolve(self) -> None:
