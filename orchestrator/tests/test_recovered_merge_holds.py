@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -31,6 +32,7 @@ from _startup_harness import (
     start_real_merge_worker,
 )
 from escalation.queue import EscalationQueue
+from shared.merge_rejoin_record import RejoinKind, RejoinStamp
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
 
@@ -39,7 +41,12 @@ from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.module_charter import derive_modules
 from orchestrator.pin_reservation import PinOrder
-from orchestrator.recovered_merge_holds import LockRestoreReason
+from orchestrator.recovered_merge_holds import (
+    HoldShortfall,
+    LockRestoreReason,
+    OverdueRejoin,
+    RecoveredMergeHolds,
+)
 from orchestrator.scheduler import Scheduler
 
 pytestmark = pytest.mark.medium
@@ -451,3 +458,169 @@ class TestRestoredHoldEndsWithItsRequest:
 
         block_write.assert_not_awaited()
         assert _TID in scheduler.get_state_snapshot().pin_reservations
+
+
+_STAMPED_AT = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
+
+
+def _stamp(request_id: str = 'mr-rejoined', files: list[str] = _FILES) -> RejoinStamp:
+    return RejoinStamp(
+        request_id=request_id,
+        outcome_kind=RejoinKind.CONTENT_CONFLICT,
+        reason='rebase conflict',
+        tip=None,
+        stamped_at=_STAMPED_AT.isoformat(),
+        files=tuple(files),
+    )
+
+
+def _holds(scene: _Scene) -> RecoveredMergeHolds:
+    return RecoveredMergeHolds(
+        scene.scheduler, lock_depth=scene.harness.config.lock_depth, event_store=scene.store,
+    )
+
+
+async def _restored(scene: _Scene) -> tuple[RecoveredMergeHolds, SimpleNamespace]:
+    holds = _holds(scene)
+    request = _request()
+    await holds.restore([request])
+    assert holds.holds(_TID, request.request_id)
+    return holds, request
+
+
+@pytest.mark.asyncio
+class TestARejoinStampOwnsTheHold:
+    async def test_hand_to_stamp_keeps_the_keys_and_moves_the_owner(self, tmp_path: Path) -> None:
+        scene = _scene(tmp_path)
+        holds, request = await _restored(scene)
+        stamp = _stamp(request.request_id)
+
+        holds.hand_to_stamp(_TID, request.request_id, stamp)
+
+        assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
+        assert not holds.holds(_TID, request.request_id)
+        assert scene.scheduler.holds_restored(_TID)
+        assert holds.stamp_owned(_TID) == stamp
+        holds.release(_TID, request.request_id)
+        assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
+        assert _event_data(scene.store, 'lock_released', _TID) == []
+
+    @pytest.mark.parametrize('status', ['pending', 'in-progress'])
+    async def test_a_stamp_restores_its_files_at_startup(self, tmp_path: Path, status: str) -> None:
+        scene = _scene(tmp_path, status=status)
+        holds = _holds(scene)
+        stamp = _stamp()
+
+        await holds.restore_from_stamps([(_TID, stamp)])
+
+        assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
+        [acquired] = _event_data(scene.store, 'lock_acquired', _TID)
+        assert acquired['reason'] == LockRestoreReason.REJOIN_STAMP == 'rejoin_stamp'
+        assert holds.stamp_owned(_TID) == stamp
+        assert scene.scheduler.holds_restored(_TID)
+
+    async def test_a_task_its_journalled_request_restored_is_skipped(self, tmp_path: Path) -> None:
+        scene = _scene(tmp_path)
+        holds, request = await _restored(scene)
+
+        await holds.restore_from_stamps([(_TID, _stamp())])
+
+        assert len(_event_data(scene.store, 'lock_acquired', _TID)) == 1
+        assert holds.holds(_TID, request.request_id)
+        assert holds.stamp_owned(_TID) is None
+
+    @pytest.mark.parametrize('status', ['done', 'cancelled', 'blocked'])
+    async def test_a_task_not_waiting_for_dispatch_restores_nothing(
+        self, tmp_path: Path, status: str,
+    ) -> None:
+        scene = _scene(tmp_path, status=status)
+        holds = _holds(scene)
+
+        await holds.restore_from_stamps([(_TID, _stamp())])
+
+        assert _TID not in _held(scene.scheduler)
+        assert holds.stamp_owned(_TID) is None
+
+    async def test_a_contested_key_is_named(self, tmp_path: Path) -> None:
+        scene = _scene(tmp_path)
+        [taken] = _keys(scene.harness, ['a.py'], '41')
+        assert scene.scheduler.lock_table.try_acquire('41', [taken])
+        holds = _holds(scene)
+        stamp = _stamp()
+
+        await holds.restore_from_stamps([(_TID, stamp)])
+
+        [incomplete] = _event_data(scene.store, 'recovered_merge_hold_incomplete', _TID)
+        assert incomplete['cause'] == 'contested'
+        assert incomplete['request_id'] == stamp.request_id
+        assert incomplete['unheld'] == [taken]
+
+    async def test_an_unread_stamp_lookup_is_named_and_restores_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _scene(tmp_path)
+        holds = _holds(scene)
+
+        await holds.restore_from_stamps(RuntimeError('metadata lookup down'))
+
+        assert _held(scene.scheduler) == {}
+        [incomplete] = scene.store.fetch_events_by_type('recovered_merge_hold_incomplete')
+        assert incomplete['data']['cause'] == HoldShortfall.STAMPS_UNREAD == 'stamps_unread'
+        assert incomplete['data']['error'] == "RuntimeError('metadata lookup down')"
+
+
+@pytest.mark.asyncio
+class TestAStampOwnedHoldIsBounded:
+    async def _stamp_owned(self, tmp_path: Path) -> tuple[_Scene, RecoveredMergeHolds, RejoinStamp]:
+        scene = _scene(tmp_path, status='pending')
+        holds = _holds(scene)
+        stamp = _stamp()
+        await holds.restore_from_stamps([(_TID, stamp)])
+        return scene, holds, stamp
+
+    async def test_an_undispatched_stamp_older_than_the_wait_is_overdue(self, tmp_path: Path) -> None:
+        _scene_, holds, stamp = await self._stamp_owned(tmp_path)
+        now = _STAMPED_AT + timedelta(hours=7)
+
+        [overdue] = holds.overdue_rejoins(now, 6 * 3600)
+
+        assert overdue == OverdueRejoin(task_id=_TID, stamp=stamp, age_secs=7 * 3600)
+
+    async def test_a_younger_stamp_is_not_overdue(self, tmp_path: Path) -> None:
+        _scene_, holds, _stamp_ = await self._stamp_owned(tmp_path)
+
+        assert holds.overdue_rejoins(_STAMPED_AT + timedelta(hours=5), 6 * 3600) == []
+
+    async def test_a_dispatch_ends_the_stamps_ownership(self, tmp_path: Path) -> None:
+        scene, holds, _stamp_ = await self._stamp_owned(tmp_path)
+        scene.scheduler.get_tasks = AsyncMock(return_value=[make_task(_TID, 'high', _FILES)])
+        scene.scheduler.finish_startup()
+        assignment = await scene.scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == _TID
+
+        assert holds.overdue_rejoins(_STAMPED_AT + timedelta(hours=7), 6 * 3600) == []
+        assert holds.stamp_owned(_TID) is None
+        assert _TID in _held(scene.scheduler)
+
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
+    async def test_a_landed_or_cancelled_task_releases_the_hold(
+        self, tmp_path: Path, status: str,
+    ) -> None:
+        scene, holds, _stamp_ = await self._stamp_owned(tmp_path)
+
+        holds.release_void({_TID: status})
+
+        assert _TID not in _held(scene.scheduler)
+        assert len(_event_data(scene.store, 'lock_released', _TID)) == 1
+        assert holds.stamp_owned(_TID) is None
+
+    @pytest.mark.parametrize('status', ['pending', 'blocked', 'deferred'])
+    async def test_a_task_still_owed_its_rejoin_keeps_the_hold(
+        self, tmp_path: Path, status: str,
+    ) -> None:
+        scene, holds, stamp = await self._stamp_owned(tmp_path)
+
+        holds.release_void({_TID: status})
+
+        assert _held(scene.scheduler)[_TID] == _keys(scene.harness, _FILES)
+        assert holds.stamp_owned(_TID) == stamp
