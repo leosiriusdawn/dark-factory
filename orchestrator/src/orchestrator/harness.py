@@ -178,6 +178,7 @@ from orchestrator.fleet_heartbeat import (
 )
 from orchestrator.fm_retry import is_fm_null_sentinel
 from orchestrator.git_ops import GitOps, classify_worktree_entry
+from orchestrator.grant_edits import grants_to_fold
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
 from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
@@ -18749,7 +18750,7 @@ class Harness:
             with arts.plan_mutex():
                 plan = arts.read_plan()
                 current = plan.get('files') or []
-                union = current + [f for f in granted if f not in current]
+                union = current + grants_to_fold(granted, plan)
                 if union == current:
                     # The overwhelmingly common case (a resume with no NEW
                     # files): costs neither a plan rewrite nor an update_task

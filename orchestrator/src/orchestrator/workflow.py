@@ -188,7 +188,12 @@ from orchestrator.git_ops import (
     _run,
     is_wip_safety_commit,
 )
-from orchestrator.grant_edits import append_grant_steps, granted_files, unmade_grant_edits
+from orchestrator.grant_edits import (
+    append_grant_steps,
+    granted_files,
+    grants_to_fold,
+    unmade_grant_edits,
+)
 from orchestrator.implementer_brief_variant import execute_iteration_cap
 from orchestrator.invocation_sidecar import InvocationSidecar
 from orchestrator.l0_promotion import promote_l0_to_l1
@@ -3697,10 +3702,9 @@ class TaskWorkflow:
                     # escalation records, not from the prose in `carried`.
                     granted = await self._collect_granted_files()
                     if granted:
-                        current_files = self.plan.get('files', [])
-                        new_files = current_files + [
-                            f for f in granted if f not in current_files
-                        ]
+                        plan = self._plan_for_grant_fold()
+                        current_files = plan.get('files', [])
+                        new_files = current_files + grants_to_fold(granted, plan)
                         # Fire whenever the grant actually WIDENS the file
                         # set — not only on a module-set change. A
                         # same-package sibling grant leaves the module set
@@ -11322,6 +11326,14 @@ class TaskWorkflow:
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
         self.escalation_queue.submit(esc)
+
+    def _plan_for_grant_fold(self) -> dict:
+        """plan.json on disk, so a grant fold never writes back a file a stale in-memory copy still lists (task 13175).
+
+        Falls back to ``self.plan`` when there is no plan on disk with files.
+        """
+        live = self._live_plan() if self.artifacts is not None else {}
+        return live if live.get('files') else self.plan
 
     def _live_plan(self) -> dict:
         """plan.json as it is on disk NOW — what every prompt builder renders.
