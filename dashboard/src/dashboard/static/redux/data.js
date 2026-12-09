@@ -227,7 +227,7 @@ window.DF_DATA = {
   //   than a zero.
   //   Each rows Datum's value is a list of rows shaped {id, project, title,
   //   status, agent, started, loops, attempts, lane, phase, lane_state,
-  //   runtime_offline, deps, meta_files, train, external_deps, prd,
+  //   runtime_offline, deps, train, external_deps, prd,
   //   claimant_run_id, heartbeat_at, stranded, created_at,
   //   created_at_source}, plus `deferral` on a deferred
   //   row from a backend that emits it: dashboard/src/dashboard/data/

@@ -67,8 +67,8 @@ fetches them for the selected task from
                                      # UNCHANGED: True for every non-'ok' member.
         'deps': [{'id': 'dark_factory/T-15', 'done': True}, ...],  # titled client-side from
                                                                  # the dep's own row
-        'meta_files': ['src/...py', ...],  # taskmaster metadata.files; retained on API for
-                                           # debugging/tooling — no frontend UI reads it directly
+        'meta_files': ['src/...py', ...],  # taskmaster metadata.files; in-process only (the
+                                           # scheduler's lock set) — wire_rows strips it
         'train': {'id': 'demo', 'order': 0},  # present when metadata.train is set; None otherwise
         'deferral': {...},  # ONLY on a deferred row: dashboard.data.deferral_summary's summary,
                             # or None when the row carries no record
@@ -400,6 +400,22 @@ def _minutes_since(iso: str | None, *, now: datetime | None = None) -> int | Non
     delta = resolve_now(now) - ts
     minutes = int(delta.total_seconds() // 60)
     return max(minutes, 0)
+
+
+IN_PROCESS_ROW_FIELDS: frozenset[str] = frozenset({'meta_files'})
+"""The row fields only in-process consumers read; never served.
+
+``scheduler.py::_compose_rows`` derives each task's lock set from
+``meta_files``. :func:`wire_rows` strips these before a row crosses the wire.
+"""
+
+
+def wire_rows(rows: list[dict]) -> list[dict]:
+    """*rows* as served: new dicts without the :data:`IN_PROCESS_ROW_FIELDS`."""
+    return [
+        {key: value for key, value in row.items() if key not in IN_PROCESS_ROW_FIELDS}
+        for row in rows
+    ]
 
 
 def _build_task_row(
