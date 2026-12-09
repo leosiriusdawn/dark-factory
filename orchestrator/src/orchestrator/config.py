@@ -43,7 +43,7 @@ from shared.project_layout import (
     scheduler_overrides_db,
 )
 from shared.secret_env import redact_secret_env_values
-from shared.task_metadata import KNOWN_ROLE_NAMES
+from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 
@@ -6812,25 +6812,32 @@ class OrchestratorConfig(BaseSettings):
         taking down orchestrator startup over one mis-keyed role. A key outside
         KNOWN_ROLE_NAMES (e.g. 'judg', 'implementor') is silently never read by
         _build_agent_env's ``role_env_overrides.get(role.name, {})`` lookup --
-        this makes that silent no-op visible at config load/reload.
+        this makes that silent no-op visible at config load/reload. A name in
+        shared.task_metadata.RETIRED_ROLE_NAMES warns as retired: it stays
+        accepted only for old task-metadata model_overrides pins, which no
+        operator YAML carries.
 
-        CAVEAT: KNOWN_ROLE_NAMES is a superset that also includes the
-        collapsed config-only key 'reviewer' and the retired names in
-        shared.task_metadata.RETIRED_ROLE_NAMES, which pass this check but
-        are still inert here -- exactly as documented for
+        CAVEAT: the collapsed config-only key 'reviewer' passes this check but
+        is still inert here -- exactly as documented for
         metadata.model_overrides -- because _build_agent_env keys strictly on
         the full dispatch role.name (e.g. 'reviewer_comprehensive'), never the
-        collapsed key. This validator only catches keys that are not even a
-        recognized role name at all.
+        collapsed key.
         """
+        live_role_names = KNOWN_ROLE_NAMES - RETIRED_ROLE_NAMES
         for role_name in v:
-            if role_name not in KNOWN_ROLE_NAMES:
+            if role_name in RETIRED_ROLE_NAMES:
+                logger.warning(
+                    'role_env_overrides: retired role %r -- no dispatch site uses '
+                    'it, so this entry is never read by _build_agent_env; remove it',
+                    role_name,
+                )
+            elif role_name not in live_role_names:
                 logger.warning(
                     'role_env_overrides: unrecognized role %r (known roles: %s) -- '
                     'this entry is silently never read by _build_agent_env; check '
                     'for a typo',
                     role_name,
-                    sorted(KNOWN_ROLE_NAMES),
+                    sorted(live_role_names),
                 )
         return v
 

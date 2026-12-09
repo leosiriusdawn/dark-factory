@@ -842,7 +842,7 @@ unblock_auto:
 # coerces to None, which this dict[str, str] field rejects) rather than
 # silently forwarding an empty auth token.
 #
-# Unrecognized role-name keys (typos) log a WARNING at config load/reload
+# Unrecognized (typo'd) or retired role-name keys log a WARNING at config load/reload
 # instead of being silently never read -- see
 # OrchestratorConfig._warn_unknown_role_env_overrides_keys.
 #

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 from click.testing import CliRunner
+from shared.task_metadata import RETIRED_ROLE_NAMES
 
 import orchestrator.config
 from orchestrator.cli import main
@@ -261,6 +262,30 @@ def test_a_stale_retired_role_knob_never_fails_a_reload(tmp_path, monkeypatch, r
 
     assert report['reloaded'] is True
     assert report['error'] is None
+
+
+def _role_env_override_warnings(caplog, role_name: str) -> list[str]:
+    with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+        config = OrchestratorConfig(
+            role_env_overrides={role_name: {'ANTHROPIC_BASE_URL': 'https://example.invalid'}}
+        )
+    assert role_name in config.role_env_overrides
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.usefixtures("code_default_config")
+@pytest.mark.parametrize('retired_role', sorted(RETIRED_ROLE_NAMES))
+def test_a_stale_retired_role_env_override_warns_as_retired(caplog, retired_role):
+    warnings = _role_env_override_warnings(caplog, retired_role)
+    assert any(repr(retired_role) in w and 'retired' in w for w in warnings), warnings
+
+
+@pytest.mark.usefixtures("code_default_config")
+def test_the_unrecognized_role_warning_lists_only_live_roles(caplog):
+    warnings = _role_env_override_warnings(caplog, 'judg')
+    typo_warnings = [w for w in warnings if "'judg'" in w]
+    assert typo_warnings, warnings
+    assert not any(name in w for w in typo_warnings for name in RETIRED_ROLE_NAMES)
 
 
 def test_load_config_clean_config_empty_census(tmp_path, monkeypatch):
