@@ -206,14 +206,52 @@ class TestConsumerTests:
         assert run.kept_by == ()
 
 
+NARROWED_SCENARIOS = {
+    'production_with_guard_family': 'orchestrator',
+    'test_only': 'orchestrator',
+    'fallback_test_only': FALLBACK_PREFIX,
+    'screened': 'orchestrator',
+}
+
+
+def narrowed_run(scenario: str) -> PlannedRun:
+    run = pytest_run(SCENARIOS[scenario], NARROWED_SCENARIOS[scenario])
+    assert run.scope_kind is ScopeKind.FILE_SCOPED
+    assert run.kept_by
+    return run
+
+
+def assert_kept_targets_are_scoped_in_order(run: PlannedRun) -> None:
+    kept = [target for target, _ in run.kept_by]
+    assert kept == [target for target in run.scoped_targets if target in set(kept)]
+    assert set(kept) <= set(run.scoped_targets)
+    assert all(isinstance(reason, SelectionReason) for _, reason in run.kept_by)
+
+
+class TestWidenedToFullSuite:
+    @pytest.mark.parametrize('scenario', sorted(NARROWED_SCENARIOS))
+    def test_the_widened_run_names_and_keeps_no_targets(self, scenario):
+        run = narrowed_run(scenario)
+
+        widened = run.widened_to_full_suite('pytest: widened')
+
+        assert widened.scope_kind is ScopeKind.FULL_SUITE
+        assert widened.reason == 'pytest: widened'
+        assert widened.scoped_targets == ()
+        assert widened.kept_by == ()
+        assert widened.module_prefix == run.module_prefix
+        assert widened.cmd == run.cmd
+
+
 class TestKeptByInvariant:
     @pytest.mark.parametrize('scenario', sorted(SCENARIOS))
     def test_every_kept_target_is_a_scoped_target_in_order(self, scenario):
         for run in SCENARIOS[scenario].runs:
-            kept = [target for target, _ in run.kept_by]
-            assert kept == [target for target in run.scoped_targets if target in set(kept)]
-            assert set(kept) <= set(run.scoped_targets)
-            assert all(isinstance(reason, SelectionReason) for _, reason in run.kept_by)
+            assert_kept_targets_are_scoped_in_order(run)
+
+    @pytest.mark.parametrize('scenario', sorted(NARROWED_SCENARIOS))
+    def test_a_widened_run_keeps_the_invariant(self, scenario):
+        assert_kept_targets_are_scoped_in_order(narrowed_run(scenario).widened_to_full_suite('pytest: widened'))
 
     @pytest.mark.parametrize('scenario', sorted(SCENARIOS))
     def test_only_a_narrowed_pytest_run_keeps_targets(self, scenario):

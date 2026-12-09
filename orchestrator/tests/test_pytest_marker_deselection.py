@@ -2882,6 +2882,7 @@ class TestExecutedFallbackPlanRecordsTheWidening:
         assert run.reason == self._WIDENED_REASON
         # PlannedRun's invariant: scoped_targets is non-empty iff FILE_SCOPED.
         assert run.scoped_targets == ()
+        assert run.kept_by == ()
         # cmd is still the raw-wrapped EXECUTED command the reconciliation builds.
         assert run.cmd is not None
         assert run.cmd.raw == 'pytest'
@@ -3026,6 +3027,18 @@ class TestRunScopedVerificationWidensTheFallback:
         assert 'NOT executed' in run['reason']
 
     @pytest.mark.asyncio
+    async def test_the_widened_run_keeps_no_targets(self, tmp_path: Path):
+        """A FULL_SUITE run names no targets, so it cannot say why it kept one."""
+        _, result = await self._run(
+            tmp_path,
+            {'tests/test_smoke.py': _SMOKE_MARKED_SOURCE},
+            _SMOKE_DESELECTING_PYPROJECT,
+        )
+        assert self._plan_pytest_run(result)['kept_by'] == []
+        for run in result.plan['runs']:
+            assert {target for target, _ in run['kept_by']} <= set(run['scoped_targets'])
+
+    @pytest.mark.asyncio
     async def test_an_unmarked_target_still_runs_file_scoped(self, tmp_path: Path):
         """CONTROL: a target that genuinely vanishes must still rc=5 RED.
 
@@ -3041,6 +3054,7 @@ class TestRunScopedVerificationWidensTheFallback:
         run = self._plan_pytest_run(result)
         assert run['scope_kind'] == str(ScopeKind.FILE_SCOPED)
         assert run['scoped_targets'] == ['tests/test_plain.py']
+        assert run['kept_by'] == [['tests/test_plain.py', 'touched_kept']]
 
     @pytest.mark.asyncio
     async def test_a_marked_target_without_addopts_does_not_widen(self, tmp_path: Path):
