@@ -2118,7 +2118,7 @@ class TestUpdateMemoryContentArm:
 
         buffer = MagicMock()
         buffer.push = AsyncMock()
-        service._event_buffer = buffer
+        service.set_event_buffer(buffer)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -2326,7 +2326,7 @@ class TestUpdateMemoryMetadataArm:
         """
         buffer = MagicMock()
         buffer.push = AsyncMock()
-        service._event_buffer = buffer
+        service.set_event_buffer(buffer)
 
         await service.update_memory(memory_id='point-1', project_id='test', **kwargs)
 
@@ -2365,7 +2365,7 @@ class TestUpdateMemoryMetadataArm:
         """The internal service-layer flag exists, defaulting off (no MCP surface)."""
         buffer = MagicMock()
         buffer.push = AsyncMock()
-        service._event_buffer = buffer
+        service.set_event_buffer(buffer)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -2640,7 +2640,7 @@ class TestUpdateMemoryCombinedArms:
 
         buffer = MagicMock()
         buffer.push = AsyncMock()
-        service._event_buffer = buffer
+        service.set_event_buffer(buffer)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -3391,7 +3391,7 @@ class TestClose:
     @pytest.mark.asyncio
     async def test_close_calls_all_sub_resource_close_methods(self, service):
         """Bug 3: close() must close durable_queue, graphiti, mem0,
-        _write_journal, and _event_buffer — not just the first two.
+        _write_journal, and the event buffer — not just the first two.
         """
         # Wire up mock close() on all sub-resources
         injected_backends(service).graphiti.close = AsyncMock()
@@ -3403,7 +3403,7 @@ class TestClose:
 
         mock_buffer = MagicMock()
         mock_buffer.close = AsyncMock()
-        service._event_buffer = mock_buffer
+        service.set_event_buffer(mock_buffer)
 
         await service.close()
 
@@ -3428,7 +3428,8 @@ class TestClose:
     @pytest.mark.asyncio
     async def test_durable_flush_closes_run_before_sdk_pool_releases(self, service):
         service._write_journal = MagicMock()
-        service._event_buffer = MagicMock()
+        event_buffer = MagicMock()
+        service.set_event_buffer(event_buffer)
         service.planned_episode_registry = MagicMock()
         order: list[str] = []
         for label, resource in (
@@ -3436,7 +3437,7 @@ class TestClose:
             ('graphiti', injected_backends(service).graphiti),
             ('mem0', injected_backends(service).mem0),
             ('write_journal', service._write_journal),
-            ('event_buffer', service._event_buffer),
+            ('event_buffer', event_buffer),
             ('planned_episode_registry', service.planned_episode_registry),
             ('classifier', service.classifier),
             ('router', service.router),
@@ -3484,7 +3485,7 @@ class TestCloseLogsExceptions:
 
         mock_buffer = MagicMock()
         mock_buffer.close = AsyncMock()
-        service._event_buffer = mock_buffer
+        service.set_event_buffer(mock_buffer)
 
         mock_registry = MagicMock()
         mock_registry.close = AsyncMock()
@@ -3495,7 +3496,7 @@ class TestCloseLogsExceptions:
             'graphiti': injected_backends(service).graphiti,
             'mem0': injected_backends(service).mem0,
             '_write_journal': service._write_journal,
-            '_event_buffer': service._event_buffer,
+            'event_buffer': mock_buffer,
             'planned_episode_registry': service.planned_episode_registry,
         }
 
@@ -3507,7 +3508,7 @@ class TestCloseLogsExceptions:
             ('graphiti', 'graphiti'),
             ('mem0', 'mem0'),
             ('_write_journal', 'write_journal'),
-            ('_event_buffer', 'event_buffer'),
+            ('event_buffer', 'event_buffer'),
             ('planned_episode_registry', 'planned_episode_registry'),
         ],
     )
@@ -3557,7 +3558,7 @@ class TestCloseLogsExceptions:
         resources['graphiti'].close.side_effect = ValueError('graphiti-fail')
         resources['mem0'].close.side_effect = OSError('mem0-fail')
         resources['_write_journal'].close.side_effect = RuntimeError('journal-fail')
-        resources['_event_buffer'].close.side_effect = TimeoutError('buffer-fail')
+        resources['event_buffer'].close.side_effect = TimeoutError('buffer-fail')
         resources['planned_episode_registry'].close.side_effect = RuntimeError('registry-fail')
 
         with caplog.at_level(logging.ERROR, logger=_CLOSE_LOGGER):
@@ -3603,7 +3604,7 @@ class TestCloseBoundsSlowSubclose:
 
         mock_buffer = MagicMock()
         mock_buffer.close = AsyncMock()
-        service._event_buffer = mock_buffer
+        service.set_event_buffer(mock_buffer)
 
         mock_registry = MagicMock()
         mock_registry.close = AsyncMock()
@@ -3614,7 +3615,7 @@ class TestCloseBoundsSlowSubclose:
             'graphiti': injected_backends(service).graphiti,
             'mem0': injected_backends(service).mem0,
             '_write_journal': service._write_journal,
-            '_event_buffer': service._event_buffer,
+            'event_buffer': mock_buffer,
             'planned_episode_registry': service.planned_episode_registry,
         }
 
@@ -3646,7 +3647,7 @@ class TestCloseBoundsSlowSubclose:
         # durable_queue (ordered BEFORE graphiti) ran.
         resources['durable_queue'].close.assert_awaited_once()
         # Every resource ordered AFTER the hung graphiti still closed.
-        for name in ('mem0', '_write_journal', '_event_buffer', 'planned_episode_registry'):
+        for name in ('mem0', '_write_journal', 'event_buffer', 'planned_episode_registry'):
             resources[name].close.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -3683,7 +3684,7 @@ class TestCloseBoundsSlowSubclose:
 
         # Resources ordered AFTER the hung mem0 still closed (not starved).
         resources['_write_journal'].close.assert_awaited_once()
-        resources['_event_buffer'].close.assert_awaited_once()
+        resources['event_buffer'].close.assert_awaited_once()
         resources['planned_episode_registry'].close.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -3736,7 +3737,7 @@ class TestCloseBoundsSlowSubclose:
         # durable_queue (ordered BEFORE both hangs) ran, and every durable-flush
         # close ordered AFTER them still ran — neither hang starved the rest.
         resources['durable_queue'].close.assert_awaited_once()
-        for name in ('_write_journal', '_event_buffer', 'planned_episode_registry'):
+        for name in ('_write_journal', 'event_buffer', 'planned_episode_registry'):
             resources[name].close.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -7585,16 +7586,11 @@ class TestUpdateEdgeClearInvalidAt:
     @pytest.mark.asyncio
     async def test_journal_params_include_clear_invalid_at(self, service):
         """Journal params dict must include clear_invalid_at when True."""
-        logged_params = {}
-
-        async def fake_journaled_call(**kwargs):
-            logged_params.update(kwargs.get('payload', {}))
-            return {'uuid': 'e-1', 'fact': 'f', 'refreshed_nodes': []}
-
-        service._journaled_backend_call = fake_journaled_call
         await service.update_edge(
             edge_uuid='e-1', project_id='proj', clear_invalid_at=True
         )
+        service.write_journal.log_backend_op.assert_awaited_once()
+        logged_params = service.write_journal.log_backend_op.await_args.kwargs['payload']
         assert logged_params.get('clear_invalid_at') is True, (
             f'clear_invalid_at must appear in journal params; got {logged_params}'
         )
@@ -10868,7 +10864,7 @@ def _dm_children(svc, child_ids, *, count=None):
 def _dm_event_buffer(svc):
     buffer = MagicMock()
     buffer.push = AsyncMock()
-    svc._event_buffer = buffer
+    svc.set_event_buffer(buffer)
     return buffer
 
 
