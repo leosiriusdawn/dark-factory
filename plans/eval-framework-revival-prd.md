@@ -11,6 +11,7 @@ re-litigated).
 > (`plans/live-shadow-eval-prd.md`, decision 1) is now the **capability**
 > instrument. The prose below is left frozen as authored; see the dated
 > note under decision 1 and decision 9.
+
 **Project:** dark_factory. **Approach:** **B+H** (contract + boundary-test
 sketch). G5 heuristic hit on all four axes: cross-module blast radius ≥ 3
 (`orchestrator/evals/*`, `config.py`, `harness.py`, `workflow.py`), mechanism

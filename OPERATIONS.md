@@ -3369,6 +3369,7 @@ write it.
 - `config_key_census.*` (the unknown-key census escape hatch — see
   [§6a](#6a-unknown-config-key-census); green-tier on purpose, so a
   false-positive L2 can be cleared on a live unit)
+- `shadow_eval.*` (live paired shadow eval — see [§7a](#7a-shadow-eval))
 - `merge_disjoint_skip_requires_verified_drift` (the soundness gate on the
   merge queue's disjoint-delta fast path — see
   [§"Merge-halt semantics"](#merge-halt-semantics-wip_conflict--unmerged_state)'s
@@ -4044,26 +4045,33 @@ After an edit, read the `applied` / `restart_required` dispositions
 **Report.** `orchestrator eval-shadow report [--shape ...] [--candidate NAME] [--json]`
 (`orchestrator/src/orchestrator/evals/cli.py::eval_shadow_report_cmd`; takes
 the usual `--config`). It reads one project's `runs.db` only and prints one
-paired line per candidate. It exits 1 when a settled cell's result is missing,
-so a short table never reads as a complete measurement.
+paired line per candidate. It exits 1 when any settled cell is tagged
+`result_missing` (see below), so a short table never reads as a complete
+measurement. It also exits 1, with an error message, when the project has no
+`runs.db` or the shape is unsupported.
 
 **Storm escape.** The coordinator pauses itself, and files one escalation,
 when the daily budget, the failure streak, the cost ratio or an unreadable
 production cost trips (`orchestrator/src/orchestrator/shadow_eval.py::evaluate_storm`;
 PRD decision 10). The pause is durable: it is the `shadow_storm` row in
 `runs.db`, so a restart does not lift it, and while it stands every trigger is
-skipped with `reason=paused`. Lifting it
-(`shadow_eval.py::ShadowCoordinator.resume`) restarts every storm window, so
-old failures cannot re-trip at once. To stop opening cells without that
-machinery, set `shadow_eval.enabled: false` and hot-reload.
+skipped with `reason=paused`. **No operator command lifts a storm pause
+today.** The one lift path is `shadow_eval.py::ShadowCoordinator.resume`,
+which restarts every storm window so old failures cannot re-trip at once, and
+nothing calls it yet: there is no CLI subcommand, MCP tool or harness hook.
+Setting `shadow_eval.enabled: false` and hot-reloading stops new cells, but it
+leaves the `shadow_storm` row paused.
 
 **Reading `UNDERPOWERED`.** A report line is tagged `UNDERPOWERED` when its
 `pairs` count is below `shadow_eval.n_min`
 (`orchestrator/src/orchestrator/evals/shadow_report.py::LineTag`). The line is
 printed, not hidden: its delta and CI are real but too few pairs back them to
 rule on. Do not read an UNDERPOWERED delta as a result; wait for more settled
-cells, or extend the campaign. `result_missing` is a different tag: a settled
-cell whose `EvalResult` JSON is gone, and it is why the command exits 1.
+cells, or extend the campaign. `result_missing` is a different tag: it marks a
+settled cell whose result could not be read (the row names no result path, or
+the `EvalResult` JSON is missing or unreadable;
+`evals/shadow_report.py::MissingResult`). It is the one line tag that makes the
+command exit 1.
 
 ---
 

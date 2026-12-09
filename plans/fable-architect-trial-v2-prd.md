@@ -35,6 +35,7 @@ section as live.
 > `plans/live-shadow-eval-prd.md` (the live paired shadow eval; Leo ruled
 > 2026-09-10 that it is that set). The gate that rules on its report is
 > **esc-3637-1**. This PRD's frozen-corpus design stays superseded.
+
 **Project:** dark_factory. **Approach:** bare **B** (G5 heuristic: instrument
 edits are small additive diffs inside one package whose seams the
 eval-framework-revival B+H contract already covers; the campaign itself is a
