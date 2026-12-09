@@ -8,7 +8,9 @@ its next tick what the previous one wrote. A ``done`` write for a task named in
 payload ``scheduler.extract_structured_rejection`` parses into a
 ``DoneGateRejection``; the row is left unchanged. An ``update_task`` for a task
 named in ``refuse_metadata_for`` is answered with a structured validation
-refusal and also leaves the row unchanged.
+refusal and also leaves the row unchanged. ``find_tasks_by_metadata`` answers a
+presence lookup (no ``value``) from the same table, one page, with each row's
+``matched_value`` when ``include_value`` is set.
 """
 
 from __future__ import annotations
@@ -36,6 +38,9 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
         return self._table[task_id]
 
     async def call_tool(self, name: str, arguments: dict, timeout: float = 30) -> dict:
+        if name == 'find_tasks_by_metadata' and name not in self.failing:
+            self.calls.append((name, json.loads(json.dumps(arguments))))
+            return self._metadata_matches(arguments)
         reply = await super().call_tool(name, arguments, timeout)
         if name in self.failing:
             return reply
@@ -44,6 +49,20 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
         if name == 'update_task':
             return self._apply_metadata(arguments, reply)
         return reply
+
+    def _metadata_matches(self, arguments: dict) -> dict:
+        if 'value' in arguments:
+            raise NotImplementedError('AppliedWritesTaskStoreSession: find_tasks_by_metadata by value')
+        key, statuses = arguments['key'], arguments.get('statuses')
+        rows = [
+            {'task_id': task['id'], 'status': task['status'],
+             **({'matched_value': task['metadata'][key]} if arguments.get('include_value') else {})}
+            for task in self._table.values()
+            if key in (task.get('metadata') or {}) and (statuses is None or task['status'] in statuses)
+        ]
+        return self._envelope(json.dumps({
+            'results': rows, 'pagination': {'offset': 0, 'limit': len(rows), 'has_more': False},
+        }))
 
     def _apply_status(self, arguments: dict, reply: dict) -> dict:
         task_id = str(arguments['id'])

@@ -16,10 +16,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import branch_merge_request, lane_scene_config
+from _task_store_session import AppliedWritesTaskStoreSession
+from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 
-from orchestrator.config import GitConfig
+from orchestrator.config import GitConfig, PsiAdmissionConfig
+from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
+from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 #: The stubbed table steps in run() order, as (step name, Harness attribute).
@@ -138,6 +142,20 @@ MERGE_WORKER_SHUTDOWN_OUTCOME = SimpleNamespace(
 )
 
 
+#: A content conflict and a merge-screen block, spelled out for the same reason.
+#: ``EscalationCategory`` values equal the lane's ``MergeBlockCategory`` members.
+CONTENT_CONFLICT_OUTCOME = SimpleNamespace(
+    status='conflict', reason='rebase conflict with main',
+    block_category=EscalationCategory.MERGE_ERROR,
+    failure_category=None, failure_cause_hint=None, merge_sha=None,
+)
+MERGE_SCREEN_OUTCOME = SimpleNamespace(
+    status='blocked', reason='merge screen refused the branch',
+    block_category=EscalationCategory.MERGE_SCREEN,
+    failure_category=None, failure_cause_hint=None, merge_sha=None,
+)
+
+
 def recovered_request(task_id: str, *, task_files: list[str] | None = None) -> SimpleNamespace:
     """A merge request of task *task_id* as step 1c0a recovers it, its outcome unset."""
     return SimpleNamespace(
@@ -161,3 +179,51 @@ async def drain_background_tasks(h: Harness) -> None:
     """Await the background work *h* has scheduled, such as a recovered outcome's settle."""
     await asyncio.sleep(0)
     await asyncio.gather(*h._background_tasks)
+
+
+@dataclasses.dataclass(frozen=True)
+class RejoinScene:
+    """One start of the merge-lane harness over a real Scheduler whose task store applies its writes.
+
+    The task store, event store and override store outlive a :meth:`restarted` scene,
+    as the fused-memory server and runs.db outlive an orchestrator restart.
+    """
+
+    make: Callable[[], Harness]
+    harness: Harness
+    scheduler: Scheduler
+    session: AppliedWritesTaskStoreSession
+    store: EventStore
+    overrides: OverrideStore
+
+    async def restarted(self) -> RejoinScene:
+        """The next start: a fresh Harness and Scheduler over the same stores, the journal kept."""
+        return await _start(self.make, self.session, self.store, self.overrides)
+
+
+async def rejoin_scene(
+    tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (),
+) -> RejoinScene:
+    """A harness with a real merge worker over a task store holding *rows*; *pinned* are pinned."""
+    make = merge_lane_harness_factory(tmp_path)
+    overrides = OverrideStore(tmp_path / 'overrides.db')
+    session = AppliedWritesTaskStoreSession(rows)
+    store = EventStore(tmp_path / 'runs.db', 'run-rejoin')
+    scene = await _start(make, session, store, overrides)
+    for task_id in pinned:
+        overrides.set_override(str(scene.harness.config.project_root), task_id, pinned=True)
+    return scene
+
+
+async def _start(
+    make: Callable[[], Harness], session: AppliedWritesTaskStoreSession,
+    store: EventStore, overrides: OverrideStore,
+) -> RejoinScene:
+    h = make()
+    h.config.psi_admission = PsiAdmissionConfig(enabled=False)
+    h.event_store = store
+    scheduler = Scheduler(
+        h.config, event_store=store, override_store=overrides, mcp_session=session,
+    )
+    await start_real_merge_worker(h, scheduler)
+    return RejoinScene(make, h, scheduler, session, store, overrides)
