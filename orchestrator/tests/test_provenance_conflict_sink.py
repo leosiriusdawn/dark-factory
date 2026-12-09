@@ -255,6 +255,41 @@ class TestProvenanceConflictSinkShouldSkip:
         assert sink.should_skip('does-not-exist') is False
 
 
+class TestShouldSkipEvidenceArm:
+    """A memo holds only writes citing its own evidence commit, matching the
+    ``(task_id, evidence_commit)`` dedupe fingerprint.
+    """
+
+    def _sink(self, tmp_path):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        queue = EscalationQueue(tmp_path)
+        sink = ProvenanceConflictSink(escalation_queue=queue)
+        escalation_id = _record(sink, evidence_commit='abc')
+        assert escalation_id is not None
+        return sink, queue, escalation_id
+
+    def test_other_evidence_commit_is_not_held(self, tmp_path):
+        sink, _queue, _id = self._sink(tmp_path)
+
+        assert sink.should_skip('42', evidence_commit='def') is False
+
+    def test_mismatched_evidence_query_keeps_the_memo(self, tmp_path):
+        sink, _queue, _id = self._sink(tmp_path)
+
+        assert sink.should_skip('42', evidence_commit='def') is False
+        assert sink.should_skip('42', evidence_commit='abc') is True
+        assert sink.should_skip('42') is True
+
+    def test_resolved_escalation_still_releases_its_own_evidence(self, tmp_path):
+        sink, queue, escalation_id = self._sink(tmp_path)
+        queue.resolve(
+            escalation_id, 'operator arbitrated', resolution_class='actionable',
+        )
+
+        assert sink.should_skip('42', evidence_commit='abc') is False
+
+
 class TestProvenanceConflictSinkRecordFromRejection:
     def test_record_from_rejection_adapts_stale_evidence_rejection(self, tmp_path):
         from orchestrator.provenance_conflict import ProvenanceConflictSink
