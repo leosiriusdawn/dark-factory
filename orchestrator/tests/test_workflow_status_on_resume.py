@@ -569,6 +569,73 @@ class TestStatusPreservationOnResume:
             f'Resume invocation must use IMPLEMENTER role; got {role!r}'
         )
 
+    async def test_scope_violation_resume_does_not_fold_back_a_dropped_grant(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """A grant whose file the plan has since dropped stays dropped (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(
+                queue, task_assignment.task_id, ['new.py', 'gone.py'],
+            ),
+        )
+        workflow.initial_plan = {
+            **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],
+        }
+        evrl_mock, _state = _make_evrl_returner([WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE])
+        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
+        workflow._invoke = AsyncMock(return_value=AgentResult(success=True, output=''))  # type: ignore[method-assign]
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert 'new.py' in workflow.plan['files']
+        assert 'gone.py' not in workflow.plan['files']
+        assert not any(
+            'gone.py' in (persist_files or [])
+            for _current, _needed, persist_files in scheduler.blast_radius_calls
+        ), scheduler.blast_radius_calls
+
+    async def test_scope_violation_resume_does_not_write_back_a_stale_in_memory_file(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """The fold widens plan.json as it is on disk, not a stale in-memory copy (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['new.py']),
+        )
+        workflow.initial_plan = {**dict(PLAN), 'files': [*PLAN['files'], 'gone.py']}
+        drop = {'path': 'gone.py', 'reason': 'dropped during the last implementer turn'}
+        outcomes = [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE]
+
+        async def drop_on_disk_then_escalate() -> WorkflowOutcome:
+            if outcomes[0] is WorkflowOutcome.ESCALATED:
+                assert workflow.artifacts is not None
+                on_disk = workflow.artifacts.read_plan()
+                on_disk['files'] = [path for path in on_disk['files'] if path != 'gone.py']
+                on_disk['dropped_files'] = [drop]
+                workflow.artifacts.write_plan(on_disk)
+                assert 'gone.py' in workflow.plan['files']
+            return outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+
+        workflow._execute_verify_review_loop = AsyncMock(  # type: ignore[method-assign]
+            side_effect=drop_on_disk_then_escalate,
+        )
+        workflow._invoke = AsyncMock(return_value=AgentResult(success=True, output=''))  # type: ignore[method-assign]
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert workflow.artifacts is not None
+        on_disk = workflow.artifacts.read_plan()
+        assert 'new.py' in on_disk['files']
+        assert 'gone.py' not in on_disk['files']
+        assert on_disk['dropped_files'] == [drop]
+
     async def test_resume_consumes_same_module_grant(
         self, config, git_ops, task_assignment, tmp_path,
     ):
