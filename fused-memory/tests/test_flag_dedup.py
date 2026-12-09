@@ -5572,13 +5572,13 @@ class TestDedupFlagsCrossProjectDiscovery:
         from fused_memory.reconciliation import flag_dedup as fd
 
         calls: list[list[str]] = []
-        real = fd._extract_tracked_task_terms
+        real = fd.extract_tracked_task_terms
 
         def _counting(project_ids, project_task_lists):
             calls.append(list(project_ids))
             return real(project_ids, project_task_lists)
 
-        monkeypatch.setattr(fd, '_extract_tracked_task_terms', _counting)
+        monkeypatch.setattr(fd, 'extract_tracked_task_terms', _counting)
 
         ledger = ledger_memory_service.recon_ledger
         flags = [self._flag(task_id=598), self._flag(task_id=599)]
@@ -8516,106 +8516,6 @@ def _covering_task(*, task_id: str, status: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-
-
-class TestAlreadyTrackedSystemicPatternHelpers:
-    """Tests for the pure helpers backing filter_already_tracked_systemic_patterns
-    (task 2416): ``_asserts_never_tracked(text) -> bool`` and
-    ``_significant_terms(text) -> set[str]``.
-
-    RED until step-2 adds both symbols to flag_dedup.py.
-    """
-
-    @pytest.mark.parametrize(
-        'text',
-        [
-            'This idea was never converted to a tracked task.',
-            'The recommendation was never converted to a task for follow-up.',
-            'This recurring pattern is never tracked in the task tree.',
-            'The suggestion was never filed as a task by anyone.',
-            'There is no tracked task for this recurring pattern.',
-            'NEVER CONVERTED TO A TRACKED TASK (shouting case still matches).',
-        ],
-        ids=[
-            'never-converted-to-a-tracked-task',
-            'was-never-converted-to-a-task',
-            'never-tracked',
-            'never-filed-as-a-task',
-            'no-tracked-task',
-            'case-insensitive',
-        ],
-    )
-    def test_asserts_never_tracked_true_for_lexicon_phrases(self, text):
-        """_asserts_never_tracked recognises every fixed never-tracked lexicon phrase."""
-        from fused_memory.reconciliation.flag_dedup import _asserts_never_tracked
-
-        assert _asserts_never_tracked(text) is True, (
-            f'Expected _asserts_never_tracked to detect never-tracked language in {text!r}'
-        )
-
-    def test_asserts_never_tracked_false_for_unrelated_text(self):
-        """Unrelated finding text (no never-tracked assertion) returns False."""
-        from fused_memory.reconciliation.flag_dedup import _asserts_never_tracked
-
-        text = 'Task 100 has no deliverable attached; consider closing it out.'
-        assert _asserts_never_tracked(text) is False, (
-            'Unrelated finding text must not be classified as never-tracked language'
-        )
-
-    def test_asserts_never_tracked_false_for_empty_text(self):
-        """Empty string returns False (no phrase can match)."""
-        from fused_memory.reconciliation.flag_dedup import _asserts_never_tracked
-
-        assert _asserts_never_tracked('') is False
-
-    def test_significant_terms_lowercases_splits_and_dedupes(self):
-        """_significant_terms lowercases, splits on non-alphanumeric runs, and dedupes.
-
-        'project_status_correction' must split into three distinct tokens
-        (underscore is a non-alphanumeric separator), not survive as one
-        underscore-joined token — this is what lets the finding's key terms
-        overlap with a done task's title/description prose.
-        """
-        from fused_memory.reconciliation.flag_dedup import _significant_terms
-
-        text = (
-            'Diff the project_status_correction cache vs live get_statuses '
-            'every cycle — Project_Status_Correction correction is needed.'
-        )
-        terms = _significant_terms(text)
-
-        assert isinstance(terms, set)
-        assert 'project' in terms
-        assert 'status' in terms
-        assert 'correction' in terms
-        assert 'get' in terms
-        assert 'statuses' in terms
-        assert 'cycle' in terms
-        assert 'cache' in terms
-        # Case-insensitive: 'Cache' and 'cache' collapse to a single set entry.
-        assert sum(1 for t in terms if t == 'cache') == 1
-
-    def test_significant_terms_drops_stopwords_and_short_tokens(self):
-        """Stopwords and tokens shorter than 3 chars are dropped."""
-        from fused_memory.reconciliation.flag_dedup import _significant_terms
-
-        text = 'This is a of to in on at it an idea for the cache.'
-        terms = _significant_terms(text)
-
-        for stopword in (
-            'this', 'is', 'a', 'of', 'to', 'in', 'on', 'at', 'it', 'an', 'for', 'the',
-        ):
-            assert stopword not in terms, f'Stopword {stopword!r} must be dropped from {terms!r}'
-        assert 'cache' in terms
-
-    def test_significant_terms_empty_string_returns_empty_set(self):
-        """Empty input returns an empty set (no I/O, no crash)."""
-        from fused_memory.reconciliation.flag_dedup import _significant_terms
-
-        assert _significant_terms('') == set()
-
-
-# ---------------------------------------------------------------------------
 # filter_already_tracked_systemic_patterns core-drop test (task 2416, step-3)
 # ---------------------------------------------------------------------------
 
@@ -9252,7 +9152,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
        evidence -- the original 1938/2412 incident was entirely
        intra-dark_factory.
     2. **Not done-only.** ``statuses=['done']`` is superseded by
-       ``_NON_CANCELLED_TASK_STATUSES``: under the ruling a FILED-but-not-yet-
+       ``NON_CANCELLED_TASK_STATUSES``: under the ruling a FILED-but-not-yet-
        landed task (pending/blocked/...) now DOES suppress, because the
        finding's own complaint is that no task was filed.  A cancelled task
        must still never suppress, or the complaint is silenced forever.
@@ -9264,7 +9164,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
 
     @pytest.mark.asyncio
     async def test_get_tasks_requests_all_non_cancelled_statuses(self):
-        """(a) The done-only pin is gone: every call requests _NON_CANCELLED_TASK_STATUSES."""
+        """(a) The done-only pin is gone: every call requests NON_CANCELLED_TASK_STATUSES."""
         from fused_memory.reconciliation.flag_dedup import (
             filter_already_tracked_systemic_patterns,
         )
@@ -9640,10 +9540,9 @@ class TestDiscoverForeignFixTaskCitations:
     async def test_matching_foreign_task_yields_citation_with_live_title(self):
         """(i) HEADLINE: a candidate covered by a live FOREIGN task produces a
         ``{project_id, task_id, title}`` citation, titled from the LIVE record."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _NON_CANCELLED_TASK_STATUSES,
-            _discover_foreign_fix_task_citations,
-        )
+        from fused_memory.reconciliation.tracked_task_terms import NON_CANCELLED_TASK_STATUSES
+
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
 
         flag = self._candidate()
         taskmaster = self._taskmaster({'/df': [self._covering_task()]})
@@ -9672,7 +9571,7 @@ class TestDiscoverForeignFixTaskCitations:
             f'discovery must query FOREIGN projects only; got {roots!r}'
         )
         for call in taskmaster.get_tasks.call_args_list:
-            assert call.kwargs.get('statuses') == _NON_CANCELLED_TASK_STATUSES
+            assert call.kwargs.get('statuses') == NON_CANCELLED_TASK_STATUSES
 
     @pytest.mark.asyncio
     async def test_candidate_flag_is_never_mutated(self):
@@ -9778,13 +9677,12 @@ class TestDiscoverForeignFixTaskCitations:
         """(iv) A candidate with fewer than ``min_key_terms`` distinctive terms
         is never matched — too little signal to trust a coverage match — and
         because no candidate qualifies, no ``get_tasks`` call is issued."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _discover_foreign_fix_task_citations,
-            _significant_terms,
-        )
+        from fused_memory.reconciliation.tracked_task_terms import significant_terms
+
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
 
         thin = self._candidate(description='No fix task has been filed.')
-        assert len(_significant_terms(thin['description'])) < 4, (
+        assert len(significant_terms(thin['description'])) < 4, (
             'fixture must genuinely fall below min_key_terms'
         )
         taskmaster = self._taskmaster({'/df': [self._covering_task()]})
@@ -9929,16 +9827,17 @@ class TestDiscoverForeignFixTaskCitations:
     async def test_candidate_that_asserts_nothing_is_not_discovered_for(self):
         """(vii) A finding that never says "no fix task has been filed" is not
         answered with "one is filed", however well its wording overlaps."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _asserts_never_tracked,
-            _discover_foreign_fix_task_citations,
-            _significant_terms,
+        from fused_memory.reconciliation.tracked_task_terms import (
+            asserts_never_tracked,
+            significant_terms,
         )
+
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
 
         # The fixture must fail ONLY the candidacy predicate — if it were also
         # below min_key_terms this test would pass for the wrong reason.
-        assert not _asserts_never_tracked(self.NON_ASSERTING_DESCRIPTION)
-        assert len(_significant_terms(self.NON_ASSERTING_DESCRIPTION)) >= 4
+        assert not asserts_never_tracked(self.NON_ASSERTING_DESCRIPTION)
+        assert len(significant_terms(self.NON_ASSERTING_DESCRIPTION)) >= 4
         flag = self._candidate(description=self.NON_ASSERTING_DESCRIPTION)
         taskmaster = self._taskmaster({'/df': [self._covering_task()]})
 
@@ -10013,12 +9912,13 @@ class TestDiscoverForeignFixTaskCitations:
     @pytest.mark.asyncio
     async def test_open_match_wins_over_a_better_covering_done_match(self):
         """(viii) The open task is cited even though the done one covers more."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _discover_foreign_fix_task_citations,
-            _extract_tracked_task_terms,
-            _match_extracted_tracked_tasks,
-            _significant_terms,
+        from fused_memory.reconciliation.tracked_task_terms import (
+            extract_tracked_task_terms,
+            match_extracted_tracked_tasks,
+            significant_terms,
         )
+
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
 
         backlog = [self.BETTER_COVERING_DONE_TASK, self.OPEN_TASK]
         # Prove the fixture is the adversarial one: on COVERAGE alone the done
@@ -10026,14 +9926,14 @@ class TestDiscoverForeignFixTaskCitations:
         # status preference and not from fixture luck or ordering.
         tracked = [
             entry
-            for per_project in _extract_tracked_task_terms(
+            for per_project in extract_tracked_task_terms(
                 ['dark_factory'], [backlog],
             )
             if per_project is not None
             for entry in per_project
         ]
-        terms = [_significant_terms(self.DESCRIPTION)]
-        coverage_only = _match_extracted_tracked_tasks(tracked, terms, 4, 0.75, 0.2)
+        terms = [significant_terms(self.DESCRIPTION)]
+        coverage_only = match_extracted_tracked_tasks(tracked, terms, 4, 0.75, 0.2)
         assert coverage_only[0].task_id == '9001', (
             'fixture drift: the DONE task must out-cover the open one, or '
             f'this test proves nothing; got {coverage_only!r}'
@@ -10129,15 +10029,14 @@ class TestNeverTrackedLexiconWidening:
     # ---- (1) unit: the widened phrase is recognised -----------------------
 
     def test_no_fix_task_has_been_filed_is_recognised_as_never_tracked_language(self):
-        """(1) UNIT: _asserts_never_tracked recognises the task-named
+        """(1) UNIT: asserts_never_tracked recognises the task-named
         originating phrasing directly, and _is_systemic_pattern_candidate
         reaches it via a realistic full-length flag description."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _asserts_never_tracked,
-            _is_systemic_pattern_candidate,
-        )
+        from fused_memory.reconciliation.tracked_task_terms import asserts_never_tracked
 
-        assert _asserts_never_tracked('no fix task has been filed') is True
+        from fused_memory.reconciliation.flag_dedup import _is_systemic_pattern_candidate
+
+        assert asserts_never_tracked('no fix task has been filed') is True
 
         flag = self._make_flag(self._DROP_DESCRIPTION)
         assert _is_systemic_pattern_candidate(flag) is True, (
@@ -10343,7 +10242,7 @@ class TestNeverTrackedLexiconWidening:
         """
         import re
 
-        from fused_memory.reconciliation.flag_dedup import _NEVER_TRACKED_PHRASES
+        from fused_memory.reconciliation.tracked_task_terms import _NEVER_TRACKED_PHRASES
 
         negation_token_re = re.compile(r'\b(?:no|never|not)\b')
         offenders = [
@@ -10372,7 +10271,7 @@ class TestNeverTrackedLexiconWidening:
         """
         from itertools import permutations
 
-        from fused_memory.reconciliation.flag_dedup import _NEVER_TRACKED_PHRASES
+        from fused_memory.reconciliation.tracked_task_terms import _NEVER_TRACKED_PHRASES
 
         offenders = [
             (shorter, longer)
@@ -10440,13 +10339,13 @@ class TestNeverTrackedLexiconWidening:
         forms are needed, since matching does no punctuation
         normalisation.
         """
-        from fused_memory.reconciliation.flag_dedup import _asserts_never_tracked
+        from fused_memory.reconciliation.tracked_task_terms import asserts_never_tracked
 
         assert phrase in sentence.lower(), (
             f'Fixture bug: {phrase!r} must literally appear in {sentence!r}'
         )
-        assert _asserts_never_tracked(sentence) is True, (
-            f'Expected _asserts_never_tracked to recognise {phrase!r} via {sentence!r}'
+        assert asserts_never_tracked(sentence) is True, (
+            f'Expected asserts_never_tracked to recognise {phrase!r} via {sentence!r}'
         )
 
 
