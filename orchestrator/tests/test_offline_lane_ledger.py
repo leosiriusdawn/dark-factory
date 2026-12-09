@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
+import pytest_timeout
 from _lane_episode_fakes import (
     COMMAND,
     HEAD0,
@@ -76,6 +77,7 @@ from orchestrator.offline_lane_records import (
     ProbeKind,
     ProbeResult,
     RunRecord,
+    WindowPressure,
 )
 
 RECORD_DIR = '/records/integration/p1'
@@ -329,40 +331,99 @@ class TestRecoveries:
         assert recovery.evidence_head == HEAD2
 
 
+PYTEST_TIMEOUT = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 10.0}'
+
+
+def _failing(phase: str, cpu_some_percent: float | None, *, first_line: str = PYTEST_TIMEOUT, node: str = A) -> RunRecord:
+    """A *phase* run at HEAD1 failing *node* with *first_line*, in a window of *cpu_some_percent* host CPU some."""
+    pressure = None if cpu_some_percent is None else WindowPressure(cpu_some_percent, 0.0)
+    failures = (FailureRecord(node, 'failed', first_line),)
+    return replace(_run(phase, HEAD1, T0, failing=(node,)), failures=failures, pressure=pressure)
+
+
 class TestDebtDecision:
     UNREADABLE = CoveringStatuses({}, 'task store unreachable')
 
     @pytest.mark.parametrize('episode', [None, _held()], ids=['no_episode', 'unbound_episode'])
     def test_an_unbound_test_is_eligible_without_reading_the_covering_status(self, episode) -> None:
-        assert debt_decision(A, COMMAND, episode, self.UNREADABLE) is DebtDecision.ELIGIBLE
+        assert debt_decision(A, COMMAND, episode, self.UNREADABLE, evidence=()) is DebtDecision.ELIGIBLE
 
     @pytest.mark.parametrize('status', ['pending', 'in-progress', 'blocked', 'deferred'])
     def test_an_open_or_deferred_fix_task_covers_the_test(self, status: str) -> None:
         covering = CoveringStatuses({'9001': status})
 
-        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering) is DebtDecision.COVERED
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering, evidence=()) is DebtDecision.COVERED
 
     @pytest.mark.parametrize('statuses', [{'9001': 'done'}, {'9001': 'cancelled'}, {}], ids=['done', 'cancelled', 'absent'])
     def test_a_finished_or_absent_fix_task_leaves_the_test_eligible(self, statuses: dict[str, str]) -> None:
         covering = CoveringStatuses(statuses)
 
-        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering) is DebtDecision.ELIGIBLE
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering, evidence=()) is DebtDecision.ELIGIBLE
 
     @pytest.mark.parametrize('status', ['pending', 'deferred', 'done'])
     def test_a_swallowed_binding_leaves_the_test_eligible_whatever_the_status(self, status: str) -> None:
         episode = _covered(A, '9001', binding_swallowed=True)
 
-        assert debt_decision(A, COMMAND, episode, CoveringStatuses({'9001': status})) is DebtDecision.ELIGIBLE
+        assert debt_decision(A, COMMAND, episode, CoveringStatuses({'9001': status}), evidence=()) is DebtDecision.ELIGIBLE
 
     def test_an_unreadable_status_leaves_a_bound_test_undecided(self) -> None:
-        assert debt_decision(A, COMMAND, _covered(A, '9001'), self.UNREADABLE) is DebtDecision.UNDECIDED
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), self.UNREADABLE, evidence=()) is DebtDecision.UNDECIDED
 
     @pytest.mark.parametrize('node', [unconfirmable_node(COMMAND), UNKNOWN_TEST_ID])
     @pytest.mark.parametrize('bound', [False, True])
     def test_the_pseudo_test_and_the_sentinel_are_never_offered(self, node: str, bound: bool) -> None:
         episode = _covered(node, '9001') if bound else None
 
-        assert debt_decision(node, COMMAND, episode, CoveringStatuses({'9001': 'done'})) is DebtDecision.NEVER
+        assert debt_decision(node, COMMAND, episode, CoveringStatuses({'9001': 'done'}), evidence=()) is DebtDecision.NEVER
+
+    @pytest.mark.parametrize(
+        'evidence',
+        [
+            (_failing('detect', 57.1),),
+            (_failing('detect', 57.1), _run('confirm', HEAD1, T0)),
+            (_failing('detect', 57.1), None),
+        ],
+        ids=['detect-only', 'confirm-cleared', 'no-confirm'],
+    )
+    def test_a_harness_timeout_in_a_starved_detect_is_starved(self, evidence: tuple[RunRecord | None, ...]) -> None:
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.STARVED
+
+    def test_a_harness_timeout_in_an_unstarved_detect_is_eligible(self) -> None:
+        evidence = (_failing('detect', 12.0),)
+
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
+
+    def test_a_non_harness_failure_in_a_starved_detect_is_eligible(self) -> None:
+        evidence = (_failing('detect', 57.1, first_line='AssertionError: a'),)
+
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
+
+    def test_a_reproduction_in_an_unstarved_confirm_is_real_evidence(self) -> None:
+        evidence = (_failing('detect', 57.1), _failing('confirm', 12.0))
+
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
+
+    def test_a_run_with_no_reading_is_eligible(self) -> None:
+        evidence = (_failing('detect', None),)
+
+        assert debt_decision(A, COMMAND, _held(), self.UNREADABLE, evidence=evidence) is DebtDecision.ELIGIBLE
+
+    @pytest.mark.parametrize('node', [unconfirmable_node(COMMAND), UNKNOWN_TEST_ID])
+    def test_the_pseudo_test_and_the_sentinel_stay_never_when_starved(self, node: str) -> None:
+        evidence = (_failing('detect', 57.1, node=node),)
+
+        assert debt_decision(node, COMMAND, None, self.UNREADABLE, evidence=evidence) is DebtDecision.NEVER
+
+    def test_a_starved_test_owes_nothing_whatever_an_unreadable_covering_task_reads(self) -> None:
+        evidence = (_failing('detect', 57.1),)
+
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), self.UNREADABLE, evidence=evidence) is DebtDecision.STARVED
+
+    def test_a_starved_test_under_an_open_fix_task_is_starved(self) -> None:
+        evidence = (_failing('detect', 57.1),)
+        covering = CoveringStatuses({'9001': 'pending'})
+
+        assert debt_decision(A, COMMAND, _covered(A, '9001'), covering, evidence=evidence) is DebtDecision.STARVED
 
 
 def _occurrence(index: int, node: str = A, head: str = HEAD1) -> RecentOccurrence:
