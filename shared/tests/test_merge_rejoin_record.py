@@ -83,12 +83,18 @@ def test_rejoined_raises_the_count_and_carries_the_stamp_on_a_new_record() -> No
     assert again.stamp is not None and again.stamp.request_id == 'mr-2'
 
 
-def test_the_record_and_the_stamp_are_frozen() -> None:
+@pytest.mark.parametrize('field', ['count', 'stamp'])
+def test_the_record_is_frozen(field: str) -> None:
     record = MergeRejoinRecord(count=1, stamp=_stamp())
     with pytest.raises(ValidationError):
-        record.count = 2  # type: ignore[misc]
+        setattr(record, field, None)
+
+
+@pytest.mark.parametrize('field', ['request_id', 'outcome_kind', 'reason', 'tip', 'stamped_at', 'files'])
+def test_the_stamp_is_frozen(field: str) -> None:
+    stamp = _stamp()
     with pytest.raises(ValidationError):
-        record.stamp.request_id = 'other'  # type: ignore[misc, union-attr]
+        setattr(stamp, field, None)
 
 
 def test_rejoined_at_the_bound_answers_none() -> None:
@@ -109,17 +115,14 @@ def test_cleared_is_the_empty_record() -> None:
 
 
 @pytest.mark.parametrize(
-    ('field', 'value'),
-    [
-        pytest.param('count', -1, id='negative'),
-        pytest.param('count', MAX_REJOINS_BETWEEN_LANDINGS + 1, id='above_bound'),
-    ],
+    'count',
+    [pytest.param(-1, id='negative'), pytest.param(MAX_REJOINS_BETWEEN_LANDINGS + 1, id='above_bound')],
 )
-def test_construction_refuses_a_count_outside_the_bound_naming_it(field: str, value: int) -> None:
+def test_construction_refuses_a_count_outside_the_bound_naming_it(count: int) -> None:
     with pytest.raises(ValidationError) as caught:
-        MergeRejoinRecord(**{field: value})
-    assert field in str(caught.value)
-    assert str(value) in str(caught.value)
+        MergeRejoinRecord(count=count)
+    assert 'count' in str(caught.value)
+    assert str(count) in str(caught.value)
 
 
 @pytest.mark.parametrize(
