@@ -679,7 +679,7 @@ class TestLookupFact:
             )
 
         assert filed.server_answered is False
-        assert filed.lookup_failure
+        assert filed.lookup_failure is not None and '0 of 4 lookups answered' in filed.lookup_failure
         assert [o.state for o in filed.outcomes] == [
             FilingState.DROPPED, FilingState.AWAITING_TICKET, FilingState.HELD, FilingState.NOT_YET_FILED,
         ]
@@ -704,13 +704,14 @@ class TestLookupFact:
 
         assert filed.server_answered is False
         assert filed.lookup_failure is not None and 'ToolError' in filed.lookup_failure
+        assert '2 of 3 lookups answered' in filed.lookup_failure
         assert filed.counts()[FilingState.NOT_YET_FILED] == 3
         assert fake.calls('submit_task') == ()
         record = read_run_record(tmp_path, Instrument.REPORT)
         assert record.last_attempt is not None
         assert record.last_attempt.server_answered is False
         assert record.last_attempt.failure == filed.lookup_failure
-        assert record.last_attempt.lookup_calls == 2
+        assert record.last_attempt.lookup_calls == 3
         assert record.last_filing_at is None
 
     @pytest.mark.parametrize('text', [

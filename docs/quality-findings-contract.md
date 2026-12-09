@@ -436,4 +436,5 @@ row is gone.
 **The lookup.** Every attempt looks up the keys of all its rows, held ones
 included, and of every ticket in its run record. It calls the task server
 even when it has nothing to file. An attempt whose lookup was not answered
-in full files and resolves nothing, and records that it was not answered.
+in full files and resolves nothing, and records that it was not answered
+and how many of its lookups were.

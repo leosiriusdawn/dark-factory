@@ -29,6 +29,8 @@ MEDIUM_FROM_SECONDS = 30.0
 SERVER_DEADLINE_SECS = 120.0
 #: How long one resolve_ticket waits on the server for an open ticket.
 RESOLVE_WAIT_SECS = 5.0
+#: Lookups and resolves in flight at once, so an attempt's time grows slower than its rows.
+CONCURRENT_CALLS = 8
 _CALL_TIMEOUT_SECS = 10.0
 FORMAT = 1
 KEY_FIELD = 'x_finding_key'
@@ -607,6 +609,18 @@ class _TaskServer:
         failure = write_failure_reason(reply)
         return _Answer(None if failure else reply, failure, True)
 
+    async def call_each(
+        self, tool: str, arguments: Sequence[Mapping[str, Any]], *, timeout: float = _CALL_TIMEOUT_SECS,
+    ) -> list[_Answer]:
+        """Each call's answer, in the order of *arguments*, CONCURRENT_CALLS at most in flight; never raises."""
+        gate = asyncio.Semaphore(CONCURRENT_CALLS)
+
+        async def gated(one: Mapping[str, Any]) -> _Answer:
+            async with gate:
+                return await self.call(tool, one, timeout=timeout)
+
+        return list(await asyncio.gather(*(gated(one) for one in arguments)))
+
     def seconds_left(self) -> float:
         return max(0.0, self.deadline - asyncio.get_running_loop().time())
 
@@ -620,20 +634,23 @@ class _Lookup:
 
 async def _look_up(server: _TaskServer, keys: Sequence[str]) -> _Lookup:
     """The task id carrying each key, from one find_tasks_by_metadata per key (a probe when none)."""
-    found: dict[str, str] = {}
-    calls = 0
     queries: list[tuple[str | None, dict[str, Any]]] = (
         [(key, {'key': KEY_FIELD, 'value': key}) for key in keys]
         or [(None, {'key': KEY_FIELD, 'limit': 1})]
     )
-    for key, query in queries:
-        answer = await server.call('find_tasks_by_metadata', query)
-        calls += answer.delivered
+    answers = await server.call_each('find_tasks_by_metadata', [query for _key, query in queries])
+    found: dict[str, str] = {}
+    failures: list[str] = []
+    for (key, _query), answer in zip(queries, answers, strict=True):
         task_ids, failure = _found_task_ids(answer)
         if failure is not None:
-            return _Lookup(found, calls, failure)
-        if task_ids and key is not None:
+            failures.append(failure)
+        elif task_ids and key is not None:
             found[key] = task_ids[0]
+    calls = sum(answer.delivered for answer in answers)
+    if failures:
+        answered = len(queries) - len(failures)
+        return _Lookup(found, calls, f'{answered} of {len(queries)} lookups answered; first unanswered: {failures[0]}')
     return _Lookup(found, calls, None)
 
 
@@ -775,18 +792,20 @@ async def _submit(
 
 
 async def _resolve(server: _TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun) -> None:
-    for key, ticket in tickets.items():
-        ledger.apply(key, await _settle(server, key, ticket, ledger.tickets[key], run.at))
+    """Resolve every ticket once, together; then settle the keys one by one, so no two combines race on a task."""
+    answers = await server.call_each(
+        'resolve_ticket',
+        [{'ticket': ticket, 'timeout_seconds': RESOLVE_WAIT_SECS} for ticket in tickets.values()],
+        timeout=RESOLVE_WAIT_SECS + _CALL_TIMEOUT_SECS,
+    )
+    for (key, ticket), answer in zip(tickets.items(), answers, strict=True):
+        ledger.apply(key, await _settle(server, key, ticket, answer, ledger.tickets[key], run.at))
 
 
 async def _settle(
-    server: _TaskServer, key: str, ticket: str, entry: TicketEntry, at: datetime,
+    server: _TaskServer, key: str, ticket: str, answer: _Answer, entry: TicketEntry, at: datetime,
 ) -> _Settlement:
-    """Resolve *ticket* once and map the answer to the next state of its key's *entry*."""
-    answer = await server.call(
-        'resolve_ticket', {'ticket': ticket, 'timeout_seconds': RESOLVE_WAIT_SECS},
-        timeout=RESOLVE_WAIT_SECS + _CALL_TIMEOUT_SECS,
-    )
+    """Map one resolve *answer* for *ticket* to the next state of its key's *entry*."""
     if answer.reply is None:
         return _Settlement.awaiting(ticket, entry, answer.failure)
     status = answer.reply.get('status')
