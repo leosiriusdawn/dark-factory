@@ -192,14 +192,18 @@ class TestServerConfigLogLevels:
 
     def test_unknown_level_name_is_rejected_informatively(self):
         with pytest.raises(ValidationError) as excinfo:
-            ServerConfig(log_levels={'fused_memory.recon_state.event_journal': 'chatty'})  # type: ignore[dict-item]
+            ServerConfig.model_validate(
+                {'log_levels': {'fused_memory.recon_state.event_journal': 'chatty'}}
+            )
         message = str(excinfo.value)
         assert 'log_levels' in message
         assert 'chatty' in message
 
     def test_lowercase_level_name_is_rejected(self):
         with pytest.raises(ValidationError) as excinfo:
-            ServerConfig(log_levels={'fused_memory.recon_state.event_journal': 'debug'})  # type: ignore[dict-item]
+            ServerConfig.model_validate(
+                {'log_levels': {'fused_memory.recon_state.event_journal': 'debug'}}
+            )
         message = str(excinfo.value)
         assert 'log_levels' in message
         assert 'debug' in message
