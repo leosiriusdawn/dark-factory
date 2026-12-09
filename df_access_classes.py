@@ -119,6 +119,43 @@ class TrackedTree:
         return TreeEntry.UNTRACKED
 
 
+TOOL_CACHE_NAMES = frozenset({'__pycache__', '.pytest_cache', '.ruff_cache', '.hypothesis'})
+NAME_SERVICE_CACHE_SOCKETS = frozenset({PurePosixPath('/run/nscd/socket'), PurePosixPath('/var/run/nscd/socket')})
+PLATFORM_PATHS = tuple(
+    PurePosixPath(entry)
+    for entry in (
+        '/bin',
+        '/dev',
+        '/etc/gai.conf',
+        '/etc/gnutls',
+        '/etc/group',
+        '/etc/host.conf',
+        '/etc/hosts',
+        '/etc/ld.so.cache',
+        '/etc/ld.so.preload',
+        '/etc/localtime',
+        '/etc/mime.types',
+        '/etc/nsswitch.conf',
+        '/etc/os-release',
+        '/etc/passwd',
+        '/etc/resolv.conf',
+        '/etc/selinux',
+        '/etc/ssl',
+        '/etc/terminfo',
+        '/lib',
+        '/lib64',
+        '/proc',
+        '/sbin',
+        '/sys',
+        '/usr/bin',
+        '/usr/lib',
+        '/usr/sbin',
+        '/usr/share',
+    )
+)
+"""The platform's own files, each entry covering itself and everything beneath it; the toolchain covers them."""
+
+
 @dataclass(frozen=True)
 class Layout:
     """Where things are, constant for a whole session."""
@@ -135,6 +172,13 @@ class Layout:
             _require_plain_path('toolchain_roots', toolchain_root)
         _require_plain_path('test_temp', self.test_temp)
         _require_plain_path('system_temp', self.system_temp)
+
+    @cached_property
+    def passed_through(self) -> frozenset[PurePosixPath]:
+        """Every directory on the way to a known place: a proper ancestor of the root, a toolchain root, a temp
+        or a platform entry."""
+        places = (self.root, *self.toolchain_roots, self.test_temp, self.system_temp, *PLATFORM_PATHS)
+        return frozenset[PurePosixPath]().union(*(place.parents for place in places))
 
 
 @dataclass(frozen=True)
@@ -190,41 +234,6 @@ class Row(enum.Enum):
     OTHER_CONNECTION = (AccessClass.DEFECT, 'any other connection')
 
 
-TOOL_CACHE_NAMES = frozenset({'__pycache__', '.pytest_cache', '.ruff_cache', '.hypothesis'})
-NAME_SERVICE_CACHE_SOCKETS = frozenset({PurePosixPath('/run/nscd/socket'), PurePosixPath('/var/run/nscd/socket')})
-PLATFORM_PATHS = tuple(
-    PurePosixPath(entry)
-    for entry in (
-        '/bin',
-        '/dev',
-        '/etc/gai.conf',
-        '/etc/gnutls',
-        '/etc/group',
-        '/etc/host.conf',
-        '/etc/hosts',
-        '/etc/ld.so.cache',
-        '/etc/ld.so.preload',
-        '/etc/localtime',
-        '/etc/mime.types',
-        '/etc/nsswitch.conf',
-        '/etc/os-release',
-        '/etc/passwd',
-        '/etc/resolv.conf',
-        '/etc/selinux',
-        '/etc/ssl',
-        '/etc/terminfo',
-        '/lib',
-        '/lib64',
-        '/proc',
-        '/sbin',
-        '/sys',
-        '/usr/bin',
-        '/usr/lib',
-        '/usr/sbin',
-        '/usr/share',
-    )
-)
-"""The platform's own files, each entry covering itself and everything beneath it; the toolchain covers them."""
 _GIT_ENTRY = PurePosixPath('.git')
 
 
@@ -241,11 +250,17 @@ def classify(access: Access, layout: Layout, process_tree: ProcessTree) -> Row:
 
 
 def _classify_path(access: PathAccess, layout: Layout, process_tree: ProcessTree) -> Row:
-    if any(access.path.is_relative_to(root) for root in layout.toolchain_roots):
+    enclosing = _enclosing(access.path)
+    if not enclosing.isdisjoint(layout.toolchain_roots):
         return Row.TOOLCHAIN
-    if access.path.is_relative_to(layout.root):
+    if layout.root in enclosing:
         return _classify_in_checkout(access, access.path.relative_to(layout.root), layout.tree)
-    return _classify_outside(access, layout, process_tree)
+    return _classify_outside(access, enclosing, layout, process_tree)
+
+
+def _enclosing(path: PurePosixPath) -> frozenset[PurePosixPath]:
+    """*path* and every directory above it: *path* is at or below each member and no other place."""
+    return frozenset((path, *path.parents))
 
 
 def _classify_in_checkout(access: PathAccess, repo_path: PurePosixPath, tree: TrackedTree) -> Row:
@@ -265,13 +280,15 @@ def _classify_in_checkout(access: PathAccess, repo_path: PurePosixPath, tree: Tr
             return Row.UNTRACKED_STATE if access.found else Row.ABSENT_IN_CHECKOUT
 
 
-def _classify_outside(access: PathAccess, layout: Layout, process_tree: ProcessTree) -> Row:
+def _classify_outside(
+    access: PathAccess, enclosing: frozenset[PurePosixPath], layout: Layout, process_tree: ProcessTree,
+) -> Row:
     path = access.path
-    if path.is_relative_to(layout.test_temp) or path.is_relative_to(layout.system_temp):
+    if layout.test_temp in enclosing or layout.system_temp in enclosing:
         return Row.SCRATCH
     if path in NAME_SERVICE_CACHE_SOCKETS:
         return Row.NAME_SERVICE_CACHE
-    if any(path.is_relative_to(entry) for entry in PLATFORM_PATHS):
+    if not enclosing.isdisjoint(PLATFORM_PATHS):
         return Row.PLATFORM
     if not access.found:
         return Row.NOTHING_FOUND_OUTSIDE
@@ -283,8 +300,7 @@ def _classify_outside(access: PathAccess, layout: Layout, process_tree: ProcessT
 def _classify_found_probe_outside(path: PurePosixPath, layout: Layout, process_tree: ProcessTree) -> Row:
     if path == process_tree.oldpwd:
         return Row.OLDPWD_PROBE
-    anchors = (layout.root, *layout.toolchain_roots, layout.test_temp, layout.system_temp, *PLATFORM_PATHS)
-    if any(anchor != path and anchor.is_relative_to(path) for anchor in anchors):
+    if path in layout.passed_through:
         return Row.PASSED_THROUGH
     return Row.UNLISTED_OUTSIDE_PATH
 
