@@ -39,10 +39,17 @@ from orchestrator.verify_cache.audit_nodes import (
     parse_node,
 )
 from orchestrator.verify_cache.modes import VERIFY_CACHE_ENV, CacheMode
+from orchestrator.verify_cache.observation_store import (
+    CpuTimes,
+    ModulePass,
+    ObservationStore,
+    Observed,
+    StoreMissing,
+    open_run_directory,
+)
 from orchestrator.verify_evidence import COMMAND_FIELD_BY_LEG, Leg
 
 AUDIT_COMMAND = 'verify-cache-audit'
-DEFAULT_LOG_DIR = '.df-verify-cache-audit'
 
 # pytest.ExitCode.OK and pytest.ExitCode.TESTS_FAILED; named here so pytest is not imported.
 PYTEST_OK = 0
@@ -78,6 +85,7 @@ class ModuleRun:
     log_path: Path
     sections: Mapping[PytestFailure, str] = field(default_factory=dict)
     output_tail: tuple[str, ...] = ()
+    cpu: CpuTimes = field(kw_only=True)
 
     @property
     def completed(self) -> bool:
@@ -306,10 +314,14 @@ async def run_module(tree: Path, mc: ModuleConfig, env: dict[str, str], timeout:
     if not mc.test_command:
         raise ValueError(f'module {mc.prefix!r} declares no test_command')
     log_path = log_dir / f'{_slug(mc.prefix)}.log'
+    before = CpuTimes.of_reaped_children()
     returncode, message, timed_out = await _run_cmd(mc.test_command, tree, timeout, env=env, log_path=log_path)
+    cpu = CpuTimes.of_reaped_children().since(before)
     log = await asyncio.to_thread(_parse_log, log_path)
     ended = _leg_end(returncode, timed_out)
-    return ModuleRun(mc.prefix, returncode, ended, log.failures, log_path, log.sections, _output_tail(log.text, message))
+    return ModuleRun(
+        mc.prefix, returncode, ended, log.failures, log_path, log.sections, _output_tail(log.text, message), cpu=cpu,
+    )
 
 
 async def run_leg(tree: Path, mc: ModuleConfig, leg: Leg, env: dict[str, str], timeout: float, log_dir: Path) -> LegRun:
@@ -460,19 +472,24 @@ def _run_log_dir(log_root: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix=f'{datetime.now(UTC):%Y%m%dT%H%M%SZ}-', dir=log_root))
 
 
+async def provision(tree: Path, config: OrchestratorConfig) -> bool:
+    """Provision *tree* as the merge gate provisions its own (verify.py::_provision_main_tip_worktree);
+    False, with the failure printed, when the provision fails."""
+    if await _provision_main_tip_worktree(tree, config, role='merge'):
+        return True
+    print(
+        f'# verify_cold_preprovision_command failed in {tree}; no module ran '
+        '(see the orchestrator log for its output tail)',
+        flush=True,
+    )
+    return False
+
+
 async def prepare_run(tree: Path, config: OrchestratorConfig, log_root: Path) -> Path | None:
     """A fresh log directory under *log_root* for one run of *tree*, once the tree is provisioned
-    as the merge gate provisions its own (verify.py::_provision_main_tip_worktree); None, with
-    the failure printed, when the provision fails."""
+    (``provision``); None when the provision fails."""
     log_dir = _run_log_dir(log_root)
-    if not await _provision_main_tip_worktree(tree, config, role='merge'):
-        print(
-            f'# verify_cold_preprovision_command failed in {tree}; no module ran '
-            '(see the orchestrator log for its output tail)',
-            flush=True,
-        )
-        return None
-    return log_dir
+    return log_dir if await provision(tree, config) else None
 
 
 async def run_selected_modules(
@@ -487,7 +504,9 @@ async def run_selected_modules(
     ]
 
 
-async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, nodes: Sequence[str] = ()) -> int:
+async def run_audit(
+    tree: Path, config: OrchestratorConfig, store: ObservationStore | StoreMissing, nodes: Sequence[str] = (),
+) -> int:
     """Run the audit modules' test legs on *tree* in turn, then every module's lint and type legs, print
     the report, and return 0 iff every run exited 0 and every one of *nodes* ran.
 
@@ -498,8 +517,9 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
     A run with nothing to run is a failure, never a vacuous green, and provisions nothing.
     Otherwise the tree is first provisioned as the merge gate provisions its own
     (verify.py::_provision_main_tip_worktree); a failed provision is a non-zero exit naming
-    no test, so the lane reads it as Unconfirmable. Each run's logs go to a fresh
-    directory under *log_root*.
+    no test, so the lane reads it as Unconfirmable. Each run's logs go to a new directory of
+    *store* (verify_cache/observation_store.py), and a detect also leaves its pass record there;
+    no failure of the store changes the exit status or the report (I20).
     """
     selection = select_runs(tree, config, nodes)
     if not selection.modules and not selection.legs:
@@ -507,16 +527,19 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path, node
             print(f'# no module under {tree} declares a test, lint or type command', flush=True)
         _print_lines(render_report((), 0.0, selection.unrunnable))
         return 1
-    log_dir = await prepare_run(tree, config, log_root)
-    if log_dir is None:
+    run_dir = await asyncio.to_thread(open_run_directory, store, datetime.now(UTC))
+    if not await provision(tree, config):
         return 1
     started = time.monotonic()
-    runs = await run_selected_modules(tree, config, selection, log_dir)
+    runs = await run_selected_modules(tree, config, selection, run_dir.path)
     leg_runs = [
-        await run_leg(tree, mc, leg, module_env_overlay(config, mc), module_timeout(config, mc), log_dir)
+        await run_leg(tree, mc, leg, module_env_overlay(config, mc), module_timeout(config, mc), run_dir.path)
         for mc, leg in selection.legs
     ]
     _print_lines(render_report(runs, time.monotonic() - started, selection.unrunnable, leg_runs))
+    if not nodes:
+        modules = [ModulePass(run.module, run.cpu, run.ended, run.completed) for run in runs]
+        await asyncio.to_thread(run_dir.record_pass, tree, Observed.NO, modules)
     exits = [run.returncode for run in runs] + [run.returncode for run in leg_runs]
     return 0 if all(rc == 0 for rc in exits) and not selection.unrunnable else 1
 

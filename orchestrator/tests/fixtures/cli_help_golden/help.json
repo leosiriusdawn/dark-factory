@@ -483,10 +483,6 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree audited."
       ],
       [
-        "--log-dir PATH",
-        "Where each module's raw output is written (default: <project_root>/.df-verify-cache-audit)."
-      ],
-      [
         "--help",
         "Show this message and exit."
       ]
