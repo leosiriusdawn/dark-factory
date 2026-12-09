@@ -14,7 +14,15 @@ import functools
 import json
 import logging
 import sqlite3
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, cast, overload
@@ -1882,6 +1890,9 @@ class SqliteTaskBackend:
         # any user-visible call runs.
         self._connect_locks: dict[str, asyncio.Lock] = {}
         self._connect_locks_lock = asyncio.Lock()
+        # Bring-ups still running after their caller was cancelled; asyncio
+        # holds tasks only weakly. See _bring_up_despite_cancellation.
+        self._bring_ups: set[asyncio.Future[AtomicConnection]] = set()
         # Cached result of `_claimant_columns_present` per project_root,
         # populated once in `_get_write_access` right after `_migrate` runs.
         # Column presence is immutable for the life of a connection (the only
@@ -2018,12 +2029,32 @@ class SqliteTaskBackend:
         the migrations, and fills the two feature caches -- all on the raw
         connection, before it is wrapped and published, the way a store's
         ``initialize()`` does. Subsequent calls reuse the cached access.
+
+        Cancelling the caller does not cancel the bring-up (see
+        :meth:`_bring_up_despite_cancellation`).
         """
         if self._closed:
             raise RuntimeError('SqliteTaskBackend is closed')
         if project_root in self._write_accesses:
             return self._write_accesses[project_root]
+        return await self._bring_up_despite_cancellation(self._open_write_access(project_root))
 
+    async def _bring_up_despite_cancellation(
+        self, bring_up: Coroutine[Any, Any, AtomicConnection],
+    ) -> AtomicConnection:
+        """Run a connection bring-up to completion even when its caller is cancelled.
+
+        A read deadline or a dropped client cancels its caller mid bring-up. Cut
+        short there, a migration's open write transaction would hold the store's
+        write lock on a connection nobody closes. Finished, the connection is
+        cached, so the retry the caller is advised to make finds it warm.
+        """
+        task = asyncio.ensure_future(bring_up)
+        self._bring_ups.add(task)
+        task.add_done_callback(self._bring_ups.discard)
+        return await asyncio.shield(task)
+
+    async def _open_write_access(self, project_root: str) -> AtomicConnection:
         async with self._connect_locks_lock:
             lock = self._connect_locks.setdefault(project_root, asyncio.Lock())
 
@@ -2075,6 +2106,9 @@ class SqliteTaskBackend:
         ``close()`` drains the map under the global lock only, so bring-up
         re-checks ``_closed`` both before and after the open, and never caches
         a connection that a finished ``close()`` can no longer see.
+
+        Cancelling the caller does not cancel the bring-up (see
+        :meth:`_bring_up_despite_cancellation`).
         """
         if self._closed:
             raise RuntimeError('SqliteTaskBackend is closed')
@@ -2086,6 +2120,9 @@ class SqliteTaskBackend:
         # get_statuses_raw path once a project's connection is warm.
         if project_root in self._read_accesses:
             return self._read_accesses[project_root]
+        return await self._bring_up_despite_cancellation(self._open_read_access(project_root))
+
+    async def _open_read_access(self, project_root: str) -> AtomicConnection:
         # Ensure the DB file + schema + migrations exist before opening our
         # own connection onto the same file. Only reached on a cache miss.
         await self._get_write_access(project_root)

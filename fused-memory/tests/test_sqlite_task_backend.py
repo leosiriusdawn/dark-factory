@@ -601,6 +601,50 @@ async def test_get_task_marks_each_store_stage_into_the_active_trace(backend, pr
 
 
 @pytest.mark.asyncio
+async def test_a_get_task_cancelled_mid_bring_up_leaves_the_store_writable(
+    backend, project_root, monkeypatch,
+):
+    """A read deadline cancelling a cold get_task must not strand the store's write lock.
+
+    The stalled migration has an uncommitted write open, as the v2->v3 and v4->v5
+    backfills do. The cancellation is held, as a chained ReadDeadlineExceeded holds
+    it, so nothing finalizes a stranded connection early. The bring-up finishes
+    despite the cancel, so the retry finds it warm and migrates nothing again.
+    """
+    from fused_memory.backends import sqlite_task_backend as stb
+
+    real_migrate = stb._migrate
+    migrations = 0
+    stalled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def migrate_stalled_mid_write(conn: aiosqlite.Connection, **kwargs: Any) -> None:
+        nonlocal migrations
+        migrations += 1
+        if migrations == 1:
+            await conn.execute('UPDATE tasks SET status = status')
+            stalled.set()
+            await release.wait()
+            await conn.commit()
+        await real_migrate(conn, **kwargs)
+
+    monkeypatch.setattr(stb, '_migrate', migrate_stalled_mid_write)
+    read = asyncio.create_task(backend.get_task('1', project_root=project_root))
+    await stalled.wait()
+    read.cancel()
+    with pytest.raises(asyncio.CancelledError) as held_cancellation:
+        await read
+    release.set()
+
+    dto = await backend.add_task(project_root=project_root, title='written after the cancelled read')
+    assert (await backend.get_task(dto['id'], project_root=project_root))['title'] == (
+        'written after the cancelled read'
+    )
+    assert migrations == 1
+    assert held_cancellation.value is not None
+
+
+@pytest.mark.asyncio
 async def test_get_task_surfaces_claimant_columns_default_none(backend, project_root):
     """A freshly added task exposes claimant_run_id/heartbeat_at, both None."""
     await backend.add_task(project_root=project_root, title='one')
