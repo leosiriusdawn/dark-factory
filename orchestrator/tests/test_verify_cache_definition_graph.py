@@ -515,3 +515,121 @@ class TestClosureWholeFiles:
     def test_an_executed_qualname_the_file_lacks_keys_the_file_whole(self, tmp_path: Path) -> None:
         result = _whole_closure(tmp_path, StartSet(executed={'pkg/beta.py': frozenset({'renamed'})}))
         assert _whole_paths(result) == {'pkg/beta.py'}
+
+
+_LOAD_FILES: dict[str, bytes] = {
+    'models.py': dedent_source(
+        '''
+        from dataclasses import dataclass
+        import helper_lib
+        from typing import TYPE_CHECKING
+
+        if TYPE_CHECKING:
+            from typed_only import TT
+
+        NAMES = globals()
+
+
+        @dataclass
+        class C:
+            x: int = 0
+
+            def __post_init__(self):
+                import post_dep
+                for name in post_dep.FIELDS:
+                    getattr(self, name)
+                return check(self.x)
+
+            def other(self):
+                return globals()
+
+
+        def check(v):
+            return v
+
+
+        def unrelated():
+            return eval('1')
+
+
+        class Plain:
+            Y = vars()
+
+
+        helper_lib.setup()
+        '''
+    ),
+    'post_dep.py': b'FIELDS = ()\n',
+    'helper_lib.py': b'def setup():\n    pass\n',
+    'typed_only.py': b'TT = 1\n',
+    'user.py': b'from models import C\n\ndef f():\n    return C\n',
+    'lonely.py': b'def g():\n    return 1\n',
+    'y.py': b'Y = 1\nZ = 2\n',
+    'x1.py': b'from y import Y\nimport y as a_mod\n\ndef f():\n    return Y, a_mod\n',
+    'x2.py': b'from y import Y\nimport y as B_mod\n\ndef f():\n    return Y, B_mod\n',
+}
+
+_POST_INIT = StartSet(ran_at_load={'models.py': frozenset({'C.__post_init__'})})
+
+
+def _load_closure(tmp_path: Path, start: StartSet) -> Closure:
+    return closure(_build(MemoryTree(_LOAD_FILES), _store(tmp_path)), start)
+
+
+class TestClosureLoadTimeAndPlaces:
+    def test_a_load_time_function_is_keyed_by_body_when_its_name_is_reached(self, tmp_path: Path) -> None:
+        start = StartSet(executed={'user.py': frozenset({'f'})}, ran_at_load=_POST_INIT.ran_at_load)
+        shape = _shape(_load_closure(tmp_path, start).items)
+        assert (ItemKind.FUNCTION_BODY, 'models.py', 'C.__post_init__') in shape
+        assert (ItemKind.DEFINITION, 'models.py', 'check') in shape
+        assert (ItemKind.DEFINITION, 'post_dep.py', 'FIELDS') in shape
+        assert (ItemKind.FUNCTION_BODY, 'models.py', 'C.other') not in shape
+
+    def test_a_load_time_function_is_absent_when_nothing_reaches_its_name(self, tmp_path: Path) -> None:
+        start = StartSet(executed={'lonely.py': frozenset({'g'})}, ran_at_load=_POST_INIT.ran_at_load)
+        assert {item.path for item in _load_closure(tmp_path, start).items} == {'lonely.py'}
+
+    def test_a_module_whose_loading_started_reaches_every_top_level_name(self, tmp_path: Path) -> None:
+        result = _load_closure(tmp_path, StartSet(loads_started=frozenset({'models.py'})))
+        shape = _shape(result.items)
+        names = {'dataclass', 'helper_lib', 'TYPE_CHECKING', 'TT', 'NAMES', 'C', 'check', 'unrelated', 'Plain'}
+        assert {(ItemKind.DEFINITION, 'models.py', name) for name in names} <= shape
+        assert (ItemKind.SIDE_STATEMENTS, 'models.py', '') in shape
+        assert (ItemKind.DEFINITION, 'helper_lib.py', 'setup') in shape
+        assert all(item.path != 'typed_only.py' for item in result.items)
+
+    def test_places_of_a_loads_started_module_are_its_module_and_class_bodies(self, tmp_path: Path) -> None:
+        result = _load_closure(tmp_path, StartSet(loads_started=frozenset({'models.py'})))
+        assert result.places == {
+            Place('models.py', '<module>', FallbackReason.GLOBALS),
+            Place('models.py', 'Plain', FallbackReason.VARS),
+        }
+
+    def test_places_are_those_of_functions_keyed_by_body(self, tmp_path: Path) -> None:
+        start = StartSet(executed={'user.py': frozenset({'f'})}, ran_at_load=_POST_INIT.ran_at_load)
+        assert _load_closure(tmp_path, start).places == {
+            Place('models.py', 'C.__post_init__', FallbackReason.COMPUTED_GETATTR),
+        }
+
+    def test_the_start_sets_insertion_order_does_not_matter(self, tmp_path: Path) -> None:
+        forward = StartSet(executed={'user.py': frozenset({'f'}), 'lonely.py': frozenset({'g'})})
+        backward = StartSet(executed={'lonely.py': frozenset({'g'}), 'user.py': frozenset({'f'})})
+        graph = _build(MemoryTree(_LOAD_FILES), _store(tmp_path))
+        assert closure(graph, forward) == closure(graph, backward)
+
+    def test_reaching_a_file_by_name_before_or_after_keying_it_whole_agrees(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_LOAD_FILES), _store(tmp_path))
+        first = closure(graph, StartSet(executed={'x1.py': frozenset({'f'})})).items
+        second = closure(graph, StartSet(executed={'x2.py': frozenset({'f'})})).items
+        y_items = {item for item in first if item.path == 'y.py'}
+        assert y_items == {item for item in second if item.path == 'y.py'}
+        assert {item.kind for item in y_items} == {ItemKind.WHOLE_FILE}
+
+    def test_the_closure_is_refused_on_an_event_loop_thread(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_LOAD_FILES), _store(tmp_path))
+
+        async def on_loop() -> Closure:
+            return closure(graph, StartSet())
+
+        with pytest.raises(GraphBuildError, match='INV-8'):
+            asyncio.run(on_loop())
