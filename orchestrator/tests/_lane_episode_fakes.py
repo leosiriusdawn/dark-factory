@@ -52,6 +52,7 @@ from orchestrator.offline_lane_records import (
     FailureRecord,
     RunRecord,
     RunRecordStore,
+    WindowPressure,
 )
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,10 @@ def _run(
     failing: tuple[str, ...] = (),
     returncode: int | None = None,
     outcomes: dict[str, str] | None = None,
+    first_line: str | None = None,
+    pressure: WindowPressure | None = None,
 ) -> RunRecord:
+    """A *phase* run at *head*; each *failing* node carries *first_line*, by default ``AssertionError in <node>``."""
     return RunRecord(
         command=COMMAND,
         leg='generic',
@@ -108,11 +112,15 @@ def _run(
         ended_by='exit',
         output_path=f'/records/{phase}.log',
         junit_path=None,
-        failures=tuple(FailureRecord(node, 'failed', f'AssertionError in {node}') for node in failing),
+        failures=tuple(
+            FailureRecord(node, 'failed', f'AssertionError in {node}' if first_line is None else first_line)
+            for node in failing
+        ),
         ids_available=True,
         outcomes=outcomes,
         session_complete=True,
         probe=None,
+        pressure=pressure,
     )
 
 
