@@ -312,5 +312,23 @@ async def test_a_task_whose_group_holds_only_excluded_cells_is_no_contest(
     assert report.assessments == []
     assert report.synthesis is None
     assert (report.wins_a, report.wins_b, report.ties, report.unmeasured) == (0, 0, 0, 0)
-    assert report.avg_score_a == 0.0
-    assert report.avg_score_b == 0.6
+
+
+@pytest.mark.asyncio
+async def test_both_averages_are_taken_over_the_same_assessed_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(compare, 'invoke_agent', _ScriptedCompare({'t1': answered(_assessment('A'))}))
+    no_contest = EvalResult(
+        task_id='t2', config_name='cfgB', outcome=EvalOutcome.DONE, metrics={'composite_score': 0.2},
+        worktree_path=str(tmp_path / 'absent' / 't2-cfgB'),
+    )
+    excluded = dataclasses.replace(no_contest, config_name='cfgA', outcome=EvalOutcome.PROVIDER_LIMIT)
+    tasks = {task_id: {'id': task_id, 'name': f'Task {task_id}'} for task_id in ('t1', 't2')}
+
+    report = await compare_models(
+        [*_results(tmp_path, ['t1']), excluded, no_contest], ['cfgA'], ['cfgB'], tasks,
+    )
+
+    assert report.no_contest == 1
+    assert (report.avg_score_a, report.avg_score_b) == (0.9, 0.6)

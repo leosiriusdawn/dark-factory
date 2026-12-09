@@ -87,6 +87,8 @@ class ComparisonReport:
     ``wins_a``/``wins_b``/``ties`` count measured assessments only;
     ``unmeasured`` counts the assessments that did not measure. ``synthesis``
     is None when no assessment measured, so no synthesis was attempted.
+    ``avg_score_a``/``avg_score_b`` average over the same tasks, those sent to
+    the assessor; a no-contest task counts in neither.
     """
 
     group_a_name: str
@@ -713,11 +715,6 @@ async def compare_models(
         best_a = pick_best_result(by_task[task_id]['a'])
         best_b = pick_best_result(by_task[task_id]['b'])
 
-        if best_a:
-            scores_a.append(best_a.metrics.get('composite_score', 0.0))
-        if best_b:
-            scores_b.append(best_b.metrics.get('composite_score', 0.0))
-
         if best_a is None or best_b is None:
             no_contest += 1
             missing = group_b_name if best_b is None else group_a_name
@@ -726,6 +723,8 @@ async def compare_models(
             )
             continue
 
+        scores_a.append(best_a.metrics.get('composite_score', 0.0))
+        scores_b.append(best_b.metrics.get('composite_score', 0.0))
         task = tasks.get(task_id, {'id': task_id, 'name': task_id})
         assessment = await _assess_task(
             task, best_a, best_b, group_a_name, group_b_name,
