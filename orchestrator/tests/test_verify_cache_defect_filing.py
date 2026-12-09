@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from _fake_task_server import FakeTaskServer
 from shared.finding_key import finding_key
+from shared.testing_sockets import refused_port
 
 from orchestrator.verify_cache.defect_filing import (
     ChildReadSite,
@@ -19,6 +20,7 @@ from orchestrator.verify_cache.defect_filing import (
     FilingRun,
     FilingState,
     Instrument,
+    RunRecordUnreadable,
     Severity,
     file_rows,
     read_run_record,
@@ -496,3 +498,118 @@ class TestTicketStatuses:
         assert len(fake.calls('resolve_ticket')) == 2
         assert len(fake.created_tasks()) == 1
         assert _key(row) not in read_run_record(tmp_path, Instrument.REPORT).tickets
+
+
+class TestLookupFact:
+    """Every attempt asks the task server, and records whether it answered."""
+
+    @pytest.mark.asyncio
+    async def test_nothing_to_file_still_looks_every_key_up(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        filed_row, held_row, keyed_row = _numbered_rows(3, holds=(1,))
+        rows = [filed_row, held_row, keyed_row]
+        fake.seed('done', {'x_finding_key': [_key(keyed_row)]})
+
+        with fake.serve() as server:
+            await _attempt(server.url, rows, _run(tmp_path, T0))
+            lookups_before = len(fake.calls('find_tasks_by_metadata'))
+            second = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=25)))
+
+        second_lookups = fake.calls('find_tasks_by_metadata')[lookups_before:]
+        assert sorted(call['value'] for call in second_lookups) == sorted(_key(row) for row in rows)
+        assert len(fake.calls('submit_task')) == 1
+        assert second.server_answered is True
+        assert second.counts()[FilingState.ALREADY_KEYED] == 2
+        assert second.counts()[FilingState.HELD] == 1
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_filing_at == T0
+        assert record.last_attempt is not None
+        assert record.last_attempt.server_answered is True
+        assert record.last_attempt.lookup_calls == 3
+        assert record.last_attempt.submitted == 0
+
+    @pytest.mark.asyncio
+    async def test_no_rows_sends_one_probe(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, [], _run(tmp_path, T0))
+
+        [probe] = fake.calls('find_tasks_by_metadata')
+        assert 'value' not in probe
+        assert probe['key'] == 'x_finding_key'
+        assert filed.server_answered is True
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_attempt is not None
+        assert record.last_attempt.server_answered is True
+        assert record.last_attempt.lookup_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_server_files_nothing_and_says_so(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        dropped_row, awaiting_row, held_row, new_row = _numbered_rows(4, holds=(2,))
+        fake.script_next_ticket(_key(dropped_row), {'status': 'refused', 'reason': 'premise_cancelled'})
+        fake.script_next_ticket(_key(awaiting_row), {'status': 'pending', 'reason': 'wait_timeout'})
+        with fake.serve() as server:
+            await _attempt(server.url, [dropped_row, awaiting_row, held_row], _run(tmp_path, T0))
+        before = read_run_record(tmp_path, Instrument.REPORT)
+
+        with refused_port() as port:
+            filed = await _attempt(
+                f'http://127.0.0.1:{port}', [dropped_row, awaiting_row, held_row, new_row],
+                _run(tmp_path, T0 + timedelta(hours=25)),
+            )
+
+        assert filed.server_answered is False
+        assert filed.lookup_failure
+        assert [o.state for o in filed.outcomes] == [
+            FilingState.DROPPED, FilingState.AWAITING_TICKET, FilingState.HELD, FilingState.NOT_YET_FILED,
+        ]
+        assert filed.outcomes[1].ticket == before.tickets[_key(awaiting_row)].ticket
+        after = read_run_record(tmp_path, Instrument.REPORT)
+        assert after.last_attempt is not None
+        assert after.last_attempt.server_answered is False
+        assert after.last_attempt.failure == filed.lookup_failure
+        assert after.last_attempt.lookup_calls == 0
+        assert (after.tickets, after.dropped, after.last_filing_at) == (
+            before.tickets, before.dropped, before.last_filing_at,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_lookup_refused_for_one_key_files_nothing(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = _numbered_rows(3)
+        fake.refuse_lookup(_key(rows[1]))
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, rows, _run(tmp_path, T0))
+
+        assert filed.server_answered is False
+        assert filed.lookup_failure is not None and 'ToolError' in filed.lookup_failure
+        assert filed.counts()[FilingState.NOT_YET_FILED] == 3
+        assert fake.calls('submit_task') == ()
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_attempt is not None
+        assert record.last_attempt.server_answered is False
+        assert record.last_attempt.failure == filed.lookup_failure
+        assert record.last_attempt.lookup_calls == 2
+        assert record.last_filing_at is None
+
+    @pytest.mark.parametrize('text', [
+        '{not json',
+        '{"format": 99, "last_filing_at": null, "last_attempt": null, "tickets": {}, "dropped": {}}',
+    ], ids=['invalid-json', 'unknown-format'])
+    @pytest.mark.asyncio
+    async def test_an_unreadable_run_record_stops_the_attempt_before_any_call(
+        self, tmp_path: Path, text: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        path = run_record_path(tmp_path, Instrument.REPORT)
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+
+        with fake.serve() as server, pytest.raises(RunRecordUnreadable) as unreadable:
+            await _attempt(server.url, _numbered_rows(2), _run(tmp_path, T0))
+
+        assert str(path) in str(unreadable.value)
+        assert fake.calls() == ()
