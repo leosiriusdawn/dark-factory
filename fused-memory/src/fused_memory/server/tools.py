@@ -3653,9 +3653,10 @@ def create_mcp_server(
         ordinal and than the topic's live member count, so it is unique among
         live members and increasing, with gaps allowed. The ack's
         ``topic_ordinal`` is ``{'topic', 'ordinal', 'members_before'}``, or
-        ``{'topic', 'unavailable'}`` when the membership read failed; the
-        write lands either way. A caller-supplied ``x_topic_ordinal`` is
-        discarded, so do not number a peer yourself.
+        ``{'topic', 'unavailable'}`` when the membership could not be read in
+        full, ``unavailable`` naming why (``read_failed``, ``not_a_list`` or
+        ``window_full``); the write lands either way. A caller-supplied
+        ``x_topic_ordinal`` is discarded, so do not number a peer yourself.
 
         Optionally DECLARE what the memory is about with `entities`. A
         declaration outranks the referents scanned out of the content, so it is
