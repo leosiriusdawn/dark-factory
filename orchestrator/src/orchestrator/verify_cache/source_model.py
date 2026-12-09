@@ -78,15 +78,51 @@ class Statement:
 Binder = Statement | ImportBinding
 
 
+class ScopeKind(StrEnum):
+    MODULE = 'module'
+    CLASS = 'class'
+    FUNCTION = 'function'
+
+
+@dataclass(frozen=True)
+class Scope:
+    kind: ScopeKind
+    qualname: str
+
+
+MODULE_QUALNAME = '<module>'
+
+_ANONYMOUS_COMPONENTS = frozenset({'<locals>', '<lambda>', '<genexpr>', '<listcomp>', '<setcomp>', '<dictcomp>'})
+
+
+@dataclass(frozen=True)
+class Function:
+    """Every definition sharing one qualname: its whole-body digest, free names, and function-local imports."""
+
+    qualname: str
+    top_level: str
+    body_digest: str
+    references: tuple[Reference, ...]
+    local_imports: tuple[tuple[ImportBinding, tuple[str, ...]], ...]
+
+
 @dataclass(frozen=True)
 class SourceModel:
     syntax_error: str | None
     statements: tuple[Statement, ...]
     uses: Mapping[str, frozenset[tuple[str, ...]]]
+    functions: Mapping[str, Function]
+    classes: tuple[str, ...]
     _binders: Mapping[str, tuple[Binder, ...]] = field(init=False, compare=False, repr=False)
+    _scopes: Mapping[str, ScopeKind] = field(init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'uses', MappingProxyType(dict(self.uses)))
+        object.__setattr__(self, 'functions', MappingProxyType(dict(self.functions)))
+        scopes = {MODULE_QUALNAME: ScopeKind.MODULE}
+        scopes.update(dict.fromkeys(self.classes, ScopeKind.CLASS))
+        scopes.update(dict.fromkeys(self.functions, ScopeKind.FUNCTION))
+        object.__setattr__(self, '_scopes', MappingProxyType(scopes))
         index: dict[str, list[Binder]] = {}
         for statement in self.statements:
             if statement.kind is StatementKind.IMPORT:
@@ -101,13 +137,28 @@ class SourceModel:
         """In source order: the defining and side statements binding top-level *name*, and its import bindings."""
         return self._binders.get(name, ())
 
+    def scope_of(self, code_qualname: str) -> Scope | None:
+        """The named scope a code object's `co_qualname` runs in; lambdas and comprehensions fold into it."""
+        parts = code_qualname.split('.')
+        while parts and _is_anonymous(parts[-1]):
+            parts.pop()
+        qualname = '.'.join(parts) or MODULE_QUALNAME
+        kind = self._scopes.get(qualname)
+        return None if kind is None else Scope(kind, qualname)
+
+
+def _is_anonymous(component: str) -> bool:
+    return component in _ANONYMOUS_COMPONENTS or component.startswith('<generic parameters of ')
+
 
 def model(source: bytes) -> SourceModel:
     """The model of one file's *source*; bytes that do not parse give an empty model naming the error."""
     try:
         return _modelled(ast.parse(source))
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
-        return SourceModel(syntax_error=f'{type(exc).__name__}: {exc}', statements=(), uses={})
+        return SourceModel(
+            syntax_error=f'{type(exc).__name__}: {exc}', statements=(), uses={}, functions={}, classes=()
+        )
 
 
 def _modelled(tree: ast.Module) -> SourceModel:
@@ -117,10 +168,17 @@ def _modelled(tree: ast.Module) -> SourceModel:
     for reference in references_in(tree, cut=False):
         if reference.root in uses:
             uses[reference.root].add(reference.rest)
+    scopes = _scope_walk(tree)
+    definitions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    for scope in scopes:
+        if isinstance(scope.node, _FUNCTION_NODES):
+            definitions.setdefault(scope.qualname, []).append(scope.node)
     return SourceModel(
         syntax_error=None,
         statements=statements,
         uses={name: frozenset(rests) for name, rests in sorted(uses.items())},
+        functions={qualname: _function(qualname, nodes) for qualname, nodes in sorted(definitions.items())},
+        classes=tuple(scope.qualname for scope in scopes if isinstance(scope.node, ast.ClassDef)),
     )
 
 
@@ -142,15 +200,11 @@ def references_in(node: ast.AST, *, cut: bool) -> Iterator[Reference]:
     while stack:
         current = stack.pop()
         if isinstance(current, ast.Attribute):
-            rest: list[str] = []
-            base: ast.expr = current
-            while isinstance(base, ast.Attribute):
-                rest.append(base.attr)
-                base = base.value
-            if isinstance(base, ast.Name):
-                yield Reference(base.id, tuple(reversed(rest)))
-            else:
+            reference, base = _chain(current)
+            if reference is None:
                 stack.append(base)
+            else:
+                yield reference
         elif isinstance(current, ast.Name):
             if isinstance(current.ctx, ast.Load):
                 yield Reference(current.id, ())
@@ -333,3 +387,159 @@ def _docstring_only(body: list[ast.stmt]) -> list[ast.stmt]:
     if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
         return [first]
     return []
+
+
+@dataclass(frozen=True)
+class _ScopeNodes:
+    """One scope's defining node and the nodes that run in it (lambdas and comprehensions folded in)."""
+
+    kind: ScopeKind
+    qualname: str
+    node: ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+    own: tuple[ast.AST, ...]
+
+
+def _scope_walk(tree: ast.Module) -> list[_ScopeNodes]:
+    """Every scope in source order, named by CPython's qualname rules (`.<locals>.` after a function)."""
+    found: list[_ScopeNodes] = []
+    pending: list[tuple[ScopeKind, str, ast.Module | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]] = [
+        (ScopeKind.MODULE, MODULE_QUALNAME, tree)
+    ]
+    while pending:
+        kind, qualname, node = pending.pop()
+        own, nested = _own_nodes(node.body)
+        found.append(_ScopeNodes(kind, qualname, node, own))
+        for child in nested:
+            child_kind = ScopeKind.CLASS if isinstance(child, ast.ClassDef) else ScopeKind.FUNCTION
+            pending.append((child_kind, _child_qualname(kind, qualname, child.name), child))
+    return sorted(found, key=_position)
+
+
+def _position(scope: _ScopeNodes) -> tuple[int, int]:
+    node = scope.node
+    return (0, 0) if isinstance(node, ast.Module) else (node.lineno, node.col_offset)
+
+
+def _child_qualname(kind: ScopeKind, qualname: str, name: str) -> str:
+    if kind is ScopeKind.MODULE:
+        return name
+    return f'{qualname}.<locals>.{name}' if kind is ScopeKind.FUNCTION else f'{qualname}.{name}'
+
+
+def _own_nodes(
+    body: list[ast.stmt],
+) -> tuple[tuple[ast.AST, ...], list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]]:
+    own: list[ast.AST] = []
+    nested: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
+    stack: list[ast.AST] = list(reversed(body))
+    while stack:
+        node = stack.pop()
+        own.append(node)
+        if isinstance(node, _SCOPE_NODES):
+            nested.append(node)
+        stack.extend(reversed(_enclosing_scope_parts(node)))
+    return tuple(own), nested
+
+
+def _enclosing_scope_parts(node: ast.AST) -> list[ast.AST]:
+    """The children of *node* evaluated in *node*'s own scope: a nested def or class contributes its header only."""
+    if isinstance(node, _FUNCTION_NODES):
+        return _signature_parts(node)
+    if isinstance(node, ast.ClassDef):
+        return [*node.decorator_list, *node.bases, *node.keywords, *_type_params(node)]
+    return list(ast.iter_child_nodes(node))
+
+
+def _function(qualname: str, nodes: list[ast.FunctionDef | ast.AsyncFunctionDef]) -> Function:
+    references: set[Reference] = set()
+    local_imports: dict[tuple[ImportBinding, tuple[str, ...]], None] = {}
+    for node in nodes:
+        references |= _free_references(node)
+        uses = [use for statement in node.body for use in references_in(statement, cut=False)]
+        for statement in node.body:
+            for item in _imports_in(statement, type_checking=False):
+                if isinstance(item, ImportBinding):
+                    rests = sorted({use.rest for use in uses if use.root == item.name}) or [()]
+                    local_imports.update(dict.fromkeys((item, rest) for rest in rests))
+    return Function(
+        qualname=qualname,
+        top_level=qualname.split('.')[0],
+        body_digest=hashlib.sha256(''.join(serialized(node, cut=False) for node in nodes).encode()).hexdigest(),
+        references=tuple(sorted(references)),
+        local_imports=tuple(local_imports),
+    )
+
+
+@dataclass
+class _Names:
+    """What one scope's own nodes load, bind, declare global or nonlocal, and bind by walrus."""
+
+    loads: set[Reference] = field(default_factory=set)
+    bound: set[str] = field(default_factory=set)
+    declared: set[str] = field(default_factory=set)
+    walrus: set[str] = field(default_factory=set)
+
+
+def _free_references(node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[Reference]:
+    """Chains of names *node*'s body loads and does not bind; a `global`/`nonlocal` name is free even when assigned."""
+    names = _scan(node.body)
+    local = (names.bound | _parameter_names(node.args)) - names.declared
+    free = {reference for reference in names.loads if reference.root not in local}
+    return free | {Reference(name, ()) for name in names.declared}
+
+
+def _parameter_names(args: ast.arguments) -> set[str]:
+    every = [*args.posonlyargs, *args.args, *args.kwonlyargs, *(a for a in (args.vararg, args.kwarg) if a)]
+    return {arg.arg for arg in every}
+
+
+def _scan(roots: list[ast.stmt] | list[ast.AST]) -> _Names:
+    names = _Names()
+    stack: list[ast.AST] = list(roots)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Lambda):
+            inner = _scan([node.body])
+            hidden = inner.bound | _parameter_names(node.args)
+            names.loads |= {reference for reference in inner.loads if reference.root not in hidden}
+            stack.extend([*node.args.defaults, *(d for d in node.args.kw_defaults if d)])
+        elif isinstance(node, _COMPREHENSION_NODES):
+            inner = _scan(list(ast.iter_child_nodes(node)))
+            hidden = inner.bound - inner.walrus
+            names.loads |= {reference for reference in inner.loads if reference.root not in hidden}
+            names.bound |= inner.walrus
+            names.walrus |= inner.walrus
+        elif isinstance(node, ast.NamedExpr):
+            if isinstance(node.target, ast.Name):
+                names.bound.add(node.target.id)
+                names.walrus.add(node.target.id)
+            stack.append(node.value)
+        elif isinstance(node, ast.Global | ast.Nonlocal):
+            names.declared.update(node.names)
+        elif isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load):
+                names.loads.add(Reference(node.id, ()))
+            else:
+                names.bound.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            reference, base = _chain(node)
+            if reference is None:
+                stack.append(base)
+            else:
+                names.loads.add(reference)
+        else:
+            names.bound.update(_names_bound_by(node))
+            stack.extend(_enclosing_scope_parts(node))
+    return names
+
+
+def _chain(node: ast.Attribute) -> tuple[Reference | None, ast.expr]:
+    """The maximal chain `node` reads off a name, or None and the non-name expression the chain starts from."""
+    rest: list[str] = []
+    base: ast.expr = node
+    while isinstance(base, ast.Attribute):
+        rest.append(base.attr)
+        base = base.value
+    if isinstance(base, ast.Name):
+        return Reference(base.id, tuple(reversed(rest))), base
+    return None, base
