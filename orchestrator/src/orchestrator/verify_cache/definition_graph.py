@@ -15,6 +15,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from functools import cached_property
 from types import MappingProxyType
 from typing import Protocol
 
@@ -56,7 +57,7 @@ class GraphFile:
     oid: str
     model: SourceModel
 
-    @property
+    @cached_property
     def import_surface(self) -> str:
         """The digest of the file with every function body cut; its blob oid when it does not parse."""
         if self.model.syntax_error:
