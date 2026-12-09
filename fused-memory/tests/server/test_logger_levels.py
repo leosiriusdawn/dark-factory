@@ -1,0 +1,72 @@
+"""apply_logger_levels: the operator's server.log_levels overrides, applied to real stdlib loggers."""
+
+import logging
+
+import pytest
+
+from fused_memory.server.logger_levels import apply_logger_levels
+
+_PREFIX = 'fm_test_logger_levels'
+_MODULE_LOGGER = 'fused_memory.server.logger_levels'
+
+
+@pytest.fixture
+def restore_levels():
+    """Record the root level and every touched logger's level; put them back on teardown."""
+    root = logging.getLogger()
+    saved_root_level = root.level
+    names = [f'{_PREFIX}.{case}' for case in ('a', 'b', 'child', 'sibling', 'untouched')]
+    saved = {name: logging.getLogger(name).level for name in names}
+    yield
+    for name, level in saved.items():
+        logging.getLogger(name).setLevel(level)
+    root.setLevel(saved_root_level)
+
+
+def _records_from(caplog, name):
+    return [record for record in caplog.records if record.name == name]
+
+
+def test_each_named_logger_gets_its_level(restore_levels):
+    apply_logger_levels({f'{_PREFIX}.a': 'DEBUG', f'{_PREFIX}.b': 'ERROR'})
+
+    assert logging.getLogger(f'{_PREFIX}.a').level == logging.DEBUG
+    assert logging.getLogger(f'{_PREFIX}.b').level == logging.ERROR
+
+
+def test_only_the_overridden_logger_gets_louder_while_root_stays_at_info(restore_levels, caplog):
+    logging.getLogger().setLevel(logging.INFO)
+
+    apply_logger_levels({f'{_PREFIX}.child': 'DEBUG'})
+    logging.getLogger(f'{_PREFIX}.child').debug('child debug line')
+    logging.getLogger(f'{_PREFIX}.sibling').debug('sibling debug line')
+
+    assert [r.getMessage() for r in _records_from(caplog, f'{_PREFIX}.child')] == ['child debug line'], (
+        'a DEBUG record from an overridden logger must propagate to the root handler '
+        'even though root stays at INFO'
+    )
+    assert _records_from(caplog, f'{_PREFIX}.sibling') == [], (
+        'an un-overridden sibling must stay at the root INFO level'
+    )
+
+
+def test_one_info_line_per_override_names_logger_and_level(restore_levels, caplog):
+    with caplog.at_level(logging.INFO, logger=_MODULE_LOGGER):
+        apply_logger_levels({f'{_PREFIX}.a': 'DEBUG', f'{_PREFIX}.b': 'ERROR'})
+
+    records = _records_from(caplog, _MODULE_LOGGER)
+    assert [r.levelno for r in records] == [logging.INFO, logging.INFO]
+    messages = [r.getMessage() for r in records]
+    assert f'{_PREFIX}.a' in messages[0] and 'DEBUG' in messages[0]
+    assert f'{_PREFIX}.b' in messages[1] and 'ERROR' in messages[1]
+
+
+def test_empty_mapping_changes_nothing_and_logs_nothing(restore_levels, caplog):
+    untouched = logging.getLogger(f'{_PREFIX}.untouched')
+    before = untouched.level
+
+    with caplog.at_level(logging.DEBUG, logger=_MODULE_LOGGER):
+        apply_logger_levels({})
+
+    assert untouched.level == before
+    assert _records_from(caplog, _MODULE_LOGGER) == []
