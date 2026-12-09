@@ -4,7 +4,7 @@
 A deterministic task's step after a config edit has landed on main. Run it from
 the main checkout:
 
-  .venv/bin/python scripts/reload_orchestrator_config.py --expect KEY=VALUE --expect-absent KEY
+  .venv/bin/python scripts/reload_orchestrator_config.py [--expect KEY=VALUE ...] [--expect-absent KEY ...]
 
 Give at least one --expect or --expect-absent; each may be repeated, and the
 output follows the command line's order. It runs three steps, and each one
@@ -57,6 +57,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 import yaml
 from _config_reload_gate import ReloadFailure, ReloadNotConfirmed, fetch_reload_report
@@ -110,7 +111,12 @@ class Segment:
         return self.name if self.selector is None else f'{self.name}[{self.selector}]'
 
 
-def _leading_key(text: str) -> tuple[tuple[Segment, ...], str] | None:
+class LeadingKey(NamedTuple):
+    path: tuple[Segment, ...]
+    rest: str
+
+
+def _leading_key(text: str) -> LeadingKey | None:
     """The key *text* opens with, and the text after it; None when *text*
     does not open with a well-formed key."""
     segments, pos = [], 0
@@ -119,7 +125,7 @@ def _leading_key(text: str) -> tuple[tuple[Segment, ...], str] | None:
         segments.append(Segment(match['name'], Selector(field, value) if field else None))
         pos = match.end()
         if not text.startswith('.', pos):
-            return tuple(segments), text[pos:]
+            return LeadingKey(tuple(segments), text[pos:])
         pos += 1
     return None
 
@@ -140,11 +146,11 @@ class Expectation:
     @classmethod
     def parse(cls, text: str) -> Expectation:
         leading = _leading_key(text)
-        if leading is None or not leading[1].startswith('='):
+        if leading is None or not leading.rest.startswith('='):
             raise argparse.ArgumentTypeError(
                 f'{text!r} is not KEY=VALUE with KEY a {_KEY_GRAMMAR}: it needs an "=" '
                 f'after a key whose dot-separated segments are all well-formed')
-        path, raw_value = leading[0], leading[1][1:]
+        path, raw_value = leading.path, leading.rest[1:]
         try:
             value = json.loads(raw_value)
         except json.JSONDecodeError:
@@ -154,11 +160,11 @@ class Expectation:
     @classmethod
     def parse_absent(cls, text: str) -> Expectation:
         leading = _leading_key(text)
-        if leading is None or leading[1]:
+        if leading is None or leading.rest:
             raise argparse.ArgumentTypeError(
                 f'{text!r} is not a {_KEY_GRAMMAR}: it must be a key alone, with no "=VALUE", '
                 f'whose dot-separated segments are all well-formed')
-        return cls(leading[0], ABSENT)
+        return cls(leading.path, ABSENT)
 
     @property
     def stated(self) -> str:

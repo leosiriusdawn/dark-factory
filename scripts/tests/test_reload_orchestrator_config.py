@@ -592,6 +592,20 @@ def test_two_entries_matching_a_selector_are_refused(tmp_path, capsys):
     assert " 2 " in explained, explained
 
 
+def test_an_ambiguous_nested_list_is_named_with_the_selector_that_reached_it(tmp_path, capsys):
+    key = "a.b[n=x].l[m=1].v"
+    body = {"a": {"b": [
+        {"n": "y", "l": [{"m": "1", "v": 1}]},
+        {"n": "x", "l": [{"m": "1", "v": 1}, {"m": "1", "v": 1}]},
+    ]}}
+    rc, lines, verdict, _ = _refused(capsys, tmp_path, body, f"{key}=1")
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {key: "ambiguous_entry"}
+    explained = next(line for line in lines if line.startswith(f"FAIL  {key}"))
+    assert "a.b[n=x].l holds 2 entries with m=1" in explained, explained
+
+
 def test_a_selector_value_is_a_literal_string(tmp_path, capsys):
     key = f"{LANE_COMMANDS}[name=20].command"
     rc, lines, verdict, _ = _refused(capsys, tmp_path, _lanes({"name": 20, "command": "x"}), f"{key}=x")
