@@ -18,8 +18,6 @@ class TestFilterStaleCountSnapshotCorrections:
           componentwise, and max componentwise delta ≤ STALE_SNAPSHOT_CADENCE_DELTA
 
     All other flags are returned unchanged (fail-open).
-
-    Tests are RED until step-2 adds the symbols to flag_dedup.py.
     """
 
     def _make_flag(self, description: str, suggested_action: str = '') -> dict:

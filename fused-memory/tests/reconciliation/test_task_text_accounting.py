@@ -25,8 +25,6 @@ class TestIsClusterGrowthFlagType:
     not a closed set.  The predicate therefore matches on
     :func:`canonical_flag_type_family` membership OR on the token pair
     ``{'cluster', 'growth'}``.
-
-    RED until step-2 adds the predicate.
     """
 
     @pytest.mark.parametrize('flag_type', [
@@ -142,8 +140,6 @@ class TestClusterGrowthExtractionHelpers:
     Both are pure/sync/no-I/O and must be TOTAL over malformed LLM-authored
     flag dicts -- a raised TypeError here would crash the whole Stage-1 filter
     chain on one bad finding.
-
-    RED until step-4 adds the helpers.
     """
 
     _UUID_A = '03b783d5-dc00-441a-af9d-05b0e636b668'
@@ -345,8 +341,6 @@ class TestFilterAccountedClusterGrowthFlags:
     body -- and task 3417's title still reads "(3 primary + 3 secondary
     entries)" while its body already lists the "new" UUID verbatim as primary
     entry #3 of 3.  Same shape for task 3468's "Cluster UUIDs (mem0)" list.
-
-    RED until step-6 adds the filter.
     """
 
     _UUID_3417 = '03b783d5-dc00-441a-af9d-05b0e636b668'

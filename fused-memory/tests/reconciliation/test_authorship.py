@@ -26,8 +26,6 @@ class TestFilterStyleOnlyAuthorshipFlags:
 
     Fail direction is drop-only-on-positive-confirmation: foreign, missing,
     mixed, unresolved or uncited provenance all KEEP the flag.
-
-    RED until step-4 adds filter_style_only_authorship_flags to flag_dedup.py.
     """
 
     _MEMORY_ID = '11111111-2222-3333-4444-555555555555'
