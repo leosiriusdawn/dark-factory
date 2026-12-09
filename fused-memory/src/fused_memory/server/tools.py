@@ -1522,7 +1522,9 @@ def create_mcp_server(
     """Create and configure the FastMCP server with all tools."""
 
     mcp = FastMCP('Fused Memory', instructions=FUSED_MEMORY_INSTRUCTIONS)
-    _read_deadline = read_deadline or ReadDeadline.from_config(ServerConfig())
+    _read_deadline = (
+        read_deadline if read_deadline is not None else ReadDeadline.from_config(ServerConfig())
+    )
 
     _resolver = per_use_id_resolver(memory_service, id_resolver)
     _taskmaster_configured = task_interceptor is not None
