@@ -104,6 +104,9 @@ class _Project:
     def head(self) -> str:
         return _git(self.worktree, 'rev-parse', 'HEAD')
 
+    def main_tip(self) -> str:
+        return _git(self.worktree, 'rev-parse', 'main')
+
     def verify(self, **kwargs) -> VerifyResult:
         arguments = {
             'role': 'task', 'attempt_id': 1, 'task_id': 't1', 'archive_root': self.archive_root,
@@ -148,7 +151,7 @@ class TestVerifyRecordsItsOutcomes:
         assert verify_outcome_store.run_identity(project.store, result.run_key) == (
             verify_outcome_store.RunIdentity(
                 run_key=result.run_key, stage=Stage.TASK, runner='local', task_id='t1', attempt=1,
-                sha=head, base_sha=_git(project.worktree, 'merge-base', 'main', 'HEAD'),
+                sha=head, base_sha=project.main_tip(),
                 chain_task_ids=None,
             )
         )
@@ -187,7 +190,7 @@ class TestVerifyRecordsItsOutcomes:
         assert not result.passed
         assert result.run_key
         head = project.head()
-        base = _git(project.worktree, 'merge-base', 'main', 'HEAD')
+        base = project.main_tip()
         rows = _non_passing(project)
         assert rows is not None
         assert sorted((r.node_id, r.outcome, r.exc_type, r.message) for r in rows) == [
