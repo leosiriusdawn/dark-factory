@@ -293,9 +293,8 @@ function OrchTab({ projectFilter, search }) {
       {matches.map(o => {
         const census = projectCensus(DF, o.project);
         const filter = getFilter(o.pid);
-        const activeRows = projectRows(DF, o.project);
-        const rowById = new Map((activeRows.value || []).map(row => [row.id, row]));
-        const { rows, placeholder, notes } = viewRows(activeRows, terminalWindowOf(o.project), filter);
+        const rowById = new Map((projectRows(DF, o.project).value || []).map(row => [row.id, row]));
+        const { rows, placeholder, notes } = viewRows(projectRows(DF, o.project), terminalWindowOf(o.project), filter);
         const filtered = rows.filter(matchesSearch);
 
         const summary = (
