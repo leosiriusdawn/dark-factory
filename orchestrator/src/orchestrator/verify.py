@@ -5763,7 +5763,7 @@ class VerifyResult:
     # tables as `case_timings` instead (orchestrator/src/orchestrator/leg_timings.py).
     junit_reports: tuple[JunitReportRef, ...] = remote_gate.off_wire_field(default=(), compare=False)
     # Task 12332: the key of this run's rows in orchestrator/src/orchestrator/verify_outcome_store.py,
-    # None when the run recorded nothing; off-wire because a runner records no rows.
+    # None when the run was not eligible to record; off-wire because a runner records no rows.
     run_key: str | None = remote_gate.off_wire_field(default=None, compare=False)
     case_timings: tuple[LegCaseTimings, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
@@ -10847,11 +10847,13 @@ async def _outcome_run(
     The base sha is a task run's only, derived as ``GitOps.merge_base_with_main``
     derives the one the task verify dispatch records.
     """
-    sha = await _worktree_git_sha(worktree, 'rev-parse', 'HEAD')
-    base_sha = (
-        await _worktree_git_sha(worktree, 'merge-base', config.git.main_branch, 'HEAD')
-        if role == 'task' else None
-    )
+    sha_query = _worktree_git_sha(worktree, 'rev-parse', 'HEAD')
+    if role == 'task':
+        sha, base_sha = await asyncio.gather(
+            sha_query, _worktree_git_sha(worktree, 'merge-base', config.git.main_branch, 'HEAD'),
+        )
+    else:
+        sha, base_sha = await sha_query, None
     try:
         return verify_outcome_store.RunIdentity(
             run_key=run_key,

@@ -448,15 +448,19 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
 
 ### The per-test outcome store (`data/orchestrator/verify_outcomes.db`)
 
-Every test a recorded verify leg ran, kept past the 30-day junit archive
-(task 12332). The code is
-`orchestrator/src/orchestrator/verify_outcome_store.py`; its path comes from
-`shared/src/shared/project_layout.py::verify_outcomes_db`.
+Every test a recorded verify leg ran, kept past the verify-logs junit
+archive (30 days nominal, about 9 days under its size cap; task 12332). The
+code is `orchestrator/src/orchestrator/verify_outcome_store.py`; its path
+comes from `shared/src/shared/project_layout.py::verify_outcomes_db`.
 
 **What writes it.** A verify leg run by `verify.py::run_scoped_verification`
 with both `archive_root` and `task_id` set records each junit report it
 archives, at the moment it archives it, off the event loop. A recording
-failure logs a WARNING and never fails the verify. That covers:
+failure logs a WARNING and never fails the verify. The verify does wait for
+each write, which follows the leg's gzip: about 0.5 s for a 13,000-test leg,
+plus up to the store's 5 s sqlite busy timeout when other legs and verifies
+hold its write lock. A write that waits longer is lost with that WARNING, so
+under heavy concurrent verify load the store can miss legs. That covers:
 
 - local task verifies with an attempt id (the workflow's and
   `task_verify_dispatch`'s local path), stage `task`;
@@ -491,22 +495,27 @@ segmented leg, NULL otherwise. Every timestamp is UTC ISO-8601.
 call and teardown). A test that fails and then errors in teardown is one
 `fail` execution carrying both testcases' seconds. Only `fail` and `error` are
 non-passing and get a `test_non_passing` row; skips are counted, never listed.
-A file-run is green when no leg of that run failed or errored it.
+A file-run is green when no leg of that run failed or errored it. That green
+covers only the tests the run executed: tests the per-test verify cache
+replayed, and tests a failed-only retry or a narrow merge gate left out, are
+absent from the run, not passed in it. Compare `test_file_run.executions`
+across runs to spot a partial one.
 
 **The two-leg duplicate.** A merge verify runs the `tests/scripts` ids in two
 legs, the scripts leg and the tests/scripts leg. Both executions are kept,
 told apart by `leg`, which is part of both aggregate keys: both really ran and
 cost real seconds. To count distinct executions, pick one leg.
 
-**The run key.** A recording run mints one `run_key`. It is on `verify_run`,
-in the archived `attempt-N.plan-<ts>.json` as `run_key`, and in
-`workflow_verify` and `merge_verify` event data as `run_key`. The event's key
-is None exactly when the run offered no leg to the store. A key with no
-`verify_run` row means no leg reached the store: no report was written, it
-did not parse, or the write failed. The key is off the remote wire, so a
-remote verdict's events carry None. A task-role red emits no
-`workflow_verify` row, so for it the archived plan's `run_key` is the join to
-the store.
+**The run key.** A run with both `archive_root` and `task_id` mints one
+`run_key`. It is on `verify_run`, in the archived `attempt-N.plan-<ts>.json`
+as `run_key`, and in `workflow_verify` and `merge_verify` event data as
+`run_key`. The key is None exactly when the run was not eligible to record
+(no `archive_root` or no `task_id`). A key with no `verify_run` row means no
+leg reached the store: no report was written (no attempt id, `scoped` merge
+breadth, a killed leg), it did not parse, or the write failed. The key is off
+the remote wire, so a remote verdict's events carry None. A task-role red
+emits no `workflow_verify` row, so for it the archived plan's `run_key` is the
+join to the store.
 
 **The queries.** Read them through the API
 (`verify_outcome_store.node_totals`, `file_last_runs`, `file_run_totals`,
@@ -553,8 +562,9 @@ WHERE np.recorded_at >= '2026-12-08' ORDER BY np.recorded_at, np.id;"
 `test_day` at most about 190-250k rows a day, `test_file_run` about 50k,
 `test_non_passing` about 30, `verify_run` about 7.5k a month. That is about
 0.4-0.5 GB a month for local runs alone, and up to about 1.2-1.5 GB a month
-once remote runners record. Nothing prunes the store: the verify-logs cap and
-`verify.py::_prune_archive` do not touch it.
+once remote runners record. Nothing prunes the store yet: the verify-logs cap
+and `verify.py::_prune_archive` do not touch it, and its retention policy is
+task 13392.
 
 ### Per-leg pytest temp roots (tasks 10939, 11079)
 

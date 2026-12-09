@@ -252,7 +252,7 @@ class EventType(StrEnum):
     # orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields.
     # run_key names the run's rows in
     # orchestrator/src/orchestrator/verify_outcome_store.py, None when the run
-    # recorded none.
+    # was not eligible to record (no archive_root or no task_id).
     # PLUS two always-present, nullable keys (task 8523): runner_reason (why
     # the verify ran on that host) and base_relation (what the merge was built
     # on); vocabulary in orchestrator/src/orchestrator/merge_verify_facts.py,
