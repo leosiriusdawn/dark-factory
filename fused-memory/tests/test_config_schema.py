@@ -32,6 +32,7 @@ from fused_memory.config.schema import (
     GraphitiBackendConfig,
     IdentityLockConfig,
     LLMConfig,
+    LoggerLevelName,
     Mem0UpdateConfig,
     PathScopeAdjudicatorConfig,
     ProceduralTopicCluster,
@@ -183,7 +184,10 @@ class TestServerConfigLogLevels:
         assert ServerConfig().log_levels == {}
 
     def test_valid_entries_round_trip(self):
-        levels = {'fused_memory.recon_state.event_journal': 'DEBUG', 'httpx': 'WARNING'}
+        levels: dict[str, LoggerLevelName] = {
+            'fused_memory.recon_state.event_journal': 'DEBUG',
+            'httpx': 'WARNING',
+        }
         assert ServerConfig(log_levels=levels).log_levels == levels
 
     def test_unknown_level_name_is_rejected_informatively(self):
