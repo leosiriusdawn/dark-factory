@@ -150,3 +150,106 @@ def test_the_tool_id_is_held_while_armed_and_released_at_cleanup(inner: pytest.P
     inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=2)
     assert isinstance(collector.started, FunctionTracer)
     assert _tool_count(df_test_observer.TOOL_NAME) == before
+
+
+def _observe(inner: pytest.Pytester, passed: int, **files: str) -> _Collector:
+    inner.makepyfile(**files)
+    collector = _Collector(inner.path)
+    inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=passed)
+    return collector
+
+
+_GENS = '''\
+import asyncio
+
+HELD = {}
+
+
+def cleanup():
+    return 'cleaned'
+
+
+def on_cancel():
+    return 'cancelled'
+
+
+def gen_resumed():
+    yield 1
+    cleanup()
+    yield 2
+
+
+def gen_closed():
+    try:
+        yield 1
+    finally:
+        cleanup()
+
+
+async def coro():
+    try:
+        await asyncio.sleep(3600)
+    finally:
+        on_cancel()
+
+
+def parked(entered, release):
+    entered.set()
+    release.wait()
+'''
+
+_EARLIER_STARTED = '''\
+import asyncio
+import contextlib
+import threading
+
+from pkg import gens
+
+
+def test_one():
+    resumed, closed = gens.gen_resumed(), gens.gen_closed()
+    next(resumed)
+    next(closed)
+    loop = asyncio.new_event_loop()
+    task = loop.create_task(gens.coro())
+    loop.run_until_complete(asyncio.sleep(0))
+    entered, release = threading.Event(), threading.Event()
+    thread = threading.Thread(target=gens.parked, args=(entered, release), daemon=True)
+    thread.start()
+    entered.wait()
+    gens.HELD.update(resumed=resumed, closed=closed, loop=loop, task=task, release=release, thread=thread)
+
+
+def test_two():
+    held = gens.HELD
+    next(held['resumed'])
+    held['closed'].close()
+    held['task'].cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        held['loop'].run_until_complete(held['task'])
+    held['loop'].close()
+    held['release'].set()
+    held['thread'].join()
+'''
+
+
+class TestFunctionsAnEarlierTestStarted:
+    """Row 38: a generator, coroutine or thread an earlier test started, which a later test drives."""
+
+    @pytest.fixture
+    def records(self, inner: pytest.Pytester) -> dict[str, ItemFunctions]:
+        return _observe(inner, 2, **{'pkg/gens': _GENS, 'test_inner': _EARLIER_STARTED}).records
+
+    def test_what_the_later_test_resumed_closed_or_cancelled_is_its_own(self, records: dict[str, ItemFunctions]) -> None:
+        two = _names(records['test_inner.py::test_two'].functions)
+        for name in ('gen_resumed', 'gen_closed', 'coro', 'cleanup', 'on_cancel'):
+            assert ('pkg/gens.py', name) in two, name
+
+    def test_a_thread_parked_in_a_function_is_in_the_later_tests_thread_list_only(
+        self, records: dict[str, ItemFunctions],
+    ) -> None:
+        one, two = records['test_inner.py::test_one'], records['test_inner.py::test_two']
+        assert ('pkg/gens.py', 'parked') in _names(two.thread_functions)
+        assert ('pkg/gens.py', 'parked') not in _names(two.functions)
+        assert ('pkg/gens.py', 'parked') in _names(one.functions)
+        assert ('pkg/gens.py', 'parked') not in _names(one.thread_functions)
