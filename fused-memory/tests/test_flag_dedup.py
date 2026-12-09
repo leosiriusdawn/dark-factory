@@ -21,8 +21,10 @@ from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation import flag_dedup
 from fused_memory.reconciliation.flag_dedup import build_suppression_payload
+from fused_memory.reconciliation.flag_identity import FamilyMatch
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
+    GROUNDS_TOKEN_FAMILIES,
     RECORD_KIND_ENTITY_STANDING_DECISION,
 )
 
@@ -2770,9 +2772,60 @@ class TestFilterFalseAbsenceFlags:
             "'TaskNotFoundError', so the flag is dropped."
         )
 
+    def test_the_absence_vocabulary_is_an_exact_family(self):
+        from fused_memory.reconciliation.flag_dedup import TASK_ABSENCE_FAMILY
+
+        assert TASK_ABSENCE_FAMILY.match is FamilyMatch.EXACT
+        assert TASK_ABSENCE_FAMILY.spellings == {
+            'task_absent', 'phantom_task', 'orphaned_knowledge',
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respelled', ['Task_Absent', 'task-absent', 'absent_task', 'Orphaned Knowledge'],
+    )
+    async def test_a_respelled_absence_flag_is_kept_unchecked(self, respelled):
+        """EXACT: a respelling is not a member, so no lookup can drop it."""
+        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(return_value={'id': '3438', 'status': 'pending'})
+        flag = {'task_id': '3438', 'flag_type': respelled, 'description': 'looks absent'}
+
+        result = await filter_false_absence_flags(taskmaster, '/proj', [flag])
+
+        assert result == [flag]
+        taskmaster.get_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_only_the_outside_spelling(
+        self, caplog,
+    ):
+        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(return_value={'id': '3438', 'status': 'pending'})
+        flags = [
+            {'task_id': '3438', 'flag_type': 'task_absent_suspected'},
+            {'task_id': '3438', 'flag_type': 'task_absent'},
+        ]
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            await filter_false_absence_flags(taskmaster, '/proj', flags)
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'false_absence_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith('reconciliation.false_absence_filter_possible_drift ')
+        assert 'family=task_absence' in drift[0]
+        assert "unmatched_flag_types=['task_absent_suspected']" in drift[0]
+
 
 # ---------------------------------------------------------------------------
-# task-2525 step-3: PHANTOM_TASK_CREATION_FLAG_TYPES +
+# task-2525 step-3: PHANTOM_TASK_CREATION_FAMILY +
 # filter_false_phantom_task_creation_flags (RED tests)
 # ---------------------------------------------------------------------------
 
@@ -2787,8 +2840,9 @@ class TestFilterFalsePhantomTaskCreationFlags:
     project citations — fail-safe: never suppress a genuine phantom on
     uncertain data.
 
-    RED until step-4 adds PHANTOM_TASK_CREATION_FLAG_TYPES and
-    filter_false_phantom_task_creation_flags to flag_dedup.py.
+    RED until step-4 adds the phantom-creation vocabulary (now
+    PHANTOM_TASK_CREATION_FAMILY) and filter_false_phantom_task_creation_flags
+    to flag_dedup.py.
     """
 
     @staticmethod
@@ -3155,6 +3209,72 @@ class TestFilterFalsePhantomTaskCreationFlags:
         )
 
         assert kept == [benign, uncorroborated]
+
+    def test_the_phantom_creation_vocabulary_is_a_canonical_family(self):
+        from fused_memory.reconciliation.flag_dedup import PHANTOM_TASK_CREATION_FAMILY
+
+        assert PHANTOM_TASK_CREATION_FAMILY.match is FamilyMatch.CANONICAL
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respelled', ['Phantom-Tasks-Created', 'created_tasks_phantom', 'TASKS CREATED PHANTOM'],
+    )
+    async def test_a_respelled_phantom_finding_is_a_member(self, respelled):
+        """CANONICAL: a respelling is checked, and dropped when corroborated."""
+        from fused_memory.reconciliation.flag_dedup import filter_false_phantom_task_creation_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(
+            return_value={'id': '42', 'title': 'Foreign task', 'status': 'pending'},
+        )
+        flag = self._make_flag(
+            flag_type=respelled,
+            cited_tasks=[{'project_id': 'other', 'task_id': '42', 'title': 'Foreign task'}],
+        )
+
+        result = await filter_false_phantom_task_creation_flags(
+            taskmaster, {'origin': '/origin', 'other': '/other'}, [flag],
+        )
+
+        assert result == []
+        taskmaster.get_task.assert_awaited_once_with('42', '/other')
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_only_the_outside_spelling(
+        self, caplog,
+    ):
+        from fused_memory.reconciliation.flag_dedup import filter_false_phantom_task_creation_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(
+            return_value={'id': '42', 'title': 'Foreign task', 'status': 'pending'},
+        )
+        outside = self._make_flag(
+            flag_type='phantom_task_creation_suspected',
+            cited_tasks=[{'project_id': 'other', 'task_id': '7', 'title': 'Foreign task'}],
+        )
+        member = self._make_flag(
+            cited_tasks=[{'project_id': 'other', 'task_id': '42', 'title': 'Foreign task'}],
+        )
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await filter_false_phantom_task_creation_flags(
+                taskmaster, {'origin': '/origin', 'other': '/other'}, [outside, member],
+            )
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'false_phantom_task_creation_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith(
+            'reconciliation.false_phantom_task_creation_filter_possible_drift ',
+        )
+        assert 'family=phantom_task_creation' in drift[0]
+        assert "unmatched_flag_types=['phantom_task_creation_suspected']" in drift[0]
+        assert result == [outside]
+        taskmaster.get_task.assert_awaited_once_with('42', '/other')
 
 
 # ---------------------------------------------------------------------------
@@ -8461,6 +8581,23 @@ def _make_never_tracked_flag() -> dict:
     }
 
 
+def _covering_task(*, task_id: str, status: str) -> dict:
+    """A task whose title and description cover :func:`_make_never_tracked_flag`'s terms."""
+    return {
+        'id': task_id,
+        'status': status,
+        'title': (
+            'Diff project_status_correction cache against live get_statuses '
+            'every cycle'
+        ),
+        'description': (
+            'Implemented a periodic diff of the cached project_status_correction '
+            'value against a live get_statuses call each cycle to catch drift and '
+            'correct stale cache entries before they propagate.'
+        ),
+    }
+
+
 # ---------------------------------------------------------------------------
 
 
@@ -8592,22 +8729,7 @@ class TestFilterAlreadyTrackedSystemicPatterns:
         flag = _make_never_tracked_flag()
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '1938',
-                    'status': 'done',
-                    'title': (
-                        'Diff project_status_correction cache against live '
-                        'get_statuses every cycle'
-                    ),
-                    'description': (
-                        'Implemented a periodic diff of the cached '
-                        'project_status_correction value against a live '
-                        'get_statuses call each cycle to catch drift and correct '
-                        'stale cache entries before they propagate.'
-                    ),
-                },
-            ],
+            'tasks': [_covering_task(task_id='1938', status='done')],
         })
 
         result = await filter_already_tracked_systemic_patterns(
@@ -9094,22 +9216,7 @@ class TestFilterAlreadyTrackedSystemicPatterns:
 
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '1938',
-                    'status': 'done',
-                    'title': (
-                        'Diff project_status_correction cache against live '
-                        'get_statuses every cycle'
-                    ),
-                    'description': (
-                        'Implemented a periodic diff of the cached '
-                        'project_status_correction value against a live '
-                        'get_statuses call each cycle to catch drift and correct '
-                        'stale cache entries before they propagate.'
-                    ),
-                },
-            ],
+            'tasks': [_covering_task(task_id='1938', status='done')],
         })
 
         flags = [benign1, candidate_a, benign2, candidate_b, benign3]
@@ -9128,6 +9235,89 @@ class TestFilterAlreadyTrackedSystemicPatterns:
 # RED: filter_already_tracked_systemic_patterns must span ALL known_projects
 # and stop being done-only (Leo's 2026-08-17 ruling, esc-3841-1).
 # ---------------------------------------------------------------------------
+
+
+class TestSystemicPatternFamily:
+    """The flag_type half of the systemic candidate test is SYSTEMIC_PATTERN_FAMILY."""
+
+    @staticmethod
+    def _covering_taskmaster() -> AsyncMock:
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks = AsyncMock(return_value={
+            'tasks': [_covering_task(task_id='1938', status='done')],
+        })
+        return taskmaster
+
+    @staticmethod
+    def _flag(*, flag_type: str, category: str | None = None) -> dict:
+        flag = _make_never_tracked_flag()
+        del flag['category']
+        flag['flag_type'] = flag_type
+        if category is not None:
+            flag['category'] = category
+        return flag
+
+    def test_the_systemic_pattern_vocabulary_is_a_canonical_family(self):
+        from fused_memory.reconciliation.flag_dedup import SYSTEMIC_PATTERN_FAMILY
+
+        assert SYSTEMIC_PATTERN_FAMILY.match is FamilyMatch.CANONICAL
+        assert SYSTEMIC_PATTERN_FAMILY.spellings == {'systemic_pattern'}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respelled', ['Systemic-Pattern', 'pattern_systemic', 'SYSTEMIC PATTERN'],
+    )
+    async def test_a_respelled_systemic_pattern_flag_is_a_member(self, respelled):
+        from fused_memory.reconciliation.flag_dedup import (
+            filter_already_tracked_systemic_patterns,
+        )
+
+        result = await filter_already_tracked_systemic_patterns(
+            self._covering_taskmaster(), {'dark_factory': '/df'},
+            [self._flag(flag_type=respelled)],
+        )
+
+        assert result == []
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_the_outside_spelling(self, caplog):
+        from fused_memory.reconciliation.flag_dedup import (
+            filter_already_tracked_systemic_patterns,
+        )
+
+        taskmaster = self._covering_taskmaster()
+        flag = self._flag(flag_type='systemic_pattern_recurrence')
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await filter_already_tracked_systemic_patterns(
+                taskmaster, {'dark_factory': '/df'}, [flag],
+            )
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'systemic_pattern_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith('reconciliation.systemic_pattern_filter_possible_drift ')
+        assert 'family=systemic_pattern' in drift[0]
+        assert "unmatched_flag_types=['systemic_pattern_recurrence']" in drift[0]
+        assert result == [flag]
+        taskmaster.get_tasks.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_category_half_still_makes_a_candidate(self):
+        from fused_memory.reconciliation.flag_dedup import (
+            filter_already_tracked_systemic_patterns,
+        )
+
+        flag = self._flag(flag_type='unrelated_finding', category='systemic_pattern')
+
+        result = await filter_already_tracked_systemic_patterns(
+            self._covering_taskmaster(), {'dark_factory': '/df'}, [flag],
+        )
+
+        assert result == []
 
 
 class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
@@ -9152,22 +9342,6 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
 
     RED until step-14 rewrites the filter and migrates every call site.
     """
-
-    def _make_covering_task(self, task_id: str = '3839', status: str = 'pending') -> dict:
-        """A task whose title+description covers the never-tracked finding's terms."""
-        return {
-            'id': task_id,
-            'status': status,
-            'title': (
-                'Diff project_status_correction cache against live get_statuses '
-                'every cycle'
-            ),
-            'description': (
-                'Implemented a periodic diff of the cached project_status_correction '
-                'value against a live get_statuses call each cycle to catch drift and '
-                'correct stale cache entries before they propagate.'
-            ),
-        }
 
     # ---- (a) status policy -------------------------------------------------
 
@@ -9221,7 +9395,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
         flag = _make_never_tracked_flag()
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_covering_task(task_id=task_id, status=status)],
+            'tasks': [_covering_task(task_id=task_id, status=status)],
         })
 
         result = await filter_already_tracked_systemic_patterns(
@@ -9246,7 +9420,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
 
         def _by_root(root, **kwargs):
             if root == '/kl':
-                return {'tasks': [self._make_covering_task(task_id='598')]}
+                return {'tasks': [_covering_task(task_id='598', status='pending')]}
             return {'tasks': []}
 
         taskmaster = AsyncMock()
@@ -9278,7 +9452,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
         flag = _make_never_tracked_flag()
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_covering_task(task_id='3839', status='cancelled')],
+            'tasks': [_covering_task(task_id='3839', status='cancelled')],
         })
 
         result = await filter_already_tracked_systemic_patterns(
@@ -9331,7 +9505,7 @@ class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
         def _by_root(root, **kwargs):
             if root == '/kl':
                 raise RuntimeError('know_live backend down')
-            return {'tasks': [self._make_covering_task()]}
+            return {'tasks': [_covering_task(task_id='3839', status='pending')]}
 
         taskmaster = AsyncMock()
         taskmaster.get_tasks = AsyncMock(side_effect=_by_root)
@@ -10017,8 +10191,8 @@ class TestNeverTrackedLexiconWidening:
     def _make_covering_task(self, status: str = 'pending') -> dict:
         """A task whose title+description covers _DROP_DESCRIPTION's terms.
 
-        Mirrors TestFilterAlreadyTrackedSystemicPatternsCrossProject's
-        _make_covering_task shape, adapted to the remediation-payload prose
+        Mirrors the module-level _covering_task shape, adapted to the
+        remediation-payload prose
         (MEASURED: 10 task terms, 8 overlap with the 9 finding terms above).
         *status* is parameterised (default 'pending') so the
         permanent-silencing guard below can reuse this same covering-task
@@ -12763,7 +12937,7 @@ class TestFilterAlreadyRecordedCaveatFlags:
 # Entity-standing-decision (Hook A / γ, task 2896) — pure match helpers
 # ---------------------------------------------------------------------------
 #
-# _flag_type_in_grounds_family is the pure, sync flag_type gate the FALLBACK
+# ENTITY_STANDING_GROUNDS_FAMILIES holds the flag_type gate the FALLBACK
 # (stamps-omitted) match path composes with flag_identity.extract_flag_uuids.
 # (Constants imported at module top.)
 
@@ -12774,9 +12948,25 @@ _ESD_U2 = 'a1b2c3d4-5678-4901-8234-567890abcdef'
 
 
 class TestEntityStandingMatchHelpers:
-    """Pure/sync building blocks for the γ fallback match (task 2896 step-1)."""
+    """The grounds STEMS families the γ fallback match gates on (task 2896 step-1)."""
 
-    # ---- _flag_type_in_grounds_family ------------------------------------
+    @staticmethod
+    def _size_family():
+        return flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES[GROUNDS_STRUCTURAL_SIZE_CONFLATION]
+
+    def test_one_stems_family_per_grounds_derived_from_its_token_family(self):
+        families = flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES
+
+        assert families.keys() == GROUNDS_TOKEN_FAMILIES.keys()
+        for grounds, family in families.items():
+            assert family.spellings == frozenset(GROUNDS_TOKEN_FAMILIES[grounds])
+            assert family.match is FamilyMatch.STEMS
+
+    @pytest.mark.parametrize(
+        'respelled', ['Topic-Conflation', 'conflation topic', 'ENTITY_OVERSIZED'],
+    )
+    def test_respelled_members_match(self, respelled):
+        assert self._size_family().matches(respelled) is True
 
     @pytest.mark.parametrize(
         'flag_type',
@@ -12795,16 +12985,12 @@ class TestEntityStandingMatchHelpers:
         ``oversized_entity`` on ``size`` — neither is a whole ``_``-delimited
         token, which is why the gate is a substring test.
         """
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is True
+        assert self._size_family().matches(flag_type) is True
 
     @pytest.mark.parametrize('flag_type', ['stale_metadata', 'missing_deliverable'])
     def test_flag_type_in_family_false_for_unrelated_types(self, flag_type):
         """Unrelated flag_types are NOT in the size-conflation family."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(flag_type) is False
 
     @pytest.mark.parametrize(
         'flag_type',
@@ -12829,31 +13015,21 @@ class TestEntityStandingMatchHelpers:
         it now needs the STRONG (stamped) path, and a fallback miss costs one
         cycle of noise, never a hidden finding.
         """
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(flag_type) is False
 
     def test_flag_type_in_family_false_for_none_flag_type(self):
-        assert flag_dedup._flag_type_in_grounds_family(
-            None, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(None) is False
 
     def test_flag_type_in_family_false_for_empty_flag_type(self):
-        assert flag_dedup._flag_type_in_grounds_family(
-            '', GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches('') is False
 
     def test_flag_type_in_family_false_for_unknown_grounds(self):
-        """An unknown grounds value has no bound family → always False."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            'oversized_entity', 'no_such_grounds'
-        ) is False
+        """An unknown grounds value has no bound family, so it never fallback-matches."""
+        assert flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES.get('no_such_grounds') is None
 
     def test_flag_type_in_family_case_insensitive(self):
         """Matching is casefolded on both sides."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            'Oversized_Entity', GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is True
+        assert self._size_family().matches('Oversized_Entity') is True
 
 
 # ---------------------------------------------------------------------------
@@ -13089,6 +13265,102 @@ class TestFilterEntityStandingDecisionsFallback:
         assert result.suppressed_by_decision == {_ESD_U1: 1}
         # Attribution grounds is the ROW's grounds, not the flag's mismatched stamp.
         assert result.grounds_by_decision == {_ESD_U1: GROUNDS_STRUCTURAL_SIZE_CONFLATION}
+
+    @staticmethod
+    def _respelled_and_drifted_flags() -> tuple[dict, dict]:
+        respelled = {'flag_type': 'Oversized-Entity', 'description': f'entity {_ESD_U1} is huge'}
+        drifted = {'flag_type': 'high_edge_count', 'description': f'entity {_ESD_U1} is huge'}
+        return respelled, drifted
+
+    @staticmethod
+    def _drift_messages(caplog) -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if 'entity_standing_decision_filter_possible_drift' in r.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_respelled_member_is_suppressed_and_a_stem_miss_logs_drift(
+        self, ledger_memory_service, caplog,
+    ):
+        await _seed_standing_decision(
+            ledger_memory_service.recon_ledger, self._PID, _ESD_U1
+        )
+        respelled, drifted = self._respelled_and_drifted_flags()
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [respelled, drifted]
+            )
+
+        assert result.kept_flags == [drifted]
+        assert result.suppressed_by_decision == {_ESD_U1: 1}
+        drift = self._drift_messages(caplog)
+        assert len(drift) == 1, drift
+        assert drift[0].startswith(
+            'reconciliation.entity_standing_decision_filter_possible_drift ',
+        )
+        assert f'family={GROUNDS_STRUCTURAL_SIZE_CONFLATION}' in drift[0]
+        assert "unmatched_flag_types=['high_edge_count']" in drift[0]
+
+    @pytest.mark.asyncio
+    async def test_no_drift_is_logged_without_an_active_decision(
+        self, ledger_memory_service, caplog,
+    ):
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, list(self._respelled_and_drifted_flags())
+            )
+
+        assert len(result.kept_flags) == 2
+        assert self._drift_messages(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_two_decisions_on_one_grounds_log_drift_once(
+        self, ledger_memory_service, caplog,
+    ):
+        for entity_uuid in (_ESD_U1, _ESD_U2):
+            await _seed_standing_decision(
+                ledger_memory_service.recon_ledger, self._PID, entity_uuid
+            )
+        _, drifted = self._respelled_and_drifted_flags()
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [drifted]
+            )
+
+        drift = self._drift_messages(caplog)
+        assert len(drift) == 1, drift
+
+    @pytest.mark.parametrize(
+        'flag_type',
+        [
+            'orphaned_knowledge',
+            'missing_knowledge',
+            'duplicate_procedural_knowledge',
+            'duplicate_procedural_knowledge_cluster_growth',
+            'duplicate_entity',
+            'member_different_topic',
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unrelated_entity_and_knowledge_findings_log_no_drift(
+        self, ledger_memory_service, caplog, flag_type,
+    ):
+        await _seed_standing_decision(
+            ledger_memory_service.recon_ledger, self._PID, _ESD_U1
+        )
+        flag = {'flag_type': flag_type, 'description': f'about {_ESD_U1}'}
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [flag]
+            )
+
+        assert result.kept_flags == [flag]
+        assert self._drift_messages(caplog) == []
 
     @pytest.mark.asyncio
     async def test_expired_row_does_not_suppress(self, ledger_memory_service):

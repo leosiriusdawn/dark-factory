@@ -102,7 +102,8 @@ for this task to choose between.  The outcome:
   ``_NEVER_TRACKED_PHRASES`` to reach the "no fix task has been filed"
   wording.  :func:`_is_systemic_pattern_candidate` is a CONJUNCTION and 4711
   widened only its second conjunct; the first still requires
-  ``category``/``flag_type == 'systemic_pattern'``, which the repro flag's
+  ``category == 'systemic_pattern'`` or a ``flag_type``
+  :data:`SYSTEMIC_PATTERN_FAMILY` matches, which the repro flag's
   ``remediation_payload_live_workflow_signals_gap`` is not.  Widening that
   conjunct is rejected on the MERITS rather than on scope: that filter drops
   on text coverage alone, with no citation, no HIT requirement (it would drop
@@ -351,10 +352,11 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 
 from shared.task_statuses import TaskStatus
@@ -366,6 +368,7 @@ from fused_memory.recon_state.recon_ledger import (
     nonnegative_int_from_payload,
 )
 from fused_memory.reconciliation.flag_identity import (
+    FamilyMatch,
     FlagSubject,
     FlagTypeFamily,
     canonical_flag_type_family,
@@ -382,7 +385,7 @@ from fused_memory.reconciliation.flag_record_contract import (
     canonical_flag_types,
     normalize_flag_record_metadata,
 )
-from fused_memory.reconciliation.flag_shape import collect_str_values, contains_any_casefolded
+from fused_memory.reconciliation.flag_shape import collect_str_values
 from fused_memory.reconciliation.internal_writers import is_internal_writer
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_TOKEN_FAMILIES,
@@ -799,37 +802,36 @@ async def _record_partial_hits(
 # (stamps-omitted) match path: an LLM-emitted recon flag that omits the
 # structured entity_uuid/grounds stamps is matched to an active standing
 # decision by (a) recovering every UUID it cites anywhere in its free text and
-# (b) gating on whether its flag_type belongs to the decision's grounds→token
-# family. See filter_entity_standing_decisions (step-4/6) for the composition.
+# (b) gating on whether the decision's grounds family in
+# ENTITY_STANDING_GROUNDS_FAMILIES matches its flag_type. See
+# filter_entity_standing_decisions (step-4/6) for the composition.
 # --------------------------------------------------------------------------- #
 
-def _flag_type_in_grounds_family(flag_type: Any, grounds: Any) -> bool:
-    """Return True iff *flag_type* belongs to *grounds*' bound token family.
+#: Drift signal shared by every grounds family: a flag_type that complains of
+#: an entity's edge count or topic mix but holds no stem is probably meant for
+#: the family.  Each token is a multi-word phrase because a drift token is a
+#: substring test too: a bare ``'edge'`` sits inside ``knowledge`` and a bare
+#: ``'entity'`` or ``'topic'`` in every entity- or topic-class finding, so the
+#: line fired every cycle on vocabulary unrelated to size.
+_ENTITY_GROUNDS_DRIFT_TOKENS = frozenset({
+    'edge_count', 'many_edges', 'multi_topic', 'mixed_topic', 'too_big',
+})
 
-    Guards a non-``str``/empty *flag_type* → ``False``. Looks up the token
-    family bound to *grounds* in
-    :data:`~fused_memory.reconciliation.standing_decision_constants.GROUNDS_TOKEN_FAMILIES`;
-    an unknown/empty grounds (no bound family) → ``False``. Otherwise returns
-    True when any family stem is a casefolded SUBSTRING of the whole
-    *flag_type*.
-
-    Substring, NOT ``_``-split token equality (unlike
-    :func:`canonical_flag_type_family`, whose splitter this deliberately does
-    not reuse): the family is a list of stems precisely so ``'conflat'`` can
-    match ``topic_conflation`` and ``'size'`` can match ``oversized_entity``,
-    neither of which is a whole ``_``-delimited token. Splitting first would
-    silently narrow the gate to the stems that happen to be complete words.
-
-    The safety of a substring test therefore rests entirely on the family
-    holding stems that appear in NO unrelated flag_type — the property
-    ``GROUNDS_TOKEN_FAMILIES``' own comment makes a precondition of adding one.
-    A stem that is a common word (``count``, ``scope``) matches unrelated
-    findings and, for an entity under an active decision, DROPS them. Pure,
-    sync, no I/O.
-    """
-    if not isinstance(flag_type, str) or not flag_type:
-        return False
-    return contains_any_casefolded(flag_type, GROUNDS_TOKEN_FAMILIES.get(grounds) or ())
+#: One STEMS family per grounds, derived from GROUNDS_TOKEN_FAMILIES, the stems'
+#: one home.  Stems rather than canonical tokens, so ``'conflat'`` matches
+#: ``topic_conflation`` and ``'size'`` matches ``oversized_entity``, neither a
+#: whole ``_``-delimited token.  A substring gate is safe only while no stem
+#: appears in an unrelated flag_type, the precondition GROUNDS_TOKEN_FAMILIES'
+#: comment sets for adding one: under an active decision a match is DROPPED.
+ENTITY_STANDING_GROUNDS_FAMILIES: Mapping[str, FlagTypeFamily] = MappingProxyType({
+    grounds: FlagTypeFamily(
+        name=grounds,
+        spellings=frozenset(stems),
+        drift_tokens=_ENTITY_GROUNDS_DRIFT_TOKENS,
+        match=FamilyMatch.STEMS,
+    )
+    for grounds, stems in GROUNDS_TOKEN_FAMILIES.items()
+})
 
 
 @dataclass(frozen=True)
@@ -892,8 +894,8 @@ def _match_entity_standing_decision(
     -only).
 
     FALLBACK (stamps omitted): the flag's free text cites exactly ONE distinct
-    UUID, that UUID names an active row, AND the flag's ``flag_type`` belongs to
-    that row's grounds token family. The exactly-one-UUID gate is the escape
+    UUID, that UUID names an active row, AND that row's grounds family in
+    :data:`ENTITY_STANDING_GROUNDS_FAMILIES` matches the flag's ``flag_type``. The exactly-one-UUID gate is the escape
     hatch protecting this low-signal free-text guess — a second cited UUID
     (≈ an edge/new-fact citation) means "never suppress via fallback". Together
     with the active-row requirement and the token-family gate, this preserves
@@ -911,8 +913,10 @@ def _match_entity_standing_decision(
     if len(uuids) == 1:
         sole = next(iter(uuids))
         row = active_by_uuid.get(sole)
-        if row is not None and _flag_type_in_grounds_family(
-            flag.get('flag_type'), row.flag_type
+        if (
+            row is not None
+            and (family := ENTITY_STANDING_GROUNDS_FAMILIES.get(row.flag_type)) is not None
+            and family.matches(flag.get('flag_type'))
         ):
             return sole
     return None
@@ -1025,6 +1029,11 @@ async def filter_entity_standing_decisions(
     ``expires_at``, so the two are string-comparable; tests inject a fixed
     value.
 
+    With at least one decision indexed, logs
+    ``reconciliation.entity_standing_decision_filter_possible_drift`` once for
+    each grounds those decisions bind, naming every flag_type that carries the
+    family's drift tokens but no stem.
+
     Returns an :class:`EntityStandingSuppressionResult`; the caller assigns
     ``kept_flags`` back to ``items_flagged`` and reads ``suppressed_by_decision``
     for the stat / storm escalation. Suppression is NOT resolution — the caller
@@ -1079,6 +1088,11 @@ async def filter_entity_standing_decisions(
             grounds_by_decision={},
             suppression_evaluated=True,
         )
+    for grounds in sorted({row.flag_type for row in active_by_uuid.values()}):
+        if (family := ENTITY_STANDING_GROUNDS_FAMILIES.get(grounds)) is not None:
+            family.log_drift(
+                flags, log_event='reconciliation.entity_standing_decision_filter_possible_drift',
+            )
 
     kept: list[dict[str, Any]] = []
     suppressed_by_decision: dict[str, int] = {}
@@ -2739,14 +2753,17 @@ async def filter_stale_bulk_get_statuses_flags(
 # Absence guard helpers
 # --------------------------------------------------------------------------- #
 
-#: Flag types that assert a task is absent or phantom.  Flags of these types
-#: must be validated by filter_false_absence_flags before Stage 2 can act on
-#: them, because delete_memory is irreversible.
-ABSENCE_FLAG_TYPES: frozenset[str] = frozenset({
-    'task_absent',
-    'phantom_task',
-    'orphaned_knowledge',
-})
+#: Flag types that assert a task is absent or phantom.  Held EXACT because
+#: PRD S13 D3 pins it, pending the esc-9734-1 follow-up.  EXACT does not
+#: protect delete_memory here: filter_false_absence_flags is fail-closed only
+#: for a flag it admits, so a respelling it does not admit reaches Stage 2
+#: without the get_task check, guarded only by Stage 2's own pre-check.
+TASK_ABSENCE_FAMILY = FlagTypeFamily(
+    name='task_absence',
+    spellings=frozenset({'task_absent', 'phantom_task', 'orphaned_knowledge'}),
+    drift_tokens=frozenset({'absent', 'phantom', 'orphan'}),
+    match=FamilyMatch.EXACT,
+)
 
 #: Phrase produced by the sqlite backend when a task ID is not found.
 #: Matched case-insensitively to tolerate minor message variations.
@@ -2760,10 +2777,10 @@ async def filter_false_absence_flags(
 ) -> list[dict[str, Any]]:
     """Drop absence-asserting flags that cannot be positively confirmed absent.
 
-    For each flag whose ``flag_type`` is in ``ABSENCE_FLAG_TYPES`` and that
-    carries a ``task_id``, calls ``taskmaster.get_task(task_id, project_root)``
-    and keeps the flag ONLY when ``confirm_task_absent`` returns ``True`` (task
-    positively absent).  Flags that are present, inconclusive, or whose lookup
+    For each flag whose ``flag_type`` is one of :data:`TASK_ABSENCE_FAMILY`'s
+    spellings, verbatim, and that carries a ``task_id``, calls
+    ``taskmaster.get_task(task_id, project_root)`` and keeps the flag ONLY when
+    ``confirm_task_absent`` returns ``True`` (task positively absent).  Flags that are present, inconclusive, or whose lookup
     raises are dropped — fail-closed, because delete_memory is irreversible.
 
     **Raised-exception path** (production RAW backend): The sqlite backend (and
@@ -2797,6 +2814,9 @@ async def filter_false_absence_flags(
     """
     if not taskmaster or not project_root:
         return list(flags)
+    TASK_ABSENCE_FAMILY.log_drift(
+        flags, log_event='reconciliation.false_absence_filter_possible_drift',
+    )
 
     async def _safe_get_task_for_root(task_id: Any) -> Any:
         """Fetch task with normalised exception handling, for THIS filter's root.
@@ -2818,7 +2838,7 @@ async def filter_false_absence_flags(
 
     for i, flag in enumerate(flags):
         flag_type = flag.get('flag_type')
-        if flag_type in ABSENCE_FLAG_TYPES and flag.get('task_id') is not None:
+        if TASK_ABSENCE_FAMILY.matches(flag_type) and flag.get('task_id') is not None:
             check_positions.append(i)
             check_task_ids.append(flag.get('task_id'))
 
@@ -3324,15 +3344,16 @@ async def _resolve_live_cross_project_fix_task(
 
 #: Flag types that assert a Stage 2 self-reported ``tasks_created`` count is
 #: phantom (no corroborating task found in the origin project).  Flags of
-#: these types must be validated by filter_false_phantom_task_creation_flags
+#: this family must be validated by filter_false_phantom_task_creation_flags
 #: before being treated as a genuine phantom, because the created task may
 #: legitimately live in a DIFFERENT known project via documented
 #: cross-project routing (``submit_task`` called with another project's
 #: ``project_root``) — an origin-project-only check cannot see that.
-PHANTOM_TASK_CREATION_FLAG_TYPES: frozenset[str] = frozenset({
-    'phantom_tasks_created',
-    'tasks_created_phantom',
-})
+PHANTOM_TASK_CREATION_FAMILY = FlagTypeFamily(
+    name='phantom_task_creation',
+    spellings=frozenset({'phantom_tasks_created', 'tasks_created_phantom'}),
+    drift_tokens=frozenset({'phantom'}),
+)
 
 
 async def filter_false_phantom_task_creation_flags(
@@ -3342,7 +3363,7 @@ async def filter_false_phantom_task_creation_flags(
 ) -> list[dict[str, Any]]:
     """Drop phantom-tasks_created findings corroborated by a cross-project task.
 
-    For each flag whose ``flag_type`` is in :data:`PHANTOM_TASK_CREATION_FLAG_TYPES`,
+    For each flag whose ``flag_type`` :data:`PHANTOM_TASK_CREATION_FAMILY` matches,
     resolves every ``cited_tasks`` entry's ``project_id`` to a root via
     ``known_projects`` and calls ``taskmaster.get_task(task_id, root)`` for each
     resolvable entry, concurrently. DROPS the flag iff :func:`_cited_task_corroborated`
@@ -3388,11 +3409,14 @@ async def filter_false_phantom_task_creation_flags(
     """
     if not taskmaster or not known_projects:
         return list(flags)
+    PHANTOM_TASK_CREATION_FAMILY.log_drift(
+        flags, log_event='reconciliation.false_phantom_task_creation_filter_possible_drift',
+    )
 
     lookup_flag_indices: list[int] = []  # flat lookup index -> owning flag index
     lookups: list[TaskLookup] = []
     for i, flag in enumerate(flags):
-        if flag.get('flag_type') not in PHANTOM_TASK_CREATION_FLAG_TYPES:
+        if not PHANTOM_TASK_CREATION_FAMILY.matches(flag.get('flag_type')):
             continue
         cited_tasks = flag.get('cited_tasks')
         if not isinstance(cited_tasks, list):
@@ -3801,21 +3825,31 @@ def _significant_terms(text: str) -> set[str]:
     return {t for t in tokens if len(t) >= 3 and t not in _STOPWORDS}
 
 
+#: The ``flag_type`` spellings of a systemic-pattern finding.  The filter drops
+#: one only after a tracked task's text is found to cover it, so respellings
+#: are admitted as members.
+SYSTEMIC_PATTERN_FAMILY = FlagTypeFamily(
+    name='systemic_pattern',
+    spellings=frozenset({'systemic_pattern'}),
+    drift_tokens=frozenset({'systemic'}),
+)
+
+
 def _is_systemic_pattern_candidate(flag: dict[str, Any]) -> bool:
     """Return True iff *flag* is a never-tracked systemic_pattern candidate.
 
-    A flag qualifies iff its ``category`` OR ``flag_type`` is
-    ``'systemic_pattern'`` (LLM-authored flags may carry the finding kind
-    under either field — checking both is robust to shaping/naming drift,
-    mirroring ``STALE_METADATA_FAMILY``' both-spellings robustness) AND
-    its ``description`` asserts never-tracked language per
-    :func:`_asserts_never_tracked`.
+    A flag qualifies iff its ``category`` is ``'systemic_pattern'`` OR
+    :data:`SYSTEMIC_PATTERN_FAMILY` matches its ``flag_type`` (LLM-authored
+    flags may carry the finding kind under either field — checking both is
+    robust to shaping/naming drift) AND its ``description`` asserts
+    never-tracked language per :func:`_asserts_never_tracked`.
 
     Pure, sync, no I/O.
     """
-    category = flag.get('category')
-    flag_type = flag.get('flag_type')
-    if category != 'systemic_pattern' and flag_type != 'systemic_pattern':
+    if not (
+        flag.get('category') == 'systemic_pattern'
+        or SYSTEMIC_PATTERN_FAMILY.matches(flag.get('flag_type'))
+    ):
         return False
     return _asserts_never_tracked(flag.get('description') or '')
 
@@ -3940,6 +3974,9 @@ async def filter_already_tracked_systemic_patterns(
         # Degrade to a no-op pass-through — mirrors filter_terminal_metadata_flags
         # / filter_false_absence_flags (task 2416 step-8).
         return list(flags)
+    SYSTEMIC_PATTERN_FAMILY.log_drift(
+        flags, log_event='reconciliation.systemic_pattern_filter_possible_drift',
+    )
 
     candidate_positions: list[int] = []
     candidate_terms: list[set[str]] = []
