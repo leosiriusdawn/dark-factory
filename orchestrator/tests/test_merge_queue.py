@@ -26,6 +26,7 @@ from _merge_lane_fakes import (
     fails,
     hangs_until,
     lane_scene_config,
+    lane_state,
     main_health_probe_spawned,
     make_lane,
     merge_through_lane,
@@ -4505,16 +4506,13 @@ class TestSpeculativeMergeWorker:
             # Phase 2: submit N+1 on the non-speculative path.
             await queue.put(req_n1)
 
-            # Wait for N+1 to land in the verifier queue, which proves the merger
-            # has tried (and missed) N+2 in N+1's speculative look-ahead — so N+2
-            # will also take the blocking-get (non-speculative) path.
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 1:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail('N+1 never appeared in the verifier queue within 15 s')
+            # Wait, with no deadline, until N+1 is on the verifier queue: its
+            # progress is a git merge, which a starved host slows without bound.
+            await LaneRun(worker_task).until(
+                lambda: lane_state(worker, req_n1.request_id) == 'awaiting_verify',
+                label='cap-n1 awaiting verify behind gated cap-n',
+                unresolved=(req_n, req_n1),
+            )
 
             # Phase 3: submit N+2 on the non-speculative path, then let the merger
             # settle.  With the cap the merger blocks at _merge_ahead_cap.acquire()
