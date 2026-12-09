@@ -230,8 +230,8 @@ def titles_corroborate(cited_title: object, live_title: object) -> bool:
     means, and it is bounded by the cap rather than open-ended.
 
     Fails safe (``False``) on a missing, blank or non-``str`` value on either
-    side, matching this module's suppress-only-on-positive-confirmation
-    posture.
+    side, so a caller that suppresses only on positive confirmation never
+    suppresses on a missing title.
 
     Pure, sync, no I/O — never raises.
     """

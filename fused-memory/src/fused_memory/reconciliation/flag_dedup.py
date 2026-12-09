@@ -2949,8 +2949,8 @@ async def _discover_foreign_fix_task_citations(
     therefore takes the flags read-only and never mutates them.
 
     **Reused wholesale**: :func:`significant_terms` for candidate terms and
-    ``flag_filters/systemic_pattern.py::_match_already_tracked_candidates`` for the matching sweep — the
-    same pure, ``asyncio.to_thread``-safe matcher
+    :func:`extract_tracked_task_terms` plus :func:`match_extracted_tracked_tasks`
+    for the matching sweep — the same pure, ``asyncio.to_thread``-safe matcher
     ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns`` uses, called off the
     event loop for the same reason (~0.6s of blocking CPU per project on a
     real backlog), including its client-side
