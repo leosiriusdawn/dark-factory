@@ -637,6 +637,29 @@ class TestRunKey:
         assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
         assert result.run_key == 'k1'
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('broken_gate', [False, True], ids=['clean_gate', 'broken_gate'])
+    async def test_the_merge_verify_row_carries_the_local_verdicts_run_key(self, tmp_path, broken_gate):
+        config = OrchestratorConfig(
+            project_root=tmp_path, merge_verify_breadth='full', verify_cold_preprovision_command='',
+        )
+        modules = [_module('alpha')]
+        store = EventStore(tmp_path / 'runs.db', run_id='r')
+
+        async def run_scoped(*_args: Any, **_kwargs: Any) -> VerifyResult:
+            return _result(run_key='k1')
+
+        local = LocalRunner(
+            tmp_path, config, modules, None, run_scoped=run_scoped,
+            run_unscoped=_unscoped_gate(broken=broken_gate, failing=('alpha',) if broken_gate else ()),
+        )
+        pool = VerifyRunnerPool([local], event_store=store, task_id='12332')
+
+        result = await pool.dispatch('a' * 40, build_merge_verify_spec(config, modules, None))
+
+        (row,) = store.fetch_events_by_type(EventType.merge_verify)
+        assert (row['data']['run_key'], result.run_key) == ('k1', 'k1')
+
 
 class TestAggregatedUnits:
     @pytest.mark.asyncio
