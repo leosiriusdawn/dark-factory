@@ -35,8 +35,6 @@ from orchestrator.verify_cache.source_model import (
 
 _NOW = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 
-_BARE_DOTTED_DEFECT = 'review:13307:unaliased-bare-use'
-
 _PYPROJECT = dedent_source(
     '''
     [project]
@@ -295,7 +293,7 @@ class TestResolution:
     ) -> None:
         assert self._resolve(graph, 'pkg/src/app/main.py', name, rest) == target
 
-    @pytest.mark.defect(_BARE_DOTTED_DEFECT)
+    @pytest.mark.defect('review:13307:5a4f6f58b77b')
     @pytest.mark.parametrize(
         ('rest', 'target'),
         [
@@ -510,14 +508,14 @@ class TestClosureWholeFiles:
         assert 'pkg/mod.py' in _whole_paths(result)
         assert 'pkg/__init__.py' not in _whole_paths(result)
 
-    @pytest.mark.defect(_BARE_DOTTED_DEFECT)
+    @pytest.mark.defect('review:13307:5a4f6f58b77b')
     def test_an_unaliased_dotted_import_used_bare_keys_the_package_and_the_module_whole(
         self, tmp_path: Path
     ) -> None:
         result = _whole_closure(tmp_path, StartSet(executed={'inspects.py': frozenset({'f'})}))
         assert {'pkg/__init__.py', 'pkg/mod.py'} <= _whole_paths(result)
 
-    @pytest.mark.defect(_BARE_DOTTED_DEFECT)
+    @pytest.mark.defect('review:13307:5a4f6f58b77b')
     def test_an_edit_to_the_package_a_bare_dotted_import_binds_moves_the_key(self, tmp_path: Path) -> None:
         store = _store(tmp_path)
         start = StartSet(executed={'inspects.py': frozenset({'f'})})
@@ -528,7 +526,7 @@ class TestClosureWholeFiles:
         assert before.items != after.items
         assert ClosureItem(ItemKind.WHOLE_FILE, 'pkg/__init__.py', '', git_blob_id(edited_init)) in after.items
 
-    @pytest.mark.defect(_BARE_DOTTED_DEFECT)
+    @pytest.mark.defect('review:13307:5a4f6f58b77b')
     def test_an_unused_import_of_a_whole_file_keys_the_module_whole(self, tmp_path: Path) -> None:
         result = _whole_closure(tmp_path, StartSet(whole=frozenset({'imports_unused.py'})))
         assert 'pkg/other.py' in _whole_paths(result)
