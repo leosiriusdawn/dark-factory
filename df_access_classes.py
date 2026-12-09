@@ -174,12 +174,15 @@ than ignored. One that exists is on no list."""
 class Layout:
     """Where things are, constant for a whole session.
 
-    No two rows claim one place: no toolchain root lies at or above the checkout root, a platform entry or a
-    path ruled off the platform list, and the test temp lies outside the checkout. The checkout may lie under
-    either temp, as a fixture repository does.
+    No two rows claim one place: no toolchain root lies at or above the checkout root, the git store, a
+    platform entry or a path ruled off the platform list; the git store lies neither at nor above the checkout
+    root; and the test temp lies outside the checkout. The checkout may lie under either temp, as a fixture
+    repository does.
     """
 
     root: PurePosixPath
+    git_common_dir: PurePosixPath
+    """``git rev-parse --git-common-dir``, absolute: ``<root>/.git``, or the main checkout's for a linked worktree."""
     tree: TrackedTree
     toolchain_roots: tuple[PurePosixPath, ...]
     test_temp: PurePosixPath
@@ -187,9 +190,11 @@ class Layout:
 
     def __post_init__(self) -> None:
         _require_plain_path('root', self.root)
+        _require_plain_path('git_common_dir', self.git_common_dir)
+        _require_covering_none('git_common_dir', self.git_common_dir, (self.root,))
         for toolchain_root in self.toolchain_roots:
             _require_plain_path('toolchain_roots', toolchain_root)
-            hidden = (self.root, *PLATFORM_PATHS, *OFF_PLATFORM_PATHS)
+            hidden = (self.root, self.git_common_dir, *PLATFORM_PATHS, *OFF_PLATFORM_PATHS)
             _require_covering_none('toolchain_roots', toolchain_root, hidden)
         _require_plain_path('test_temp', self.test_temp)
         if self.test_temp.is_relative_to(self.root):
@@ -239,7 +244,10 @@ class Row(enum.Enum):
     TOOL_CACHE = (AccessClass.IGNORED, 'an access in a tool cache inside the checkout')
     GIT_ENTRY_PROBE = (AccessClass.IGNORED, "a probe of the checkout's .git entry")
     UNTRACKED_STATE = (AccessClass.DEFECT, 'untracked state in the checkout')
-    GIT_STORE = (AccessClass.DEFECT, "git's object store, refs or HEAD")
+    GIT_STORE = (
+        AccessClass.DEFECT,
+        "git's object store, refs or HEAD: the checkout's .git, or the git directory a linked worktree shares",
+    )
     TOOLCHAIN = (AccessClass.IGNORED, 'an access at or below a toolchain root, inside the checkout or not')
     SCRATCH = (AccessClass.NOT_AN_INPUT, "an access under the test's temp or the system temp")
     PLATFORM = (AccessClass.IGNORED, 'a platform file from the closed list')
@@ -307,6 +315,8 @@ def _classify_outside(
     access: PathAccess, enclosing: frozenset[PurePosixPath], layout: Layout, process_tree: ProcessTree,
 ) -> Row:
     path = access.path
+    if layout.git_common_dir in enclosing:
+        return Row.GIT_STORE
     if layout.test_temp in enclosing or layout.system_temp in enclosing:
         return Row.SCRATCH
     if path in NAME_SERVICE_CACHE_SOCKETS:

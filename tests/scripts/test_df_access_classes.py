@@ -40,6 +40,7 @@ TREE = TrackedTree(
 )
 LAYOUT_FIELDS = {
     'root': ROOT,
+    'git_common_dir': ROOT / '.git',
     'tree': TREE,
     'toolchain_roots': (ROOT / '.venv', P('/home/u/.local/share/uv/python')),
     'test_temp': P('/tmp/pytest-of-u/basetemp'),
@@ -67,7 +68,7 @@ def test_a_path_access_refuses_a_path_that_is_not_absolute_and_plain(bad: PurePo
 
 
 @pytest.mark.parametrize('bad', BAD_PATHS)
-@pytest.mark.parametrize('field', ['root', 'test_temp', 'system_temp'])
+@pytest.mark.parametrize('field', ['root', 'git_common_dir', 'test_temp', 'system_temp'])
 def test_a_layout_refuses_a_place_that_is_not_absolute_and_plain(field: str, bad: PurePosixPath) -> None:
     with pytest.raises(ValueError) as excinfo:
         Layout(**{**LAYOUT_FIELDS, field: bad})
@@ -104,6 +105,20 @@ def test_a_layout_refuses_a_toolchain_root_that_would_hide_a_place_of_another_ro
     with pytest.raises(ValueError) as excinfo:
         Layout(**{**LAYOUT_FIELDS, 'toolchain_roots': (ROOT / '.venv', toolchain_root)})
     _refusal_names(excinfo, 'toolchain_roots', toolchain_root)
+
+
+def test_a_layout_refuses_a_toolchain_root_at_or_above_a_linked_worktree_git_store() -> None:
+    main = P('/home/u/src/main')
+    with pytest.raises(ValueError) as excinfo:
+        Layout(**{**LAYOUT_FIELDS, 'git_common_dir': main / '.git', 'toolchain_roots': (main,)})
+    _refusal_names(excinfo, 'toolchain_roots', main)
+
+
+@pytest.mark.parametrize('git_common_dir', [ROOT, P('/home/u/src')], ids=['at-the-checkout-root', 'above-the-checkout-root'])
+def test_a_layout_refuses_a_git_common_dir_at_or_above_the_checkout_root(git_common_dir: PurePosixPath) -> None:
+    with pytest.raises(ValueError) as excinfo:
+        Layout(**{**LAYOUT_FIELDS, 'git_common_dir': git_common_dir})
+    _refusal_names(excinfo, 'git_common_dir', git_common_dir)
 
 
 @pytest.mark.parametrize(
@@ -412,11 +427,35 @@ def test_every_row_has_a_case() -> None:
     ],
 )
 def test_a_fixture_checkout_under_a_temp_keeps_its_rows(root: PurePosixPath) -> None:
-    layout = Layout(**{**LAYOUT_FIELDS, 'root': root, 'toolchain_roots': (root / '.venv',)})
+    store = root.parent / 'main' / '.git'
+    layout = Layout(**{**LAYOUT_FIELDS, 'root': root, 'git_common_dir': store, 'toolchain_roots': (root / '.venv',)})
 
     assert access_classes.classify(_read(f'{root}/pkg/a.py'), layout, PROCESS_TREE) is Row.TRACKED_FILE
     assert access_classes.classify(_read(f'{root}/data/x.json'), layout, PROCESS_TREE) is Row.UNTRACKED_STATE
+    assert access_classes.classify(_read(f'{store}/HEAD'), layout, PROCESS_TREE) is Row.GIT_STORE
     assert access_classes.classify(_read(f'{root.parent}/f'), layout, PROCESS_TREE) is Row.SCRATCH
+
+
+MAIN_STORE = '/home/u/src/main/.git'
+LINKED_LAYOUT = Layout(**{**LAYOUT_FIELDS, 'git_common_dir': P(MAIN_STORE)})
+
+
+@pytest.mark.parametrize(
+    ('access', 'row'),
+    [
+        pytest.param(_read(f'{MAIN_STORE}/objects/ab/cd'), Row.GIT_STORE, id='an-object-in-the-shared-store'),
+        pytest.param(_read(f'{MAIN_STORE}/worktrees/repo/HEAD'), Row.GIT_STORE, id='the-worktree-head'),
+        pytest.param(_probe(f'{MAIN_STORE}/refs/heads/x', found=False), Row.GIT_STORE, id='a-ref-found-absent'),
+        pytest.param(_read(f'{REPO}/.git'), Row.GIT_STORE, id='the-worktree-git-file'),
+        pytest.param(_probe(f'{REPO}/.git'), Row.GIT_ENTRY_PROBE, id='a-probe-of-the-worktree-git-entry'),
+        pytest.param(
+            _read('/home/u/src/main/.gitignore'), Row.UNLISTED_OUTSIDE_PATH, id='beside-the-store-sharing-its-name-prefix',
+        ),
+        pytest.param(_read('/home/u/src/main/README.md'), Row.UNLISTED_OUTSIDE_PATH, id='a-file-of-the-main-checkout'),
+    ],
+)
+def test_a_linked_worktree_reaches_the_git_store_in_its_main_checkout(access: Access, row: Row) -> None:
+    assert access_classes.classify(access, LINKED_LAYOUT, PROCESS_TREE) is row
 
 
 def test_classify_refuses_a_value_that_is_no_access_naming_it() -> None:
