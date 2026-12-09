@@ -313,6 +313,7 @@ from orchestrator.merge_verify_facts import (
 )
 from orchestrator.narrow_gate_class import GateMiss
 from orchestrator.narrow_gate_delta import train_exclusions
+from orchestrator.rebase_recovery import WedgedWorktreeError
 from orchestrator.scheduler import StaleEvidenceRejection
 from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.task_status import WORKFLOW_PRESERVE_STATUSES
@@ -3161,6 +3162,17 @@ async def _leased_train_verify(
     await host.release(aborted=False)
 
 
+async def _tip_rebase_failure(git_ops: GitOps, req: GroupMergeRequest) -> str | None:
+    """Rebase the train tip onto main; the derail reason when it did not land, else None."""
+    prefix = f'{TRAIN_REBASE_CONFLICT_REASON_PREFIX}: tip branch {req.branch.bare_id!r}'
+    try:
+        if await git_ops.rebase_onto_main(req.worktree):
+            return None
+    except WedgedWorktreeError as wedged:
+        return f'{prefix} could not be rebased onto current main: {wedged}'
+    return f'{prefix} conflicts with current main; rebase aborted — resolve in the tip worktree'
+
+
 async def _do_train_merge(
     worker: _TrainMergeHost,
     req: GroupMergeRequest,
@@ -3356,13 +3368,8 @@ async def _do_train_merge(
         return MergeOutcome('blocked', reason=reason)
 
     # (b) Rebase tip onto current main so the --no-ff merge is clean.
-    ok = await git_ops.rebase_onto_main(req.worktree)
-    if not ok:
-        reason = (
-            f'{TRAIN_REBASE_CONFLICT_REASON_PREFIX}: tip branch '
-            f'{req.branch.bare_id!r} conflicts with current main; rebase aborted '
-            f'— resolve in the tip worktree'
-        )
+    reason = await _tip_rebase_failure(git_ops, req)
+    if reason is not None:
         logger.info('Train %s: %s', req.train_id, reason)
         _emit_train_event(
             event_store, EventType.train_derailed,
