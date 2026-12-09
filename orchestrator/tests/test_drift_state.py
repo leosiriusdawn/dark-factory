@@ -109,6 +109,50 @@ class TestOwedLandings:
             DriftCheckState(land_count=9, owed=False, owed_landings=1)
 
 
+class TestRemoteLegMove:
+    def test_a_fresh_sample_runs_its_remote_leg_on_its_first_host(self) -> None:
+        assert _sample().remote_host == 'laptop'
+        assert _sample().remote_moved_to is None
+
+    def test_remote_moved_names_the_new_host_and_keeps_the_first(self) -> None:
+        original = _sample()
+        moved = original.remote_moved('desktop')
+        assert (moved.remote_moved_to, moved.remote_host, moved.first_host) == ('desktop', 'desktop', 'laptop')
+        assert original == _sample()
+
+    def test_moving_again_before_the_leg_is_recorded_replaces_the_target(self) -> None:
+        assert _sample().remote_moved('a').remote_moved('b').remote_host == 'b'
+
+    def test_a_recorded_remote_leg_does_not_move(self) -> None:
+        with pytest.raises(ValueError, match='only an owed remote leg moves host'):
+            _sample(remote=_PASS).remote_moved('desktop')
+
+    def test_an_empty_move_target_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='invariant'):
+            DriftSample(
+                merge_sha='abc123', task_id='42', request_id='req-42', first_host='laptop',
+                remote_moved_to='',
+            )
+
+    def test_with_remote_moved_moves_the_persisted_samples_remote_leg(self) -> None:
+        original = DriftCheckState(land_count=5, owed=True, owed_landings=2, sample=_sample(local=_PASS))
+        moved = original.with_remote_moved('desktop')
+        assert moved == DriftCheckState(
+            land_count=5, owed=True, owed_landings=2, sample=_sample(local=_PASS).remote_moved('desktop'),
+        )
+        assert original.sample == _sample(local=_PASS)
+
+    def test_with_remote_moved_on_an_unsampled_state_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='no sample'):
+            _owed().with_remote_moved('desktop')
+
+    def test_a_recorded_leg_after_a_move_keeps_the_host_it_ran_on(self) -> None:
+        state = _owed(sample=_sample()).with_remote_moved('desktop')
+        recorded = state.with_leg(DriftLeg.REMOTE, _PASS)
+        assert recorded.sample is not None
+        assert (recorded.sample.remote, recorded.sample.remote_host) == (_PASS, 'desktop')
+
+
 class TestTransitions:
     def test_with_sample_records_it_on_an_owed_check(self) -> None:
         sample = _sample(remote=_PASS)
@@ -197,6 +241,22 @@ class TestStoreRoundTrip:
         path = tmp_path / 'drift.json'
         path.write_text('{"land_count": 7, "owed": true, "sample": null}')
         assert DriftStateStore(path).load() == DriftCheckState(land_count=7, owed=True, owed_landings=0)
+
+    def test_round_trip_keeps_a_moved_remote_leg(self, tmp_path: Path) -> None:
+        store = DriftStateStore(tmp_path / 'drift.json')
+        state = _owed(sample=_sample(local=_PASS).remote_moved('desktop'))
+        store.save(state)
+        assert store.load() == state
+
+    def test_a_sample_written_without_a_move_loads_on_its_first_host(self, tmp_path: Path) -> None:
+        path = tmp_path / 'drift.json'
+        path.write_text(
+            '{"land_count": 7, "owed": true, "sample": {"merge_sha": "abc", "task_id": "1",'
+            ' "request_id": "r", "first_host": "laptop", "local": null, "remote": null}}'
+        )
+        sample = DriftStateStore(path).load().sample
+        assert sample is not None
+        assert (sample.remote_moved_to, sample.remote_host) == (None, 'laptop')
 
     def test_round_trip_with_no_sample(self, tmp_path: Path) -> None:
         store = DriftStateStore(tmp_path / 'drift.json')
