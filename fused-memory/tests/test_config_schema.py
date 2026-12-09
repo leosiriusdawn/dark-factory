@@ -121,6 +121,21 @@ class TestServerConfigThreadWarnThreshold:
             ServerConfig(thread_warn_threshold='not-an-int')  # type: ignore[arg-type]
 
 
+class TestServerConfigReadDeadline:
+    """ServerConfig.read_deadline_seconds / read_retry_after_seconds feed server/read_deadline.py."""
+
+    def test_defaults_sit_below_the_claude_code_client_floor(self):
+        config = ServerConfig()
+        assert config.read_deadline_seconds == 45.0
+        assert config.read_retry_after_seconds == 5.0
+
+    @pytest.mark.parametrize('field', ['read_deadline_seconds', 'read_retry_after_seconds'])
+    @pytest.mark.parametrize('value', [0, -1.0])
+    def test_non_positive_value_is_rejected(self, field, value):
+        with pytest.raises(ValidationError):
+            ServerConfig.model_validate({field: value})
+
+
 class TestServerConfigGracefulShutdownTimeout:
     """Tests for ServerConfig.graceful_shutdown_timeout field (survey finding D1).
 
