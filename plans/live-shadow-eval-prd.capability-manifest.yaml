@@ -540,7 +540,7 @@ tasks:
       kind: grep
       pattern: run_architect_eval
       paths:
-      - orchestrator/src/orchestrator/shadow_eval.py
+      - orchestrator/src/orchestrator/evals/shadow_invocation.py
       expect: present
   - name: leg1-leg2-linked-by-a-column
     binding: 'FAIL as specified, resolved — the PRD linked legs ''by cell_id prefix''
