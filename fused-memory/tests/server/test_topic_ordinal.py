@@ -8,6 +8,9 @@ exactly the rows a topic holds and records how it was asked for them.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -15,6 +18,7 @@ from fused_memory.server.topic_ordinal import (
     TOPIC_ORDINAL_METADATA_KEY,
     TopicOrdinal,
     TopicOrdinalAllocator,
+    TopicOrdinalUnavailable,
 )
 
 PROJECT = 'dark_factory'
@@ -48,6 +52,33 @@ class _FakeReader:
         if self._yield_before_returning:
             await asyncio.sleep(0)
         return [dict(row) for row in self._rows]
+
+
+class _ScriptedReader:
+    """A reader whose answer is computed from the limit it was asked with, or raised."""
+
+    def __init__(self, respond: Callable[[int], Any]) -> None:
+        self._respond = respond
+
+    async def get_memories_by_metadata(
+        self, *, project_id: str, filters: dict, limit: int,
+    ) -> list[dict]:
+        return self._respond(limit)
+
+
+def _raising(exc: BaseException) -> Callable[[int], Any]:
+    def respond(limit: int) -> Any:
+        raise exc
+
+    return respond
+
+
+_UNREADABLE_MEMBERSHIP: dict[str, Callable[[int], Any]] = {
+    'raises': _raising(RuntimeError('qdrant unavailable')),
+    'times_out': _raising(TimeoutError()),
+    'returns_a_non_list': lambda limit: MagicMock(),
+    'returns_a_full_window': _legacy_rows,
+}
 
 
 async def _allocate(
@@ -154,3 +185,36 @@ class TestTopicOrdinalResult:
         outcome = TopicOrdinal(topic=TOPIC, ordinal=26, members_before=25)
 
         assert outcome.to_ack() == {'topic': TOPIC, 'ordinal': 26, 'members_before': 25}
+
+
+class TestFailOpen:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respond', list(_UNREADABLE_MEMBERSHIP.values()), ids=list(_UNREADABLE_MEMBERSHIP),
+    )
+    async def test_unreadable_membership_is_unavailable_and_stamps_nothing(self, respond):
+        outcome = await TopicOrdinalAllocator().allocate(
+            _ScriptedReader(respond), project_id=PROJECT, topic=TOPIC,
+        )
+
+        assert isinstance(outcome, TopicOrdinalUnavailable)
+        assert outcome.topic == TOPIC
+        metadata = {'topic': TOPIC, 'source': 'notes'}
+        assert outcome.stamped(metadata) == {'topic': TOPIC, 'source': 'notes'}
+        ack = outcome.to_ack()
+        assert set(ack) == {'topic', 'unavailable'}
+        assert ack['topic'] == TOPIC
+        assert isinstance(ack['unavailable'], str)
+        assert ack['unavailable']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respond', list(_UNREADABLE_MEMBERSHIP.values()), ids=list(_UNREADABLE_MEMBERSHIP),
+    )
+    async def test_an_unavailable_allocation_does_not_advance_the_high_water(self, respond):
+        allocator = TopicOrdinalAllocator()
+        await allocator.allocate(_ScriptedReader(respond), project_id=PROJECT, topic=TOPIC)
+
+        outcome = await _allocate(allocator, _FakeReader(_legacy_rows(25)))
+
+        assert outcome.ordinal == 26
