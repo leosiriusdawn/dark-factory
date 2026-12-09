@@ -41,7 +41,7 @@ import re
 import time
 from collections.abc import Callable, Collection
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -61,7 +61,6 @@ from _merge_lane_fakes import (
     raises,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
-from _poll_responsive import poll_responsive
 from _recording_event_store import _RecordingEventStore
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -71,6 +70,11 @@ from orchestrator.merge_lane.liveness import newest_content_mtime
 from orchestrator.merge_lane.ports import ProductionClock
 from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+
+if TYPE_CHECKING:
+    from orchestrator.merge_lane import MergeLane
+    from orchestrator.merge_lane.types import RealMergeItem
+    from orchestrator.verify_runner import HostLease
 
 pytestmark = pytest.mark.medium
 
@@ -738,19 +742,20 @@ class _FirstPollCountingClock(_ProbeSuspendingClock):
 
 
 class _SeedWalkHoldingClock(FakeClock):
-    """A ``FakeClock`` whose FIRST content probe, the seed walk, stays in flight
-    until ``walk_release`` is set, as a long walk does on ``ProductionClock``'s
-    worker thread while the event loop stays free. Later probes answer at once.
+    """A ``FakeClock`` whose FIRST content probe, the seed walk, sets
+    ``walk_started`` and then stays in flight until ``walk_release`` is set, as
+    a long walk does on ``ProductionClock``'s worker thread while the event loop
+    stays free. Later probes answer at once.
     """
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
+        self.walk_started = asyncio.Event()
         self.walk_release = asyncio.Event()
-        self._seed_walk_started = False
 
     async def newest_content_mtime(self, root: Path) -> float | None:
-        if not self._seed_walk_started:
-            self._seed_walk_started = True
+        if not self.walk_started.is_set():
+            self.walk_started.set()
             await self.walk_release.wait()
         return await super().newest_content_mtime(root)
 
@@ -931,9 +936,9 @@ class _DispatchReturnsMidVerifyRemote:
 
 
 class _RemoteSeedScene(NamedTuple):
-    worker: Any
-    item: Any
-    lease: Any
+    worker: MergeLane
+    item: RealMergeItem
+    lease: HostLease
 
 
 async def _remote_seed_scene(
@@ -1631,13 +1636,13 @@ class TestDeadInflightVerifyAborts:
             scene.worker.verify_dispatch.run_inflight_verify(scene.item, scene.lease),
         )
         try:
-            await poll_responsive(
-                dispatch_started.is_set,
-                label='the verify dispatch starts while the seed walk is still in flight',
+            await wait_responsive(
+                dispatch_started.wait(),
                 timeout=MERGE_GATE_BARRIER_TIMEOUT,
+                label='the verify dispatch starts while the seed walk is still in flight',
             )
-            assert not clock.walk_release.is_set() and clock.content_probes == [], (
-                'the seed walk must still be in flight when the dispatch starts'
+            assert clock.walk_started.is_set() and not clock.content_probes, (
+                'the seed walk must have started and still be in flight when the dispatch starts'
             )
 
             clock.walk_release.set()
