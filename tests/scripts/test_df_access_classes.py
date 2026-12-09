@@ -280,7 +280,38 @@ OUTSIDE_CASES: list[tuple[str, Access, Row, AccessClass]] = [
     ('read-of-the-systemd-runtime-directory', _read('/run/systemd/system'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
     ('read-of-the-package-database', _read('/var/lib/dpkg/status'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
 ]
-CASES = CHECKOUT_CASES + OUTSIDE_CASES
+CONNECTION_CASES: list[tuple[str, Access, Row, AccessClass]] = [
+    ('ipv4-loopback-to-a-bound-port', Connection('127.0.0.1', 8123), Row.OWN_LOOPBACK_PORT, AccessClass.NOT_AN_INPUT),
+    ('ipv6-loopback-to-a-bound-port', Connection('::1', 8123), Row.OWN_LOOPBACK_PORT, AccessClass.NOT_AN_INPUT),
+    ('localhost-to-a-bound-port', Connection('localhost', 8123), Row.OWN_LOOPBACK_PORT, AccessClass.NOT_AN_INPUT),
+    (
+        'ipv4-mapped-loopback-to-a-bound-port',
+        Connection('::ffff:127.0.0.1', 8123),
+        Row.OWN_LOOPBACK_PORT,
+        AccessClass.NOT_AN_INPUT,
+    ),
+    ('another-loopback-address-to-a-bound-port', Connection('127.0.0.2', 8123), Row.OWN_LOOPBACK_PORT, AccessClass.NOT_AN_INPUT),
+    ('loopback-to-an-unbound-port', Connection('127.0.0.1', 9999), Row.OTHER_CONNECTION, AccessClass.DEFECT),
+    ('the-stub-resolver', Connection('127.0.0.53', 53), Row.OTHER_CONNECTION, AccessClass.DEFECT),
+    ('a-remote-host', Connection('104.16.212.131', 443), Row.OTHER_CONNECTION, AccessClass.DEFECT),
+    ('the-name-service-cache-socket', UnixSocket(P('/run/nscd/socket')), Row.NAME_SERVICE_CACHE, AccessClass.IGNORED),
+    (
+        'the-name-service-cache-socket-by-its-old-path',
+        UnixSocket(P('/var/run/nscd/socket')),
+        Row.NAME_SERVICE_CACHE,
+        AccessClass.IGNORED,
+    ),
+    (
+        'a-unix-socket-under-the-test-temp',
+        UnixSocket(P('/tmp/pytest-of-u/basetemp/test_x0/s.sock')),
+        Row.OWN_UNIX_SOCKET,
+        AccessClass.NOT_AN_INPUT,
+    ),
+    ('the-x11-display-socket', UnixSocket(P('/tmp/.X11-unix/X0')), Row.OTHER_CONNECTION, AccessClass.DEFECT),
+    ('the-system-bus', UnixSocket(P('/run/dbus/system_bus_socket')), Row.OTHER_CONNECTION, AccessClass.DEFECT),
+    ('an-abstract-unix-socket', UnixSocket(None), Row.OTHER_CONNECTION, AccessClass.DEFECT),
+]
+CASES = CHECKOUT_CASES + OUTSIDE_CASES + CONNECTION_CASES
 
 
 @pytest.mark.parametrize(
@@ -290,3 +321,9 @@ CASES = CHECKOUT_CASES + OUTSIDE_CASES
 def test_an_access_is_classified_by_its_row(access: Access, row: Row, access_class: AccessClass) -> None:
     assert access_classes.classify(access, LAYOUT, PROCESS_TREE) is row
     assert row.access_class is access_class
+
+
+def test_every_row_has_a_case() -> None:
+    covered = {row for _, _, row, _ in CASES}
+
+    assert covered == set(Row), sorted(row.name for row in set(Row) - covered)
