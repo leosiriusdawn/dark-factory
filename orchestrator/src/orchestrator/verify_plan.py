@@ -779,11 +779,7 @@ def widen_fallback_for_marker_deselection(
     # *worktree_reader* reads worktree-root-relative paths. Resolve before
     # probing, and reuse the resolved list in the reason so an operator sees the
     # same paths the rest of the plan record uses.
-    cwd_rel = parsed.cwd_rel
-    resolved = [
-        t if not cwd_rel or cwd_rel == '.' else f'{cwd_rel}/{t}'
-        for t in parsed.targets
-    ]
+    resolved = _targets_from_root(parsed)
     deselecting = deselecting_expression_for_command(
         fallback.test_command, resolved, worktree_reader,
     )
@@ -798,6 +794,12 @@ def widen_fallback_for_marker_deselection(
         f'and are NOT executed by it'
     )
     return replace(fallback, test_command=render(replace(parsed, targets=()))), reason
+
+
+def _targets_from_root(parsed: VerifyCmd) -> list[str]:
+    """*parsed*'s targets joined onto its working directory, so they read from the worktree root."""
+    cwd_rel = parsed.cwd_rel
+    return [t if not cwd_rel or cwd_rel == '.' else f'{cwd_rel}/{t}' for t in parsed.targets]
 
 
 def _derive_module_runs(
@@ -828,8 +830,10 @@ def _derive_module_runs(
     the task-role pytest floor's policy fork. At ``role == 'task'``, ANY
     touched SOURCE/STRUCTURAL file under the prefix fires the floor — whether
     or not collectable test files were touched in the same diff — and the
-    floor runs those touched tests plus the owning module's whole-tree guard
-    family (:func:`_task_role_production_pytest_run`). Only a test-tree-ONLY
+    floor runs those touched tests plus the whole-tree guard family under the
+    paths the module's own test_command collects (:func:`_collection_roots`,
+    :func:`_task_role_production_pytest_run`; docs/task-role-pytest-floor.md).
+    Only a test-tree-ONLY
     diff keeps plain FILE_SCOPED selection (R3's
     "touched-test-only diffs keep file-scoped selection"). ``role ==
     'merge'`` is unchanged in every cell (R4): it keeps the legacy
@@ -998,7 +1002,7 @@ def _derive_module_runs(
         elif role == 'task' and production_trigger is not None:
             runs.append(_task_role_production_pytest_run(
                 mc.prefix, mc.test_command, production_trigger, collectable_tests,
-                whole_tree_guard_family((f'{mc.prefix}/tests',), list_py_under, worktree_reader),
+                whole_tree_guard_family(_collection_roots(mc), list_py_under, worktree_reader),
                 worktree_reader,
             ))
         elif collectable_tests:
@@ -1042,6 +1046,23 @@ def _derive_module_runs(
         ))
 
     return runs
+
+
+def _collection_roots(mc: ModuleConfig) -> tuple[str, ...]:
+    """The worktree-root-relative paths *mc*'s test_command collects, else ``<prefix>/tests``."""
+    convention = (f'{mc.prefix}/tests',)
+    if not mc.test_command:
+        return convention
+    parsed = parse_config_command(mc.test_command)
+    if parsed.tool is not ToolKind.PYTEST or parsed.raw is not None or not parsed.targets:
+        return convention
+    roots: dict[str, None] = {}
+    for target in _targets_from_root(parsed):
+        path = posixpath.normpath(target.partition('::')[0])
+        if posixpath.isabs(path) or path in ('.', '..') or path.startswith('../'):
+            continue
+        roots[path] = None
+    return tuple(roots)
 
 
 def whole_tree_guard_family(
