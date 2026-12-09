@@ -23,6 +23,7 @@ from typing import Any, Final, Literal
 
 from graphiti_core.errors import EdgeNotFoundError
 
+from fused_memory.backends.edge_detail import EdgeUuidNotUniqueError
 from fused_memory.models.reconciliation import (
     FINDING_SEVERITY_SET,
     FINDING_SEVERITY_VALUES,
@@ -528,6 +529,15 @@ _ERR_EDGE_NOT_FOUND: dict[str, str] = {
     'error': 'edge_not_found',
     'error_type': 'ReconReportEdgeNotFound',
 }
+
+
+def _edge_uuid_not_unique_error(breach: EdgeUuidNotUniqueError) -> dict[str, str]:
+    return {
+        'error': 'edge_uuid_not_unique',
+        'error_type': 'ReconReportEdgeUuidNotUnique',
+        'detail': str(breach),
+    }
+
 
 _ERR_TASK_NOT_FOUND: dict[str, str] = {
     'error': 'task_not_found',
@@ -2372,10 +2382,13 @@ class ReconReportState:
     ) -> dict[str, Any]:
         """Validate *edge_uuid* shape, fetch the edge, and record the citation.
 
-        Returns {edge_uuid, fact_text_snapshot} on success, or a structured
-        error dict (run_id_unknown / finding_unknown / invalid_uuid_shape /
-        edge_not_found).  UUID shape is checked before any service call.
-        Appends to finding.cited_edges only on success.
+        Returns {edge_uuid, fact_text_snapshot, edge} on success, where
+        ``edge`` is the record get_edge_by_uuid returns (endpoints, active,
+        invalid_at); only {edge_uuid, fact_text_snapshot} is persisted.
+        Otherwise a structured error dict (run_id_unknown / finding_unknown /
+        invalid_uuid_shape / edge_not_found / edge_uuid_not_unique, the last
+        carrying the breach in ``detail``).  UUID shape is checked before any
+        service call.  Appends to finding.cited_edges only on success.
         """
         entry = self._resolve_entry(run_id)
         if entry is None:
@@ -2393,14 +2406,16 @@ class ReconReportState:
             return _ERR_SERVICE_UNAVAILABLE.copy()
 
         try:
-            result = await self._memory_service.get_edge(edge_uuid, finding_entry.project_id)
+            detail = await self._memory_service.get_edge(edge_uuid, finding_entry.project_id)
         except EdgeNotFoundError:
             return _ERR_EDGE_NOT_FOUND.copy()
+        except EdgeUuidNotUniqueError as breach:
+            return _edge_uuid_not_unique_error(breach)
 
-        citation = {'edge_uuid': edge_uuid, 'fact_text_snapshot': result['fact']}
+        citation = {'edge_uuid': edge_uuid, 'fact_text_snapshot': detail.fact}
         finding.cited_edges.append(citation)
         self._persist_run(run_id)
-        return citation
+        return {**citation, 'edge': asdict(detail)}
 
     async def cite_task(
         self,
@@ -3360,9 +3375,12 @@ def create_recon_report_server(state: ReconReportState):  # -> FastMCP
         """Validate an edge UUID shape and attach the edge fact to a finding.
 
         PRD §9.2 (task β) — cite_edge(run_id, finding_id, edge_uuid).
-        Returns {edge_uuid, fact_text_snapshot} or a structured error dict.
+        Returns {edge_uuid, fact_text_snapshot, edge} or a structured error
+        dict. ``edge`` is the record get_edge_by_uuid returns (endpoints,
+        active, invalid_at); only {edge_uuid, fact_text_snapshot} is persisted.
         invalid_uuid_shape when edge_uuid doesn't match the canonical UUID regex.
         edge_not_found when the UUID is valid but not in the graph.
+        edge_uuid_not_unique when more than one edge carries the UUID.
         """
         return await state.cite_edge(
             run_id=run_id, finding_id=finding_id, edge_uuid=edge_uuid

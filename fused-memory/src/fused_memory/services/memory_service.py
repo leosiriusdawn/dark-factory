@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, assert_never, cast
 from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.nodes import EpisodeType
 
+from fused_memory.backends.edge_detail import EdgeDetail
 from fused_memory.backends.episode_toolcall_leak_scan import EpisodeToolcallLeakScan
 from fused_memory.backends.graphiti_client import (
     DatedEdgeDict,
@@ -3209,17 +3210,16 @@ class MemoryService:
         return {'nodes': node_data, 'edges': edge_data}
 
     # ------------------------------------------------------------------
-    # Read: get_edge (thin wrapper for cite_edge — task β)
+    # Read: get_edge (serves cite_edge and get_edge_by_uuid)
     # ------------------------------------------------------------------
 
-    async def get_edge(self, edge_uuid: str, project_id: str) -> dict:
-        """Fetch a single edge by UUID from Graphiti.
+    async def get_edge(self, edge_uuid: str, project_id: str) -> EdgeDetail:
+        """The RELATES_TO edge *edge_uuid*, active or retired, with its endpoints.
 
-        Returns {uuid, name, fact} on success.  Raises EdgeNotFoundError on miss.
-        group_id is mapped from project_id to match the Graphiti storage convention.
+        Raises EdgeNotFoundError on a miss, EdgeUuidNotUniqueError when more
+        than one edge carries the uuid.
         """
-        name, fact = await self._graphiti.get_edge_text(edge_uuid, group_id=project_id)
-        return {'uuid': edge_uuid, 'name': name, 'fact': fact}
+        return await self._graphiti.get_edge_detail(edge_uuid, group_id=project_id)
 
     # ------------------------------------------------------------------
     # Read: get_entity_by_uuid (topological direct-UUID diagnostic — task 2086)

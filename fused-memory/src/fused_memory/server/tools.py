@@ -10,13 +10,14 @@ import os
 import time
 import uuid as uuid_mod
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 import aiosqlite
+from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import StrictBool
 from shared.async_sqlite_base import CheckpointResult, apply_full_durability_pragmas, connect_daemon
@@ -5211,7 +5212,8 @@ def create_mcp_server(
         **Mem0/Qdrant-only scope:** looks up only memories stored in the
         Mem0/Qdrant backend (categories: observations_and_summaries,
         preferences_and_norms, procedural_knowledge). It does NOT query Graphiti —
-        for graph nodes use ``get_entity`` / ``get_entity_by_uuid``.
+        for graph nodes use ``get_entity`` / ``get_entity_by_uuid``; for a graph
+        edge use ``get_edge_by_uuid``.
 
         **No-silent-fail contract (load-bearing):** a GENUINE not-found returns
         ``{'found': False, ...}`` — a normal result, like
@@ -5614,6 +5616,71 @@ def create_mcp_server(
             # _log_read records the audit failure; @mcp_tool_errors converts
             # this exception to the error dict.
             raise
+
+    @mcp.tool()
+    @mcp_tool_errors()
+    async def get_edge_by_uuid(
+        edge_uuid: str,
+        project_id: str,
+        agent_id: str | None = None,
+        session_id: str | None = None,
+        ctx: Context | None = None,
+    ) -> dict[str, Any]:
+        """Read-only lookup of one RELATES_TO edge by its UUID, whether active or retired.
+
+        Returns {uuid, name, fact, source, target, valid_at, invalid_at, active}.
+        source and target are each {uuid, name}, taken from graph topology.
+        active is the same predicate get_entity filters on, so active false
+        means get_entity leaves this edge out. Use this before concluding
+        anything about node identity from an edge's absence in get_entity.
+
+        Args:
+            edge_uuid: Full 36-character UUID of the edge; a prefix is refused
+            project_id: Project scope (required)
+            agent_id: Which agent is reading (optional, auto-derived from MCP context)
+            session_id: Session context (optional, auto-derived from MCP context)
+        """
+        agent_id, session_id = _resolve_identity(agent_id, session_id, ctx)
+        project_id, err = _canonicalize_project_id_arg(project_id)
+        if err:
+            return err
+        if err := validate_project_id(project_id):
+            return err
+        if err := validate_full_uuid(edge_uuid, field_name='edge_uuid'):
+            return err
+        params = {'edge_uuid': edge_uuid}
+        try:
+            detail = await memory_service.get_edge(edge_uuid, project_id)
+        except EdgeNotFoundError as e:
+            await _log_read(
+                operation='get_edge_by_uuid',
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                params=params,
+                result_summary={'found': False},
+            )
+            return {'error': str(e), 'error_type': type(e).__name__}
+        except Exception as e:
+            await _log_read(
+                operation='get_edge_by_uuid',
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                params=params,
+                success=False,
+                error=str(e),
+            )
+            raise
+        await _log_read(
+            operation='get_edge_by_uuid',
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            params=params,
+            result_summary={'found': True, 'active': detail.active},
+        )
+        return asdict(detail)
 
     @mcp.tool()
     @mcp_tool_errors()
