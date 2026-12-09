@@ -518,10 +518,7 @@ async def _file(
     run: FilingRun,
 ) -> tuple[Filed, RunRecord]:
     """Settle recorded tickets, submit under the cap, resolve the new tickets; the record carries the old attempt."""
-    ledger = _Ledger(
-        tickets={key: entry for key, entry in record.tickets.items() if key not in found},
-        dropped=dict(record.dropped),
-    )
+    ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed), dropped=dict(record.dropped))
     await _resolve(server, ledger.open_tickets(), ledger, run)
     standing = {key: _standing(key, row, found, ledger) for key, row in keyed.items()}
     selected = window.select([key for key, outcome in standing.items() if outcome is None], keyed)
@@ -535,6 +532,16 @@ async def _file(
     )
     filed = Filed(outcomes, server_answered=True, lookup_failure=None, submitted=len(selected))
     return filed, ledger.record(last_filing_at, record.last_attempt)
+
+
+def _in_flight(
+    tickets: Mapping[str, TicketEntry], found: Mapping[str, str], keyed: Mapping[str, DefectRow],
+) -> dict[str, TicketEntry]:
+    """The recorded entries still to follow: no task carries the key, and a ticket or a row to resubmit is left."""
+    return {
+        key: entry for key, entry in tickets.items()
+        if key not in found and (entry.ticket is not None or key in keyed)
+    }
 
 
 def _keyed_rows(rows: Sequence[DefectRow], run: FilingRun) -> dict[str, DefectRow]:

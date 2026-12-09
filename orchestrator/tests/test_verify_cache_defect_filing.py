@@ -597,6 +597,26 @@ class TestTicketStatuses:
         assert len(fake.created_tasks()) == 1
         assert _key(row) not in read_run_record(tmp_path, Instrument.REPORT).tickets
 
+    @pytest.mark.asyncio
+    async def test_a_key_awaiting_resubmission_leaves_the_record_once_its_row_is_gone(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'server_restart'})
+
+        with fake.serve() as server:
+            await _attempt(server.url, [row], _run(tmp_path, T0))
+            freed = read_run_record(tmp_path, Instrument.REPORT).tickets[_key(row)]
+            await _attempt(server.url, [], _run(tmp_path, T0 + timedelta(hours=1)))
+            lookups_before = len(fake.calls('find_tasks_by_metadata'))
+            await _attempt(server.url, [], _run(tmp_path, T0 + timedelta(hours=2)))
+
+        assert freed.ticket is None
+        assert read_run_record(tmp_path, Instrument.REPORT).tickets == {}
+        [probe] = fake.calls('find_tasks_by_metadata')[lookups_before:]
+        assert 'value' not in probe
+
 
 class TestLookupFact:
     """Every attempt asks the task server, and records whether it answered."""

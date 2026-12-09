@@ -430,6 +430,8 @@ home until the home switch (H2) has landed.
   never resubmitted.
 
 A submitted key stays in the run record until a lookup finds it on a task.
+A key waiting to be resubmitted holds no ticket, so it also leaves once its
+row is gone.
 
 **The lookup.** Every attempt looks up the keys of all its rows, held ones
 included, and of every ticket in its run record. It calls the task server
