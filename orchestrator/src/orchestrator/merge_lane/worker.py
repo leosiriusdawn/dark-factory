@@ -3162,7 +3162,7 @@ async def _leased_train_verify(
     await host.release(aborted=False)
 
 
-async def _tip_rebase_failure(git_ops: GitOps, req: GroupMergeRequest) -> str | None:
+async def _rebase_tip_onto_main(git_ops: GitOps, req: GroupMergeRequest) -> str | None:
     """Rebase the train tip onto main; the derail reason when it did not land, else None."""
     prefix = f'{TRAIN_REBASE_CONFLICT_REASON_PREFIX}: tip branch {req.branch.bare_id!r}'
     try:
@@ -3368,7 +3368,7 @@ async def _do_train_merge(
         return MergeOutcome('blocked', reason=reason)
 
     # (b) Rebase tip onto current main so the --no-ff merge is clean.
-    reason = await _tip_rebase_failure(git_ops, req)
+    reason = await _rebase_tip_onto_main(git_ops, req)
     if reason is not None:
         logger.info('Train %s: %s', req.train_id, reason)
         _emit_train_event(

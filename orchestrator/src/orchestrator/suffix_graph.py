@@ -537,7 +537,7 @@ class SuffixConflictTracker:
         if not _any_probe_error:
             self.signature = sig
 
-    async def _rebase_conflict(self, req: MergeRequest, frozen_tip: str) -> str | None:
+    async def _rebase_onto_frozen_tip(self, req: MergeRequest, frozen_tip: str) -> str | None:
         """Rebase *req* onto *frozen_tip*; the escalation reason when it did not land."""
         try:
             if await self._git_ops().rebase_onto_main(req.worktree, onto=frozen_tip):
@@ -654,8 +654,8 @@ class SuffixConflictTracker:
                 continue
 
             # Attempt mechanical rebase onto the frozen tip.
-            conflict = await self._rebase_conflict(req, frozen_tip)
-            if conflict is None:
+            unlanded = await self._rebase_onto_frozen_tip(req, frozen_tip)
+            if unlanded is None:
                 # Clean rebase — item stays in the lane buffer (re-queued).
                 # Future and merge_first_enqueued_at are untouched.
                 #
@@ -677,12 +677,12 @@ class SuffixConflictTracker:
             else:
                 # Real conflict or wedged worktree — remove from lane buffer and escalate.
                 ordinal = self._escalate(
-                    lane, req, conflict, self.graph.conflict_evidence.get(rid),
+                    lane, req, unlanded, self.graph.conflict_evidence.get(rid),
                 )
                 logger.warning(
-                    '_bounce_conflicting_suffix_items: rebase conflict task_id=%s '
-                    'branch=%s onto=%s escalation=#%d; escalating',
-                    req.task_id, branch, frozen_tip, ordinal,
+                    '_bounce_conflicting_suffix_items: rebase did not land task_id=%s '
+                    'branch=%s onto=%s escalation=#%d; escalating: %s',
+                    req.task_id, branch, frozen_tip, ordinal, unlanded,
                 )
 
         if _any_bounced:
