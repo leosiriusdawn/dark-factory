@@ -8,6 +8,7 @@ exactly the rows a topic holds and records how it was asked for them.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Any
 from unittest.mock import MagicMock
@@ -19,6 +20,7 @@ from fused_memory.server.topic_ordinal import (
     TopicOrdinal,
     TopicOrdinalAllocator,
     TopicOrdinalUnavailable,
+    TopicOrdinalUnavailableReason,
     ordinal_topic,
 )
 
@@ -74,12 +76,29 @@ def _raising(exc: BaseException) -> Callable[[int], Any]:
     return respond
 
 
-_UNREADABLE_MEMBERSHIP: dict[str, Callable[[int], Any]] = {
-    'raises': _raising(RuntimeError('qdrant unavailable')),
-    'times_out': _raising(TimeoutError()),
-    'returns_a_non_list': lambda limit: MagicMock(),
-    'returns_a_full_window': _legacy_rows,
-}
+_UNREADABLE_MEMBERSHIP = [
+    pytest.param(
+        _raising(RuntimeError('qdrant unavailable')),
+        TopicOrdinalUnavailableReason.READ_FAILED,
+        id='raises',
+    ),
+    pytest.param(
+        _raising(TimeoutError()), TopicOrdinalUnavailableReason.READ_FAILED, id='times_out',
+    ),
+    pytest.param(
+        _raising(TypeError("unexpected keyword argument 'filters'")),
+        TopicOrdinalUnavailableReason.READ_FAILED,
+        id='raises_a_wiring_error',
+    ),
+    pytest.param(
+        lambda limit: MagicMock(),
+        TopicOrdinalUnavailableReason.NOT_A_LIST,
+        id='returns_a_non_list',
+    ),
+    pytest.param(
+        _legacy_rows, TopicOrdinalUnavailableReason.WINDOW_FULL, id='returns_a_full_window',
+    ),
+]
 
 
 async def _allocate(
@@ -170,6 +189,22 @@ class TestAllocation:
         assert other_topic.ordinal == 26
         assert other_project.ordinal == 26
 
+    @pytest.mark.asyncio
+    async def test_one_row_short_of_the_scan_window_is_still_numbered(self):
+        asked_limits: list[int] = []
+
+        def respond(limit: int) -> list[dict]:
+            asked_limits.append(limit)
+            return _legacy_rows(limit - 1)
+
+        outcome = await TopicOrdinalAllocator().allocate(
+            _ScriptedReader(respond), project_id=PROJECT, topic=TOPIC,
+        )
+
+        [limit] = asked_limits
+        assert isinstance(outcome, TopicOrdinal)
+        assert (outcome.ordinal, outcome.members_before) == (limit, limit - 1)
+
 
 class TestTopicOrdinalResult:
     def test_stamped_returns_a_new_dict_carrying_the_ordinal(self):
@@ -190,35 +225,76 @@ class TestTopicOrdinalResult:
 
 class TestFailOpen:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        'respond', list(_UNREADABLE_MEMBERSHIP.values()), ids=list(_UNREADABLE_MEMBERSHIP),
-    )
-    async def test_unreadable_membership_is_unavailable_and_stamps_nothing(self, respond):
+    @pytest.mark.parametrize(('respond', 'reason'), _UNREADABLE_MEMBERSHIP)
+    async def test_unreadable_membership_is_unavailable_and_stamps_nothing(
+        self, respond, reason,
+    ):
         outcome = await TopicOrdinalAllocator().allocate(
             _ScriptedReader(respond), project_id=PROJECT, topic=TOPIC,
         )
 
         assert isinstance(outcome, TopicOrdinalUnavailable)
-        assert outcome.topic == TOPIC
+        assert (outcome.topic, outcome.reason) == (TOPIC, reason)
         metadata = {'topic': TOPIC, 'source': 'notes'}
         assert outcome.stamped(metadata) == {'topic': TOPIC, 'source': 'notes'}
-        ack = outcome.to_ack()
-        assert set(ack) == {'topic', 'unavailable'}
-        assert ack['topic'] == TOPIC
-        assert isinstance(ack['unavailable'], str)
-        assert ack['unavailable']
+        assert outcome.to_ack() == {'topic': TOPIC, 'unavailable': reason.value}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        'respond', list(_UNREADABLE_MEMBERSHIP.values()), ids=list(_UNREADABLE_MEMBERSHIP),
-    )
-    async def test_an_unavailable_allocation_does_not_advance_the_high_water(self, respond):
+    @pytest.mark.parametrize(('respond', 'reason'), _UNREADABLE_MEMBERSHIP)
+    async def test_an_unavailable_allocation_does_not_advance_the_high_water(
+        self, respond, reason,
+    ):
         allocator = TopicOrdinalAllocator()
         await allocator.allocate(_ScriptedReader(respond), project_id=PROJECT, topic=TOPIC)
 
         outcome = await _allocate(allocator, _FakeReader(_legacy_rows(25)))
 
         assert outcome.ordinal == 26
+
+
+_LOGGER_NAME = 'fused_memory.server.topic_ordinal'
+
+
+def _logged_levels(caplog: pytest.LogCaptureFixture) -> list[int]:
+    return [record.levelno for record in caplog.records if record.name == _LOGGER_NAME]
+
+
+class TestAPersistentFailOpenIsLoud:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('exc', 'level'),
+        [
+            pytest.param(RuntimeError('qdrant unavailable'), logging.WARNING, id='transient'),
+            pytest.param(TypeError('bad signature'), logging.ERROR, id='type-error'),
+            pytest.param(AttributeError('no such method'), logging.ERROR, id='attribute-error'),
+            pytest.param(NameError('undefined'), logging.ERROR, id='name-error'),
+        ],
+    )
+    async def test_a_wiring_error_is_logged_at_error_and_a_transient_one_at_warning(
+        self, caplog, exc, level,
+    ):
+        caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
+
+        await TopicOrdinalAllocator().allocate(
+            _ScriptedReader(_raising(exc)), project_id=PROJECT, topic=TOPIC,
+        )
+
+        assert _logged_levels(caplog) == [level]
+
+    @pytest.mark.asyncio
+    async def test_a_full_window_is_logged_at_error_once_per_project_and_topic(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_LOGGER_NAME)
+        allocator = TopicOrdinalAllocator()
+        full = _ScriptedReader(_legacy_rows)
+
+        await allocator.allocate(full, project_id=PROJECT, topic='a')
+        await allocator.allocate(full, project_id=PROJECT, topic='a')
+        await allocator.allocate(full, project_id=PROJECT, topic='b')
+        await allocator.allocate(full, project_id='other', topic='a')
+
+        assert _logged_levels(caplog) == [
+            logging.ERROR, logging.WARNING, logging.ERROR, logging.ERROR,
+        ]
 
 
 _TOPIC_META = {'topic': TOPIC}
