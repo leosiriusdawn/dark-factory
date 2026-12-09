@@ -24,6 +24,7 @@ from orchestrator.verify_cache.definition_graph import (
     Target,
     build_graph,
     closure,
+    import_reach,
 )
 from orchestrator.verify_cache.graph_parts import PART_RETENTION, PartStore
 from orchestrator.verify_cache.source_model import (
@@ -768,3 +769,132 @@ class TestClosureLoadTimeAndPlaces:
 
         with pytest.raises(GraphBuildError, match='INV-8'):
             asyncio.run(on_loop())
+
+
+_SURFACE_SOURCE = """\
+\"\"\"Module doc.\"\"\"
+import os
+
+X = 1
+
+
+def deco(fn):
+    return fn
+
+
+def f(a):
+    "f doc"
+    return a + 1
+
+
+@deco
+def g():
+    return 2
+
+
+class C:
+    Y = 2
+
+    def m(self):
+        return 'method body'
+
+
+print('side')
+"""
+
+
+def _surface(tmp_path: Path, source: str) -> str:
+    return _build(MemoryTree({'m.py': source.encode()}), _store(tmp_path)).files['m.py'].import_surface
+
+
+def _surface_edit(old: str, new: str) -> str:
+    assert old in _SURFACE_SOURCE
+    return _SURFACE_SOURCE.replace(old, new)
+
+
+class TestImportSurface:
+    @pytest.mark.parametrize('old,new', [
+        ('return a + 1', 'return a + 2'),
+        ("return 'method body'", "return 'another method body'"),
+    ], ids=['function-body', 'method-body'])
+    def test_a_body_edit_holds_the_surface(self, tmp_path: Path, old: str, new: str) -> None:
+        assert _surface(tmp_path, _surface_edit(old, new)) == _surface(tmp_path, _SURFACE_SOURCE)
+
+    @pytest.mark.parametrize('old,new', [
+        ('def f(a):', 'def f(a, b=0):'),
+        ('@deco\n', ''),
+        ('"f doc"', '"f docs"'),
+        ('    Y = 2', '    Y = 3'),
+        ('X = 1', 'X = 2'),
+        ('import os', 'import sys'),
+        ("print('side')", "print('other')"),
+    ], ids=['signature', 'decorator', 'docstring', 'class-assignment', 'top-assignment', 'import', 'side'])
+    def test_a_surface_edit_moves_the_surface(self, tmp_path: Path, old: str, new: str) -> None:
+        assert _surface(tmp_path, _surface_edit(old, new)) != _surface(tmp_path, _SURFACE_SOURCE)
+
+    def test_a_file_that_does_not_parse_has_its_blob_oid_as_surface(self, tmp_path: Path) -> None:
+        assert _surface(tmp_path, 'def f(:\n') == git_blob_id(b'def f(:\n')
+
+
+_REACH_FILES: dict[str, bytes] = {
+    'pyproject.toml': b'[tool.pyright]\nextraPaths = ["src"]\n',
+    'a/__init__.py': b'',
+    'a/b/__init__.py': b'NAME = 1\n',
+    'a/b/c.py': b'',
+    'a/b/x.py': b'',
+    'p/__init__.py': b'',
+    'p/y.py': b'',
+    'p/rel.py': b'from . import y\n',
+    'src/lib/__init__.py': b'',
+    'src/lib/mod.py': b'',
+    'dotted.py': b'import a.b.c\n',
+    'from_sub.py': b'from a.b import x\n',
+    'from_name.py': b'from a.b import NAME\n',
+    'star.py': b'from a.b.c import *\n',
+    'guarded.py': b'from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    import a.b.c\n',
+    'local.py': b'def f():\n    import a.b.c\n',
+    'outside.py': b'import json\nimport requests\n',
+    'rooted.py': b'import lib.mod\n',
+    'cyc1.py': b'import cyc2\n',
+    'cyc2.py': b'import cyc1\n',
+    'chain.py': b'import dotted\n',
+}
+
+
+def _reach(tmp_path: Path, *roots: str) -> frozenset[str]:
+    return import_reach(_build(MemoryTree(_REACH_FILES), _store(tmp_path)), roots)
+
+
+class TestImportReach:
+    def test_a_dotted_import_reaches_each_package_and_the_module(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'dotted.py') == {'dotted.py', 'a/__init__.py', 'a/b/__init__.py', 'a/b/c.py'}
+
+    def test_a_from_import_of_a_submodule_reaches_it(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'from_sub.py') == {'from_sub.py', 'a/__init__.py', 'a/b/__init__.py', 'a/b/x.py'}
+
+    def test_a_from_import_of_a_name_reaches_only_the_packages(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'from_name.py') == {'from_name.py', 'a/__init__.py', 'a/b/__init__.py'}
+
+    def test_a_relative_import_reaches_its_package_and_submodule(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'p/rel.py') == {'p/rel.py', 'p/__init__.py', 'p/y.py'}
+
+    def test_a_star_import_reaches_its_module(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'star.py') == {'star.py', 'a/__init__.py', 'a/b/__init__.py', 'a/b/c.py'}
+
+    @pytest.mark.parametrize('root', ['guarded.py', 'local.py', 'outside.py'])
+    def test_a_type_checking_a_function_local_or_an_outside_import_is_not_followed(
+        self, tmp_path: Path, root: str,
+    ) -> None:
+        assert _reach(tmp_path, root) == {root}
+
+    def test_a_root_not_in_the_graph_is_not_in_the_result(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'nope.py', 'outside.py') == {'outside.py'}
+
+    def test_a_cycle_terminates(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'cyc1.py') == {'cyc1.py', 'cyc2.py'}
+
+    def test_reach_is_transitive(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'chain.py') == {'chain.py', 'dotted.py', 'a/__init__.py', 'a/b/__init__.py', 'a/b/c.py'}
+
+    def test_an_import_under_a_declared_root_resolves_as_module_file_does(self, tmp_path: Path) -> None:
+        assert _reach(tmp_path, 'rooted.py') == {'rooted.py', 'src/lib/__init__.py', 'src/lib/mod.py'}
