@@ -102,7 +102,8 @@ for this task to choose between.  The outcome:
   ``_NEVER_TRACKED_PHRASES`` to reach the "no fix task has been filed"
   wording.  :func:`_is_systemic_pattern_candidate` is a CONJUNCTION and 4711
   widened only its second conjunct; the first still requires
-  ``category``/``flag_type == 'systemic_pattern'``, which the repro flag's
+  ``category == 'systemic_pattern'`` or a ``flag_type``
+  :data:`SYSTEMIC_PATTERN_FAMILY` matches, which the repro flag's
   ``remediation_payload_live_workflow_signals_gap`` is not.  Widening that
   conjunct is rejected on the MERITS rather than on scope: that filter drops
   on text coverage alone, with no citation, no HIT requirement (it would drop
@@ -3811,21 +3812,31 @@ def _significant_terms(text: str) -> set[str]:
     return {t for t in tokens if len(t) >= 3 and t not in _STOPWORDS}
 
 
+#: The ``flag_type`` spellings of a systemic-pattern finding.  The filter drops
+#: one only after a tracked task's text is found to cover it, so respellings
+#: are admitted as members.
+SYSTEMIC_PATTERN_FAMILY = FlagTypeFamily(
+    name='systemic_pattern',
+    spellings=frozenset({'systemic_pattern'}),
+    drift_tokens=frozenset({'systemic'}),
+)
+
+
 def _is_systemic_pattern_candidate(flag: dict[str, Any]) -> bool:
     """Return True iff *flag* is a never-tracked systemic_pattern candidate.
 
-    A flag qualifies iff its ``category`` OR ``flag_type`` is
-    ``'systemic_pattern'`` (LLM-authored flags may carry the finding kind
-    under either field — checking both is robust to shaping/naming drift,
-    mirroring ``STALE_METADATA_FAMILY``' both-spellings robustness) AND
-    its ``description`` asserts never-tracked language per
-    :func:`_asserts_never_tracked`.
+    A flag qualifies iff its ``category`` is ``'systemic_pattern'`` OR
+    :data:`SYSTEMIC_PATTERN_FAMILY` matches its ``flag_type`` (LLM-authored
+    flags may carry the finding kind under either field — checking both is
+    robust to shaping/naming drift) AND its ``description`` asserts
+    never-tracked language per :func:`_asserts_never_tracked`.
 
     Pure, sync, no I/O.
     """
-    category = flag.get('category')
-    flag_type = flag.get('flag_type')
-    if category != 'systemic_pattern' and flag_type != 'systemic_pattern':
+    if not (
+        flag.get('category') == 'systemic_pattern'
+        or SYSTEMIC_PATTERN_FAMILY.matches(flag.get('flag_type'))
+    ):
         return False
     return _asserts_never_tracked(flag.get('description') or '')
 
@@ -3950,6 +3961,9 @@ async def filter_already_tracked_systemic_patterns(
         # Degrade to a no-op pass-through — mirrors filter_terminal_metadata_flags
         # / filter_false_absence_flags (task 2416 step-8).
         return list(flags)
+    SYSTEMIC_PATTERN_FAMILY.log_drift(
+        flags, log_event='reconciliation.systemic_pattern_filter_possible_drift',
+    )
 
     candidate_positions: list[int] = []
     candidate_terms: list[set[str]] = []
