@@ -41,10 +41,11 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
-from _live_merge_worker import running_merge_worker
+from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
 from _merge_lane_fakes import lane_scene_config, remerge_on_main
 from _orch_helpers import make_placeholder_future, wait_responsive
 from _resolution_merges import resolution_merge
+from shared.task_read import TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -1198,3 +1199,214 @@ class TestDropGuardJudgesTheMergedBranch:
                 ['git', 'worktree', 'remove', '--force', str(reused)],
                 cwd=git_ops.project_root,
             )
+
+
+# ---------------------------------------------------------------------------
+# Task 4324: a degenerate (zero-commit) branch is never reported landed.
+#
+# The branch's live tip is its recorded branch_base_sha, an OLD main commit,
+# so every ancestry and patch-id check finds "its work" on main. The worker
+# must answer blocked instead, by reading the task's metadata at decision time.
+# ---------------------------------------------------------------------------
+
+_DEGENERATE_ID = 'deg-4324'
+_DEGENERATE_BRANCH = f'task/{_DEGENERATE_ID}'
+
+
+class _ScriptedTaskStore:
+    """A scheduler whose ``read_task`` answers every id with one scripted read."""
+
+    def __init__(self, answer: TaskRead) -> None:
+        self.answer = answer
+        self.asked: list[str] = []
+
+    async def read_task(self, task_id: str) -> TaskRead:
+        self.asked.append(task_id)
+        return self.answer
+
+
+def _recorded_base(sha: str) -> _ScriptedTaskStore:
+    return _ScriptedTaskStore(TaskFound({'metadata': {'branch_base_sha': sha}}))
+
+
+async def _advance_main_unrelated(git_ops: GitOps) -> str:
+    (git_ops.project_root / 'other.py').write_text('other = 1\n')
+    await _run(['git', 'add', '-A'], cwd=git_ops.project_root)
+    await _run(['git', 'commit', '-m', 'Unrelated main advance'], cwd=git_ops.project_root)
+    return await git_ops.get_main_sha()
+
+
+async def _degenerate_scene(git_ops: GitOps) -> tuple[Path, str, str]:
+    """A branch provisioned at main's tip that never gained a commit, then main moves on.
+
+    Returns the worktree, the branch's parked tip and the new main.
+    """
+    worktree = (await git_ops.create_worktree(_DEGENERATE_ID)).path
+    main_sha = await _advance_main_unrelated(git_ops)
+    tip = await git_ops.resolve_branch_sha(_DEGENERATE_BRANCH)
+    assert tip is not None
+    assert tip != main_sha
+    assert await git_ops.is_ancestor(tip, main_sha)
+    return worktree, tip, main_sha
+
+
+def _lane(
+    git_ops: GitOps, tmp_path: Path, store: _ScriptedTaskStore,
+) -> tuple[SpeculativeMergeWorker, EventStore]:
+    es = _make_event_store(tmp_path)
+    queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    return SpeculativeMergeWorker(git_ops, queue, event_store=es, scheduler=store), es
+
+
+def _assert_degenerate_answer(outcome: MergeOutcome, tip: str) -> None:
+    assert outcome.status == 'blocked', f'a zero-commit branch is not landed work: {outcome!r}'
+    assert outcome.status not in {'done', 'already_merged'}
+    assert outcome.merge_sha is None
+    from orchestrator.merge_lane.worker import degenerate_branch_outcome
+
+    assert outcome == degenerate_branch_outcome(_DEGENERATE_BRANCH, tip)
+
+
+@pytest.mark.asyncio
+class TestClassifyAndMergeDegenerateBranch:
+    """The worker's own answer for a branch that never advanced past its base (task 4324)."""
+
+    @pytest.mark.parametrize('snapshot', ['none', 'parked-tip'])
+    async def test_clean_degenerate_branch_is_blocked_not_already_merged(
+        self, snapshot: str, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        from orchestrator.merge_lane.worker import classify_and_merge
+
+        worktree, tip, main_sha = await _degenerate_scene(git_ops)
+        store = _recorded_base(tip)
+        worker, es = _lane(git_ops, tmp_path, store)
+        req = _make_request(_DEGENERATE_ID, _DEGENERATE_ID, worktree, config)
+        req.snapshot_tip = tip if snapshot == 'parked-tip' else None
+
+        result = await classify_and_merge(
+            worker, req, main_sha, speculative=False, started_monotonic=time.monotonic(),
+        )
+
+        assert isinstance(result, Decided), f'expected a terminal decision, got {result!r}'
+        _assert_degenerate_answer(result.outcome, tip)
+        assert _merge_attempt_subtypes(es.db_path) == ['degenerate_branch']
+        assert await git_ops.get_main_sha() == main_sha
+        assert store.asked == [_DEGENERATE_ID]
+
+    async def test_uncommitted_work_does_not_turn_a_degenerate_branch_into_a_no_op_merge(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        from orchestrator.merge_lane.worker import classify_and_merge
+
+        worktree, tip, main_sha = await _degenerate_scene(git_ops)
+        (worktree / 'scratch.py').write_text('uncommitted = True\n')
+        worker, es = _lane(git_ops, tmp_path, _recorded_base(tip))
+        req = _make_request(_DEGENERATE_ID, _DEGENERATE_ID, worktree, config)
+
+        result = await classify_and_merge(
+            worker, req, main_sha, speculative=False, started_monotonic=time.monotonic(),
+        )
+
+        if isinstance(result, MergedOk) and result.merge_wt:
+            await git_ops.cleanup_merge_worktree(result.merge_wt)
+        assert isinstance(result, Decided), (
+            f'a merge of a zero-commit branch reports a foreign main commit: {result!r}'
+        )
+        _assert_degenerate_answer(result.outcome, tip)
+        assert _merge_attempt_subtypes(es.db_path) == ['degenerate_branch']
+        assert await git_ops.get_main_sha() == main_sha
+
+    async def test_vacuous_patch_id_containment_is_blocked_not_already_merged(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        from orchestrator.merge_lane.worker import classify_and_merge
+
+        worktree, tip, _ = await _degenerate_scene(git_ops)
+        await _make_branch_with_file(git_ops, 'scratch-4324', 'scratch.py', 'scratch = 1\n')
+        foreign_snapshot = await git_ops.resolve_branch_sha('task/scratch-4324')
+        assert foreign_snapshot is not None
+        main_sha = await git_ops.get_main_sha()
+        assert not await git_ops.is_ancestor(foreign_snapshot, main_sha)
+        worker, es = _lane(git_ops, tmp_path, _recorded_base(tip))
+        req = _make_request(_DEGENERATE_ID, _DEGENERATE_ID, worktree, config)
+        req.snapshot_tip = foreign_snapshot
+
+        result = await classify_and_merge(
+            worker, req, main_sha, speculative=False, started_monotonic=time.monotonic(),
+        )
+
+        if isinstance(result, MergedOk) and result.merge_wt:
+            await git_ops.cleanup_merge_worktree(result.merge_wt)
+        assert isinstance(result, Decided), f'expected a terminal decision, got {result!r}'
+        _assert_degenerate_answer(result.outcome, tip)
+        assert _merge_attempt_subtypes(es.db_path) == ['degenerate_branch']
+        assert await git_ops.get_main_sha() == main_sha
+
+    @pytest.mark.parametrize('answer', [
+        TaskReadFailed('fused-memory unreachable'),
+        TaskFound({'metadata': {'provenance': 'no branch_base_sha recorded'}}),
+    ], ids=['read-failed', 'no-recorded-base'])
+    async def test_unreadable_base_keeps_the_already_merged_answer(
+        self, answer: TaskRead, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        from orchestrator.merge_lane.worker import classify_and_merge
+
+        worktree, _, main_sha = await _degenerate_scene(git_ops)
+        worker, es = _lane(git_ops, tmp_path, _ScriptedTaskStore(answer))
+        req = _make_request(_DEGENERATE_ID, _DEGENERATE_ID, worktree, config)
+
+        result = await classify_and_merge(
+            worker, req, main_sha, speculative=False, started_monotonic=time.monotonic(),
+        )
+
+        assert isinstance(result, Decided)
+        assert result.outcome.status == 'already_merged'
+        assert _merge_attempt_subtypes(es.db_path) == ['already_merged']
+
+    async def test_a_merged_branch_with_real_commits_stays_already_merged(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        from orchestrator.merge_lane.worker import classify_and_merge
+
+        recorded_base = await git_ops.get_main_sha()
+        worktree = await _make_branch_with_file(git_ops, 'landed-4324', 'landed.py', 'x = 1\n')
+        merge_result = await git_ops.merge_to_main(worktree, 'landed-4324')
+        assert merge_result.success
+        assert merge_result.merge_commit is not None
+        await git_ops.advance_main(merge_result.merge_commit)
+        if merge_result.merge_worktree:
+            await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
+        worker, es = _lane(git_ops, tmp_path, _recorded_base(recorded_base))
+        req = _make_request('landed-4324', 'landed-4324', worktree, config)
+        main_sha = await git_ops.get_main_sha()
+
+        result = await classify_and_merge(
+            worker, req, main_sha, speculative=False, started_monotonic=time.monotonic(),
+        )
+
+        assert isinstance(result, Decided)
+        assert result.outcome.status == 'already_merged'
+        assert _merge_attempt_subtypes(es.db_path) == ['already_merged']
+
+    async def test_the_merger_loop_answers_blocked_for_a_degenerate_branch(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        worktree, tip, main_sha = await _degenerate_scene(git_ops)
+        es = _make_event_store(tmp_path)
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        worker = SpeculativeMergeWorker(
+            git_ops, queue, event_store=es, scheduler=_recorded_base(tip),
+        )
+        req = _make_request(_DEGENERATE_ID, _DEGENERATE_ID, worktree, config)
+
+        async with running_merge_worker(worker):
+            await queue.put(req)
+            outcome = await wait_responsive(
+                req.result,
+                timeout=REAL_GIT_MERGE_RESULT_TIMEOUT,
+                label='merger-loop outcome for a degenerate branch',
+            )
+
+        _assert_degenerate_answer(outcome, tip)
+        assert await git_ops.get_main_sha() == main_sha
+        assert 'degenerate_branch' in _merge_attempt_subtypes(es.db_path)
