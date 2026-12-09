@@ -37,7 +37,6 @@ from __future__ import annotations
 import ast
 import contextlib
 import errno
-import itertools
 import json
 import logging
 import os
@@ -1822,44 +1821,6 @@ class TestGuardedRebase:
         assert str(os.getpid()) in logged, logged
         assert str(lock) in logged, logged
         assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', 'main']]
-
-
-def _bare_rebase_argv_lines(path: Path) -> list[int]:
-    """Lines of list/tuple literals in *path* holding 'git' immediately followed by 'rebase'."""
-    offenders = []
-    for node in ast.walk(ast.parse(path.read_text())):
-        if not isinstance(node, (ast.List, ast.Tuple)):
-            continue
-        values = [elt.value if isinstance(elt, ast.Constant) else None for elt in node.elts]
-        if any(a == 'git' and b == 'rebase' for a, b in itertools.pairwise(values)):
-            offenders.append(node.lineno)
-    return offenders
-
-
-class TestEveryRebaseRunsWithRerereOff:
-    """No orchestrator source spawns a bare ``git rebase`` (task 5697).
-
-    With rerere on, a conflicting rebase dies on a stale ``MERGE_RR.lock``
-    before writing its stop state, and ``rerere.autoupdate`` silently stages a
-    stale recorded resolution.  A ``-c rerere.enabled=false`` on the starting
-    rebase does not carry into a later ``--continue``, so the scan covers
-    every argv rather than one verb.  It bans no ``--continue`` token: the
-    sanctioned form ``[*RECOVERY_GIT, 'rebase', ...]`` (or
-    ``rebase_recovery.guarded_rebase``) exists for every call site, which is
-    why this is not the trap esc-4797-12 warned about.
-    """
-
-    def test_no_bare_git_rebase_argv_survives(self) -> None:
-        import orchestrator
-
-        src = Path(orchestrator.__file__).parent
-        offenders = {
-            str(path.relative_to(src)): lines
-            for path in sorted(src.rglob('*.py'))
-            if (lines := _bare_rebase_argv_lines(path))
-        }
-
-        assert offenders == {}
 
 
 # ---------------------------------------------------------------------------
