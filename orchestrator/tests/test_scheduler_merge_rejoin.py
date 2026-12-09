@@ -1,0 +1,194 @@
+"""The Scheduler writes a restart rejoin's stamp before it pends the task, and clears the record when the task lands (plans/one-merge-request-per-task-prd.md D18)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from _task_store_session import AppliedWritesTaskStoreSession
+from shared.merge_rejoin_record import (
+    MERGE_REJOIN_METADATA_KEY,
+    MergeRejoinRecord,
+    RejoinKind,
+    RejoinStamp,
+)
+
+from orchestrator.config import OrchestratorConfig
+from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
+from orchestrator.scheduler import Scheduler, SetTaskStatusRejected
+
+_TID = '77'
+_CLAIMANT = {'claimant_run_id': 'run-old', 'heartbeat_at': '2026-12-09T00:00:00+00:00'}
+
+
+def _stamp(request_id: str = 'mr-a') -> RejoinStamp:
+    return RejoinStamp(
+        request_id=request_id,
+        outcome_kind=RejoinKind.CONTENT_CONFLICT,
+        reason='rebase conflict in a.py',
+        tip='c' * 40,
+        stamped_at='2026-12-09T10:00:00+00:00',
+        files=('a.py',),
+    )
+
+
+def _row(metadata: dict, status: str = 'in-progress') -> dict:
+    return {
+        'id': _TID, 'title': 'rejoining task', 'status': status, 'priority': 'medium',
+        'dependencies': [], 'metadata': {'files': ['a.py'], **_CLAIMANT, **metadata},
+    }
+
+
+def _rig(tmp_path: Path, metadata: dict, *, status: str = 'in-progress',
+         refuse_metadata_for: tuple[str, ...] = ()) -> tuple[Scheduler, AppliedWritesTaskStoreSession]:
+    session = AppliedWritesTaskStoreSession(
+        [_row(metadata, status)], refuse_metadata_for=refuse_metadata_for,
+    )
+    return Scheduler(OrchestratorConfig(project_root=tmp_path), mcp_session=session), session
+
+
+def _metadata_of(arguments: dict) -> dict:
+    incoming = arguments['metadata']
+    return json.loads(incoming) if isinstance(incoming, str) else incoming
+
+
+def _record_on(session: AppliedWritesTaskStoreSession) -> MergeRejoinRecord:
+    return MergeRejoinRecord.from_metadata(session.row(_TID)['metadata'])
+
+
+def _rejoin_writes(session: AppliedWritesTaskStoreSession) -> list[tuple[str, dict]]:
+    return [
+        (name, arguments) for name, arguments in session.writes
+        if name != 'update_task' or MERGE_REJOIN_METADATA_KEY in _metadata_of(arguments)
+    ]
+
+
+@pytest.mark.asyncio
+class TestStampRejoinThenPend:
+    async def test_the_stamp_is_written_in_merge_mode_before_the_claim_clear_and_the_pend(
+        self, tmp_path: Path,
+    ) -> None:
+        scheduler, session = _rig(tmp_path, {})
+        stamp = _stamp()
+
+        assert await scheduler.stamp_rejoin_then_pend(_TID, stamp) is RejoinWrite.PENDED
+
+        names = [name for name, _arguments in _rejoin_writes(session)]
+        assert names == ['update_task', 'set_task_claimant', 'set_task_status']
+        (_, update), (_, claimant), (_, status) = _rejoin_writes(session)
+        assert update['metadata_mode'] == 'merge'
+        assert _metadata_of(update) == {
+            MERGE_REJOIN_METADATA_KEY: {'count': 1, 'stamp': stamp.model_dump(mode='json')},
+        }
+        assert claimant.get('claimant_run_id') is None
+        assert status['status'] == 'pending'
+        assert session.row(_TID)['status'] == 'pending'
+        assert _record_on(session) == MergeRejoinRecord(count=1, stamp=stamp)
+
+    async def test_an_existing_count_is_raised_and_other_keys_survive(self, tmp_path: Path) -> None:
+        earlier = MergeRejoinRecord(count=1, stamp=None).to_metadata()
+        scheduler, session = _rig(tmp_path, {MERGE_REJOIN_METADATA_KEY: earlier, 'x_note': 'keep'})
+
+        assert await scheduler.stamp_rejoin_then_pend(_TID, _stamp('mr-b')) is RejoinWrite.PENDED
+
+        record = _record_on(session)
+        assert record.count == 2
+        assert record.stamp is not None and record.stamp.request_id == 'mr-b'
+        assert session.row(_TID)['metadata']['x_note'] == 'keep'
+        assert session.row(_TID)['metadata']['files'] == ['a.py']
+
+    async def test_at_the_bound_nothing_is_written(self, tmp_path: Path) -> None:
+        at_bound = MergeRejoinRecord(count=2, stamp=None).to_metadata()
+        scheduler, session = _rig(tmp_path, {MERGE_REJOIN_METADATA_KEY: at_bound})
+
+        assert await scheduler.stamp_rejoin_then_pend(_TID, _stamp()) is RejoinWrite.BOUND_REACHED
+
+        assert session.writes == []
+        assert session.row(_TID)['status'] == 'in-progress'
+
+    async def test_a_failed_stamp_write_raises_and_writes_no_status(self, tmp_path: Path) -> None:
+        scheduler, session = _rig(tmp_path, {})
+        session.failing = {'update_task'}
+
+        with pytest.raises(RejoinStampUnwritten) as caught:
+            await scheduler.stamp_rejoin_then_pend(_TID, _stamp())
+
+        assert _TID in str(caught.value)
+        assert session.count('set_task_status') == 0
+        assert session.count('set_task_claimant') == 0
+        assert session.row(_TID)['status'] == 'in-progress'
+
+    async def test_a_refused_stamp_write_raises_and_writes_no_status(self, tmp_path: Path) -> None:
+        scheduler, session = _rig(tmp_path, {}, refuse_metadata_for=(_TID,))
+
+        with pytest.raises(RejoinStampUnwritten):
+            await scheduler.stamp_rejoin_then_pend(_TID, _stamp())
+
+        assert session.count('set_task_status') == 0
+        assert MERGE_REJOIN_METADATA_KEY not in session.row(_TID)['metadata']
+
+    async def test_a_failed_status_write_raises_with_the_stamp_left_on_the_row(
+        self, tmp_path: Path,
+    ) -> None:
+        scheduler, session = _rig(tmp_path, {})
+        session.failing = {'set_task_status'}
+        stamp = _stamp()
+
+        with pytest.raises(SetTaskStatusRejected):
+            await scheduler.stamp_rejoin_then_pend(_TID, stamp)
+
+        assert _record_on(session) == MergeRejoinRecord(count=1, stamp=stamp)
+        assert session.row(_TID)['status'] == 'in-progress'
+
+
+@pytest.mark.asyncio
+class TestMarkDoneClearsTheRecord:
+    async def test_the_record_is_overwritten_with_the_cleared_record_after_the_done_write(
+        self, tmp_path: Path,
+    ) -> None:
+        record = MergeRejoinRecord(count=2, stamp=_stamp()).to_metadata()
+        scheduler, session = _rig(tmp_path, {MERGE_REJOIN_METADATA_KEY: record})
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        names = [name for name, _arguments in session.writes]
+        assert names[-2:] == ['set_task_status', 'update_task']
+        _name, clear = session.writes[-1]
+        assert clear['metadata_mode'] == 'merge'
+        assert _metadata_of(clear) == {MERGE_REJOIN_METADATA_KEY: {'count': 0, 'stamp': None}}
+        assert session.row(_TID)['status'] == 'done'
+        assert _record_on(session) == MergeRejoinRecord()
+
+    async def test_a_task_without_the_record_gets_no_extra_write(self, tmp_path: Path) -> None:
+        scheduler, session = _rig(tmp_path, {})
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.count('update_task') == 0
+        assert session.row(_TID)['status'] == 'done'
+
+    async def test_an_already_cleared_record_gets_no_extra_write(self, tmp_path: Path) -> None:
+        scheduler, session = _rig(
+            tmp_path, {MERGE_REJOIN_METADATA_KEY: MergeRejoinRecord().to_metadata()},
+        )
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.count('update_task') == 0
+
+    async def test_a_failing_clear_does_not_fail_the_done_write(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        record = MergeRejoinRecord(count=1, stamp=None).to_metadata()
+        scheduler, session = _rig(tmp_path, {MERGE_REJOIN_METADATA_KEY: record})
+        session.failing = {'update_task'}
+
+        await scheduler.mark_done(_TID, kind='merged', sha='d' * 40)
+
+        assert session.row(_TID)['status'] == 'done'
+        assert _record_on(session).count == 1
+        assert any(
+            MERGE_REJOIN_METADATA_KEY in rec.getMessage() and rec.levelname == 'WARNING'
+            for rec in caplog.records
+        )

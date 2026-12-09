@@ -6,7 +6,9 @@ merge or replace ``update_task`` to that table, so a real ``Scheduler`` sees on
 its next tick what the previous one wrote. A ``done`` write for a task named in
 ``refuse_done_for`` is answered with fused-memory's phantom-done refusal, the
 payload ``scheduler.extract_structured_rejection`` parses into a
-``DoneGateRejection``; the row is left unchanged.
+``DoneGateRejection``; the row is left unchanged. An ``update_task`` for a task
+named in ``refuse_metadata_for`` is answered with a structured validation
+refusal and also leaves the row unchanged.
 """
 
 from __future__ import annotations
@@ -23,10 +25,12 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
         tasks: list[dict],
         *,
         refuse_done_for: Iterable[str] = (),
+        refuse_metadata_for: Iterable[str] = (),
         external_statuses: dict[str, str] | None = None,
     ) -> None:
         super().__init__(tasks, external_statuses or {})
         self._refuse_done_for = frozenset(refuse_done_for)
+        self._refuse_metadata_for = frozenset(refuse_metadata_for)
 
     def row(self, task_id: str) -> dict:
         return self._table[task_id]
@@ -38,7 +42,7 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
         if name == 'set_task_status':
             return self._apply_status(arguments, reply)
         if name == 'update_task':
-            self._apply_metadata(arguments)
+            return self._apply_metadata(arguments, reply)
         return reply
 
     def _apply_status(self, arguments: dict, reply: dict) -> dict:
@@ -60,8 +64,13 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
             'hint': 'Cannot mark task done: files listed in metadata.files do not exist.',
         }
 
-    def _apply_metadata(self, arguments: dict) -> None:
+    def _apply_metadata(self, arguments: dict, reply: dict) -> dict:
         task_id = str(arguments['id'])
+        if task_id in self._refuse_metadata_for:
+            return self._envelope(json.dumps({
+                'success': False, 'error': 'ValidationError', 'error_type': 'ValidationError',
+                'task_id': task_id, 'hint': 'metadata refused',
+            }))
         incoming = arguments['metadata']
         patch = json.loads(incoming) if isinstance(incoming, str) else dict(incoming)
         mode = arguments.get('metadata_mode', 'merge')
@@ -73,3 +82,4 @@ class AppliedWritesTaskStoreSession(TaskStoreMcpSession):
         else:
             raise NotImplementedError(f'AppliedWritesTaskStoreSession: metadata_mode {mode!r}')
         self._table[task_id] = {**self._table[task_id], 'metadata': merged}
+        return reply
