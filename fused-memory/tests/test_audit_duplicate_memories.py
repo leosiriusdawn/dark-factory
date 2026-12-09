@@ -5816,8 +5816,7 @@ class TestFindLivenessSnapshotRecurrences:
         content into clauses with `recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`, reads the
         task refs and the `<field>=<value>` assignments of each clause
         separately, and keys every subject on the union of the clauses that
-        NAME it -- the same idiom `recon_prose_grammar.find_conflicting_task_status_ids`
-        uses. A multi-task re-verification reporting DIVERGENT values per task
+        NAME it. A multi-task re-verification reporting DIVERGENT values per task
         therefore joins each subject's own group instead of matching neither.
 
         This was genuinely inert when the detector was written: the clause

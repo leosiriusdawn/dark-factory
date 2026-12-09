@@ -166,9 +166,6 @@ class TestBuildSupersedeFact:
         assert not recon_prose_grammar.is_mixed_temporal_framing(out), (
             f'{out!r} co-mentions a prior-state and a resulting-state marker'
         )
-        assert recon_prose_grammar.find_conflicting_task_status_ids(out) == set(), (
-            f'{out!r} frames a task as both non-terminal and terminal'
-        )
         assert not recon_prose_grammar.frames_live_task_status_as_current_fact(out), (
             f'{out!r} frames a live task-table field as a standing fact rather than a '
             f'timestamped point-in-time check'
@@ -232,7 +229,6 @@ class TestBuildSupersedeFact:
         # prohibition has no executable backing, so a future author does not
         # go looking for the guard that supposedly caught it.
         assert not recon_prose_grammar.is_mixed_temporal_framing(prior_state)
-        assert recon_prose_grammar.find_conflicting_task_status_ids(prior_state) == set()
         assert not recon_prose_grammar.frames_live_task_status_as_current_fact(prior_state)
         assert not recon_prose_grammar.is_count_snapshot(prior_state)
 

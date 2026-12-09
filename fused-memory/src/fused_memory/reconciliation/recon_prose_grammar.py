@@ -1,16 +1,13 @@
 """The lexical grammar for recon-authored prose: count snapshots, temporal, batch-plan
-and proposed-resolution framing, the task-reference grammar, clause boundaries, and the
-status-claim detectors built on them.
+and proposed-resolution framing, the task-reference grammar, status and completion
+markers, clause boundaries, and live-task-status framing.
 
-It imports only the standard library and ``shared.task_statuses``.
+It imports only the standard library.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
-
-from shared.task_statuses import ACTIVE as ACTIVE_TASK_STATUSES
 
 # --------------------------------------------------------------------------- #
 # Count-snapshot detection
@@ -200,51 +197,15 @@ def extract_batch_plan_task_ids(text: str) -> set[int]:
 
 
 # --------------------------------------------------------------------------- #
-# Conflicting task-status framing detection (task 2276)
+# Task-reference grammar, terminal-outcome markers and clause boundaries
 # --------------------------------------------------------------------------- #
 #
-# Reify Stage-2 finding 40aec136 found a single source episode (valid_at
-# 2026-06-28T21:23:41Z) that produced TWO co-current edges on reify's
-# 'orchestrator' entity naming the SAME task_id 4802: a stale non-terminal
-# fragment (edge e1fb68cc, "...still-pending Task 4802 stale.") and an
-# accurate terminal fragment (edge 10ceb4b9, "Task 4802 had already landed as
-# merge commit eb7f5d6437."). Before/after narration in ONE write is atomized
-# by Graphiti extraction into two self-contradictory edges, and nothing
-# reconciles them at write time.
-#
-# This is distinct from is_mixed_temporal_framing (task 1950) above: that
-# detector checks whole-text co-occurrence of two generic prose-transition
-# markers with NO task_id anchoring, so it cannot distinguish a same-task
-# contradiction from the extremely common, legitimate shape of two DIFFERENT
-# tasks with different statuses ("Task 100 is done. Task 200 is still
-# pending."). Anchoring on the SAME explicit task reference ('task N'/'df
-# N'/'#N'/'task/N', not bare digits — avoids false ids from dates/commit
-# hashes/ports)
-# appearing with both a non-terminal and a terminal marker is what makes this
-# detector precise enough to safely reject rather than merely warn.
-#
-# Detection is deterministic lexical matching (word-boundary alternation over
-# fixed marker lists, clause-scoped), mirroring is_count_snapshot and
-# is_mixed_temporal_framing above rather than semantic/LLM classification: no
-# fragile thresholds, fully unit-testable. This may occasionally false-positive
-# on prose that coincidentally pairs both marker classes with the same id
-# without an actual contradiction; the impact is bounded — a rejected recon
-# write is simply rephrased and retried, the same tolerance documented for the
-# sibling detectors in this module.
-#
-# NOTE (amendment, reviewer_comprehensive precision finding): a few candidate
-# markers are generic enough on their own to co-occur with a task id and the
-# OTHER marker class in the same clause without describing that task's status
-# at all, e.g. "Task 4802 landed and the tests still pass." (bare 'still' has
-# nothing to do with task 4802's status). 'still' and 'actively' are tightened
-# below to require a following status-bearing word so they only fire on actual
-# status phrases ("still pending", "actively being worked"). Bare
-# 'closed'/'resolved'/'finished' are dropped from TERMINAL_OUTCOME_RE entirely
-# rather than tightened — they describe non-task things just as often (an
-# office closed, a disagreement resolved, a meeting finished) and there is no
-# cheap phrase-level qualifier that reliably disambiguates; the resulting
-# recall loss is acceptable under the fail-open-on-under-firing philosophy
-# documented above.
+# TASK_REF_RE anchors on an explicit task reference ('task N'/'df N'/'#N'/
+# 'task/N'), never bare digits, so dates, commit hashes and ports are not read
+# as task ids. TERMINAL_OUTCOME_RE leaves out bare 'closed'/'resolved'/
+# 'finished': they describe non-task things just as often (an office closed, a
+# disagreement resolved, a meeting finished), and no cheap phrase-level
+# qualifier reliably disambiguates them.
 #
 # REFERENCE GRAMMAR (task 3403). The separator between the anchor and the digits
 # is '\s*[#/]?\s*', so the grammar admits 'task 94', 'df 94', '#94', 'task #94',
@@ -257,10 +218,9 @@ def extract_batch_plan_task_ids(text: str) -> set[int]:
 # form, with the same anchoring discipline, is audit_found_on_main_provenance.py.
 #
 # '[#/]' is deliberately a CHARACTER CLASS, not a second alternation arm with a
-# group of its own: TASK_REF_RE.groups must stay 1. Both detectors below call
-# int(m) over TASK_REF_RE.findall(clause) — a second group makes findall return
-# tuples, and that raises — and stale_priority_override_edge_sweep reads
-# .group(1).
+# group of its own: TASK_REF_RE.groups must stay 1. Consumers call int(m) over
+# TASK_REF_RE.findall(clause) — a second group makes findall return tuples, and
+# that raises — and stale_priority_override_edge_sweep reads .group(1).
 #
 # The anchors stay '\btask\b' / '\bdf\b' — NOT 'task\w*', and the '/' is not
 # folded into the anchor. That is what keeps 'get_task', 'task_knowledge_sync'
@@ -294,15 +254,6 @@ TASK_REF_RE: re.Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 
-NON_TERMINAL_STATUS_RE: re.Pattern[str] = re.compile(
-    r'\b(?:pending|in[-\s]progress|'
-    r'still\s+(?:pending|open|outstanding|unresolved|active|ongoing)|'
-    r'actively\s+(?:being\s+worked|working|in[-\s]progress)|'
-    r'(?:still|remains?|left)\s+outstanding|'
-    r'being\s+worked|awaiting|not\s+yet|unmerged|wip)\b',
-    re.IGNORECASE,
-)
-
 # Out-of-module importer: reconciliation/stale_gate_citation_guard.py
 # (retrospective cue after a gate-citation id list).
 TERMINAL_OUTCOME_RE: re.Pattern[str] = re.compile(
@@ -330,50 +281,6 @@ WIDE_CLAUSE_BOUNDARY_RE: re.Pattern[str] = re.compile(r'\.(?!\w)|[;\n!?]')
 STRICT_CLAUSE_BOUNDARY_RE: re.Pattern[str] = re.compile(r'[.;\n!?]')
 
 
-def find_conflicting_task_status_ids(text: str) -> set[int]:
-    """Return task ids that are framed as BOTH non-terminal and terminal in `text`.
-
-    Splits text into clauses on sentence terminators — ';', newline, '!', '?',
-    and a '.' NOT followed by a word character, so dotted technical tokens
-    ('config.yaml', 'CLAUDE.md:95', 'v1.2.3') do not shatter a sentence
-    (task 3403). Within each
-    clause, extracts explicit task references via TASK_REF_RE ('task N'/'df
-    N'/'#N'/'task/N', not bare digits) and tags each referenced id as
-    non-terminal when
-    the clause matches NON_TERMINAL_STATUS_RE and/or terminal when a
-    negation-stripped copy of the clause matches TERMINAL_OUTCOME_RE. Returns
-    the set of ids tagged both ways across the whole text (not necessarily in
-    the same clause — the incident shape spans two sentences).
-
-    Pure: no I/O, no side effects.
-    """
-    non_terminal_ids: set[int] = set()
-    terminal_ids: set[int] = set()
-
-    for clause in WIDE_CLAUSE_BOUNDARY_RE.split(text):
-        if not clause:
-            continue
-        ids_in_clause = {int(m) for m in TASK_REF_RE.findall(clause)}
-        if not ids_in_clause:
-            continue
-
-        if NON_TERMINAL_STATUS_RE.search(clause):
-            non_terminal_ids.update(ids_in_clause)
-
-        de_negated_clause = NEGATED_TERMINAL_RE.sub('', clause)
-        if TERMINAL_OUTCOME_RE.search(de_negated_clause):
-            terminal_ids.update(ids_in_clause)
-
-    return non_terminal_ids & terminal_ids
-
-
-def is_conflicting_task_status_framing(text: str) -> bool:
-    """Return True when `text` frames the same task_id as both non-terminal and
-    terminal — see find_conflicting_task_status_ids for the full algorithm.
-    """
-    return bool(find_conflicting_task_status_ids(text))
-
-
 # --------------------------------------------------------------------------- #
 # Live task-status current-fact framing detection (task 2628)
 # --------------------------------------------------------------------------- #
@@ -387,18 +294,17 @@ def is_conflicting_task_status_framing(text: str) -> bool:
 # point-in-time check. These go stale within hours (2026-07-14 instances:
 # task 5207 / Graphiti episode 2df7dda7, edges 3b56747d + 124a6d36 since
 # invalidated; task 5208 / mem0 memory bc2126d4-bf07-47aa-9ea0-f8a3bf706222).
-# This repeats an already-established memory-only norm ("never record
-# task/PRD/deployment STATUS in memories") that a prompt-only reminder failed
-# to hold durably — this detector is the code-enforced backstop.
+#
+# This detector no longer gates any write: a write naming a task now gets that
+# task's live status back in the reply (plans/live-task-facts-at-recall-prd.md).
+# It survives as a report-only classifier for the corpus audits
+# (scripts/audit_duplicate_memories.py, scripts/memory_eval_staleness_sweep.py).
 #
 # Detection is deterministic lexical matching (word-boundary alternation over
-# fixed marker lists), mirroring is_count_snapshot, is_mixed_temporal_framing,
-# and find_conflicting_task_status_ids above rather than semantic/LLM
-# classification: no fragile thresholds, fully unit-testable. This may
-# occasionally false-positive on prose that coincidentally uses one of the
-# paraphrase markers without describing task liveness at all; the impact is
-# bounded — a rejected recon write is simply rephrased and retried, the same
-# tolerance documented for the sibling detectors in this module.
+# fixed marker lists), not semantic/LLM classification: no fragile thresholds,
+# fully unit-testable. It may occasionally false-positive on prose that
+# coincidentally uses one of the paraphrase markers without describing task
+# liveness at all; a report-only consumer tolerates that.
 #
 # The task's own prescribed durable form ("a liveness/status check was
 # performed at <timestamp> and reported <value>") necessarily still mentions
@@ -414,13 +320,10 @@ def is_conflicting_task_status_framing(text: str) -> bool:
 # framing merely by containing the words "as of" / "<verb> at" with no
 # actual timestamp attached — that would make the guard trivially
 # bypassable. Requiring LIVE_TASK_STATUS_RE to match AND
-# POINT_IN_TIME_CHECK_RE to NOT match
-# mirrors is_mixed_temporal_framing's two-marker requirement and
-# find_conflicting_task_status_ids's NEGATED_TERMINAL_RE exemption — and the
-# exemption is intentionally generous (a broad exemption only widens
-# under-firing of the outer gate, the accepted failure mode documented above;
-# a narrow exemption would instead over-fire and block the very durable form
-# the task prescribes).
+# POINT_IN_TIME_CHECK_RE to NOT match mirrors is_mixed_temporal_framing's
+# two-marker requirement, and the exemption is intentionally generous: a broad
+# exemption only widens under-firing, while a narrow one would over-fire on the
+# very durable form the task prescribes.
 LIVE_TASK_STATUS_RE: re.Pattern[str] = re.compile(
     r'\b(?:status|claimant_run_id|heartbeat_at|pid)\s*=|'
     r'\bactively\s+driven\s+by\b|'
@@ -451,75 +354,9 @@ def frames_live_task_status_as_current_fact(text: str) -> bool:
 
 
 # --------------------------------------------------------------------------- #
-# Present-tense completion-claim detection (task 2824)
+# Future/aspirational framing (task 2824)
 # --------------------------------------------------------------------------- #
 #
-# Closes the gap left by the live-status detector (task 2628) above and the
-# Stage-2 self-check (task 2624): those lint live-status *fields* and Stage-2's
-# own *task* writes respectively, but neither cross-checks a present/past-tense
-# *completion-claim phrasing* ("task N has landed", "df N is done", "task N now
-# enforces X") against the named task's LIVE status. A recon-stage write that
-# frames a specific task as COMPLETE while that task is still non-terminal
-# (pending/in-progress/...) records a claim that is false at write time and
-# goes stale immediately.
-#
-# find_present_tense_completion_claim_task_ids is the cheap, pure, textual
-# first half: it extracts the task ids a clause frames as complete. The live
-# cross-check is layered on top by nonterminal_completion_claim_task_ids below
-# (which takes an injected status probe), so the expensive status read only
-# runs on the rare write that actually contains a completion claim.
-#
-# Detection mirrors find_conflicting_task_status_ids exactly: clause-split on
-# WIDE_CLAUSE_BOUNDARY_RE, extract explicit task refs per clause via TASK_REF_RE
-# ('task N'/'df N'/'#N'/'task/N', NOT bare digits), and tag a clause's ids when
-# PRESENT_TENSE_COMPLETION_RE matches a copy of the clause with the
-# NEGATED_TERMINAL_RE and FUTURE_ASPIRATIONAL_RE spans stripped out. Requiring
-# the explicit task-ref anchor is what lets copula-framed completion words
-# ("task N is resolved", "task N has completed") match without firing on
-# generic prose ("the meeting resolved nothing").
-#
-# Transitive-verb caveat (task 2824 review). The anchor alone does NOT
-# disambiguate "task N resolved <object>" (a transitive verb whose object is
-# the task-ref's sibling, not a completion of the task) from "task N is
-# resolved". So the most commonly transitive-capable completion words —
-# "resolved" and "completed" — are matched ONLY in copula form (the second arm
-# of PRESENT_TENSE_COMPLETION_RE), never as bare verbs; a bare "task N resolved
-# the ambiguity" therefore does not false-fire. The bare-verb arm keeps only
-# words that read as a completion of the anchored task even without a copula
-# ("task N landed/merged/shipped"). This trades a little under-firing (bare
-# intransitive "task N resolved") for many fewer false positives, matching the
-# module's fail-open-on-under-firing philosophy.
-#
-# Clause-granularity caveat (task 2824 review). When ONE clause names several
-# task ids and still contains a completion phrase after the negated/aspirational
-# spans are stripped, ALL of that clause's ids are tagged — the detector does
-# not associate the completion phrase with the nearest ref. So "task A is done
-# and task B will land" tags BOTH A and B (the aspirational "will land" for B is
-# stripped, leaving "is done" to fire clause-wide). This over-broad tagging is
-# inherited from find_conflicting_task_status_ids; because a hit only soft-
-# blocks a recon-stage write with a rephrase hint (never corrupts data), the
-# fail-toward-blocking direction is acceptable for the rare multi-task-in-one-
-# clause completion write. Deterministic lexical matching, no thresholds, fully
-# unit-testable; fails open on under-firing like every sibling detector.
-PRESENT_TENSE_COMPLETION_RE: re.Pattern[str] = re.compile(
-    r'\b(?:'
-    # bare past-tense/participle completion words that read as a completion of
-    # the anchored task even without a copula ("task N landed"). The most
-    # commonly transitive-capable words ("resolved"/"completed") are deliberately
-    # NOT here — they match only in copula form below, so "task N resolved <obj>"
-    # does not false-fire (task 2824 review; see the module comment above).
-    # The (?<!-) keeps a hyphenated compound ("a merge-landed fix") out.
-    r'(?<!-)(?:landed|merged|shipped)|'
-    # copula/auxiliary + (been/already/now/fully)* + completion word
-    r'(?:is|are|was|were|has|have|had|been)\s+(?:been\s+|already\s+|now\s+|fully\s+)*'
-    r'(?:done|complete|completed|resolved|merged|fixed|landed|shipped|closed)|'
-    # "now <verb>s" — a task described as currently, actively enforcing behaviour
-    r'now\s+(?:enforces|blocks|rejects|requires|prevents|guards|handles|'
-    r'validates|checks|gates|catches|covers|supports)'
-    r')\b',
-    re.IGNORECASE,
-)
-
 # Future/aspirational framing exemption: a completion word governed by a
 # forward-looking modal ("will land", "planned to resolve", "intended to
 # enforce", "going to be merged") describes work that has NOT completed. The
@@ -539,85 +376,6 @@ FUTURE_ASPIRATIONAL_RE: re.Pattern[str] = re.compile(
     r'enforc(?:ed|es?|ing)|done|close[ds]?|closing)\b',
     re.IGNORECASE,
 )
-
-
-def find_present_tense_completion_claim_task_ids(text: str) -> set[int]:
-    """Return task ids that `text` frames as COMPLETE in present/past-completion
-    tense while naming them via an explicit task reference in the same clause.
-
-    Splits text into clauses on sentence terminators — ';', newline, '!', '?',
-    and a '.' NOT followed by a word character, so dotted technical tokens
-    ('config.yaml', 'CLAUDE.md:95', 'v1.2.3') do not shatter a sentence
-    (task 3403). Within each
-    clause, extracts explicit task references via TASK_REF_RE ('task N'/'df
-    N'/'#N'/'task/N', not bare digits) and tags each referenced id as a
-    completion claim
-    when PRESENT_TENSE_COMPLETION_RE matches a copy of the clause with the
-    NEGATED_TERMINAL_RE and FUTURE_ASPIRATIONAL_RE spans removed — so a negated
-    ("has not yet landed") or aspirational ("will land", "planned to resolve")
-    statement is NOT flagged. Returns the union across all clauses.
-
-    Purely textual — no live-status lookup (that cross-check is layered on by
-    nonterminal_completion_claim_task_ids). Pure: no I/O, no side effects.
-    Fails open on under-firing, matching every sibling detector in this module.
-
-    See the module comment above for two deliberate limitations: transitive-
-    capable verbs ("resolved"/"completed") match only in copula form (so
-    "task N resolved <object>" does not false-fire), and a single clause naming
-    several ids tags ALL of them when any completion phrase survives stripping.
-    """
-    result: set[int] = set()
-
-    for clause in WIDE_CLAUSE_BOUNDARY_RE.split(text):
-        if not clause:
-            continue
-        ids_in_clause = {int(m) for m in TASK_REF_RE.findall(clause)}
-        if not ids_in_clause:
-            continue
-
-        de_exempted = NEGATED_TERMINAL_RE.sub(' ', clause)
-        de_exempted = FUTURE_ASPIRATIONAL_RE.sub(' ', de_exempted)
-        if PRESENT_TENSE_COMPLETION_RE.search(de_exempted):
-            result.update(ids_in_clause)
-
-    return result
-
-
-def nonterminal_completion_claim_task_ids(
-    text: str,
-    status_probe: Callable[[int], str | None],
-) -> set[int]:
-    """Return the task ids that `text` frames as complete (via
-    find_present_tense_completion_claim_task_ids) whose LIVE status — resolved
-    through the injected `status_probe` — is present AND non-terminal (not
-    done/cancelled).
-
-    The probe is the composition seam (mirroring
-    recon_claim_verification_guard.verify_attributed_claims's injected probe): a
-    Callable[[int], str | None] returning a task's current status, or None when
-    it cannot be resolved. Fails OPEN — an id is blocked only when its probed
-    status is an explicit live/active member of the closed vocabulary
-    (`ACTIVE_TASK_STATUSES`). A probe returning None (unknown/absent) OR the
-    literal 'unknown' sentinel (which a NULL/absent DB status maps to) is
-    excluded, so an unresolvable status never blocks the write. Short-circuits:
-    when the text carries no completion claim the probe is never called, keeping
-    the common path a pure in-process regex with no live-status read.
-
-    Pure and sync: no I/O of its own — every liveness lookup goes through the
-    injected probe. This makes the acceptance criterion (in-progress rejected /
-    done passes) unit-testable without the server harness.
-    """
-    named = find_present_tense_completion_claim_task_ids(text)
-    if not named:
-        return set()
-    # Positive allowlist (task 2824 review): block only on a status that is
-    # explicitly a live/active member of the closed vocabulary. Using
-    # `in ACTIVE_TASK_STATUSES` rather than `not in TERMINAL_STATUSES` means an
-    # id whose probe returns None (unknown/absent) OR the literal 'unknown'
-    # sentinel (a NULL/absent DB status maps to it) falls through as
-    # unresolvable and fails OPEN, instead of being mistaken for a non-terminal
-    # (blocking) status.
-    return {tid for tid in named if status_probe(tid) in ACTIVE_TASK_STATUSES}
 
 
 # --------------------------------------------------------------------------- #
