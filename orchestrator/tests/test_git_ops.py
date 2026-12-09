@@ -59,6 +59,7 @@ from orchestrator.index_lock_liveness import GitProcess, GitProcessScan, scan_in
 from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere, BranchHolderAction
 from orchestrator.merge_lane.gates import _map_advance_failure
 from orchestrator.quarantine_provenance import NOT_RELOCATED
+from orchestrator.rebase_recovery import RECOVERY_GIT
 
 pytestmark = pytest.mark.medium
 
@@ -1829,7 +1830,7 @@ async def _failing_rebase_run(cmd, cwd=None):
     Used to deterministically route advance_main into the re-merge fallback.
     All other git commands are delegated to the real _run.
     """
-    if cmd[:3] == ['git', 'rebase', 'main']:
+    if cmd == [*RECOVERY_GIT, 'rebase', 'main']:
         return (1, '', 'forced rebase failure for test')
     return await _run(cmd, cwd=cwd)
 
