@@ -71,6 +71,7 @@ from run_vllm_eval import (  # type: ignore[import-not-found]  # noqa: E402
     compute_exit_code,
     find_new_result_file,
     load_task_spec,
+    log_one_summary,
     parse_args,
     parse_result_file,
     preflight_baseline,
@@ -1944,6 +1945,9 @@ class TestPreflightBaseline:
 # ---------------------------------------------------------------------------
 
 
+_EXCLUDED_CELL_DEFECT = "followup:5388:esc-5388-2-eval-outcome-enum"
+
+
 def _make_summary(status: str, **overrides) -> EvalSummary:
     # dict[str, Any]: the literal below is heterogeneous (str/float/bool/Path),
     # so an inferred `dict[str, str | float | Path]` value type cannot be
@@ -2026,6 +2030,33 @@ class TestSummaryAndExit:
         out = capsys.readouterr().out
         assert "/var/tmp/dark-factory-evals/eval-cfg-df_task_12-x.log" in out
         assert "(stdout)" in out
+
+    @pytest.mark.defect(_EXCLUDED_CELL_DEFECT)
+    @pytest.mark.parametrize("status", ["cap_patience_spent", "provider_limit"])
+    def test_an_excluded_outcome_logs_as_excluded_not_crashed(self, capsys, status):
+        log_one_summary(_make_summary(status))
+
+        out = capsys.readouterr().out
+        assert "EVAL EXCLUDED" in out
+        assert f"outcome={status}" in out
+        assert "EVAL CRASHED" not in out
+        assert "error=None" not in out
+
+    @pytest.mark.defect(_EXCLUDED_CELL_DEFECT)
+    def test_any_other_recorded_outcome_logs_as_failed(self, capsys):
+        log_one_summary(_make_summary("cancelled"))
+
+        out = capsys.readouterr().out
+        assert "EVAL FAILED" in out
+        assert "outcome=cancelled" in out
+        assert "EVAL CRASHED" not in out
+
+    def test_a_launcher_status_without_an_outcome_logs_as_crashed(self, capsys):
+        log_one_summary(_make_summary("crashed", outcome=None, error="boom"))
+
+        out = capsys.readouterr().out
+        assert "EVAL CRASHED" in out
+        assert "error=boom" in out
 
 
 # ---------------------------------------------------------------------------
