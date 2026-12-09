@@ -735,14 +735,24 @@ def test_a_deferred_home_is_raised_again_saying_it_is_deferred_never_closed(proj
     assert "'deferred'" in raised_again and 'closed' not in raised_again
 
 
+_ABSENT = object()
+
+
 @pytest.mark.parametrize(
-    ('tool', 'field'),
-    [('get_pending_escalations', 'task_id'), ('get_task_escalations', 'id')],
+    ('tool', 'field', 'value'),
+    [
+        pytest.param('get_pending_escalations', 'task_id', _ABSENT, id='pending-without-task_id'),
+        pytest.param('get_task_escalations', 'id', _ABSENT, id='history-without-id'),
+        pytest.param('get_pending_escalations', 'task_id', 13390, id='pending-int-task_id'),
+        pytest.param('get_task_escalations', 'id', None, id='history-null-id'),
+    ],
 )
-def test_an_escalation_record_without_its_field_is_an_escalation_failure(project_root, seed, tool, field):
+def test_an_escalation_record_without_a_usable_field_is_an_escalation_failure(project_root, seed, tool, field, value):
     stub = StubMcp(seed([{'id': 2733, 'status': 'done'}]))
     record = {'id': 'esc-x-1', 'task_id': DEAD_2733.escalation_task_id(), 'status': 'dismissed', 'level': 0}
-    reshaped = {name: value for name, value in record.items() if name != field}
+    reshaped = {name: held for name, held in record.items() if name != field}
+    if value is not _ABSENT:
+        reshaped[field] = value
 
     def escalation(called: str, args: Mapping[str, object]) -> Mapping[str, object]:
         return {'result': [reshaped]} if called == tool else stub.escalation(called, args)
@@ -753,17 +763,6 @@ def test_an_escalation_record_without_its_field_is_an_escalation_failure(project
 
     assert excinfo.value.stage is FailureStage.ESCALATION
     assert tool in excinfo.value.detail and f'`{field}`' in excinfo.value.detail
-    assert stub.tool_calls('escalate_info') == stub.tool_calls('submit_task') == []
-
-
-def test_a_pending_record_whose_task_id_is_neither_str_nor_null_is_an_escalation_failure(project_root, seed):
-    stub = StubMcp(seed([{'id': 2733, 'status': 'done'}]), foreign_pending=({'id': 'esc-x-1', 'task_id': 13390},))
-
-    with pytest.raises(SweepFailure) as excinfo:
-        sweep_once(INLINE_2733, ports_for(project_root, stub))
-
-    assert excinfo.value.stage is FailureStage.ESCALATION
-    assert 'get_pending_escalations' in excinfo.value.detail and '`task_id`' in excinfo.value.detail
     assert stub.tool_calls('escalate_info') == stub.tool_calls('submit_task') == []
 
 
@@ -1073,7 +1072,7 @@ T0 = NOW - datetime.timedelta(hours=20)
 
 ONE_DEAD = register_document(debt=(_site('m.py', 1, TaskRef(2733)),))
 
-# Filed by fused_memory.reconciliation.backlog_policy.BacklogPolicy; task 9322 keeps its task_id null.
+# Filed by fused-memory/src/fused_memory/reconciliation/backlog_policy.py::BacklogPolicy; task 9322 keeps its task_id null.
 NULL_TASK_BACKLOG_ROW: Mapping[str, object] = {
     'id': 'esc-reconciliation-backlog-dark_factory-2026-12-08T234642_1829870000',
     'task_id': None,

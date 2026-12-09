@@ -464,8 +464,8 @@ def _result_strings(
 
     A record lacking *field*, or holding a non-str value there, means the
     server's compact projection changed shape; dropping it would read as an
-    empty queue or history, so it is a failure.  Under *nullable*, a null
-    value is a record about no task, and is skipped.
+    empty queue or history, so it is a failure.  Under *nullable*, a record
+    whose *field* is null is skipped.
     """
     records = answer.get('result')
     if not isinstance(records, list):
