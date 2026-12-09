@@ -12,6 +12,7 @@ from fused_memory.reconciliation.flag_identity import (
     CONTENT_FP_FLAG_TYPE,
     CONTENT_FP_HEXLEN,
     CONTENT_FP_PREFIX,
+    FamilyMatch,
     FlagSubject,
     FlagTypeFamily,
     canonical_flag_type_family,
@@ -584,6 +585,135 @@ class TestFlagTypeFamily:
     def test_construction_rejects_malformed_drift_tokens(self, drift_tokens):
         with pytest.raises(ValueError, match='drift_tokens'):
             FlagTypeFamily(name='w', spellings=frozenset({'w_x'}), drift_tokens=drift_tokens)
+
+
+class TestFlagTypeFamilyMatchModes:
+    _EXACT = FlagTypeFamily(
+        name='task_absence_like',
+        spellings=frozenset({'task_absent', 'phantom_task'}),
+        drift_tokens=frozenset({'absent'}),
+        match=FamilyMatch.EXACT,
+    )
+    _STEMS = FlagTypeFamily(
+        name='size_like',
+        spellings=frozenset({'conflat', 'size'}),
+        drift_tokens=frozenset({'entity', 'topic'}),
+        match=FamilyMatch.STEMS,
+    )
+    _NOT_A_FLAG_TYPE = [None, '', 3, ['task_absent']]
+
+    def test_the_modes_are_canonical_exact_and_stems(self):
+        assert [m.value for m in FamilyMatch] == ['canonical', 'exact', 'stems']
+
+    def test_a_family_built_without_a_mode_is_canonical(self):
+        family = FlagTypeFamily(
+            name='w', spellings=frozenset({'w_x'}), drift_tokens=frozenset({'w'}),
+        )
+
+        assert family.match is FamilyMatch.CANONICAL
+
+    def test_exact_matches_only_a_listed_spelling_verbatim(self):
+        assert self._EXACT.matches('task_absent') is True
+
+    @pytest.mark.parametrize('respelled', ['Task_Absent', 'task-absent', 'absent task', 'absent_task'])
+    def test_exact_refuses_a_respelling_canonical_would_admit(self, respelled):
+        canonical = dataclasses.replace(self._EXACT, match=FamilyMatch.CANONICAL)
+
+        assert canonical.matches(respelled) is True
+        assert self._EXACT.matches(respelled) is False
+
+    @pytest.mark.parametrize(
+        'flag_type', ['topic_conflation', 'Topic-Conflation', 'conflation topic', 'OVERSIZED_ENTITY'],
+    )
+    def test_stems_matches_any_flag_type_containing_a_stem_in_any_case(self, flag_type):
+        assert self._STEMS.matches(flag_type) is True
+
+    def test_stems_refuses_a_flag_type_containing_no_stem(self):
+        assert self._STEMS.matches('stale_metadata') is False
+
+    @pytest.mark.parametrize('mode', list(FamilyMatch))
+    @pytest.mark.parametrize('value', _NOT_A_FLAG_TYPE, ids=['none', 'empty', 'int', 'list'])
+    def test_no_mode_matches_a_non_str_or_empty_value(self, mode, value):
+        family = FlagTypeFamily(
+            name='m',
+            spellings=frozenset({'task_absent'}),
+            drift_tokens=frozenset({'absent'}),
+            match=mode,
+        )
+
+        assert family.matches(value) is False
+
+    def test_exact_log_drift_names_a_respelled_member(self, caplog):
+        flags = [{'flag_type': 'task_absent'}, {'flag_type': 'Task-Absent'}]
+
+        with caplog.at_level(logging.INFO):
+            self._EXACT.log_drift(flags, log_event='reconciliation.x_filter_possible_drift')
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert len(messages) == 1, messages
+        assert 'family=task_absence_like' in messages[0]
+        assert "unmatched_flag_types=['Task-Absent']" in messages[0]
+
+    def test_stems_log_drift_names_a_token_bearer_containing_no_stem(self, caplog):
+        flags = [{'flag_type': 'topic_conflation'}, {'flag_type': 'high_entity_edge_count'}]
+
+        with caplog.at_level(logging.INFO):
+            self._STEMS.log_drift(flags, log_event='reconciliation.x_filter_possible_drift')
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert len(messages) == 1, messages
+        assert 'family=size_like' in messages[0]
+        assert "unmatched_flag_types=['high_entity_edge_count']" in messages[0]
+
+    def test_stems_log_drift_is_silent_when_every_token_bearer_holds_a_stem(self, caplog):
+        flags = [{'flag_type': 'Topic-Conflation'}, {'flag_type': 'oversized_entity'}]
+
+        with caplog.at_level(logging.INFO):
+            self._STEMS.log_drift(flags, log_event='reconciliation.x')
+
+        assert caplog.records == []
+
+    def test_log_drift_takes_a_generator_and_skips_what_is_not_a_flag(self, caplog):
+        batch = [None, 'task_absent', ['task_absent'], {'flag_type': 7}, {'flag_type': 'absent_task'}]
+
+        with caplog.at_level(logging.INFO):
+            self._EXACT.log_drift((f for f in batch), log_event='reconciliation.x')
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert len(messages) == 1, messages
+        assert "unmatched_flag_types=['absent_task']" in messages[0]
+
+    @pytest.mark.parametrize('mode', [FamilyMatch.EXACT, FamilyMatch.STEMS])
+    def test_construction_rejects_unseen_spelling_tokens_outside_canonical(self, mode):
+        with pytest.raises(ValueError, match=rf"'w'.*{mode.value}.*unseen_spelling_tokens"):
+            FlagTypeFamily(
+                name='w',
+                spellings=frozenset({'w_x'}),
+                drift_tokens=frozenset({'w'}),
+                unseen_spelling_tokens=frozenset({'w'}),
+                match=mode,
+            )
+
+    def test_construction_rejects_a_stem_that_is_not_casefolded(self):
+        with pytest.raises(ValueError, match=r"'stranded'.*stems.*'Strand'"):
+            FlagTypeFamily(
+                name='stranded',
+                spellings=frozenset({'Strand'}),
+                drift_tokens=frozenset({'stuck'}),
+                match=FamilyMatch.STEMS,
+            )
+
+    @pytest.mark.parametrize('mode', list(FamilyMatch))
+    @pytest.mark.parametrize(
+        'spellings',
+        [frozenset(), frozenset({''}), {'w_x'}, ('w_x',), 'w_x', frozenset({3})],
+        ids=['empty_set', 'empty_spelling', 'mutable_set', 'tuple', 'bare_str', 'non_str'],
+    )
+    def test_construction_rejects_malformed_spellings_in_every_mode(self, mode, spellings):
+        with pytest.raises(ValueError, match=rf"'w'.*{mode.value}.*spellings"):
+            FlagTypeFamily(
+                name='w', spellings=spellings, drift_tokens=frozenset({'w'}), match=mode,
+            )
 
 
 _U1 = 'b0057f3d-1234-4abc-8def-0123456789ab'
