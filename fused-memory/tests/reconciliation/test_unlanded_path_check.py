@@ -24,13 +24,13 @@ from _merged_branch_repo import (
     incident_merge,
     merge_no_ff,
 )
-
-from fused_memory.models.reconciliation import EventSource, EventType, ReconciliationEvent
-from fused_memory.reconciliation.cli_stage_runner import FINDING_ITEM_SCHEMA
-from fused_memory.reconciliation.flag_dedup import (
+from fused_memory.reconciliation.flag_filters.task_state_refutations import (
     STALE_METADATA_FAMILY,
     TASK_ABSENCE_FAMILY,
 )
+
+from fused_memory.models.reconciliation import EventSource, EventType, ReconciliationEvent
+from fused_memory.reconciliation.cli_stage_runner import FINDING_ITEM_SCHEMA
 from fused_memory.reconciliation.flag_identity import compute_flag_signature
 from fused_memory.reconciliation.unlanded_path_check import (
     UNLANDED_PATH_FLAG_CATEGORY,
