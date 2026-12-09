@@ -401,7 +401,7 @@ async def test_the_eval_outcome_maps_to_the_run_end(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', sorted(EXCLUDED_OUTCOMES))
-async def test_every_excluded_outcome_has_its_own_run_end(
+async def test_no_excluded_outcome_ends_as_a_completed_run(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, outcome: EvalOutcome,
 ) -> None:
     monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval(outcome))
