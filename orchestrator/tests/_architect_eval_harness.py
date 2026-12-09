@@ -260,13 +260,15 @@ async def run_architect_eval_hermetic(
     # NOT named *_config/*_cfg on purpose: this is the anonymous stand-in for
     # build_eval_orch_config's RETURN value, and a bare MagicMock() bound to a
     # config-named local is rejected by check_bare_magicmock_config.py. Only
-    # ``.usage_cap`` and ``.sandbox`` are pinned to real models — every other
-    # attribute stays a permissive Mock, exactly as before. The sandbox is off
+    # ``.usage_cap``, ``.sandbox`` and ``.role_env_overrides`` are pinned to
+    # real values — every other attribute stays a permissive Mock, exactly as
+    # before. The sandbox is off
     # because the worktree is the fake ``/fake/wt``, which compute_write_set
     # cannot parse; these cells are not about the sandbox.
     orch_stub = MagicMock()
     orch_stub.usage_cap = UsageCapConfig(enabled=False)
     orch_stub.sandbox = SandboxConfig(enabled=False)
+    orch_stub.role_env_overrides = {}
     orch_stub.prices = orch_prices if orch_prices is not None else {}
 
     # Bound to a local (rather than inlined into the patch below) so a test can

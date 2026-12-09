@@ -1484,7 +1484,9 @@ class TestPersistedScoringFieldsAreStable:
 # set, and plan-tools launched with its markup outbox. Its env takes three
 # layers in production's order (TaskWorkflow._build_agent_env): the
 # sandbox_tool_env redirect, then the candidate's env_overrides, then the
-# fixture project's role_env_overrides['architect'].
+# fixture project's role_env_overrides['architect']. The rows run on the code
+# defaults, so the cell's role env is exactly the map each row passes: the
+# autouse config deep-merges this repo's own architect entry into it.
 # ---------------------------------------------------------------------------
 
 
@@ -1520,6 +1522,7 @@ def _plan_tools_args(kwargs: dict) -> list[str]:
     return kwargs['mcp_config']['mcpServers']['plan-tools']['args']
 
 
+@pytest.mark.usefixtures('code_default_config')
 class TestArchitectInvocationSandbox:
     @pytest.mark.medium
     def test_a_sandboxed_cell_carries_the_full_contract_write_set(self, tmp_path: Path):

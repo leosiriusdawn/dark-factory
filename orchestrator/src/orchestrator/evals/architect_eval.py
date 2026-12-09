@@ -374,10 +374,16 @@ def architect_invocation(
     """This candidate's architect invocation, scoped to plan-tools alone, under the cell's sandbox.
 
     The sandbox is derived as ``workflow.py::TaskWorkflow._invoke`` derives a
-    workflow cell's: *orch_config*'s gate, the full contract write set and the
-    tool-cache redirect layered under the candidate's own env.
+    workflow cell's: *orch_config*'s gate and the full contract write set.
+    The env takes three layers in the order
+    ``workflow.py::TaskWorkflow._build_agent_env`` merges them, each winning
+    over the one before: the sandbox_tool_env redirect (sandboxed cells only),
+    the candidate's env_overrides, then the fixture project's
+    ``role_env_overrides['architect']``.
     """
     scope = invocation_scope(orch_config, ARCHITECT)
+    write_set = _eval_write_set(task, worktree) if scope.sandboxed else None
+    tool_env = sandbox_tool_env(write_set) if write_set is not None else {}
     invocation: dict[str, Any] = {
         'prompt': prompt,
         'system_prompt': ARCHITECT.system_prompt,
@@ -388,14 +394,16 @@ def architect_invocation(
         'allowed_tools': ARCHITECT.allowed_tools or None,
         'disallowed_tools': ARCHITECT.disallowed_tools or None,
         'effort': config.effort or 'high',
-        'env_overrides': config.env_overrides or None,
+        'env_overrides': {
+            **tool_env,
+            **(config.env_overrides or {}),
+            **orch_config.role_env_overrides.get(ARCHITECT.name, {}),
+        } or None,
         'sandbox_modules': scope.sandbox_modules,
         **architect_eval_mcp_scope(worktree, markup_outbox=scope.sandboxed),
     }
-    if scope.sandboxed:
-        write_set = _eval_write_set(task, worktree)
+    if write_set is not None:
         invocation['sandbox_extras'] = [str(p) for p in write_set.writable_paths()]
-        invocation['env_overrides'] = {**sandbox_tool_env(write_set), **(config.env_overrides or {})}
     return invocation
 
 
