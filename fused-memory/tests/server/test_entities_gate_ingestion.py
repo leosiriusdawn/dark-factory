@@ -457,7 +457,7 @@ class TestAddEpisodeEntitiesGate:
 
         assert result.get('error_type') == 'DeclaredReferentConflictRejected', f'{result!r}'
         task_interceptor.get_task_facts.assert_not_awaited()
-        mock_service.add_episode.assert_not_called()
+        mock_service.add_episode.assert_not_awaited()
 
         control_interceptor = MagicMock()
         control_interceptor.get_task_facts = AsyncMock(return_value=_LIVE_TASK_FACTS)
