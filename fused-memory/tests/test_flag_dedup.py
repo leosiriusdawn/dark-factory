@@ -24,6 +24,7 @@ from fused_memory.reconciliation.flag_dedup import build_suppression_payload
 from fused_memory.reconciliation.flag_identity import FamilyMatch
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
+    GROUNDS_TOKEN_FAMILIES,
     RECORD_KIND_ENTITY_STANDING_DECISION,
 )
 
@@ -12980,7 +12981,7 @@ class TestFilterAlreadyRecordedCaveatFlags:
 # Entity-standing-decision (Hook A / γ, task 2896) — pure match helpers
 # ---------------------------------------------------------------------------
 #
-# _flag_type_in_grounds_family is the pure, sync flag_type gate the FALLBACK
+# ENTITY_STANDING_GROUNDS_FAMILIES holds the flag_type gate the FALLBACK
 # (stamps-omitted) match path composes with flag_identity.extract_flag_uuids.
 # (Constants imported at module top.)
 
@@ -12991,9 +12992,25 @@ _ESD_U2 = 'a1b2c3d4-5678-4901-8234-567890abcdef'
 
 
 class TestEntityStandingMatchHelpers:
-    """Pure/sync building blocks for the γ fallback match (task 2896 step-1)."""
+    """The grounds STEMS families the γ fallback match gates on (task 2896 step-1)."""
 
-    # ---- _flag_type_in_grounds_family ------------------------------------
+    @staticmethod
+    def _size_family():
+        return flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES[GROUNDS_STRUCTURAL_SIZE_CONFLATION]
+
+    def test_one_stems_family_per_grounds_derived_from_its_token_family(self):
+        families = flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES
+
+        assert families.keys() == GROUNDS_TOKEN_FAMILIES.keys()
+        for grounds, family in families.items():
+            assert family.spellings == frozenset(GROUNDS_TOKEN_FAMILIES[grounds])
+            assert family.match is FamilyMatch.STEMS
+
+    @pytest.mark.parametrize(
+        'respelled', ['Topic-Conflation', 'conflation topic', 'ENTITY_OVERSIZED'],
+    )
+    def test_respelled_members_match(self, respelled):
+        assert self._size_family().matches(respelled) is True
 
     @pytest.mark.parametrize(
         'flag_type',
@@ -13012,16 +13029,12 @@ class TestEntityStandingMatchHelpers:
         ``oversized_entity`` on ``size`` — neither is a whole ``_``-delimited
         token, which is why the gate is a substring test.
         """
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is True
+        assert self._size_family().matches(flag_type) is True
 
     @pytest.mark.parametrize('flag_type', ['stale_metadata', 'missing_deliverable'])
     def test_flag_type_in_family_false_for_unrelated_types(self, flag_type):
         """Unrelated flag_types are NOT in the size-conflation family."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(flag_type) is False
 
     @pytest.mark.parametrize(
         'flag_type',
@@ -13046,31 +13059,21 @@ class TestEntityStandingMatchHelpers:
         it now needs the STRONG (stamped) path, and a fallback miss costs one
         cycle of noise, never a hidden finding.
         """
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(flag_type) is False
 
     def test_flag_type_in_family_false_for_none_flag_type(self):
-        assert flag_dedup._flag_type_in_grounds_family(
-            None, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(None) is False
 
     def test_flag_type_in_family_false_for_empty_flag_type(self):
-        assert flag_dedup._flag_type_in_grounds_family(
-            '', GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches('') is False
 
     def test_flag_type_in_family_false_for_unknown_grounds(self):
-        """An unknown grounds value has no bound family → always False."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            'oversized_entity', 'no_such_grounds'
-        ) is False
+        """An unknown grounds value has no bound family, so it never fallback-matches."""
+        assert flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES.get('no_such_grounds') is None
 
     def test_flag_type_in_family_case_insensitive(self):
         """Matching is casefolded on both sides."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            'Oversized_Entity', GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is True
+        assert self._size_family().matches('Oversized_Entity') is True
 
 
 # ---------------------------------------------------------------------------
@@ -13306,6 +13309,56 @@ class TestFilterEntityStandingDecisionsFallback:
         assert result.suppressed_by_decision == {_ESD_U1: 1}
         # Attribution grounds is the ROW's grounds, not the flag's mismatched stamp.
         assert result.grounds_by_decision == {_ESD_U1: GROUNDS_STRUCTURAL_SIZE_CONFLATION}
+
+    @staticmethod
+    def _respelled_and_drifted_flags() -> tuple[dict, dict]:
+        respelled = {'flag_type': 'Oversized-Entity', 'description': f'entity {_ESD_U1} is huge'}
+        drifted = {'flag_type': 'high_edge_count', 'description': f'entity {_ESD_U1} is huge'}
+        return respelled, drifted
+
+    @staticmethod
+    def _drift_messages(caplog) -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if 'entity_standing_decision_filter_possible_drift' in r.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_respelled_member_is_suppressed_and_a_stem_miss_logs_drift(
+        self, ledger_memory_service, caplog,
+    ):
+        await _seed_standing_decision(
+            ledger_memory_service.recon_ledger, self._PID, _ESD_U1
+        )
+        respelled, drifted = self._respelled_and_drifted_flags()
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [respelled, drifted]
+            )
+
+        assert result.kept_flags == [drifted]
+        assert result.suppressed_by_decision == {_ESD_U1: 1}
+        drift = self._drift_messages(caplog)
+        assert len(drift) == 1, drift
+        assert drift[0].startswith(
+            'reconciliation.entity_standing_decision_filter_possible_drift ',
+        )
+        assert f'family={GROUNDS_STRUCTURAL_SIZE_CONFLATION}' in drift[0]
+        assert "unmatched_flag_types=['high_edge_count']" in drift[0]
+
+    @pytest.mark.asyncio
+    async def test_no_drift_is_logged_without_an_active_decision(
+        self, ledger_memory_service, caplog,
+    ):
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, list(self._respelled_and_drifted_flags())
+            )
+
+        assert len(result.kept_flags) == 2
+        assert self._drift_messages(caplog) == []
 
     @pytest.mark.asyncio
     async def test_expired_row_does_not_suppress(self, ledger_memory_service):
