@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
-from collections.abc import Iterator
-from dataclasses import dataclass
+import sys
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 
 RULE_VERSION = 1
 
@@ -28,36 +30,192 @@ class StatementKind(StrEnum):
     SIDE = 'side'
 
 
+@dataclass(frozen=True, order=True)
+class Reference:
+    """A loaded name and the attribute chain read off it: `a.b.c` is Reference('a', ('b', 'c'))."""
+
+    root: str
+    rest: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ImportBinding:
+    """One name an import binds: `module` as written, `imported` the from-imported name (None for `import m`)."""
+
+    name: str
+    module: str
+    level: int
+    imported: str | None
+    alias: str | None
+    type_checking: bool
+    digest: str
+
+    @property
+    def bound_module(self) -> str | None:
+        """The module a plain `import` binds the name to; None for a from-import."""
+        if self.imported is not None:
+            return None
+        return self.module if self.alias else self.module.split('.')[0]
+
+
+@dataclass(frozen=True)
+class StarImport:
+    module: str
+    level: int
+    type_checking: bool
+
+
 @dataclass(frozen=True)
 class Statement:
     kind: StatementKind
     binds: tuple[str, ...]
     digest: str
+    references: tuple[Reference, ...]
+    imports: tuple[ImportBinding, ...]
+    stars: tuple[StarImport, ...]
+
+
+Binder = Statement | ImportBinding
 
 
 @dataclass(frozen=True)
 class SourceModel:
     syntax_error: str | None
     statements: tuple[Statement, ...]
+    uses: Mapping[str, frozenset[tuple[str, ...]]]
+    _binders: Mapping[str, tuple[Binder, ...]] = field(init=False, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'uses', MappingProxyType(dict(self.uses)))
+        index: dict[str, list[Binder]] = {}
+        for statement in self.statements:
+            if statement.kind is StatementKind.IMPORT:
+                for binding in statement.imports:
+                    index.setdefault(binding.name, []).append(binding)
+            else:
+                for name in statement.binds:
+                    index.setdefault(name, []).append(statement)
+        object.__setattr__(self, '_binders', MappingProxyType({name: tuple(found) for name, found in index.items()}))
+
+    def binders(self, name: str) -> tuple[Binder, ...]:
+        """In source order: the defining and side statements binding top-level *name*, and its import bindings."""
+        return self._binders.get(name, ())
 
 
 def model(source: bytes) -> SourceModel:
     """The model of one file's *source*; bytes that do not parse give an empty model naming the error."""
     try:
-        tree = ast.parse(source)
-        return SourceModel(syntax_error=None, statements=tuple(_statement(node) for node in tree.body))
+        return _modelled(ast.parse(source))
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
-        return SourceModel(syntax_error=f'{type(exc).__name__}: {exc}', statements=())
+        return SourceModel(syntax_error=f'{type(exc).__name__}: {exc}', statements=(), uses={})
+
+
+def _modelled(tree: ast.Module) -> SourceModel:
+    statements = tuple(_statement(node) for node in tree.body)
+    imported = {binding.name for statement in statements for binding in statement.imports}
+    uses: dict[str, set[tuple[str, ...]]] = {name: set() for name in imported}
+    for reference in references_in(tree, cut=False):
+        if reference.root in uses:
+            uses[reference.root].add(reference.rest)
+    return SourceModel(
+        syntax_error=None,
+        statements=statements,
+        uses={name: frozenset(rests) for name, rests in sorted(uses.items())},
+    )
 
 
 def _statement(node: ast.stmt) -> Statement:
-    return Statement(kind=_kind(node), binds=_bound_names(node), digest=digest_of(node, cut=True))
+    found = list(_imports_in(node, type_checking=False))
+    return Statement(
+        kind=_kind(node),
+        binds=_bound_names(node),
+        digest=digest_of(node, cut=True),
+        references=tuple(sorted(set(references_in(node, cut=True)))),
+        imports=tuple(item for item in found if isinstance(item, ImportBinding)),
+        stars=tuple(item for item in found if isinstance(item, StarImport)),
+    )
+
+
+def references_in(node: ast.AST, *, cut: bool) -> Iterator[Reference]:
+    """Every maximal attribute chain rooted at a loaded name under *node*; with *cut*, no function body is entered."""
+    stack: list[ast.AST] = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, ast.Attribute):
+            rest: list[str] = []
+            base: ast.expr = current
+            while isinstance(base, ast.Attribute):
+                rest.append(base.attr)
+                base = base.value
+            if isinstance(base, ast.Name):
+                yield Reference(base.id, tuple(reversed(rest)))
+            else:
+                stack.append(base)
+        elif isinstance(current, ast.Name):
+            if isinstance(current.ctx, ast.Load):
+                yield Reference(current.id, ())
+        elif cut and isinstance(current, _FUNCTION_NODES):
+            stack.extend(_signature_parts(current))
+        else:
+            stack.extend(ast.iter_child_nodes(current))
+
+
+def _signature_parts(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.AST]:
+    return [*node.decorator_list, node.args, *([node.returns] if node.returns else []), *_type_params(node)]
+
+
+def _type_params(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> list[ast.AST]:
+    return list(node.type_params) if sys.version_info >= (3, 12) else []
+
+
+def _is_type_alias(node: ast.AST) -> bool:
+    return sys.version_info >= (3, 12) and isinstance(node, ast.TypeAlias)
+
+
+def _imports_in(node: ast.AST, *, type_checking: bool) -> Iterator[ImportBinding | StarImport]:
+    """Import bindings in *node*'s own scope; those in the body of an `if TYPE_CHECKING:` are flagged."""
+    if isinstance(node, ast.Import | ast.ImportFrom):
+        yield from _import_items(node, type_checking)
+    elif isinstance(node, ast.If) and _is_type_checking_test(node.test):
+        for child in node.body:
+            yield from _imports_in(child, type_checking=True)
+        for child in node.orelse:
+            yield from _imports_in(child, type_checking=type_checking)
+    elif not isinstance(node, (*_SCOPE_NODES, ast.Lambda, ast.expr)):
+        for child in ast.iter_child_nodes(node):
+            yield from _imports_in(child, type_checking=type_checking)
+
+
+def _is_type_checking_test(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == 'TYPE_CHECKING') or (
+        isinstance(test, ast.Attribute) and test.attr == 'TYPE_CHECKING'
+    )
+
+
+def _import_items(node: ast.Import | ast.ImportFrom, type_checking: bool) -> Iterator[ImportBinding | StarImport]:
+    plain = isinstance(node, ast.Import)
+    level = 0 if plain else node.level
+    for alias in node.names:
+        module = alias.name if plain else (node.module or '')
+        if alias.name == '*':
+            yield StarImport(module=module, level=level, type_checking=type_checking)
+            continue
+        imported = None if plain else alias.name
+        yield ImportBinding(
+            name=_import_bound_name(alias, plain),
+            module=module,
+            level=level,
+            imported=imported,
+            alias=alias.asname,
+            type_checking=type_checking,
+            digest=digest_of_values(module, level, imported, alias.asname),
+        )
 
 
 def _kind(node: ast.stmt) -> StatementKind:
     if isinstance(node, ast.Import | ast.ImportFrom):
         return StatementKind.IMPORT
-    if isinstance(node, (*_SCOPE_NODES, ast.TypeAlias)):
+    if isinstance(node, _SCOPE_NODES) or _is_type_alias(node):
         return StatementKind.DEFINITION
     if isinstance(node, ast.Assign) and all(_names_only(target) for target in node.targets):
         return StatementKind.DEFINITION
@@ -96,11 +254,11 @@ def _names_bound_by(node: ast.AST) -> Iterator[str]:
         yield node.id
     elif isinstance(node, ast.Import | ast.ImportFrom):
         yield from (_import_bound_name(alias, isinstance(node, ast.Import)) for alias in node.names if alias.name != '*')
-    elif isinstance(node, ast.ExceptHandler) and node.name or isinstance(node, ast.MatchAs | ast.MatchStar) and node.name:
+    elif isinstance(node, ast.ExceptHandler | ast.MatchAs | ast.MatchStar) and node.name:
         yield node.name
     elif isinstance(node, ast.MatchMapping) and node.rest:
         yield node.rest
-    elif isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
+    elif sys.version_info >= (3, 12) and isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name):
         yield node.name.id
 
 
@@ -114,7 +272,7 @@ def _same_scope_children(node: ast.AST) -> Iterator[ast.AST]:
     """Children of *node* whose bindings land in *node*'s scope: not nested bodies, lambdas or comprehension targets."""
     if isinstance(node, (*_SCOPE_NODES, ast.Lambda)):
         return
-    if isinstance(node, ast.TypeAlias):
+    if _is_type_alias(node):
         return
     if isinstance(node, _COMPREHENSION_NODES):
         yield from (child for child in ast.walk(node) if isinstance(child, ast.NamedExpr))
