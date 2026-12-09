@@ -708,7 +708,7 @@ class TestRetagModulesFlagRetired:
     switch with it: an operator still passing it gets click's usage error, not
     a silently ignored flag."""
 
-    def test_retag_modules_is_no_longer_an_option(self, monkeypatch):
+    def test_the_retired_retag_flag_is_no_longer_an_option(self, monkeypatch):
         fake_report = MagicMock()
         fake_report.blocked = 0
         fake_report.summary.return_value = 'ok'

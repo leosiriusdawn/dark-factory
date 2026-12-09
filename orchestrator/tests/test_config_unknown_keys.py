@@ -183,7 +183,7 @@ _RETIRED_TRIAGE_KEYS = {
     'backends': {'triage': 'claude'},
 }
 
-_RETIRED_MODULE_TAGGER_KEYS = {
+_RETIRED_TAGGER_KEYS = {
     'models': {'module_tagger': 'haiku'},
     'budgets': {'module_tagger': 2.0},
     'max_turns': {'module_tagger': 30},
@@ -207,7 +207,7 @@ _RETIRED_ROLE_KNOBS = {
         },
     ),
     'module_tagger': (
-        _RETIRED_MODULE_TAGGER_KEYS,
+        _RETIRED_TAGGER_KEYS,
         {
             'models.module_tagger',
             'budgets.module_tagger',
