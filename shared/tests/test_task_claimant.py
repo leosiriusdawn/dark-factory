@@ -431,7 +431,7 @@ class TestClaimantLivenessRule:
             CLAIMANT_LIVENESS.dispatch_missed_beats = 1  # type: ignore[misc]
 
     def test_default_ttl_is_the_stranded_ttl(self):
-        assert DEFAULT_CLAIMANT_HEARTBEAT_TTL == CLAIMANT_LIVENESS.stranded_ttl
+        assert CLAIMANT_LIVENESS.stranded_ttl == DEFAULT_CLAIMANT_HEARTBEAT_TTL
 
     def test_dispatch_gate_must_tolerate_a_late_beat(self):
         with pytest.raises(ValueError, match=r'dispatch_missed_beats=1') as excinfo:
