@@ -163,7 +163,7 @@ async def test_the_workflow_no_longer_refreshes_its_own_heartbeat(tmp_path: Path
         await cleanup(None)
 
     assert 'stop_claimant_heartbeat' not in [name for name, _cleanup in cleanups]
-    cast(AsyncMock, wf.scheduler.set_task_claimant).assert_not_awaited()
+    cast(MagicMock, wf.scheduler).set_task_claimant.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

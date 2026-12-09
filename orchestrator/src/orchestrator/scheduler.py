@@ -1162,14 +1162,6 @@ class SchedulerFacade(Protocol):
         claimant_run_id: str | None = ...,
         heartbeat_at: str | None = ...,
     ) -> None: ...
-    async def set_task_claimant(
-        self,
-        task_id: str,
-        /,
-        *,
-        claimant_run_id: str | None = ...,
-        heartbeat_at: str | None = ...,
-    ) -> None: ...
     async def mark_done(
         self,
         task_id: str,
@@ -2966,7 +2958,7 @@ class Scheduler:
         *,
         claimant_run_id: str | None = _CLAIMANT_ABSENT,  # type: ignore[assignment]
         heartbeat_at: str | None = _CLAIMANT_ABSENT,  # type: ignore[assignment]
-    ) -> None:
+    ) -> bool:
         """Stamp/refresh/clear claimant_run_id/heartbeat_at without touching status.
 
         Dedicated status-untouching path (task 2188, PRD
@@ -2983,12 +2975,15 @@ class Scheduler:
         default of ``None`` could not express this distinction since
         ``None`` is itself the clear value — see ``_CLAIMANT_ABSENT``.
 
-        Best-effort: any exception (including a raised transient MCP error,
-        or a rejection embedded in the response, an ``isError`` reply
-        included) is logged and swallowed.
-        Unlike ``set_task_status``, a lost heartbeat/clear does not strand
-        the caller — a missed refresh self-corrects on the next cadence
-        tick, and a missed clear self-heals (next heartbeat, or W10's
+        Best-effort, and never raises: returns True only when the dispatch
+        returned with no rejection. Any exception (a raised transient MCP
+        error or the 15s timeout included) and any rejection embedded in the
+        response (an ``isError`` reply included) is logged and returns False.
+        A caller that must re-assert a write reads the result:
+        ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease``'s
+        stamp does. Unlike ``set_task_status``, a lost heartbeat/clear does
+        not strand the caller — a missed refresh self-corrects on the next
+        cadence tick, and a missed clear self-heals (next heartbeat, or W10's
         stranded-task sweep).
         """
         arguments: dict = {'id': task_id, 'project_root': self._project_root}
@@ -2998,16 +2993,19 @@ class Scheduler:
         try:
             response = await self.dispatch_tool('set_task_claimant', arguments, timeout=15)
             rejection = extract_rejection(response)
-            if rejection is not None:
-                logger.warning(
-                    'set_task_claimant(%s) rejected by fused-memory: %s',
-                    task_id, rejection,
-                )
         except Exception as e:
             logger.warning(
                 'set_task_claimant(%s) failed (non-fatal, best-effort): %s: %s',
                 task_id, type(e).__name__, e,
             )
+            return False
+        if rejection is not None:
+            logger.warning(
+                'set_task_claimant(%s) rejected by fused-memory: %s',
+                task_id, rejection,
+            )
+            return False
+        return True
 
     async def clear_claim_then_set_status(self, task_id: str, status: str) -> None:
         """Clear a DEAD claimant, then write ``status``.

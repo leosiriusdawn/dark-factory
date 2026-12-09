@@ -44,7 +44,7 @@ class ClaimantRows(Protocol):
         *,
         claimant_run_id: str | None = ...,
         heartbeat_at: str | None = ...,
-    ) -> None: ...
+    ) -> bool: ...
 
 
 @dataclass(frozen=True)

@@ -43,7 +43,7 @@ class FakeClaimantRows:
         *,
         claimant_run_id: str | None | _Absent = _Absent.ABSENT,
         heartbeat_at: str | None | _Absent = _Absent.ABSENT,
-    ) -> None:
+    ) -> bool:
         if self.write_hook is not None:
             await self.write_hook(task_id)
         fields: dict[str, Any] = {}
@@ -53,6 +53,7 @@ class FakeClaimantRows:
             fields['heartbeat_at'] = heartbeat_at
         self.writes.append((task_id, fields))
         self.rows.setdefault(task_id, {}).update(fields)
+        return True
 
     def writes_for(self, task_id: str) -> list[dict[str, Any]]:
         return [fields for tid, fields in self.writes if tid == task_id]
