@@ -58,6 +58,7 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
 )
 from orchestrator.overlap_footprint import Footprint, get_overlap_detector
+from orchestrator.rebase_recovery import WedgedWorktreeError
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -536,6 +537,18 @@ class SuffixConflictTracker:
         if not _any_probe_error:
             self.signature = sig
 
+    async def _rebase_conflict(self, req: MergeRequest, frozen_tip: str) -> str | None:
+        """Rebase *req* onto *frozen_tip*; the escalation reason when it did not land."""
+        try:
+            if await self._git_ops().rebase_onto_main(req.worktree, onto=frozen_tip):
+                return None
+        except WedgedWorktreeError as wedged:
+            return (
+                f'failed to rebase onto frozen tip {frozen_tip!r} and its abort left '
+                f'the worktree mid-rebase: {wedged}'
+            )
+        return f'has a real rebase conflict onto frozen tip {frozen_tip!r}'
+
     async def bounce_conflicting_suffix_items(self) -> None:
         """η=1892 graph-time bounce: divert suffix items that conflict with the frozen tip.
 
@@ -552,7 +565,8 @@ class SuffixConflictTracker:
            - True (clean) → leave the item in the lane buffer (re-queue);
              the future and ``merge_first_enqueued_at`` are untouched.
            - False (real conflict) → escalate via :meth:`_escalate`
-             (ordinal-bearing reason).
+             (ordinal-bearing reason); so does a ``WedgedWorktreeError``,
+             whose reason says the abort left the worktree mid-rebase.
 
         After processing any bounce, set ``signature = None`` so the next
         :meth:`recompute` call re-probes reality (prevents a successfully-
@@ -640,8 +654,8 @@ class SuffixConflictTracker:
                 continue
 
             # Attempt mechanical rebase onto the frozen tip.
-            clean = await self._git_ops().rebase_onto_main(req.worktree, onto=frozen_tip)
-            if clean:
+            conflict = await self._rebase_conflict(req, frozen_tip)
+            if conflict is None:
                 # Clean rebase — item stays in the lane buffer (re-queued).
                 # Future and merge_first_enqueued_at are untouched.
                 #
@@ -661,10 +675,9 @@ class SuffixConflictTracker:
                     req.task_id, branch, frozen_tip,
                 )
             else:
-                # Real conflict — remove from lane buffer and escalate.
+                # Real conflict or wedged worktree — remove from lane buffer and escalate.
                 ordinal = self._escalate(
-                    lane, req, f'has a real rebase conflict onto frozen tip {frozen_tip!r}',
-                    self.graph.conflict_evidence.get(rid),
+                    lane, req, conflict, self.graph.conflict_evidence.get(rid),
                 )
                 logger.warning(
                     '_bounce_conflicting_suffix_items: rebase conflict task_id=%s '
