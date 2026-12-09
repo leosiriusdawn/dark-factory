@@ -167,19 +167,23 @@ def _starved_waits_on(sample: DriftSample | None, allocator: HostAllocator) -> s
     )
 
 
-def _unclaimable_because(allocator: HostAllocator, sample: DriftSample) -> str | None:
-    """Why the host *sample*'s owed remote leg would run on cannot be claimed; None when it can.
+def _unclaimable_because(allocator: HostAllocator, host: str) -> str | None:
+    """Why remote *host*'s slot cannot be claimed; None when it can.
 
     A busy or parked host can: its slot is handed over when it frees.
     """
-    host = sample.remote_host
-    if sample.remote is not None:
-        return None
     if allocator.remote_runner(host) is None:
         return 'no longer a verify host'
     if allocator.is_quarantined(host):
         return 'quarantined'
     return None
+
+
+def _owed_remote_leg_unclaimable_because(allocator: HostAllocator, sample: DriftSample) -> str | None:
+    """Why *sample*'s owed remote leg cannot claim its host; None when it can or is recorded."""
+    if sample.remote is not None:
+        return None
+    return _unclaimable_because(allocator, sample.remote_host)
 
 
 def _same_sample(left: DriftSample, right: DriftSample) -> bool:
@@ -324,8 +328,7 @@ class DriftCheck:
     ) -> DriftCheckState:
         ticked = state.after_land(config.verify_drift_check_every_n_lands)
         self._store.save(ticked)
-        if ticked.starved(config.verify_drift_check_every_n_lands):
-            self._report_starvation(config, ticked)
+        self._report_if_starved(config, ticked)
         if ticked.owed and not state.owed:
             self._emit(EventType.drift_check_owed, task_id, {
                 'merge_sha': None if verdict is None else verdict.merge_sha,
@@ -334,7 +337,9 @@ class DriftCheck:
             self._probe_envs(config, task_id)
         return ticked
 
-    def _report_starvation(self, config: OrchestratorConfig, state: DriftCheckState) -> None:
+    def _report_if_starved(self, config: OrchestratorConfig, state: DriftCheckState) -> None:
+        if not state.starved(config.verify_drift_check_every_n_lands):
+            return
         logger.warning(
             'Drift check starved: owed for %d counted landings past the one that owed it '
             '(cadence %d); %s',
@@ -419,7 +424,7 @@ class DriftCheck:
 
     def _claimable_remote_leg(self, allocator: HostAllocator, sample: DriftSample) -> DriftSample:
         """*sample* with its owed remote leg moved to an eligible remote when its host cannot be claimed."""
-        because = _unclaimable_because(allocator, sample)
+        because = _owed_remote_leg_unclaimable_because(allocator, sample)
         eligible = None if because is None else allocator.unleased_remote()
         if eligible is None:
             return sample
@@ -520,10 +525,9 @@ class DriftCheck:
 
     async def _claim_remote(self, run: _SampleRun) -> HostLease:
         host = run.sample.remote_host
-        if run.allocator.remote_runner(host) is None:
-            raise _DriftLegHeld(f'remote {host} is no longer a verify host')
-        if run.allocator.is_quarantined(host):
-            raise _DriftLegHeld(f'remote {host} is quarantined')
+        because = _unclaimable_because(run.allocator, host)
+        if because is not None:
+            raise _DriftLegHeld(f'remote {host} is {because}')
         return await run.allocator.acquire_remote_when_free(host)
 
     async def _run_remote(self, run: _SampleRun, lease: HostLease, sha: str) -> VerifyResult:
