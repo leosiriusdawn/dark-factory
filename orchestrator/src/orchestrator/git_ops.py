@@ -11068,8 +11068,10 @@ class GitOps:
         rebases the branch in *worktree* onto that ref instead.  This is used
         by ``stack_train_branches`` to chain members into a linear stack.
 
-        Returns True on success.  On failure, ATTEMPTS a guarded abort and
-        returns False — which does NOT imply a clean worktree: aborts fail.
+        Returns True on success; False when the rebase failed or was refused
+        and nothing is left in progress.  Raises ``WedgedWorktreeError`` when
+        the guarded abort failed and left the rebase in progress, so the
+        caller must not verify or build on the tree.
 
         It never aborts a rebase it did not start (task 10991).  Rebase state
         already in *worktree* is classified first by
@@ -11093,8 +11095,10 @@ class GitOps:
         target = onto if onto is not None else self.config.main_branch
         rebased = await run_rebase_reporting_drops(_run, worktree, onto=target)
         if not rebased.ok:
-            await rebase_recovery.guarded_abort('rebase', worktree, _run)
+            aborted = await rebase_recovery.guarded_abort('rebase', worktree, _run)
             logger.info(f'Pre-merge rebase failed in {worktree}: {rebased.stderr}')
+            if aborted.wedged:
+                raise rebase_recovery.WedgedWorktreeError(aborted)
             return False
         return True
 
