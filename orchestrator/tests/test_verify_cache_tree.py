@@ -12,7 +12,7 @@ from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import git_env_with_ceiling
 
 from orchestrator.verify_cache import tree_objects, workspace
-from orchestrator.verify_cache.tree_objects import DirectoryEntry, EntryType
+from orchestrator.verify_cache.tree_objects import DirectoryEntry, EntryType, Gitlink
 
 pytestmark = pytest.mark.medium
 
@@ -307,6 +307,57 @@ class TestDirectoryEntries:
             'vendor': (DirectoryEntry('lib', EntryType.SUBMODULE),),
             'nope': None,
         }
+
+
+class TestGitlinks:
+    @pytest.mark.asyncio
+    async def test_a_gitlink_and_a_path_below_it_answer_the_gitlink(self, linked, linked_tree):
+        found = await tree_objects.gitlinks(linked, linked_tree, ['vendor/lib', 'vendor/lib/x/y'])
+
+        assert found == dict.fromkeys(['vendor/lib', 'vendor/lib/x/y'], Gitlink(path='vendor/lib', commit=_C1))
+
+    @pytest.mark.asyncio
+    async def test_a_path_not_at_or_below_a_gitlink_answers_none(self, linked, linked_tree):
+        paths = ['vendor', 'pkg', 'pkg/a.txt', 'pkg/a.txt/x', 'nope/x', '']
+
+        assert await tree_objects.gitlinks(linked, linked_tree, paths) == dict.fromkeys(paths)
+
+    @pytest.mark.asyncio
+    async def test_a_repointed_gitlink_answers_its_new_commit(self, linked, linked_tree):
+        repointed = _tree_with_gitlinks(linked, {'vendor/lib': _C2})
+
+        found = await tree_objects.gitlinks(linked, repointed, ['vendor/lib', 'vendor/lib/x/y'])
+
+        assert repointed != linked_tree
+        assert found == dict.fromkeys(['vendor/lib', 'vendor/lib/x/y'], Gitlink(path='vendor/lib', commit=_C2))
+
+    @pytest.mark.asyncio
+    async def test_a_file_added_beside_a_gitlink_leaves_its_answer(self, linked, linked_tree):
+        (linked / 'vendor').mkdir()
+        (linked / 'vendor' / 'notes.txt').write_text('notes\n')
+        beside = _tree_with_gitlinks(linked, {'vendor/lib': _C1})
+
+        found = await tree_objects.gitlinks(linked, beside, ['vendor/lib/x', 'vendor/notes.txt'])
+
+        assert found == {'vendor/lib/x': Gitlink(path='vendor/lib', commit=_C1), 'vendor/notes.txt': None}
+
+    @pytest.mark.asyncio
+    async def test_many_paths_sharing_ancestors_are_answered_in_one_call(self, linked):
+        tree = _tree_with_gitlinks(linked, {'vendor/lib': _C1, 'vendor/other': _C2, 'top': _C1})
+        paths = ['vendor/lib/a', 'vendor/lib/b/c', 'vendor/other', 'vendor/missing/x', 'top/x', 'pkg/sub/b.txt']
+
+        assert await tree_objects.gitlinks(linked, tree, paths) == {
+            'vendor/lib/a': Gitlink('vendor/lib', _C1),
+            'vendor/lib/b/c': Gitlink('vendor/lib', _C1),
+            'vendor/other': Gitlink('vendor/other', _C2),
+            'vendor/missing/x': None,
+            'top/x': Gitlink('top', _C1),
+            'pkg/sub/b.txt': None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_keyed_ids_alone_reads_a_gitlink_as_absent(self, linked, linked_tree):
+        assert await tree_objects.keyed_ids(linked, linked_tree, ['vendor/lib']) == {'vendor/lib': None}
 
 
 def _member(name: str, dependencies: tuple[str, ...] = (), groups: str = '') -> str:
