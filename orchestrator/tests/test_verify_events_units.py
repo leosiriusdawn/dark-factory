@@ -594,6 +594,50 @@ class TestMergeVerifyEventCarriesUnits:
         assert {unit.outcome for unit in result.units} == {UnitOutcome.RAN_GREEN}
 
 
+class TestRunKey:
+    def test_the_event_slice_carries_the_run_key(self):
+        assert verify_evidence.verify_event_fields(_result(run_key='k1'))['run_key'] == 'k1'
+        assert verify_evidence.verify_event_fields(_result())['run_key'] is None
+
+    def test_without_a_verdict_the_run_key_is_none(self):
+        assert verify_evidence.verify_event_fields(None)['run_key'] is None
+
+    def test_the_workflow_verify_row_carries_the_run_key(self):
+        data = verify_evidence.workflow_verify_event_data(
+            True, tip_sha='a' * 40, base_sha=None, branch='task/t1',
+            result=_result(run_key='k1'), site=verify_evidence.VerifySite.IMPLEMENT, runner='local',
+        )
+        assert data['run_key'] == 'k1'
+
+    def test_the_run_key_stays_off_the_remote_wire(self):
+        wire = result_to_dict(_result(run_key='k1'))
+        assert 'run_key' not in wire
+        assert result_from_dict(wire).run_key is None
+
+    def test_results_differing_only_in_run_key_compare_equal(self):
+        assert _result(run_key='k1') == _result(run_key='k2')
+
+    @pytest.mark.asyncio
+    async def test_a_broken_unscoped_gate_keeps_the_scoped_run_key(self, tmp_path):
+        config = OrchestratorConfig(
+            project_root=tmp_path, merge_verify_breadth='full', verify_cold_preprovision_command='',
+        )
+        modules = [_module('alpha')]
+
+        async def run_scoped(*_args: Any, **_kwargs: Any) -> VerifyResult:
+            return _result(run_key='k1')
+
+        runner = LocalRunner(
+            tmp_path, config, modules, None,
+            run_scoped=run_scoped, run_unscoped=_unscoped_gate(broken=True, failing=('alpha',)),
+        )
+
+        result = await runner.run_merge_verify('a' * 40, build_merge_verify_spec(config, modules, None))
+
+        assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
+        assert result.run_key == 'k1'
+
+
 class TestAggregatedUnits:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('beta_units', 'expected'), [
@@ -661,7 +705,7 @@ class TestImplementSiteWorkflowVerify:
             units=(module_leg_unit('alpha', 'test', 1),),
         )
         passing = _result(
-            plan=plan, duration_secs=12.5,
+            plan=plan, duration_secs=12.5, run_key='k-implement',
             units=(module_leg_unit('alpha', 'test', 0), module_leg_unit('alpha', 'lint', 0)),
             admission_legs=(_admission_leg(waited_secs=3.0, flock_wait_secs=1.5),),
         )
@@ -689,6 +733,7 @@ class TestImplementSiteWorkflowVerify:
             'plan_hash': verify_evidence.plan_hash(plan),
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in passing.units or ()],
+            'run_key': 'k-implement',
         }]
 
 
@@ -730,6 +775,7 @@ class TestPreMergeSiteWorkflowVerify:
             'plan_hash': verify_evidence.plan_hash(plan),
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in verdict.units or ()],
+            'run_key': None,
         }]
         wastes = [row['data'] for row in store.fetch_events_by_type(EventType.waste_detected)]
         expect_waste = not passed and not timed_out
