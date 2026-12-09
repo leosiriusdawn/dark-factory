@@ -1012,7 +1012,10 @@ _GUIDANCE_TOOL_PROSE: dict[str, str] = {
     ),
     'cite_edge': (
         '- `{call}` — copy the UUID verbatim from the `id` field of a fresh tool result'
-        ' (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Never truncate or construct edge UUIDs.\n'
+        ' (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Never truncate or construct edge UUIDs.'
+        ' The response\'s `edge` block gives the edge\'s `source`/`target` endpoints and its'
+        ' `active`/`invalid_at`: a cited edge with `active` false is retired, which is why'
+        ' get_entity omits it.\n'
     ),
     'cite_task': (
         '- `{call}` — both project_id and task_id are required. **Dedup anchor**: cross-cycle'
