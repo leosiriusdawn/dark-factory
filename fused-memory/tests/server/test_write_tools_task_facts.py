@@ -326,6 +326,7 @@ class TestRetiredReconStatusGates:
     def _assert_stored(reply: dict[str, Any], write: AsyncMock, content: str) -> None:
         assert 'error' not in reply and 'error_type' not in reply, reply
         write.assert_awaited_once()
+        assert write.await_args is not None
         assert write.await_args.kwargs['content'] == content
 
     @staticmethod

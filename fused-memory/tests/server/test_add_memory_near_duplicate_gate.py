@@ -1,7 +1,6 @@
 """Integration tests for the write-time near-duplicate guard in add_memory (task 2467).
 
-Mirrors test_add_memory_snapshot_gate.py's harness: an AsyncMock memory
-service wired through create_mcp_server, invoked via
+Harness: an AsyncMock memory service wired through create_mcp_server, invoked via
 server._tool_manager.call_tool('add_memory', {...}).
 """
 
@@ -1391,9 +1390,10 @@ class TestRuntimeSeededClusterBlocksAProbeWrite:
 
 
 _LONG_PADDING = ' The surrounding narrative restates the cycle context at length.' * 6
-_LONG_SNAPSHOT_CONTENT = (
-    'As of 2026-05-28, project reify has 2 pending / 2 in-progress / '
-    '0 blocked / 1 deferred / 1505 done / 148 cancelled tasks.' + _LONG_PADDING
+_LONG_MIXED_FRAMING_CONTENT = (
+    'BillingService.run_billing previously used BillingConfig with static '
+    'defaults; it now overlays governed own_use_rate_pence_per_kwh onto the '
+    'BillingConfig.' + _LONG_PADDING
 )
 
 
@@ -1432,18 +1432,18 @@ class TestAddMemoryGuardBlocksDiscloseTheirExcerptClip:
 
         result = await _add(
             server,
-            _LONG_SNAPSHOT_CONTENT,
+            _LONG_MIXED_FRAMING_CONTENT,
             category='temporal_facts',
             agent_id='recon-stage-task_knowledge_sync',
         )
 
-        assert result.get('error') == 'count_snapshot_write_blocked', result
-        assert result['content_excerpt'] == _LONG_SNAPSHOT_CONTENT[:200], result
+        assert result.get('error') == 'mixed_temporal_framing_write_blocked', result
+        assert result['content_excerpt'] == _LONG_MIXED_FRAMING_CONTENT[:200], result
         assert result[TRUNCATION_FACTS_KEY] == [
             {
                 'field': 'content_excerpt',
                 'cap': 200,
-                'elided': len(_LONG_SNAPSHOT_CONTENT) - 200,
+                'elided': len(_LONG_MIXED_FRAMING_CONTENT) - 200,
             },
         ], result
         mock_service.add_memory.assert_not_called()
