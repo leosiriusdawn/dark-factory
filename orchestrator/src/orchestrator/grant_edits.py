@@ -1,8 +1,8 @@
-"""Turn resolved resume scope grants whose files the branch never touched into the plan steps that make those edits (task 10298)."""
+"""Resolved scope grants whose files the branch never touched: the plan steps that make those edits, and the rule for closing one without an edit (tasks 10298, 13175)."""
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -12,6 +12,8 @@ if TYPE_CHECKING:
     from escalation.models import Escalation
 
 GRANT_STEP_ID_PREFIX = 'grant-'
+CLOSE_UNCHANGED_TOOL = 'close_grant_step_unchanged'
+_STEP_COLUMNS = ('prerequisites', 'steps')
 
 
 def _resolved(records: Iterable[Escalation]) -> list[Escalation]:
@@ -41,7 +43,10 @@ class UnmadeGrantEdit:
             'description': (
                 f'Make the edit escalation {self.escalation_id} granted this task scope for '
                 f'({", ".join(self.files)}). No other plan step asks for it, and the merge gate '
-                f'refuses a branch that leaves a plan file untouched. The resolution reads: {self.resolution}'
+                f'refuses a branch that leaves a plan file untouched. If a done plan step already confirmed '
+                f'these files need no change, close this step with {CLOSE_UNCHANGED_TOOL}(step_id, '
+                f'confirmed_by_step, reason) citing that step instead of making an edit. '
+                f'The resolution reads: {self.resolution}'
             ),
             'commit': None,
             'files': list(self.files),
@@ -74,7 +79,7 @@ def append_grant_steps(artifacts: TaskArtifacts, edits: Iterable[UnmadeGrantEdit
         steps = document.setdefault('steps', [])
         existing = {
             item.get('id')
-            for column in ('prerequisites', 'steps')
+            for column in _STEP_COLUMNS
             for item in document.get(column) or []
             if isinstance(item, dict)
         }
@@ -84,3 +89,78 @@ def append_grant_steps(artifacts: TaskArtifacts, edits: Iterable[UnmadeGrantEdit
         steps.extend(added)
         artifacts.write_plan_model(Plan.from_json(document), mutex_held=True)
         return tuple(step['id'] for step in added)
+
+
+class GrantClosureRefused(ValueError):
+    """A grant step cannot be closed without an edit; the message names the broken rule."""
+
+
+@dataclass(frozen=True)
+class GrantClosure:
+    step_id: str
+    confirmed_by_step: str
+    commit: str
+    files: tuple[str, ...]
+
+
+def _plan_item(plan: Mapping[str, Any], item_id: str) -> Mapping[str, Any] | None:
+    for column in _STEP_COLUMNS:
+        for item in plan.get(column) or []:
+            if isinstance(item, Mapping) and item.get('id') == item_id:
+                return item
+    return None
+
+
+def _is_grant_step(item: Mapping[str, Any]) -> bool:
+    return str(item.get('id') or '').startswith(GRANT_STEP_ID_PREFIX) and bool(item.get('escalation_id'))
+
+
+def grant_closure(plan: Mapping[str, Any], *, step_id: str, confirmed_by_step: str, reason: str) -> GrantClosure:
+    """Close pending grant step *step_id* at the commit of done step *confirmed_by_step*, or refuse.
+
+    The closure drops the grant step's files the plan still declares; *reason* is mandatory.
+    """
+    if not reason.strip():
+        raise GrantClosureRefused('A reason is required to close a grant step without an edit.')
+    grant = _plan_item(plan, step_id)
+    if grant is None:
+        raise GrantClosureRefused(f'No plan step has id {step_id!r}.')
+    if not _is_grant_step(grant):
+        raise GrantClosureRefused(
+            f'Step {step_id!r} is not a grant step (a {GRANT_STEP_ID_PREFIX}<escalation id> step carrying '
+            'its escalation_id); only a grant step closes without an edit.'
+        )
+    if grant.get('status') != 'pending':
+        raise GrantClosureRefused(f'Grant step {step_id!r} is {grant.get("status")!r}; only a pending one closes.')
+    confirming = _plan_item(plan, confirmed_by_step)
+    if confirming is None:
+        raise GrantClosureRefused(f'No plan step has id {confirmed_by_step!r} to confirm the grant.')
+    if _is_grant_step(confirming):
+        raise GrantClosureRefused(
+            f'Step {confirmed_by_step!r} is a grant step; a grant step cannot confirm another grant step.'
+        )
+    if confirming.get('status') != 'done':
+        raise GrantClosureRefused(
+            f'Confirming step {confirmed_by_step!r} is {confirming.get("status")!r}; it must be done.'
+        )
+    commit = confirming.get('commit')
+    if not commit:
+        raise GrantClosureRefused(f'Confirming step {confirmed_by_step!r} records no commit.')
+    declared = set(plan.get('files') or [])
+    files = tuple(path for path in dict.fromkeys(grant.get('files') or []) if path in declared)
+    return GrantClosure(step_id=step_id, confirmed_by_step=confirmed_by_step, commit=str(commit), files=files)
+
+
+def _dropped_paths(plan: Mapping[str, Any]) -> frozenset[str]:
+    drops = plan.get('dropped_files')
+    if not isinstance(drops, list):
+        return frozenset()
+    return frozenset(
+        entry['path'] for entry in drops if isinstance(entry, Mapping) and isinstance(entry.get('path'), str)
+    )
+
+
+def grants_to_fold(granted: Iterable[str], plan: Mapping[str, Any]) -> list[str]:
+    """The granted paths a fold adds to *plan*'s files: neither declared nor recorded as dropped."""
+    excluded = set(plan.get('files') or []) | _dropped_paths(plan)
+    return [path for path in dict.fromkeys(granted) if path not in excluded]
