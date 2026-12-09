@@ -7,7 +7,6 @@ this file proves only that this root's conftest arms it.
 from __future__ import annotations
 
 import pytest
-
 from shared.pytest_timeout_delivery import PLUGIN_NAME
 
 
