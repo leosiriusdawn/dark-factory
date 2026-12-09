@@ -57,7 +57,7 @@ def _statement(node: ast.stmt) -> Statement:
 def _kind(node: ast.stmt) -> StatementKind:
     if isinstance(node, ast.Import | ast.ImportFrom):
         return StatementKind.IMPORT
-    if isinstance(node, _SCOPE_NODES | ast.TypeAlias):
+    if isinstance(node, (*_SCOPE_NODES, ast.TypeAlias)):
         return StatementKind.DEFINITION
     if isinstance(node, ast.Assign) and all(_names_only(target) for target in node.targets):
         return StatementKind.DEFINITION
@@ -96,9 +96,7 @@ def _names_bound_by(node: ast.AST) -> Iterator[str]:
         yield node.id
     elif isinstance(node, ast.Import | ast.ImportFrom):
         yield from (_import_bound_name(alias, isinstance(node, ast.Import)) for alias in node.names if alias.name != '*')
-    elif isinstance(node, ast.ExceptHandler) and node.name:
-        yield node.name
-    elif isinstance(node, ast.MatchAs | ast.MatchStar) and node.name:
+    elif isinstance(node, ast.ExceptHandler) and node.name or isinstance(node, ast.MatchAs | ast.MatchStar) and node.name:
         yield node.name
     elif isinstance(node, ast.MatchMapping) and node.rest:
         yield node.rest
@@ -114,7 +112,7 @@ def _import_bound_name(alias: ast.alias, plain: bool) -> str:
 
 def _same_scope_children(node: ast.AST) -> Iterator[ast.AST]:
     """Children of *node* whose bindings land in *node*'s scope: not nested bodies, lambdas or comprehension targets."""
-    if isinstance(node, _SCOPE_NODES | ast.Lambda):
+    if isinstance(node, (*_SCOPE_NODES, ast.Lambda)):
         return
     if isinstance(node, ast.TypeAlias):
         return
