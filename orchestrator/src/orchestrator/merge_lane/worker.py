@@ -11089,7 +11089,9 @@ class SpeculativeMergeWorker:
         )
 
     def _log_park_end(self, train_id: str, pred: MergeRequest, waited_secs: float) -> None:
-        if self.is_admission_halted:
+        if not self._running:
+            logger.info('Train %s: lane stopping while parked behind %s', train_id, pred.task_id)
+        elif self.is_admission_halted:
             logger.info('Train %s: admission halted while parked behind %s', train_id, pred.task_id)
         elif pred.result.done():
             logger.info(
@@ -11594,6 +11596,9 @@ class SpeculativeMergeWorker:
                             # the train's DecidedItem base_sha and the
                             # _redrive_coalesce_members is-ancestor checks.
                             actual_main = await self._git_ops.get_main_sha()
+                        # Stopping: the outer finally's _resolve_merging_requests resolves it.
+                        if not self._running:
+                            continue
                         if self.is_admission_halted:
                             await self._stand_down_train(req, actual_main)
                             continue
