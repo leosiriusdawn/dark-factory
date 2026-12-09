@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import logging
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
 from _graph_access_fake import FakeGraphAccess
+from _maintenance_stores_over import stores_over_doubles
 from _store_mutation_preflight_contract import (
     SENTINEL,
     deny,
@@ -23,7 +25,9 @@ from _store_mutation_preflight_contract import (
 )
 
 from fused_memory.backends.graphiti_client import GraphitiBackend
+from fused_memory.maintenance._utils import MaintenanceStores
 from fused_memory.maintenance.cross_graph_move import SubgraphEdgeResult
+from fused_memory.services.memory_service import MemoryService
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'consolidate_namespace_families.py'
@@ -63,7 +67,7 @@ def _make_graph_mock(rows: list[list] | None = None) -> MagicMock:
 def _make_qdrant_mock(points: list | None = None) -> AsyncMock:
     """AsyncMock stand-in for an AsyncQdrantClient exposing scroll/upsert/
     delete_collection -- the raw transport consolidate_namespace_families
-    reaches via memory.mem0._get_async_qdrant()."""
+    writes through, opened by ``open_qdrant_client``."""
     client = AsyncMock()
     client.scroll = AsyncMock(return_value=(points if points is not None else [], None))
     client.upsert = AsyncMock(return_value=None)
@@ -1206,16 +1210,15 @@ class TestMainWiring:
     """
 
     def test_main_forwards_both_budget_knobs_from_the_parsed_args(
-        self, monkeypatch, capsys, mock_config,
+        self, monkeypatch, capsys, mock_config, make_fake_maintenance_stores,
     ):
         from fused_memory.config import schema as _schema
-        from fused_memory.services import memory_service as _ms
 
         captured: dict = {}
 
-        async def _fake_run(args, memory, **kwargs):
+        async def _fake_run(args, stores, **kwargs):
             captured['args'] = args
-            captured['memory'] = memory
+            captured['stores'] = stores
             captured['kwargs'] = dict(kwargs)
             return {
                 'dry_run': True,
@@ -1225,13 +1228,10 @@ class TestMainWiring:
                 'empty_collection_deletions': [],
             }
 
-        memory = MagicMock()
-        memory.initialize = AsyncMock(return_value=None)
-        memory.close = AsyncMock(return_value=None)
-
+        fake_stores = make_fake_maintenance_stores(mock_config, MagicMock(spec=MemoryService))
         monkeypatch.setattr(_mod, 'run', _fake_run)
         monkeypatch.setattr(_schema, 'FusedMemoryConfig', lambda: mock_config)
-        monkeypatch.setattr(_ms, 'MemoryService', MagicMock(return_value=memory))
+        monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake_stores)
         monkeypatch.setattr(
             sys, 'argv',
             ['consolidate_namespace_families.py', '--max-pages', '7', '--limit', '250'],
@@ -1243,10 +1243,9 @@ class TestMainWiring:
             'main() must forward each flag to its OWN keyword -- a transposed '
             'max_pages=args.limit makes --max-pages inert'
         )
-        assert captured['memory'] is memory
+        assert captured['stores'] is fake_stores.stores
         assert captured['args'].max_pages == 7
         assert exit_code == 0
-        memory.close.assert_awaited_once()
         capsys.readouterr()
 
 
@@ -2054,28 +2053,39 @@ def _make_run_qdrant_mock(
     client.count = AsyncMock(side_effect=_count)
     client.upsert = AsyncMock(return_value=None)
     client.delete_collection = AsyncMock(return_value=None)
-    # Carried so _make_run_memory_service can back the BACKEND's paging
+    # Carried so _make_run_wiring can back the BACKEND's paging
     # generator with the same fixture data (task 3225: the collection scroll
     # goes through mem0.scroll_collection_pages, not the raw transport).
     client._points_by_collection = points_by_collection
     return client
 
 
-def _make_run_memory_service(
-    graphiti: MagicMock,
+class RunWiring(NamedTuple):
+    """What run() is handed: the stores, and the raw-client opener with the
+    configs it was entered with; beside them, the journal double the stores
+    were built over."""
+
+    stores: MaintenanceStores
+    open_qdrant: Any
+    opened: list
+    write_journal: Any
+
+
+def _make_run_wiring(
+    graphiti: GraphitiBackend,
     qdrant_client: AsyncMock,
     *,
     budget_exhausted: set[str] | None = None,
-) -> MagicMock:
-    """MagicMock memory_service wired the way run() consumes it.
+) -> RunWiring:
+    """The stores and raw-client opener run() consumes.
 
-    ``.graphiti`` directly; ``.mem0`` is the Mem0Backend, which run() uses
-    two ways: ``scroll_collection_pages``, which ``merge_collection`` drains
-    to migrate a collection (task 3225 -- the paging lives in the backend
-    now), and ``_get_async_qdrant()`` for the raw transport the
-    upsert/delete/count paths still need.  The collection-merge PREFLIGHT is
-    no longer a drain at all: it reads the raw client's count(), so a
-    collection is drained exactly ONCE per --apply pass.
+    ``stores.graphiti`` is *graphiti*; ``stores.mem0`` is the Mem0Backend
+    double whose ``scroll_collection_pages`` ``merge_collection`` drains to
+    migrate a collection (task 3225 -- the paging lives in the backend). The
+    service double carries no backend attribute. The opener yields
+    *qdrant_client*, the raw transport of the upsert/delete/count paths. The
+    collection-merge PREFLIGHT is no drain at all: it reads the raw client's
+    count(), so a collection is drained exactly ONCE per --apply pass.
 
     *budget_exhausted* names collections whose paging generator raises
     ``ScrollPageBudgetExhausted`` after yielding everything it has, modelling
@@ -2094,12 +2104,26 @@ def _make_run_memory_service(
                 f'collection={collection!r} exhausted its page budget',
             )
 
-    memory_service = MagicMock()
-    memory_service.graphiti = graphiti
-    memory_service.mem0 = MagicMock()
-    memory_service.mem0._get_async_qdrant = AsyncMock(return_value=qdrant_client)
-    memory_service.mem0.scroll_collection_pages = _scroll_collection_pages
-    return memory_service
+    mem0 = MagicMock()
+    mem0.scroll_collection_pages = _scroll_collection_pages
+    doubles = stores_over_doubles(
+        service=MagicMock(spec=MemoryService), graphiti=graphiti, mem0=mem0,
+    )
+    opened: list = []
+
+    @asynccontextmanager
+    async def open_qdrant(config):
+        opened.append(config)
+        yield qdrant_client
+
+    return RunWiring(doubles.stores, open_qdrant, opened, doubles.write_journal)
+
+
+def _journal_rows(write_journal, operation: str) -> list[dict]:
+    return [
+        call.kwargs for call in write_journal.log_write_op.await_args_list
+        if call.kwargs['operation'] == operation
+    ]
 
 
 def _run_args(apply: bool = False, **overrides):
@@ -2162,7 +2186,7 @@ def _patch_merge_primitives(
 # ===========================================================================
 
 class TestRunDryRun:
-    """Tests for async run(args, memory_service, *, limit) in dry-run (args.apply=False)."""
+    """Tests for async run(args, stores, *, open_qdrant, limit) in dry-run (args.apply=False)."""
 
     def _scenario(self, make_run_graphiti):
         """One sibling with entity AND episode rows (know-live, unmerged);
@@ -2179,8 +2203,8 @@ class TestRunDryRun:
                 'fused_dark-factory': [_make_point('p1', payload={'user_id': 'dark-factory'})],
             },
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
-        return memory_service, wired, qdrant_client
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
+        return wiring, wired, qdrant_client
 
     @pytest.mark.asyncio
     async def test_dry_run_touches_nothing(self, make_run_graphiti, monkeypatch):
@@ -2189,9 +2213,11 @@ class TestRunDryRun:
         no GRAPH.DELETE, and read-only ro_query only (.query is NEVER called
         on any graph -- this includes the Episodic-enumeration query)."""
         mocks = _patch_merge_primitives(monkeypatch)
-        memory_service, wired, qdrant_client = self._scenario(make_run_graphiti)
+        wiring, wired, qdrant_client = self._scenario(make_run_graphiti)
 
-        await _mod.run(_run_args(apply=False), memory_service, limit=1000)
+        await _mod.run(
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         mocks['create_node'].assert_not_called()
         mocks['create_episode'].assert_not_called()
@@ -2215,9 +2241,11 @@ class TestRunDryRun:
         a non-empty JUNK_KEYS entry is UNRESOLVED even in dry-run; an
         unmerged sibling is ALSO UNRESOLVED as a junk-key candidate (its
         entities/episodes are still present, node_count > 0)."""
-        memory_service, _, _ = self._scenario(make_run_graphiti)
+        wiring, _, _ = self._scenario(make_run_graphiti)
 
-        report = await _mod.run(_run_args(apply=False), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         assert report['dry_run'] is True
 
@@ -2260,10 +2288,10 @@ class TestRunDryRun:
         qdrant_client = _make_run_qdrant_mock(
             points_by_collection={'fused_dark-factory': points},
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
         report = await _mod.run(
-            _run_args(apply=False), memory_service, limit=2, max_pages=2,
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=2, max_pages=2,
         )
 
         collection_by_source = {item['source']: item for item in report['collection_merges']}
@@ -2286,9 +2314,11 @@ class TestRunDryRun:
         qdrant_client = _make_run_qdrant_mock(
             points_by_collection={'fused_dark-factory': points},
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=False), memory_service, limit=2)
+        report = await _mod.run(
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=2,
+        )
 
         item = {i['source']: i for i in report['collection_merges']}['fused_dark-factory']
         assert item['disposition'] == 'MERGE'
@@ -2301,9 +2331,11 @@ class TestRunDryRun:
         rows = [['uuid-1', 'Node A'], ['uuid-2', 'Node B']]
         wired = make_run_graphiti(entity_rows_by_key={'know-live': rows})
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=False), memory_service, limit=2)
+        report = await _mod.run(
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=2,
+        )
 
         graph_by_sibling = {item['sibling']: item for item in report['graph_family_merges']}
         assert graph_by_sibling['know-live']['disposition'] == 'UNRESOLVED'
@@ -2321,9 +2353,11 @@ class TestRunDryRun:
             episode_rows_by_key={'know-live': episode_rows},
         )
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=False), memory_service, limit=2)
+        report = await _mod.run(
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=2,
+        )
 
         graph_by_sibling = {item['sibling']: item for item in report['graph_family_merges']}
         assert graph_by_sibling['know-live']['disposition'] == 'UNRESOLVED'
@@ -2339,9 +2373,11 @@ class TestRunDryRun:
         qdrant_client = _make_run_qdrant_mock(
             counts_by_collection={'fused_knowlive': 0, 'fused_my-project': 4},
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=False), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         empty_by_collection = {
             item['collection']: item for item in report['empty_collection_deletions']
@@ -2358,7 +2394,7 @@ class TestRunDryRun:
 # ===========================================================================
 
 class TestRunApply:
-    """Tests for async run(args, memory_service, *, limit) in apply mode
+    """Tests for async run(args, stores, *, open_qdrant, limit) in apply mode
     (args.apply=True). Reuses the fixtures declared above (shared with
     TestRunDryRun)."""
 
@@ -2378,8 +2414,8 @@ class TestRunApply:
                 'fused_dark-factory': [_make_point('p1', payload={'user_id': 'dark-factory'})],
             },
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
-        return memory_service, wired, qdrant_client
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
+        return wiring, wired, qdrant_client
 
     @pytest.mark.asyncio
     async def test_apply_drives_three_phase_primitives_with_rewrite_group_id(
@@ -2394,9 +2430,11 @@ class TestRunApply:
         summary (nodes_moved etc.) -- replacing the old single-call
         move_entity_across_graphs assertion with the three-phase primitives."""
         mocks = _patch_merge_primitives(monkeypatch)
-        memory_service, wired, _ = self._scenario(make_run_graphiti)
+        wiring, wired, _ = self._scenario(make_run_graphiti)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         mocks['create_node'].assert_awaited_once()
         call = mocks['create_node'].call_args
@@ -2433,9 +2471,11 @@ class TestRunApply:
             total_count_by_key={'know-live': 0},
         )
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         assert mocks['create_node'].await_count == 2
         mocks['create_episode'].assert_awaited_once()
@@ -2469,9 +2509,11 @@ class TestRunApply:
             total_count_by_key={'know-live': 0},
         )
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         graph_by_sibling = {item['sibling']: item for item in report['graph_family_merges']}
         assert graph_by_sibling['know-live']['disposition'] == 'UNRESOLVED'
@@ -2491,9 +2533,11 @@ class TestRunApply:
             total_count_by_key={'know-live': 0},
         )
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         graph_by_sibling = {item['sibling']: item for item in report['graph_family_merges']}
         assert graph_by_sibling['know-live']['disposition'] == 'UNRESOLVED'
@@ -2515,9 +2559,11 @@ class TestRunApply:
             total_count_by_key={'know-live': 0},
         )
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         graph_by_sibling = {item['sibling']: item for item in report['graph_family_merges']}
         assert graph_by_sibling['know-live']['disposition'] == 'UNRESOLVED'
@@ -2541,9 +2587,11 @@ class TestRunApply:
             total_count_by_key={'know-live': 1},  # residual: source deletion withheld
         )
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         mocks['delete_node'].assert_not_called()
 
@@ -2575,9 +2623,11 @@ class TestRunApply:
             total_count_by_key={'know-live': 1},
         )
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         mocks['delete_node'].assert_not_called()
 
@@ -2607,9 +2657,11 @@ class TestRunApply:
             total_count_by_key={'know-live': 1},  # residual: source deletion withheld
         )
         qdrant_client = _make_run_qdrant_mock()
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         mocks['delete_node'].assert_not_called()
         mocks['delete_episode'].assert_not_called()
@@ -2631,9 +2683,11 @@ class TestRunApply:
         source collection is deleted; the collection item carries
         points_upserted/source_deleted=True."""
         _patch_merge_primitives(monkeypatch)
-        memory_service, _, qdrant_client = self._scenario(make_run_graphiti)
+        wiring, _, qdrant_client = self._scenario(make_run_graphiti)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         upsert_calls = [
             c for c in qdrant_client.upsert.call_args_list
@@ -2658,7 +2712,7 @@ class TestRunApply:
         """run() hands the BACKEND to the scroll and the RAW CLIENT to the merge.
 
         Task 3225 split the two: enumeration goes through
-        memory_service.mem0.scroll_collection_pages (which pages), while
+        stores.mem0.scroll_collection_pages (which pages), while
         merge_collection still needs the raw AsyncQdrantClient for
         upsert/delete_collection. A multi-page collection must upsert ALL its
         points, not just the first page's.
@@ -2682,16 +2736,18 @@ class TestRunApply:
         qdrant_client = _make_run_qdrant_mock(
             points_by_collection={'fused_dark-factory': points},
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=2, max_pages=7)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=2, max_pages=7,
+        )
 
         # Every COLLECTION_MERGES entry is visited (the other three are empty
         # in this fixture); the one under test is fused_dark-factory.
         dark_factory_merges = [c for c in merge_calls if c[2] == 'fused_dark-factory']
         assert len(dark_factory_merges) == 1
         merged_backend, merged_client, _source, merge_kwargs = dark_factory_merges[0]
-        assert merged_backend is memory_service.mem0, (
+        assert merged_backend is wiring.stores.mem0, (
             'merge_collection drives its own drain, so it takes the BACKEND too'
         )
         assert merged_client is qdrant_client, (
@@ -2726,7 +2782,7 @@ class TestRunApply:
         which is collection-name-keyed), and both budget knobs reach it.
 
         The mirror-image oracle -- that the DRAIN is addressed at
-        memory_service.mem0, not the raw client, which is the task-3225 bug
+        stores.mem0, not the raw client, which is the task-3225 bug
         -- lives on merge_collection now, in
         test_apply_merges_every_page_and_keeps_using_the_raw_client_to_upsert.
         """
@@ -2739,9 +2795,11 @@ class TestRunApply:
 
         monkeypatch.setattr(_mod, 'preflight_collection_points', _spy_preflight)
         _patch_merge_primitives(monkeypatch)
-        memory_service, _, qdrant_client = self._scenario(make_run_graphiti)
+        wiring, _, qdrant_client = self._scenario(make_run_graphiti)
 
-        await _mod.run(_run_args(apply=True), memory_service, limit=250, max_pages=7)
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=250, max_pages=7,
+        )
 
         assert seen, 'the collection-merge section must preflight at least one collection'
         for client, _collection, kwargs in seen:
@@ -2772,9 +2830,11 @@ class TestRunApply:
 
         monkeypatch.setattr(_mod, 'preflight_collection_points', _spy_preflight)
         _patch_merge_primitives(monkeypatch)
-        memory_service, _, _ = self._scenario(make_run_graphiti)
+        wiring, _, _ = self._scenario(make_run_graphiti)
 
-        await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         assert seen
         for kwargs in seen:
@@ -2790,9 +2850,11 @@ class TestRunApply:
         it. The know-live sibling, whose total count is fixed at 0 (the
         post-move state), is likewise DELETE-able in the same pass."""
         _patch_merge_primitives(monkeypatch)
-        memory_service, wired, _ = self._scenario(make_run_graphiti)
+        wiring, wired, _ = self._scenario(make_run_graphiti)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         wired.graphs['test-project'].delete.assert_called_once()
         wired.graphs['my-project'].delete.assert_not_called()
@@ -2806,9 +2868,11 @@ class TestRunApply:
     async def test_apply_report_dry_run_is_false(self, make_run_graphiti, monkeypatch):
         """report['dry_run'] is False when args.apply is True."""
         _patch_merge_primitives(monkeypatch)
-        memory_service, _, _ = self._scenario(make_run_graphiti)
+        wiring, _, _ = self._scenario(make_run_graphiti)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         assert report['dry_run'] is False
 
@@ -2832,10 +2896,10 @@ class TestRunApply:
         qdrant_client = _make_run_qdrant_mock(
             points_by_collection={'fused_dark-factory': points},
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
         report = await _mod.run(
-            _run_args(apply=True), memory_service, limit=2, max_pages=2,
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=2, max_pages=2,
         )
 
         capped_deletes = [
@@ -2875,11 +2939,13 @@ class TestRunApply:
         qdrant_client = _make_run_qdrant_mock(
             points_by_collection={'fused_dark-factory': points},
         )
-        memory_service = _make_run_memory_service(
+        wiring = _make_run_wiring(
             wired.backend, qdrant_client, budget_exhausted={'fused_dark-factory'},
         )
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=2)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=2,
+        )
 
         item = {i['source']: i for i in report['collection_merges']}['fused_dark-factory']
         assert item['point_count'] == 4, 'the preflight itself read a clean count'
@@ -2927,9 +2993,11 @@ class TestRunApply:
             return await ok_delete(collection, *args, **kwargs)
 
         qdrant_client.delete_collection = AsyncMock(side_effect=_delete)
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         item = {i['source']: i for i in report['collection_merges']}['fused_dark-factory']
         assert item['points_upserted'] == 1, 'the merge itself succeeded'
@@ -2964,9 +3032,11 @@ class TestRunApply:
         qdrant_client = _make_run_qdrant_mock(
             counts_by_collection={'fused_knowlive': 0, 'fused_my-project': 4},
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         qdrant_client.delete_collection.assert_any_call('fused_knowlive')
         no_delete_calls = [
@@ -2981,6 +3051,209 @@ class TestRunApply:
         assert empty_by_collection['fused_knowlive']['disposition'] == 'DELETE'
         assert empty_by_collection['fused_my-project']['disposition'] == 'UNRESOLVED'
         assert _mod.has_unresolved(report) is True
+
+
+# ===========================================================================
+# Tests: run() opens the raw client and journals its raw writes (task 9208,
+# S26 ν / S26-5: B)
+# ===========================================================================
+
+_COLLECTION_MERGE_OPERATION = 'consolidate_namespace_families_collection_merge'
+_EMPTY_COLLECTION_DELETE_OPERATION = 'consolidate_namespace_families_empty_collection_delete'
+_JUNK_KEY_DELETE_OPERATION = 'consolidate_namespace_families_junk_key_delete'
+
+
+def _raising_for(client_method: AsyncMock, failing: str, error: Exception) -> AsyncMock:
+    """*client_method* with its first positional argument *failing* raising *error*."""
+    async def _call(name, *args, **kwargs):
+        if name == failing:
+            raise error
+        return await client_method(name, *args, **kwargs)
+
+    return AsyncMock(side_effect=_call)
+
+
+class TestRunOpensTheRawClientAndJournalsItsRawWrites:
+    """The collection merge, the empty-collection drop and the junk-key
+    GRAPH.DELETE are raw writes with no MemoryService counterpart. So an
+    applied run leaves one write_ops row for each item it hands to one of
+    them, and a failure that item's own guard catches and reports is a
+    failure row, never a success."""
+
+    def _wiring(self, make_run_graphiti, *, points=None, **wiring_kwargs) -> tuple:
+        wired = make_run_graphiti(
+            total_count_by_key={'my-project': 3, 'test-project': 0},
+        )
+        qdrant_client = _make_run_qdrant_mock(
+            points_by_collection={
+                'fused_dark-factory': points if points is not None else [
+                    _make_point('p1', payload={'user_id': 'dark-factory'}),
+                ],
+            },
+            counts_by_collection={'fused_my-project': 4},
+        )
+        return _make_run_wiring(wired.backend, qdrant_client, **wiring_kwargs), wired, qdrant_client
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_opens_the_raw_client_once_for_its_counts_and_journals_nothing(
+        self, make_run_graphiti, monkeypatch,
+    ):
+        """Positive control: the applied tests below."""
+        _patch_merge_primitives(monkeypatch)
+        wiring, wired, qdrant_client = self._wiring(make_run_graphiti)
+
+        await _mod.run(
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
+
+        assert wiring.opened == [wiring.stores.config]
+        qdrant_client.count.assert_awaited()
+        assert any(graph.ro_query.await_count for graph in wired.graphs.values()), (
+            "the graph reads go through the stores' graph backend"
+        )
+        wiring.write_journal.log_write_op.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_each_merged_collection_journals_one_success_row(
+        self, make_run_graphiti, monkeypatch,
+    ):
+        _patch_merge_primitives(monkeypatch)
+        wiring, _, _ = self._wiring(make_run_graphiti)
+
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
+
+        assert wiring.opened == [wiring.stores.config], 'one raw client per run'
+        rows = _journal_rows(wiring.write_journal, _COLLECTION_MERGE_OPERATION)
+        assert [row['params'] for row in rows] == [
+            {'source': source, 'target': target}
+            for source, target in _mod.COLLECTION_MERGES.items()
+        ]
+        assert all(
+            row['success'] and row['source'] == 'maintenance' for row in rows
+        )
+        (dark_factory,) = [row for row in rows if row['params']['source'] == 'fused_dark-factory']
+        assert dark_factory['project_id'] == 'dark_factory'
+        assert dark_factory['result_summary'] == {
+            'points_upserted': 1, 'source_deleted': True,
+            'enumeration_incomplete': False, 'delete_failed': False,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_drain_that_dies_journals_a_failure_naming_enumeration_incomplete(
+        self, make_run_graphiti, monkeypatch,
+    ):
+        _patch_merge_primitives(monkeypatch)
+        wiring, _, _ = self._wiring(make_run_graphiti, budget_exhausted={'fused_dark-factory'})
+
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
+
+        (row,) = [
+            row for row in _journal_rows(wiring.write_journal, _COLLECTION_MERGE_OPERATION)
+            if row['params']['source'] == 'fused_dark-factory'
+        ]
+        assert (row['success'], row['error']) == (False, 'enumeration_incomplete')
+
+    @pytest.mark.asyncio
+    async def test_a_failed_source_delete_journals_a_failure_naming_delete_failed(
+        self, make_run_graphiti, monkeypatch,
+    ):
+        _patch_merge_primitives(monkeypatch)
+        wiring, _, qdrant_client = self._wiring(make_run_graphiti)
+        qdrant_client.delete_collection = _raising_for(
+            qdrant_client.delete_collection, 'fused_dark-factory', RuntimeError('connection reset'),
+        )
+
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
+
+        (row,) = [
+            row for row in _journal_rows(wiring.write_journal, _COLLECTION_MERGE_OPERATION)
+            if row['params']['source'] == 'fused_dark-factory'
+        ]
+        assert (row['success'], row['error']) == (False, 'delete_failed')
+
+    @pytest.mark.asyncio
+    async def test_a_collection_over_the_page_budget_is_neither_merged_nor_journaled(
+        self, make_run_graphiti, monkeypatch,
+    ):
+        _patch_merge_primitives(monkeypatch)
+        wiring, _, qdrant_client = self._wiring(
+            make_run_graphiti, points=[_make_point(f'p{i}') for i in range(5)],
+        )
+
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant,
+            limit=2, max_pages=2,
+        )
+
+        sources = [
+            row['params']['source']
+            for row in _journal_rows(wiring.write_journal, _COLLECTION_MERGE_OPERATION)
+        ]
+        assert 'fused_dark-factory' not in sources
+        assert sources, 'positive control: the uncapped collections are still journaled'
+
+    @pytest.mark.asyncio
+    async def test_each_empty_collection_drop_journals_one_row(
+        self, make_run_graphiti, monkeypatch,
+    ):
+        """A count-0 drop succeeds; a raising drop and a non-empty collection
+        both stay UNRESOLVED, journaled as failures."""
+        _patch_merge_primitives(monkeypatch)
+        wiring, _, qdrant_client = self._wiring(make_run_graphiti)
+        qdrant_client.delete_collection = _raising_for(
+            qdrant_client.delete_collection, 'fused_knowlive', RuntimeError('connection reset'),
+        )
+
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
+
+        rows = {
+            row['params']['collection']: row
+            for row in _journal_rows(wiring.write_journal, _EMPTY_COLLECTION_DELETE_OPERATION)
+        }
+        assert list(rows) == list(_mod.EMPTY_COLLECTION_CLEANUP)
+        assert (rows['fused_knowlive']['success'], rows['fused_knowlive']['error']) == (
+            False, 'UNRESOLVED',
+        )
+        assert rows['fused_my-project']['params'] == {
+            'collection': 'fused_my-project', 'point_count': 4,
+        }
+        assert rows['fused_my-project']['success'] is False
+        assert rows['fused_know-live']['success'] is True
+        assert rows['fused_know-live']['result_summary'] == {'disposition': 'DELETE'}
+        assert {row['project_id'] for row in rows.values()} == {None}
+
+    @pytest.mark.asyncio
+    async def test_each_junk_key_delete_journals_one_row(
+        self, make_run_graphiti, monkeypatch,
+    ):
+        """A count-0 GRAPH.DELETE succeeds; a raising one and a non-empty key
+        both stay UNRESOLVED, journaled as failures."""
+        _patch_merge_primitives(monkeypatch)
+        wiring, wired, _ = self._wiring(make_run_graphiti)
+        wired.graphs['default'].delete = AsyncMock(side_effect=RuntimeError('graph busy'))
+
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
+
+        rows = {
+            row['params']['key']: row
+            for row in _journal_rows(wiring.write_journal, _JUNK_KEY_DELETE_OPERATION)
+        }
+        assert list(rows) == [*_mod.JUNK_KEYS, *_mod.GRAPH_FAMILY_ALIASES]
+        assert rows['test-project']['params'] == {'key': 'test-project', 'node_count': 0}
+        assert rows['test-project']['success'] is True
+        assert (rows['default']['success'], rows['default']['error']) == (False, 'UNRESOLVED')
+        assert rows['my-project']['success'] is False
+        assert {row['project_id'] for row in rows.values()} == {None}
 
 
 # ===========================================================================
@@ -3024,8 +3297,8 @@ class TestRunApplyStoreMutationPreflight:
                 ],
             },
         )
-        memory_service = _make_run_memory_service(wired.backend, qdrant_client)
-        return memory_service, wired, qdrant_client
+        wiring = _make_run_wiring(wired.backend, qdrant_client)
+        return wiring, wired, qdrant_client
 
     @pytest.mark.asyncio
     async def test_apply_performs_zero_mutations_when_the_store_is_unwritable(
@@ -3041,12 +3314,14 @@ class TestRunApplyStoreMutationPreflight:
         """
         deny(_mod, monkeypatch)
         mocks = _patch_merge_primitives(monkeypatch)
-        memory_service, wired, qdrant_client = self._scenario(make_run_graphiti)
+        wiring, wired, qdrant_client = self._scenario(make_run_graphiti)
 
         with pytest.raises(
             StoreMutationUnavailable, match=SENTINEL
         ):
-            await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+            await _mod.run(
+                _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+            )
 
         # Phase A/C -- the graph-family three-phase move.
         mocks['create_node'].assert_not_awaited()
@@ -3070,10 +3345,12 @@ class TestRunApplyStoreMutationPreflight:
         """
         deny(_mod, monkeypatch)
         _patch_merge_primitives(monkeypatch)
-        memory_service, wired, _ = self._scenario(make_run_graphiti)
+        wiring, wired, _ = self._scenario(make_run_graphiti)
 
         with pytest.raises(StoreMutationUnavailable):
-            await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+            await _mod.run(
+                _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+            )
 
         assert wired.graphs, 'expected the scenario to wire at least one graph'
         for graph in wired.graphs.values():
@@ -3088,12 +3365,14 @@ class TestRunApplyStoreMutationPreflight:
         either."""
         deny(_mod, monkeypatch)
         _patch_merge_primitives(monkeypatch)
-        memory_service, _, _ = self._scenario(make_run_graphiti)
+        wiring, _, _ = self._scenario(make_run_graphiti)
 
         with pytest.raises(StoreMutationUnavailable):
-            await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+            await _mod.run(
+                _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+            )
 
-        memory_service.mem0._get_async_qdrant.assert_not_awaited()
+        assert wiring.opened == [], 'a refused run never opens the raw client'
 
     @pytest.mark.asyncio
     async def test_a_dry_run_is_never_gated_on_write_capability(
@@ -3104,9 +3383,11 @@ class TestRunApplyStoreMutationPreflight:
         the deny still installed."""
         deny(_mod, monkeypatch)
         mocks = _patch_merge_primitives(monkeypatch)
-        memory_service, _, qdrant_client = self._scenario(make_run_graphiti)
+        wiring, _, qdrant_client = self._scenario(make_run_graphiti)
 
-        report = await _mod.run(_run_args(apply=False), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=False), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         assert report['dry_run'] is True
         assert report['graph_family_merges']
@@ -3121,9 +3402,11 @@ class TestRunApplyStoreMutationPreflight:
         """Happy path: a writable environment consolidates exactly as before,
         driving all four phases."""
         mocks = _patch_merge_primitives(monkeypatch)
-        memory_service, _, qdrant_client = self._scenario(make_run_graphiti)
+        wiring, _, qdrant_client = self._scenario(make_run_graphiti)
 
-        report = await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        report = await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         assert report['dry_run'] is False
         mocks['create_node'].assert_awaited_once()
@@ -3141,9 +3424,11 @@ class TestRunApplyStoreMutationPreflight:
             _mod, 'assert_store_mutation_allowed', lambda **kw: calls.append(kw)
         )
         _patch_merge_primitives(monkeypatch)
-        memory_service, _, qdrant_client = self._scenario(make_run_graphiti)
+        wiring, _, qdrant_client = self._scenario(make_run_graphiti)
 
-        await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+        await _mod.run(
+            _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+        )
 
         # Non-vacuity: the fixture really did reach more than one phase.
         qdrant_client.upsert.assert_awaited()
@@ -3162,13 +3447,15 @@ class TestRunApplyStoreMutationPreflight:
         """
         deny(_mod, monkeypatch)
         _patch_merge_primitives(monkeypatch)
-        memory_service, _, _ = self._scenario(make_run_graphiti)
+        wiring, _, _ = self._scenario(make_run_graphiti)
 
         with (
             caplog.at_level(logging.ERROR),
             pytest.raises(StoreMutationUnavailable),
         ):
-            await _mod.run(_run_args(apply=True), memory_service, limit=1000)
+            await _mod.run(
+                _run_args(apply=True), wiring.stores, open_qdrant=wiring.open_qdrant, limit=1000,
+            )
 
         (record,) = fail_closed_records(caplog, 'consolidate_namespace_families')
         assert SENTINEL in record.getMessage(), (

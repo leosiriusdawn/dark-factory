@@ -150,7 +150,7 @@ def _is_conftest(path: str) -> bool:
     return classify_file(path, None) is FileKind.CONFTEST
 
 
-def _is_collectable_test_file(path: str) -> bool:
+def is_collectable_test_file(path: str) -> bool:
     """Return True for files pytest will actually collect when passed as a target.
 
     NARROW predicate: ``COLLECTABLE_TEST`` only. A data module under ``tests/``
@@ -165,7 +165,7 @@ def _is_test_file(path: str) -> bool:
     """Return True for test-tree members: collectable tests plus test data.
 
     BROAD predicate: ``COLLECTABLE_TEST ∪ TEST_DATA``, excluding conftest.
-    Distinct from ``_is_collectable_test_file`` (narrow, collectable only).
+    Distinct from ``is_collectable_test_file`` (narrow, collectable only).
 
     ``.py``-only contract: TEST_DATA (like every ``FileKind`` besides
     CONFTEST/COLLECTABLE_TEST) is only ever assigned to a ``.py`` path —
@@ -374,6 +374,10 @@ class VerifyPlan:
     def restricted_to(self, modules: frozenset[str]) -> VerifyPlan:
         """This plan with only the runs of *modules*, each unchanged."""
         return replace(self, runs=tuple(run for run in self.runs if run.module_prefix in modules))
+
+    def restricted_to_units(self, units: frozenset[str]) -> VerifyPlan:
+        """This plan with only the runs of the module legs *units* names, each unchanged."""
+        return replace(self, runs=tuple(run for run in self.runs if _run_unit(run) in units))
 
 
 def _log_dropped_chain_clauses(raw: str, keyword: str, retained: str) -> None:
@@ -1049,7 +1053,7 @@ def whole_tree_guard_family(
         return ()
     return tuple(sorted(
         path for path in list_pkg_tests(prefix)
-        if is_whole_tree_guard_module(worktree_reader(path)) and _is_collectable_test_file(path)
+        if is_whole_tree_guard_module(worktree_reader(path)) and is_collectable_test_file(path)
     ))
 
 
@@ -2232,6 +2236,11 @@ def planned_run_leg(run: PlannedRun) -> Leg | None:
     return _leg_of_reason(run.reason)
 
 
+def _run_unit(run: PlannedRun) -> str | None:
+    leg = planned_run_leg(run)
+    return None if leg is None else module_leg_name(run.module_prefix, leg)
+
+
 def _is_sentinel_prefix(module_prefix: str) -> bool:
     return module_prefix in (FALLBACK_PREFIX, '')
 
@@ -2415,7 +2424,7 @@ def reverse_dependent_test_targets(
         import_names = [_package_import_name(pkg) for pkg in dependent_triggers[dependent]]
         coupled = sorted(
             f for f in list_pkg_tests(dependent)
-            if _is_collectable_test_file(f) and _imports_any(read_content(f), import_names)
+            if is_collectable_test_file(f) and _imports_any(read_content(f), import_names)
         )
         if coupled:
             result.append((dependent, coupled))

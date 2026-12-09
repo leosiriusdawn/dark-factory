@@ -66,6 +66,7 @@ import contextlib
 import os
 from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _merge_deep_scene import (
@@ -130,13 +131,16 @@ from _orch_helpers import (
     DEEP_LANDING_SCENE_TEST_TIMEOUT,
     count_git_spawns,
     spawn_budget_violation,
+    wait_responsive,
 )
+from _verify_result_doubles import real_verify_result
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps, _run
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane import worker as merge_queue
+from orchestrator.merge_lane.drift_state import DriftCheckState, DriftStateStore
 from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.landed_outbox import LandedOutbox
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
@@ -235,6 +239,7 @@ def _make_worker(
     verifier: FakeVerifier | None = None,
     event_store: EventStore | None = None,
     queue: asyncio.Queue | None = None,
+    remote_runners: list | None = None,
 ) -> SpeculativeMergeWorker:
     """Build a bare MergeLane for unit tests (no harness wiring).
 
@@ -242,13 +247,15 @@ def _make_worker(
     a real verify even if it forgets to script one.  *queue* and *event_store*
     are the test's own: holding them is what lets a scene enqueue through the
     real ``enqueue_merge_request`` chokepoint and read the events the lane
-    published, without reaching into the worker for either.
+    published, without reaching into the worker for either.  *remote_runners*
+    are the lane's remote verify hosts, none by default.
     """
     return MergeLane(
         git_ops,
         asyncio.Queue() if queue is None else queue,
         event_store=event_store,
         verifier=FakeVerifier() if verifier is None else verifier,
+        remote_runners=remote_runners,
     )
 
 
@@ -3544,12 +3551,18 @@ async def _make_delta_scene(
     repo: Path, tmp_path: Path, monkeypatch, *,
     chain_cap: int, script: list[bool], db_name: str,
     heads: tuple[str, ...] = ('101',),
+    remote_runners: list | None = None,
+    config_updates: dict | None = None,
 ) -> _DeltaScene:
-    """Build a finalize-capable scene whose verify returns *script* in order."""
+    """Build a finalize-capable scene whose verify returns *script* in order.
+
+    *remote_runners* are the lane's remote verify hosts, and *config_updates*
+    any further config fields the scene needs.
+    """
     from orchestrator.event_store import EventStore
 
     git_ops = _make_git_ops(repo, size=2)
-    config = _make_config(repo, chain_cap=chain_cap)
+    config = _make_config(repo, chain_cap=chain_cap).model_copy(update=config_updates or {})
     for tid in (*heads, *_DELTA_E2E_FOLLOWERS):
         await _create_branch_editing(repo, f'task/{tid}', f'f{tid}.txt', f'edit-{tid}\n')
     db_path = tmp_path / db_name
@@ -3558,6 +3571,7 @@ async def _make_delta_scene(
     worker = _make_worker(
         git_ops, event_store=store, queue=queue,
         verifier=FakeVerifier(sequence=[_tip_verdict(green) for green in script]),
+        remote_runners=remote_runners,
     )
     scene = _DeltaScene(git_ops, config, worker, repo, store, db_path, queue)
     await scene.enqueue((*heads, *_DELTA_E2E_FOLLOWERS))
@@ -3875,3 +3889,131 @@ class TestDeepLandingEndToEnd:
             scene.worker, await _rev_parse(git_repo, 'main'),
             list(scene.reqs.values()),
         )
+
+
+# ── task 11001: a due drift check samples the commit a laptop verified, once it is on main ──
+
+_LEVER_C_ON = {
+    'verify_runners': [
+        VerifyRunnerConfig(
+            name='laptop', ssh_host='laptop.local', git_remote='origin', df_checkout_path='/df',
+        ),
+    ],
+    'verify_drift_check_every_n_lands': 1,
+    'verify_env_probes': [],
+}
+
+
+def _passing_laptop(*, entered: asyncio.Event | None = None, release: asyncio.Event | None = None) -> MagicMock:
+    """A 'laptop' verify host whose merge verify passes, once *release* is set when given."""
+    async def _verify(*_args: object, **_kwargs: object):
+        if entered is not None:
+            entered.set()
+        if release is not None:
+            await release.wait()
+        return real_verify_result(True)
+
+    runner = MagicMock()
+    runner.name = 'laptop'
+    runner.is_local = False
+    runner.run_merge_verify = AsyncMock(side_effect=_verify)
+    runner.cancel_verify = AsyncMock(return_value=0)
+    runner.probe_clean = AsyncMock(return_value=True)
+    return runner
+
+
+def _drift_rows(scene: _DeltaScene, event_type: str) -> list[dict]:
+    return [row.data for row in _event_rows(scene.db_path, event_type)]
+
+
+def _drift_state(scene: _DeltaScene) -> DriftCheckState:
+    """The drift check the lane persisted under its project root."""
+    return DriftStateStore(scene.repo / 'data' / 'orchestrator' / 'drift_check_state.json').load()
+
+
+async def _laptop_drift_scene(
+    git_repo: Path, tmp_path: Path, monkeypatch, *, db_name: str, laptop: MagicMock,
+) -> _DeltaScene:
+    """A chain-capable scene with Lever C on whose local slot the test holds, so
+    the tip verifies on the laptop and a drift local leg waits for local."""
+    scene = await _make_delta_scene(
+        git_repo, tmp_path, monkeypatch, chain_cap=4, script=[], db_name=db_name,
+        remote_runners=[laptop], config_updates=_LEVER_C_ON,
+    )
+    held = scene.worker.ensure_host_allocator(scene.config).acquire_local(lambda: None)
+    assert held is not None, 'precondition: the test holds the local slot'
+    return scene
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
+@pytest.mark.usefixtures('_within_spawn_budget')
+class TestADueDriftCheckSamplesTheLandedChainTip:
+    """The head rests on its chain tip's verdict, which is not on main until the tip link lands."""
+
+    async def test_the_tip_link_landing_samples_the_tip_the_laptop_verified(
+        self, git_repo: Path, tmp_path: Path, monkeypatch,
+    ) -> None:
+        scene = await _laptop_drift_scene(
+            git_repo, tmp_path, monkeypatch, db_name='drift-tip.db', laptop=_passing_laptop(),
+        )
+        try:
+            rec = await scene.round_(tag='drift', head_tid='101')
+        finally:
+            await scene.worker.stop()
+
+        chain = rec['chain']
+        assert rec['lease_name'] == 'laptop'
+        assert chain is not None and [tid for tid, _ in chain.links] == ['102', '103', '104']
+        for tid in ('101', '102', '103', '104'):
+            assert scene.reqs[tid].result.result().status == 'done', f'task {tid} must land'
+        assert len(_drift_rows(scene, 'drift_check_owed')) == 1
+        (sampled,) = _drift_rows(scene, 'drift_check_sampled')
+        assert sampled['merge_sha'] == chain.tip != rec['head_mc']
+        assert sampled['first_leg_host'] == 'laptop'
+        assert sampled['legs_to_run'] == ['local']
+        assert _drift_state(scene).owed, 'the stopped lane leaves the local leg owed'
+
+    async def test_a_walk_that_stops_short_of_the_tip_samples_nothing_and_stays_owed(
+        self, git_repo: Path, tmp_path: Path, monkeypatch,
+    ) -> None:
+        entered, release = asyncio.Event(), asyncio.Event()
+        scene = await _laptop_drift_scene(
+            git_repo, tmp_path, monkeypatch, db_name='drift-short.db',
+            laptop=_passing_laptop(entered=entered, release=release),
+        )
+        round_task = asyncio.ensure_future(scene.round_(tag='drift', head_tid='101'))
+        await wait_responsive(
+            entered.wait(), timeout=DEEP_LANDING_ADOPT_WAIT_SECS, label='the tip verify on the laptop',
+        )
+        assert scene.worker.cancel_request(scene.reqs['104'].request_id).cancelled
+        release.set()
+        rec = await wait_responsive(
+            round_task, timeout=DEEP_LANDING_ADOPT_WAIT_SECS, label='the round to land the walk',
+        )
+
+        assert [tid for tid, _ in rec['chain'].links] == ['102', '103', '104']
+        for tid in ('101', '102', '103'):
+            assert scene.reqs[tid].result.result().status == 'done', f'task {tid} must land'
+        assert scene.reqs['104'].result.cancelled()
+        assert len(_drift_rows(scene, 'drift_check_owed')) == 1
+        assert _drift_rows(scene, 'drift_check_sampled') == []
+        assert _drift_state(scene) == DriftCheckState(land_count=1, owed=True)
+
+    async def test_a_head_landing_on_its_own_local_verify_owes_but_samples_nothing(
+        self, git_repo: Path, tmp_path: Path, monkeypatch,
+    ) -> None:
+        laptop = _passing_laptop()
+        scene = await _make_delta_scene(
+            git_repo, tmp_path, monkeypatch, chain_cap=0, script=[True], db_name='drift-local.db',
+            remote_runners=[laptop], config_updates=_LEVER_C_ON,
+        )
+
+        rec = await scene.round_(tag='drift', head_tid='101')
+
+        assert rec['lease_name'] == 'local'
+        assert scene.reqs['101'].result.result().status == 'done'
+        assert [row['merge_sha'] for row in _drift_rows(scene, 'drift_check_owed')] == [rec['head_mc']]
+        assert _drift_rows(scene, 'drift_check_sampled') == []
+        assert _drift_state(scene) == DriftCheckState(land_count=1, owed=True)
+        laptop.run_merge_verify.assert_not_awaited()

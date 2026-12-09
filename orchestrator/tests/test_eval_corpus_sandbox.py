@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from _terminal_report_doubles import ended
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.config import (
@@ -72,14 +72,14 @@ def test_shadow_config_inherits_the_base_sandbox_with_no_override_of_its_own(
 
 
 def _landlock_available(monkeypatch: pytest.MonkeyPatch, available: bool) -> None:
-    monkeypatch.setattr('orchestrator.agents.landlock.is_landlock_available', lambda: available)
+    monkeypatch.setattr('shared.sandbox.landlock.is_landlock_available', lambda: available)
 
 
 def test_bind_sets_the_process_backend_to_the_configured_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sandbox_dispatch.set_backend('auto')
-    monkeypatch.setattr('orchestrator.agents.sandbox.is_bwrap_available', lambda: True)
+    monkeypatch.setattr('shared.sandbox.bwrap.is_bwrap_available', lambda: True)
     config = OrchestratorConfig(
         project_root=tmp_path, sandbox=SandboxConfig(enabled=True, backend='bwrap'),
     )
@@ -161,7 +161,7 @@ async def _run_landlock_cell(
 
     async def run_workflow():
         backends_at_run.append(sandbox_dispatch.get_backend())
-        return SimpleNamespace(outcome=WorkflowOutcome.DONE)
+        return ended(WorkflowOutcome.DONE)
 
     workflow = MagicMock()
     workflow.run = run_workflow

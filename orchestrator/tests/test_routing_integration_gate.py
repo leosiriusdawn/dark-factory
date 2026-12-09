@@ -1608,7 +1608,7 @@ class TestOutOfBandParity:
         rec = _RecordingEventStore()
         task = {
             'id': '42', 'title': 't', 'description': 'd',
-            'metadata': {'model_overrides': {'steward': 'haiku', 'triage': 'haiku'}},
+            'metadata': {'model_overrides': {'steward': 'haiku'}},
         }
         # make_steward's config stamps models.steward = 'opus' (conftest.py)
         # -- distinct from 'haiku', so the layers genuinely disagree, same
@@ -1719,20 +1719,22 @@ class TestOutOfBandParity:
 
 class _CostedInvokeStub:
     """Bare ``invoke_agent`` double (mirrors ``_MinimalRouteRecorder``) that
-    returns a caller-fixed ``cost_usd``/``turns`` ``AgentResult`` instead of
-    the zero-valued defaults -- this scenario's $/done and turn-cap-
-    saturation assertions need real, non-accidental numbers to distinguish
-    "computed correctly" from "happens to be zero"."""
+    returns a caller-fixed ``cost_usd``/``turns``/``agentic_turns``
+    ``AgentResult`` instead of the zero-valued defaults -- this scenario's
+    $/done and turn-cap-saturation assertions need real, non-accidental
+    numbers to distinguish "computed correctly" from "happens to be zero"."""
 
-    def __init__(self, *, cost_usd: float, turns: int) -> None:
+    def __init__(self, *, cost_usd: float, turns: int, agentic_turns: int) -> None:
         self._cost_usd = cost_usd
         self._turns = turns
+        self._agentic_turns = agentic_turns
         self.calls: list[dict[str, object]] = []
 
     async def invoke_agent(self, **kwargs) -> AgentResult:
         self.calls.append(kwargs)
         return AgentResult(
             success=True, output='OK', cost_usd=self._cost_usd, turns=self._turns,
+            agentic_turns=self._agentic_turns,
         )
 
 
@@ -1797,8 +1799,12 @@ class TestRollupRendersRigProducedRows:
             assert impl_max_turns > 1, 'test needs headroom for an unsaturated call'
 
             # -- Dispatch #1 (task 42): stock config-layer model. One call
-            # below the turn cap (unsaturated).
-            stub1 = _CostedInvokeStub(cost_usd=2.50, turns=impl_max_turns - 1)
+            # below the turn cap (unsaturated). Its CLI num_turns (`turns`)
+            # is ABOVE the cap, as parallel tool calls make it, so the 50%
+            # saturation below proves agentic_turns is the field compared.
+            stub1 = _CostedInvokeStub(
+                cost_usd=2.50, turns=impl_max_turns + 7, agentic_turns=impl_max_turns - 1,
+            )
             workflow1, _s1 = _build_workflow(stock_config, git_ops, task_assignment, stub1)  # type: ignore[arg-type]
             workflow1.event_store = event_store
             workflow1.cost_store = cost_store
@@ -1824,7 +1830,9 @@ class TestRollupRendersRigProducedRows:
                 'dependencies': [],
             }
             assignment_2 = TaskAssignment(task_id='43', task=task_2, modules=['lib'])
-            stub2 = _CostedInvokeStub(cost_usd=1.25, turns=impl_max_turns)
+            stub2 = _CostedInvokeStub(
+                cost_usd=1.25, turns=impl_max_turns + 14, agentic_turns=impl_max_turns,
+            )
             workflow2, _s2 = _build_workflow(stock_config, git_ops, assignment_2, stub2)  # type: ignore[arg-type]
             workflow2.event_store = event_store
             workflow2.cost_store = cost_store
@@ -1842,7 +1850,7 @@ class TestRollupRendersRigProducedRows:
             # with no measurable cap reports None, not a misleading 0%/100%.
             event_store.emit(
                 EventType.invocation_end, task_id='42', role='judge',
-                data={'turns': 3, 'success': True},
+                data={'turns': 3, 'agentic_turns': 3, 'success': True},
             )
 
             # task_results: HARNESS-owned rows (see class docstring) --

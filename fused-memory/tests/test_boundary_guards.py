@@ -561,9 +561,7 @@ class TestMainInstallsTheUuidMember:
     ):
         """run_server's resolver is built per use, so a hot-reloaded collection prefix applies next call."""
         mem0 = FakeMem0({FULL: {'data': 'the dead repair', 'user_id': 'reify'}})
-        service = build_memory_service(mock_config)
-        monkeypatch.setattr(service, 'mem0', mem0)
-        monkeypatch.setattr(service, 'graphiti', FakeGraphiti())
+        service = build_memory_service(mock_config, graphiti=FakeGraphiti(), mem0=mem0)
         monkeypatch.setattr(service, 'find_mem0_deletion_tombstones', RecordingTombstones())
         resolve = per_use_prefix_resolver(service)
         loaded_prefix = mock_config.mem0.collection_prefix

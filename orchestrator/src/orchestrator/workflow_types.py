@@ -27,7 +27,7 @@ import enum
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from shared.asyncio_tasks import cancel_bounded
 from shared.quality_series.rows import CharterClass
@@ -51,6 +51,7 @@ __all__ = [
     "IllegalTransition",
     "PublishedStewardOutcome",
     "RequeueKind",
+    "ShadowPhaseSink",
     "StewardBudgetExhausted",
     "classify_failure",
     "StewardInterrupted",
@@ -58,6 +59,7 @@ __all__ = [
     "StewardReescalatedL1",
     "StewardResolved",
     "StewardTerminalDecision",
+    "StewardWait",
     "TerminalReport",
     "WorkflowCancelled",
     "WorkflowOutcome",
@@ -164,8 +166,15 @@ class TerminalReport:
     # transient_api_error_status``.
     # PRODUCERS — the phases that SET this on a REQUEUED report — are γ
     # (execute), ι (debugfix), η (review) and θ (planning and simple_task,
-    # task 3322). Every other construction site leaves it ``None``.
+    # task 3322). One BLOCKED report carries it too: an exhausted EXECUTE
+    # states its last failed implementer's status (task 5388), which no 4xx
+    # can turn into a requeue route. Every other construction site leaves it
+    # ``None``.
     api_error_status: int | None = None
+    # True only on the block that spent the cap-wait sanity bound
+    # (``AllAccountsCappedException``): the run waited out the account pool,
+    # so the block says nothing about the work (task 5388).
+    cap_patience_spent: bool = False
     # Task 6771: the structured cause of a REQUEUED exit, threaded
     # ``TerminalReport -> TaskReport -> Scheduler.record_requeue ->
     # RequeueRecord`` and onto the retry_cap_exhausted escalation's
@@ -1044,6 +1053,16 @@ StewardOutcome = (
 )
 
 
+class StewardWait(enum.Enum):
+    """The contract of one ``TaskWorkflow._await_steward_completion`` call."""
+
+    ADJUDICATION = 'adjudication'
+    """``_mark_blocked`` waiting for the steward to adjudicate the record it just filed."""
+
+    DRAIN_GRACE = 'drain_grace'
+    """The post-merge success tail giving queued steward work a chance to finish."""
+
+
 @dataclass(frozen=True)
 class PublishedStewardOutcome:
     """A StewardOutcome as published by TaskSteward about the level-0
@@ -1055,6 +1074,17 @@ class PublishedStewardOutcome:
 
 class IllegalTransition(Exception):
     """Raised by :meth:`WorkflowStateMachine.transition` on an illegal move."""
+
+
+class ShadowPhaseSink(Protocol):
+    """Who hears every completed workflow machine move (task 5388).
+
+    The workflow reports each raw ``prev -> new`` move, self-moves included,
+    and applies no shadow policy: which moves are phase edges is the
+    listener's decision (``orchestrator/shadow_eval.py::phase_edges``).
+    """
+
+    def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None: ...
 
 
 # WorkflowState -> TaskStatus projection consumed by WorkflowStateMachine.transition.

@@ -110,7 +110,7 @@ def entities_gate(
     does not exist and invite a future reader to "fix" a divergence between the
     tool's raw metadata and the service's ``cleaned_meta`` (post
     ``_extract_causation`` / ``strip_markup_override`` /
-    ``_normalize_task_id_metadata``) that has no observable effect.  The
+    ``memory_metadata_policy.py::normalize_task_id_metadata``) that has no observable effect.  The
     metadata bridge stays exactly where leaf epsilon put it: inside
     ``MemoryService``, on the write that actually enqueues.
 

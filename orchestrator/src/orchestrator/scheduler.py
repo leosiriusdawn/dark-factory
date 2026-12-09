@@ -12,6 +12,7 @@ import re
 import time
 from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -27,9 +28,17 @@ from typing import (
     runtime_checkable,
 )
 
+from escalation.abandon_children import ViewUnavailable, refusal_rows
+from pydantic import ValidationError
 from shared import safe_io
 from shared.account_reserve import WorkClass
 from shared.built_on_edge import EdgeKind
+from shared.cancel_dispositions import (
+    GET_CANCEL_CHILDREN_TOOL,
+    CancelChildrenRefusalCode,
+    CancelChildrenView,
+    ChildRow,
+)
 from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
@@ -103,6 +112,7 @@ from orchestrator.config import (
     coerce_tier,
 )
 from orchestrator.delivered_check_owner import derive_check_owner
+from orchestrator.delivered_check_premise_warn import PremiseRecheckWarner
 from orchestrator.delivered_checks import (
     ChecksAtCommit,
     DeliveredCheckResult,
@@ -217,6 +227,7 @@ from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
 from orchestrator.tip_checks import TipChecks
+from orchestrator.triage_text import clip_cause, clip_passage, clip_summary, tail_passage
 from orchestrator.work_product import (
     BranchWork,
     WorkProductProbe,
@@ -336,6 +347,8 @@ __all__ = [
     'DoneGateRejection',
     'ProvenanceValidationRejection',
     'StaleEvidenceRejection',
+    'CancelChildrenRejection',
+    'cancel_call_timeout',
     'ExternalResolverError',
     'extract_rejection',
     'extract_structured_rejection',
@@ -506,6 +519,41 @@ class StaleEvidenceRejection(SetTaskStatusRejected):
             ),
             target_status='done',
         )
+
+
+class CancelChildrenRejection(SetTaskStatusRejected):
+    """The cancel-with-children gate refused a cancel (plans/cancel-with-children-prd.md §4.4).
+
+    payload is the refusal as fused-memory returned it; rows are the child rows it carries
+    (a nested refusal's grandchildren), empty when it carries none.
+    """
+
+    def __init__(
+        self,
+        task_id: str,
+        code: CancelChildrenRefusalCode,
+        payload: Mapping[str, Any],
+        raw: str,
+        *,
+        target_status: str | None = None,
+    ):
+        self.code = code
+        self.payload: Mapping[str, Any] = MappingProxyType(dict(payload))
+        self.rows: tuple[ChildRow, ...] = refusal_rows(payload)
+        super().__init__(
+            task_id=task_id, error_code=code.value, raw=raw, target_status=target_status,
+        )
+
+
+_SET_TASK_STATUS_TIMEOUT_SECS = 15.0
+_CANCEL_TIMEOUT_PER_ENTRY_SECS = 0.5
+_GET_CANCEL_CHILDREN_TIMEOUT_SECS = 15.0
+
+
+def cancel_call_timeout(map_size: int) -> float:
+    """One set_task_status attempt's bound: the single-row default, plus time per child the
+    cancel decides or co-cancels, since the gate writes each of them before the parent."""
+    return _SET_TASK_STATUS_TIMEOUT_SECS + _CANCEL_TIMEOUT_PER_ENTRY_SECS * map_size
 
 
 class ExternalResolverError(RuntimeError):
@@ -860,7 +908,9 @@ class _ProviderOutage:
         return {str(status): count for status, count in self.status_counts}
 
     def last_error_tail(self) -> str:
-        return self.last_error_detail[-500:]
+        """The end of the last provider error on one line; a marker counts chars of that one-line rendering."""
+        one_line =' '.join(self.last_error_detail.split())
+        return tail_passage(one_line)
 
 
 @dataclass(frozen=True)
@@ -977,7 +1027,7 @@ def _render_retry_cap_report(
             '- **Outcome:** REQUEUED',
             f'- **Lane:** {record.lane.value}{status}',
             f'- **Block reason:** {record.reason}',
-            f'- **Block detail:** {record.detail[:500]}',
+            f'- **Block detail:** {clip_passage(record.detail)}',
             f'- **Cost (this attempt):** ${record.cost_usd:.2f}',
             '',
         ])
@@ -1145,6 +1195,16 @@ class SchedulerFacade(Protocol):
     async def get_task(self, task_id: str, /) -> dict | None: ...
     async def update_task(
         self, task_id: str, metadata: str | dict, *, append: bool = ...,
+    ) -> bool: ...
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
     ) -> bool: ...
     async def dispatch_tool(
         self, name: str, arguments: dict, *, timeout: float = ...,
@@ -2078,6 +2138,7 @@ class Scheduler:
         # deliberately never written here and is re-run every sweep (see
         # the FAILED branch below).
         self._delivered_check_cache: dict[tuple[str, str, str], bool] = {}
+        self._premise_recheck_warner = PremiseRecheckWarner()
         # The main SHA the cache above was last pruned/keyed against. None
         # before the first sweep that finds at least one checked dep.
         self._delivered_check_sha: str | None = None
@@ -2667,6 +2728,9 @@ class Scheduler:
         reopen_reason: str | None = None,
         claimant_run_id: str | None = None,
         heartbeat_at: str | None = None,
+        children: Mapping[str, Any] | None = None,
+        superseded_by: Sequence[int] | None = None,
+        co_cancelled: Sequence[int] | None = None,
     ) -> None:
         """Update task status via fused-memory.
 
@@ -2713,6 +2777,13 @@ class Scheduler:
         HUMAN in ``shared/src/shared/task_transitions.py::derive_actor_class``.
         Both classes map to the same ``_UNION``, so no legality verdict
         changes.
+
+        ``children`` / ``superseded_by`` / ``co_cancelled`` (task 8145) are a
+        cancel's cancel-with-children arguments, sent only when given, before
+        the retry loop like ``claimant_run_id``. Each attempt's bound is
+        ``cancel_call_timeout`` of the map and co-cancel sizes, since the gate
+        writes every child before the parent. A ``cancel_children_*`` refusal
+        raises ``CancelChildrenRejection``, carrying the payload and its rows.
         """
         arguments: dict = {
             'id': task_id,
@@ -2727,6 +2798,13 @@ class Scheduler:
         arguments.update(_maybe_kwargs(
             None, claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at,
         ))
+        if children is not None:
+            arguments['children'] = dict(children)
+        if superseded_by is not None:
+            arguments['superseded_by'] = list(superseded_by)
+        if co_cancelled is not None:
+            arguments['co_cancelled'] = list(co_cancelled)
+        attempt_timeout = cancel_call_timeout(len(children or {}) + len(co_cancelled or ()))
 
         # C3.2 (task 1620, β Pair E): action-teardown suppression guard.
         # When the Harness stamps _action_teardown_tasks for a task being killed
@@ -2750,7 +2828,7 @@ class Scheduler:
         for attempt in range(attempts):
             try:
                 response = await self.dispatch_tool(
-                    'set_task_status', arguments, timeout=15,
+                    'set_task_status', arguments, timeout=attempt_timeout,
                 )
             except Exception as e:
                 logger.exception(
@@ -2851,6 +2929,14 @@ class Scheduler:
                         reopen_at=str(s.get('reopen_at', '')),
                         agent_id=str(s.get('agent_id', '')),
                         raw=rejection,
+                    )
+                if error_code in CancelChildrenRefusalCode:
+                    raise CancelChildrenRejection(
+                        task_id,
+                        CancelChildrenRefusalCode(error_code),
+                        structured if isinstance(structured, dict) else {},
+                        rejection,
+                        target_status=status,
                     )
                 # Any other non-transient rejection: raise the family base
                 # so callers can catch SetTaskStatusRejected uniformly.
@@ -3033,6 +3119,45 @@ class Scheduler:
         else:
             logger.warning('get_task(%s): could not read the task: %.300s', task_id, read.reason)
         return read
+
+    def cancel_call_timeout(self, map_size: int) -> float:
+        """The bound of one cancel carrying *map_size* children and co-cancels."""
+        return cancel_call_timeout(map_size)
+
+    async def get_cancel_children(
+        self, task_id: int, *, superseded_by: Sequence[int] | None,
+    ) -> CancelChildrenView | ViewUnavailable:
+        """One task's live children, as fused-memory's get_cancel_children lists them.
+
+        Never raises: a failed dispatch, an error reply or an answer that is not a view is a
+        ``ViewUnavailable`` saying why. A non-task id is answered locally.
+        """
+        if not self._is_task_id(str(task_id)):
+            return ViewUnavailable(task_id, f'not a task id: {task_id!r}')
+        arguments: dict[str, Any] = {'id': str(task_id), 'project_root': self._project_root}
+        if superseded_by:
+            arguments['superseded_by'] = list(superseded_by)
+        try:
+            result = await self.dispatch_tool(
+                GET_CANCEL_CHILDREN_TOOL, arguments, timeout=_GET_CANCEL_CHILDREN_TIMEOUT_SECS,
+            )
+        except Exception as e:
+            logger.warning('get_cancel_children(%s) raised %s: %s', task_id, type(e).__name__, e)
+            return ViewUnavailable(task_id, f'dispatch raised {type(e).__name__}: {e}')
+        inner, err = parse_tool_result(result, None, dict)
+        if err is not None:
+            return ViewUnavailable(
+                task_id, f'unreadable response ({err.shape}): {err.payload_prefix}',
+            )
+        assert inner is not None  # parse_tool_result invariant: (None, err) | (value, None)
+        if 'error' in inner:
+            return ViewUnavailable(
+                task_id, f'error={inner.get("error")!r}, error_type={inner.get("error_type")!r}',
+            )
+        try:
+            return CancelChildrenView.model_validate(inner)
+        except ValidationError as e:
+            return ViewUnavailable(task_id, f'the answer is not a view: {e}')
 
     async def submit_task(self, arguments: dict, *, timeout: float = 30) -> SubmitOutcome:
         """Submit one task to fused-memory and return its typed outcome.
@@ -3611,11 +3736,30 @@ class Scheduler:
         ``get_task`` fetch upstream in ``_phase_backfill_terminal_dep_records``,
         which logs a bounded WARNING for it) is likewise skipped — a
         conscious fail-OPEN, not a silent gap; see the skip site below.
+
+        The overdue-premise warning (task 4700) runs only after the projection
+        is fixed and swallows its own failures, so it cannot change a verdict.
         """
         sweep = await self._read_delivered_checks(
             pending_tasks, status_map, tasks_by_id, terminal_dep_records,
         )
-        return await self._apply_delivered_check_sweep(sweep, status_map)
+        projection = await self._apply_delivered_check_sweep(sweep, status_map)
+        self._warn_overdue_premises(sweep)
+        return projection
+
+    def _warn_overdue_premises(self, sweep: DeliveredCheckSweep) -> None:
+        if sweep.main_sha is None:
+            return
+        try:
+            self._premise_recheck_warner.warn(
+                self.escalation_queue,
+                sweep.checked_deps,
+                today=self._wall_now().date(),
+                recheck_after_days=self.config.delivered_checks.premise_recheck_after_days,
+                main_sha=sweep.main_sha,
+            )
+        except Exception:
+            logger.warning('delivered_check premise recheck warning failed', exc_info=True)
 
     async def _read_delivered_checks(
         self,
@@ -4336,47 +4480,44 @@ class Scheduler:
         self._eligibility.forget(gone)
         self._watchdog_state.forget(gone)
 
-    async def _drop_finished_first_eligible(self, ctx: TickContext) -> None:
-        """One status read for the stamped tasks this tick's active fetch left out.
+    async def _terminal_among_absent(
+        self, tracked: AbstractSet[str], ctx: TickContext,
+    ) -> dict[str, str] | None:
+        """One status read for the *tracked* ids this tick's active fetch left out.
 
-        A stamp is dropped only on a ``done`` or ``cancelled`` answer; a failed
-        read, a missing answer or any other status keeps it.
+        Returns the ``done`` / ``cancelled`` answers by id.  A missing answer or
+        any other status is not in the result, so tracked state ends only on a
+        live terminal read, never on absence.  ``None`` means the read failed
+        (warned); callers keep their state until the next tick.
         """
-        absent = sorted(self._eligibility.first_eligible_ids() - ctx.tasks_by_id.keys())
+        absent = sorted(tracked - ctx.tasks_by_id.keys())
         if not absent:
-            return
+            return {}
         statuses, err = await self.get_statuses(absent)
         if err is not None:
             logger.warning(
-                'first_eligible cleanup: status read for %d stamped task(s) failed '
-                '(%s); keeping their stamps until the next tick', len(absent), err,
+                'stale sweep: status read for %d tracked task(s) absent from the '
+                'active fetch failed (%s); keeping their state until the next tick',
+                len(absent), err,
             )
-            return
-        self._eligibility.drop_first_eligible(
-            [tid for tid in absent if statuses.get(tid) in TERMINAL_STATUSES],
-        )
+            return None
+        return {tid: statuses[tid] for tid in absent if statuses.get(tid) in TERMINAL_STATUSES}
 
-    async def _end_finished_storm_escapes(self, ctx: TickContext) -> None:
-        """One status read for the escaped tasks this tick's active fetch left out.
+    async def _end_finished_tracked_state(self, ctx: TickContext) -> None:
+        """Drop the first-eligible stamp and end the storm escape of each task read done or cancelled.
 
-        An escape, with its escalation, ends only on a ``done`` or
-        ``cancelled`` answer; a failed read, a missing answer or any other
-        status keeps it, because the escalation is an escalating streak's.
+        Ending a storm escape also resolves its escalation.
         """
-        absent = sorted(self._storm_escapes.escaped_tasks - ctx.tasks_by_id.keys())
-        if not absent:
+        stamped = self._eligibility.first_eligible_ids()
+        escaped = self._storm_escapes.escaped_tasks
+        finished = await self._terminal_among_absent(stamped | escaped, ctx)
+        if not finished:
             return
-        statuses, err = await self.get_statuses(absent)
-        if err is not None:
-            logger.warning(
-                'storm escape cleanup: status read for %d escaped task(s) failed '
-                '(%s); keeping their escapes until the next tick', len(absent), err,
+        self._eligibility.drop_first_eligible(sorted(stamped & finished.keys()))
+        for tid in sorted(escaped & finished.keys()):
+            self._storm_escapes.forget(
+                tid, f'Task {tid} is {finished[tid]}, which ends its storm escape.',
             )
-            return
-        for tid in absent:
-            status = statuses.get(tid)
-            if status in TERMINAL_STATUSES:
-                self._storm_escapes.forget(tid, f'Task {tid} is {status}, which ends its storm escape.')
 
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
@@ -4641,6 +4782,39 @@ class Scheduler:
             'project_root': self._project_root,
             'metadata_mode': mode,
         }
+        return await self._dispatch_update_task(task_id, arguments)
+
+    async def amend_task_text(
+        self,
+        task_id: str,
+        /,
+        *,
+        description: str,
+        title: str | None,
+        metadata: dict,
+        expected_text_fp: str,
+    ) -> bool:
+        """Replace the task's description (and title, unless None) with a metadata merge.
+
+        A compare-and-swap: fused-memory's ``update_task`` refuses the write
+        when the stored description and details no longer fingerprint to
+        *expected_text_fp* (task 4650). Returns False on that refusal, any
+        other rejection, or a transport failure.
+        """
+        arguments: dict = {
+            'id': task_id,
+            'project_root': self._project_root,
+            'description': description,
+            'metadata': json.dumps(metadata),
+            'metadata_mode': 'merge',
+            'expected_text_fp': expected_text_fp,
+        }
+        if title is not None:
+            arguments['title'] = title
+        return await self._dispatch_update_task(task_id, arguments)
+
+    async def _dispatch_update_task(self, task_id: str, arguments: dict) -> bool:
+        """Send fused-memory ``update_task``; True only when it neither errored nor rejected."""
         try:
             result = await self.dispatch_tool(
                 'update_task',
@@ -4658,7 +4832,7 @@ class Scheduler:
             # HTTP/mcp_call wire path, content = result['result'] is the CallToolResult
             # dict, so content.get('error_type') is always None — the fields are one
             # level deeper.  Delegate to extract_structured_rejection(result) which
-            # correctly unwraps both shapes (mirrors set_task_status at :1608).
+            # correctly unwraps both shapes (mirrors set_task_status).
             if (rej := extract_structured_rejection(result)) is not None:
                 logger.error('Failed to update task %s: rejected %r', task_id, rej)
                 return False
@@ -5875,10 +6049,10 @@ class Scheduler:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category='infra_issue',
-                summary=(
+                summary=clip_summary(
                     f'fused-memory unreadable for {streak} consecutive dispatch '
                     f'ticks — park-eviction drain deferred each tick'
-                )[:200],
+                ),
                 detail=(
                     'Scheduler.get_tasks() has failed (exception or parse error) '
                     f'for {streak} consecutive acquire_next ticks. The '
@@ -6530,8 +6704,7 @@ class Scheduler:
                 stale_ids.add(tid_str)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
-        await self._drop_finished_first_eligible(ctx)
-        await self._end_finished_storm_escapes(ctx)
+        await self._end_finished_tracked_state(ctx)
         starvation_non_eligible = {
             tid for tid in self._starvation_escalated
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE
@@ -10045,11 +10218,11 @@ class Scheduler:
                 agent_role='orchestrator-scheduler',
                 severity='blocking',
                 category='risk_identified',
-                summary=(
+                summary=clip_summary(
                     f'EASY-backfill overstay rate {rate * 100:.0f}% '
                     f'({breaches} of the last {settled} settled grants) — '
                     f'well above the modelled 7-9% at safety x2.5'
-                )[:200],
+                ),
                 detail=(
                     f'{breaches} of the last {settled} settled backfill '
                     f'grants held their locks LONGER than the bound their '
@@ -10461,7 +10634,7 @@ class Scheduler:
                 data={
                     'requeue_count': n_attempts,
                     'cap': cap,
-                    'last_reason': last_reason[:200],
+                    'last_reason': clip_cause(last_reason),
                     'requeue_cause': last_cause.value,
                     'report_path': str(report_path) if report_path else '',
                     'n_genuine': n_genuine,
@@ -10482,7 +10655,7 @@ class Scheduler:
                 summary = (
                     f'Retry cap hit: {n_attempts} REQUEUED iterations '
                     f'({n_genuine} genuine/{n_transient} transient, cap={cap}); '
-                    f'{outage_clause}last reason: {last_reason[:120]}'
+                    f'{outage_clause}last reason: {last_reason}'
                 )
                 detail_lines = [
                     f'Task {task_id} exceeded requeue cap after {n_attempts} '
@@ -10513,7 +10686,7 @@ class Scheduler:
                     agent_role='orchestrator',
                     severity='blocking',
                     category='retry_cap_exhausted',
-                    summary=summary[:200],
+                    summary=clip_summary(summary),
                     detail='\n'.join(detail_lines),
                     suggested_action='investigate_and_retry',
                     level=1,

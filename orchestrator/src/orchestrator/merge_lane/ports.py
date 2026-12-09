@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import time
-from collections.abc import Awaitable, Callable, Collection, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
 
@@ -140,7 +140,7 @@ class VerifyPort(Protocol):
 
 
 class ClockPort(Protocol):
-    """The worker's clocks, its sleep and bounded wait, and its merge-worktree progress probes."""
+    """The worker's clocks, its sleep, bounded wait and deadlines, and its merge-worktree progress probes."""
 
     def now(self) -> float: ...
 
@@ -169,6 +169,16 @@ class ClockPort(Protocol):
         """
         ...
 
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        """An ``async with`` deadline *secs* from now on this clock.
+
+        Its OWN expiry surfaces as ``TimeoutError`` at the context's exit,
+        as ``asyncio.timeout``'s does; a cancel from outside stays
+        ``CancelledError``. ``SpeculativeMergeWorker._build_deep_chain``'s
+        narrow ``except TimeoutError`` depends on exactly that split.
+        """
+        ...
+
 
 class EscalationPort(Protocol):
     """Where the worker files an escalation of its own."""
@@ -176,6 +186,25 @@ class EscalationPort(Protocol):
     def file(self, record: EscalationRecord) -> str | None:
         """File *record*; returns the escalation id, or ``None`` when nothing was filed."""
         ...
+
+
+class MergeFinalizedSink(Protocol):
+    """Who hears how every request this lane merges settled (task 5388): the shadow coordinator.
+
+    The payload is ``{'task_id': ..., **TerminalOutcomeRecord.merge_finalized_data(...)}``
+    (``merge_lane/intake.py::notify_merge_finalized``). It is called from the
+    request future's done-callback, so an implementation never raises and never blocks.
+    """
+
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None: ...
+
+
+class _NullFinalizedSink:
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
+        """Hear nothing: the lane of a process that runs no shadow evaluation."""
+
+
+NULL_FINALIZED_SINK: MergeFinalizedSink = _NullFinalizedSink()
 
 
 class ContainmentPredicate(Protocol):
@@ -268,6 +297,9 @@ class ProductionClock:
     ) -> set[asyncio.Future[Any]]:
         done, _ = await asyncio.wait(aws, timeout=timeout)
         return done
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return asyncio.timeout(secs)
 
 
 @dataclasses.dataclass(frozen=True)

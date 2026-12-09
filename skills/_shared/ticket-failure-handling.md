@@ -69,8 +69,20 @@ policies below.
 ### `server_restart`
 
 The task server restarted while the ticket was still `pending` and never
-deferred, so the restart failed it.  Tickets are persisted, but this one is
-**dead**: no curator will decide it.
+deferred, so the restart failed it.  The ticket ROW is durable SQLite and its
+full submitted payload survives the restart sweep:
+`fused-memory/src/fused_memory/middleware/ticket_store.py::TicketStore.flush_pending_on_startup`
+changes only `status`, `reason` and `resolved_at`.  No curator will decide THIS
+ticket, but `get_ticket(ticket_id)` returns its `candidate_json`.  Its metadata
+is the post-stamp value: drop `declared_scope` and `_causation_id` before
+resubmitting, as the `escalation-watcher-auto` `ticket_failure` rule does.
+
+When recovering a failed ticket after the fact, from a `ticket_failure`
+escalation, a `failed` record does not prove its finding was lost: the same
+work may have landed through another filing since.  Probe for an owner before
+refiling, per the
+[`escalation-watcher-auto` `ticket_failure` rule](../escalation-watcher-auto/SKILL.md#ticket_failure).
+A caller retrying its own just-failed submission follows the Policy below.
 
 **Policy:** retry the full `submit_task + resolve_ticket` pair exactly **once**
 with the **same metadata**.  The "once" budget applies to the `submit_task`

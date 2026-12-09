@@ -43,7 +43,7 @@ from orchestrator.routing import PlanShape, RoleDefaults, RouteInputs, resolve_r
 pytestmark = pytest.mark.usefixtures("code_default_config")
 
 # Every role _invoke can dispatch today (task epsilon boundary test 3) -- the
-# 11 full-name config-addressable roles (task alpha) plus one representative
+# 10 full-name config-addressable roles (task alpha) plus one representative
 # reviewer* variant, proving the reviewer-prefix collapse holds through the
 # resolver exactly as it does in _invoke today.
 ALL_DISPATCHABLE_ROLES: tuple[str, ...] = (
@@ -54,14 +54,13 @@ ALL_DISPATCHABLE_ROLES: tuple[str, ...] = (
     'reviewer_comprehensive',
     'merger',
     'steward',
-    'triage',
     'module_tagger',
     'deep_reviewer',
     'judge',
     'simple_task',
 )
 
-# Deliberately nonsense -- config always wins for these 12 known roles (each
+# Deliberately nonsense -- config always wins for these 11 known roles (each
 # has a config field), so a sentinel role_defaults value makes a silent
 # role_default-layer fallback (a bug where the config layer fails to apply)
 # fail loudly instead of accidentally coinciding with a real config value.

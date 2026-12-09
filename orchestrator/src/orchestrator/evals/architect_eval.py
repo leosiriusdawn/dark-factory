@@ -92,7 +92,9 @@ def architect_eval_mcp_scope(worktree: Path) -> dict[str, Any]:
     """
     meta_root = _meta_root_for_worktree(worktree)
     return {
-        'mcp_config': _inject_plan_tools_mcp(None, worktree, ARCHITECT, task_root=meta_root),
+        'mcp_config': _inject_plan_tools_mcp(
+            None, worktree, ARCHITECT, task_root=meta_root, markup_outbox=False,
+        ),
         'strict_mcp_config': True,
     }
 

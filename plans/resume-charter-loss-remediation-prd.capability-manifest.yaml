@@ -227,7 +227,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "redirected to a per-task ``CLAUDE_CONFIG_DIR`` inside"
-          paths: ["orchestrator/src/orchestrator/agents/landlock_exec.py"]
+          paths: ["shared/src/shared/sandbox/landlock_exec.py"]
           expect: absent
           # RED today: 1 hit.  Proves the FALSE sentence is gone.
       - name: "landlock-exec-names-the-reconciliation-path"
@@ -236,7 +236,7 @@ tasks:
         delivered_check:
           kind: grep
           pattern: "recon"
-          paths: ["orchestrator/src/orchestrator/agents/landlock_exec.py"]
+          paths: ["shared/src/shared/sandbox/landlock_exec.py"]
           expect: present
           # RED today: 0 hits in that file.  Pairing absent+present stops the
           # task from being certified by a bare deletion.

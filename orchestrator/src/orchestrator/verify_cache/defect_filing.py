@@ -1,0 +1,943 @@
+"""Turn the verify cache's defect rows into tasks, slowly and never twice for one site.
+
+Spec: plans/verify-result-cache-prd-a7-per-test.md A7.4 and A7.20;
+docs/quality-findings-contract.md §13.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from enum import StrEnum
+from pathlib import Path
+from typing import Any, NamedTuple, Protocol, TypeVar
+
+from shared.finding_key import finding_key, normalise_anchor
+from shared.mcp_envelope import write_failure_reason
+from shared.mcp_post import call_mcp_tool, open_mcp_client
+from shared.safe_io import atomic_write_text, load_json_or_warn
+
+from orchestrator.curator_submit import submit_task_batch
+
+HIGH_FROM_SECONDS = 300.0
+MEDIUM_FROM_SECONDS = 30.0
+
+#: Bound on one attempt's whole conversation with the task server.
+SERVER_DEADLINE_SECS = 120.0
+#: How long one resolve_ticket waits on the server for an open ticket.
+RESOLVE_WAIT_SECS = 5.0
+#: Lookups and resolves in flight at once, so an attempt's time grows slower than its rows.
+CONCURRENT_CALLS = 8
+_CALL_TIMEOUT_SECS = 10.0
+FORMAT = 1
+KEY_FIELD = 'x_finding_key'
+#: skills/_shared/ticket-failure-handling.md: these failures are resubmitted, at most MAX_SUBMITS in all.
+RETRYABLE_FAILURES = frozenset({'server_restart', 'unknown_ticket'})
+MAX_SUBMITS = 2
+_NO_TASK_TERMINAL = frozenset({'refused', 'cancelled'})
+_LISTED_TESTS = 20
+_NO_REPLY = 'no tool reply; see the shared.mcp_post / shared.mcp_envelope warning'
+
+_T = TypeVar('_T')
+
+_CHILD_PREFIX = 'child:'
+_RESERVED_PREFIXES = ('slug:', _CHILD_PREFIX)
+
+
+class Instrument(StrEnum):
+    """A lane command that files defect rows; the value is its name and the tasks' source."""
+
+    REPORT = 'verify-cache-report'
+    CENSUS = 'verify-cache-env-census'
+
+
+class Severity(StrEnum):
+    """A filed task's priority (contract §4)."""
+
+    HIGH = 'high'
+    MEDIUM = 'medium'
+    LOW = 'low'
+
+    @property
+    def rank(self) -> int:
+        return _SEVERITY_RANK[self]
+
+
+_SEVERITY_RANK = {Severity.LOW: 0, Severity.MEDIUM: 1, Severity.HIGH: 2}
+
+
+class DefectTable(StrEnum):
+    """A table of defect rows that files tasks; the value is its §1 primary tag."""
+
+    DEPENDS_ON_WHAT_IT_SHOULD_NOT = 'kind:depends-on-what-it-should-not'
+    FAILS_ONLY_UNDER_OBSERVATION = 'kind:fails-only-under-observation'
+    CENSUS_WORKING_DIRECTORY = 'kind:census-working-directory'
+    CENSUS_HOME_AND_GIT = 'kind:census-home-and-git'
+
+    @property
+    def instrument(self) -> Instrument:
+        return _TABLE_FACTS[self].instrument
+
+    @property
+    def title(self) -> str:
+        return _TABLE_FACTS[self].title
+
+    @property
+    def severity_floor(self) -> Severity:
+        return _TABLE_FACTS[self].severity_floor
+
+
+class _TableFacts(NamedTuple):
+    instrument: Instrument
+    title: str
+    severity_floor: Severity
+
+
+_TABLE_FACTS = {
+    DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT: _TableFacts(
+        Instrument.REPORT, 'Test depends on what it should not', Severity.LOW,
+    ),
+    DefectTable.FAILS_ONLY_UNDER_OBSERVATION: _TableFacts(
+        Instrument.REPORT, 'Test fails only under observation', Severity.MEDIUM,
+    ),
+    DefectTable.CENSUS_WORKING_DIRECTORY: _TableFacts(
+        Instrument.CENSUS, 'Test fails with its own temp working directory', Severity.HIGH,
+    ),
+    DefectTable.CENSUS_HOME_AND_GIT: _TableFacts(
+        Instrument.CENSUS,
+        'Test fails with an empty home and masked git configuration',
+        Severity.HIGH,
+    ),
+}
+
+
+def _refuse_unless_normal(anchor: str) -> None:
+    if not anchor or normalise_anchor(anchor) != anchor:
+        raise ValueError(
+            'a defect site anchor must already be in the finding-key normal form '
+            f'(contract §2: no surrounding whitespace, backslash or line pin): {anchor!r}'
+        )
+    if anchor.count('::') > 1:
+        raise ValueError(
+            'a defect site anchor must hold at most one "::" '
+            f'(contract §2: path::Type.method, every "::" after the first written "."): {anchor!r}'
+        )
+
+
+@dataclass(frozen=True)
+class CodeSite:
+    """A frame (``path::Type.method``) or a module (``path``), repo-relative."""
+
+    anchor: str
+
+    def __post_init__(self) -> None:
+        if self.anchor.startswith(_RESERVED_PREFIXES):
+            raise ValueError(f'a code site anchor must not carry a slug: or child: prefix: {self.anchor!r}')
+        _refuse_unless_normal(self.anchor)
+        path, frame, member = self.anchor.partition('::')
+        if frame and not (path and member):
+            raise ValueError(f'a code site anchor must name a path and a member either side of "::": {self.anchor!r}')
+        if path.startswith('/'):
+            raise ValueError(f'a code site anchor must be repo-relative, not absolute: {self.anchor!r}')
+        if '..' in path.split('/'):
+            raise ValueError(f'a code site anchor must not hold a .. segment: {self.anchor!r}')
+
+
+@dataclass(frozen=True)
+class ChildReadSite:
+    """A file a child process reads: the program and the path it reads (open question 16)."""
+
+    program: str
+    path: str
+
+    def __post_init__(self) -> None:
+        if not self.program or ':' in self.program or any(c.isspace() for c in self.program):
+            raise ValueError(
+                'a child-read site program must be non-empty, without ":" or whitespace: '
+                f'{self.program!r}'
+            )
+        if self.program.startswith('/'):
+            raise ValueError(
+                'a child-read site program is written repo-relative when tracked and by its file name '
+                f'otherwise, never absolute: {self.program!r}'
+            )
+        if not self.path:
+            raise ValueError(f'a child-read site must name the path its program reads: {self.path!r}')
+        home = str(Path.home())
+        if self.path == home or self.path.startswith(f'{home}/'):
+            raise ValueError(
+                "a child-read site path under the user's home is written '~/...', "
+                f'the same on every host and session: {self.path!r}'
+            )
+        _refuse_unless_normal(self.anchor)
+
+    @property
+    def anchor(self) -> str:
+        return f'{_CHILD_PREFIX}{self.program}:{self.path}'
+
+
+DefectSite = CodeSite | ChildReadSite
+
+
+@dataclass(frozen=True)
+class DefectRow:
+    """One site in one table: the tests it reaches, their summed time, and what is wrong."""
+
+    site: DefectSite
+    table: DefectTable
+    tests: tuple[str, ...]
+    seconds: float
+    statement: str
+    hold: str | None = None
+
+    def __post_init__(self) -> None:
+        anchor = self.site.anchor
+        if not self.tests:
+            raise ValueError(f'a defect row must name the tests its site reaches: {anchor!r}')
+        if not self.seconds >= 0:
+            raise ValueError(f'a defect row cannot have negative summed seconds {self.seconds!r}: {anchor!r}')
+        if not self.statement.strip():
+            raise ValueError(f'a defect row must carry a statement of the defect: {anchor!r}')
+        if self.hold is not None and not self.hold.strip():
+            raise ValueError(f'a held defect row must say why it is held: {anchor!r}')
+
+
+class AreaRule(Protocol):
+    """Contract §3's path-to-area rule (scripts/legibility/finding_area.py::AreaMap satisfies it)."""
+
+    def area_of(self, anchor: str) -> str: ...
+
+
+@dataclass(frozen=True)
+class FilingRun:
+    """One filing attempt's identity: where, by which instrument, when, and the area rule it keys with."""
+
+    project_root: Path
+    instrument: Instrument
+    run_id: str
+    at: datetime
+    area_rule: AreaRule
+
+    def __post_init__(self) -> None:
+        if not self.run_id.strip():
+            raise ValueError(f'a filing run needs a run id: {self.run_id!r}')
+        if self.at.tzinfo is None or self.at.utcoffset() is None:
+            raise ValueError(f'a filing run time must carry a UTC offset: {self.at!r}')
+
+
+def row_key(row: DefectRow, area_rule: AreaRule) -> str:
+    anchor = row.site.anchor
+    return finding_key(area_rule.area_of(anchor), anchor, row.table.value)
+
+
+def severity_of(row: DefectRow) -> Severity:
+    if row.seconds >= HIGH_FROM_SECONDS:
+        band = Severity.HIGH
+    elif row.seconds >= MEDIUM_FROM_SECONDS:
+        band = Severity.MEDIUM
+    else:
+        band = Severity.LOW
+    return max(band, row.table.severity_floor, key=lambda severity: severity.rank)
+
+
+def run_record_path(project_root: Path, instrument: Instrument) -> Path:
+    return project_root / 'data' / 'verify_cache' / 'defect_filing' / f'{instrument.value}.json'
+
+
+class FilingState(StrEnum):
+    FILED = 'filed'
+    ALREADY_KEYED = 'already keyed'
+    HELD = 'held'
+    NOT_YET_FILED = 'not yet filed'
+    DROPPED = 'dropped'
+    AWAITING_TICKET = 'awaiting ticket'
+
+
+@dataclass(frozen=True)
+class RowOutcome:
+    row: DefectRow
+    key: str
+    state: FilingState
+    task_id: str | None = None
+    ticket: str | None = None
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Filed:
+    """One attempt's outcome per row, and whether the task server answered its key lookup."""
+
+    outcomes: tuple[RowOutcome, ...]
+    server_answered: bool
+    lookup_failure: str | None
+    submitted: int
+
+    def __post_init__(self) -> None:
+        keys = [outcome.key for outcome in self.outcomes]
+        if len(set(keys)) != len(keys):
+            raise ValueError(f'an attempt reports each finding key once: {sorted(keys)}')
+        if self.server_answered != (self.lookup_failure is None):
+            raise ValueError(
+                'an attempt is answered exactly when its lookup has no failure: '
+                f'server_answered={self.server_answered} lookup_failure={self.lookup_failure!r}'
+            )
+
+    def of(self, state: FilingState) -> tuple[RowOutcome, ...]:
+        return tuple(outcome for outcome in self.outcomes if outcome.state is state)
+
+    def counts(self) -> dict[FilingState, int]:
+        return {state: len(self.of(state)) for state in FilingState}
+
+
+# --- the run record ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TicketEntry:
+    """A submitted key's live ticket (None once a retryable failure freed it) and its submissions so far."""
+
+    ticket: str | None
+    submits: int
+
+
+@dataclass(frozen=True)
+class DroppedEntry:
+    status: str
+    reason: str | None
+    ticket: str
+    at: datetime
+
+
+@dataclass(frozen=True)
+class AttemptRecord:
+    at: datetime
+    run_id: str
+    lookup_calls: int
+    server_answered: bool
+    failure: str | None
+    submitted: int
+    cap: int
+    since_last_filing_hours: float
+    counts: Mapping[FilingState, int]
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    last_filing_at: datetime | None = None
+    last_attempt: AttemptRecord | None = None
+    tickets: Mapping[str, TicketEntry] = field(default_factory=dict)
+    dropped: Mapping[str, DroppedEntry] = field(default_factory=dict)
+
+
+class RunRecordUnreadable(Exception):
+    def __init__(self, path: Path, why: str) -> None:
+        self.path = path
+        self.why = why
+        super().__init__(f'the defect filing run record {path} cannot be read: {why}')
+
+
+class FilingInProgress(Exception):
+    """Another attempt by the same instrument holds its run record; this attempt filed nothing."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        super().__init__(f'another defect filing attempt holds {lock_path}; this attempt filed nothing')
+
+
+def read_run_record(project_root: Path, instrument: Instrument) -> RunRecord:
+    path = run_record_path(project_root, instrument)
+    absent = object()
+    try:
+        raw, _ = load_json_or_warn(path, default=absent, on_corrupt='fail_closed')
+    except (OSError, ValueError) as exc:
+        raise RunRecordUnreadable(path, f'{type(exc).__name__}: {exc}') from exc
+    if raw is absent:
+        return RunRecord()
+    try:
+        return _parse_record(raw)
+    except KeyError as exc:
+        raise RunRecordUnreadable(path, f'missing field {exc}') from exc
+    except (TypeError, ValueError) as exc:
+        raise RunRecordUnreadable(path, str(exc)) from exc
+
+
+def _write_record(run: FilingRun, record: RunRecord) -> None:
+    atomic_write_text(
+        run_record_path(run.project_root, run.instrument), _record_json(record), mkdir=True,
+    )
+
+
+def _record_json(record: RunRecord) -> str:
+    attempt = record.last_attempt
+    document = {
+        'format': FORMAT,
+        'last_filing_at': _iso(record.last_filing_at),
+        'last_attempt': None if attempt is None else {
+            'at': _iso(attempt.at),
+            'run_id': attempt.run_id,
+            'lookup_calls': attempt.lookup_calls,
+            'server_answered': attempt.server_answered,
+            'failure': attempt.failure,
+            'submitted': attempt.submitted,
+            'cap': attempt.cap,
+            'since_last_filing_hours': attempt.since_last_filing_hours,
+            'counts': {state.value: count for state, count in attempt.counts.items()},
+        },
+        'tickets': {
+            key: {'ticket': entry.ticket, 'submits': entry.submits}
+            for key, entry in record.tickets.items()
+        },
+        'dropped': {
+            key: {'status': entry.status, 'reason': entry.reason, 'ticket': entry.ticket, 'at': _iso(entry.at)}
+            for key, entry in record.dropped.items()
+        },
+    }
+    return json.dumps(document, indent=2, sort_keys=True) + '\n'
+
+
+def _parse_record(raw: object) -> RunRecord:
+    document = _typed(raw, dict, 'the record')
+    if document.get('format') != FORMAT:
+        raise ValueError(f'unknown format {document.get("format")!r}; this code reads format {FORMAT}')
+    attempt = document['last_attempt']
+    return RunRecord(
+        last_filing_at=_optional_time(document['last_filing_at'], 'last_filing_at'),
+        last_attempt=None if attempt is None else _parse_attempt(_typed(attempt, dict, 'last_attempt')),
+        tickets={
+            _typed(key, str, 'a ticket key'): _parse_ticket(_typed(entry, dict, f'ticket {key}'))
+            for key, entry in _typed(document['tickets'], dict, 'tickets').items()
+        },
+        dropped={
+            _typed(key, str, 'a dropped key'): _parse_dropped(_typed(entry, dict, f'dropped {key}'))
+            for key, entry in _typed(document['dropped'], dict, 'dropped').items()
+        },
+    )
+
+
+def _parse_attempt(attempt: dict) -> AttemptRecord:
+    return AttemptRecord(
+        at=_time(attempt['at'], 'last_attempt.at'),
+        run_id=_typed(attempt['run_id'], str, 'last_attempt.run_id'),
+        lookup_calls=_count(attempt['lookup_calls'], 'last_attempt.lookup_calls'),
+        server_answered=_typed(attempt['server_answered'], bool, 'last_attempt.server_answered'),
+        failure=_optional_str(attempt['failure'], 'last_attempt.failure'),
+        submitted=_count(attempt['submitted'], 'last_attempt.submitted'),
+        cap=_count(attempt['cap'], 'last_attempt.cap'),
+        since_last_filing_hours=_number(attempt['since_last_filing_hours'], 'last_attempt.since_last_filing_hours'),
+        counts={
+            FilingState(state): _count(count, f'last_attempt.counts.{state}')
+            for state, count in _typed(attempt['counts'], dict, 'last_attempt.counts').items()
+        },
+    )
+
+
+def _parse_ticket(entry: dict) -> TicketEntry:
+    return TicketEntry(
+        ticket=_optional_str(entry['ticket'], 'a ticket entry ticket'),
+        submits=_count(entry['submits'], 'a ticket entry submits'),
+    )
+
+
+def _parse_dropped(entry: dict) -> DroppedEntry:
+    return DroppedEntry(
+        status=_typed(entry['status'], str, 'a dropped status'),
+        reason=_optional_str(entry['reason'], 'a dropped reason'),
+        ticket=_typed(entry['ticket'], str, 'a dropped ticket'),
+        at=_time(entry['at'], 'a dropped time'),
+    )
+
+
+def _typed(value: object, kind: type[_T], what: str) -> _T:
+    """*value* when it is exactly a *kind*, so a JSON boolean is never read as a number."""
+    if type(value) is not kind:
+        raise TypeError(f'{what} must be a {kind.__name__}: {value!r}')
+    return value
+
+
+def _number(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f'{what} must be a number: {value!r}')
+    return float(value)
+
+
+def _count(value: object, what: str) -> int:
+    count = _typed(value, int, what)
+    if count < 0:
+        raise ValueError(f'{what} must not be negative: {count!r}')
+    return count
+
+
+def _optional_str(value: object, what: str) -> str | None:
+    return None if value is None else _typed(value, str, what)
+
+
+def _time(value: object, what: str) -> datetime:
+    moment = datetime.fromisoformat(_typed(value, str, what))
+    if moment.tzinfo is None:
+        raise ValueError(f'{what} must carry a UTC offset: {value!r}')
+    return moment
+
+
+def _optional_time(value: object, what: str) -> datetime | None:
+    return None if value is None else _time(value, what)
+
+
+def _iso(moment: datetime | None) -> str | None:
+    return None if moment is None else moment.isoformat()
+
+
+# --- one filing attempt -----------------------------------------------------
+
+
+async def file_rows(
+    base_url: str,
+    rows: Sequence[DefectRow],
+    cap: int,
+    since_last_filing_hours: float,
+    run: FilingRun,
+) -> Filed:
+    """File the largest fileable rows, at most *cap* per *since_last_filing_hours* window; never a keyed site.
+
+    An attempt whose key lookup the task server did not answer files and
+    resolves nothing. Either way the run record says whether it answered.
+    An attempt begun while another by the same instrument runs raises
+    FilingInProgress before any call.
+    """
+    keyed = _keyed_rows(rows, run)
+    _check_limits(cap, since_last_filing_hours)
+    with _sole_attempt(run):
+        record = read_run_record(run.project_root, run.instrument)
+        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
+        async with open_mcp_client() as client:
+            server = _TaskServer.for_run(client, base_url, run)
+            lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
+            if lookup.failure is None:
+                filed, record = await _file(server, keyed, record, lookup.found, window, run)
+            else:
+                filed = _unanswered(keyed, record, lookup.failure)
+        _write_record(run, replace(record, last_attempt=_attempt_record(run, filed, lookup.calls, window)))
+    return filed
+
+
+@contextmanager
+def _sole_attempt(run: FilingRun) -> Iterator[None]:
+    """Hold the instrument's run-record lock for one attempt, or raise FilingInProgress at once."""
+    record_path = run_record_path(run.project_root, run.instrument)
+    lock_path = record_path.with_name(f'{record_path.name}.lock')
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, 'ab') as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise FilingInProgress(lock_path) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+async def _file(
+    server: _TaskServer,
+    keyed: Mapping[str, DefectRow],
+    record: RunRecord,
+    found: Mapping[str, str],
+    window: _Window,
+    run: FilingRun,
+) -> tuple[Filed, RunRecord]:
+    """Settle recorded tickets, submit under the cap, resolve the new tickets; the record carries the old attempt."""
+    ledger = _Ledger(tickets=_in_flight(record.tickets, found, keyed), dropped=dict(record.dropped))
+    await _resolve(server, ledger.open_tickets(), ledger, run)
+    standing = {key: _standing(key, row, found, ledger) for key, row in keyed.items()}
+    selected = window.select([key for key, outcome in standing.items() if outcome is None], keyed)
+    submitted = await _submit(server, [(key, keyed[key]) for key in selected], ledger, run)
+    last_filing_at = run.at if submitted.tickets else record.last_filing_at
+    _write_record(run, ledger.record(last_filing_at, record.last_attempt))
+    await _resolve(server, submitted.tickets, ledger, run)
+    outcomes = tuple(
+        standing[key] or _after_selection(key, row, submitted, ledger, window)
+        for key, row in keyed.items()
+    )
+    filed = Filed(outcomes, server_answered=True, lookup_failure=None, submitted=len(selected))
+    return filed, ledger.record(last_filing_at, record.last_attempt)
+
+
+def _in_flight(
+    tickets: Mapping[str, TicketEntry], found: Mapping[str, str], keyed: Mapping[str, DefectRow],
+) -> dict[str, TicketEntry]:
+    """The recorded entries still to follow: no task carries the key, and a ticket or a row to resubmit is left."""
+    return {
+        key: entry for key, entry in tickets.items()
+        if key not in found and (entry.ticket is not None or key in keyed)
+    }
+
+
+def _keyed_rows(rows: Sequence[DefectRow], run: FilingRun) -> dict[str, DefectRow]:
+    keyed: dict[str, DefectRow] = {}
+    for row in rows:
+        if row.table.instrument is not run.instrument:
+            raise ValueError(
+                f'a {row.table.value} row belongs to {row.table.instrument}, '
+                f'not to this {run.instrument} run: {row.site.anchor!r}'
+            )
+        key = row_key(row, run.area_rule)
+        if key in keyed:
+            raise ValueError(
+                f'two rows mint the finding key {key}: {keyed[key].site.anchor!r} and {row.site.anchor!r}'
+            )
+        keyed[key] = row
+    return keyed
+
+
+def _check_limits(cap: int, since_last_filing_hours: float) -> None:
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+        raise ValueError(f'the cap must be a whole number of submissions, 0 or more: {cap!r}')
+    if not since_last_filing_hours > 0:
+        raise ValueError(f'the filing interval must be a positive number of hours: {since_last_filing_hours!r}')
+
+
+class _Answer(NamedTuple):
+    reply: dict | None
+    failure: str | None
+    delivered: bool
+
+
+@dataclass(frozen=True)
+class _TaskServer:
+    client: Any
+    base_url: str
+    project_root: str
+    context: str
+    deadline: float
+
+    @classmethod
+    def for_run(cls, client: Any, base_url: str, run: FilingRun) -> _TaskServer:
+        return cls(
+            client, base_url, str(run.project_root), f'{run.instrument} defect filing, run {run.run_id}',
+            asyncio.get_running_loop().time() + SERVER_DEADLINE_SECS,
+        )
+
+    async def call(self, tool: str, arguments: Mapping[str, Any], *, timeout: float = _CALL_TIMEOUT_SECS) -> _Answer:
+        """The tool's reply, or why there is none; never raises."""
+        bound = asyncio.timeout_at(self.deadline)
+        try:
+            async with bound:
+                reply = await call_mcp_tool(
+                    self.client, self.base_url, tool, {'project_root': self.project_root, **arguments},
+                    context=self.context, timeout=timeout,
+                )
+        except Exception as exc:
+            if bound.expired():
+                return _Answer(None, f'no reply within the {SERVER_DEADLINE_SECS:g}s attempt deadline', False)
+            return _Answer(None, f'{type(exc).__name__}: {exc}', False)
+        if reply is None:
+            return _Answer(None, _NO_REPLY, True)
+        failure = write_failure_reason(reply)
+        return _Answer(None if failure else reply, failure, True)
+
+    async def call_each(
+        self, tool: str, arguments: Sequence[Mapping[str, Any]], *, timeout: float = _CALL_TIMEOUT_SECS,
+    ) -> list[_Answer]:
+        """Each call's answer, in the order of *arguments*, CONCURRENT_CALLS at most in flight; never raises."""
+        gate = asyncio.Semaphore(CONCURRENT_CALLS)
+
+        async def gated(one: Mapping[str, Any]) -> _Answer:
+            async with gate:
+                return await self.call(tool, one, timeout=timeout)
+
+        return list(await asyncio.gather(*(gated(one) for one in arguments)))
+
+    def seconds_left(self) -> float:
+        return max(0.0, self.deadline - asyncio.get_running_loop().time())
+
+
+@dataclass(frozen=True)
+class _Lookup:
+    found: Mapping[str, str]
+    calls: int
+    failure: str | None
+
+
+async def _look_up(server: _TaskServer, keys: Sequence[str]) -> _Lookup:
+    """The task id carrying each key, from one find_tasks_by_metadata per key (a probe when none)."""
+    queries: list[tuple[str | None, dict[str, Any]]] = (
+        [(key, {'key': KEY_FIELD, 'value': key}) for key in keys]
+        or [(None, {'key': KEY_FIELD, 'limit': 1})]
+    )
+    answers = await server.call_each('find_tasks_by_metadata', [query for _key, query in queries])
+    found: dict[str, str] = {}
+    failures: list[str] = []
+    for (key, _query), answer in zip(queries, answers, strict=True):
+        task_ids, failure = _found_task_ids(answer)
+        if failure is not None:
+            failures.append(failure)
+        elif task_ids and key is not None:
+            found[key] = task_ids[0]
+    calls = sum(answer.delivered for answer in answers)
+    if failures:
+        answered = len(queries) - len(failures)
+        return _Lookup(found, calls, f'{answered} of {len(queries)} lookups answered; first unanswered: {failures[0]}')
+    return _Lookup(found, calls, None)
+
+
+def _found_task_ids(answer: _Answer) -> tuple[list[str], str | None]:
+    if answer.reply is None:
+        return [], answer.failure or _NO_REPLY
+    results = answer.reply.get('results')
+    if not isinstance(results, list) or not all(isinstance(r, dict) and 'task_id' in r for r in results):
+        return [], f'find_tasks_by_metadata answered without a results list: {str(answer.reply)[:200]}'
+    return [str(result['task_id']) for result in results], None
+
+
+def _unanswered(keyed: Mapping[str, DefectRow], record: RunRecord, failure: str) -> Filed:
+    """What the record alone says of each row, when the task server did not answer the lookup."""
+    ledger = _Ledger(dict(record.tickets), dict(record.dropped))
+    outcomes = tuple(
+        _standing(key, row, {}, ledger) or RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
+        for key, row in keyed.items()
+    )
+    return Filed(outcomes, server_answered=False, lookup_failure=failure, submitted=0)
+
+
+@dataclass(frozen=True)
+class _Settlement:
+    """What one resolve answer makes of a submitted key."""
+
+    state: FilingState
+    entry: TicketEntry | None
+    task_id: str | None = None
+    ticket: str | None = None
+    reason: str | None = None
+    dropped: DroppedEntry | None = None
+
+    @classmethod
+    def awaiting(cls, ticket: str, entry: TicketEntry, reason: str | None) -> _Settlement:
+        return cls(FilingState.AWAITING_TICKET, entry, ticket=ticket, reason=reason)
+
+    def outcome(self, row: DefectRow, key: str) -> RowOutcome:
+        return RowOutcome(row, key, self.state, task_id=self.task_id, ticket=self.ticket, reason=self.reason)
+
+
+@dataclass
+class _Ledger:
+    """The run record's tickets and dropped keys, as one attempt changes them."""
+
+    tickets: dict[str, TicketEntry]
+    dropped: dict[str, DroppedEntry]
+    settled: dict[str, _Settlement] = field(default_factory=dict)
+
+    def apply(self, key: str, settlement: _Settlement) -> None:
+        self.settled[key] = settlement
+        if settlement.entry is None:
+            self.tickets.pop(key, None)
+        else:
+            self.tickets[key] = settlement.entry
+        if settlement.dropped is not None:
+            self.dropped[key] = settlement.dropped
+
+    def open_tickets(self) -> dict[str, str]:
+        return {key: entry.ticket for key, entry in self.tickets.items() if entry.ticket is not None}
+
+    def record(self, last_filing_at: datetime | None, last_attempt: AttemptRecord | None) -> RunRecord:
+        return RunRecord(last_filing_at, last_attempt, dict(self.tickets), dict(self.dropped))
+
+
+def _standing(key: str, row: DefectRow, found: Mapping[str, str], ledger: _Ledger) -> RowOutcome | None:
+    """The row's outcome before any submission, or None when it may be filed."""
+    if key in found:
+        return RowOutcome(row, key, FilingState.ALREADY_KEYED, task_id=found[key])
+    settled = ledger.settled.get(key)
+    if settled is not None and settled.state is FilingState.FILED:
+        return settled.outcome(row, key)
+    dropped = ledger.dropped.get(key)
+    if dropped is not None:
+        return RowOutcome(row, key, FilingState.DROPPED, ticket=dropped.ticket, reason=dropped.reason)
+    entry = ledger.tickets.get(key)
+    if entry is not None and entry.ticket is not None:
+        reason = settled.reason if settled is not None else None
+        return RowOutcome(row, key, FilingState.AWAITING_TICKET, ticket=entry.ticket, reason=reason)
+    if row.hold:
+        return RowOutcome(row, key, FilingState.HELD, reason=row.hold)
+    return None
+
+
+@dataclass(frozen=True)
+class _Window:
+    last_filing_at: datetime | None
+    at: datetime
+    since_last_filing_hours: float
+    cap: int
+
+    @property
+    def reopens_at(self) -> datetime | None:
+        if self.last_filing_at is None:
+            return None
+        return self.last_filing_at + timedelta(hours=self.since_last_filing_hours)
+
+    @property
+    def is_open(self) -> bool:
+        return self.reopens_at is None or self.at >= self.reopens_at
+
+    def select(self, fileable: Sequence[str], keyed: Mapping[str, DefectRow]) -> tuple[str, ...]:
+        """Up to the cap of *fileable*, largest summed test time first, while the window is open."""
+        if not self.is_open:
+            return ()
+        return tuple(sorted(fileable, key=lambda key: (-keyed[key].seconds, key))[:self.cap])
+
+    def why_not_filed(self) -> str:
+        if not self.is_open:
+            return f'the filing window is shut until {_iso(self.reopens_at)}'
+        return f'over the cap of {self.cap} submissions per {self.since_last_filing_hours:g} h'
+
+
+@dataclass(frozen=True)
+class _Submitted:
+    tickets: Mapping[str, str]
+    failures: Mapping[str, str]
+
+
+async def _submit(
+    server: _TaskServer, chosen: Sequence[tuple[str, DefectRow]], ledger: _Ledger, run: FilingRun,
+) -> _Submitted:
+    if not chosen:
+        return _Submitted({}, {})
+    batch = await submit_task_batch(
+        server.base_url, [_submission(row, key, run) for key, row in chosen],
+        context=server.context, deadline_secs=server.seconds_left(),
+    )
+    tickets: dict[str, str] = {}
+    failures: dict[str, str] = {}
+    for (key, _row), outcome in zip(chosen, batch.outcomes, strict=True):
+        if outcome.ticket is None:
+            failures[key] = outcome.failure or _NO_REPLY
+            continue
+        tickets[key] = outcome.ticket
+        prior = ledger.tickets.get(key)
+        ledger.tickets[key] = TicketEntry(outcome.ticket, (prior.submits if prior else 0) + 1)
+    return _Submitted(tickets, failures)
+
+
+async def _resolve(server: _TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun) -> None:
+    """Resolve every ticket once, together; then settle the keys one by one, so no two combines race on a task."""
+    answers = await server.call_each(
+        'resolve_ticket',
+        [{'ticket': ticket, 'timeout_seconds': RESOLVE_WAIT_SECS} for ticket in tickets.values()],
+        timeout=RESOLVE_WAIT_SECS + _CALL_TIMEOUT_SECS,
+    )
+    for (key, ticket), answer in zip(tickets.items(), answers, strict=True):
+        ledger.apply(key, await _settle(server, key, ticket, answer, ledger.tickets[key], run.at))
+
+
+async def _settle(
+    server: _TaskServer, key: str, ticket: str, answer: _Answer, entry: TicketEntry, at: datetime,
+) -> _Settlement:
+    """Map one resolve *answer* for *ticket* to the next state of its key's *entry*."""
+    if answer.reply is None:
+        return _Settlement.awaiting(ticket, entry, answer.failure)
+    status = answer.reply.get('status')
+    reason = answer.reply.get('reason')
+    task_id = answer.reply.get('task_id')
+    if status == 'combined' and task_id is not None:
+        return await _combine(server, key, ticket, entry, str(task_id))
+    return _decided(str(status), None if reason is None else str(reason), task_id, ticket, entry, at)
+
+
+def _decided(
+    status: str, reason: str | None, task_id: object, ticket: str, entry: TicketEntry, at: datetime,
+) -> _Settlement:
+    if status == 'created' and task_id is not None:
+        return _Settlement(FilingState.FILED, entry, task_id=str(task_id), ticket=ticket)
+    if status == 'failed' and reason in RETRYABLE_FAILURES and entry.submits < MAX_SUBMITS:
+        return _Settlement(FilingState.NOT_YET_FILED, TicketEntry(None, entry.submits), reason=f'failed: {reason}')
+    if status in _NO_TASK_TERMINAL or status == 'failed':
+        return _Settlement(
+            FilingState.DROPPED, None, ticket=ticket, reason=reason,
+            dropped=DroppedEntry(status, reason, ticket, at),
+        )
+    return _Settlement.awaiting(ticket, entry, f'{status}: {reason}')
+
+
+async def _combine(server: _TaskServer, key: str, ticket: str, entry: TicketEntry, task_id: str) -> _Settlement:
+    """Add *key* to the finding keys of the task the curator folded the row into."""
+    read = await server.call('get_task', {'id': task_id})
+    if read.reply is None:
+        return _Settlement.awaiting(ticket, entry, f'combined into task {task_id}, unreadable: {read.failure}')
+    metadata = read.reply.get('metadata')
+    keys = _with_key(metadata.get(KEY_FIELD) if isinstance(metadata, dict) else None, key)
+    written = await server.call(
+        'update_task', {'id': task_id, 'metadata': {KEY_FIELD: keys}, 'metadata_mode': 'merge'},
+    )
+    if written.reply is None:
+        return _Settlement.awaiting(
+            ticket, entry, f'combined into task {task_id}, key not written: {written.failure}',
+        )
+    return _Settlement(FilingState.FILED, entry, task_id=task_id, ticket=ticket)
+
+
+def _with_key(existing: object, key: str) -> list[Any]:
+    """*existing* finding keys (absent, one scalar, or a list) as a list that holds *key*."""
+    match existing:
+        case list():
+            keys = list(existing)
+        case None:
+            keys = []
+        case _:
+            keys = [existing]
+    return keys if key in keys else [*keys, key]
+
+
+def _after_selection(
+    key: str, row: DefectRow, submitted: _Submitted, ledger: _Ledger, window: _Window,
+) -> RowOutcome:
+    """The outcome of a row that was fileable when the attempt began."""
+    if key in submitted.tickets:
+        return ledger.settled[key].outcome(row, key)
+    reason = submitted.failures.get(key) or window.why_not_filed()
+    return RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=reason)
+
+
+def _attempt_record(run: FilingRun, filed: Filed, lookup_calls: int, window: _Window) -> AttemptRecord:
+    return AttemptRecord(
+        at=run.at,
+        run_id=run.run_id,
+        lookup_calls=lookup_calls,
+        server_answered=filed.server_answered,
+        failure=filed.lookup_failure,
+        submitted=filed.submitted,
+        cap=window.cap,
+        since_last_filing_hours=window.since_last_filing_hours,
+        counts=filed.counts(),
+    )
+
+
+def _submission(row: DefectRow, key: str, run: FilingRun) -> dict[str, Any]:
+    return {
+        'project_root': str(run.project_root),
+        'title': f'{row.table.title}: {row.site.anchor}',
+        'description': _description(row, key, run),
+        'priority': severity_of(row).value,
+        'metadata': {KEY_FIELD: [key], 'x_finding_run': run.run_id, 'source': run.instrument.value},
+    }
+
+
+def _description(row: DefectRow, key: str, run: FilingRun) -> str:
+    listed = [f'- `{test}`' for test in row.tests[:_LISTED_TESTS]]
+    if len(row.tests) > _LISTED_TESTS:
+        listed.append(f'- and {len(row.tests) - _LISTED_TESTS} more')
+    return '\n'.join([
+        row.statement,
+        '',
+        f'Site: `{row.site.anchor}`',
+        f'Table: {row.table.title} (`{row.table.value}`)',
+        f'Tests affected: {len(row.tests)} ({row.seconds:.1f} s summed)',
+        *listed,
+        '',
+        f'Finding key: {key}',
+        f'Filed by {run.instrument.value}, run {run.run_id}.',
+        'Contract: docs/quality-findings-contract.md §13. '
+        'Spec: plans/verify-result-cache-prd-a7-per-test.md A7.4.',
+    ])

@@ -13,7 +13,7 @@ from fused_memory.middleware.task_text_write_guard import (
     TEXT_VERIFIED_KEY,
     TEXT_WRITE_UNCONFIRMED_FLAG_TYPE,
 )
-from fused_memory.reconciliation.audit_trail_rotation import (
+from fused_memory.recon_state.audit_trail_rotation import (
     render_audit_trail_rotation_section,
 )
 from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER

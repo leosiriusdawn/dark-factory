@@ -35,6 +35,7 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 from shared.write_queue_statuses import CLAIMABLE
 
+from fused_memory.attempt_budget import AttemptBudgetOverrun, AttemptBudgetPolicy
 from fused_memory.services.queued_writes import (
     QueueCallback,
     QueueDecodeError,
@@ -128,10 +129,13 @@ CREATE TABLE IF NOT EXISTS write_queue (
     completed_at REAL,
     error       TEXT,
     -- executed (task 4116): did a backend write for this item land, in any
-    -- attempt; domain on DurableWriteQueue.get_dead_items. Bare NULLable and
-    -- LAST on purpose: ALTER can only append (see QueueItem), and a DEFAULT
-    -- would backfill legacy rows with a false "never landed".
-    executed    INTEGER
+    -- attempt; domain on DurableWriteQueue.get_dead_items. Bare NULLable on
+    -- purpose: a DEFAULT would backfill legacy rows with a false "never
+    -- landed". New columns go LAST: ALTER can only append (see QueueItem).
+    executed    INTEGER,
+    -- budget_overruns (task 12974): how many attempts the queue's own budget
+    -- cancelled; each doubles the next attempt's budget.
+    budget_overruns INTEGER NOT NULL DEFAULT 0
 );
 """
 
@@ -152,7 +156,7 @@ class QueueItem:
     __slots__ = (
         'id', 'group_id', 'operation', 'payload', 'callback_type',
         'status', 'attempts', 'max_attempts', 'next_retry_at',
-        'created_at', 'completed_at', 'error', 'executed',
+        'created_at', 'completed_at', 'error', 'executed', 'budget_overruns',
     )
 
     def __init__(self, row: aiosqlite.Row | tuple):
@@ -160,7 +164,7 @@ class QueueItem:
             self.id, self.group_id, self.operation, self.payload,
             self.callback_type, self.status, self.attempts, self.max_attempts,
             self.next_retry_at, self.created_at, self.completed_at, self.error,
-            self.executed,
+            self.executed, self.budget_overruns,
         ) = row
 
 
@@ -367,6 +371,7 @@ class DurableWriteQueue:
         retry_base_seconds: float = 5.0,
         retry_max_delay_seconds: float = 300.0,
         write_timeout_seconds: float = 120.0,
+        write_timeout_max_seconds: float | None = None,
         transient_max_attempts: int | None = None,
         transient_error_names: Iterable[str] | None = None,
         on_terminal: TerminalHookFn | None = None,
@@ -384,7 +389,13 @@ class DurableWriteQueue:
         self._max_attempts = max_attempts
         self._retry_base_seconds = retry_base_seconds
         self._retry_max_delay_seconds = retry_max_delay_seconds
-        self._write_timeout_seconds = write_timeout_seconds
+        self._attempt_budget = AttemptBudgetPolicy(
+            base_s=write_timeout_seconds,
+            max_s=(
+                write_timeout_max_seconds if write_timeout_max_seconds is not None
+                else write_timeout_seconds
+            ),
+        )
         self._transient_max_attempts = (
             transient_max_attempts if transient_max_attempts is not None
             else max(max_attempts, 12)
@@ -409,7 +420,7 @@ class DurableWriteQueue:
     # -- lifecycle ------------------------------------------------------------
 
     async def initialize(self) -> None:
-        self._data_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(self._data_dir.mkdir, parents=True, exist_ok=True)
         db_path = self._data_dir / 'write_queue.db'
         conn = await connect_daemon(str(db_path))
         conn.row_factory = aiosqlite.Row
@@ -459,8 +470,13 @@ class DurableWriteQueue:
         """
         async with self._require_access().write() as db:
             added = await add_column_if_missing(db, 'write_queue', 'executed', 'INTEGER')
+            overruns_added = await add_column_if_missing(
+                db, 'write_queue', 'budget_overruns', 'INTEGER NOT NULL DEFAULT 0',
+            )
         if added:
             logger.info('DurableWriteQueue: migrated write_queue — added executed column')
+        if overruns_added:
+            logger.info('DurableWriteQueue: migrated write_queue — added budget_overruns column')
 
     async def close(self) -> None:
         self._closed = True
@@ -620,8 +636,10 @@ class DurableWriteQueue:
     async def _process_item(self, item: QueueItem) -> None:
         """Execute the write, handle success/failure.
 
-        The write budget bounds the attempt until its backend write lands
-        (``release_attempt_budget``), never the post-landing tail.
+        The attempt budget bounds the attempt until its backend write lands
+        (``release_attempt_budget``), never the post-landing tail. It doubles
+        with each earlier overrun of the item, up to the queue's cap
+        (``_execute_within_budget``).
 
         Callbacks run *before* marking completed so that a callback
         failure triggers retry instead of being silently lost.
@@ -658,14 +676,7 @@ class DurableWriteQueue:
                     item.callback_type, value, row_id=item.id, raw_payload=item.payload,
                 )
                 with self._executing(item):
-                    async with asyncio.timeout(self._write_timeout_seconds) as budget:
-                        token = _ATTEMPT_BUDGET.set(
-                            _AttemptBudget(owner=asyncio.current_task(), timeout=budget)
-                        )
-                        try:
-                            result = await self._execute_write(value)
-                        finally:
-                            _ATTEMPT_BUDGET.reset(token)
+                    result = await self._execute_within_budget(item, value)
                 # The backend write LANDED. Anything that fails below is a
                 # post-execute failure, which is a materially different fact
                 # for anyone deciding whether a dead item is safe to replay.
@@ -702,6 +713,30 @@ class DurableWriteQueue:
             await self._notify_dead_letter(
                 item, value, write_op_id, failure, post_execute=executed
             )
+
+    async def _execute_within_budget(self, item: QueueItem, value: QueuedWrite) -> Any:
+        """Run the write under this attempt's budget; its expiry is an AttemptBudgetOverrun.
+
+        A TimeoutError the write raises itself, such as a backend's own
+        budget, is passed through unchanged: only the queue's budget overruns.
+        """
+        budget_s = self._attempt_budget.budget_for(item.budget_overruns)
+        try:
+            async with asyncio.timeout(budget_s) as budget:
+                token = _ATTEMPT_BUDGET.set(
+                    _AttemptBudget(owner=asyncio.current_task(), timeout=budget)
+                )
+                try:
+                    return await self._execute_write(value)
+                finally:
+                    _ATTEMPT_BUDGET.reset(token)
+        except TimeoutError as exc:
+            if not budget.expired():
+                raise
+            raise AttemptBudgetOverrun(
+                item_id=item.id, operation=item.operation,
+                group_id=item.group_id, budget_s=budget_s,
+            ) from exc
 
     @contextlib.contextmanager
     def _executing(self, item: QueueItem) -> Iterator[None]:
@@ -1006,6 +1041,7 @@ class DurableWriteQueue:
         column as it was, so a legacy NULL stays unknown.
         """
         new_attempts = item.attempts + 1
+        overran = isinstance(exc, AttemptBudgetOverrun)
         failure = WriteFailure.from_exception(exc)
         classification, limit = self._classify_failure(item, exc)
         died = new_attempts >= limit
@@ -1013,8 +1049,9 @@ class DurableWriteQueue:
             if died:
                 await db.execute(
                     "UPDATE write_queue SET status = 'dead', attempts = ?, error = ?, "
-                    "executed = CASE WHEN ? THEN 1 ELSE executed END WHERE id = ?",
-                    (new_attempts, failure.text, executed, item.id),
+                    "executed = CASE WHEN ? THEN 1 ELSE executed END, "
+                    "budget_overruns = budget_overruns + ? WHERE id = ?",
+                    (new_attempts, failure.text, executed, int(overran), item.id),
                 )
                 # operation / group_id / classification are what a triager needs
                 # first, and the log line is all that survives once the queue row is
@@ -1035,8 +1072,9 @@ class DurableWriteQueue:
                 await db.execute(
                     "UPDATE write_queue SET status = 'retry', attempts = ?, "
                     "next_retry_at = ?, error = ?, "
-                    "executed = CASE WHEN ? THEN 1 ELSE executed END WHERE id = ?",
-                    (new_attempts, next_retry, failure.text, executed, item.id),
+                    "executed = CASE WHEN ? THEN 1 ELSE executed END, "
+                    "budget_overruns = budget_overruns + ? WHERE id = ?",
+                    (new_attempts, next_retry, failure.text, executed, int(overran), item.id),
                 )
                 # Kept symmetrical with the dead-letter line above so a retry storm
                 # is attributable to an operation and a project without a second
@@ -1080,6 +1118,8 @@ class DurableWriteQueue:
         point" does not stop being true because an operator pressed replay —
         and it is exactly the fact that makes a SECOND blind replay dangerous.
         Read it before replaying; the rule per value is on get_dead_items.
+        Nor does it clear ``budget_overruns``: a replayed item resumes at the
+        attempt budget it already showed it needs.
         """
         async with self._require_access().write() as db:
             if group_id:

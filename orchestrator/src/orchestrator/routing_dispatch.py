@@ -1,12 +1,12 @@
 """Shared out-of-band routing helper (task η, plans/adaptive-model-routing-prd.md).
 
-Five LLM dispatch sites resolve their route OUTSIDE ``TaskWorkflow._invoke``:
-the steward main invoke and its inner triage (``steward.py``), the deep
+Four LLM dispatch sites resolve their route OUTSIDE ``TaskWorkflow._invoke``:
+the steward main invoke (``steward.py``), the deep
 reviewer (``review_checkpoint.py``), the module tagger (``harness.py``), and
 the autonomous dry-run unblock hook (``dry_run_unblock.py``). Task ε adopted
 ``orchestrator.routing.resolve_route`` inside ``_invoke``; task γ gave
 ``_invoke`` a ``routing_decision`` event + ``metadata.routing`` mirror
-(``workflow.py::_record_routing_decision``). This module gives the five
+(``workflow.py::_record_routing_decision``). This module gives the four
 out-of-band sites the SAME behaviour through one shared async helper
 (``resolve_and_record_route``) rather than N copied emit/mirror blocks
 (design-invariant: no-lockstep-duplication).
@@ -192,7 +192,7 @@ async def resolve_and_record_route(
     Parameters
     ----------
     role_name:
-        The dispatch role name (``'steward'``/``'triage'``/``'deep_reviewer'``/
+        The dispatch role name (``'steward'``/``'deep_reviewer'``/
         ``'module_tagger'``/``'unblock_auto'``) — resolve_route's layer key and
         the ``model_overrides`` lookup key.
     system_prompt:
@@ -236,7 +236,7 @@ async def resolve_and_record_route(
         The workflow phase the dispatch runs in, stamped on the
         ``routing_decision`` event row's ``phase`` column. A caller that also
         emits its own ``invocation_end`` row (steward, unblock_auto) passes the
-        phase that row carries. Triage emits no ``invocation_end`` row.
+        phase that row carries.
         ``None`` (project-level deep_reviewer, batch module_tagger) leaves
         the column NULL.
     """

@@ -1599,6 +1599,13 @@ entries:
     manifested_phase: unknown
     note: Weak match. A guard flagged a known-false premise about recon internals, and the not-found hits show references to nonexistent paths and symbols, which is the premise-verification gap this entry names. The digest does not show which phase filed or dispatched the task, so both phases are unknown.
     evidence_quote: known-false premise about recon internals
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 15935bf7-3132-4ab7-8627-9a11aa3edea6
+    origin_phase: unknown
+    manifested_phase: implement
+    note: A task was dispatched against a path that no longer exists after a code move (e797e25a27). The implementer burned all 10 iterations before the premise was checked against main.
+    evidence_quote: 'Verified by me on main: that path does not exist; git ls-files shows only shared/src/shared/sandbox/landlock_exec.py (moved by e797e25a27).'
   last_seen_runs:
   - census-dark_factory-20261024
 - id: warm-lane-cache-incoherence
@@ -3283,6 +3290,22 @@ entries:
     manifested_phase: ops
     note: 'The watcher''s wait loop runs into the harness''s Bash time limits: a chained `sleep 240` is blocked, and the agent then improvises liveness checks (`pgrep`, `tail --pid`) inside 119s timeouts. This matches the entry''s 2-min Bash kill and improvised liveness-check mechanisms, though the digest concerns a merge-test sweep watcher rather than the escalation watcher.'
     evidence_quote: 'Blocked: sleep 240 followed by: cd /home/leo/src/dark-factory/data/rotating-merge-test-schedule-2026-12-01/U1b ls -la sweep_j* tail -1 sweep_journal.txt cut -c1-60. To wait for a condition, use Monitor with an until-loop'
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 3e9ee1eb-5fd8-4d75-997a-eac7981f2204
+    origin_phase: ops
+    manifested_phase: ops
+    note: The watcher's run_in_background merge-wait task ID is passed to t3_background_wait, which reports it is not running. This is the bg-task reaping and liveness-check-against-reaped-task-id mismatch the entry names.
+    evidence_quote: None of these IDs is running background work on this thread, so this request registers no wait for them.
+  - date: '2026-12-07'
+    project: dark_factory
+    session: b821b474-0dd8-4311-b517-be7bb1fe1005
+    origin_phase: ops
+    manifested_phase: ops
+    note: The escalation-watcher session improvised a liveness check (sleep 45 chained with a sqlite status query on tasks.db), and the harness Bash guard blocked it and redirected to Monitor/run_in_background. This is the watcher loop fighting harness Bash mechanics, which the entry names.
+    evidence_quote: 'Blocked: sleep 45 followed by: cd /home/leo/src/dark-factory python3 -c "
+
+      import sqlite3;c=sqlite3.connect(''file:/home/leo/src/dark-factory/.taskmaster/tasks/tasks.db?mode=ro'',uri=True);print(c.execute(''select status,claimant_run_id from tasks where id=12803'').fetchone())". To wait for a condition, use Monitor with an until-loop'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261031
@@ -6908,6 +6931,13 @@ entries:
     origin_phase: unknown
     manifested_phase: ops
     note: mcp__fused-memory__resolve_ticket timed out at turn 1136 with only 'The operation timed out.' returned, giving no outcome signal to the watcher.
+  - date: '2026-12-07'
+    project: dark_factory
+    session: fcfb40fb-90f0-4ff7-8000-51ba2a869ce2
+    origin_phase: recon
+    manifested_phase: recon
+    note: resolve_ticket hit the harness timeout and returned only a bare timeout message, with no outcome signal for the agent to act on.
+    evidence_quote: 'mcp__fused-memory__resolve_ticket({"project_root": "/home/leo/src/reify", "ticket": "tkt_0RXW86RFFFHBC79R8EVFQ91RPB"}) -> The operation timed out.'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -11118,6 +11148,20 @@ entries:
     manifested_phase: unknown
     note: 'Session is orchestrated-task, not architect explore-phase, so phase is not supported. The mechanism matches: a ModuleNotFoundError for a first-party package (shared.junit_cases) occurs inside the task worktree (cwd .worktrees/11794). Related not-found failures (orchestrator.leg_timings, shared/.venv) appear in the same session.'
     evidence_quote: '(record 109) [modulenotfounderror] E   ModuleNotFoundError: No module named ''shared.junit_cases'''
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 99b23b1a-729f-456f-96a0-6a4ed450492a
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: ModuleNotFoundError for the project's own package occurs inside the task worktree. The digest does not show which phase the agent was in, so the architect-explore part of the title is unconfirmed.
+    evidence_quote: '- (record 491) [modulenotfounderror] ModuleNotFoundError: No module named ''orchestrator'''
+  - date: '2026-12-07'
+    project: dark_factory
+    session: ecc1e610-544a-4176-8f4b-d8d126e5fbba
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The task worktree has no .venv, so the interpreter path fails with exit 127 (command-not-found in a task worktree). The digest does not show the phase, so both phases are unknown. The agent's fallback to the main checkout's .venv suggests it recognised the missing venv.
+    evidence_quote: '.venv/bin/python: No such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -25521,6 +25565,34 @@ entries:
     evidence_quote: '(record 52) [no such file or directory] cat: .task/iterations.jsonl: No such file or directory
 
       - (record 1382) [no such file or directory] grep: /tmp/10451-scratch.log: No such file or directory'
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 99b23b1a-729f-456f-96a0-6a4ed450492a
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree task (cwd .worktrees/13005) logs repeated 'no such file or directory' not-found signals with no other diagnostic, matching the titled mechanism.
+    evidence_quote: '- (record 31) [no such file or directory] cat: .task/iterations.jsonl: No such file or directory'
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 74d1590b-158d-4f82-85be-cb04f16a9f19
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree task (cwd .worktrees/7052) fires repeated 'no such file or directory' errors (two ENOENT records, plus one command-not-found) with all other signal counts at zero, so no other diagnostic accompanies them.
+    evidence_quote: '(record 137) [no such file or directory] ls: cannot access ''shared/src/shared/run_events.py'': No such file or directory; (record 262) [no such file or directory] ... could not open directory ''orchestrator/orchestrator/src/orchestrator/agents/'': No such file or directory'
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 2cbe8970-c2af-4171-a057-1f8c8866831c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session in a .worktrees/ checkout records repeated 'no such file or directory' failures (grep on scripts/*drill*, ls on orchestrator/tests/test_landlock.py) with tool_error=0, so no other diagnostic signal accompanies them. Phase is not stated in the digest.
+    evidence_quote: '(record 143) [no such file or directory] grep: scripts/*drill*: No such file or directory'
+  - date: '2026-12-07'
+    project: dark_factory
+    session: c8544f67-81a2-4ffa-846b-6769485ce81a
+    origin_phase: implement
+    manifested_phase: implement
+    note: Orchestrated worktree task repeatedly hits 'no such file or directory' on fused-memory reconciliation source paths, with all other signal_counts at zero, matching the entry's title.
+    evidence_quote: '(record 478) [no such file or directory] ...ccess ''fused-memory/src/fused_memory/reconciliation/stages/integrity_check.py'': No such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -26524,6 +26596,17 @@ entries:
     manifested_phase: ops
     note: The digest's Retry Loops bucket flags the watcher's designed re-arm call (exit 124 CEILING, watcher-rearm-declared) and its remaining-seconds date check as retry loops, even though the Designed Outcomes section records both as intended results.
     evidence_quote: 'Bash x4 (2 designed-outcome results: [exit 124] [watcher-rearm-declared])'
+  - date: '2026-12-07'
+    project: dark_factory
+    session: faf677d3-a6cb-4d3c-9abe-c280ee66f610
+    origin_phase: ops
+    manifested_phase: ops
+    note: The Retry Loops bucket lists the watcher's designed re-arm wait (exit 124, watcher-rearm-declared, a designed outcome) and its repeated date/deadline checks as retry loops, which is the mis-flagging this entry describes.
+    evidence_quote: '## Retry Loops
+
+      - Bash x5 (1 designed-outcome results: [exit 124] [watcher-rearm-declared]): {"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 1 --timeout 3600", "description": "Wait for next L1 escalation", "timeout": 3660000}
+
+      - Bash x6: {"command": "date +%s; echo deadline=1796639928", "description": "Check remaining rotation time"}'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -26962,6 +27045,27 @@ entries:
     manifested_phase: unknown
     note: 'The agent repeatedly polled a long-running background full-suite run with foreground calls: the same Bash tail/grep progress check six times and the same background task output file eleven times. It did not use a blocking wait primitive.'
     evidence_quote: 'Bash x6: {"command": "tail -c 100 /tmp/6211-amend-full.log; echo; grep -o ''F'' /tmp/6211-amend-full.log | wc -l", "description": "Check suite progress"}'
+  - date: '2026-12-06'
+    project: dark_factory
+    session: d6713b2d-e304-409e-8c5b-119d07715032
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The session repeatedly polls background test-run log files with foreground Bash tail/date calls (8 and 6 repeats) instead of using a blocking wait primitive, matching the busy-poll mechanism the entry names.
+    evidence_quote: 'Bash x8: {"command": "tail -c 150 /tmp/5272-b2-baseline.log; echo; date -u +%T", "description": "Check baseline run progress"}'
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 0413c225-25e6-4c4e-9624-aed0c0bd9256/subagents/agent-a0f8b95458d0f6168
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The agent polls background pytest runs with foreground Bash sleep-and-tail chains, which the guard blocks. The guard points to Monitor or run_in_background as the blocking wait primitive, the mechanism this entry names. Phase is not evidenced in the digest.
+    evidence_quote: '<tool_use_error>Blocked: sleep 45 followed by: cat /tmp/df_cache_gap/run5.log ls -la /tmp/df_cache_gap/scan5.json tail -1 tail -c 600 /tmp/df_cache_gap/rec_escalation/pytest.log ls /tmp/df_cache_gap/rec_escalation head. To wait for a command you started, use run_in_background: true.'
+  - date: '2026-12-07'
+    project: dark_factory
+    session: fcfb40fb-90f0-4ff7-8000-51ba2a869ce2
+    origin_phase: recon
+    manifested_phase: recon
+    note: The agent repeatedly polled a long-running verify-merge job with foreground Bash sleep and ssh pgrep calls. The harness blocked the chained sleep and directed it to a blocking wait primitive instead.
+    evidence_quote: 'Blocked: sleep 90 followed by: tail -5 ~/.cache/gate-11740/preflight-2.log ssh -o BatchMode=yes verify-trial ''pgrep -af "verify-merge" | cut -c1-120; ls ~/src/reify/.worktrees 2>/dev/null''. To wait for a condition, use Monitor with an until-loop (e.g. `until <check>; do sleep 2; done`). To wait for a command you started, use run_in_background: true. Do not chain shorter sleeps to work around this block.'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -49462,6 +49566,136 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: '[blocked:] 1135-    blocked: int = 0'
+- id: cand-20261206-1
+  title: Eval fixture tests silently SKIP when pre_task_commit is absent from the verify host clone
+  cause: Evaluation fixtures reference pre_task_commit SHAs that do not resolve in the verify host's checkout, so the tests are reported as SKIPPED rather than failing, and a partial probe can read as passing coverage.
+  area: verify / test fixtures
+  first_seen: '2026-12-06'
+  disposition: pending
+  sightings:
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 3e9ee1eb-5fd8-4d75-997a-eac7981f2204
+    origin_phase: verify
+    manifested_phase: verify
+    evidence_quote: 'SKIPPED [2] tests/test_zz_probe_evalref.py:167: df_task_12: pre_task_commit 0b741353c200e7885d0a7d5bf8d81d86939cf5df does not resolve in /home/verify/src/dark-factory'
+- id: cand-20261206-2
+  title: Digest 'User Turns' section captures inter-agent T3 Code relay messages as if the user typed them
+  cause: 'The digest extractor files messages relayed between agent threads (each prefixed ''[T3 Code: the agent in T3 thread ... sent this message, not the user.]'') under User Turns, so a watcher session''s other-agent traffic is indistinguishable from user input and inflates the session''s apparent user-turn count (n_user_turns: 36).'
+  area: trickle-coder/digest-pipeline
+  first_seen: '2026-12-06'
+  disposition: pending
+  sightings:
+  - date: '2026-12-06'
+    project: dark_factory
+    session: a98e4428-2e72-483a-b5b6-ac1eb511ea23
+    origin_phase: ops
+    manifested_phase: ops
+    evidence_quote: '[T3 Code: the agent in T3 thread "bf4289b2-c177-4b4f-964d-8696e6aebdcc" sent this message, not the user.]'
+- id: cand-20261206-3
+  title: Digest not_found and df_guard signals fire on quoted prose and source comments rather than real tool failures
+  cause: The signal scanner matches failure patterns such as 'does not exist' and 'blocked:' against tool-output text, so memory prose and code comments that merely contain those words are counted as not_found and guard trips. The score then reflects text content, not failed calls.
+  area: digest-pipeline
+  first_seen: '2026-12-06'
+  disposition: pending
+  sightings:
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 17f53d3d-15c8-4b7c-88bc-d39a6e7ab9fb/subagents/agent-a02ddde4b2ef59108
+    origin_phase: unknown
+    manifested_phase: ops
+    evidence_quote: (record 46) [does not exist] mem0's history directory does not exist is an unknown one, not a permissive
+- id: cand-20261206-4
+  title: Verifier fails with 'Worktree missing' on a transient _merge worktree path, so the task is BLOCKED with a generic verifier error
+  cause: The verifier resolves a _merge-<hash> worktree path that no longer exists when verification runs. The block reason is a generic 'Verifier error' that does not say whether the worktree was removed early, never created, or whether the task's code is at fault, so the next agent cannot tell a lifecycle race from a real failure.
+  area: orchestrator-verify
+  first_seen: '2026-12-06'
+  disposition: pending
+  sightings:
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 8bce93b0-caca-4165-b502-1306132fda95
+    origin_phase: unknown
+    manifested_phase: verify
+    evidence_quote: 'Task 11000 BLOCKED: Verifier error: Worktree missing: /home/leo/src/dark-factory/.worktrees/_merge-f8e6ec4c'
+- id: cand-20261206-5
+  title: Digest not_found signal fires on command-not-found text quoted from documentation prose rather than an actual failed command
+  cause: The digest's not_found extractor matches the phrase 'command not found' inside a tool result that is prose quoting a doc line about exit code 127, so the signal counts a non-failure as a real command failure.
+  area: session-digest-signal-extraction
+  first_seen: '2026-12-06'
+  disposition: pending
+  sightings:
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 74d1590b-158d-4f82-85be-cb04f16a9f19
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: (record 242) [command not found] 269:# check <file>`` that exits 127 (command not found). ``uv run ruff`` resolves
+- id: cand-20261206-6
+  title: Verify-profile __fallback__ runs bare pytest/ruff/pyright with no config discovery signal, so every command fails as command-not-found
+  cause: When no per-project orchestrator config is found, the __fallback__ profile falls back to bare tool commands (pytest, ruff, pyright) that are not on the agent's PATH. Each run fails with an opaque 'command not found' and does not point to the missing tests/orchestrator.yaml, so the agent has to infer the config gap from the failure.
+  area: verify/test-command discovery (_discover_module_configs fallback profile)
+  first_seen: '2026-12-06'
+  disposition: pending
+  sightings:
+  - date: '2026-12-06'
+    project: dark_factory
+    session: 06fad4e1-f05a-4242-9133-dc5e5f8333ba
+    origin_phase: unknown
+    manifested_phase: recon
+    evidence_quote: '__fallback__ profile, which runs bare pytest/ruff/pyright — all fail with "command not found". Fix: tests/orchestrator.yaml with test_command/"uv run pytest -q", lint_command/"uv run ruff check", type_check_command/"uv run pyright" makes _discover_module_configs return a non-empty map'
+- id: cand-20261207-1
+  title: Agent repeatedly polls for a result file that is never produced, waiting via blocked sleep chains with no producer-liveness check
+  cause: The agent treats a not-yet-written result artifact as a wait condition and re-checks its path across many turns (about nine not-found hits on the same file), while its sleep-based waits are blocked by a guard. Nothing tells it whether the producing process is running, so it keeps polling an artifact that never appears instead of checking the producer or escalating.
+  area: agent-harness
+  first_seen: '2026-12-07'
+  disposition: pending
+  sightings:
+  - date: '2026-12-07'
+    project: dark_factory
+    session: fac1f7b4-a62b-45ec-8723-a5e747712329/subagents/agent-acd9b3d7fe51a424b
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'ls: cannot access ''tracing-pilot-result.md'': No such file or directory'
+- id: cand-20261207-2
+  title: Test-spawned child processes run with a restricted PATH, so tools invoked by bare name (strace) are not found
+  cause: The test harness gives the child process a restricted PATH, so a bare-name invocation of strace fails with FileNotFoundError. The agent had to rediscover the absolute path (/usr/bin/strace) by failure. Any next change that traces or launches tools from inside tests will hit the same wall unless the environment or the call convention is documented.
+  area: test harness / subprocess environment
+  first_seen: '2026-12-07'
+  disposition: pending
+  sightings:
+  - date: '2026-12-07'
+    project: dark_factory
+    session: fac1f7b4-a62b-45ec-8723-a5e747712329
+    origin_phase: prd
+    manifested_phase: prd
+    evidence_quote: 'the test gives its child a restricted PATH | `FileNotFoundError: [Errno 2] No such file or directory: ''strace''` | Call `/usr/bin/strace` by absolute path |'
+- id: cand-20261207-3
+  title: Digest 'Guard Trips' bucket captures source-code comments and orchestrator log lines containing 'BLOCKED' as guard refusals
+  cause: The guard-trip extractor matches the literal token 'blocked:' or 'BLOCKED' in any tool output, so grep-style dumps of source comments and workflow log lines are filed as guard refusals. A reader triaging guard trips must wade through non-guard text and can misattribute a workflow block to a guard.
+  area: session-digest-extraction
+  first_seen: '2026-12-07'
+  disposition: pending
+  sightings:
+  - date: '2026-12-07'
+    project: dark_factory
+    session: 600e89c8-200e-4f87-a435-3afb2f6333f3
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: "(record 62) [blocked:] 19119\t        # Fall-through BLOCKED: either no escalation queue, the steward"
+- id: cand-20261207-4
+  title: Path-scope guard hard-rejects declared files because registry owner and filing id differ in underscore normalization
+  cause: path_scope_guard.check_files_for_scope compares the registry owner against the filing id without normalizing names, so an owner stored as 'streamtouch' never matches the filing id 'stream_touch'. Every declared file under the project's own top-level directories is then rejected as out of scope, blocking the whole batch.
+  area: path-scope guard / submit_task
+  first_seen: '2026-12-07'
+  disposition: pending
+  sightings:
+  - date: '2026-12-07'
+    project: dark_factory
+    session: caec14fc-b04b-45de-ab16-ccba4c85d188
+    origin_phase: decompose
+    manifested_phase: decompose
+    evidence_quote: submit_task hard-rejected the PRD-0 batch with DarkFactoryPathScopeViolation. path_scope_guard.check_files_for_scope compares the registry owner ('streamtouch') with the filing id ('stream_touch'), so every declared file under the project's OWN top-level dirs (research/, tool
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:

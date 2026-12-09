@@ -1363,6 +1363,9 @@ class _ShortSleepClock:
         # rather than restating them.
         return await PRODUCTION_CLOCK.wait_for_any(aws, timeout)
 
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return PRODUCTION_CLOCK.deadline(secs)
+
 
 _SHORT_SLEEP_CLOCK_IS_A_CLOCK_PORT: ClockPort = _ShortSleepClock()
 

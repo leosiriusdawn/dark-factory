@@ -27,6 +27,7 @@ from _fm_helpers import (
     wrap_like_graphiti,
 )
 from _fm_polling import poll_until
+from _injected_backends import injected_backends
 from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import iter_all_escalation_paths, read_escalation_for_scan
@@ -107,7 +108,7 @@ class TestExhaustedCreditsOnTheDurablePath:
     @pytest.mark.asyncio
     async def test_writes_park_behind_one_critical_page(self, billing_service, tmp_path):
         svc = billing_service
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             side_effect=wrap_like_graphiti(make_insufficient_quota_error()),
         )
 
@@ -141,7 +142,7 @@ class TestExhaustedCreditsOnTheDurablePath:
         self, billing_service,
     ):
         svc = billing_service
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             side_effect=wrap_like_graphiti(make_insufficient_quota_error()),
         )
         await _add_episode(svc, 'first')
@@ -150,7 +151,7 @@ class TestExhaustedCreditsOnTheDurablePath:
             lambda: _parked_counts(svc, at_least=2), timeout=20.0, message='nothing parked',
         )
 
-        svc.graphiti.add_episode = AsyncMock(return_value=None)
+        injected_backends(svc).graphiti.add_episode = AsyncMock(return_value=None)
 
         async def _drained():
             counts = await _counts(svc)
@@ -168,7 +169,7 @@ class TestExhaustedCreditsOnTheDurablePath:
         self, billing_service, tmp_path,
     ):
         svc = billing_service
-        svc.graphiti.add_episode = AsyncMock(
+        injected_backends(svc).graphiti.add_episode = AsyncMock(
             side_effect=wrap_like_graphiti(make_transient_rate_limit_error()),
         )
 
@@ -196,7 +197,7 @@ class TestExhaustedCreditsOnTheMem0Path:
     @pytest.mark.asyncio
     async def test_a_deferred_write_pages_once(self, billing_service):
         svc = billing_service
-        svc.mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
 
         first = await _add_preference(svc, 'prefer explicit imports over star imports')
         second = await _add_preference(svc, 'prefer frozen dataclasses for values')
@@ -212,10 +213,10 @@ class TestExhaustedCreditsOnTheMem0Path:
     @pytest.mark.asyncio
     async def test_a_landed_write_resolves_the_page(self, billing_service):
         svc = billing_service
-        svc.mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
         await _add_preference(svc, 'prefer explicit imports over star imports')
 
-        svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-back'}]})
+        injected_backends(svc).mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-back'}]})
         landed = await _add_preference(svc, 'prefer frozen dataclasses for values')
 
         assert landed.memory_ids == ['mem0-back']
@@ -226,10 +227,10 @@ class TestExhaustedCreditsOnTheMem0Path:
         """mem0 can return no ids without calling the embedder, which proves
         nothing about the credits."""
         svc = billing_service
-        svc.mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
         await _add_preference(svc, 'prefer explicit imports over star imports')
 
-        svc.mem0.add = AsyncMock(return_value={'results': []})
+        injected_backends(svc).mem0.add = AsyncMock(return_value={'results': []})
         empty = await _add_preference(svc, 'prefer frozen dataclasses for values')
 
         assert empty.memory_ids == []
@@ -238,7 +239,7 @@ class TestExhaustedCreditsOnTheMem0Path:
     @pytest.mark.asyncio
     async def test_a_transient_429_defers_without_a_billing_page(self, billing_service):
         svc = billing_service
-        svc.mem0.add = AsyncMock(side_effect=make_transient_rate_limit_error())
+        injected_backends(svc).mem0.add = AsyncMock(side_effect=make_transient_rate_limit_error())
 
         result = await _add_preference(svc, 'prefer explicit imports over star imports')
 
@@ -252,7 +253,7 @@ class TestARestartMidOutage:
         self, mock_config, tmp_path, build_memory_service,
     ):
         async with _running_service(mock_config, build_memory_service, tmp_path) as before:
-            before.mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
+            injected_backends(before).mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
             await _add_preference(before, 'prefer explicit imports over star imports')
 
         async with _running_service(mock_config, build_memory_service, tmp_path) as after:
@@ -264,11 +265,11 @@ class TestARestartMidOutage:
     @pytest.mark.asyncio
     async def test_a_park_after_the_restart_pages_nothing_new(self, mock_config, tmp_path, build_memory_service):
         async with _running_service(mock_config, build_memory_service, tmp_path) as before:
-            before.mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
+            injected_backends(before).mem0.add = AsyncMock(side_effect=make_insufficient_quota_error())
             await _add_preference(before, 'prefer explicit imports over star imports')
 
         async with _running_service(mock_config, build_memory_service, tmp_path) as after:
-            after.graphiti.add_episode = AsyncMock(
+            injected_backends(after).graphiti.add_episode = AsyncMock(
                 side_effect=wrap_like_graphiti(make_insufficient_quota_error()),
             )
             await _add_episode(after, 'an episode into the outage the restart inherited')
@@ -279,7 +280,7 @@ class TestARestartMidOutage:
             [page] = _records(root, _BILLING)
             assert page.status == 'pending'
 
-            after.graphiti.add_episode = AsyncMock(return_value=None)
+            injected_backends(after).graphiti.add_episode = AsyncMock(return_value=None)
             await poll_until(
                 lambda: [r.status for r in _records(root, _BILLING)] == ['resolved'],
                 timeout=20.0, message='the inherited page was not resolved',

@@ -10,6 +10,7 @@ import zlib
 from collections.abc import Mapping
 from pathlib import Path
 
+import df_pytest_interception as interception
 import df_verify_cache_plugin as plugin
 import pytest
 from _verify_cache_plugin_fixture import (
@@ -213,13 +214,13 @@ class TestClassifyListing:
 
 class TestClassifyConnect:
     def test_a_loopback_port_this_process_bound_is_not_unkeyable(self, scope):
-        access = plugin.classify_connect(socket.AF_INET, ('127.0.0.1', 4242), scope, bound={4242})
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, ('127.0.0.1', 4242)), scope, bound={4242})
 
         assert access.read_class is not ReadClass.UNKEYABLE
 
     @pytest.mark.parametrize('address', [('127.0.0.1', 4243), ('10.1.2.3', 4242)])
     def test_another_port_or_host_is_unkeyable_naming_host_and_port(self, scope, address):
-        access = plugin.classify_connect(socket.AF_INET, address, scope, bound={4242})
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, address), scope, bound={4242})
 
         assert access.read_class is ReadClass.UNKEYABLE
         assert f'{address[0]}:{address[1]}' in access.reason
@@ -227,12 +228,18 @@ class TestClassifyConnect:
     def test_a_unix_socket_under_the_basetemp_is_not_unkeyable(self, scope):
         address = str(scope.test_tmp / 'test_x0' / 'sock')
 
-        access = plugin.classify_connect(socket.AF_UNIX, address, scope, bound=set())
+        access = plugin.classify_connect(interception.Connect(socket.AF_UNIX, address), scope, bound=set())
 
         assert access.read_class is not ReadClass.UNKEYABLE
 
+    def test_a_bytes_loopback_host_on_a_port_this_process_bound_is_not_unkeyable(self, scope):
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, (b'127.0.0.1', 8080)), scope, bound={8080})
+
+        assert access.read_class is ReadClass.SCRATCH
+        assert access.target == '127.0.0.1:8080'
+
     def test_a_unix_socket_elsewhere_is_unkeyable(self, scope):
-        access = plugin.classify_connect(socket.AF_UNIX, '/run/user/1000/bus', scope, bound=set())
+        access = plugin.classify_connect(interception.Connect(socket.AF_UNIX, '/run/user/1000/bus'), scope, bound=set())
 
         assert access.read_class is ReadClass.UNKEYABLE
         assert '/run/user/1000/bus' in access.reason
@@ -310,6 +317,35 @@ def test_connect():
         except ConnectionRefusedError:
             pass
 """
+_OS_SYSTEM = """\
+import os
+
+
+def test_os_system():
+    os.system('git rev-parse HEAD >/dev/null')
+"""
+_POSIX_SPAWN = """\
+import os
+
+
+def test_posix_spawn():
+    os.waitpid(os.posix_spawnp('git', ['git', 'rev-parse', 'HEAD'], dict(os.environ)), 0)
+"""
+#: Another layer listener's bookkeeping, made while it handles the test's own probe.
+_LISTENER_BOOKKEEPING = """\
+import os
+
+import df_pytest_interception as interception
+
+
+def _listener(call, frame):
+    os.stat('/')
+
+
+def test_listener_bookkeeping(tmp_path):
+    with interception.listening({interception.Probe}, _listener):
+        os.path.exists(tmp_path)
+"""
 
 _UNMARKED_GIT = 'tests/test_git_unmarked.py::test_git_in_repo'
 _MARKED_GIT = 'tests/test_git_marked.py::test_git_in_repo'
@@ -317,6 +353,9 @@ _TMP_GIT = 'tests/test_git_tmp.py::test_git_in_tmp_repo'
 _TRACKED_READ = 'tests/test_tracked_read.py::test_read'
 _UNTRACKED_READ = 'tests/test_untracked_read.py::test_read'
 _CONNECT_NODE = 'tests/test_connect.py::test_connect'
+_OS_SYSTEM_NODE = 'tests/test_os_system.py::test_os_system'
+_POSIX_SPAWN_NODE = 'tests/test_posix_spawn.py::test_posix_spawn'
+_BOOKKEEPING_NODE = 'tests/test_listener_bookkeeping.py::test_listener_bookkeeping'
 _ENFORCE = {plugin.ROLE_ENV: 'task', plugin.ENFORCE_ENV: '1'}
 
 
@@ -338,6 +377,9 @@ class EnforcementRepo:
             'tests/test_tracked_read.py': _READ.format(relpath='plans/x.yaml'),
             'tests/test_untracked_read.py': _READ.format(relpath='data/state.json'),
             'tests/test_connect.py': _CONNECT.format(port=self.port),
+            'tests/test_os_system.py': _OS_SYSTEM,
+            'tests/test_posix_spawn.py': _POSIX_SPAWN,
+            'tests/test_listener_bookkeeping.py': _LISTENER_BOOKKEEPING,
         })
         (root / 'data').mkdir()
         (root / 'data' / 'state.json').write_text('{}\n')
@@ -372,6 +414,9 @@ class TestEnforcement:
             _TRACKED_READ: 'PASSED',
             _UNTRACKED_READ: 'FAILED',
             _CONNECT_NODE: 'FAILED',
+            _OS_SYSTEM_NODE: 'FAILED',
+            _POSIX_SPAWN_NODE: 'FAILED',
+            _BOOKKEEPING_NODE: 'PASSED',
         }, done.stdout + done.stderr
 
     @pytest.mark.large
@@ -380,6 +425,12 @@ class TestEnforcement:
 
         assert f'subprocess {enforcement.repo.root}:' in line
         assert '@pytest.mark.repo_state' in line
+
+    @pytest.mark.large
+    def test_an_os_system_in_the_repo_names_its_cwd(self, enforcement):
+        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _OS_SYSTEM_NODE)
+
+        assert f'subprocess {enforcement.repo.root}:' in line
 
     @pytest.mark.large
     def test_an_untracked_existing_read_names_its_path(self, enforcement):
@@ -403,7 +454,7 @@ class TestEnforcement:
 
         assert done.returncode == 0, done.stdout + done.stderr
         assert set(outcomes(done.stdout).values()) == {'PASSED'}, done.stdout
-        assert len(outcomes(done.stdout)) == 6, done.stdout
+        assert len(outcomes(done.stdout)) == 9, done.stdout
 
 
 _T = 'tests/test_x.py::test_t'
@@ -929,6 +980,134 @@ class TestRecordModeReach:
 
         assert record['outcome'] == 'passed', record
         assert any('subprocess runs in the repository' in entry for entry in record['unkeyable']), record
+
+
+#: Tests that wrap os.stat/os.lstat with a delegating function of their own,
+#: as fused-memory/tests/test_amendment_delivery_boundary.py::IoTripwire does,
+#: then read a tracked file, stat an untracked one and read a function's source,
+#: on the main thread and on a worker thread; read one line of a source file
+#: linecache already caches; and, from inside the observer's own lstat of a
+#: file the test reads, read another file on a worker thread.
+_WRAPPED_STAT_FIXTURE_FILES = {
+    '.gitignore': 'data/\n',
+    'pkg/__init__.py': '',
+    'pkg/src.py': RECORD_FIXTURE_FILES['pkg/src.py'],
+    'plans/x.yaml': 'x: 1\n',
+    'plans/y.yaml': 'y: 2\n',
+    'tests/conftest.py': RECORD_FIXTURE_FILES['tests/conftest.py'],
+    'tests/test_wrapped_stat.py': '''\
+import asyncio
+import inspect
+import linecache
+import os
+import threading
+from pathlib import Path
+
+import pkg.src
+
+REPO = Path(__file__).resolve().parent.parent
+TRACKED = REPO / 'plans' / 'x.yaml'
+OTHER = REPO / 'plans' / 'y.yaml'
+UNTRACKED = REPO / 'data' / 'state.json'
+SOURCE = REPO / 'pkg' / 'src.py'
+
+linecache.getlines(str(SOURCE))
+
+
+def _delegating(replaced):
+    def traced(*args, **kwargs):
+        return replaced(*args, **kwargs)
+    return traced
+
+
+def _wrap_stats(patched):
+    for name in ('stat', 'lstat'):
+        patched.setattr(os, name, _delegating(getattr(os, name)))
+
+
+def test_main_thread(monkeypatch):
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        assert TRACKED.read_text() == 'x: 1\\n'
+        os.stat(UNTRACKED)
+        assert 'return 3' in inspect.getsource(pkg.src.K.m)
+
+
+def test_worker_thread(monkeypatch):
+    async def reads():
+        assert await asyncio.to_thread(TRACKED.read_text) == 'x: 1\\n'
+        await asyncio.to_thread(os.stat, UNTRACKED)
+
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        asyncio.run(reads())
+
+
+def test_cached_source_line(monkeypatch):
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        assert linecache.getline(str(SOURCE), 1) == 'class K:\\n'
+
+
+def test_worker_read_while_resolving(monkeypatch):
+    lstat = os.lstat
+    readers = []
+
+    def read_other_on_a_worker_first(path, *args, **kwargs):
+        if os.fspath(path) == str(TRACKED) and not readers:
+            readers.append(threading.Thread(target=OTHER.read_text))
+            readers[0].start()
+            readers[0].join(timeout=60)
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, 'lstat', read_other_on_a_worker_first)
+        assert TRACKED.read_text() == 'x: 1\\n'
+    (reader,) = readers
+    assert not reader.is_alive()
+''',
+}
+_W = 'tests/test_wrapped_stat.py::test_'
+
+
+@pytest.fixture(scope='class')
+def wrapped_stat(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
+    wrapped = RecordRepo(tmp_path_factory.mktemp('wrapped'), _WRAPPED_STAT_FIXTURE_FILES)
+    (wrapped.repo.root / 'data').mkdir()
+    (wrapped.repo.root / 'data' / 'state.json').write_text('{}\n')
+    return wrapped
+
+
+class TestRecordModeUnderATestsOwnStatWrapper:
+    @pytest.mark.large
+    @pytest.mark.parametrize('name', ['main_thread', 'worker_thread'])
+    def test_the_tests_own_accesses_are_recorded_through_its_wrapper(self, wrapped_stat, name):
+        record = wrapped_stat.tests('serial')[f'{_W}{name}']
+
+        assert record['outcome'] == 'passed', record
+        assert 'plans/x.yaml' in record['reads'], record
+        assert any('data/state.json' in entry for entry in record['unkeyable']), record
+
+    @pytest.mark.large
+    def test_the_observers_own_lstats_through_the_wrapper_are_not_recorded(self, wrapped_stat):
+        record = wrapped_stat.tests('serial')[f'{_W}main_thread']
+
+        assert record['reads'] == ['pkg/src.py', 'plans/x.yaml'], record
+        assert [entry for entry in record['unkeyable'] if 'data/state.json' not in entry] == [], record
+
+    @pytest.mark.large
+    def test_a_cached_source_line_read_under_the_wrapper_is_recorded(self, wrapped_stat):
+        record = wrapped_stat.tests('serial')[f'{_W}cached_source_line']
+
+        assert record['outcome'] == 'passed', record
+        assert 'pkg/src.py' in record['reads'], record
+
+    @pytest.mark.large
+    def test_another_threads_read_while_the_observer_resolves_a_path_is_recorded(self, wrapped_stat):
+        record = wrapped_stat.tests('serial')[f'{_W}worker_read_while_resolving']
+
+        assert record['outcome'] == 'passed', record
+        assert 'plans/y.yaml' in record['reads'], record
 
 
 _RP = 'tests/test_r.py::test_t'

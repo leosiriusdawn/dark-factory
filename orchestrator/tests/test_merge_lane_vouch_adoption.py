@@ -15,7 +15,7 @@ rows, the ``advance_main`` spy and the verify tasks.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +27,7 @@ from _merge_deep_scene import (
     _create_branch_editing,
     _ephemeral_merge_wt,
     _event_rows,
+    _events_for_task,
     _external_main_bump,
     _land_outside_the_stack,
     _local_lease,
@@ -47,13 +48,14 @@ from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT
 from _poll_responsive import poll_responsive
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.event_store import EventStore
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.types import (
     ChainResult,
     InflightEntry,
     InflightEntrySlot,
+    InflightStatus,
     InflightVerifyResult,
     MergeOutcome,
     RealMergeItem,
@@ -150,6 +152,13 @@ def _red() -> InflightVerifyResult:
     )
 
 
+def _runner_unavailable(item: RealMergeItem) -> InflightVerifyResult:
+    return InflightVerifyResult(
+        outcome=None, merge_wt=item.merge_wt,
+        status=InflightStatus.RUNNER_UNAVAILABLE, reason='ssh a-host exited 255',
+    )
+
+
 def _start_tip(s: _Scene, slot: InflightEntrySlot) -> asyncio.Task[InflightVerifyResult]:
     """Start the tip's real verify as its entry's verify task; the fake verifier passes it."""
     entry = slot.entry
@@ -167,17 +176,22 @@ async def _run_green_tip(s: _Scene, slot: InflightEntrySlot) -> InflightVerifyRe
     return result
 
 
+def _remote_lease_aborting_with(name: str, cancel_verify: Callable[[], Awaitable[int]]) -> HostLease:
+    """A REMOTE lease whose abort RPC, ``cancel_verify``, is *cancel_verify*."""
+    runner = MagicMock()
+    runner.name = name
+    runner.is_local = False
+    runner.cancel_verify = AsyncMock(side_effect=cancel_verify)
+    return HostLease(name=name, runner=runner, is_local=False)
+
+
 def _remote_lease(name: str, abort_open: asyncio.Event) -> HostLease:
-    """A REMOTE lease whose abort RPC, ``cancel_verify``, returns once *abort_open* is set."""
+    """A REMOTE lease whose abort RPC returns once *abort_open* is set."""
     async def _cancel_verify() -> int:
         await abort_open.wait()
         return 0
 
-    runner = MagicMock()
-    runner.name = name
-    runner.is_local = False
-    runner.cancel_verify = AsyncMock(side_effect=_cancel_verify)
-    return HostLease(name=name, runner=runner, is_local=False)
+    return _remote_lease_aborting_with(name, _cancel_verify)
 
 
 def _abort_sent(lease: HostLease) -> bool:
@@ -630,3 +644,44 @@ class TestAdoptionOwnsTheVerifiesItClaims:
         assert a_verify.cancelled(), 'a claimed verify must not outlive an adopter cancelled mid-teardown'
         assert a_entry.verify_task is None
         assert a_entry.lease is None
+
+    async def test_an_adopted_head_whose_verify_returns_runner_unavailable_lands_on_the_followers_verdict(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The head's finalize already waits on its own verify, which the
+        adoption's abort ends as RUNNER_UNAVAILABLE, as a transport death
+        racing the adoption does (task 13291).  The abort's reply is held until
+        that finalize is over, as the cancel RPC outlives the killed ssh."""
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        a = await _merged(s, '395')
+        t = await _merged(s, '396', onto=_commit(a))
+        verify_ends = asyncio.Event()
+        abort_reply: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+        async def _abort_ending_the_verify() -> int:
+            verify_ends.set()
+            return await abort_reply
+
+        a_verify = _held_verify(verify_ends, _runner_unavailable(a))
+        a_slot = s.frontier.append(
+            a, verify_task=a_verify, lease=_remote_lease_aborting_with('a-host', _abort_ending_the_verify),
+        )
+        t_slot = s.frontier.append(t)
+        popped = s.frontier.pop_head()
+        assert popped is a_slot.entry
+        a_finalize = asyncio.ensure_future(s.frontier.finalize(popped))
+        a_finalize.add_done_callback(lambda _: abort_reply.set_result(0))
+
+        await _run_green_tip(s, t_slot)
+
+        assert a_verify.result().status is InflightStatus.RUNNER_UNAVAILABLE
+        assert await a_finalize is True, "the head lands on the follower's verdict, not re-merged"
+        assert await s.frontier.finalize_in_order() == [True]
+        assert [call[0] for call in s.adv] == [_commit(a), _commit(t)]
+        assert _outcome(a).status == 'done'
+        assert _outcome(a).vouched_by == _tip_verdict(t_slot)
+        assert _cancel_causes(s) == [('395', 'tip_adopted')]
+        assert _verified_task_ids(s) == ['396']
+        assert not {EventType.verdict_voided, EventType.speculative_discard} & set(
+            _events_for_task(s.db_path, '395')
+        )

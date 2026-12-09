@@ -199,9 +199,6 @@ steward_max_attempts: 1
 steward_completion_timeout: 900.0
 steward_max_timeouts_per_escalation: 3
 
-# Pre-triage threshold for review suggestions (count)
-suggestion_triage_threshold: 10
-
 # Wall-clock backstop for any single agent invocation (seconds). Two live
 # uses: (1) per-role timeout fallback for a role whose FULL name (routing
 # alpha, task 2531 retired the old split('_')[0] derivation) has no
@@ -219,8 +216,8 @@ invocation_timeout: 7200.0
 # wall-clock kill only until the first assistant turn; after that it is the
 # floor of the no-new-turn idle window (see working_idle_secs below), capped by
 # invocation_timeout above. An _invoke role routed to a non-claude backend,
-# and steward and triage (steward.py::TaskSteward), keep it as a flat
-# wall-clock limit. module_tagger's value is unread: harness.py dispatches it
+# and steward (steward.py::TaskSteward), keep it as a flat wall-clock
+# limit. module_tagger's value is unread: harness.py dispatches it
 # out-of-band with no timeout.
 timeouts:
   architect: 2400
@@ -229,7 +226,6 @@ timeouts:
   reviewer: 1200
   merger: 600
   steward: 1800
-  triage: 300
   module_tagger: 300
   judge: 300
   resettled_adjudicator: 1200
@@ -405,7 +401,6 @@ models:
   reviewer: "opus"
   merger: "opus"
   steward: "opus"
-  triage: "sonnet"
   module_tagger: "haiku"
   deep_reviewer: "opus"
   judge: "sonnet"
@@ -427,7 +422,6 @@ budgets:
   reviewer: 12.0
   merger: 5.0
   steward: 5.0
-  triage: 2.0
   module_tagger: 2.0
   deep_reviewer: 15.0
   judge: 0.50
@@ -455,7 +449,6 @@ max_turns:
   reviewer: 90
   merger: 50
   steward: 100
-  triage: 25
   module_tagger: 30
   deep_reviewer: 100
   judge: 15
@@ -479,7 +472,6 @@ effort:
   reviewer: "xhigh"
   merger: "xhigh"
   steward: "high"
-  triage: "medium"
   module_tagger: "medium"
   deep_reviewer: "xhigh"
   judge: "medium"
@@ -493,7 +485,6 @@ backends:
   reviewer: "claude"
   merger: "claude"
   steward: "claude"
-  triage: "claude"
   module_tagger: "claude"
   deep_reviewer: "claude"
   judge: "claude"
@@ -746,11 +737,12 @@ merge_deep:
   # How long a built chain's links stay reserved for its tip verify (s).
   chain_reservation_timeout_secs: 7200
 
-# Chronic pool-infra flake auto-file detector (task 2358). Gated OFF until
-# reify task 5142's flaky-ledger.jsonl + chronic-flaky WARNING line substrate is
-# confirmed on the target project's main (mirrors git.offline_lane_infra_enabled).
+# reify chronic-flaky marker feed (tasks 2358, 3794): each reify WARNING line in
+# merge-verify output becomes a flake-ledger occurrence (call_site chronic_marker).
+# enabled is the hot-reloadable kill switch. The other four keys are deprecated and
+# read nowhere; they stay so existing configs still validate (flake-ledger PRD §11 Q4).
 chronic_flake:
-  enabled: false
+  enabled: true
   threshold: 3
   window: 20
   rate_limit_days: 7
@@ -774,8 +766,8 @@ flake_ledger:
 # `min_span_seconds` — a class the per-task requeue cap cannot see by design.
 # See orchestrator/src/orchestrator/zero_progress_requeue.py (module docstring)
 # for the full causal chain and why both halves of the predicate are needed.
-# Shipped ENABLED (unlike chronic_flake): it reads only TaskReport fields that
-# already exist, so no substrate gating is needed.
+# Shipped ENABLED: it reads only TaskReport fields that already exist, so no
+# substrate gating is needed.
 zero_progress_requeue:
   enabled: true
   threshold: 5
@@ -897,7 +889,8 @@ usage_cap:
   wait_for_reset: true
   probe_interval_secs: 300
   max_probe_interval_secs: 1800
-  accounts_file: "${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml"
+  # A relative path resolves against the dark-factory checkout the code runs from; USAGE_ACCOUNTS_FILE overrides it.
+  accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"
 
 # Scheduler park-and-stop trip (AFK hardening, task 1322; escalate-only since task 4688)
 #

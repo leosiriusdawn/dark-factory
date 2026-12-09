@@ -1,0 +1,71 @@
+{
+ "_rule": "Cost of building a whole-code-base definition graph, and of updating it after a landing.\n\nRun:  cd <scratch>/closure2 && PYTHONDONTWRITEBYTECODE=1       nice -n 19 <main-checkout>/.venv/bin/python -B buildcost.py\nWrites buildcost.json beside this script. CPU seconds (time.process_time) of this one process.\n\nTREE     fn/py_sources.json: every first-party .py file of the tree fn/closure.py was built over (306f607ec7).\nNODES    one per (file, top-level name bound by a defining statement, an import, or inside a side statement),\n         and one per file (\"the file whole\", content hash).\nEDGES    a defining or side statement -> each top-level name of its file it refers to (import-surface form);\n         an import binding -> the (file, name) it resolves to for every attribute rest used in the file,\n         following first-party imports; a module object, or a name the target does not bind -> the target's\n         file node; a file node -> each import binding of its file.\nHASH     Tarjan SCCs; per SCC in reverse topological order, sha1 over the members' own hashes and the\n         successor SCCs' hashes: one hash per definition covering everything it reaches.\nUPDATE   per landing: re-parse only the changed .py files, rebuild the edges of the changed files and of every\n         file with an edge into one, then recompute SCCs and hashes in full.\n",
+ "files": 5560,
+ "bytes": 138458418,
+ "cold": {
+  "parse_cpu": 143.871244395,
+  "edges_cpu": 15.91883479500001,
+  "scc_hash_cpu": 2.442968396999987,
+  "total_cpu": 162.233047587,
+  "total_wall": 234.72667307499796,
+  "unparsable_files": 0
+ },
+ "shape": {
+  "nodes": 216616,
+  "definitions": 211056,
+  "edges": 424504,
+  "sccs": 216552,
+  "largest_scc": 15,
+  "largest_scc_files": 1,
+  "sccs_over_1": 25
+ },
+ "edge_kinds": {
+  "file": 211056,
+  "imp": 61376,
+  "ann_var": 8574,
+  "ref": 62553,
+  "ann_fn": 80049,
+  "imp_tc": 896
+ },
+ "py_files_changed_per_landing": {
+  "landings_with_py_change": 220,
+  "of": 238,
+  "median": 7,
+  "max": 1408
+ },
+ "updates": [
+  {
+   "landing": "418940cadd414a5cdbd0a52aacd18d746056f9c9",
+   "py_files_changed": 7,
+   "reparse_cpu": 0.08491551599999525,
+   "edge_files_rebuilt": 5560,
+   "edges_cpu": 18.200105897000014,
+   "scc_hash_cpu": 2.6047178849999852,
+   "total_cpu": 21.155140088000024,
+   "added_or_removed_file": true,
+   "definitions_whose_hash_moved": 257
+  },
+  {
+   "landing": "7a08281d937d53c0559d8dba98eb25efd85f8ad2",
+   "py_files_changed": 7,
+   "reparse_cpu": 0.4536471600000027,
+   "edge_files_rebuilt": 5560,
+   "edges_cpu": 17.794548410999994,
+   "scc_hash_cpu": 2.6721173759999886,
+   "total_cpu": 21.265994984000002,
+   "added_or_removed_file": true,
+   "definitions_whose_hash_moved": 1159
+  },
+  {
+   "landing": "d9ad84e5ba1491d3dd6d165a5805398af4054c49",
+   "py_files_changed": 7,
+   "reparse_cpu": 0.0738492990000168,
+   "edge_files_rebuilt": 5560,
+   "edges_cpu": 17.885546503,
+   "scc_hash_cpu": 2.723964819999992,
+   "total_cpu": 21.044353255000033,
+   "added_or_removed_file": true,
+   "definitions_whose_hash_moved": 151
+  }
+ ]
+}

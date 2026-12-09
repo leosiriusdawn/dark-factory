@@ -22,7 +22,7 @@ EACCES denials are recorded in `docs/sandbox-containment-probe-report.md` (γ4).
 **Landlock** is the supported fleet backend, and every factory target that
 enables the sandbox pins `backend: landlock` explicitly. `auto` would take the
 first available of landlock, bwrap and none
-(`orchestrator/src/orchestrator/agents/sandbox_dispatch.py::resolve_active_backend`),
+(`shared/src/shared/sandbox/backends.py::resolve_available_backend`),
 so a host that lost landlock would drop to bwrap, under which Bun v1.3.13
 segfaulted on kernel 6.17. bwrap is **legacy passthrough** (D10): it inherits
 the write set through the backend-agnostic `writable_modules`/`writable_extras`
@@ -33,8 +33,8 @@ params, but gets no parity work and is not what the fleet runs.
 - Landlock enforcement is **validated on x86_64 only**; the fleet host reports
   `uname -m` = `x86_64`. Both implementations hardcode syscall numbers 444–446
   and declare an x86_64 assumption, with no runtime architecture gate
-  (`orchestrator/src/orchestrator/agents/landlock.py::SYS_landlock_create_ruleset`,
-  `orchestrator/src/orchestrator/agents/landlock_exec.py`).
+  (`shared/src/shared/sandbox/landlock.py::SYS_landlock_create_ruleset`,
+  `shared/src/shared/sandbox/landlock_exec.py`).
 - 444–446 are the kernel's unified numbers, the same in `asm-generic/unistd.h`
   (aarch64, riscv64, …) and on i386, so the constants are probably not what a
   port must change; validation and an architecture gate are. x32, alpha and
@@ -47,7 +47,10 @@ Fail-closed on any host. If the landlock ABI probe fails (kernel older than
 `orchestrator/src/orchestrator/agents/sandbox_dispatch.py::resolve_backend_or_refuse`
 raises `SandboxUnavailable` and the sandboxed-role dispatch is **refused**
 rather than run unconfined, with one escalation per backend-state change (D4).
-`backend: none` is the explicit escape hatch.
+`backend: none` is the explicit escape hatch. Reconciliation stage agents
+resolve through the same shared function and refuse with
+`RemediationSandboxUnavailable`
+(`fused-memory/src/fused_memory/reconciliation/sandbox_guard.py::resolve_recon_sandbox_wrap`).
 
 ## What it does not cover (PRD §"Out of scope (explicit)")
 
@@ -58,6 +61,54 @@ rather than run unconfined, with one escalation per backend-state change (D4).
   so the hook-gated direct-main docs commit works without a steward fallback
   (PRD §Docs-only main grant).
 - merger, steward and architect Bash are not confined.
+
+## Tool caches
+
+- **The rule.** The write set never gains a row for a tool's home-directory
+  cache (`~/.npm`, `~/.cargo`, `~/.gradle`, ...). The reasons are task 3686's
+  (`docs/toolcall-xml-leak-sweep-2026-08-05/investigation.md` §"Decision (2)"):
+  the grant reaches every sandboxed role, it inverts worktree containment, and
+  a sandboxed write there is later read by unsandboxed processes on the host.
+- **Harness redirect.**
+  `orchestrator/src/orchestrator/agents/write_set.py::sandbox_tool_env`
+  redirects each pure-cache env var under the dispatch's task root,
+  `.task-meta/task-<id>/` (contract row 2b), for every sandboxed invocation. A
+  pure-cache var relocates only content the tool re-fetches or re-derives on a
+  miss, so the redirect changes cost, never what a tool builds. One visible
+  effect: an `npx <pkg>` with no local install resolves the registry's current
+  version into the fresh cache rather than whatever `~/.npm/_npx` held. It is
+  the base layer of the agent env: `role_env_overrides` overrides it for every
+  role, and the global `env_overrides` does too for implementer and debugger
+  (`orchestrator/src/orchestrator/config.py::ENV_OVERRIDE_ROLES`); nothing
+  else does. Being an env var, it also outranks every npmrc file, because npm
+  reads `npm_config_*` before any npmrc. A project whose `.npmrc` sets
+  `cache=` keeps that cache for its sandboxed roles only by also setting
+  `npm_config_cache` in `role_env_overrides` for them.
+  Today it covers `npm_config_cache`, at `<task root>/npm-cache`. The cache is
+  cold once per task and warm across that task's re-dispatches.
+  `orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc` reclaims it
+  together with the task root once the task is terminal and past
+  `task_meta_gc.grace_days`; a large cache lengthens that sweep's per-root
+  mtime walk. It is not the lane root, because a cold per-task worktree's lane
+  root is never removed: `GitOps.cleanup_worktree` leaves it, and TaskMetaGc
+  sweeps only `task-<id>` roots.
+- **Project-owned.** A var that also relocates config, installed tools, data
+  or a build's identity is never set by the harness. A project that needs one
+  sets it in `role_env_overrides`, and in `verify_env` as well when build
+  identity couples:
+  - `CARGO_HOME`: reify keeps the agent and verify values in lockstep, because
+    cargo's fingerprint embeds the registry source path. A harness default
+    would dirty every registry dep in a `target/` shared with verify.
+  - `GRADLE_USER_HOME`: know-live sets it. The dir also holds
+    `gradle.properties` and `init.d`.
+  - `CODE_INDEX_PATH`, `UV_TOOL_DIR`: reify's jcodemunch scripts redirect
+    these. The index and the installed tools are what the tool reads.
+- **Predating grants.** `~/.cache/uv` (row 7) and `~/.cache/tree-sitter`
+  (row 8, task 3382) stay as they are.
+- **Missing directories.** `ensure_sandbox_dirs` pre-creates every granted
+  carve-out outside the sandbox, and both backends name a dropped grant. A
+  redirect target needs neither: row 2b exists from `TaskArtifacts.init`, and
+  the tool creates its own cache dir beneath it.
 
 ## Census
 
@@ -124,3 +175,10 @@ systemctl --user list-units 'orchestrator-*.service' --no-legend
   and their agents take their fixture project's `role_env_overrides`. It
   replaced D12, the eval runner's forced `enabled: false` (S1 μ, task 9849).
 - Each sibling's own registry holds its row; nothing in this repo does.
+- The §Tool caches redirect: `orchestrator/tests/test_write_set.py::TestSandboxToolEnv`
+  (derivation, inside the task root and reclaimed with it by the task-meta GC,
+  and that project-owned homes are absent),
+  `orchestrator/tests/test_workflow_sandbox_events.py::TestInvokeRedirectsToolCaches`
+  (delivery to sandboxed roles only, project override wins) and
+  `orchestrator/tests/test_sandbox_enforcement_matrix.py` row 08c (real
+  landlock: the redirect target is creatable, `~/.npm` stays read-only).

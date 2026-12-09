@@ -9,22 +9,27 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _curator_helpers import (
     ExhaustibleEmbedder,
     exhaustible_embedder,
     in_memory_corpus_curator,
+    keyed_embedder,
     make_config,
 )
+from _fused_memory_tool_surface import FUSED_MEMORY_TOOL_PREFIX, registered_fused_memory_tools
+from _hermetic_task_stack import hermetic_task_stack
+from _out_of_band_task_writes import write_task_out_of_band
 from mcp.server.fastmcp import FastMCP
+from qdrant_client import AsyncQdrantClient
 
 from fused_memory.middleware.curator_types import CandidateTask
-from fused_memory.middleware.task_curator import CorpusSearchError, TaskCurator
+from fused_memory.middleware.task_curator import CorpusSearchError, NoStoredVectorError, TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -168,6 +173,179 @@ class TestSearchCorpus:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Curator layer: TaskCurator.search_corpus_near_task
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+_NEAR_TASK_DIRECTIONS = {
+    'kwOrigin': [1.0, 0.0, 0.0],
+    'kwNearby': [0.9, 0.43589, 0.0],
+    'kwFaraway': [0.2, 0.0, 0.9798],
+    'kwExcluded': [0.95, 0.31225, 0.0],
+}
+_NEAR_TASK_PROJECT = 'p'
+
+
+@asynccontextmanager
+async def _near_task_corpus(
+    qdrant_client: AsyncQdrantClient | None = None,
+) -> AsyncIterator[tuple[TaskCurator, Any]]:
+    """A curator whose corpus holds origin N=1, near=2, far=3 and excluded x=4, and its embedder."""
+    embedder = keyed_embedder(_NEAR_TASK_DIRECTIONS)
+    curator = in_memory_corpus_curator(embedder, qdrant_client=qdrant_client)
+    try:
+        for task_id, keyword in (('1', 'kwOrigin'), ('2', 'kwNearby'), ('3', 'kwFaraway'), ('4', 'kwExcluded')):
+            await curator.record_task(task_id, CandidateTask(title=f'task {keyword}'), _NEAR_TASK_PROJECT)
+        yield curator, embedder
+    finally:
+        await curator.close()
+
+
+class TestSearchCorpusNearTask:
+    @pytest.mark.asyncio
+    async def test_neighbours_rank_by_the_stored_vector_and_leave_out_the_task_and_exclusions(self):
+        async with _near_task_corpus() as (curator, _):
+            hits = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.0, exclude_task_ids=['4'],
+            )
+            query_hits = await curator.search_corpus('task kwNearby', _NEAR_TASK_PROJECT, score_threshold=0.0)
+
+        assert [hit['task_id'] for hit in hits] == ['2', '3']
+        assert hits[0]['score'] > hits[1]['score']
+        assert {frozenset(hit) for hit in hits} == {frozenset(query_hits[0])}
+        assert hits[0]['title'] == 'task kwNearby'
+
+    @pytest.mark.asyncio
+    async def test_limit_and_score_threshold_are_honoured(self):
+        async with _near_task_corpus() as (curator, _):
+            above_threshold = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.5, exclude_task_ids=['4'],
+            )
+            limited = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=1, score_threshold=0.0,
+            )
+
+        assert [hit['task_id'] for hit in above_threshold] == ['2']
+        assert [hit['task_id'] for hit in limited] == ['4']
+
+    @pytest.mark.asyncio
+    async def test_no_embedding_call_is_made(self):
+        async with _near_task_corpus() as (curator, embedder):
+            before = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.0,
+            )
+            embedder.exhaust()
+            after = await curator.search_corpus_near_task(
+                '1', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.0,
+            )
+
+        assert [hit['task_id'] for hit in after] == [hit['task_id'] for hit in before] == ['4', '2', '3']
+
+    @pytest.mark.asyncio
+    async def test_a_task_never_recorded_has_no_stored_vector(self):
+        async with _near_task_corpus() as (curator, _):
+            with pytest.raises(NoStoredVectorError) as raised:
+                await curator.search_corpus_near_task(
+                    '99', _NEAR_TASK_PROJECT, limit=10, score_threshold=0.0,
+                )
+
+        assert (raised.value.project_id, raised.value.task_id) == (_NEAR_TASK_PROJECT, '99')
+        assert raised.value.error_type == 'NoStoredVector'
+
+    @pytest.mark.asyncio
+    async def test_a_project_with_no_collection_has_no_stored_vector_and_gains_none(self):
+        client = AsyncQdrantClient(location=':memory:')
+        curator = in_memory_corpus_curator(keyed_embedder(_NEAR_TASK_DIRECTIONS), qdrant_client=client)
+        try:
+            with pytest.raises(NoStoredVectorError) as raised:
+                await curator.search_corpus_near_task('1', 'never_filed', limit=10, score_threshold=0.0)
+            collections = (await client.get_collections()).collections
+        finally:
+            await curator.close()
+
+        assert (raised.value.project_id, raised.value.task_id) == ('never_filed', '1')
+        assert collections == []
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_qdrant_raises_corpus_search_error(self):
+        config = make_config()
+        config.mem0.qdrant_url = 'http://127.0.0.1:9'
+        curator = TaskCurator(
+            config=config, taskmaster=None,
+            embedder=exhaustible_embedder(), qdrant_client=None,
+        )
+        try:
+            with pytest.raises(CorpusSearchError):
+                await curator.search_corpus_near_task('1', 'p', limit=10, score_threshold=0.0)
+        finally:
+            await curator.close()
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Interceptor layer: TaskInterceptor.similar_tasks over a real task store
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class TestSimilarTasks:
+    @pytest.mark.asyncio
+    async def test_neighbours_leave_out_the_task_and_everything_spawned_from_it(self, tmp_path):
+        curator = in_memory_corpus_curator(keyed_embedder({'kwShared': [1.0]}))
+        async with hermetic_task_stack(tmp_path, curator=curator) as stack:
+            origin = await stack.file_task('origin kwShared')
+            child_str = await stack.file_task('child one kwShared', metadata={'spawned_from': origin})
+            child_int = await stack.file_task('child two kwShared', metadata={'spawned_from': int(origin)})
+            open_task = await stack.file_task('unrelated open kwShared')
+            done_task = await stack.file_task('unrelated done kwShared')
+            write_task_out_of_band(stack.root, done_task, status='done')
+
+            reply = await stack.interceptor.similar_tasks(stack.root, origin)
+
+        assert list(reply) == ['results']
+        statuses = {hit['task_id']: hit['status'] for hit in reply['results']}
+        assert statuses == {open_task: 'pending', done_task: 'done'}
+        assert not {origin, child_str, child_int} & set(statuses)
+
+    @pytest.mark.asyncio
+    async def test_a_task_with_no_stored_vector_answers_no_stored_vector(self, tmp_path):
+        curator = in_memory_corpus_curator(keyed_embedder({'kwShared': [1.0]}))
+        async with hermetic_task_stack(tmp_path, curator=curator) as stack:
+            await stack.file_task('filed kwShared')
+            reply = await stack.interceptor.similar_tasks(stack.root, '999')
+
+        assert set(reply) == {'error', 'error_type', 'task_id'}
+        assert reply['error_type'] == 'NoStoredVector'
+        assert reply['task_id'] == '999'
+        assert '999' in reply['error']
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_corpus_answers_degraded_as_search_tasks_does(self, tmp_path):
+        config = make_config()
+        config.mem0.qdrant_url = 'http://127.0.0.1:9'
+        curator = TaskCurator(
+            config=config, taskmaster=None, embedder=exhaustible_embedder(), qdrant_client=None,
+        )
+        async with hermetic_task_stack(tmp_path, curator=curator) as stack:
+            similar = await stack.interceptor.similar_tasks(stack.root, '1')
+            searched = await stack.interceptor.search_tasks(stack.root, 'anything')
+
+        assert set(similar) == set(searched) == {
+            'results', 'degraded', 'error', 'error_type', 'billing_exhausted',
+        }
+        assert similar['results'] == []
+        assert similar['degraded'] is True
+        assert similar['error_type'] == searched['error_type']
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_curator_answers_as_search_tasks_does(self, tmp_path):
+        async with hermetic_task_stack(tmp_path) as stack:
+            similar = await stack.interceptor.similar_tasks(stack.root, '1')
+            searched = await stack.interceptor.search_tasks(stack.root, 'anything')
+
+        assert similar == searched
+        assert similar['error_type'] == 'ConfigurationError'
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # MCP tool layer: search_tasks
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -230,6 +408,98 @@ async def test_search_tasks_rejects_nonpositive_limit():
 
     assert result['error_type'] == 'ValidationError'
     mock_interceptor.search_tasks.assert_not_called()
+
+
+def _similar_server(reply: dict[str, Any] | None = None) -> tuple[FastMCP, AsyncMock]:
+    interceptor = AsyncMock()
+    interceptor.similar_tasks = AsyncMock(return_value=reply or {'results': []})
+    interceptor.search_tasks = AsyncMock(return_value={'results': []})
+    return create_mcp_server(_make_mock_service(), interceptor), interceptor
+
+
+async def _call_search_tasks(server: FastMCP, **arguments: Any) -> dict[str, Any]:
+    return await server._tool_manager.call_tool('search_tasks', {'project_root': PROJECT_ROOT, **arguments})
+
+
+class TestSearchTasksSimilarToMode:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('reply', [
+        {'results': [{'task_id': '7', 'status': 'pending', 'score': 0.8}]},
+        {'error': 'task 42 has no vector', 'error_type': 'NoStoredVector', 'task_id': '42'},
+    ])
+    async def test_similar_to_dispatches_to_similar_tasks_and_passes_its_reply_through(self, reply):
+        server, interceptor = _similar_server(reply)
+
+        result = await _call_search_tasks(server, similar_to='42')
+
+        assert result == reply
+        interceptor.similar_tasks.assert_awaited_once_with(ANY, '42', limit=10, score_threshold=0.3)
+        interceptor.search_tasks.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_int_similar_to_is_accepted_as_its_decimal_text(self):
+        server, interceptor = _similar_server()
+
+        await _call_search_tasks(server, similar_to=42)
+
+        assert interceptor.similar_tasks.await_args.args[1] == '42'
+
+    @pytest.mark.asyncio
+    async def test_both_query_and_similar_to_is_a_validation_error_naming_both(self):
+        server, interceptor = _similar_server()
+
+        result = await _call_search_tasks(server, query='parser bug', similar_to='42')
+
+        assert result['error_type'] == 'ValidationError'
+        assert 'query' in result['error'] and 'similar_to' in result['error']
+        interceptor.similar_tasks.assert_not_called()
+        interceptor.search_tasks.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_neither_query_nor_similar_to_is_a_validation_error(self):
+        server, interceptor = _similar_server()
+
+        result = await _call_search_tasks(server)
+
+        assert result['error_type'] == 'ValidationError'
+        assert 'query' in result['error'] and 'similar_to' in result['error']
+        interceptor.search_tasks.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('similar_to', ['0', 'abc', '15.2', str(2**63), 2**63, -4])
+    async def test_a_similar_to_that_is_no_task_id_is_a_validation_error(self, similar_to):
+        server, interceptor = _similar_server()
+
+        result = await _call_search_tasks(server, similar_to=similar_to)
+
+        assert result['error_type'] == 'ValidationError'
+        assert 'similar_to' in result['error'] and str(similar_to) in result['error']
+        interceptor.similar_tasks.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_limit_is_clamped_in_similar_to_mode(self):
+        server, interceptor = _similar_server()
+
+        await _call_search_tasks(server, similar_to='42', limit=500)
+
+        assert interceptor.similar_tasks.await_args.kwargs['limit'] == 100
+
+    @pytest.mark.asyncio
+    async def test_query_mode_still_dispatches_to_search_tasks(self):
+        server, interceptor = _similar_server()
+
+        await _call_search_tasks(server, query='parser bug', limit=5, score_threshold=0.6)
+
+        interceptor.search_tasks.assert_awaited_once_with(
+            project_root=ANY, query='parser bug', limit=5, score_threshold=0.6,
+        )
+        interceptor.similar_tasks.assert_not_called()
+
+    def test_the_live_schema_makes_query_optional_and_lists_the_new_params(self):
+        schema = registered_fused_memory_tools()[f'{FUSED_MEMORY_TOOL_PREFIX}search_tasks'].inputSchema
+
+        assert schema.get('required', []) == ['project_root']
+        assert {'similar_to', 'caller_agent_id', 'caller_task_id', 'query'} <= set(schema['properties'])
 
 
 @pytest.mark.asyncio

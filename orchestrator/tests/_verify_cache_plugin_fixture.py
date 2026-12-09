@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+import df_pytest_interception
 import df_verify_cache_plugin
 from _git_fixtures import RepoSeed, build_repo
 from _orch_helpers import git_env_with_ceiling
@@ -38,10 +39,12 @@ _OUTER_SESSION_PREFIXES = ('DF_VERIFY_', 'PYTEST_', 'COV_CORE_', 'COVERAGE_')
 
 
 def plugin_seed_files() -> dict[str, str]:
-    """The files every plugin-armed fixture repository needs: a copy of
-    df_verify_cache_plugin, a root conftest arming it, and a pytest.ini."""
+    """The files every plugin-armed fixture repository needs: copies of
+    df_verify_cache_plugin and the interception layer it listens to, a root
+    conftest arming it, and a pytest.ini."""
     return {
         'df_verify_cache_plugin.py': Path(df_verify_cache_plugin.__file__).read_text(encoding='utf-8'),
+        'df_pytest_interception.py': Path(df_pytest_interception.__file__).read_text(encoding='utf-8'),
         'pytest.ini': '[pytest]\n',
         'conftest.py': _ROOT_CONFTEST,
     }

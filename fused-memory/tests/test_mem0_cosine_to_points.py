@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _injected_backends import injected_backends
 from _qdrant_responses import missing_collection_404
 from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as qmodels
@@ -159,7 +160,7 @@ class TestCosineToMemories:
         self, mock_config, qdrant, embedder, build_memory_service,
     ):
         service = build_memory_service(mock_config)
-        qdrant_patch, instance_patch = _bind(service.mem0, qdrant, embedder)
+        qdrant_patch, instance_patch = _bind(injected_backends(service).mem0, qdrant, embedder)
         with qdrant_patch, instance_patch:
             scores = await service.cosine_to_memories(
                 query='the write', memory_ids=[IDS['B']], project_id=PROJECT,

@@ -1,0 +1,14 @@
+F2ci                   pooled  87.74  orchestrator  78.68  pooled.json  87.74  OK
+WIDE                   pooled  84.50  orchestrator  71.69  pooled.json  84.50  OK
+R_s1                   pooled  79.77  orchestrator  66.97  pooled.json  79.77  OK
+R_s1_runs              pooled  83.36  orchestrator  67.71  pooled.json  83.36  OK
+R_noann                pooled  80.63  orchestrator  67.45  pooled.json  80.63  OK
+R_noann_runs           pooled  83.90  orchestrator  68.64  pooled.json  83.90  OK
+F2ci|worker            pooled  77.02  orchestrator  59.79  pooled.json  77.02  OK
+F2ci|closure           pooled  82.22  orchestrator  69.98  pooled.json  82.22  OK
+R_s1|worker            pooled  70.26  orchestrator  50.47  pooled.json  70.26  OK
+R_s1|closure           pooled  75.65  orchestrator  61.16  pooled.json  75.65  OK
+R_s1_runs|worker       pooled  73.42  orchestrator  51.26  pooled.json  73.42  OK
+R_s1_runs|closure      pooled  78.70  orchestrator  61.67  pooled.json  78.70  OK
+R_noann_runs|worker    pooled  73.98  orchestrator  52.45  pooled.json  73.98  OK
+R_noann_runs|closure   pooled  79.13  orchestrator  62.49  pooled.json  79.13  OK

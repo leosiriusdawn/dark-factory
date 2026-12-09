@@ -184,20 +184,26 @@ def test_the_plan_tools_family_is_exactly_the_roles_tested_here():
     ('role', 'granted', 'withheld'),
     [
         pytest.param(
-            ARCHITECT, {'create_plan', 'add_plan_step', 'confirm_plan', 'supersede_design_decision'},
+            ARCHITECT,
+            {
+                'create_plan', 'add_plan_step', 'confirm_plan', 'supersede_design_decision',
+                'record_premise_correction',
+            },
             {'mark_step_done', 'record_step_deviation'}, id='architect',
         ),
         pytest.param(
             IMPLEMENTER, {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file'},
-            {'create_plan', 'confirm_plan', 'supersede_design_decision'}, id='implementer',
+            {'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction'},
+            id='implementer',
         ),
         pytest.param(
             DEBUGGER, {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file'},
-            {'create_plan', 'confirm_plan', 'supersede_design_decision'}, id='debugger',
+            {'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction'},
+            id='debugger',
         ),
         pytest.param(
             SIMPLE_TASK, {'create_plan', 'confirm_plan', 'mark_step_done', 'supersede_design_decision'},
-            {'record_step_deviation'}, id='simple_task',
+            {'record_step_deviation', 'record_premise_correction'}, id='simple_task',
         ),
     ],
 )
@@ -216,7 +222,7 @@ async def test_a_dispatch_exposes_exactly_its_roles_plan_tools_allowlist(tmp_pat
     await _seed_plan(artifacts)
     config = compose_invocation_mcp_config(
         role, mcp=None, escalation_url=None, cwd=worktree, task_root=artifacts.task_root,
-        strict_mcp_config=False,
+        strict_mcp_config=False, sandboxed=role.sandboxed,
     )
     assert config is not None
     args = config['mcpServers']['plan-tools']['args']

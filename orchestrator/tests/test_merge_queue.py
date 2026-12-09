@@ -21,6 +21,7 @@ from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
+    LaneRun,
     VerifyScript,
     fails,
     hangs_until,
@@ -45,6 +46,7 @@ from _orch_helpers import (
     pydantic_spec,
     wait_responsive,
 )
+from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
 from _verify_result_doubles import fake_verify_result, real_verify_result
 
@@ -2145,6 +2147,7 @@ class TestSpeculativeMergeWorker:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.test_output = ''
             result.passed = True
             result.summary = ''
             return result
@@ -2185,6 +2188,7 @@ class TestSpeculativeMergeWorker:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.test_output = ''
             result.passed = True
             result.summary = ''
             return result
@@ -2293,11 +2297,13 @@ class TestSpeculativeMergeWorker:
     async def test_speculative_events_emitted(
         self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
     ):
-        """speculative_merge event emitted when N+1 is speculatively merged.
-        speculative_discard event emitted when N fails and N+1 is discarded.
+        """N+1 enqueued while N verifies alone is speculatively merged onto
+        N's commit, which emits speculative_merge. N's red verdict discards
+        that stack (speculative_discard, previous_failed). N+1 then re-merges
+        onto main and lands.
         """
-        db_path = tmp_path / 'events.db'
-        event_store = EventStore(db_path=db_path, run_id='test-run')
+        store = EventBellStore(tmp_path / 'events.db', run_id='test-run')
+        n1_stacked = store.bell(EventType.speculative_merge, 'ev-n1')
 
         wt_n = await _make_branch_with_file(
             git_ops, 'ev-n', 'file_ev_n.py', 'ev_n = 1\n',
@@ -2306,52 +2312,65 @@ class TestSpeculativeMergeWorker:
             git_ops, 'ev-n1', 'file_ev_n1.py', 'ev_n1 = 2\n',
         )
 
-        async def _fail_n_pass_n1(merge_wt, cfg, module_configs, task_files=None):
-            n_present = (merge_wt / 'file_ev_n.py').exists()
-            n1_present = (merge_wt / 'file_ev_n1.py').exists()
-            # Speculative verify of N: N present, N+1 not yet merged → fail.
-            # Any other shape means N+1 was re-verified after N failed (which
-            # contradicts the discard-on-failure contract) — fail loudly
-            # rather than silently returning pass.
-            if n_present and not n1_present:
-                return fake_verify_result(passed=False, summary='N failed')
-            raise AssertionError(
-                f'unexpected verify call: n_present={n_present}, '
-                f'n1_present={n1_present} — N+1 should have been discarded '
-                f'after N failed, not re-verified'
-            )
-
+        n_verifying, n_release = asyncio.Event(), asyncio.Event()
+        verifier = FakeVerifier(scripts={
+            'ev-n': VerifyScript(
+                result=fails(category='test_failure', summary='N failed').result,
+                entered=n_verifying, release=n_release,
+            ),
+        })
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
-        worker_task = asyncio.create_task(worker.run())
+        lane = make_lane(git_ops, queue, verifier=verifier, event_store=store)
+        req_n = _make_request('ev-n', 'ev-n', wt_n, config)
+        req_n1 = _make_request('ev-n1', 'ev-n1', wt_n1, config)
 
-        with patch(
-            'orchestrator.merge_lane.worker.run_scoped_verification',
-            side_effect=_fail_n_pass_n1,
-        ):
-            req_n = _make_request('ev-n', 'ev-n', wt_n, config)
-            req_n1 = _make_request('ev-n1', 'ev-n1', wt_n1, config)
+        async with running_lane(lane) as run:
             await queue.put(req_n)
+            await run.reaches(n_verifying, label='ev-n verifying alone', unresolved=(req_n,))
             await queue.put(req_n1)
-            await wait_responsive(
-                req_n.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='ev-n: MergeOutcome',
+            await run.reaches(
+                n1_stacked, label='ev-n1 stacked on ev-n', unresolved=(req_n, req_n1),
             )
-            await wait_responsive(
-                req_n1.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='ev-n1: MergeOutcome',
+            n_release.set()
+            outcome_n = await wait_responsive(
+                run.outcome(req_n), timeout=RESPONSIVE_WAIT_WALL_CAP, label='ev-n: MergeOutcome',
+            )
+            outcome_n1 = await wait_responsive(
+                run.outcome(req_n1), timeout=RESPONSIVE_WAIT_WALL_CAP,
+                label='ev-n1: MergeOutcome',
             )
 
-        conn = sqlite3.connect(str(db_path))
-        rows = conn.execute(
-            "SELECT event_type, task_id FROM events ORDER BY id"
-        ).fetchall()
-        conn.close()
+        assert outcome_n.status == 'blocked', f'N: {outcome_n}'
+        assert outcome_n.failure_category == 'test_failure', f'N: {outcome_n}'
+        assert outcome_n1.status == 'done', f'N+1: {outcome_n1}'
 
-        event_types = [r[0] for r in rows]
-        assert 'speculative_merge' in event_types, f'No speculative_merge event: {event_types}'
-        assert 'speculative_discard' in event_types, f'No speculative_discard event: {event_types}'
+        with contextlib.closing(sqlite3.connect(tmp_path / 'events.db')) as conn:
+            rows = conn.execute(
+                "SELECT event_type, task_id, json_extract(data, '$.reason'), "
+                "json_extract(data, '$.base_sha') FROM events ORDER BY id"
+            ).fetchall()
+        stacked_bases = [
+            base for kind, task, _, base in rows
+            if (kind, task) == ('speculative_merge', 'ev-n1')
+        ]
+        assert stacked_bases, f'No speculative_merge for ev-n1: {rows}'
+        rc, _, _ = await _run(
+            ['git', 'cat-file', '-e', f'{stacked_bases[0]}:file_ev_n.py'],
+            cwd=git_ops.project_root,
+        )
+        assert rc == 0, f'ev-n1 was stacked on {stacked_bases[0]}, which lacks N: {rows}'
+        assert ('speculative_discard', 'ev-n1', 'previous_failed') in [
+            (kind, task, reason) for kind, task, reason, _ in rows
+        ], f'No previous_failed discard of ev-n1: {rows}'
 
-        await worker.stop()
-        await worker_task
+        _, main_n1, _ = await _run(
+            ['git', 'show', 'main:file_ev_n1.py'], cwd=git_ops.project_root,
+        )
+        assert 'ev_n1 = 2' in main_n1
+        rc, _, _ = await _run(
+            ['git', 'cat-file', '-e', 'main:file_ev_n.py'], cwd=git_ops.project_root,
+        )
+        assert rc != 0, 'the failed N must not land on main'
 
     async def test_speculative_already_merged_n_plus_1(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -3552,19 +3571,21 @@ class TestSpeculativeMergeWorker:
         q_a: asyncio.Queue[MergeRequest] = asyncio.Queue()
         w_a = SpeculativeMergeWorker(git_ops, q_a, event_store=es_a)
         wt_a = asyncio.create_task(w_a.run())
+        try:
+            lane_a = LaneRun(wt_a)
+            with patch('orchestrator.merge_lane.worker.run_scoped_verification', _mock_verify_pass()):
+                req_n = _make_request('sphase-n', 'sphase-n', wt_n, config)
+                req_n1 = _make_request('sphase-n1', 'sphase-n1', wt_n1, config)
+                await q_a.put(req_n)
+                await q_a.put(req_n1)
+                out_n = await lane_a.outcome(req_n, timeout=None)
+                out_n1 = await lane_a.outcome(req_n1, timeout=None)
 
-        with patch('orchestrator.merge_lane.worker.run_scoped_verification', _mock_verify_pass()):
-            req_n = _make_request('sphase-n', 'sphase-n', wt_n, config)
-            req_n1 = _make_request('sphase-n1', 'sphase-n1', wt_n1, config)
-            await q_a.put(req_n)
-            await q_a.put(req_n1)
-            out_n = await wait_responsive(req_n.result, label='sphase-n: MergeOutcome')
-            out_n1 = await wait_responsive(req_n1.result, label='sphase-n1: MergeOutcome')
-
-        assert out_n.status == 'done', f'N: {out_n}'
-        assert out_n1.status == 'already_merged', f'N+1: {out_n1}'
-        await w_a.stop()
-        await wt_a
+            assert out_n.status == 'done', f'N: {out_n}'
+            assert out_n1.status == 'already_merged', f'N+1: {out_n1}'
+        finally:
+            await w_a.stop()
+            await wt_a
 
         conn = sqlite3.connect(str(db_a))
         rows_a = conn.execute(
@@ -3592,23 +3613,25 @@ class TestSpeculativeMergeWorker:
         q_b: asyncio.Queue[MergeRequest] = asyncio.Queue()
         w_b = SpeculativeMergeWorker(git_ops, q_b, event_store=es_b)
         wt_b = asyncio.create_task(w_b.run())
+        try:
+            lane_b = LaneRun(wt_b)
+            with patch('orchestrator.merge_lane.worker.run_scoped_verification', _mock_verify_pass()):
+                req_n2 = _make_request('sphase-n2', 'sphase-n2', wt_n2, config)
+                req_cfl = _make_request('sphase-cfl', 'sphase-cfl', wt_cfl, config)
+                await q_b.put(req_n2)
+                await q_b.put(req_cfl)
+                out_n2 = await lane_b.outcome(req_n2, timeout=None)
+                out_cfl = await lane_b.outcome(req_cfl, timeout=None)
 
-        with patch('orchestrator.merge_lane.worker.run_scoped_verification', _mock_verify_pass()):
-            req_n2 = _make_request('sphase-n2', 'sphase-n2', wt_n2, config)
-            req_cfl = _make_request('sphase-cfl', 'sphase-cfl', wt_cfl, config)
-            await q_b.put(req_n2)
-            await q_b.put(req_cfl)
-            out_n2 = await wait_responsive(req_n2.result, label='sphase-n2: MergeOutcome')
-            out_cfl = await wait_responsive(req_cfl.result, label='sphase-cfl: MergeOutcome')
-
-        assert out_n2.status == 'done', f'N2: {out_n2}'
-        # task-1892: the conflicting request is diverted to 'blocked'.
-        assert out_cfl.status == 'blocked', f'Conflict: {out_cfl}'
-        assert NEEDS_REBASE_REASON_PREFIX in out_cfl.reason, (
-            f'Expected rebase-conflict escalation reason, got: {out_cfl.reason!r}'
-        )
-        await w_b.stop()
-        await wt_b
+            assert out_n2.status == 'done', f'N2: {out_n2}'
+            # task-1892: the conflicting request is diverted to 'blocked'.
+            assert out_cfl.status == 'blocked', f'Conflict: {out_cfl}'
+            assert NEEDS_REBASE_REASON_PREFIX in out_cfl.reason, (
+                f'Expected rebase-conflict escalation reason, got: {out_cfl.reason!r}'
+            )
+        finally:
+            await w_b.stop()
+            await wt_b
 
         conn = sqlite3.connect(str(db_b))
         rows_b = conn.execute(
@@ -5939,6 +5962,7 @@ class TestMergeVerifyColdTimeout:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.test_output = ''
             result.passed = True
             result.summary = ''
             result.timed_out = False
@@ -5976,6 +6000,7 @@ def _mock_verify_timeout():
     """Return a mock that makes run_scoped_verification time out."""
     async def _fake(*args, **kwargs):
         result = AsyncMock()
+        result.test_output = ''
         result.passed = False
         result.summary = 'Verification timed out'
         result.timed_out = True
@@ -6051,6 +6076,7 @@ class TestMergeVerifyTimeoutLoopBreaker:
             nonlocal verify_call_count
             verify_call_count += 1
             result = AsyncMock()
+            result.test_output = ''
             result.passed = False
             result.summary = 'Verification timed out'
             result.timed_out = True
@@ -10612,6 +10638,7 @@ class TestGroupMergeRequestTrainVerifyRole:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.test_output = ''
             result.passed = True
             result.summary = ''
             return result

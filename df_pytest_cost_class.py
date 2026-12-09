@@ -13,28 +13,26 @@ import asyncio
 import contextlib
 import enum
 import functools
-import glob
-import inspect
-import ipaddress
-import itertools
+import io
 import json
 import os
 import shlex
 import socket
 import stat
-import subprocess
+import string
 import sys
 import tempfile
 import threading
-import time
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import MappingProxyType
+from types import FrameType, MappingProxyType
 from typing import Any
 
 import pytest
+
+import df_pytest_interception as interception
 
 REPO_ROOT = Path(__file__).resolve().parent
 
@@ -96,10 +94,13 @@ HOST_EXECUTABLES = frozenset({
     'systemctl', 'journalctl', 'loginctl', 'crontab', 'systemd-run', 'busctl',
 })
 SLEEP_THRESHOLD_SECS = 0.05
-# Bound at import, so neither a test's fake nor another plugin's observer of
-# os.stat/os.access sees or steers the classifier's own PATH search.
+# Bound at import, so a test's fake of these does not steer the classifier's
+# own PATH search and /proc reads.
 _stat = os.stat
 _access = os.access
+_open = io.open
+_listdir = os.listdir
+_readlink = os.readlink
 
 
 def _which(program: str, *, path: str) -> str | None:
@@ -132,25 +133,146 @@ def _python_module(argv: Sequence[str]) -> str | None:
 
 
 def classify_spawn(
-    argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path, cwd: str | None = None,
+    argv: Sequence[str], *, environ: Mapping[str, str], repo_root: Path, temp_root: Path, cwd: str | None = None,
 ) -> CostClass:
-    """The class a spawn of *argv* in *cwd* requires; *path_env* resolves a bare executable name.
+    """The class a spawn of *argv* in *cwd* with the environment *environ* requires.
 
-    A relative program path resolves against *cwd*, the spawn's working
-    directory (this process's own when None). A ``<shell> [options] -c SCRIPT``
-    spawn requires the most any simple command in SCRIPT does.
+    A bare program name resolves on PATH, and a relative program path against
+    *cwd*, the spawn's working directory (this process's own when None). The
+    spawn requires the most any command it runs does: see ``_commands_run``.
     """
-    roots = {'path_env': path_env, 'repo_root': repo_root, 'temp_root': temp_root, 'cwd': cwd}
+    roots = {'repo_root': repo_root, 'temp_root': temp_root, 'cwd': cwd}
     return max(
-        (_classify_program(command, **roots) for command in [argv, *_shell_commands(argv)]),
+        (_classify_program(run.argv, path_env=run.path, **roots) for run in _commands_run(argv, environ)),
         default=CostClass.MEDIUM,
     )
 
 
+@dataclass(frozen=True)
+class _Run:
+    """One command a spawn runs, and the PATH its program resolves on."""
+
+    argv: Sequence[str]
+    path: str
+
+
+@dataclass(frozen=True)
+class _SimpleCommand:
+    """A command's words, after the NAME=VALUE assignments that open it."""
+
+    assignments: tuple[str, ...]
+    words: tuple[str, ...]
+
+
+def _commands_run(argv: Sequence[str], environ: Mapping[str, str]) -> list[_Run]:
+    """*argv*, then, recursively, the command each exec wrapper runs and the commands each -c script runs."""
+    run: list[_Run] = []
+    pending = [_Run(argv, os.pathsep.join(os.get_exec_path(environ)))]
+    while pending:
+        command = pending.pop()
+        run.append(command)
+        wrapper = _EXEC_WRAPPERS.get(os.path.basename(command.argv[0]))
+        if wrapper is None:
+            pending.extend(_script_runs(_shell_commands(command.argv), command.path, environ))
+            continue
+        wrapped = _wrapped_command(command.argv, wrapper)
+        if wrapped is not None:
+            pending.append(_Run(wrapped.words, _path_after(wrapped.assignments, command.path, environ)))
+    return run
+
+
+def _script_runs(statements: Iterable[_SimpleCommand], path: str, environ: Mapping[str, str]) -> list[_Run]:
+    """The commands a script's *statements* run, each on the PATH in force there.
+
+    A statement of assignments only, or an ``export``, sets PATH for the rest of
+    the script; the assignments opening a command set it for that command alone.
+    """
+    runs: list[_Run] = []
+    for statement in statements:
+        if not statement.words:
+            path = _path_after(statement.assignments, path, environ)
+        elif statement.words[0] == 'export':
+            path = _path_after(statement.words[1:], path, environ)
+        else:
+            runs.append(_Run(statement.words, _path_after(statement.assignments, path, environ)))
+    return runs
+
+
+_PATH = 'PATH'
+
+
+def _path_after(assignments: Iterable[str], path: str, environ: Mapping[str, str]) -> str:
+    """*path* once each PATH=VALUE in *assignments* applies, ``$NAME`` and ``${NAME}`` read from *environ*."""
+    for assignment in assignments:
+        name, equals, value = assignment.partition('=')
+        if equals and name == _PATH:
+            path = string.Template(value).safe_substitute({**environ, _PATH: path})
+    return path
+
+
+@dataclass(frozen=True)
+class _ExecWrapper:
+    """How a program that runs another command reads its own arguments first.
+
+    *operands* are the positional arguments before the command (timeout's
+    DURATION); *assignments* admits NAME=VALUE before it (env); an option in
+    *lookups* makes the wrapper look the command up without running it.
+    """
+
+    options_with_a_value: frozenset[str] = frozenset()
+    operands: int = 0
+    assignments: bool = False
+    lookups: frozenset[str] = frozenset()
+
+
+_EXEC_WRAPPERS = MappingProxyType({
+    'exec': _ExecWrapper(options_with_a_value=frozenset({'-a'})),
+    'command': _ExecWrapper(lookups=frozenset({'-v', '-V'})),
+    'env': _ExecWrapper(
+        options_with_a_value=frozenset({'-u', '--unset', '-C', '--chdir', '-S', '--split-string'}),
+        assignments=True,
+    ),
+    'timeout': _ExecWrapper(options_with_a_value=frozenset({'-s', '--signal', '-k', '--kill-after'}), operands=1),
+    'nice': _ExecWrapper(options_with_a_value=frozenset({'-n', '--adjustment'})),
+    'ionice': _ExecWrapper(options_with_a_value=frozenset({
+        '-c', '--class', '-n', '--classdata', '-p', '--pid', '-P', '--pgid', '-u', '--uid',
+    })),
+    'setsid': _ExecWrapper(),
+    'stdbuf': _ExecWrapper(options_with_a_value=frozenset({'-i', '-o', '-e', '--input', '--output', '--error'})),
+})
+
+
+def _wrapped_command(argv: Sequence[str], wrapper: _ExecWrapper) -> _SimpleCommand | None:
+    """The command *wrapper*'s *argv* runs, with the assignments it makes; None when it only looks one up or names none.
+
+    Any ``-…`` word is an option (an attached value, ``--signal=KILL``, nice's
+    legacy ``-19``, env's lone ``-``); a listed one also takes the next word.
+    """
+    words = list(argv[1:])
+    start = 0
+    while start < len(words) and words[start].startswith('-'):
+        option = words[start]
+        if option in wrapper.lookups:
+            return None
+        if option == '--':
+            start += 1
+            break
+        start += 2 if option in wrapper.options_with_a_value else 1
+    assigned_from = start
+    while wrapper.assignments and start < len(words) and _is_assignment(words[start]):
+        start += 1
+    command = words[start + wrapper.operands:]
+    return _SimpleCommand(tuple(words[assigned_from:start]), tuple(command)) if command else None
+
+
 _SHELLS = frozenset({'sh', 'bash', 'dash', 'zsh'})
 _SHELL_LONG_OPTIONS_WITH_A_VALUE = frozenset({'--rcfile', '--init-file'})
-_SHELL_OPERATORS = frozenset({'&&', '||', ';', '|', '&'})
-_COMMAND_PREFIXES = frozenset({'exec', 'env', 'command'})
+_SHELL_PUNCTUATION = '();<>|&\n'
+_SHELL_SEPARATOR_CHARACTERS = frozenset(';&|()\n')
+_SHELL_KEYWORDS = frozenset({
+    '!', '{', '}', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'time',
+    'for', 'case', 'esac', 'select', 'function', 'in', 'coproc',
+})
 
 
 def _shell_script(argv: Sequence[str]) -> str | None:
@@ -188,24 +310,54 @@ def _shell_script(argv: Sequence[str]) -> str | None:
     return script if command_mode and not noexec else None
 
 
-def _shell_commands(argv: Sequence[str]) -> list[list[str]]:
-    """The simple commands a ``<shell> [options] -c SCRIPT`` argv runs, best effort; none for any other argv."""
+def _shell_commands(argv: Sequence[str]) -> list[_SimpleCommand]:
+    """The simple commands a ``<shell> [options] -c SCRIPT`` argv runs, best effort; none for any other argv.
+
+    Newlines, operators and grouping separate commands. A keyword opening a
+    command is not its program, and the assignments opening it are kept apart;
+    a statement of assignments only has no words.
+    """
     script = _shell_script(argv)
     if script is None:
         return []
-    lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
+    lexer = shlex.shlex(_CommentEndsAtItsNewline(script), posix=True, punctuation_chars=_SHELL_PUNCTUATION)
+    lexer.whitespace = ' \t\r'
     lexer.whitespace_split = True
     try:
         words = list(lexer)
     except ValueError:
         return []
-    commands: list[list[str]] = [[]]
+    statements: list[tuple[list[str], list[str]]] = [([], [])]
     for word in words:
-        if word in _SHELL_OPERATORS:
-            commands.append([])
-        elif commands[-1] or not (word in _COMMAND_PREFIXES or _is_assignment(word)):
-            commands[-1].append(word)
-    return [command for command in commands if command]
+        assignments, command = statements[-1]
+        if _is_separator(word):
+            statements.append(([], []))
+        elif command:
+            command.append(word)
+        elif _is_assignment(word):
+            assignments.append(word)
+        elif word not in _SHELL_KEYWORDS:
+            command.append(word)
+    return [_SimpleCommand(tuple(assignments), tuple(command)) for assignments, command in statements
+            if assignments or command]
+
+
+class _CommentEndsAtItsNewline(io.StringIO):
+    """A script whose ``readline`` leaves the newline unread.
+
+    shlex skips a comment with ``readline``; the newline it leaves still separates commands.
+    """
+
+    def readline(self, size: int = -1, /) -> str:
+        line = super().readline(size)
+        if line.endswith('\n'):
+            self.seek(self.tell() - 1)
+        return line
+
+
+def _is_separator(word: str) -> bool:
+    """A redirection (``>&``, ``&>``) holds ``<`` or ``>``, so it is not a separator."""
+    return bool(word) and set(word) <= _SHELL_SEPARATOR_CHARACTERS
 
 
 def _is_assignment(word: str) -> bool:
@@ -250,32 +402,126 @@ def _is_toolchain(argv: Sequence[str]) -> bool:
     return os.path.basename(argv[0]) in LARGE_EXECUTABLES or _python_module(argv) in LARGE_PYTHON_MODULES
 
 
-def _is_loopback(host: str) -> bool:
-    if host == 'localhost':
-        return True
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    mapped = getattr(address, 'ipv4_mapped', None)
-    return address.is_loopback or (mapped is not None and mapped.is_loopback)
+class Listener(enum.Enum):
+    """Who serves a TCP port: nothing, this process or one it spawned, or a stranger."""
+
+    NONE = 'none'
+    OWN = 'own'
+    STRANGER = 'stranger'
 
 
-def classify_connect(family: int, address: object) -> CostClass:
-    """The class a connect to *address* in *family* requires: local is medium, the rest host."""
-    if family == socket.AF_UNIX:
+def classify_connect(family: int, address: object, *, listener: Callable[[int], Listener]) -> CostClass:
+    """The class a connect to *address* in *family* requires."""
+    return _connect_class(interception.Connect(family, address), listener)
+
+
+def _connect_class(connect: interception.Connect, listener: Callable[[int], Listener]) -> CostClass:
+    """AF_UNIX is medium. Loopback is large when *listener* says a stranger serves
+    the port, and medium otherwise. Any other address is host.
+    """
+    if connect.family == socket.AF_UNIX:
         return CostClass.MEDIUM
-    if family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and address:
-        host = address[0]
-        if isinstance(host, bytes):
-            host = host.decode('ascii', 'replace')
-        if isinstance(host, str) and _is_loopback(host):
-            return CostClass.MEDIUM
+    endpoint = connect.endpoint
+    if endpoint is not None and connect.is_loopback:
+        return CostClass.LARGE if listener(endpoint[1]) is Listener.STRANGER else CostClass.MEDIUM
     return CostClass.HOST
+
+
+_TCP_TABLES = ('tcp', 'tcp6')
+_TCP_LISTEN_STATE = '0A'
+_SOCKET_LINK_PREFIX = 'socket:['
+_SOCKET_LINK_SUFFIX = ']'
+
+
+def listener_on(port: int, *, proc: Path, pid: int) -> Listener:
+    """Who holds the TCP listener on *port* in *proc*'s tables: nothing, *pid*'s process tree, or a stranger.
+
+    The tree is *pid* and every process reached through ``task/*/children``; a
+    process that vanished mid-walk, or a file that cannot be read, is skipped.
+    """
+    listening = _listening_inodes(port, proc)
+    if not listening:
+        return Listener.NONE
+    return Listener.OWN if listening & _tree_socket_inodes(pid, proc) else Listener.STRANGER
+
+
+def _listening_inodes(port: int, proc: Path) -> set[str]:
+    """The socket inodes of the LISTEN rows on *port*: local address, state and inode are columns 1, 3 and 9."""
+    local_port = f':{port:04X}'
+    inodes: set[str] = set()
+    for table in _TCP_TABLES:
+        for row in _proc_lines(proc / 'net' / table)[1:]:
+            columns = row.split()
+            if len(columns) > 9 and columns[1].endswith(local_port) and columns[3] == _TCP_LISTEN_STATE:
+                inodes.add(columns[9])
+    return inodes
+
+
+def _tree_socket_inodes(pid: int, proc: Path) -> set[str]:
+    inodes: set[str] = set()
+    pending, seen = [pid], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        process = proc / str(current)
+        inodes |= _socket_inodes(process / 'fd')
+        pending.extend(_children(process))
+    return inodes
+
+
+def _socket_inodes(fd_dir: Path) -> set[str]:
+    inodes: set[str] = set()
+    for fd in _proc_listing(fd_dir):
+        try:
+            link = _readlink(fd_dir / fd)
+        except OSError:
+            continue
+        if link.startswith(_SOCKET_LINK_PREFIX) and link.endswith(_SOCKET_LINK_SUFFIX):
+            inodes.add(link[len(_SOCKET_LINK_PREFIX):-len(_SOCKET_LINK_SUFFIX)])
+    return inodes
+
+
+def _children(process: Path) -> list[int]:
+    tasks = process / 'task'
+    return [
+        int(child)
+        for tid in _proc_listing(tasks)
+        for line in _proc_lines(tasks / tid / 'children')
+        for child in line.split()
+    ]
+
+
+def _proc_lines(path: Path) -> list[str]:
+    try:
+        with _open(path, encoding='ascii') as stream:
+            return stream.read().splitlines()
+    except OSError:
+        return []
+
+
+def _proc_listing(directory: Path) -> list[str]:
+    try:
+        return _listdir(directory)
+    except OSError:
+        return []
 
 
 def classify_sleep(seconds: float) -> CostClass | None:
     return CostClass.MEDIUM if seconds >= SLEEP_THRESHOLD_SECS else None
+
+
+VIRTUAL_CLOCK_ATTRIBUTE = 'clock_is_virtual'
+
+
+def loop_clock_is_virtual(loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether *loop* declares that its clock jumps instead of waiting, so its sleeps pass no wall time.
+
+    A declaration, not an inference from an overridden ``time()``: a loop
+    that does not declare it is charged in full.
+    """
+    return getattr(loop, VIRTUAL_CLOCK_ATTRIBUTE, False) is True
 
 
 def classify_walk(
@@ -361,6 +607,20 @@ def violation_message(label: str, declared: CostClass, call: CostfulCall) -> str
 
 Observer = Callable[[CostfulCall], None]
 
+#: The files a costful call is delivered through, skipped so a WARN names the caller.
+_DELIVERY_FILES = frozenset({__file__, interception.__file__})
+
+
+def _caller_stacklevel() -> int:
+    """The ``warnings.warn`` stacklevel, from its caller, of the first frame outside ``_DELIVERY_FILES``.
+
+    ``skip_file_prefixes`` says the same, from Python 3.12 only.
+    """
+    frame, level = sys._getframe(1), 1
+    while frame is not None and frame.f_code.co_filename in _DELIVERY_FILES:
+        frame, level = frame.f_back, level + 1
+    return level
+
 
 @dataclass
 class Enforcement:
@@ -384,7 +644,7 @@ class Enforcement:
         message = violation_message(where, self.declared, call)
         if self.mode is Mode.RAISE:
             raise CostClassViolation(message)
-        warnings.warn(CostClassWarning(message), stacklevel=4)
+        warnings.warn(CostClassWarning(message), stacklevel=_caller_stacklevel())
 
 
 class _Scope:
@@ -449,30 +709,6 @@ def _charge(scope: _Scope, call: CostfulCall | None) -> None:
             observer(located)
 
 
-CallOf = Callable[..., CostfulCall | None]
-
-
-def _intercepting(original: Callable[..., Any], call_of: CallOf) -> Callable[..., Any]:
-    if inspect.iscoroutinefunction(original):
-        @functools.wraps(original)
-        async def intercepted_coroutine(*args: Any, **kwargs: Any) -> Any:
-            scope = _charging_scope()
-            if scope is not None:
-                _charge(scope, call_of(*args, **kwargs))
-            return await original(*args, **kwargs)
-        return intercepted_coroutine
-
-    @functools.wraps(original)
-    def intercepted(*args: Any, **kwargs: Any) -> Any:
-        scope = _charging_scope()
-        if scope is None:
-            return original(*args, **kwargs)
-        _charge(scope, call_of(*args, **kwargs))
-        with observing():
-            return original(*args, **kwargs)
-    return intercepted
-
-
 # Read once, at import: a test may re-base tempfile.tempdir onto a private dir
 # (scripts/tests/conftest.py::private_tempdir), leaving its own tmp_path outside it.
 _SESSION_TEMP_ROOT = Path(tempfile.gettempdir())
@@ -483,47 +719,30 @@ def _spawn_call(
     env: Mapping[str, str] | None = None, cwd: str | bytes | os.PathLike[str] | None = None,
 ) -> CostfulCall:
     classified = [os.fsdecode(executable) if executable is not None else argv[0], *argv[1:]]
-    path_env = os.pathsep.join(os.get_exec_path(env))
     required = classify_spawn(
-        classified, path_env=path_env, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT,
+        classified, environ=os.environ if env is None else env, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT,
         cwd=None if cwd is None else os.fsdecode(cwd),
     )
     return CostfulCall(CallKind.SPAWN, shlex.join(argv), required)
 
 
-def _popen_call(self: subprocess.Popen[Any], *args: Any) -> CostfulCall:
-    bound = _EXECUTE_CHILD_SIGNATURE.bind(self, *args).arguments
-    given = bound['args']
-    argv = [os.fsdecode(given)] if isinstance(given, (str, bytes, os.PathLike)) else [os.fsdecode(a) for a in given]
-    if bound['shell']:
-        argv = ['/bin/sh', '-c', *argv]
-    return _spawn_call(argv, executable=bound['executable'], env=bound['env'], cwd=bound['cwd'])
+_PROC = Path('/proc')
+# Every TCP port this process bound, on any thread, in scope or not: a test's
+# server thread binds outside the test's scope.
+_BOUND_PORTS: set[int] = set()
 
 
-_EXECUTE_CHILD_SIGNATURE = inspect.signature(vars(subprocess.Popen)['_execute_child'])
+def _note_bind(call: interception.Call, frame: FrameType | None) -> None:
+    endpoint = call.endpoint if isinstance(call, interception.Bind) else None
+    if endpoint is not None:
+        _BOUND_PORTS.add(endpoint[1])
 
 
-def _system_call(command: str | bytes) -> CostfulCall:
-    return _spawn_call(['/bin/sh', '-c', os.fsdecode(command)])
-
-
-def _posix_spawn_call(path: Any, argv: Sequence[Any], env: Mapping[str, str], *_: Any, **__: Any) -> CostfulCall:
-    decoded = [os.fsdecode(a) for a in argv] or [os.fsdecode(path)]
-    return _spawn_call(decoded, executable=path, env=env)
-
-
-def _fork_call() -> CostfulCall:
-    return CostfulCall(CallKind.SPAWN, 'os.fork()', CostClass.MEDIUM)
-
-
-def _connect_call(self: socket.socket, address: Any) -> CostfulCall:
-    detail = f'{address[0]}:{address[1]}' if isinstance(address, tuple) else os.fsdecode(address)
-    return CostfulCall(CallKind.CONNECT, detail, classify_connect(self.family, address))
-
-
-def _sleep_call(seconds: float, *_: Any, **__: Any) -> CostfulCall | None:
-    required = classify_sleep(seconds)
-    return None if required is None else CostfulCall(CallKind.SLEEP, repr(seconds), required)
+def _listener_here(port: int) -> Listener:
+    """A port this process bound is its own, which spares the /proc read (about 25 ms) for an in-process server."""
+    if port in _BOUND_PORTS:
+        return Listener.OWN
+    return listener_on(port, proc=_PROC, pid=os.getpid())
 
 
 _PREFIXES = tuple(Path(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix})
@@ -536,75 +755,56 @@ def _walk_call_at(root: str) -> CostfulCall | None:
     return None if required is None else CostfulCall(CallKind.WALK, root, required)
 
 
-def _literal_root(pattern: str | bytes | os.PathLike[str]) -> str:
-    """The directory a glob *pattern* searches: its components before the first wildcard."""
-    components = os.fsdecode(pattern).split(os.sep)[:-1]
-    literal = itertools.takewhile(lambda component: not glob.has_magic(component), components)
-    return os.sep.join(literal) or os.curdir
+def _costful(call: interception.Call) -> CostfulCall | None:
+    """What *call* costs, or None for a call this module does not charge."""
+    match call:
+        case interception.Spawn():
+            argv = [call.args] if isinstance(call.args, str) else list(call.args)
+            if call.shell:
+                argv = ['/bin/sh', '-c', *argv]
+            return _spawn_call(argv, executable=call.executable, env=call.env, cwd=call.cwd)
+        case interception.Fork():
+            return CostfulCall(CallKind.SPAWN, 'os.fork()', CostClass.MEDIUM)
+        case interception.Connect():
+            return CostfulCall(CallKind.CONNECT, _connect_detail(call), _connect_class(call, _listener_here))
+        case interception.Sleep():
+            if call.loop is not None and loop_clock_is_virtual(call.loop):
+                return None
+            required = classify_sleep(call.seconds)
+            return None if required is None else CostfulCall(CallKind.SLEEP, repr(call.seconds), required)
+        case interception.Walk():
+            return _walk_call_at(call.root)
+        case _:
+            return None
 
 
-def _os_walk_call(top: Any, *_: Any, **__: Any) -> CostfulCall | None:
-    return _walk_call_at(os.fsdecode(top))
+def _connect_detail(call: interception.Connect) -> str:
+    endpoint = call.endpoint
+    if endpoint is not None:
+        return f'{endpoint[0]}:{endpoint[1]}'
+    address = call.address
+    return os.fsdecode(address) if isinstance(address, str | bytes) else repr(address)
 
 
-def _path_walk_call(self: Path, *_: Any, **__: Any) -> CostfulCall | None:
-    return _walk_call_at(str(self))
+def _on_call(call: interception.Call, frame: FrameType | None) -> None:
+    scope = _charging_scope()
+    if scope is not None:
+        _charge(scope, _costful(call))
 
 
-_RECURSIVE_WILDCARD = '**'
-
-
-def _path_rglob_call(self: Path, pattern: Any, *_: Any, **__: Any) -> CostfulCall | None:
-    return _walk_call_at(os.path.join(self, _literal_root(pattern)))
-
-
-def _path_glob_call(self: Path, pattern: Any, *_: Any, **__: Any) -> CostfulCall | None:
-    """Only a ``**`` pattern walks; any other lists one directory, which costs nothing here."""
-    if _RECURSIVE_WILDCARD not in os.fsdecode(pattern):
-        return None
-    return _path_rglob_call(self, pattern)
-
-
-def _glob_call(
-    pathname: Any, *_: Any, root_dir: Any = None, recursive: bool = False, **__: Any,
-) -> CostfulCall | None:
-    if not (recursive and _RECURSIVE_WILDCARD in os.fsdecode(pathname)):
-        return None
-    base = os.fsdecode(root_dir) if root_dir is not None else os.getcwd()
-    return _walk_call_at(os.path.join(base, _literal_root(pathname)))
-
-
-def _interception_points() -> tuple[tuple[object, str, CallOf], ...]:
-    return (
-        (subprocess.Popen, '_execute_child', _popen_call),
-        (os, 'system', _system_call),
-        (os, 'posix_spawn', _posix_spawn_call),
-        (os, 'posix_spawnp', _posix_spawn_call),
-        (os, 'fork', _fork_call),
-        (socket.socket, 'connect', _connect_call),
-        (socket.socket, 'connect_ex', _connect_call),
-        (time, 'sleep', _sleep_call),
-        (asyncio, 'sleep', _sleep_call),
-        (asyncio.tasks, 'sleep', _sleep_call),
-        (os, 'walk', _os_walk_call),
-        (Path, 'walk', _path_walk_call),
-        (Path, 'glob', _path_glob_call),
-        (Path, 'rglob', _path_rglob_call),
-        (glob, 'glob', _glob_call),
-        (glob, 'iglob', _glob_call),
-    )
+_COSTFUL_KINDS = frozenset({
+    interception.Spawn, interception.Fork, interception.Connect, interception.Sleep, interception.Walk,
+})
 
 
 @functools.cache
 def install_interception() -> None:
-    """Route every interception point through this thread's innermost scope, once per process.
+    """Charge every costful call of the shared layer to this thread's innermost scope, once per process.
 
-    Never uninstalled: with no scope active each call passes straight through.
+    Never stopped: with no scope active each call passes straight through.
     """
-    for owner, name, call_of in _interception_points():
-        original = getattr(owner, name, None)
-        if original is not None:
-            setattr(owner, name, _intercepting(original, call_of))
+    interception.listen({interception.Bind}, _note_bind)
+    interception.listen(_COSTFUL_KINDS, _on_call)
 
 
 def item_cost_class(item: pytest.Item) -> CostClass:

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import COMPLETE_READ, make_rebuild_detail
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import (
     EdgeDict,
@@ -122,8 +123,8 @@ class TestRebuildEntitySummariesNamedAccess:
             entities_completeness=COMPLETE_READ,
             edges_completeness=COMPLETE_READ,
         )
-        svc.graphiti.detect_stale_with_edges = AsyncMock(return_value=detect_result)
-        svc.graphiti.rebuild_entity_from_edges = AsyncMock(
+        injected_backends(svc).graphiti.detect_stale_with_edges = AsyncMock(return_value=detect_result)
+        injected_backends(svc).graphiti.rebuild_entity_from_edges = AsyncMock(
             return_value=make_rebuild_detail('u1', 'A', old_summary='old', new_summary='A: new', edge_count=1)
         )
 
@@ -136,7 +137,7 @@ class TestRebuildEntitySummariesNamedAccess:
         assert result['errors'] == 0
 
         # per-entity edge list comes from all_edges['u1']
-        svc.graphiti.rebuild_entity_from_edges.assert_awaited_once_with(
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_awaited_once_with(
             'u1', 'A', per_entity_edges,
             group_id='test',
             old_summary='old',

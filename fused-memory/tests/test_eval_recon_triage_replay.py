@@ -320,11 +320,11 @@ class TestTheWorklistPayload:
             }
             if contested:
                 metadata[CONTESTED_METADATA_KEY] = True
-            child_line, _ = format_memories([{
+            child_line = format_memories([{
                 'id': row['entry_id'], 'memory': f'child text of {row["entry_id"]}',
                 'metadata': metadata,
             }])
-            parent_line, _ = format_memories([{
+            parent_line = format_memories([{
                 'id': row['target_id'], 'memory': f'parent text of {row["target_id"]}',
                 'metadata': {},
             }])

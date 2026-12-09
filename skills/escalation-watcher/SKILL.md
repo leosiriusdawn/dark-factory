@@ -703,9 +703,19 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     names has been recovered from `data/escalations/archive/<date>/` and routed: appended to a
     `pending` owner task (line 5), or filed to the owner task of its class. The resolution names
     where each note went (Leo, 2026-10-22, on scoping_intake's esc-__stale_l0_strand_sweep__-6).
-11. Cancelling a task auto-filed by the completion-claim gate (`spawned_from: unverified-claim-<n>`)
-    whose flagged claim is TRUE, with `resolve_issue(action='abandon')` on its L2. Verify yourself
-    against the authority in the project the claim names: the cited task's status and
+11. Cancelling a task auto-filed by the completion-claim gate (`spawned_from: unverified-claim-<ref>`,
+    the claim's sha, `tkt_` id or, before task 12460, task id) whose flagged claim is TRUE, with
+    `resolve_issue(action='abandon')` on its L2. Since task 12460 the gate files only claims about a
+    commit or a ticket. Verify yourself against the authority the claim names. A commit may live in
+    any registered project's repository, not only the claim's named project (the gate's standard,
+    `fused-memory/src/fused_memory/services/completion_claim_gate.py::make_registry_commit_probe`).
+    The flag's `kind` sets the standard. An `applied_work` or `disposition` claim says the work
+    landed, so it is TRUE only when `git merge-base --is-ancestor <sha> main` accepts in the
+    repository holding the sha; a sha found only on an unmerged branch does not make it TRUE. A
+    `filing_dispatch` claim needs only existence, `git cat-file -e <sha>^{commit}`. A ticket is
+    checked by its row in the shared ticket registry (dark-factory's
+    `data/reconciliation/tickets.db`, read-only).
+    A record filed before task 12460 may name a task instead: check the cited task's status and
     `done_provenance`, and `git merge-base --is-ancestor <commit> main` in that project's repo. The
     task must have no dependents, no branch commits (`git rev-list --count main..task/<id>` is 0)
     and no pin. A FALSE claim needs corpus repair, so it still goes to Leo (Leo, 2026-10-29,
@@ -739,8 +749,19 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     on main means the task is a gate: add the dependency on the code task and `resume`, so it fires
     again later (Leo, 2026-10-31, solar_challenge_platform esc-1538-2; precedents 1490, 1503, 1498,
     1545 and 1567).
+15. Pinning the owner of a `flake_ledger_non_convergence` age alarm, and the tasks it waits on,
+    when they have never been dispatched: `pending`, with no claimant and no `plan_authored_at` (or
+    a plan but no run). Verify yourself first: the owner is the task the alarm names; it is still
+    open; and none of its done siblings already fixed the test on main (if one did, close it
+    `found_on_main` instead, under line 12). Pin the owner with
+    `set_task_priority_override(pinned=True)`; then walk its dependency chain and pin every
+    never-dispatched `pending` dependency whose own dependencies are all done or pinned in this
+    same act. Leave the alarm standing against its owner (Leo, 2026-12-08: "pin, and adopt the
+    standing rule"; widened the same day to dependencies; precedents 1073=A, 12697, 12763 with
+    9492).
 
-Lines 11, 12 and 14 are exceptions to the scope-change class below. Cancelling a task WITH
+Lines 11, 12, 14 and 15 are exceptions to the always-ask list below: 11, 12 and 14 to the
+scope-change class, 15 to pin-queue placement. Cancelling a task WITH
 dependents still goes to Leo.
 
 #### Always ask — keyed on record content
@@ -1737,6 +1758,12 @@ A sustained burst of truncation files its own `info` infra escalation (under the
 for the live fold rate or root-cause matching is over-folding unrelated clusters into one L2. If you
 see one, the named L2s are where to look.
 
+Orchestrator-filed text uses a different marker. A `summary`, `detail` or block reason that ends in
+`…[+N chars elided]` was clipped at a triage-text cap (`orchestrator/src/orchestrator/triage_text.py`),
+so it is the head of the cause, not all of it; a provider-error tail that *starts* with the marker
+kept the end instead. Read `detail`, or the report it cites, before deciding what the failure is,
+and do not treat two summaries as the same failure just because their kept heads match.
+
 ### Ruled-elsewhere check (answered-but-unrecorded)
 
 The most expensive queue failure measured to date is a pending L2 whose question has already been
@@ -2172,7 +2199,18 @@ Filed by the scheduler (`agent_role='orchestrator-scheduler'`) when a dependency
 The record's task is the blocked DEPENDENT; the check belongs to the dependency named in
 `delivered_check_owner.task_id`. Read it from the record JSON in the item's own queue; the prose
 fallback, the field meanings and why not `get_escalation` are in the "Investigate before you
-`record`" bullet above. Two cases, with opposite responses (`docs/task-authoring.md` §3.3):
+`record`" bullet above.
+
+**Check the premise before recommending any repair.** The record rests on three facts: the blocked
+task still depends on `delivered_check_owner.task_id`, that task is still terminal, and it still
+declares the check. If the dependent no longer depends on it, or it was re-opened or dropped the
+check, the premise is withdrawn and there is nothing to repair: do not recommend re-opening the old
+owner (the esc-5413-1 incident). The orchestrator's stale-premise pass closes such records on its
+own within one deterministic recon sweep (`docs/task-authoring.md` §3.3); if one is still pending,
+close it with `action='resume'` and `resolution_class='stale-premise'`, the class the pass stamps.
+
+With the premise intact there are two cases, with opposite responses (`docs/task-authoring.md`
+§3.3):
 
 1. **The capability is on main and the check is stale or mis-authored.** An `AUTHORING DIAGNOSIS`
    block, or your own `git grep` at `main` finding the capability elsewhere, shows this. Fix the
@@ -2290,7 +2328,9 @@ that still asks.
    §Arguments). The file holds the task's description verbatim, then one trailing line that only
    identifies the gate, in the spirit of the "Additive-context convention for spawned `/unblock`
    prompts": `(gate esc <escalation_id>, task <task_id>: on success resume this escalation with
-   resolve_issue(action='resume'); otherwise leave it pending at your escape row)`. The
+   resolve_issue(action='resume'); otherwise leave it pending at your escape row; name any fix
+   branch for the fix, never task/<task_id>, since a branch under the gate's id reads as the
+   gate's own work)`. The
    description carries no handle on its own gate (it is filed before the escalation exists), and
    two pre-authorised gates can be pending at once, so without that line the session would have
    to guess which one to resume. Set three variables explicitly on the spawn, since

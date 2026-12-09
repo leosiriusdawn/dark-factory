@@ -48,6 +48,17 @@ class EventType(StrEnum):
     """Orchestrator event taxonomy."""
 
     # Agent invocations
+    # One per agent process.  Each turn field is present only on rows whose
+    # emitter sets it: TaskWorkflow._invoke sets all three, the steward turns
+    # and agentic_turns, dry_run_unblock none.  Turn fields:
+    #   turns: the CLI's num_turns, verbatim.  On a success, 1 + the tool
+    #     results; on error_max_turns, max_turns + 1.  Never compare it with a
+    #     cap.
+    #   agentic_turns: the model round-trips this process made, the quantity
+    #     --max-turns bounds; null when unknown or on a non-claude backend.
+    #   transcript_turns: the assistant records in the session transcript,
+    #     several per round-trip and cumulative across resumes.
+    # Definition: shared/src/shared/agentic_turns.py::count_agentic_turns.
     invocation_end = 'invocation_end'
     # Adaptive model routing (plans/adaptive-model-routing-prd.md, task γ) —
     # emitted once per LLM invocation by TaskWorkflow._invoke, immediately
@@ -236,9 +247,12 @@ class EventType(StrEnum):
     #                _build_deep_chain, not by build_chain, so it covers the
     #                whole build: lane acquisition, the sequential merges, and
     #                the asyncio.timeout wrapper's overhead.
-    # PLUS three always-present, nullable keys (task 5651): plan_hash,
-    # cache_mode and units, defined by
+    # PLUS four always-present, nullable keys: plan_hash, cache_mode and units
+    # (task 5651) and run_key (task 12332), defined by
     # orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields.
+    # run_key names the run's rows in
+    # orchestrator/src/orchestrator/verify_outcome_store.py, None when the run
+    # was not eligible to record (no archive_root or no task_id).
     # PLUS two always-present, nullable keys (task 8523): runner_reason (why
     # the verify ran on that host) and base_relation (what the merge was built
     # on); vocabulary in orchestrator/src/orchestrator/merge_verify_facts.py,
@@ -293,7 +307,8 @@ class EventType(StrEnum):
     # merged onto CURRENT main.  task_id-keyed; data is defined by
     # orchestrator/src/orchestrator/verify_evidence.py::workflow_verify_event_data,
     # and VerifySite there names every emitting site and what each reader
-    # makes of its rows.  A 2752 checkpoint hit emits
+    # makes of its rows.  Its run_key (task 12332, via verify_event_fields)
+    # names the run's rows in orchestrator/src/orchestrator/verify_outcome_store.py.  A 2752 checkpoint hit emits
     # phase_skipped(verify, reason='durable_verified_green') INSTEAD of this
     # row.  A non-orchestrator path (/merge-queue, /unblock, /do) emits it only
     # through merge_request(verified_green=True); without that vouch it is
@@ -320,14 +335,15 @@ class EventType(StrEnum):
     #   - merge_shadow's warm/cold compare emits a wholly different
     #     {merge_commit, shadow_compare, warm_test_count, cold_test_count}.
     verdict_parity_ok = 'verdict_parity_ok'
-    # A due drift check could not acquire both host slots within its settle
-    # window, or a warm lane where a pool is configured, so it ran nothing and
-    # re-arms for the next landing.  Producer:
-    # merge_lane/drift.py::_run_drift_check.  Payload {merge_sha,
-    # consecutive_deferrals, hosts, cause, detail}, hosts being
-    # HostAllocator.host_states(), cause a DriftDeferralCause value and detail
-    # the cause's own report (why no warm lane could be seeded), else null.
-    drift_check_deferred = 'drift_check_deferred'
+    # A counted landing made a drift check owed (task 11001).  Producer:
+    # merge_lane/drift.py::DriftCheck.note_landing.  Payload {merge_sha: the
+    # commit that landing rested on, or null; land_count}.
+    drift_check_owed = 'drift_check_owed'
+    # A landing resting on a remote's verify of a commit on main settled the
+    # owed drift check (task 11001).  Producer:
+    # merge_lane/drift.py::DriftCheck.note_landing.  Payload {merge_sha,
+    # vouching_request_id, first_leg_host, first_leg_accepted, legs_to_run}.
+    drift_check_sampled = 'drift_check_sampled'
     # A drift check's other outcomes (task 11000).  Producer:
     # verify_runner.py::DriftDetector.check; payload
     # drift_conclusion.py::DriftFinding.event_data, diverged adding `escalated`.
@@ -533,6 +549,12 @@ class EventType(StrEnum):
     # ...and its recovery half, emitted when the streak breaks and the filed
     # blocking L1 is auto-resolved.  data: {streak, resolved}
     zero_progress_requeue_recovered = 'zero_progress_requeue_recovered'
+    # A held workflow slot whose task recorded no other event for longer than
+    # its phase's threshold (task 3171, orchestrator/src/orchestrator/progress_age.py).
+    # One row per L1 filed, keyed on the REAL task_id, phase = the slot's phase.
+    # data: {age_secs, threshold_secs, measured_from, slot_started_at,
+    #        last_event_type, last_event_role, last_event_at}
+    workflow_progress_stalled = 'workflow_progress_stalled'
 
     # Warm-lane session resume (task γ, plans/warm-lane-session-resume-prd.md).
     # Emitted by the _run_slot eligibility guard, only when a recovered agent

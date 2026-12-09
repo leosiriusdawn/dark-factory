@@ -42,7 +42,7 @@ pytestmark = pytest.mark.medium
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
 
-#: The variable read by ``orchestrator/tests/test_landlock.py::_skip_var_tmp``,
+#: The variable read by ``shared/tests/test_landlock.py::_skip_var_tmp``,
 #: its ``_skip_landlock`` sibling, the verbatim copies in
 #: ``test_sandbox_enforcement_matrix.py``, and
 #: ``fused-memory/tests/reconciliation/test_recon_sandbox_guard.py``.
@@ -89,7 +89,7 @@ class TestSandboxTestsArmedInCommittedConfig:
         assert ARMING_VAR in verify_env, (
             f'{ARMING_VAR} is absent from the committed verify_env. The '
             f'real-kernel sandbox enforcement surface (30 tests in '
-            f'test_landlock.py + test_sandbox_enforcement_matrix.py) can now '
+            f'shared/tests/test_landlock.py + test_sandbox_enforcement_matrix.py) can now '
             f'skip silently on a host where /var/tmp is unwritable or landlock '
             f'is unavailable. Restore the key or delete this module '
             f'deliberately — see {DF_CONFIG_PATH.name}, task 4635.'
@@ -122,8 +122,8 @@ class TestSandboxTestsArmedInCommittedConfig:
         add it, it can DROP it for that module's whole suite. That is the one
         way the single-key decision can silently stop holding, so it is checked
         against every module config actually discovered in this tree (which
-        today includes both packages that read the variable: ``orchestrator``
-        and ``fused-memory``).
+        today includes every package that reads the variable: ``shared``,
+        ``orchestrator`` and ``fused-memory``).
         """
         modules = _discover_module_configs(REPO_ROOT)
         assert modules, (

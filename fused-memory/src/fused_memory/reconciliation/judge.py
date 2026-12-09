@@ -45,12 +45,12 @@ from fused_memory.models.reconciliation import (
     VerdictAction,
     VerdictSeverity,
 )
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation import (
     RECONCILIATION_CLI_ENV_OVERRIDES,
     RECONCILIATION_CLI_SETTING_SOURCES,
     RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
 )
-from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.prompts.judge import JUDGE_SYSTEM_PROMPT
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 
@@ -214,7 +214,7 @@ def is_phantom_verdict(verdict: JudgeVerdict) -> bool:
 
     The rule was hoisted (task 3287) because two consumers outside this
     package need it and neither can import this module:
-    ``reconciliation.journal`` would be a circular import (this module
+    ``recon_state.journal`` would be a circular import (this module
     imports it at line 27), and the ``dashboard`` package deliberately does
     not depend on ``fused-memory`` at all. Delegating rather than moving
     keeps every 3070 call site and its whole test net unchanged as the proof

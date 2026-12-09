@@ -3,8 +3,9 @@
 One provider outage, driven once through the real harness, workflow, scheduler
 and escalation queue by ``_api_outage_phase2_harness.run_phase2_outage``, must
 hold at every Phase-2 requeue producer: planning, simple_task, review and
-debugfix. Each assertion helper owns one boundary row, or the requeue premise
-row 6 rests on, and prefixes its messages with it so a failure names what broke.
+debugfix. Each assertion helper owns one boundary row, the requeue premise
+row 6 rests on, or the digest/EWA reading of the run's escalation queue, and
+prefixes its messages with it so a failure names what broke.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from escalation.models import Escalation
 from shared.cli_invoke import AgentFailureKind, classify_agent_failure
 
 from orchestrator.agents.roles import reviewers_for
+from orchestrator.digest import CategoryShare, aggregate_escalations
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import RequeueLane, is_transient_api_requeue
 from orchestrator.server_error_failure import is_server_error_failure
@@ -39,6 +41,7 @@ async def test_phase2_outage_rows_6_to_8_and_14_hold_in_one_harness_run(tmp_path
     _assert_row_8(ledger)
     _assert_row_14(ledger)
     _assert_row_6(ledger)
+    _assert_digest_counts_one_outage_cause(ledger)
     _assert_end_of_run(ledger)
 
 
@@ -124,7 +127,7 @@ def _assert_row_7(ledger: Phase2Ledger) -> None:
     assert report.outcome == WorkflowOutcome.REQUEUED, f'{where}: outcome {report.outcome!r}'
     assert report.api_error_status == 529, f'{where}: api_error_status {report.api_error_status!r}'
     assert _API_ERROR_MARKER in report.block_reason, f'{where}: reason {report.block_reason!r}'
-    assert report.requeue_cause is RequeueCause.REVIEWER_TRANSIENT, (
+    assert report.requeue_cause is RequeueCause.PROVIDER_SERVER_ERROR, (
         f'{where}: requeue_cause {report.requeue_cause!r}'
     )
     assert is_transient_api_requeue(
@@ -209,15 +212,17 @@ def _assert_row_14(ledger: Phase2Ledger) -> None:
 
 def _assert_row_6(ledger: Phase2Ledger) -> None:
     cap = ledger.config.transient_requeue_cap
-    server_error_trip = (RequeueCause.PROVIDER_SERVER_ERROR, 'overloaded_error')
-    trips = {
-        ledger.cast.planning: server_error_trip,
-        ledger.cast.simple: server_error_trip,
-        ledger.cast.review: (RequeueCause.REVIEWER_TRANSIENT, 'kind=server_error api_error_status=529'),
-        ledger.cast.debugfix: server_error_trip,
+    cli_error = 'overloaded_error'
+    provider_errors = {
+        ledger.cast.planning: cli_error,
+        ledger.cast.simple: cli_error,
+        ledger.cast.review: 'kind=server_error api_error_status=529',
+        ledger.cast.debugfix: cli_error,
     }
-    assert set(trips) == set(ledger.cast.provider_down), 'row 6: a provider-down member has no expected trip'
-    for tid, (cause, provider_error) in trips.items():
+    assert set(provider_errors) == set(ledger.cast.provider_down), (
+        'row 6: a provider-down member has no expected trip'
+    )
+    for tid, provider_error in provider_errors.items():
         dispatches = ledger.dispatches_of(tid)
         assert len(dispatches) == cap, (
             f'row 6: task {tid} was dispatched {len(dispatches)} times, expected the transient cap {cap}'
@@ -244,7 +249,11 @@ def _assert_row_6(ledger: Phase2Ledger) -> None:
         assert ledger.final_status[tid] == 'blocked', f'{where}: final status {ledger.final_status[tid]!r}'
         assert len(last.escalations) == 1, f'{where}: escalations {last.escalations}'
         _assert_cap_escalation(
-            last.escalations[0], cause=cause, provider_error=provider_error, cap=cap, where=where,
+            last.escalations[0],
+            cause=RequeueCause.PROVIDER_SERVER_ERROR,
+            provider_error=provider_error,
+            cap=cap,
+            where=where,
         )
         assert ledger.escalations_by_task[tid] == last.escalations, (
             f'{where}: escalations filed after the cap tripped: {ledger.escalations_by_task[tid]}'
@@ -276,6 +285,26 @@ def _assert_cap_escalation(
     last_error = [line for line in esc.detail.splitlines() if line.startswith('Last provider error: ')]
     assert len(last_error) == 1, f'{where}: detail does not name the last provider error: {esc.detail!r}'
     assert provider_error in last_error[0], f'{where}: {last_error[0]!r} does not carry {provider_error!r}'
+
+
+def _assert_digest_counts_one_outage_cause(ledger: Phase2Ledger) -> None:
+    stats = aggregate_escalations(
+        ledger.escalations_dir, '0001-01-01T00:00:00+00:00', '9999-12-31T23:59:59+00:00',
+    )
+    cap_causes = {
+        cause: count
+        for (category, cause), count in stats.category_cause_counts.items()
+        if category == 'retry_cap_exhausted'
+    }
+    expected = {RequeueCause.PROVIDER_SERVER_ERROR.value: len(ledger.cast.provider_down)}
+    assert cap_causes == expected, f'digest/EWA: retry_cap_exhausted causes {cap_causes}, expected {expected}'
+    share = stats.dominant_category()
+    assert share is not None, 'digest/EWA: no dominant category over the run\'s escalation queue'
+    assert share.category == 'retry_cap_exhausted', f'digest/EWA: dominant category {share}'
+    rendered = str(CategoryShare.from_facts(share.to_facts()))
+    assert rendered.endswith('retry_cap_exhausted(provider_server_error)'), (
+        f'digest/EWA: the storm rendering {rendered!r} does not count one outage cause'
+    )
 
 
 def _assert_end_of_run(ledger: Phase2Ledger) -> None:

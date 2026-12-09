@@ -16,13 +16,14 @@ import pytest
 import pytest_asyncio
 from _code_writer_links import assert_writes_c5
 
-from fused_memory.backends.task_backend_errors import TaskmasterError
 from fused_memory.models.memory import AddMemoryResponse
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation import flag_dedup
 from fused_memory.reconciliation.flag_dedup import build_suppression_payload
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+from fused_memory.reconciliation.flag_identity import FamilyMatch
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
+    GROUNDS_TOKEN_FAMILIES,
     RECORD_KIND_ENTITY_STANDING_DECISION,
 )
 
@@ -645,9 +646,10 @@ async def test_dedup_flags_multiple_flags_one_ledger_failure_does_not_poison_bat
 
 
 class TestFilterSuppressed:
-    """Tests for filter_suppressed(memory_service, project_id, flags).
+    """Tests for filter_suppressed(memory_service, project_id, flags, *, run_id).
 
-    filter_suppressed reads memory_service.recon_ledger.list_suppressions(
+    It returns a SuppressionFilterOutcome: kept_flags plus the count of
+    partial_drops.  It reads memory_service.recon_ledger.list_suppressions(
     project_id) — an indexed (project_id, record_kind, state) query — instead
     of issuing a Mem0 search (task 2227 step-4).
     """
@@ -657,7 +659,7 @@ class TestFilterSuppressed:
         """(a) Empty flags input → empty result + zero I/O (ledger never queried)."""
         from fused_memory.reconciliation.flag_dedup import filter_suppressed
 
-        result = await filter_suppressed(ledger_memory_service, 'p', [])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [], run_id='run-1')).kept_flags
         assert result == []
         ledger_memory_service.search.assert_not_called()
 
@@ -670,7 +672,7 @@ class TestFilterSuppressed:
             {'task_id': 42, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'stale_metadata'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == flags
 
     @pytest.mark.asyncio
@@ -680,7 +682,7 @@ class TestFilterSuppressed:
         from fused_memory.reconciliation.flag_dedup import filter_suppressed
 
         await _seed_suppression(ledger_memory_service.recon_ledger, 'p', '42', '')
-        await filter_suppressed(ledger_memory_service, 'p', [{'task_id': 42, 'flag_type': 'x'}])
+        await filter_suppressed(ledger_memory_service, 'p', [{'task_id': 42, 'flag_type': 'x'}], run_id='run-1')
         ledger_memory_service.search.assert_not_called()
 
     @pytest.mark.asyncio
@@ -709,7 +711,7 @@ class TestFilterSuppressed:
         ]
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.flag_dedup'):
-            result = await filter_suppressed(ledger_memory_service, 'p', flags)
+            result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
 
         assert result == flags
         assert any(
@@ -749,7 +751,7 @@ class TestFilterSuppressed:
         unrelated_flag = {'task_id': 99, 'flag_type': 'stale_metadata'}
         flags = [suppressed_flag, unrelated_flag]
 
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert len(result) == 1
         assert result[0] == unrelated_flag
 
@@ -762,7 +764,7 @@ class TestFilterSuppressed:
         await _seed_suppression(ledger_memory_service.recon_ledger, 'p', '', '')
 
         flags = [{'task_id': 42, 'flag_type': 'missing_deliverable'}]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert len(result) == 1
         assert result[0] == flags[0]
 
@@ -796,7 +798,7 @@ class TestFilterSuppressed:
             await _seed_suppression(ledger_memory_service.recon_ledger, 'p', seeded_task_id, '')
 
         flag_with_none_task_id = {'task_id': None, 'flag_type': 'missing_deliverable'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag_with_none_task_id])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag_with_none_task_id], run_id='run-1')).kept_flags
 
         assert result == [flag_with_none_task_id], (
             f'[{label}] Expected flag with task_id=None to be preserved but got: {result}'
@@ -818,9 +820,9 @@ class TestFilterSuppressed:
 
         suppressed_flag = {'task_id': 452, 'flag_type': 'human_review_required_deferred'}
         surviving_flag = {'task_id': 452, 'flag_type': 'live_workflow_recurrence_counter_needed'}
-        result = await filter_suppressed(
-            ledger_memory_service, 'p', [suppressed_flag, surviving_flag]
-        )
+        result = (await filter_suppressed(
+            ledger_memory_service, 'p', [suppressed_flag, surviving_flag], run_id='run-1'
+        )).kept_flags
 
         assert result == [surviving_flag]
 
@@ -834,7 +836,7 @@ class TestFilterSuppressed:
 
         flag_a = {'task_id': 452, 'flag_type': 'human_review_required_deferred'}
         flag_b = {'task_id': 452, 'flag_type': 'live_workflow_recurrence_counter_needed'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag_a, flag_b])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag_a, flag_b], run_id='run-1')).kept_flags
 
         assert result == []
 
@@ -852,7 +854,7 @@ class TestFilterSuppressed:
         await _seed_suppression(
             ledger_memory_service.recon_ledger, 'p', '452', 'human_review_required_deferred'
         )
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag_no_type])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag_no_type], run_id='run-1')).kept_flags
         assert result == [flag_no_type], 'flag_type=None cannot match a scoped allowlist'
 
         wildcard_ledger = ReconLedgerStore(tmp_path / 'wildcard_reconciliation.db')
@@ -861,7 +863,7 @@ class TestFilterSuppressed:
             await _seed_suppression(wildcard_ledger, 'p', '452', '')
             wildcard_service = AsyncMock()
             wildcard_service.recon_ledger = wildcard_ledger
-            result2 = await filter_suppressed(wildcard_service, 'p', [flag_no_type])
+            result2 = (await filter_suppressed(wildcard_service, 'p', [flag_no_type], run_id='run-1')).kept_flags
             assert result2 == [], 'wildcard row must still drop a flag with no flag_type'
         finally:
             await wildcard_ledger.close()
@@ -887,7 +889,7 @@ class TestFilterSuppressed:
         )
 
         suppressed_flag = {'task_id': flag_task_id, 'flag_type': 'human_review_required_deferred'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [suppressed_flag])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [suppressed_flag], run_id='run-1')).kept_flags
         assert result == []
 
     @pytest.mark.asyncio
@@ -923,25 +925,22 @@ class TestFilterSuppressed:
 
         flag_a = {'task_id': 452, 'flag_type': 'human_review_required_deferred'}
         flag_b = {'task_id': 452, 'flag_type': 'live_workflow_recurrence_counter_needed'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag_a, flag_b])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag_a, flag_b], run_id='run-1')).kept_flags
         assert result == []
 
 
 # ---------------------------------------------------------------------------
-# RED (task 2454 step-5): filter_suppressed must DECOMPOSE a composite
-# comma-joined suppression row's task_id so a single-component flag lookup
-# matches. Today the whole row.task_id string is one opaque map key, so a
-# lookup on any single component (e.g. flag task_id=544 against a row
-# task_id='2405,540,544') never matches.
+# Row-side composites (task 2454): a suppression row whose task_id is
+# comma-joined suppresses each of its components.
 # ---------------------------------------------------------------------------
 
 
 class TestFilterSuppressedComposite:
-    """filter_suppressed decomposes a composite/comma-joined suppression
-    row's task_id, indexing EACH component into the suppressed map (per
-    plan.json design decision: read-time decomposition, not write-time
-    fan-out) — so a single-component flag lookup matches any component of a
-    pre-existing or newly-written composite row."""
+    """filter_suppressed decomposes a composite suppression row's task_id at
+    read time (not by write-time fan-out), and a flag's task_id the same way:
+    a flag is dropped when any of its components is covered by a matching row.
+    These cases pin the row side; flag-side composites and partial drops are
+    in tests/reconciliation/test_flag_suppression_composite.py."""
 
     @pytest.mark.asyncio
     async def test_two_id_composite_drops_both_components_keeps_unrelated(
@@ -958,7 +957,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 544, 'flag_type': 'stale_metadata'},
             {'task_id': 99, 'flag_type': 'missing_deliverable'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == [{'task_id': 99, 'flag_type': 'missing_deliverable'}]
 
     @pytest.mark.asyncio
@@ -974,7 +973,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 2425, 'flag_type': 'z'},
             {'task_id': 99, 'flag_type': 'x'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == [{'task_id': 99, 'flag_type': 'x'}]
 
     @pytest.mark.asyncio
@@ -995,7 +994,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 2405, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'missing_deliverable'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == [{'task_id': 99, 'flag_type': 'missing_deliverable'}]
 
     @pytest.mark.asyncio
@@ -1012,7 +1011,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 544, 'flag_type': 'a'},
             {'task_id': '544', 'flag_type': 'b'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == []
 
     @pytest.mark.asyncio
@@ -1029,9 +1028,9 @@ class TestFilterSuppressedComposite:
 
         suppressed_flag = {'task_id': 544, 'flag_type': 'human_review_required_deferred'}
         surviving_flag = {'task_id': 544, 'flag_type': 'live_workflow_recurrence_counter_needed'}
-        result = await filter_suppressed(
-            ledger_memory_service, 'p', [suppressed_flag, surviving_flag]
-        )
+        result = (await filter_suppressed(
+            ledger_memory_service, 'p', [suppressed_flag, surviving_flag], run_id='run-1'
+        )).kept_flags
         assert result == [surviving_flag]
 
     @pytest.mark.asyncio
@@ -1053,7 +1052,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 544, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'missing_deliverable'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == [{'task_id': 99, 'flag_type': 'missing_deliverable'}]
 
     @pytest.mark.asyncio
@@ -1067,14 +1066,10 @@ class TestFilterSuppressedComposite:
     async def test_degenerate_composite_row_decomposes_to_no_components_is_skipped(
         self, ledger_memory_service, degenerate_task_id
     ):
-        """A row whose task_id decomposes to NO components (e.g. ',' or
-        ', ,') is truthy -- it passes the ``if not row.task_id`` guard at
-        flag_dedup.py:310 -- but must still be skipped when building the
-        suppressed map, since _decompose_suppression_task_id returns [] for
-        it and contributes no entries. All input flags must pass through
-        unchanged; this pins the guard's interaction with the
-        empty-decomposition branch, which the well-formed 2-/3-id composite
-        tests above never exercise."""
+        """A row whose task_id is truthy but parses to NO components (e.g.
+        ',' or ', ,') under flag_identity.parse_flag_subject can match no
+        flag, so all input flags pass through unchanged. The well-formed
+        2-/3-id composite tests above never exercise this branch."""
         from fused_memory.reconciliation.flag_dedup import filter_suppressed
 
         await _seed_suppression(ledger_memory_service.recon_ledger, 'p', degenerate_task_id, '')
@@ -1083,7 +1078,7 @@ class TestFilterSuppressedComposite:
             {'task_id': 452, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'stale_metadata'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
         assert result == flags
 
 
@@ -1256,7 +1251,7 @@ class TestFilterSuppressedFlagTypeFamily:
         )
 
         flag = {'task_id': 544, 'flag_type': flag_flag_type}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag], run_id='run-1')).kept_flags
         assert result == [], (
             f'flag_type={flag_flag_type!r} should be recognized as the same '
             f'family as the seeded missing_deliverable suppression'
@@ -1273,7 +1268,7 @@ class TestFilterSuppressedFlagTypeFamily:
         )
 
         flag = {'task_id': 544, 'flag_type': 'stale_metadata'}
-        result = await filter_suppressed(ledger_memory_service, 'p', [flag])
+        result = (await filter_suppressed(ledger_memory_service, 'p', [flag], run_id='run-1')).kept_flags
         assert result == [flag]
 
     @pytest.mark.asyncio
@@ -1295,7 +1290,7 @@ class TestFilterSuppressedFlagTypeFamily:
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.flag_dedup'):
             await filter_suppressed(
-                ledger_memory_service, 'p', [{'task_id': 1, 'flag_type': 'unrelated'}]
+                ledger_memory_service, 'p', [{'task_id': 1, 'flag_type': 'unrelated'}], run_id='run-1'
             )
 
         assert any(
@@ -1321,7 +1316,7 @@ class TestFilterSuppressedFlagTypeFamily:
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.reconciliation.flag_dedup'):
             await filter_suppressed(
-                ledger_memory_service, 'p', [{'task_id': 544, 'flag_type': 'missing_deliverable'}]
+                ledger_memory_service, 'p', [{'task_id': 544, 'flag_type': 'missing_deliverable'}], run_id='run-1'
             )
 
         assert not any('family collision' in record.message for record in caplog.records)
@@ -1934,8 +1929,8 @@ class TestWriteSuppressionRecord:
     @pytest.mark.asyncio
     async def test_blanket_call_upserts_one_wildcard_row(self, ledger_memory_service):
         """task_id-only call upserts exactly one row: task_id='42', flag_type='',
-        state='active', expires_at=None — readable via list_suppressions /
-        is_suppressed."""
+        state='active', expires_at=None — readable via list_suppressions and
+        enforced by filter_suppressed for every flag_type."""
         from fused_memory.reconciliation.flag_dedup import write_suppression_record
 
         await write_suppression_record(ledger_memory_service, project_id='p', task_id=42)
@@ -1948,10 +1943,12 @@ class TestWriteSuppressionRecord:
         assert row.state == 'active'
         assert row.expires_at is None
 
-        assert (
-            await ledger_memory_service.recon_ledger.is_suppressed('p', '42', 'anything')
-            is True
+        from fused_memory.reconciliation.flag_dedup import filter_suppressed
+
+        outcome = await filter_suppressed(
+            ledger_memory_service, 'p', [{'task_id': 42, 'flag_type': 'anything'}], run_id='run-1'
         )
+        assert outcome.kept_flags == []
 
     @pytest.mark.asyncio
     async def test_flag_types_upserts_one_row_per_flag_type(self, ledger_memory_service):
@@ -1967,8 +1964,14 @@ class TestWriteSuppressionRecord:
         assert {row.flag_type for row in rows} == {'a', 'b'}
         assert all(row.task_id == '7' for row in rows)
 
-        assert await ledger_memory_service.recon_ledger.is_suppressed('p', '7', 'a') is True
-        assert await ledger_memory_service.recon_ledger.is_suppressed('p', '7', 'c') is False
+        from fused_memory.reconciliation.flag_dedup import filter_suppressed
+
+        flag_a = {'task_id': 7, 'flag_type': 'a'}
+        flag_c = {'task_id': 7, 'flag_type': 'c'}
+        outcome = await filter_suppressed(
+            ledger_memory_service, 'p', [flag_a, flag_c], run_id='run-1'
+        )
+        assert outcome.kept_flags == [flag_c]
 
     @pytest.mark.asyncio
     async def test_repeated_identical_call_is_idempotent(self, ledger_memory_service):
@@ -2000,7 +2003,7 @@ class TestWriteSuppressionRecord:
             {'task_id': 42, 'flag_type': 'missing_deliverable'},
             {'task_id': 99, 'flag_type': 'missing_deliverable'},
         ]
-        result = await filter_suppressed(ledger_memory_service, 'p', flags)
+        result = (await filter_suppressed(ledger_memory_service, 'p', flags, run_id='run-1')).kept_flags
 
         assert result == [{'task_id': 99, 'flag_type': 'missing_deliverable'}]
 
@@ -2392,385 +2395,7 @@ class TestExtractDedupedAgainstUuids:
 
 
 # ---------------------------------------------------------------------------
-# Step 7: confirm_task_absent fail-closed classifier (RED tests)
-# ---------------------------------------------------------------------------
-
-
-class TestConfirmTaskAbsent:
-    """RED tests for confirm_task_absent(get_task_result) (step-7).
-
-    confirm_task_absent is fail-closed: returns True ONLY when the result
-    positively confirms the task does not exist (not-found error dict).
-    Any present, inconclusive, or non-dict result returns False.
-    """
-
-    def test_true_for_not_found_error_dict(self):
-        """Returns True when get_task returns the canonical not-found error dict.
-
-        The sqlite backend raises TaskmasterError('TASKMASTER_TOOL_ERROR',
-        'No tasks found for ID(s): N') on missing tasks; the server surfaces it
-        as {'error': 'TASKMASTER_TOOL_ERROR: No tasks found for ID(s): N',
-            'error_type': 'TaskmasterError'}.
-        """
-        from fused_memory.reconciliation.flag_dedup import confirm_task_absent
-
-        not_found = {
-            'error': 'TASKMASTER_TOOL_ERROR: No tasks found for ID(s): 3438',
-            'error_type': 'TaskmasterError',
-        }
-        assert confirm_task_absent(not_found) is True, (
-            'confirm_task_absent must return True for canonical not-found error dict'
-        )
-
-    def test_true_for_not_found_lowercase_variant(self):
-        """Returns True for case-insensitive variant of not-found message."""
-        from fused_memory.reconciliation.flag_dedup import confirm_task_absent
-
-        not_found = {
-            'error': 'TASKMASTER_TOOL_ERROR: no tasks found for id(s): 42',
-            'error_type': 'TaskmasterError',
-        }
-        assert confirm_task_absent(not_found) is True, (
-            'confirm_task_absent must return True for case-insensitive not-found message'
-        )
-
-    def test_false_for_present_task_dict(self):
-        """Returns False when get_task returns a valid task record (task is present)."""
-        from fused_memory.reconciliation.flag_dedup import confirm_task_absent
-
-        task_record = {
-            'id': '3438',
-            'title': 'Some real task',
-            'status': 'in-progress',
-            'dependencies': [],
-        }
-        assert confirm_task_absent(task_record) is False, (
-            'confirm_task_absent must return False when task record is present'
-        )
-
-    def test_false_for_generic_error_dict(self):
-        """Returns False for a generic/inconclusive error dict (e.g. timeout, backend error)."""
-        from fused_memory.reconciliation.flag_dedup import confirm_task_absent
-
-        timeout_error = {
-            'error': 'Connection timeout reaching Taskmaster backend',
-            'error_type': 'TimeoutError',
-        }
-        assert confirm_task_absent(timeout_error) is False, (
-            'confirm_task_absent must return False for inconclusive errors (fail-closed)'
-        )
-
-        backend_error = {
-            'error': 'TASKMASTER_UNAVAILABLE: backend not reachable',
-            'error_type': 'TaskmasterError',
-        }
-        assert confirm_task_absent(backend_error) is False, (
-            'confirm_task_absent must return False for TASKMASTER_UNAVAILABLE (inconclusive)'
-        )
-
-    def test_false_for_none(self):
-        """Returns False for None input (fail-closed)."""
-        from fused_memory.reconciliation.flag_dedup import confirm_task_absent
-
-        assert confirm_task_absent(None) is False, (
-            'confirm_task_absent must return False for None (fail-closed)'
-        )
-
-    def test_false_for_empty_dict(self):
-        """Returns False for empty dict (fail-closed)."""
-        from fused_memory.reconciliation.flag_dedup import confirm_task_absent
-
-        assert confirm_task_absent({}) is False, (
-            'confirm_task_absent must return False for empty dict (fail-closed)'
-        )
-
-    def test_false_for_non_dict_inputs(self):
-        """Returns False for non-dict inputs (str, int, list) — fail-closed."""
-        from fused_memory.reconciliation.flag_dedup import confirm_task_absent
-
-        for bad in ['no tasks found for id(s)', 42, [], True]:
-            assert confirm_task_absent(bad) is False, (
-                f'confirm_task_absent must return False for non-dict {bad!r} (fail-closed)'
-            )
-
-    def test_true_for_tasknotfounderror_subclass(self):
-        """Returns True for the TaskNotFoundError subclass's error_type name too.
-
-        get_task's sqlite backend now raises the more-specific TaskNotFoundError
-        subclass (task-2521) on a definitive zero-row absence, so the normalised
-        {error, error_type} dict carries error_type == 'TaskNotFoundError' instead
-        of the base 'TaskmasterError'. confirm_task_absent must accept both names
-        so the reconciliation false-absence path does not fail-closed (stop
-        confirming absence) for every genuinely-absent task after that change.
-
-        RED: confirm_task_absent only accepts error_type == 'TaskmasterError', so
-        the 'TaskNotFoundError' variant currently returns False.
-        """
-        from fused_memory.reconciliation.flag_dedup import confirm_task_absent
-
-        not_found = {
-            'error': 'TASKMASTER_TOOL_ERROR: No tasks found for ID(s): 3',
-            'error_type': 'TaskNotFoundError',
-        }
-        assert confirm_task_absent(not_found) is True, (
-            'confirm_task_absent must return True for the TaskNotFoundError subclass '
-            '(error_type widening for task-2521)'
-        )
-
-        # The base TaskmasterError case must still return True (unchanged).
-        base = {
-            'error': 'TASKMASTER_TOOL_ERROR: No tasks found for ID(s): 3',
-            'error_type': 'TaskmasterError',
-        }
-        assert confirm_task_absent(base) is True, (
-            'confirm_task_absent must still return True for the base TaskmasterError error_type'
-        )
-
-
-# ---------------------------------------------------------------------------
-# Step 9: filter_false_absence_flags (RED tests)
-# ---------------------------------------------------------------------------
-
-
-class TestFilterFalseAbsenceFlags:
-    """RED tests for async filter_false_absence_flags(taskmaster, project_root, flags) (step-9).
-
-    Keeps an absence-type flag ONLY when get_task POSITIVELY confirms absence.
-    All other cases (present, inconclusive, error, no task_id) use fail-closed semantics.
-    """
-
-    @pytest.mark.asyncio
-    async def test_absence_flag_for_present_task_is_dropped(self):
-        """Absence flag whose task is PRESENT (get_task returns a record) is DROPPED."""
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={
-            'id': '3438', 'title': 'Real task', 'status': 'in-progress',
-        })
-        project_root = '/proj'
-
-        flags = [{'task_id': '3438', 'flag_type': 'task_absent', 'description': 'looks absent'}]
-        result = await filter_false_absence_flags(taskmaster, project_root, flags)
-
-        assert result == [], (
-            'Absence flag for a present task must be dropped (fail-closed)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_absence_flag_for_confirmed_absent_task_is_kept(self):
-        """Absence flag whose task is confirmed ABSENT is KEPT.
-
-        The REAL backend (sqlite_task_backend.py:497-499) RAISES TaskmasterError
-        with 'No tasks found for ID(s): N' on absence — it does NOT return a dict.
-        Only the MCP server wrapper (server/tools.py:1827-1829) converts that
-        exception to the {error, error_type} dict.  The production self.taskmaster
-        is the RAW TaskBackendProtocol, so filter_false_absence_flags must KEEP the
-        flag when the raised exception's str() contains the not-found phrase.
-        """
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(
-            side_effect=TaskmasterError('TASKMASTER_TOOL_ERROR', 'No tasks found for ID(s): 9999')
-        )
-        project_root = '/proj'
-
-        flag = {'task_id': '9999', 'flag_type': 'task_absent', 'description': 'ghost task'}
-        result = await filter_false_absence_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'Absence flag for a confirmed-absent task must be kept when '
-            'get_task raises the not-found TaskmasterError (real backend behavior). '
-            'RED: current impl treats ALL raises as inconclusive and drops the flag.'
-        )
-
-    @pytest.mark.asyncio
-    async def test_absence_flag_with_inconclusive_lookup_is_dropped(self):
-        """Absence flag whose lookup is INCONCLUSIVE (generic error) is DROPPED (fail-closed)."""
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={
-            'error': 'Connection timeout', 'error_type': 'TimeoutError',
-        })
-        project_root = '/proj'
-
-        flags = [{'task_id': '42', 'flag_type': 'phantom_task', 'description': 'maybe phantom'}]
-        result = await filter_false_absence_flags(taskmaster, project_root, flags)
-
-        assert result == [], (
-            'Absence flag with inconclusive lookup must be dropped (fail-closed)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_absence_flag_when_get_task_raises_is_dropped(self):
-        """Absence flag whose get_task raises a GENERIC exception is DROPPED (fail-closed).
-
-        RuntimeError('backend down') does NOT contain 'No tasks found for ID(s)',
-        so after normalizing to {error: str(exc), error_type: ...}, confirm_task_absent
-        returns False → flag is dropped.
-        """
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(side_effect=RuntimeError('backend down'))
-        project_root = '/proj'
-
-        flags = [{'task_id': '100', 'flag_type': 'orphaned_knowledge', 'description': 'orphan?'}]
-        result = await filter_false_absence_flags(taskmaster, project_root, flags)
-
-        assert result == [], (
-            'Absence flag when get_task raises a generic exception must be dropped (fail-closed)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_absence_flag_when_get_task_raises_not_found_is_kept(self):
-        """Absence flag whose get_task RAISES the not-found TaskmasterError is KEPT.
-
-        This pins the fix for the production path: self.taskmaster is the RAW
-        TaskBackendProtocol whose get_task RAISES TaskmasterError(
-        'TASKMASTER_TOOL_ERROR', 'No tasks found for ID(s): N') on absence
-        (sqlite_task_backend.py:497-499) rather than returning an {error} dict.
-
-        The fix normalizes the exception as {error: str(exc), error_type: typename}
-        and passes it to confirm_task_absent, which detects the not-found phrase and
-        returns True → the flag is KEPT (task positively absent).
-
-        RED against the current impl, which unconditionally drops every raise as
-        inconclusive, making the KEEP path dead code in production.
-        """
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(
-            side_effect=TaskmasterError('TASKMASTER_TOOL_ERROR', 'No tasks found for ID(s): 9999')
-        )
-        project_root = '/proj'
-
-        flags = [{'task_id': '9999', 'flag_type': 'task_absent', 'description': 'confirmed absent'}]
-        result = await filter_false_absence_flags(taskmaster, project_root, flags)
-
-        assert result == flags, (
-            'Absence flag must be KEPT when get_task raises the not-found TaskmasterError '
-            '(real sqlite backend behavior). '
-            'RED: current impl treats ALL raises as inconclusive and drops this flag.'
-        )
-
-    @pytest.mark.asyncio
-    async def test_non_absence_flag_is_kept_regardless_of_existence(self):
-        """Non-absence flag is KEPT untouched regardless of get_task result."""
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        taskmaster = AsyncMock()
-        # get_task should NOT be called for non-absence flags
-        taskmaster.get_task = AsyncMock(return_value={'id': '7', 'status': 'pending'})
-        project_root = '/proj'
-
-        non_absence_flag = {'task_id': '7', 'flag_type': 'missing_deliverable', 'description': 'no output'}
-        result = await filter_false_absence_flags(taskmaster, project_root, [non_absence_flag])
-
-        assert result == [non_absence_flag], (
-            'Non-absence flag must pass through unchanged'
-        )
-        # get_task must NOT be called for non-absence flags
-        taskmaster.get_task.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_absence_flag_without_task_id_is_kept_unchanged(self):
-        """Absence flag missing task_id is KEPT unchanged (no task to evaluate)."""
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock()
-        project_root = '/proj'
-
-        no_id_flag = {'flag_type': 'task_absent', 'description': 'no task_id set'}
-        result = await filter_false_absence_flags(taskmaster, project_root, [no_id_flag])
-
-        assert result == [no_id_flag], (
-            'Absence flag without task_id must be kept (cannot evaluate absence)'
-        )
-        taskmaster.get_task.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_mixed_flags_processed_correctly(self):
-        """Mixed list: absence-present dropped, absence-absent kept, non-absence kept.
-
-        The id-200 leg now RAISES the not-found TaskmasterError (real backend behavior)
-        instead of returning an {error} dict (MCP wrapper behavior).
-        filter_false_absence_flags must normalise the raised exception to the same dict
-        shape confirm_task_absent uses, so the absent-task flag is kept.
-        """
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        project_root = '/proj'
-
-        present_response = {'id': '100', 'title': 'Real', 'status': 'pending'}
-
-        async def _mock_get_task(task_id, project_root, **_kw):
-            if str(task_id) == '100':
-                return present_response
-            if str(task_id) == '200':
-                # Real sqlite backend RAISES, not returns, on absence
-                raise TaskmasterError('TASKMASTER_TOOL_ERROR', 'No tasks found for ID(s): 200')
-            return {'error': 'unexpected', 'error_type': 'RuntimeError'}
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(side_effect=_mock_get_task)
-
-        absent_for_present = {'task_id': '100', 'flag_type': 'task_absent', 'description': 'wrong'}
-        absent_for_absent = {'task_id': '200', 'flag_type': 'phantom_task', 'description': 'ok'}
-        non_absence = {'task_id': '999', 'flag_type': 'missing_deliverable', 'description': 'x'}
-        no_id = {'flag_type': 'task_absent', 'description': 'no task_id'}
-
-        flags = [absent_for_present, absent_for_absent, non_absence, no_id]
-        result = await filter_false_absence_flags(taskmaster, project_root, flags)
-
-        assert absent_for_present not in result, 'Flag for present task must be dropped'
-        assert absent_for_absent in result, 'Flag for confirmed-absent task must be kept'
-        assert non_absence in result, 'Non-absence flag must be kept'
-        assert no_id in result, 'Absence flag without task_id must be kept'
-
-    @pytest.mark.asyncio
-    async def test_absence_flag_when_get_task_raises_tasknotfounderror_is_kept(self):
-        """Absence flag whose get_task RAISES TaskNotFoundError is KEPT.
-
-        task-2521 changes the sqlite backend's get_task to raise the more
-        specific TaskNotFoundError subclass (instead of the base TaskmasterError)
-        on a definitive zero-row absence. filter_false_absence_flags normalises
-        the raised exception's type name into the {error, error_type} dict passed
-        to confirm_task_absent, so this pins that the widened classifier keeps
-        the flag for the new subclass — guarding against the reconciliation
-        false-absence path silently fail-closing (never confirming absence, so
-        orphaned knowledge edges for removed tasks are never deleted) after the
-        sqlite backend change.
-
-        RED: confirm_task_absent does not yet accept error_type ==
-        'TaskNotFoundError', so the flag is dropped as inconclusive.
-        """
-        from fused_memory.backends.task_backend_errors import TaskNotFoundError
-        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(
-            side_effect=TaskNotFoundError('9999', tag='master')
-        )
-        project_root = '/proj'
-
-        flag = {'task_id': '9999', 'flag_type': 'task_absent', 'description': 'confirmed absent'}
-        result = await filter_false_absence_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'Absence flag must be KEPT when get_task raises TaskNotFoundError '
-            '(task-2521 sqlite backend behavior). '
-            "RED: confirm_task_absent does not yet accept error_type == "
-            "'TaskNotFoundError', so the flag is dropped."
-        )
-
-
-# ---------------------------------------------------------------------------
-# task-2525 step-3: PHANTOM_TASK_CREATION_FLAG_TYPES +
+# task-2525 step-3: PHANTOM_TASK_CREATION_FAMILY +
 # filter_false_phantom_task_creation_flags (RED tests)
 # ---------------------------------------------------------------------------
 
@@ -2785,8 +2410,9 @@ class TestFilterFalsePhantomTaskCreationFlags:
     project citations — fail-safe: never suppress a genuine phantom on
     uncertain data.
 
-    RED until step-4 adds PHANTOM_TASK_CREATION_FLAG_TYPES and
-    filter_false_phantom_task_creation_flags to flag_dedup.py.
+    RED until step-4 adds the phantom-creation vocabulary (now
+    PHANTOM_TASK_CREATION_FAMILY) and filter_false_phantom_task_creation_flags
+    to flag_dedup.py.
     """
 
     @staticmethod
@@ -3153,6 +2779,72 @@ class TestFilterFalsePhantomTaskCreationFlags:
         )
 
         assert kept == [benign, uncorroborated]
+
+    def test_the_phantom_creation_vocabulary_is_a_canonical_family(self):
+        from fused_memory.reconciliation.flag_dedup import PHANTOM_TASK_CREATION_FAMILY
+
+        assert PHANTOM_TASK_CREATION_FAMILY.match is FamilyMatch.CANONICAL
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respelled', ['Phantom-Tasks-Created', 'created_tasks_phantom', 'TASKS CREATED PHANTOM'],
+    )
+    async def test_a_respelled_phantom_finding_is_a_member(self, respelled):
+        """CANONICAL: a respelling is checked, and dropped when corroborated."""
+        from fused_memory.reconciliation.flag_dedup import filter_false_phantom_task_creation_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(
+            return_value={'id': '42', 'title': 'Foreign task', 'status': 'pending'},
+        )
+        flag = self._make_flag(
+            flag_type=respelled,
+            cited_tasks=[{'project_id': 'other', 'task_id': '42', 'title': 'Foreign task'}],
+        )
+
+        result = await filter_false_phantom_task_creation_flags(
+            taskmaster, {'origin': '/origin', 'other': '/other'}, [flag],
+        )
+
+        assert result == []
+        taskmaster.get_task.assert_awaited_once_with('42', '/other')
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_only_the_outside_spelling(
+        self, caplog,
+    ):
+        from fused_memory.reconciliation.flag_dedup import filter_false_phantom_task_creation_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(
+            return_value={'id': '42', 'title': 'Foreign task', 'status': 'pending'},
+        )
+        outside = self._make_flag(
+            flag_type='phantom_task_creation_suspected',
+            cited_tasks=[{'project_id': 'other', 'task_id': '7', 'title': 'Foreign task'}],
+        )
+        member = self._make_flag(
+            cited_tasks=[{'project_id': 'other', 'task_id': '42', 'title': 'Foreign task'}],
+        )
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await filter_false_phantom_task_creation_flags(
+                taskmaster, {'origin': '/origin', 'other': '/other'}, [outside, member],
+            )
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'false_phantom_task_creation_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith(
+            'reconciliation.false_phantom_task_creation_filter_possible_drift ',
+        )
+        assert 'family=phantom_task_creation' in drift[0]
+        assert "unmatched_flag_types=['phantom_task_creation_suspected']" in drift[0]
+        assert result == [outside]
+        taskmaster.get_task.assert_awaited_once_with('42', '/other')
 
 
 # ---------------------------------------------------------------------------
@@ -3640,7 +3332,7 @@ class TestCitedTaskTitleTruncationParity:
     """A citation the gate's OWN sanitizer truncated must still corroborate.
 
     ``_sanitize_cited_tasks`` truncates every string value to
-    ``_MAX_CITED_TASK_STR_CHARS`` (200), but the live record's ``title`` used
+    ``MAX_CITED_TASK_STR_CHARS`` (200), but the live record's ``title`` used
     to be compared UNTRUNCATED — so the gate mutated a perfectly good citation
     into one that could never match its own live task.  Every real title in
     this factory is well under the cap, so this is not about ordinary titles:
@@ -3657,7 +3349,7 @@ class TestCitedTaskTitleTruncationParity:
 
     PROJECT = 'know_live'
     KNOWN = {'dark_factory': '/df'}
-    #: 250 chars — comfortably past _MAX_CITED_TASK_STR_CHARS (200).
+    #: 250 chars — comfortably past MAX_CITED_TASK_STR_CHARS (200).
     LONG_TITLE = 'Fix the cross-project fix-task citation-suppression gate ' + ('x' * 193)
 
     @staticmethod
@@ -3675,26 +3367,24 @@ class TestCitedTaskTitleTruncationParity:
 
     def test_sanitizer_actually_truncates_the_long_title(self):
         """Premise check: without this the parity assertions below are vacuous."""
-        from fused_memory.reconciliation.flag_dedup import _MAX_CITED_TASK_STR_CHARS
+        from fused_memory.reconciliation.task_corroboration import MAX_CITED_TASK_STR_CHARS
 
-        assert len(self.LONG_TITLE) > _MAX_CITED_TASK_STR_CHARS
+        assert len(self.LONG_TITLE) > MAX_CITED_TASK_STR_CHARS
         cited = self._cited(self.LONG_TITLE)
-        assert len(cited['title']) == _MAX_CITED_TASK_STR_CHARS, (
+        assert len(cited['title']) == MAX_CITED_TASK_STR_CHARS, (
             f'the fixture must exercise the truncation path; got {cited!r}'
         )
         assert cited['title'] != self.LONG_TITLE
 
     def test_truncated_citation_still_corroborates_untruncated_live_title(self):
         """THE DEFECT: the sanitizer's own mutation must not break matching."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _cited_task_corroborated,
-            _titles_corroborate,
-        )
+        from fused_memory.reconciliation.flag_dedup import _cited_task_corroborated
+        from fused_memory.reconciliation.task_corroboration import titles_corroborate
 
         cited = self._cited(self.LONG_TITLE)
         live = {'id': 3839, 'title': self.LONG_TITLE, 'status': 'pending'}
 
-        assert _titles_corroborate(cited['title'], live['title']) is True, (
+        assert titles_corroborate(cited['title'], live['title']) is True, (
             'a citation truncated by the gate\'s OWN sanitizer must still '
             f'corroborate the live record it was copied from; got {cited!r}'
         )
@@ -3748,7 +3438,7 @@ class TestCitedTaskTitleTruncationParity:
         """Companion: the fix must not degrade into "any long title matches".
 
         Two 250-char titles differing WITHIN the first
-        ``_MAX_CITED_TASK_STR_CHARS`` characters.
+        ``MAX_CITED_TASK_STR_CHARS`` characters.
 
         WEAKENED FROM step-1, deliberately (task 4864 step-2).  This assertion
         was first written with the two titles differing only PAST character
@@ -3763,17 +3453,17 @@ class TestCitedTaskTitleTruncationParity:
         below, which is the case that genuinely separates symmetric truncation
         from a prefix rule.
         """
-        from fused_memory.reconciliation.flag_dedup import (
-            _MAX_CITED_TASK_STR_CHARS,
-            _titles_corroborate,
+        from fused_memory.reconciliation.task_corroboration import (
+            MAX_CITED_TASK_STR_CHARS,
+            titles_corroborate,
         )
 
         cited = self._cited(self.LONG_TITLE)
         other = 'A completely different long task title ' + ('z' * 211)
-        assert len(other) > _MAX_CITED_TASK_STR_CHARS
-        assert other[:_MAX_CITED_TASK_STR_CHARS] != self.LONG_TITLE[:_MAX_CITED_TASK_STR_CHARS]
+        assert len(other) > MAX_CITED_TASK_STR_CHARS
+        assert other[:MAX_CITED_TASK_STR_CHARS] != self.LONG_TITLE[:MAX_CITED_TASK_STR_CHARS]
 
-        assert _titles_corroborate(cited['title'], other) is False, (
+        assert titles_corroborate(cited['title'], other) is False, (
             f'two genuinely different long titles must not corroborate; got {other!r}'
         )
 
@@ -3786,13 +3476,13 @@ class TestCitedTaskTitleTruncationParity:
         that distinguishes the two candidate fixes, so it is kept regardless of
         how the past-the-cap case above resolves.
         """
-        from fused_memory.reconciliation.flag_dedup import _titles_corroborate
+        from fused_memory.reconciliation.task_corroboration import titles_corroborate
 
         cited = self._cited('Fix the gate')
         assert cited['title'] == 'Fix the gate', 'a short title must not be truncated'
         live_title = 'Fix the gate ' + ('y' * 300)
 
-        assert _titles_corroborate(cited['title'], live_title) is False, (
+        assert titles_corroborate(cited['title'], live_title) is False, (
             f'a long live title must not be corroborated by a short prefix; got {live_title!r}'
         )
 
@@ -5450,13 +5140,13 @@ class TestDedupFlagsCrossProjectDiscovery:
         from fused_memory.reconciliation import flag_dedup as fd
 
         calls: list[list[str]] = []
-        real = fd._extract_tracked_task_terms
+        real = fd.extract_tracked_task_terms
 
         def _counting(project_ids, project_task_lists):
             calls.append(list(project_ids))
             return real(project_ids, project_task_lists)
 
-        monkeypatch.setattr(fd, '_extract_tracked_task_terms', _counting)
+        monkeypatch.setattr(fd, 'extract_tracked_task_terms', _counting)
 
         ledger = ledger_memory_service.recon_ledger
         flags = [self._flag(task_id=598), self._flag(task_id=599)]
@@ -6287,606 +5977,6 @@ class TestDedupFlagsWriteGuard:
 
 
 # ---------------------------------------------------------------------------
-# task-1725 step-1 — RED: filter_terminal_metadata_flags basic tests
-# ---------------------------------------------------------------------------
-
-
-class TestFilterTerminalMetadataFlags:
-    """RED tests for async filter_terminal_metadata_flags(taskmaster, project_root, flags).
-
-    A stale_metadata/task_metadata_stale flag for a terminal (cancelled or done)
-    task must be DROPPED before dedup_flags sees it.  Non-metadata flags for
-    terminal tasks must pass through unchanged (scope guard).
-    """
-
-    @pytest.mark.asyncio
-    async def test_cancelled_task_stale_metadata_flag_is_dropped(self):
-        """stale_metadata flag for a CANCELLED task is DROPPED."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'cancelled'})
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [], (
-            'stale_metadata flag for a cancelled task must be dropped '
-            '(task 1703 is cancelled — no execution-time need for cleaned metadata)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_active_task_stale_metadata_flag_is_kept(self):
-        """stale_metadata flag for an ACTIVE (pending) task is KEPT."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'pending'})
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'stale_metadata flag for an active (pending) task must be kept '
-            '(task may still have execution-time need for metadata)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_non_metadata_flag_for_cancelled_task_is_kept(self):
-        """Non-metadata flag (orphaned_knowledge) for a cancelled task is KEPT (scope guard).
-
-        filter_terminal_metadata_flags targets ONLY stale_metadata-type flags;
-        other flag types for terminal tasks must pass through untouched.
-        """
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'cancelled'})
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'orphaned_knowledge'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'orphaned_knowledge flag for a cancelled task must NOT be dropped; '
-            'filter_terminal_metadata_flags only suppresses stale_metadata-type flags'
-        )
-        # get_task must NOT be called for non-metadata flags (out of scope)
-        taskmaster.get_task.assert_not_called()
-
-    # ---- edge cases added in step-3 ----------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_done_task_stale_metadata_flag_is_dropped(self):
-        """stale_metadata flag for a DONE task is DROPPED (done is terminal too)."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'done'})
-        project_root = '/proj'
-
-        flag = {'task_id': '42', 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [], (
-            'stale_metadata flag for a done task must be dropped '
-            '(done is terminal — no future execution to consume the metadata)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_task_raising_keeps_flag(self):
-        """get_task raising an exception → KEEP the flag (fail-safe)."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(side_effect=RuntimeError('backend down'))
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'get_task raising must KEEP the flag (fail-safe: only drop on positively '
-            'confirmed terminal status)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_task_returning_non_dict_keeps_flag(self):
-        """get_task returning a non-dict (e.g. None) → KEEP the flag (fail-safe)."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value=None)
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'Non-dict get_task result must KEEP the flag (fail-safe: unknown status)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_task_returning_dict_without_status_keeps_flag(self):
-        """get_task returning a dict with no 'status' key → 'unknown' status → KEEP."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'id': '1703', 'title': 'Old task'})
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'Missing status key should result in unknown status → KEEP the flag'
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_task_returning_non_terminal_status_keeps_flag(self):
-        """get_task returning a non-terminal status ('in-progress') → KEEP."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'in-progress'})
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'in-progress status is not terminal → flag must be kept'
-        )
-
-    @pytest.mark.asyncio
-    async def test_nested_data_status_cancelled_drops_flag(self):
-        """Status under {'data': {'status': 'cancelled'}} is extracted and causes DROP."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'data': {'status': 'cancelled'}})
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [], (
-            'Status nested under data.status must be extracted; cancelled → DROP'
-        )
-
-    @pytest.mark.asyncio
-    async def test_passthrough_when_taskmaster_is_none(self):
-        """No-op pass-through when taskmaster is None — get_task must not be called."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'cancelled'})
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-
-        result = await filter_terminal_metadata_flags(None, '/proj', [flag])
-
-        assert result == [flag], 'None taskmaster must pass all flags through unchanged'
-        taskmaster.get_task.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_passthrough_when_project_root_is_empty(self):
-        """No-op pass-through when project_root is '' — get_task must not be called."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'cancelled'})
-        flag = {'task_id': '1703', 'flag_type': 'stale_metadata'}
-
-        result = await filter_terminal_metadata_flags(taskmaster, '', [flag])
-
-        assert result == [flag], 'Empty project_root must pass all flags through unchanged'
-        taskmaster.get_task.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_stale_metadata_flag_with_no_task_id_passes_through(self):
-        """stale_metadata flag with task_id=None passes through without get_task call."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock()
-        project_root = '/proj'
-
-        flag = {'task_id': None, 'flag_type': 'stale_metadata'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'stale_metadata flag with task_id=None must pass through unchanged '
-            '(no task to look up)'
-        )
-        taskmaster.get_task.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_task_metadata_stale_alias_also_dropped(self):
-        """task_metadata_stale (the task-title spelling) is treated the same as stale_metadata."""
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'cancelled'})
-        project_root = '/proj'
-
-        flag = {'task_id': '1703', 'flag_type': 'task_metadata_stale'}
-        result = await filter_terminal_metadata_flags(taskmaster, project_root, [flag])
-
-        assert result == [], (
-            'task_metadata_stale alias must also be dropped for cancelled tasks'
-        )
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        'flag_type',
-        ['Stale-Metadata', 'metadata_stale', 'Task Metadata Stale', 'STALE_TASK_METADATA'],
-    )
-    async def test_canonical_variant_spellings_are_dropped_for_a_terminal_task(self, flag_type):
-        """A case/separator/word-order respelling of a known spelling is checked and dropped.
-
-        This widening (task 6005) is intentional: the filter matches through
-        STALE_METADATA_FAMILY, and the drop still requires a live terminal status.
-        """
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_task = AsyncMock(return_value={'status': 'cancelled'})
-
-        flag = {'task_id': '1703', 'flag_type': flag_type}
-        result = await filter_terminal_metadata_flags(taskmaster, '/proj', [flag])
-
-        assert result == []
-        taskmaster.get_task.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_possible_drift_log_keeps_its_event_name_and_names_the_family(self, caplog):
-        from fused_memory.reconciliation.flag_dedup import filter_terminal_metadata_flags
-
-        flags = [
-            {'task_id': None, 'flag_type': 'stale_task_reference'},
-            {'task_id': None, 'flag_type': 'Stale_Metadata'},
-            {'task_id': None, 'flag_type': 'orphaned_knowledge'},
-        ]
-
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
-            await filter_terminal_metadata_flags(AsyncMock(), '/proj', flags)
-
-        drift = [
-            r.getMessage()
-            for r in caplog.records
-            if 'terminal_metadata_filter_possible_drift' in r.getMessage()
-        ]
-        assert len(drift) == 1, drift
-        assert drift[0].startswith('reconciliation.terminal_metadata_filter_possible_drift ')
-        assert 'family=stale_metadata' in drift[0]
-        assert "unmatched_flag_types=['stale_task_reference']" in drift[0]
-
-
-# ---------------------------------------------------------------------------
-# task-3007 step-1 — filter_stale_bulk_get_statuses_flags
-# ---------------------------------------------------------------------------
-
-
-class TestFilterStaleBulkGetStatusesFlags:
-    """RED tests for async filter_stale_bulk_get_statuses_flags(taskmaster, project_root, flags).
-
-    The recurring ``stale_bulk_get_statuses_recurrence`` flag is a misdiagnosis
-    of benign capture-time-vs-live read-skew in the reconciliation harness (the
-    cycle-start unscoped census is frozen and compared against live reads minutes
-    later).  This filter re-runs the flag's OWN A/B claim LIVE — a fresh unscoped
-    ``get_statuses(project_root)`` and a fresh scoped
-    ``get_statuses(project_root, ids=[tid])`` — and DROPS the flag iff the two now
-    AGREE on the cited task (proving the alleged divergence was a capture-time
-    artifact that does not reproduce).
-
-    Fail-CLOSED (KEEP) on: a live-reproduced divergence, a cited status
-    absent/None on either read, a read error, a missing task_id, or falsy
-    taskmaster/project_root — so a genuine backend regression is never silenced.
-    """
-
-    @staticmethod
-    def _statuses_stub(bulk, scoped):
-        """AsyncMock side_effect keyed on the ``ids`` kwarg.
-
-        Returns *bulk* for the unscoped bulk census call (``ids is None``) and
-        *scoped* for the scoped re-verification call (``ids=[tid]``), so the stub
-        is robust to the order in which the filter issues the two reads.
-        """
-        def _fake(project_root, ids=None, tag=None):
-            return scoped if ids is not None else bulk
-        return _fake
-
-    @pytest.mark.asyncio
-    async def test_agreement_drops_flag(self):
-        """(a) DROP when live unscoped and scoped get_statuses AGREE on the cited task."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({'2992': 'done'}, {'2992': 'done'})
-        )
-        project_root = '/proj'
-
-        flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [], (
-            'flag must be DROPPED when live unscoped and scoped get_statuses agree '
-            'on the cited task (the alleged divergence does not reproduce → benign '
-            'capture-time read-skew artifact)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_live_divergence_keeps_flag(self):
-        """(b) KEEP when live unscoped and scoped reads DISAGREE (live-reproduced divergence)."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({'2992': 'pending'}, {'2992': 'done'})
-        )
-        project_root = '/proj'
-
-        flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'flag must be KEPT when the live A/B reads still disagree — a genuine '
-            'backend regression must never be silenced (fail-closed)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_statuses_raising_keeps_flag(self):
-        """(c) KEEP when get_statuses raises (fail-safe)."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(side_effect=RuntimeError('backend down'))
-        project_root = '/proj'
-
-        flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'get_statuses raising must KEEP the flag (fail-safe: only drop on '
-            'positively confirmed live agreement)'
-        )
-
-    @pytest.mark.asyncio
-    async def test_cited_status_absent_on_bulk_keeps_flag(self):
-        """(d) KEEP when the cited status is absent from the bulk read (None)."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({}, {'2992': 'done'})
-        )
-        project_root = '/proj'
-
-        flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'a cited status absent from the bulk read (None) must KEEP the flag — '
-            'agreement cannot be positively confirmed'
-        )
-
-    @pytest.mark.asyncio
-    async def test_cited_status_absent_on_scoped_keeps_flag(self):
-        """(d) KEEP when the cited status is absent from the scoped read (None)."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({'2992': 'done'}, {})
-        )
-        project_root = '/proj'
-
-        flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'a cited status absent from the scoped read (None) must KEEP the flag — '
-            "'done' != None is a divergence, not agreement"
-        )
-
-    @pytest.mark.asyncio
-    async def test_flag_without_task_id_passes_through_without_read(self):
-        """(e) KEEP a matching flag that has no task_id, with NO get_statuses call."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock()
-        project_root = '/proj'
-
-        flag = {'task_id': None, 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'a stale_bulk_get_statuses_recurrence flag with task_id=None must pass '
-            'through unchanged (no task to re-verify)'
-        )
-        taskmaster.get_statuses.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_non_matching_flag_type_passes_through_without_read(self):
-        """(f) A non-matching flag_type passes through untouched, with NO get_statuses call."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({'2992': 'done'}, {'2992': 'done'})
-        )
-        project_root = '/proj'
-
-        flag = {'task_id': '2992', 'flag_type': 'orphaned_knowledge'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [flag], (
-            'a non-matching flag_type must pass through untouched; this filter only '
-            'targets the stale_bulk_get_statuses family'
-        )
-        taskmaster.get_statuses.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_family_variant_spelling_is_matched_and_dropped(self):
-        """(g) A case/separator/word-order variant of the flag_type still matches and DROPS."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({'2992': 'done'}, {'2992': 'done'})
-        )
-        project_root = '/proj'
-
-        # Same token multiset as 'stale_bulk_get_statuses_recurrence' — reordered,
-        # re-cased, and hyphen-separated — must collapse to the same family.
-        flag = {'task_id': '2992', 'flag_type': 'Bulk-Get-Statuses-Stale-Recurrence'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [], (
-            'a family-variant spelling (via canonical_flag_type_family) must still be '
-            'matched and DROPPED on live agreement'
-        )
-
-    @pytest.mark.asyncio
-    async def test_recurrence_less_alias_is_matched_and_dropped(self):
-        """(g, cont.) The recurrence-less alias 'stale_bulk_get_statuses' is also matched."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({'2992': 'done'}, {'2992': 'done'})
-        )
-        project_root = '/proj'
-
-        flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses'}
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, [flag])
-
-        assert result == [], (
-            "the recurrence-less alias 'stale_bulk_get_statuses' must also be matched "
-            'and DROPPED on live agreement'
-        )
-
-    @pytest.mark.asyncio
-    async def test_passthrough_when_taskmaster_is_none(self):
-        """(h) No-op pass-through when taskmaster is None — get_statuses not called."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({'2992': 'done'}, {'2992': 'done'})
-        )
-        flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-
-        result = await filter_stale_bulk_get_statuses_flags(None, '/proj', [flag])
-
-        assert result == [flag], 'None taskmaster must pass all flags through unchanged'
-        taskmaster.get_statuses.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_passthrough_when_project_root_is_empty(self):
-        """(h) No-op pass-through when project_root is '' — get_statuses not called."""
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(
-            side_effect=self._statuses_stub({'2992': 'done'}, {'2992': 'done'})
-        )
-        flag = {'task_id': '2992', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, '', [flag])
-
-        assert result == [flag], 'Empty project_root must pass all flags through unchanged'
-        taskmaster.get_statuses.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_mixed_flags_position_mapping_drops_only_agreeing(self):
-        """Multi-flag input exercises gather / zip(strict) / results_by_pos mapping.
-
-        A mixed list [non-matching, stale-agree, stale-diverge, stale-no-task-id]
-        must drop EXACTLY the agreeing matching flag while keeping the other three
-        in their original order — proving the check_positions↔lookup_results
-        pairing stays aligned when matching and non-matching flags interleave
-        (a mis-mapping would drop the wrong flag).  Reads must be issued only for
-        the two task-bearing matching flags, and the shared unscoped census must
-        be read exactly once (hoisted out of the per-task gather).
-        """
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        # Live census: task 100 agrees (done/done → DROP); task 200 diverges
-        # (pending/done → KEEP).  999 is present but its flag is non-matching, so
-        # it must never be scoped-read.
-        bulk_census = {'100': 'done', '200': 'pending', '999': 'in-progress'}
-        scoped_map = {'100': 'done', '200': 'done'}
-
-        def _fake(project_root_arg, ids=None, tag=None):
-            if ids is None:
-                return dict(bulk_census)
-            return {tid: scoped_map[tid] for tid in ids if tid in scoped_map}
-
-        taskmaster = AsyncMock()
-        taskmaster.get_statuses = AsyncMock(side_effect=_fake)
-        project_root = '/proj'
-
-        non_matching = {'task_id': '999', 'flag_type': 'orphaned_knowledge'}
-        stale_agree = {'task_id': '100', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        stale_diverge = {'task_id': '200', 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        stale_no_task_id = {'task_id': None, 'flag_type': 'stale_bulk_get_statuses_recurrence'}
-        flags = [non_matching, stale_agree, stale_diverge, stale_no_task_id]
-
-        result = await filter_stale_bulk_get_statuses_flags(taskmaster, project_root, flags)
-
-        assert result == [non_matching, stale_diverge, stale_no_task_id], (
-            'only the agreeing matching flag (task 100) must be dropped; the '
-            'non-matching, diverging, and no-task-id flags survive in original '
-            'order — a position mis-mapping would drop the wrong flag'
-        )
-
-        calls = taskmaster.get_statuses.call_args_list
-        bulk_calls = [c for c in calls if c.kwargs.get('ids') is None]
-        scoped_ids = sorted(
-            c.kwargs.get('ids') for c in calls if c.kwargs.get('ids') is not None
-        )
-        assert len(bulk_calls) == 1, (
-            'the unscoped bulk census must be read exactly once and shared across '
-            'both scoped re-checks (not re-fetched per matching flag)'
-        )
-        assert scoped_ids == [['100'], ['200']], (
-            'scoped reads must be issued only for the two task-bearing matching '
-            'flags (100, 200) — never for the non-matching (999) or no-task-id flag'
-        )
-
-    @pytest.mark.asyncio
-    async def test_possible_drift_log_keeps_its_event_name_and_names_the_family(self, caplog):
-        from fused_memory.reconciliation.flag_dedup import filter_stale_bulk_get_statuses_flags
-
-        taskmaster = AsyncMock()
-        flags = [
-            {'task_id': None, 'flag_type': 'get_statuses_latency_regression'},
-            {'task_id': None, 'flag_type': 'Bulk-Get-Statuses-Stale'},
-        ]
-
-        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
-            await filter_stale_bulk_get_statuses_flags(taskmaster, '/proj', flags)
-
-        drift = [
-            r.getMessage()
-            for r in caplog.records
-            if 'stale_bulk_get_statuses_filter_possible_drift' in r.getMessage()
-        ]
-        assert len(drift) == 1, drift
-        assert drift[0].startswith(
-            'reconciliation.stale_bulk_get_statuses_filter_possible_drift '
-        )
-        assert 'family=stale_bulk_get_statuses' in drift[0]
-        assert "unmatched_flag_types=['get_statuses_latency_regression']" in drift[0]
-        taskmaster.get_statuses.assert_not_awaited()
-
-
-# ---------------------------------------------------------------------------
 # task-1786 step-1 — filter_stale_count_snapshot_corrections
 # ---------------------------------------------------------------------------
 
@@ -7183,89 +6273,6 @@ class TestFilterStaleCountSnapshotCorrections:
             'Collapsed-to-one-distinct-group case must be KEPT (fail-open), not raise IndexError; '
             f'filter returned {result!r}'
         )
-
-
-# ---------------------------------------------------------------------------
-# filter_task_count_snapshot_findings
-# ---------------------------------------------------------------------------
-
-
-class TestFilterTaskCountSnapshotFindings:
-    """No project keeps a task-count snapshot (task 10081), so a Stage-3
-    missing_knowledge or memory_stale finding that one is absent or stale is
-    dropped for every project. Other categories, and findings not about a
-    task-count snapshot, pass through."""
-
-    @staticmethod
-    def _flag(category: str, description: str, suggested_action: str = '') -> dict:
-        return {
-            'task_id': None,
-            'flag_type': 'missing_knowledge',
-            'category': category,
-            'description': description,
-            'suggested_action': suggested_action,
-            'actionable': False,
-        }
-
-    def test_missing_knowledge_absence_finding_is_dropped(self):
-        flag = self._flag(
-            'missing_knowledge',
-            'reify has no task-count snapshot temporal_fact edge',
-            'Add a count snapshot temporal_fact for reify',
-        )
-
-        assert flag_dedup.filter_task_count_snapshot_findings([flag]) == []
-
-    def test_memory_stale_raw_count_finding_is_dropped(self):
-        flag = self._flag(
-            'memory_stale',
-            'task-count snapshot edge records 607 done / 148 cancelled but the tree shows more',
-            'Update the snapshot edge to reflect current counts',
-        )
-
-        assert flag_dedup.filter_task_count_snapshot_findings([flag]) == []
-
-    def test_marker_in_suggested_action_only_is_dropped(self):
-        flag = self._flag(
-            'missing_knowledge',
-            '',
-            'Add a task-count snapshot temporal_fact edge for dark_factory',
-        )
-
-        assert flag_dedup.filter_task_count_snapshot_findings([flag]) == []
-
-    @pytest.mark.parametrize('category', ['missing_deliverable', 'memory_contradiction'])
-    def test_snapshot_finding_in_another_category_passes_through(self, category):
-        flag = self._flag(category, 'task 42 has no task-count snapshot temporal_fact')
-
-        assert flag_dedup.filter_task_count_snapshot_findings([flag]) == [flag]
-
-    def test_finding_not_about_a_snapshot_passes_through(self):
-        flag = self._flag(
-            'missing_knowledge',
-            'task 5 has no design doc and no implementation notes',
-            'Add a design doc for task 5',
-        )
-
-        assert flag_dedup.filter_task_count_snapshot_findings([flag]) == [flag]
-
-    def test_account_snapshot_phrase_is_not_a_task_count_snapshot(self):
-        flag = self._flag(
-            'missing_knowledge',
-            'reify account snapshot is missing from the knowledge graph',
-            'Add the account snapshot edge for project tracking',
-        )
-
-        assert flag_dedup.filter_task_count_snapshot_findings([flag]) == [flag]
-
-    def test_only_the_snapshot_finding_is_dropped_from_a_mixed_list(self):
-        snapshot = self._flag('memory_stale', 'count snapshot edge records 607 done / 148 cancelled')
-        unrelated = self._flag('missing_knowledge', 'task 5 has no design doc')
-
-        assert flag_dedup.filter_task_count_snapshot_findings([snapshot, unrelated]) == [unrelated]
-
-    def test_empty_list_returns_empty(self):
-        assert flag_dedup.filter_task_count_snapshot_findings([]) == []
 
 
 # ---------------------------------------------------------------------------
@@ -8437,1003 +7444,6 @@ class TestModuleSurfaceCompensationsRemoved:
 
 
 # ---------------------------------------------------------------------------
-# filter_already_tracked_systemic_patterns pure-helper tests (task 2416, step-1)
-def _make_never_tracked_flag() -> dict:
-    """A systemic_pattern finding asserting an idea was never tracked.
-
-    Module-level (task 4381 amendment): this factory had been copy-pasted
-    identically into every class that needed it.
-    """
-    return {
-        'task_id': None,
-        'category': 'systemic_pattern',
-        'flag_type': 'systemic_pattern',
-        'description': (
-            'This systemic pattern was never converted to a tracked task: diff '
-            'the project_status_correction cache against live get_statuses every '
-            'cycle to catch drift.'
-        ),
-        'suggested_action': (
-            'File a task to diff the cache against live status each cycle.'
-        ),
-    }
-
-
-# ---------------------------------------------------------------------------
-
-
-class TestAlreadyTrackedSystemicPatternHelpers:
-    """Tests for the pure helpers backing filter_already_tracked_systemic_patterns
-    (task 2416): ``_asserts_never_tracked(text) -> bool`` and
-    ``_significant_terms(text) -> set[str]``.
-
-    RED until step-2 adds both symbols to flag_dedup.py.
-    """
-
-    @pytest.mark.parametrize(
-        'text',
-        [
-            'This idea was never converted to a tracked task.',
-            'The recommendation was never converted to a task for follow-up.',
-            'This recurring pattern is never tracked in the task tree.',
-            'The suggestion was never filed as a task by anyone.',
-            'There is no tracked task for this recurring pattern.',
-            'NEVER CONVERTED TO A TRACKED TASK (shouting case still matches).',
-        ],
-        ids=[
-            'never-converted-to-a-tracked-task',
-            'was-never-converted-to-a-task',
-            'never-tracked',
-            'never-filed-as-a-task',
-            'no-tracked-task',
-            'case-insensitive',
-        ],
-    )
-    def test_asserts_never_tracked_true_for_lexicon_phrases(self, text):
-        """_asserts_never_tracked recognises every fixed never-tracked lexicon phrase."""
-        from fused_memory.reconciliation.flag_dedup import _asserts_never_tracked
-
-        assert _asserts_never_tracked(text) is True, (
-            f'Expected _asserts_never_tracked to detect never-tracked language in {text!r}'
-        )
-
-    def test_asserts_never_tracked_false_for_unrelated_text(self):
-        """Unrelated finding text (no never-tracked assertion) returns False."""
-        from fused_memory.reconciliation.flag_dedup import _asserts_never_tracked
-
-        text = 'Task 100 has no deliverable attached; consider closing it out.'
-        assert _asserts_never_tracked(text) is False, (
-            'Unrelated finding text must not be classified as never-tracked language'
-        )
-
-    def test_asserts_never_tracked_false_for_empty_text(self):
-        """Empty string returns False (no phrase can match)."""
-        from fused_memory.reconciliation.flag_dedup import _asserts_never_tracked
-
-        assert _asserts_never_tracked('') is False
-
-    def test_significant_terms_lowercases_splits_and_dedupes(self):
-        """_significant_terms lowercases, splits on non-alphanumeric runs, and dedupes.
-
-        'project_status_correction' must split into three distinct tokens
-        (underscore is a non-alphanumeric separator), not survive as one
-        underscore-joined token — this is what lets the finding's key terms
-        overlap with a done task's title/description prose.
-        """
-        from fused_memory.reconciliation.flag_dedup import _significant_terms
-
-        text = (
-            'Diff the project_status_correction cache vs live get_statuses '
-            'every cycle — Project_Status_Correction correction is needed.'
-        )
-        terms = _significant_terms(text)
-
-        assert isinstance(terms, set)
-        assert 'project' in terms
-        assert 'status' in terms
-        assert 'correction' in terms
-        assert 'get' in terms
-        assert 'statuses' in terms
-        assert 'cycle' in terms
-        assert 'cache' in terms
-        # Case-insensitive: 'Cache' and 'cache' collapse to a single set entry.
-        assert sum(1 for t in terms if t == 'cache') == 1
-
-    def test_significant_terms_drops_stopwords_and_short_tokens(self):
-        """Stopwords and tokens shorter than 3 chars are dropped."""
-        from fused_memory.reconciliation.flag_dedup import _significant_terms
-
-        text = 'This is a of to in on at it an idea for the cache.'
-        terms = _significant_terms(text)
-
-        for stopword in (
-            'this', 'is', 'a', 'of', 'to', 'in', 'on', 'at', 'it', 'an', 'for', 'the',
-        ):
-            assert stopword not in terms, f'Stopword {stopword!r} must be dropped from {terms!r}'
-        assert 'cache' in terms
-
-    def test_significant_terms_empty_string_returns_empty_set(self):
-        """Empty input returns an empty set (no I/O, no crash)."""
-        from fused_memory.reconciliation.flag_dedup import _significant_terms
-
-        assert _significant_terms('') == set()
-
-
-# ---------------------------------------------------------------------------
-# filter_already_tracked_systemic_patterns core-drop test (task 2416, step-3)
-# ---------------------------------------------------------------------------
-
-
-class TestFilterAlreadyTrackedSystemicPatterns:
-    """Tests for async filter_already_tracked_systemic_patterns(taskmaster,
-    known_projects, flags) -> list[dict] (task 2416; second parameter widened
-    from a single dark_factory_root to the cross-project map by task 4381).
-
-    Drops a systemic_pattern 'never tracked' finding when a tracked
-    task's title+description already covers its distinctive key terms —
-    hardening against the e61b38f9/1938 false-positive incident (a finding
-    claiming the 'diff project_status_correction cache vs live get_statuses
-    every cycle' idea was never tracked, despite dark_factory task 1938
-    (done, merged 2026-07-01) already implementing it).
-
-    RED until step-4 adds filter_already_tracked_systemic_patterns to
-    flag_dedup.py.
-    """
-
-    @pytest.mark.asyncio
-    async def test_drop_when_done_task_already_implements_the_idea(self):
-        """Core e61b38f9/1938 scenario: DROP when a done task covers the idea."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '1938',
-                    'status': 'done',
-                    'title': (
-                        'Diff project_status_correction cache against live '
-                        'get_statuses every cycle'
-                    ),
-                    'description': (
-                        'Implemented a periodic diff of the cached '
-                        'project_status_correction value against a live '
-                        'get_statuses call each cycle to catch drift and correct '
-                        'stale cache entries before they propagate.'
-                    ),
-                },
-            ],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [], (
-            'systemic_pattern never-tracked finding must be DROPPED when done '
-            f'dark_factory task 1938 already covers the idea; got {result!r}'
-        )
-
-    # ---- scope / keep-guard edge cases (step-5) ----------------------------
-
-    @pytest.mark.asyncio
-    async def test_keep_when_no_done_task_covers_the_idea(self):
-        """(KEEP) No done task's terms cover the finding — real signal preserved."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '77',
-                    'status': 'done',
-                    'title': 'Rewrite the onboarding email template',
-                    'description': (
-                        'Refreshed wording and branding in the welcome email flow.'
-                    ),
-                },
-            ],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            'Finding must be KEPT when no done task covers its key terms (real '
-            f'systemic signal must be preserved); got {result!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_non_systemic_pattern_flag_is_kept_and_get_tasks_not_called(self):
-        """(KEEP, scope guard) Non-systemic_pattern flag_type is out of scope.
-
-        get_tasks must NOT be called — the candidate list is empty before any
-        taskmaster I/O is attempted.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = {
-            'task_id': '42',
-            'category': 'stale_metadata',
-            'flag_type': 'stale_metadata',
-            'description': 'This idea was never converted to a tracked task.',
-        }
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            f'Non-systemic_pattern flag must pass through unchanged; got {result!r}'
-        )
-        taskmaster.get_tasks.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_systemic_pattern_without_never_tracked_language_is_kept_and_get_tasks_not_called(
-        self,
-    ):
-        """(KEEP, scope guard) systemic_pattern flag lacking never-tracked language.
-
-        get_tasks must NOT be called — the candidate list is empty before any
-        taskmaster I/O is attempted.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = {
-            'task_id': None,
-            'category': 'systemic_pattern',
-            'flag_type': 'systemic_pattern',
-            'description': (
-                'Recurring pattern: agents keep re-deriving the same cache diff '
-                'each cycle.'
-            ),
-        }
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            f'systemic_pattern flag without never-tracked language must be kept; got {result!r}'
-        )
-        taskmaster.get_tasks.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_candidate_with_too_few_key_terms_is_kept(self):
-        """(KEEP) Fewer than min_key_terms distinctive terms — cannot match confidently.
-
-        Even though a done task's text would otherwise fully cover this
-        candidate's (tiny) term set, too few distinctive terms means the match
-        cannot be trusted, so the finding must survive.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = {
-            'task_id': None,
-            'category': 'systemic_pattern',
-            'flag_type': 'systemic_pattern',
-            'description': 'This was never tracked: fix the cache.',
-        }
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '1',
-                    'status': 'done',
-                    'title': 'fix the cache',
-                    'description': 'fix the cache',
-                },
-            ],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            'A candidate with fewer than min_key_terms distinctive terms must be '
-            f'KEPT (cannot match confidently); got {result!r}'
-        )
-
-    # ---- status-policy + fail-open edge cases (step-7) ---------------------
-
-    @pytest.mark.asyncio
-    async def test_get_tasks_called_once_per_project_with_non_cancelled_statuses(self):
-        """(a) get_tasks must be called once per project, not with the done-only pin.
-
-        Task 2416 originally pinned ``statuses=['done']`` so a PENDING
-        duplicate (like task 2412 in the e61b38f9 incident) could not suppress
-        the finding that motivated filing it.  Task 4381 SUPERSEDES that under
-        Leo's 2026-08-17 ruling (esc-3841-1): a merely-FILED task now
-        suppresses, because the finding's complaint is that no task was filed.
-        Only ``cancelled`` stays excluded.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        # The vocabulary is pinned LITERALLY, not against the production
-        # constant (task 4381 amendment): comparing the call against the
-        # constant it was built from proves only "the same object was
-        # forwarded", so a regression of that constant back to ['done'] — the
-        # very pin this task exists to supersede — would keep the test green.
-        expected_statuses = sorted([
-            'pending', 'in-progress', 'blocked', 'deferred', 'review',
-            'merge-deferred', 'infra-hold', 'done',
-        ])
-        taskmaster.get_tasks.assert_called_once_with(
-            '/df', statuses=expected_statuses,
-        )
-
-    @pytest.mark.asyncio
-    async def test_none_taskmaster_keeps_all_flags(self):
-        """(b) taskmaster is None → no-op KEEP-all (degrade to pass-through)."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-
-        result = await filter_already_tracked_systemic_patterns(
-            None, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            f'A None taskmaster must degrade to a no-op KEEP-all; got {result!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_none_known_projects_keeps_all_flags_and_get_tasks_not_called(self):
-        """(c) known_projects is None → no-op KEEP-all, get_tasks NOT called."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, None, [flag],
-        )
-
-        assert result == [flag], (
-            f'A None known_projects must degrade to a no-op KEEP-all; got {result!r}'
-        )
-        taskmaster.get_tasks.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_empty_known_projects_keeps_all_flags_and_get_tasks_not_called(self):
-        """(c) known_projects is {} → no-op KEEP-all, get_tasks NOT called."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {}, [flag],
-        )
-
-        assert result == [flag], (
-            f'An empty known_projects must degrade to a no-op KEEP-all; got {result!r}'
-        )
-        taskmaster.get_tasks.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_get_tasks_raising_keeps_all_flags(self):
-        """(d) get_tasks raising → fail-open KEEP-all."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(side_effect=RuntimeError('backend down'))
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            f'get_tasks raising must fail-open to KEEP-all; got {result!r}'
-        )
-
-    # ---- malformed get_tasks result edge cases (amendment pass) ------------
-
-    @pytest.mark.asyncio
-    async def test_get_tasks_returning_bare_list_keeps_all_flags(self):
-        """A non-dict result (e.g. a bare list) degrades to zero done tasks."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value=[])
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            f'A non-dict get_tasks result must degrade to zero done tasks (KEEP-all); got {result!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_tasks_result_missing_tasks_key_keeps_all_flags(self):
-        """A dict result without a 'tasks' key degrades to zero done tasks."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={})
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            f"A result missing 'tasks' must degrade to zero done tasks (KEEP-all); got {result!r}"
-        )
-
-    @pytest.mark.asyncio
-    async def test_get_tasks_result_with_none_tasks_keeps_all_flags(self):
-        """A result of {'tasks': None} degrades to zero done tasks."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': None})
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            f"A result of {{'tasks': None}} must degrade to zero done tasks (KEEP-all); got {result!r}"
-        )
-
-    # ---- match-coverage boundary + order preservation (amendment pass) ----
-
-    @pytest.mark.asyncio
-    async def test_coverage_exactly_at_threshold_drops(self):
-        """A done task covering EXACTLY match_coverage (0.75) of a 4-term finding drops it.
-
-        finding key terms: {widget, gizmo, gadget, doohickey} (4 terms — right at
-        min_key_terms).  The done task's title+description covers 3 of the 4
-        (widget, gizmo, gadget), i.e. coverage == 0.75 exactly — this must DROP
-        under `>=`; an `>` regression would wrongly KEEP it.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = {
-            'task_id': None,
-            'category': 'systemic_pattern',
-            'flag_type': 'systemic_pattern',
-            'description': (
-                'This idea was never converted to a tracked task: widget gizmo '
-                'gadget doohickey.'
-            ),
-        }
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '501',
-                    'status': 'done',
-                    'title': 'Add widget gizmo gadget support',
-                    'description': (
-                        'Implemented support for widget gizmo and gadget in the '
-                        'module.'
-                    ),
-                },
-            ],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [], (
-            f'A done task covering exactly the 0.75 threshold must DROP; got {result!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_coverage_just_below_threshold_keeps(self):
-        """A done task covering only 2 of 4 finding terms (0.5 < 0.75) keeps it."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = {
-            'task_id': None,
-            'category': 'systemic_pattern',
-            'flag_type': 'systemic_pattern',
-            'description': (
-                'This idea was never converted to a tracked task: widget gizmo '
-                'gadget doohickey.'
-            ),
-        }
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '502',
-                    'status': 'done',
-                    'title': 'Add widget gizmo support',
-                    'description': (
-                        'Implemented support for widget and gizmo in the module.'
-                    ),
-                },
-            ],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            f'A done task covering only 0.5 of the finding terms (below 0.75) must KEEP; got {result!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_verbose_unrelated_done_task_does_not_drop_real_finding(self):
-        """A large, unrelated done task that coincidentally covers a finding's
-        terms must NOT drop it — the task's own term set is dominated by
-        unrelated content, so its match precision is far below the
-        min_task_term_precision floor even though its coverage of the
-        finding hits 1.0 (reviewer_comprehensive: coverage alone is not
-        enough to trust a match).
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '999',
-                    'status': 'done',
-                    'title': 'Overhaul the onboarding wizard visual design system',
-                    'description': (
-                        'Redesigned button colors layout headers footers icons '
-                        'animations tooltips modals dialogs banners forms fields '
-                        'validators placeholders labels dropdowns checkboxes '
-                        'radios sliders toggles avatars badges chips cards '
-                        'panels tabs accordions carousels breadcrumbs paginators '
-                        'steppers loaders spinners skeletons toasts snackbars '
-                        'notifications alerts confirmations wizards onboarding '
-                        'flows screens views pages routes navigation menus '
-                        'sidebars themes palettes typography spacing margins '
-                        'paddings borders shadows gradients transitions '
-                        'animations incidentally also touched some diff project '
-                        'status correction cache against live get_statuses cycle '
-                        'catch drift related code paths while sweeping the whole '
-                        'repository for stray references.'
-                    ),
-                },
-            ],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            'A verbose, unrelated done task must not suppress a real systemic '
-            f'signal just because it coincidentally covers its terms; got {result!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_order_preserved_with_multiple_candidates_and_benign_flags(self):
-        """Surviving flag order is preserved with 2+ interleaved candidates.
-
-        Layout: [benign1, candidateA(dropped), benign2, candidateB(kept), benign3].
-        Only candidateA is covered by the one done task returned, so the
-        expected survivors are [benign1, benign2, candidateB, benign3] in
-        their original relative order.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        benign1 = {'task_id': '1', 'category': 'stale_metadata', 'flag_type': 'stale_metadata',
-                   'description': 'Unrelated benign flag one.'}
-        benign2 = {'task_id': '2', 'category': 'stale_metadata', 'flag_type': 'stale_metadata',
-                   'description': 'Unrelated benign flag two.'}
-        benign3 = {'task_id': '3', 'category': 'stale_metadata', 'flag_type': 'stale_metadata',
-                   'description': 'Unrelated benign flag three.'}
-        candidate_a = _make_never_tracked_flag()
-        candidate_b = {
-            'task_id': None,
-            'category': 'systemic_pattern',
-            'flag_type': 'systemic_pattern',
-            'description': (
-                'This idea was never tracked: revamp the onboarding welcome '
-                'banner email template design.'
-            ),
-        }
-
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': '1938',
-                    'status': 'done',
-                    'title': (
-                        'Diff project_status_correction cache against live '
-                        'get_statuses every cycle'
-                    ),
-                    'description': (
-                        'Implemented a periodic diff of the cached '
-                        'project_status_correction value against a live '
-                        'get_statuses call each cycle to catch drift and correct '
-                        'stale cache entries before they propagate.'
-                    ),
-                },
-            ],
-        })
-
-        flags = [benign1, candidate_a, benign2, candidate_b, benign3]
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, flags,
-        )
-
-        assert result == [benign1, benign2, candidate_b, benign3], (
-            f'Surviving flags must preserve original relative order; got {result!r}'
-        )
-
-
-
-# ---------------------------------------------------------------------------
-# ---- task 4381 step-13 ----
-# RED: filter_already_tracked_systemic_patterns must span ALL known_projects
-# and stop being done-only (Leo's 2026-08-17 ruling, esc-3841-1).
-# ---------------------------------------------------------------------------
-
-
-class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
-    """Tests for filter_already_tracked_systemic_patterns(taskmaster,
-    known_projects, flags) -> list[dict] (task 4381, GAP 2).
-
-    Two behavioural changes land together here:
-
-    1. **Cross-project.** The second parameter becomes the harness'
-       ``known_projects`` map (matching filter_false_phantom_task_creation_flags'
-       shape) instead of a single resolved ``dark_factory_root``, and the
-       filter fans one ``get_tasks`` out per known project.  ALL projects are
-       queried (unlike dedup_flags' foreign-only rule) because this filter
-       matches on TEXT coverage, where a same-project match is genuine
-       evidence -- the original 1938/2412 incident was entirely
-       intra-dark_factory.
-    2. **Not done-only.** ``statuses=['done']`` is superseded by
-       ``_NON_CANCELLED_TASK_STATUSES``: under the ruling a FILED-but-not-yet-
-       landed task (pending/blocked/...) now DOES suppress, because the
-       finding's own complaint is that no task was filed.  A cancelled task
-       must still never suppress, or the complaint is silenced forever.
-
-    RED until step-14 rewrites the filter and migrates every call site.
-    """
-
-    def _make_covering_task(self, task_id: str = '3839', status: str = 'pending') -> dict:
-        """A task whose title+description covers the never-tracked finding's terms."""
-        return {
-            'id': task_id,
-            'status': status,
-            'title': (
-                'Diff project_status_correction cache against live get_statuses '
-                'every cycle'
-            ),
-            'description': (
-                'Implemented a periodic diff of the cached project_status_correction '
-                'value against a live get_statuses call each cycle to catch drift and '
-                'correct stale cache entries before they propagate.'
-            ),
-        }
-
-    # ---- (a) status policy -------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_get_tasks_requests_all_non_cancelled_statuses(self):
-        """(a) The done-only pin is gone: every call requests _NON_CANCELLED_TASK_STATUSES."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        # LITERAL vocabulary pin (task 4381 amendment) — asserting against the
-        # production constant would survive a regression of that constant back
-        # to the superseded ['done'].
-        expected_statuses = sorted([
-            'pending', 'in-progress', 'blocked', 'deferred', 'review',
-            'merge-deferred', 'infra-hold', 'done',
-        ])
-        calls = taskmaster.get_tasks.call_args_list
-        assert calls, 'get_tasks must be called for a registered project'
-        for call in calls:
-            statuses = call.kwargs.get('statuses')
-            assert statuses == expected_statuses, (
-                'get_tasks must request every non-cancelled status (the done-only '
-                f'pin is superseded by task 4381); got {statuses!r}'
-            )
-
-    # ---- (b) pending task suppresses --------------------------------------
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('task_id', 'status'), [('3839', 'pending'), ('3833', 'blocked')],
-    )
-    async def test_filed_but_unfinished_task_drops_the_flag(self, task_id, status):
-        """(b) The ruled widening: a merely-FILED covering task DROPS the finding.
-
-        dark_factory 3833/3839 were blocked/pending, which is exactly why the
-        observed flag survived the done-only filter.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_covering_task(task_id=task_id, status=status)],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [], (
-            f'A {status.upper()} covering task must DROP the never-tracked finding '
-            f'under the "filed and not cancelled" policy; got {result!r}'
-        )
-
-    # ---- (c) foreign-project coverage --------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_covering_task_only_in_foreign_project_drops_the_flag(self):
-        """(c) The dark_factory pin is gone: a covering task in know_live also drops."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-
-        def _by_root(root, **kwargs):
-            if root == '/kl':
-                return {'tasks': [self._make_covering_task(task_id='598')]}
-            return {'tasks': []}
-
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(side_effect=_by_root)
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df', 'know_live': '/kl'}, [flag],
-        )
-
-        assert result == [], (
-            'A covering task living ONLY in a foreign known project must DROP the '
-            f'finding (the dark_factory pin is gone); got {result!r}'
-        )
-
-    # ---- (d) belt-and-braces cancelled skip --------------------------------
-
-    @pytest.mark.asyncio
-    async def test_cancelled_task_returned_by_backend_does_not_drop_the_flag(self):
-        """(d) A backend that ignores the statuses kwarg still cannot suppress.
-
-        Asserted directly rather than left implied by the kwarg: a cancelled
-        task must never silence the complaint, so the filter skips it
-        client-side too.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_covering_task(task_id='3839', status='cancelled')],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df'}, [flag],
-        )
-
-        assert result == [flag], (
-            'A CANCELLED covering task must NOT drop the finding even when the '
-            'backend ignores the statuses kwarg (client-side skip); '
-            f'got {result!r}'
-        )
-
-    # ---- (e) fan-out -------------------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_fans_out_one_get_tasks_per_known_project(self):
-        """(e) One get_tasks per known project, one call each."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df', 'know_live': '/kl'}, [flag],
-        )
-
-        assert taskmaster.get_tasks.call_count == 2, (
-            'One get_tasks per known project is expected; got '
-            f'{taskmaster.get_tasks.call_count}'
-        )
-        roots = {call.args[0] for call in taskmaster.get_tasks.call_args_list}
-        assert roots == {'/df', '/kl'}, (
-            f'Both project roots must be queried (order-independent); got {roots!r}'
-        )
-
-    # ---- (f) per-project fail-open ----------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_one_project_erroring_does_not_blind_the_others(self):
-        """(f) A raising project is logged and skipped; the healthy one still drops."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-
-        def _by_root(root, **kwargs):
-            if root == '/kl':
-                raise RuntimeError('know_live backend down')
-            return {'tasks': [self._make_covering_task()]}
-
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(side_effect=_by_root)
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df', 'know_live': '/kl'}, [flag],
-        )
-
-        assert result == [], (
-            'One erroring project must not blind the filter to the healthy '
-            f"project's covering task; got {result!r}"
-        )
-
-    # ---- (g) all projects fail --------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_all_projects_erroring_keeps_all_flags(self):
-        """(g) EVERY project erroring → KEEP-all (today's single-project contract)."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(side_effect=RuntimeError('backend down'))
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': '/df', 'know_live': '/kl'}, [flag],
-        )
-
-        assert result == [flag], (
-            'When EVERY known project errors the filter must fail-open to KEEP-all '
-            f'(preserving the documented single-project contract); got {result!r}'
-        )
-
-    # ---- (h) degradation ---------------------------------------------------
-    #
-    # The taskmaster=None / known_projects=None / known_projects={} cases are
-    # NOT repeated here (task 4381 amendment): they were verbatim copies of the
-    # migrated originals in TestFilterAlreadyTrackedSystemicPatterns, which
-    # exercise the very same guard through the very same signature — and two
-    # identically-named tests in one module make `pytest -k <name>` ambiguous.
-    # What IS unique to the cross-project shape is a known_projects map whose
-    # ROOT is falsy, which build_known_projects_map can produce for a project
-    # whose root cannot be resolved.
-
-    @pytest.mark.asyncio
-    async def test_falsy_project_root_keeps_all_flags_and_get_tasks_not_called(self):
-        """(h) known_projects={'dark_factory': ''} → the project is unusable, so
-        lookup_projects is empty and the filter degrades to KEEP-all with no I/O."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'dark_factory': ''}, [flag],
-        )
-
-        assert result == [flag], (
-            'A falsy project root must degrade to a no-op KEEP-all rather than '
-            f'querying an empty path; got {result!r}'
-        )
-        taskmaster.get_tasks.assert_not_called()
-
-    # ---- (i) scope guard preserved ----------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_zero_candidates_issues_no_get_tasks_for_any_project_count(self):
-        """(i) The zero-candidate scope guard stays AHEAD of all I/O.
-
-        Bounds the added cost of fanning across N projects with 8 statuses:
-        with no systemic_pattern 'never tracked' candidate present, the filter
-        issues no taskmaster I/O at all.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        benign = {
-            'task_id': '100',
-            'category': 'stale_metadata',
-            'flag_type': 'stale_metadata',
-            'description': 'Task 100 has no deliverable.',
-        }
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster,
-            {'dark_factory': '/df', 'know_live': '/kl', 'other': '/ot'},
-            [benign],
-        )
-
-        assert result == [benign], (
-            f'A non-candidate flag must pass through unchanged; got {result!r}'
-        )
-        taskmaster.get_tasks.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
 # task 4864 — deterministic cross-project fix-task DISCOVERY (workstream 1,
 # design option (b)): the PRODUCER the task-4381 gate has never had
 # ---------------------------------------------------------------------------
@@ -9547,10 +7557,8 @@ class TestDiscoverForeignFixTaskCitations:
     async def test_matching_foreign_task_yields_citation_with_live_title(self):
         """(i) HEADLINE: a candidate covered by a live FOREIGN task produces a
         ``{project_id, task_id, title}`` citation, titled from the LIVE record."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _NON_CANCELLED_TASK_STATUSES,
-            _discover_foreign_fix_task_citations,
-        )
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
+        from fused_memory.reconciliation.tracked_task_terms import NON_CANCELLED_TASK_STATUSES
 
         flag = self._candidate()
         taskmaster = self._taskmaster({'/df': [self._covering_task()]})
@@ -9579,7 +7587,7 @@ class TestDiscoverForeignFixTaskCitations:
             f'discovery must query FOREIGN projects only; got {roots!r}'
         )
         for call in taskmaster.get_tasks.call_args_list:
-            assert call.kwargs.get('statuses') == _NON_CANCELLED_TASK_STATUSES
+            assert call.kwargs.get('statuses') == NON_CANCELLED_TASK_STATUSES
 
     @pytest.mark.asyncio
     async def test_candidate_flag_is_never_mutated(self):
@@ -9685,13 +7693,11 @@ class TestDiscoverForeignFixTaskCitations:
         """(iv) A candidate with fewer than ``min_key_terms`` distinctive terms
         is never matched — too little signal to trust a coverage match — and
         because no candidate qualifies, no ``get_tasks`` call is issued."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _discover_foreign_fix_task_citations,
-            _significant_terms,
-        )
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
+        from fused_memory.reconciliation.tracked_task_terms import significant_terms
 
         thin = self._candidate(description='No fix task has been filed.')
-        assert len(_significant_terms(thin['description'])) < 4, (
+        assert len(significant_terms(thin['description'])) < 4, (
             'fixture must genuinely fall below min_key_terms'
         )
         taskmaster = self._taskmaster({'/df': [self._covering_task()]})
@@ -9836,16 +7842,16 @@ class TestDiscoverForeignFixTaskCitations:
     async def test_candidate_that_asserts_nothing_is_not_discovered_for(self):
         """(vii) A finding that never says "no fix task has been filed" is not
         answered with "one is filed", however well its wording overlaps."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _asserts_never_tracked,
-            _discover_foreign_fix_task_citations,
-            _significant_terms,
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
+        from fused_memory.reconciliation.tracked_task_terms import (
+            asserts_never_tracked,
+            significant_terms,
         )
 
         # The fixture must fail ONLY the candidacy predicate — if it were also
         # below min_key_terms this test would pass for the wrong reason.
-        assert not _asserts_never_tracked(self.NON_ASSERTING_DESCRIPTION)
-        assert len(_significant_terms(self.NON_ASSERTING_DESCRIPTION)) >= 4
+        assert not asserts_never_tracked(self.NON_ASSERTING_DESCRIPTION)
+        assert len(significant_terms(self.NON_ASSERTING_DESCRIPTION)) >= 4
         flag = self._candidate(description=self.NON_ASSERTING_DESCRIPTION)
         taskmaster = self._taskmaster({'/df': [self._covering_task()]})
 
@@ -9920,11 +7926,11 @@ class TestDiscoverForeignFixTaskCitations:
     @pytest.mark.asyncio
     async def test_open_match_wins_over_a_better_covering_done_match(self):
         """(viii) The open task is cited even though the done one covers more."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _discover_foreign_fix_task_citations,
-            _extract_tracked_task_terms,
-            _match_extracted_tracked_tasks,
-            _significant_terms,
+        from fused_memory.reconciliation.flag_dedup import _discover_foreign_fix_task_citations
+        from fused_memory.reconciliation.tracked_task_terms import (
+            extract_tracked_task_terms,
+            match_extracted_tracked_tasks,
+            significant_terms,
         )
 
         backlog = [self.BETTER_COVERING_DONE_TASK, self.OPEN_TASK]
@@ -9933,14 +7939,14 @@ class TestDiscoverForeignFixTaskCitations:
         # status preference and not from fixture luck or ordering.
         tracked = [
             entry
-            for per_project in _extract_tracked_task_terms(
+            for per_project in extract_tracked_task_terms(
                 ['dark_factory'], [backlog],
             )
             if per_project is not None
             for entry in per_project
         ]
-        terms = [_significant_terms(self.DESCRIPTION)]
-        coverage_only = _match_extracted_tracked_tasks(tracked, terms, 4, 0.75, 0.2)
+        terms = [significant_terms(self.DESCRIPTION)]
+        coverage_only = match_extracted_tracked_tasks(tracked, terms, 4, 0.75, 0.2)
         assert coverage_only[0].task_id == '9001', (
             'fixture drift: the DONE task must out-cover the open one, or '
             f'this test proves nothing; got {coverage_only!r}'
@@ -9962,398 +7968,6 @@ class TestDiscoverForeignFixTaskCitations:
             'a still-OPEN fix task must be preferred over an already-done one '
             'whatever the coverage — the gate bounds a done suppression to 8 '
             f'cycles and would then re-assert the finding; got {result!r}'
-        )
-
-
-# ---------------------------------------------------------------------------
-# task 4711 — widen _NEVER_TRACKED_PHRASES so the pointer-free cross-project
-# filter reaches the "no fix task has been filed" complaint class
-# ---------------------------------------------------------------------------
-
-
-class TestNeverTrackedLexiconWidening:
-    """Tests for task 4711: widen _NEVER_TRACKED_PHRASES to reach the "no fix
-    task has been filed" complaint class — the wording of Leo's 2026-08-17
-    ruling on gate 3841 (originating know_live flag e3527208 / task 598) —
-    which the original five-phrase lexicon (all "never .../no tracked task"
-    variants) does not match.
-
-    RED until step-2 widens _NEVER_TRACKED_PHRASES.
-    """
-
-    #: MEASURED DROP fixture (task 4711 plan): 9 significant terms against
-    #: _make_covering_task's title+description, coverage 0.889 (>= the
-    #: default match_coverage=0.75), precision 0.800 (>= the default
-    #: min_task_term_precision=0.2) — comfortably clears min_key_terms=4.
-    #: Deliberately NOT the bare repro fragment 'no fix task has been filed
-    #: for this recurring finding' from the task description: that fragment
-    #: yields only 2 significant terms ({'fix', 'recurring'}, since
-    #: 'filed'/'file'/'task'/'finding' are already _STOPWORDS), which is
-    #: below min_key_terms=4 and is therefore KEPT unconditionally
-    #: regardless of the lexicon — a drop assertion built on it could never
-    #: pass.
-    _DROP_DESCRIPTION = (
-        'No fix task has been filed for this recurring pattern: the '
-        'remediation payload omits the live workflow signals section.'
-    )
-
-    def _make_flag(self, description: str) -> dict:
-        """A systemic_pattern finding, mirroring _make_never_tracked_flag's
-        shape with *description* swapped in for the "no fix task has been
-        filed" wrapper wording."""
-        return {
-            'task_id': None,
-            'category': 'systemic_pattern',
-            'flag_type': 'systemic_pattern',
-            'description': description,
-            'suggested_action': (
-                'File a task to wire the live workflow signals into the '
-                'remediation payload.'
-            ),
-        }
-
-    def _make_covering_task(self, status: str = 'pending') -> dict:
-        """A task whose title+description covers _DROP_DESCRIPTION's terms.
-
-        Mirrors TestFilterAlreadyTrackedSystemicPatternsCrossProject's
-        _make_covering_task shape, adapted to the remediation-payload prose
-        (MEASURED: 10 task terms, 8 overlap with the 9 finding terms above).
-        *status* is parameterised (default 'pending') so the
-        permanent-silencing guard below can reuse this same covering-task
-        prose with status='cancelled'.
-        """
-        return {
-            'id': '3839',
-            'status': status,
-            'title': 'Wire live workflow signals into the remediation payload',
-            'description': (
-                'The remediation payload omits the live workflow signals '
-                'section for this recurring pattern; wire the signals '
-                'through.'
-            ),
-        }
-
-    # ---- (1) unit: the widened phrase is recognised -----------------------
-
-    def test_no_fix_task_has_been_filed_is_recognised_as_never_tracked_language(self):
-        """(1) UNIT: _asserts_never_tracked recognises the task-named
-        originating phrasing directly, and _is_systemic_pattern_candidate
-        reaches it via a realistic full-length flag description."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _asserts_never_tracked,
-            _is_systemic_pattern_candidate,
-        )
-
-        assert _asserts_never_tracked('no fix task has been filed') is True
-
-        flag = self._make_flag(self._DROP_DESCRIPTION)
-        assert _is_systemic_pattern_candidate(flag) is True, (
-            f'Expected the widened lexicon to reach {flag["description"]!r}'
-        )
-
-    # ---- (2) end-to-end: a foreign-project covering task drops the flag ---
-
-    @pytest.mark.asyncio
-    async def test_foreign_project_covering_task_drops_no_fix_task_filed_flag(self):
-        """(2) END-TO-END: a non-cancelled covering task in a foreign known
-        project drops the widened "no fix task has been filed" finding."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = self._make_flag(self._DROP_DESCRIPTION)
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_covering_task()],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'know_live': '/kl'}, [flag],
-        )
-
-        assert result == [], (
-            'A non-cancelled covering task in a foreign known project must '
-            f'DROP the widened "no fix task has been filed" finding; got {result!r}'
-        )
-
-    # ---- (3) permanent-silencing guard: cancelled-only coverage keeps -----
-
-    @pytest.mark.asyncio
-    async def test_cancelled_only_covering_task_does_not_drop_the_flag(self):
-        """(a) PERMANENT-SILENCING GUARD: a CANCELLED-only covering task must
-        NOT drop the widened finding — mirrors
-        TestFilterAlreadyTrackedSystemicPatternsCrossProject's
-        test_cancelled_task_returned_by_backend_does_not_drop_the_flag. A
-        cancelled task means the work was explicitly abandoned, so letting
-        it suppress would silence this complaint forever.
-        """
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = self._make_flag(self._DROP_DESCRIPTION)
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_covering_task(status='cancelled')],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'know_live': '/kl'}, [flag],
-        )
-
-        assert result == [flag], (
-            'A CANCELLED-only covering task must NOT drop the widened '
-            f'"no fix task has been filed" finding; got {result!r}'
-        )
-
-    # ---- (4) precision-floor guard: below-coverage near-miss keeps --------
-
-    #: MEASURED near-miss KEEP fixture (task 4711 plan): 13 significant
-    #: terms, coverage 0.692 (< the default match_coverage=0.75), precision
-    #: 0.750 — a genuine near-miss rather than a trivially-unrelated task at
-    #: coverage 0.0, so this test actually exercises the match_coverage
-    #: floor rather than passing vacuously.
-    _NEAR_MISS_DESCRIPTION = (
-        'This recurring finding has been reconfirmed across multiple '
-        'cycles but no fix task has been filed: the remediation payload '
-        'omits the live workflow signals section.'
-    )
-
-    def _make_near_miss_covering_task(self) -> dict:
-        """A task that covers most, but not enough, of _NEAR_MISS_DESCRIPTION.
-
-        MEASURED: 12 task terms, 9 overlap with the 13 finding terms above
-        -> coverage 0.692 (below match_coverage=0.75), precision 0.750.
-        """
-        return {
-            'id': '3839',
-            'status': 'pending',
-            'title': 'Wire live workflow signals into the remediation payload',
-            'description': (
-                "The remediation payload omits its live-workflow signals "
-                "section; wire the live workflow signals through so the "
-                "reconfirmed recurring finding is addressed."
-            ),
-        }
-
-    @pytest.mark.asyncio
-    async def test_below_coverage_near_miss_keeps_the_flag(self):
-        """(b) PRECISION-FLOOR GUARD: a near-miss covering task below
-        match_coverage must KEEP the widened finding, not drop it."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = self._make_flag(self._NEAR_MISS_DESCRIPTION)
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [self._make_near_miss_covering_task()],
-        })
-
-        result = await filter_already_tracked_systemic_patterns(
-            taskmaster, {'know_live': '/kl'}, [flag],
-        )
-
-        assert result == [flag], (
-            'A covering task below match_coverage must KEEP the widened '
-            f'finding, not drop it; got {result!r}'
-        )
-
-    # ---- (5) negation-flip guard -------------------------------------------
-
-    @pytest.mark.parametrize(
-        'text',
-        [
-            'A fix task has been filed for this recurring finding (dark_factory 3839).',
-            'A follow-up task has been filed and is pending.',
-            'Task 3833 has been filed to cover this pattern.',
-        ],
-        ids=[
-            'fix-task-has-been-filed',
-            'follow-up-task-has-been-filed',
-            'task-has-been-filed',
-        ],
-    )
-    def test_negation_flip_text_is_not_a_candidate(self, text):
-        """(c) NEGATION-FLIP GUARD: text announcing a task DOES exist must
-        NOT be classified as never-tracked language — a dropped negation
-        token would match the OPPOSITE claim and permanently silence a
-        finding whose complaint is already answered."""
-        from fused_memory.reconciliation.flag_dedup import _is_systemic_pattern_candidate
-
-        flag = self._make_flag(text)
-        assert _is_systemic_pattern_candidate(flag) is False, (
-            f'Expected {text!r} (a task DOES exist) to NOT be a never-tracked candidate'
-        )
-
-    # ---- (6) generic-term guard ---------------------------------------------
-
-    @pytest.mark.parametrize(
-        'text',
-        [
-            'The git working tree has untracked files that the operator decision path ignores.',
-            'This flag has no task_id attached, so Stage 2 cannot route it.',
-            # task 4711 review-amendment: these three pin the re-anchoring of
-            # the bare 'no fix task' / 'no follow-up task' / 'not been
-            # filed' entries — all three matched before they were narrowed
-            # to '...has been' / 'task has not been filed'.
-            'The flag has no fix task id recorded in metadata.',
-            'No follow-up task ordering is enforced by the scheduler.',
-            'The escalation record shows the decision has not been filed yet.',
-        ],
-        ids=[
-            'git-untracked-files',
-            'no-task-id-attached',
-            'no-fix-task-id-recorded',
-            'no-follow-up-task-ordering',
-            'decision-not-been-filed',
-        ],
-    )
-    def test_generic_term_text_is_not_a_candidate(self, text):
-        """(d) GENERIC-TERM GUARD: unrelated systemic findings that happen to
-        contain a bare generic term ('untracked', 'no task') must NOT be
-        classified as never-tracked language. The last three cases pin the
-        review-amendment narrowing (reviewer_comprehensive, task 4711
-        amendment): 'no fix task' and 'no follow-up task' were bare-generic
-        matches on non-complaint text, and 'not been filed' was not
-        anchored to a task noun at all, so a finding about an unfiled
-        escalation/decision/PR would have wrongly become a drop candidate.
-        """
-        from fused_memory.reconciliation.flag_dedup import _is_systemic_pattern_candidate
-
-        flag = self._make_flag(text)
-        assert _is_systemic_pattern_candidate(flag) is False, (
-            f'Expected {text!r} (an unrelated systemic finding) to NOT be a '
-            'never-tracked candidate'
-        )
-
-    # ---- (7) structural invariant: every entry retains a negation token ---
-
-    def test_every_lexicon_entry_retains_a_negation_token(self):
-        """(b) STRUCTURAL INVARIANT: every _NEVER_TRACKED_PHRASES entry must
-        contain at least one negation token ('no', 'never', 'not') as a
-        whole word, so a future append that drops the negation fails at
-        test time instead of silently inverting the filter's meaning — see
-        the negation-flip guard above and the docstring on
-        _NEVER_TRACKED_PHRASES.
-
-        Word-boundary matching (reviewer_comprehensive, task 4711
-        amendment): plain substring containment for 'no'/'not'/'never'
-        would let a future entry like 'a fix task is now filed' or 'a fix
-        task is known to be filed' pass this guard while asserting the
-        OPPOSITE claim — 'no' is a substring of both 'now' and 'known'.
-        \\b keeps the check honest about the tokens actually being
-        standalone words, matching the docstring's 'no '/'never'/'not '
-        spelling.
-
-        First test in the repo to reference _NEVER_TRACKED_PHRASES directly.
-        """
-        import re
-
-        from fused_memory.reconciliation.flag_dedup import _NEVER_TRACKED_PHRASES
-
-        negation_token_re = re.compile(r'\b(?:no|never|not)\b')
-        offenders = [
-            phrase for phrase in _NEVER_TRACKED_PHRASES
-            if not negation_token_re.search(phrase)
-        ]
-        assert offenders == [], (
-            'Every _NEVER_TRACKED_PHRASES entry must contain a negation '
-            f'token (no/never/not) as a whole word, or it can match the '
-            f'OPPOSITE claim; offending entries: {offenders!r}'
-        )
-
-    # ---- (8) structural invariant: no entry is dead weight -----------------
-
-    def test_no_lexicon_entry_is_a_substring_of_another(self):
-        """(f) STRUCTURAL INVARIANT: no _NEVER_TRACKED_PHRASES entry is
-        entirely subsumed by another entry. Any text matching a subsumed
-        (longer) entry already matches the shorter one, so the longer
-        entry would be dead weight in the frozenset and misleadingly imply
-        it is doing independent work (reviewer_comprehensive,
-        code-duplication, task 4711 amendment: 'no fix task has been
-        filed' was dropped for exactly this reason — it was fully
-        subsumed by 'no fix task has been'). Keeps future appends honest:
-        a new entry that only widens an existing one should not be added
-        as a separate literal.
-        """
-        from itertools import permutations
-
-        from fused_memory.reconciliation.flag_dedup import _NEVER_TRACKED_PHRASES
-
-        offenders = [
-            (shorter, longer)
-            for shorter, longer in permutations(_NEVER_TRACKED_PHRASES, 2)
-            if shorter in longer
-        ]
-        assert offenders == [], (
-            'Every _NEVER_TRACKED_PHRASES entry must do independent work; '
-            'the following (shorter, longer) pairs make the longer entry '
-            f'dead weight: {offenders!r}'
-        )
-
-    # ---- (9) test-coverage: every task-4711 phrase individually pinned -----
-
-    @pytest.mark.parametrize(
-        'phrase, sentence',
-        [
-            (
-                'no task has been filed',
-                'No task has been filed for this recurring configuration drift.',
-            ),
-            (
-                'no fix task has been',
-                'No fix task has been opened for this recurring failure mode.',
-            ),
-            (
-                'no follow-up task has been',
-                'No follow-up task has been created for this recurring alert.',
-            ),
-            (
-                'no follow up task has been',
-                'No follow up task has been created for this recurring alert.',
-            ),
-            (
-                'no task exists',
-                'No task exists to track this recurring configuration drift.',
-            ),
-            (
-                'never been filed',
-                'A fix for this recurring pattern has never been filed as a task.',
-            ),
-            (
-                'task has not been filed',
-                'A fix task has not been filed for this recurring pattern.',
-            ),
-        ],
-        ids=[
-            'no-task-has-been-filed',
-            'no-fix-task-has-been',
-            'no-follow-up-task-has-been-hyphenated',
-            'no-follow-up-task-has-been-unhyphenated',
-            'no-task-exists',
-            'never-been-filed',
-            'task-has-not-been-filed',
-        ],
-    )
-    def test_each_task_4711_phrase_is_individually_recognised(self, phrase, sentence):
-        """(g) TEST-COVERAGE: every task-4711 lexicon entry is exercised on
-        its own, not just incidentally via _DROP_DESCRIPTION (which only
-        ever routes through 'no fix task has been') — a typo in any other
-        entry, e.g. 'no follow up task' vs 'no follow-up task', would
-        otherwise ship silently (reviewer_comprehensive, test-coverage,
-        task 4711 amendment). The two 'no follow up/-up task has been'
-        cases also pin that BOTH the hyphenated and unhyphenated surface
-        forms are needed, since matching does no punctuation
-        normalisation.
-        """
-        from fused_memory.reconciliation.flag_dedup import _asserts_never_tracked
-
-        assert phrase in sentence.lower(), (
-            f'Fixture bug: {phrase!r} must literally appear in {sentence!r}'
-        )
-        assert _asserts_never_tracked(sentence) is True, (
-            f'Expected _asserts_never_tracked to recognise {phrase!r} via {sentence!r}'
         )
 
 
@@ -10685,48 +8299,15 @@ class TestCrossProjectGateAmendments:
         )
         taskmaster.get_task.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_systemic_pattern_drop_log_names_the_matching_project(self, caplog):
-        """matched_project_id is the whole reason project_id is threaded through
-        the matcher — an operator must be able to see WHICH project covered it."""
-        from fused_memory.reconciliation.flag_dedup import (
-            filter_already_tracked_systemic_patterns,
-        )
-
-        flag = _make_never_tracked_flag()
-        covering = {
-            'id': '4242',
-            'title': 'Diff the project_status_correction cache against live get_statuses',
-            'description': flag['description'],
-            'status': 'pending',
-        }
-        taskmaster = AsyncMock()
-        taskmaster.get_tasks = AsyncMock(return_value={'tasks': [covering]})
-
-        with caplog.at_level(logging.INFO, logger=self.LOGGER):
-            result = await filter_already_tracked_systemic_patterns(
-                taskmaster, {'know_live': '/kl'}, [flag],
-            )
-
-        assert result == [], f'the covered finding must be dropped; got {result!r}'
-        assert 'matched_project_id=know_live' in caplog.text, (
-            f'the drop log must name the covering project; got {caplog.text!r}'
-        )
-        assert 'matched_task_id=4242' in caplog.text, (
-            f'the drop log must name the covering task; got {caplog.text!r}'
-        )
-
     # ---- byte bound on the persisted anchor --------------------------------
 
     def test_long_cited_title_is_truncated_for_the_payload(self):
         """The persisted anchor round-trips every cycle, so it must be bounded in
         BYTES as well as in entry count."""
-        from fused_memory.reconciliation.flag_dedup import (
-            _MAX_CITED_TASK_STR_CHARS,
-            _sanitize_cited_tasks,
-        )
+        from fused_memory.reconciliation.flag_dedup import _sanitize_cited_tasks
+        from fused_memory.reconciliation.task_corroboration import MAX_CITED_TASK_STR_CHARS
 
-        long_title = 'x' * (_MAX_CITED_TASK_STR_CHARS + 500)
+        long_title = 'x' * (MAX_CITED_TASK_STR_CHARS + 500)
         result = _sanitize_cited_tasks({
             'cited_tasks': [{'project_id': 'p', 'task_id': '1', 'title': long_title}],
         })
@@ -10734,7 +8315,7 @@ class TestCrossProjectGateAmendments:
         assert result is not None and len(result) == 1, (
             f'the entry must survive, truncated rather than dropped; got {result!r}'
         )
-        assert result[0]['title'] == 'x' * _MAX_CITED_TASK_STR_CHARS, (
+        assert result[0]['title'] == 'x' * MAX_CITED_TASK_STR_CHARS, (
             'a pathologically long title must be truncated to the ceiling; got '
             f'{len(result[0]["title"])} chars'
         )
@@ -12761,7 +10342,7 @@ class TestFilterAlreadyRecordedCaveatFlags:
 # Entity-standing-decision (Hook A / γ, task 2896) — pure match helpers
 # ---------------------------------------------------------------------------
 #
-# _flag_type_in_grounds_family is the pure, sync flag_type gate the FALLBACK
+# ENTITY_STANDING_GROUNDS_FAMILIES holds the flag_type gate the FALLBACK
 # (stamps-omitted) match path composes with flag_identity.extract_flag_uuids.
 # (Constants imported at module top.)
 
@@ -12772,9 +10353,25 @@ _ESD_U2 = 'a1b2c3d4-5678-4901-8234-567890abcdef'
 
 
 class TestEntityStandingMatchHelpers:
-    """Pure/sync building blocks for the γ fallback match (task 2896 step-1)."""
+    """The grounds STEMS families the γ fallback match gates on (task 2896 step-1)."""
 
-    # ---- _flag_type_in_grounds_family ------------------------------------
+    @staticmethod
+    def _size_family():
+        return flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES[GROUNDS_STRUCTURAL_SIZE_CONFLATION]
+
+    def test_one_stems_family_per_grounds_derived_from_its_token_family(self):
+        families = flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES
+
+        assert families.keys() == GROUNDS_TOKEN_FAMILIES.keys()
+        for grounds, family in families.items():
+            assert family.spellings == frozenset(GROUNDS_TOKEN_FAMILIES[grounds])
+            assert family.match is FamilyMatch.STEMS
+
+    @pytest.mark.parametrize(
+        'respelled', ['Topic-Conflation', 'conflation topic', 'ENTITY_OVERSIZED'],
+    )
+    def test_respelled_members_match(self, respelled):
+        assert self._size_family().matches(respelled) is True
 
     @pytest.mark.parametrize(
         'flag_type',
@@ -12793,16 +10390,12 @@ class TestEntityStandingMatchHelpers:
         ``oversized_entity`` on ``size`` — neither is a whole ``_``-delimited
         token, which is why the gate is a substring test.
         """
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is True
+        assert self._size_family().matches(flag_type) is True
 
     @pytest.mark.parametrize('flag_type', ['stale_metadata', 'missing_deliverable'])
     def test_flag_type_in_family_false_for_unrelated_types(self, flag_type):
         """Unrelated flag_types are NOT in the size-conflation family."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(flag_type) is False
 
     @pytest.mark.parametrize(
         'flag_type',
@@ -12827,31 +10420,21 @@ class TestEntityStandingMatchHelpers:
         it now needs the STRONG (stamped) path, and a fallback miss costs one
         cycle of noise, never a hidden finding.
         """
-        assert flag_dedup._flag_type_in_grounds_family(
-            flag_type, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(flag_type) is False
 
     def test_flag_type_in_family_false_for_none_flag_type(self):
-        assert flag_dedup._flag_type_in_grounds_family(
-            None, GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches(None) is False
 
     def test_flag_type_in_family_false_for_empty_flag_type(self):
-        assert flag_dedup._flag_type_in_grounds_family(
-            '', GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is False
+        assert self._size_family().matches('') is False
 
     def test_flag_type_in_family_false_for_unknown_grounds(self):
-        """An unknown grounds value has no bound family → always False."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            'oversized_entity', 'no_such_grounds'
-        ) is False
+        """An unknown grounds value has no bound family, so it never fallback-matches."""
+        assert flag_dedup.ENTITY_STANDING_GROUNDS_FAMILIES.get('no_such_grounds') is None
 
     def test_flag_type_in_family_case_insensitive(self):
         """Matching is casefolded on both sides."""
-        assert flag_dedup._flag_type_in_grounds_family(
-            'Oversized_Entity', GROUNDS_STRUCTURAL_SIZE_CONFLATION
-        ) is True
+        assert self._size_family().matches('Oversized_Entity') is True
 
 
 # ---------------------------------------------------------------------------
@@ -13087,6 +10670,102 @@ class TestFilterEntityStandingDecisionsFallback:
         assert result.suppressed_by_decision == {_ESD_U1: 1}
         # Attribution grounds is the ROW's grounds, not the flag's mismatched stamp.
         assert result.grounds_by_decision == {_ESD_U1: GROUNDS_STRUCTURAL_SIZE_CONFLATION}
+
+    @staticmethod
+    def _respelled_and_drifted_flags() -> tuple[dict, dict]:
+        respelled = {'flag_type': 'Oversized-Entity', 'description': f'entity {_ESD_U1} is huge'}
+        drifted = {'flag_type': 'high_edge_count', 'description': f'entity {_ESD_U1} is huge'}
+        return respelled, drifted
+
+    @staticmethod
+    def _drift_messages(caplog) -> list[str]:
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if 'entity_standing_decision_filter_possible_drift' in r.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_respelled_member_is_suppressed_and_a_stem_miss_logs_drift(
+        self, ledger_memory_service, caplog,
+    ):
+        await _seed_standing_decision(
+            ledger_memory_service.recon_ledger, self._PID, _ESD_U1
+        )
+        respelled, drifted = self._respelled_and_drifted_flags()
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [respelled, drifted]
+            )
+
+        assert result.kept_flags == [drifted]
+        assert result.suppressed_by_decision == {_ESD_U1: 1}
+        drift = self._drift_messages(caplog)
+        assert len(drift) == 1, drift
+        assert drift[0].startswith(
+            'reconciliation.entity_standing_decision_filter_possible_drift ',
+        )
+        assert f'family={GROUNDS_STRUCTURAL_SIZE_CONFLATION}' in drift[0]
+        assert "unmatched_flag_types=['high_edge_count']" in drift[0]
+
+    @pytest.mark.asyncio
+    async def test_no_drift_is_logged_without_an_active_decision(
+        self, ledger_memory_service, caplog,
+    ):
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, list(self._respelled_and_drifted_flags())
+            )
+
+        assert len(result.kept_flags) == 2
+        assert self._drift_messages(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_two_decisions_on_one_grounds_log_drift_once(
+        self, ledger_memory_service, caplog,
+    ):
+        for entity_uuid in (_ESD_U1, _ESD_U2):
+            await _seed_standing_decision(
+                ledger_memory_service.recon_ledger, self._PID, entity_uuid
+            )
+        _, drifted = self._respelled_and_drifted_flags()
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [drifted]
+            )
+
+        drift = self._drift_messages(caplog)
+        assert len(drift) == 1, drift
+
+    @pytest.mark.parametrize(
+        'flag_type',
+        [
+            'orphaned_knowledge',
+            'missing_knowledge',
+            'duplicate_procedural_knowledge',
+            'duplicate_procedural_knowledge_cluster_growth',
+            'duplicate_entity',
+            'member_different_topic',
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unrelated_entity_and_knowledge_findings_log_no_drift(
+        self, ledger_memory_service, caplog, flag_type,
+    ):
+        await _seed_standing_decision(
+            ledger_memory_service.recon_ledger, self._PID, _ESD_U1
+        )
+        flag = {'flag_type': flag_type, 'description': f'about {_ESD_U1}'}
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [flag]
+            )
+
+        assert result.kept_flags == [flag]
+        assert self._drift_messages(caplog) == []
 
     @pytest.mark.asyncio
     async def test_expired_row_does_not_suppress(self, ledger_memory_service):

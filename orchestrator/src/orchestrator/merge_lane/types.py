@@ -185,6 +185,10 @@ class _InFlightEntry:
         self.released_waiter_ids = tuple(w.request_id for w in self.waiters)
         self.waiters.clear()
 
+    def has_workflow_waiter(self) -> bool:
+        """A TaskWorkflow waits, attached, on this entry; answerable after the acquire-time release pops the slot, not after :meth:`release_waiters` clears it."""
+        return any(w.source == 'workflow' for w in self.waiters)
+
     def absorbed_request_ids(self) -> tuple[str, ...]:
         """Every other request whose outcome is this entry's primary's outcome.
 
@@ -541,7 +545,7 @@ class InFlightMergeRegistry:
         entry = self._slots.get(branch)
         return (
             entry is not None and entry.request_id == request_id
-            and any(w.source == 'workflow' for w in entry.waiters)
+            and entry.has_workflow_waiter()
         )
 
     def primary_entry(self, branch: str, future: asyncio.Future) -> _InFlightEntry | None:
@@ -2097,6 +2101,8 @@ class LeaseActivity(StrEnum):
     until landing too, as does a hand-built entry.
     VERIFIED_PENDING_LANDING holds no lease: the verdict is in, the lease was
     released, and the entry awaits its in-order landing (task 8526).
+    DRIFT_CHECK is a lease the drift check holds for one of its legs (task
+    11001): it holds the host but is not a merge verify, so it is not live.
     """
 
     DISPATCHING = 'dispatching'
@@ -2104,6 +2110,7 @@ class LeaseActivity(StrEnum):
     NO_LIVE_DISPATCH = 'no_live_dispatch'
     FINISHED = 'finished'
     VERIFIED_PENDING_LANDING = 'verified_pending_landing'
+    DRIFT_CHECK = 'drift_check'
 
     @property
     def is_live(self) -> bool:

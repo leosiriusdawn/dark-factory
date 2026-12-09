@@ -12,8 +12,9 @@ from typing import Any
 
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
-from orchestrator.agents.landlock import SYS_landlock_create_ruleset
-from orchestrator.agents.landlock_exec import LANDLOCK_CREATE_RULESET_VERSION
+from shared.sandbox.landlock import SYS_landlock_create_ruleset
+from shared.sandbox.landlock_exec import LANDLOCK_CREATE_RULESET_VERSION
+from stand_in_daemon import fake_tool
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -71,7 +72,7 @@ def _os_release() -> dict[str, str]:
 @pytest.mark.large
 def test_the_environment_facts_parse_back_strictly() -> None:
     observer = _load_observer()
-    observed = dataclasses.asdict(observer.observe_environment())
+    observed = dataclasses.asdict(observer.observe_environment(os.environ))
     assert set(observed) == ENVIRONMENT_FIELDS
     facts = observer.EnvironmentFacts.from_json(json.dumps(observed))
     assert dataclasses.asdict(facts) == observed
@@ -79,6 +80,22 @@ def test_the_environment_facts_parse_back_strictly() -> None:
         observer.EnvironmentFacts.from_json(json.dumps({**observed, 'surplus': 1}))
     with pytest.raises(ValueError, match='uv_version'):
         observer.EnvironmentFacts.from_json(json.dumps({k: v for k, v in observed.items() if k != 'uv_version'}))
+
+
+@pytest.mark.large
+def test_the_environment_facts_are_probed_under_the_environment_given(tmp_path: Path) -> None:
+    observer = _load_observer()
+
+    def fronted(name: str, node_version: str, lang: str) -> dict[str, str]:
+        bin_dir = fake_tool(tmp_path / name, 'node', node_version).parent
+        inherited = {key: value for key, value in os.environ.items() if key != 'LC_ALL'}
+        return {**inherited, 'PATH': f'{bin_dir}:{os.environ["PATH"]}', 'LANG': lang}
+
+    daemon = observer.observe_environment(fronted('daemon', 'v22.23.4', 'en_US.UTF-8'))
+    shell = observer.observe_environment(fronted('shell', 'v26.14.0', 'C.UTF-8'))
+
+    assert (daemon.node_version, daemon.locale) == ('v22.23.4', 'en_US.UTF-8')
+    assert (shell.node_version, shell.locale) == ('v26.14.0', 'C.UTF-8')
 
 
 class TestAFullObservation:

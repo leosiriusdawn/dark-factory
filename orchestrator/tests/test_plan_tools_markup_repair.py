@@ -514,6 +514,7 @@ def _alternate_writer_changed_the_cell(
             'description', 'analysis', 'title', 'decision', 'rationale',
             'what', 'where', 'how', 'reason',
             'observed', 'expected', 'action_taken', 'note',
+            'premise', 'evidence', 'correction', 'corrected_task_title',
         ):
             kwargs[name] = f'Probe marker for {tool_name}.{name}.'
         else:

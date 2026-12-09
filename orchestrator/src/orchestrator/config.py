@@ -60,6 +60,7 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_pool_config import MergePoolConfig
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
@@ -67,6 +68,7 @@ from orchestrator.shadow_types import ShadowShape
 from orchestrator.task_priority import PRIORITY_TIERS
 from orchestrator.verify_admission_gate import AdmissionOrder
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole, forced_off, most_conservative
+from orchestrator.verify_cancel import check_watchdog_heartbeat_timeout
 from orchestrator.verify_host_roster_file import RosterFileError, load_roster, roster_file_path
 
 logger = logging.getLogger(__name__)
@@ -316,7 +318,6 @@ class ModelsConfig(BaseModel):
     reviewer: str = Field(default='sonnet')
     merger: str = Field(default='opus')
     steward: str = Field(default='opus')
-    triage: str = Field(default='sonnet')
     module_tagger: str = Field(default='haiku')
     deep_reviewer: str = Field(default='opus')
     judge: str = Field(default='sonnet', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -332,7 +333,6 @@ class BudgetsConfig(BaseModel):
     reviewer: float = Field(default=2.0)
     merger: float = Field(default=5.0)
     steward: float = Field(default=5.0)
-    triage: float = Field(default=2.0)
     module_tagger: float = Field(default=2.0)
     deep_reviewer: float = Field(default=15.0)
     judge: float = Field(default=0.50, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -348,7 +348,6 @@ class TurnsConfig(BaseModel):
     reviewer: int = Field(default=30)
     merger: int = Field(default=50)
     steward: int = Field(default=100)
-    triage: int = Field(default=25)
     module_tagger: int = Field(default=30)
     deep_reviewer: int = Field(default=100)
     judge: int = Field(default=15, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -364,7 +363,6 @@ class EffortConfig(BaseModel):
     reviewer: str = Field(default='medium')
     merger: str = Field(default='high')
     steward: str = Field(default='high')
-    triage: str = Field(default='medium')
     module_tagger: str = Field(default='medium')
     deep_reviewer: str = Field(default='xhigh')
     judge: str = Field(default='medium', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -378,8 +376,8 @@ class TimeoutsConfig(BaseModel):
     claude backend it is a wall-clock limit only until the first assistant
     turn; after that it is the floor of the no-new-turn idle window (see
     ``working_idle_secs``). An ``_invoke`` role routed to a non-claude
-    backend, and ``steward`` and ``triage`` (``steward.py::TaskSteward``),
-    keep it as a flat wall-clock limit. ``module_tagger`` is unread:
+    backend, and ``steward`` (``steward.py::TaskSteward``), keep it as a flat
+    wall-clock limit. ``module_tagger`` is unread:
     ``harness.py`` dispatches it out-of-band with no timeout.
 
     Note: ``steward`` here is the *per-invocation* wall-clock limit for a
@@ -398,7 +396,6 @@ class TimeoutsConfig(BaseModel):
     reviewer: float = Field(default=600.0)
     merger: float = Field(default=600.0)
     steward: float = Field(default=1800.0)
-    triage: float = Field(default=300.0)
     module_tagger: float = Field(default=300.0)
     judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     # Dedicated per-role knob, deliberately decoupled from
@@ -452,7 +449,6 @@ class BackendsConfig(BaseModel):
     reviewer: str = Field(default='claude')
     merger: str = Field(default='claude')
     steward: str = Field(default='claude')
-    triage: str = Field(default='claude')
     module_tagger: str = Field(default='claude')
     deep_reviewer: str = Field(default='claude')
     judge: str = Field(default='claude', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -1185,6 +1181,16 @@ class DeliveredChecksConfig(BaseModel):
             'uncached, retried next tick). Primary bound for the timeout-less grep '
             'kind; defense-in-depth for scripts, which also carry their own '
             'descriptor timeout_secs.'
+        ),
+    )
+    premise_recheck_after_days: int = Field(
+        default=14,
+        ge=1,
+        description=(
+            "Age in days past which a premise-carrying delivered check's "
+            'premise.as_of files one info escalation against the task that '
+            'declares it, asking for a recheck. Must be >= 1. Never changes a '
+            'verdict or a dispatch (docs/task-authoring.md §3.3).'
         ),
     )
 
@@ -1944,7 +1950,7 @@ class SandboxConfig(BaseModel):
       (``agents/sandbox_dispatch.py::resolve_backend_or_refuse``, PRD D4)
     - ``landlock``: kernel LSM; works in all namespaces. Requires kernel 5.13+.
       Validated on x86_64 only: its syscall numbers are hardcoded with no
-      architecture gate (``agents/landlock.py::SYS_landlock_create_ruleset``).
+      architecture gate (``shared/src/shared/sandbox/landlock.py::SYS_landlock_create_ruleset``).
       The fleet's posture: ``docs/sandbox-fleet-status.md``
     - ``bwrap``: bubblewrap + user namespace; legacy passthrough (PRD D10).
       Bun v1.3.13 crashes under this on kernel 6.17; prefer landlock on
@@ -3371,73 +3377,69 @@ class GitConfig(BaseModel):
 
 
 class ChronicFlakeConfig(BaseModel):
-    """Chronic pool-infra flake auto-file configuration (task 2358).
+    """reify chronic-flaky marker feed into the flake ledger (tasks 2358, 3794).
 
-    Substrate (reify task 5142, lands separately): reify's
-    ``tests/infra/run_all.sh`` appends every serial-retry pass to
-    ``data/verify-logs/flaky-ledger.jsonl`` as ``{ts, test, role, task,
-    branch, run_id}`` rows, and writes ``WARNING: chronic flaky member
+    reify's ``tests/infra/run_all.sh`` writes ``WARNING: chronic flaky member
     <name> (flaky in <count> of last <M> recorded runs; N=<n>) -- ...`` to
-    STDERR, which verify merges into ``test_output``.
+    STDERR, which verify merges into ``test_output``. When enabled,
+    ``chronic_flake.record_chronic_markers`` records each such line in a
+    merge verify's output as one flake-ledger occurrence (call site
+    ``chronic_marker``), and the ledger's own debt invariant owns the
+    de-flake task.
 
-    When enabled, ``TaskWorkflow._maybe_file_chronic_flakes`` reads this
-    marker/ledger after a verify completes and auto-files a medium-priority
-    De-flake fix task — the gate stays green (retry-once already absorbed
-    the failure); the flake debt becomes visible, owned work instead of a
-    warning nobody reads. Filing is non-blocking: failures here must never
-    fail the verify/merge path.
-
-    Shipped ``enabled: false`` in defaults.yaml — gated until reify:5142
-    lands and is confirmed on the target project's main, mirroring the
-    ``git.offline_lane_infra_enabled`` precedent for reify-substrate
-    features. All fields are green-tier hot-tunable via RELOADABLE_FIELDS.
+    The 3-in-20 gate, the reader of reify's ``flaky-ledger.jsonl`` and the
+    separate filing path are retired (plans/flake-ledger-prd.md §5.10), so
+    ``threshold``, ``window``, ``rate_limit_days`` and ``ledger_relpath`` are
+    read nowhere; they stay only so existing configs still validate (§11 Q4).
+    All fields are green-tier hot-tunable via RELOADABLE_FIELDS.
     """
 
     enabled: bool = Field(
-        default=False,
+        default=True,
         description=(
-            'Set to true to enable the chronic-flake auto-file detector. '
-            'Requires reify task 5142 (the flaky-ledger.jsonl + '
-            'chronic-flaky WARNING line substrate) to be present on the target '
-            'project; a harmless no-op until then.'
+            "Records reify's chronic-flaky WARNING lines from merge-verify "
+            'output as flake-ledger occurrences (call_site chronic_marker). '
+            'Set to false, a hot-reloadable kill switch, to stop recording them.'
         ),
     )
     threshold: int = Field(
         default=3,
         ge=1,
         description=(
-            'Minimum number of flaky occurrences for a test within the '
-            'last `window` flaky-ledger rows before it is considered '
-            'chronic. Must be >= 1. Analogous to reify run_all.sh\'s '
-            'REIFY_RUN_ALL_FLAKY_CHRONIC_N (default 3) for its chronic-flaky '
-            'WARNING line (independent/fallback trigger).'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the minimum number of flaky occurrences of a test within '
+            'the last `window` flaky-ledger rows before it was considered '
+            'chronic.'
         ),
     )
     window: int = Field(
         default=20,
         ge=1,
         description=(
-            'Number of most-recent flaky-ledger rows considered when '
-            'computing chronic-flake occurrences. Must be >= 1. Analogous to '
-            'reify run_all.sh\'s REIFY_RUN_ALL_FLAKY_CHRONIC_M (default 20), '
-            'which counts distinct run_ids; this counts ledger rows, so the '
-            'two windows differ whenever one run records several flaky members.'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the number of most-recent flaky-ledger rows considered '
+            'when computing chronic-flake occurrences.'
         ),
     )
     rate_limit_days: int = Field(
         default=7,
         ge=1,
         description=(
-            'Minimum days between auto-filed De-flake tasks for the same '
-            'test, persisted in the FilingLedger. Must be >= 1.'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            'Formerly the minimum days between auto-filed De-flake tasks for '
+            'the same test.'
         ),
     )
     ledger_relpath: str = Field(
         default='data/verify-logs/flaky-ledger.jsonl',
         description=(
-            'Project-root-relative path to reify\'s flaky-ledger.jsonl '
-            '(a STABLE project-root path, not the ephemeral verify '
-            'worktree).'
+            'Deprecated (task 3794, plans/flake-ledger-prd.md §11 Q4): no '
+            'longer read; kept so existing configs still validate. '
+            "Formerly the project-root-relative path to reify's "
+            'flaky-ledger.jsonl.'
         ),
     )
 
@@ -3522,10 +3524,8 @@ class ZeroProgressRequeueConfig(BaseModel):
     busy-fleet contention, which is why those dispositions are non-counting
     in the first place.
 
-    Unlike ``chronic_flake`` (shipped ``enabled: false``, gated on an
-    un-landed reify substrate) this ships ENABLED: it reads only
-    ``TaskReport`` fields that already exist, so shipping it off would leave
-    the gap open indefinitely.  All fields are green-tier hot-tunable via
+    This ships ENABLED: it reads only ``TaskReport`` fields that already
+    exist, so shipping it off would leave the gap open indefinitely.  All fields are green-tier hot-tunable via
     RELOADABLE_FIELDS, so a noisy detector can be retuned or silenced live.
     """
 
@@ -3607,6 +3607,47 @@ class TaskMetaGcConfig(BaseModel):
     @property
     def grace_secs(self) -> float:
         return self.grace_days * 86400
+
+
+class ProgressAgeConfig(BaseModel):
+    """The progress-age detector (task 3171).
+
+    Knobs for ``orchestrator/src/orchestrator/progress_age.py::ProgressAgeDetector``,
+    which runs as the ``progress-age`` background service. Every leaf except
+    ``interval_secs`` is read on each pass; the measured basis of the thresholds
+    is OPERATIONS.md §"A workflow that makes no progress".
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'progress-age' detector, read on every pass.",
+    )
+    interval_secs: float = Field(
+        default=900.0,
+        gt=0,
+        description='Seconds between passes. Read when the service is registered.',
+    )
+    threshold_secs: float = Field(
+        default=43200.0,
+        gt=0,
+        description=(
+            'Seconds without a runs.db event before a slot in any phase not named by '
+            'the two thresholds below, or in no phase yet, is escalated (12h).'
+        ),
+    )
+    escalated_threshold_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description="The same limit for a slot in phase 'escalated' (6h).",
+    )
+    queue_wait_threshold_secs: float = Field(
+        default=259200.0,
+        gt=0,
+        description=(
+            "The same limit for a slot in phase 'verify', 'merge' or 'merge-deferred' (72h), "
+            'queue waits that have their own stall alarms.'
+        ),
+    )
 
 
 class RecoveryEmissionConfig(BaseModel):
@@ -3817,11 +3858,34 @@ class VerifyRunnerConfig(BaseModel):
             'Allows temporary disabling without removing the entry.'
         ),
     )
+    watchdog_heartbeat_timeout_secs: float | None = Field(
+        default=None,
+        description=(
+            'Remote stdin-watchdog heartbeat timeout (seconds) this dispatcher '
+            'sends with every verify on this runner as '
+            'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS '
+            '(verify_runner.py::RemoteRunner).  It wins over the host '
+            "wrapper's wrapper_env default.  None sends nothing, so the host's "
+            'own default applies (its wrapper_env entry, else '
+            'verify_cancel.py::WATCHDOG_HEARTBEAT_TIMEOUT_SECS).  At least two '
+            'heartbeat periods (verify_cancel.py::check_watchdog_heartbeat_timeout).  '
+            'Read at orchestrator start like the rest of the runner.'
+        ),
+    )
 
     @model_validator(mode='after')
     def _require_gate_paths_when_enabled(self) -> 'VerifyRunnerConfig':
         if self.enabled:
             self.gate_paths()
+        return self
+
+    @model_validator(mode='after')
+    def _require_a_live_watchdog_window(self) -> 'VerifyRunnerConfig':
+        if self.watchdog_heartbeat_timeout_secs is not None:
+            check_watchdog_heartbeat_timeout(
+                f'verify_runners[{self.name!r}].watchdog_heartbeat_timeout_secs',
+                self.watchdog_heartbeat_timeout_secs,
+            )
         return self
 
     def gate_paths(self) -> RemoteGatePaths:
@@ -4894,6 +4958,12 @@ class OrchestratorConfig(BaseSettings):
     # TaskVerifySpec, applied by verify_spec_shared.py::apply_spec_to_host_config),
     # so the deployed value still lives only in dark-factory-orchestrator.yaml,
     # and a remote host's copy is a fallback.
+    # A second consumer is the offline lane (task 13110). Its reset's
+    # ``git clean -xfd`` deletes ``.venv`` and ``node_modules``, so after every
+    # reset, before any leg, offline_lane.py::OfflineLaneWorker._fresh_tree runs
+    # this command in the ``_offline-deep`` worktree through
+    # offline_lane_runs.py::provision_worktree. It fails open there too: the
+    # lane logs a failed provision and its legs run anyway.
     verify_cold_preprovision_command: str = Field(default='')
 
     # Per-model USD/1M-token prices for backends without native cost
@@ -5176,9 +5246,6 @@ class OrchestratorConfig(BaseSettings):
     # session across L0s (the shadow-eval comparison arm, task 5820). Behaviour:
     # orchestrator/src/orchestrator/steward.py::TaskSteward.
     steward_session_mode: Literal['fresh_per_l0', 'resume'] = Field(default='fresh_per_l0')
-
-    # Pre-triage threshold for review suggestions
-    suggestion_triage_threshold: int = Field(default=10)
 
     # ── Architect cost optimisations ────────────────────────────────────
     # Lever B — skip the revalidation architect call when the diff main has
@@ -6370,6 +6437,9 @@ class OrchestratorConfig(BaseSettings):
     # An absent stanza is OFF for both roles.
     verify_cache: VerifyCacheConfig = Field(default_factory=VerifyCacheConfig)
 
+    # The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md). Off by default.
+    merge_test_schedule: MergeTestScheduleConfig = Field(default_factory=MergeTestScheduleConfig)
+
     # Agent-transcript archival (task 2742, plans/agent-transcript-archival-prd.md
     # alpha). An absent stanza yields the enabled-by-default instance; the
     # producer hook lives in TaskWorkflow._invoke's finally and resolves its
@@ -6416,6 +6486,9 @@ class OrchestratorConfig(BaseSettings):
 
     # Terminal-task .task-meta/task-<id>/ GC sweep (task 3159).
     task_meta_gc: TaskMetaGcConfig = Field(default_factory=TaskMetaGcConfig)
+
+    # Progress-age detector (task 3171).
+    progress_age: ProgressAgeConfig = Field(default_factory=ProgressAgeConfig)
 
     # Structured recovery-decision emission (task 3535, PRD D5). An absent
     # stanza in orchestrator.yaml yields the ENABLED-by-default instance —
@@ -6466,9 +6539,11 @@ class OrchestratorConfig(BaseSettings):
         default=20,
         ge=1,
         description=(
-            'When Lever C is on (verify_runners non-empty), run an async drift check '
-            '(local vs remote verdict comparison via DriftDetector) after every Nth '
-            'successful land.  Must be >= 1.  Mirrors the '
+            'When Lever C is on (verify_runners non-empty), every Nth successful '
+            'land makes one async drift check owed (local vs remote verdict '
+            'comparison via DriftDetector).  A due check is satisfied by the next '
+            "landing resting on a remote host's passing merge verify, whose commit "
+            'it samples.  Must be >= 1.  Mirrors the '
             'warm_verify_shadow_compare_every_n_merges cadence knob pattern.'
         ),
     )
@@ -6485,8 +6560,9 @@ class OrchestratorConfig(BaseSettings):
     # false-alarmed by a stray ~/.cargo/bin/rustc on one host.
     #
     # Deliberately NOT in RELOADABLE_FIELDS (restart-only), by choice rather
-    # than necessity: merge_lane/drift.py::_run_drift_check reads it live at
-    # each drift check, so a reload WOULD apply, but the probe set describes
+    # than necessity: merge_lane/drift.py::DriftCheck reads it live when it
+    # runs the env probes, at the tick that makes a check owed, so a reload
+    # WOULD apply, but the probe set describes
     # the verify_runners pool (itself restart-only) and is kept changing in
     # the same restart as the hosts it compares.
     verify_env_probes: list[EnvProbeConfig] = Field(
@@ -6746,7 +6822,7 @@ class OrchestratorConfig(BaseSettings):
         this makes that silent no-op visible at config load/reload.
 
         CAVEAT: KNOWN_ROLE_NAMES is a superset that also includes collapsed
-        config-only keys ('reviewer', 'triage', 'module_tagger') which pass
+        config-only keys ('reviewer', 'module_tagger') which pass
         this check but are still inert here -- exactly as documented for
         metadata.model_overrides -- because _build_agent_env keys strictly on
         the full dispatch role.name (e.g. 'reviewer_comprehensive'), never the
@@ -7674,6 +7750,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # Verify-result cache (task 5652): read per verify decision, so green tier;
     # each role's mode is its own leaf, so a task-only edit applies alone.
     _submodel_leaf_paths('verify_cache', VerifyCacheConfig),
+    # Read per merge-verify dispatch, so green tier (PRD section 13 item 1).
+    _submodel_leaf_paths('merge_test_schedule', MergeTestScheduleConfig),
     # Agent-transcript archival (task 2742, PRD alpha) — a new dedicated
     # submodel, same whole-submodel-group idiom: enabled/root and the atomic
     # .retention leaf are all green-tier hot-reloadable with no separate
@@ -7820,6 +7898,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'starvation_watchdog.auto_pin_ttl_secs',
         'warm_base_hard_down.enabled',
         'warm_base_hard_down.l2_window_secs',
+        # Progress-age detector (task 3171): read on every pass.  interval_secs is
+        # restart-tier, read when the service is registered.
+        'progress_age.enabled',
+        'progress_age.threshold_secs',
+        'progress_age.escalated_threshold_secs',
+        'progress_age.queue_wait_threshold_secs',
         # Loop-pass thresholds (+ the two crashloop-window params read live
         # per rotation; the misconfigured-guard params are a distinct
         # failure-mode family and stay restart-only)
@@ -7968,6 +8052,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'delivered_checks.enabled',
         'delivered_checks.grace_cycles',
         'delivered_checks.check_timeout_secs',
+        # The premise-recheck warning threshold (task 4700): warn-only, same tier.
+        'delivered_checks.premise_recheck_after_days',
         # Escalation-revalidation terminal-subject category allowlist (task
         # 2724) — green-tier hot-reloadable via mcp__escalation__reload_config.
         # A frozenset[str] leaf: _iter_leaves yields it as an atomic set-valued

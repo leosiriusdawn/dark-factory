@@ -43,6 +43,7 @@ from shared.mcp_markup_middleware import (
     MARKUP_RECURRENCE_ROUTING,
     MARKUP_RESIDUE_ERROR_TYPES,
     MARKUP_STORM_ERROR_TYPE,
+    ResiduePreservation,
     residue_header_lines,
 )
 from shared.project_layout import escalation_queue_dir
@@ -53,23 +54,24 @@ logger = logging.getLogger(__name__)
 #: worktree has no name either. Never a guess — an explicit "nobody knows".
 MARKUP_UNATTRIBUTED_SUBJECT = 'unattributed'
 
-#: The ERROR line for a record the queue could not take: why, what it cost
+#: The ERROR line for a record its delivery could not take: why, what it cost
 #: (:func:`_loss_account`), and whose call it was.
 _LOSS_LOG_FORMAT = 'markup guard: %s, so %s (subject %r)'
 
 
 class LossCause(enum.Enum):
-    """Why a record the queue could not take was lost.
+    """Why a record its delivery could not take was lost.
 
-    Deliberately not a ``str``: the sink's body answers a queued id OR one of
-    these, and only a non-``str`` cause keeps that union discriminated for the
-    type checker. Its ``value`` is what the loss record carries.
+    A delivery answers a queued id, a ``SpooledResidue``, or a
+    :class:`RecordLost` naming one of these. Its ``value`` is what the loss
+    record carries.
     """
 
     ROOT_UNRESOLVED = 'project_root_unresolved'
     QUEUE_UNOPENED = 'queue_unopened'
     SUBMIT_FAILED = 'submit_failed'
     SINK_FAILED = 'sink_failed'
+    OUTBOX_UNWRITABLE = 'outbox_unwritable'
 
 
 _LOSS_PROSE: Mapping[LossCause, str] = {
@@ -77,7 +79,26 @@ _LOSS_PROSE: Mapping[LossCause, str] = {
     LossCause.QUEUE_UNOPENED: 'the escalation queue could not be opened',
     LossCause.SUBMIT_FAILED: 'the escalation could not be submitted',
     LossCause.SINK_FAILED: 'the escalation sink could not run',
+    LossCause.OUTBOX_UNWRITABLE: 'the markup outbox could not be written',
 }
+
+
+@dataclass(frozen=True)
+class RecordLost:
+    """A delivery's answer for a record it could not take.
+
+    *error* is the exception that cost the record, when there was one, so the
+    shell logs its traceback; ``None`` logs none.
+    """
+
+    cause: LossCause
+    error: BaseException | None = None
+
+
+#: Where a record goes, given ``(worktree, subject, record)``: the queued id,
+#: the spool file now holding it, a :class:`RecordLost`, or ``None`` for a
+#: record deliberately not filed.
+RecordDelivery = Callable[[Path, str, dict[str, Any]], ResiduePreservation | RecordLost]
 
 #: The ``fact`` and ``outcome`` of the record a lost record is handed to the
 #: loss sink as. The outcome must stay disjoint from the middleware's
@@ -718,52 +739,126 @@ def _loss_fact(record: Mapping[str, Any], cause: LossCause) -> dict[str, Any]:
     }
 
 
-def make_escalation_sink(
-    *,
+def file_markup_record(
+    escalation_cls: Any,
+    queue: Any,
     worktree: Path,
+    subject_task_id: str,
+    record: Mapping[str, Any],
     spec: MarkupSinkSpec,
-    subject_task_id: Callable[[], str],
-    loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
+) -> str | None:
+    """File *record* by its kind: a burst alarm, or a residue.
+
+    A record kind the middleware grew later is FILED as residue rather than
+    dropped: silently discarding a record kind is the fail-soft this PRD exists
+    to end, and an unfamiliar record in the queue is a question an operator
+    can answer.
+    """
+    error_type = record.get('error_type')
+    if error_type == MARKUP_STORM_ERROR_TYPE:
+        return file_storm(
+            escalation_cls, queue, worktree, subject_task_id, record, spec,
+        )
+    if error_type not in MARKUP_RESIDUE_ERROR_TYPES:
+        logger.warning(
+            'markup guard: filing an unrecognised record kind %r as '
+            'residue — the middleware emits something this sink does '
+            'not know about (known: %s)', error_type,
+            sorted(MARKUP_RESIDUE_ERROR_TYPES | {MARKUP_STORM_ERROR_TYPE}),
+        )
+    return file_residue(
+        escalation_cls, queue, worktree, subject_task_id, record, spec,
+    )
+
+
+def queue_delivery(
+    *,
+    spec: MarkupSinkSpec,
     resolve_root: Callable[[Path], Path | None] = resolve_project_root,
     open_channel: Callable[[Path], tuple[Any, Any] | None] = open_escalation_channel,
-) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
+) -> RecordDelivery:
+    """Deliver each record into the main checkout's escalation queue.
+
+    Blocking: one delivery can run a ``git rev-parse`` subprocess and the
+    queue's locked, fsync'd writes. :func:`make_record_sink` hops it to a
+    worker thread. The orchestrator's outbox relay runs it inline on purpose
+    (``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._invoke``'s
+    ``finally``), because a thread hop there is an await a shutdown
+    cancellation could skip.
+
+    A record the queue could not take is answered with a :class:`RecordLost`
+    rather than raised, so the caller accounts for it. A RAISING
+    *resolve_root* or *open_channel* is not a record the queue refused, and
+    propagates.
+    """
+    #: Both memos hold SUCCESSES ONLY. A failed git resolution or a failed
+    #: queue open is TRANSIENT by nature (a fork failure under load, an EINTR,
+    #: a timeout, an index.lock storm), and caching one would permanently
+    #: disable residue preservation for every later refused call on this
+    #: server — losing each of their payloads' residue record, which is the
+    #: exact loss this sink exists to prevent.
+    project_root: Path | None = None
+    channel: tuple[Any, Any] | None = None
+
+    def deliver(
+        worktree: Path, subject: str, record: dict[str, Any],
+    ) -> ResiduePreservation | RecordLost:
+        nonlocal project_root, channel
+        if project_root is None:
+            project_root = resolve_root(worktree)
+            if project_root is None:
+                return RecordLost(LossCause.ROOT_UNRESOLVED)
+        if channel is None:
+            # Memoised alongside project_root so a queue directory is opened
+            # (and mkdir'd) once per server rather than once per record.
+            channel = open_channel(project_root)
+            if channel is None:
+                return RecordLost(LossCause.QUEUE_UNOPENED)
+        escalation_cls, queue = channel
+        try:
+            return file_markup_record(escalation_cls, queue, worktree, subject, record, spec)
+        except Exception as exc:
+            return RecordLost(LossCause.SUBMIT_FAILED, exc)
+
+    return deliver
+
+
+def make_record_sink(
+    *,
+    worktree: Path,
+    subject_task_id: Callable[[], str],
+    loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
+    deliver: RecordDelivery,
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
     """Build the emitter a boundary guard files its records through.
 
-    Returns the id of the queued record, which the middleware folds into the
-    caller-facing refusal so the payload can be looked up — or ``None`` when
-    nothing was filed (the queue could not take it, or the record came from the
-    eval lane — see below).
+    Every record is attributed, gated, handed to *deliver* on a worker thread,
+    and answered with whatever *deliver* answered — except a
+    :class:`RecordLost`, which is accounted for and answered with ``None``.
 
-    AN EVAL-LANE RECORD IS NOT FILED AT ALL, of any kind (task 6479).
+    AN EVAL-LANE RECORD IS NOT DELIVERED AT ALL, of any kind (task 6479).
     plan-tools is injected into every eval cell, an eval worktree is a linked
-    worktree of the main checkout, and both filers reach the queue through a
-    direct ``submit`` that bypasses the eval-lane gate in
+    worktree of the main checkout, and the queue delivery reaches the queue
+    through a direct ``submit`` that bypasses the eval-lane gate in
     ``escalation/src/escalation/server.py::_chokepoint_or_submit``. So the
     record is checked here, by that gate's own rule
     (``shared.eval_lane.eval_lane_provenance`` on the subject and the
-    worktree), before any root is resolved or queue opened, and answered with
-    an INFO line and ``None`` — "nothing was preserved", which is true.
+    worktree), before *deliver* runs, and answered with an INFO line and
+    ``None`` — "nothing was preserved", which is true.
 
-    THE PAYLOAD FLOOR IS THE QUEUE OR NOTHING, for every boundary on this
-    sink. A record the queue cannot take is logged once at ERROR and answered
-    with ``None``, which is what makes the middleware tell the caller — the one
-    party still holding the payload — that nothing was preserved and to resend
-    from its own copy. A worktree-local copy was tried and retired (task 4584):
-    it died with the lane unread, while its filename bought the caller a false
-    "preserved verbatim".
-
-    THE LOSS ITSELF IS DURABLE AND COUNTABLE (task 7128, INV-4). Every record
-    the queue could not take, of any kind and for any :class:`LossCause`, is
-    also handed to *loss_sink* as one ``MARKUP_RECORD_LOST_FACT`` record. On a
-    per-agent stdio site the ERROR line reaches no durable sink, so this record
-    is the only account of the loss. It names the kind, the cause, the tool,
-    the parameter and the payload's size, and never carries the payload. An
-    eval-lane record is deliberately not filed, which is not a loss, so it
-    reaches *loss_sink* not at all. Each site passes the markup journal it
-    already uses as its fact sink, the SAME instance: the middleware emits the
-    fact before it files, so that journal has already resolved its project
-    root when this sink's own resolution fails. A loss sink that fails is
-    logged at WARNING, because the loss already has its ERROR line.
+    THE LOSS ITSELF IS DURABLE AND COUNTABLE (task 7128, INV-4). Every
+    :class:`RecordLost`, of any kind and for any :class:`LossCause`, is logged
+    once at ERROR and handed to *loss_sink* as one ``MARKUP_RECORD_LOST_FACT``
+    record. On a per-agent stdio site the ERROR line reaches no durable sink,
+    so this record is the only account of the loss. It names the kind, the
+    cause, the tool, the parameter and the payload's size, and never carries
+    the payload. An eval-lane record is deliberately not delivered, which is
+    not a loss, so it reaches *loss_sink* not at all. Each site passes the
+    markup journal it already uses as its fact sink, the SAME instance: the
+    middleware emits the fact before it files, so that journal has already
+    resolved its project root when a delivery's own resolution fails. A loss
+    sink that fails is logged at WARNING, because the loss already has its
+    ERROR line.
 
     *subject_task_id* is a THUNK, not a value: the middleware cannot resolve
     the leaking task (``MarkupGuardMiddleware._identity`` reads its identity
@@ -780,7 +875,7 @@ def make_escalation_sink(
     reads the same thunk, and this is the axis that resolves for it.
 
     ASYNC, with every blocking step on a worker thread. The middleware calls
-    this from inside the server's event loop, and one record can run a
+    this from inside the server's event loop, and one delivery can run a
     ``git rev-parse`` subprocess, open a queue directory, take a cross-process
     file lock and do two fsync'd writes.
 
@@ -790,31 +885,19 @@ def make_escalation_sink(
     a queue outage must cost an operator visibility, never turn a working guard
     into an outage of its own.
     """
-    #: Both memos hold SUCCESSES ONLY. A failed git resolution or a failed
-    #: queue open is TRANSIENT by nature (a fork failure under load, an EINTR,
-    #: a timeout, an index.lock storm), and caching one would permanently
-    #: disable residue preservation for every later refused call on this
-    #: server — losing each of their payloads' residue record, which is the
-    #: exact loss this sink exists to prevent.
-    project_root: Path | None = None
-    channel: tuple[Any, Any] | None = None
 
-    def report_lost(
-        record: dict[str, Any], cause: LossCause, *, exc_info: bool | None = None,
-    ) -> LossCause:
+    def _subject() -> str:
+        return resolve_subject(subject_task_id, worktree, what='record')
+
+    def report_lost(record: dict[str, Any], lost: RecordLost, subject: str) -> RecordLost:
         logger.error(
-            _LOSS_LOG_FORMAT, _LOSS_PROSE[cause], _loss_account(record), _subject(),
-            exc_info=exc_info,
+            _LOSS_LOG_FORMAT, _LOSS_PROSE[lost.cause], _loss_account(record), subject,
+            exc_info=lost.error,
         )
-        return cause
+        return lost
 
-    def file_record(record: dict[str, Any]) -> str | LossCause | None:
-        """The blocking body, run on a worker thread.
-
-        The queued id, the cause of a loss, or ``None`` for a record that was
-        deliberately not filed.
-        """
-        nonlocal project_root, channel
+    def file_record(record: dict[str, Any]) -> ResiduePreservation | RecordLost:
+        """The blocking body, run on a worker thread."""
         subject = _subject()
         eval_lane_reason = eval_lane_provenance(subject, worktree)
         if eval_lane_reason is not None:
@@ -824,62 +907,62 @@ def make_escalation_sink(
                 record.get('error_type'), worktree, subject, eval_lane_reason,
             )
             return None
-        if project_root is None:
-            project_root = resolve_root(worktree)
-            if project_root is None:
-                return report_lost(record, LossCause.ROOT_UNRESOLVED)
-        if channel is None:
-            # Memoised alongside project_root so a queue directory is opened
-            # (and mkdir'd) once per server rather than once per record.
-            channel = open_channel(project_root)
-            if channel is None:
-                return report_lost(record, LossCause.QUEUE_UNOPENED)
-        escalation_cls, queue = channel
+        delivered = deliver(worktree, subject, record)
+        if isinstance(delivered, RecordLost):
+            return report_lost(record, delivered, subject)
+        return delivered
 
-        error_type = record.get('error_type')
-        try:
-            if error_type == MARKUP_STORM_ERROR_TYPE:
-                return file_storm(
-                    escalation_cls, queue, worktree, subject, record, spec,
-                )
-            if error_type not in MARKUP_RESIDUE_ERROR_TYPES:
-                # A kind the middleware grew later. FILE IT rather than
-                # dropping it: silently discarding a record kind is the
-                # fail-soft this PRD exists to end, and an unfamiliar record in
-                # the queue is a question an operator can answer.
-                logger.warning(
-                    'markup guard: filing an unrecognised record kind %r as '
-                    'residue — the middleware emits something this sink does '
-                    'not know about (known: %s)', error_type,
-                    sorted(MARKUP_RESIDUE_ERROR_TYPES | {MARKUP_STORM_ERROR_TYPE}),
-                )
-            return file_residue(
-                escalation_cls, queue, worktree, subject, record, spec,
-            )
-        except Exception:
-            return report_lost(record, LossCause.SUBMIT_FAILED, exc_info=True)
-
-    def _subject() -> str:
-        return resolve_subject(subject_task_id, worktree, what='record')
-
-    async def sink(record: dict[str, Any]) -> str | None:
+    async def sink(record: dict[str, Any]) -> ResiduePreservation:
         try:
             result = await asyncio.to_thread(file_record, record)
-        except Exception:
-            # ``file_record`` already contains every filing failure; this is the
-            # floor under the thread hop itself, so the never-raises contract
-            # holds for the whole emitter and not merely for its body.
-            result = report_lost(record, LossCause.SINK_FAILED, exc_info=True)
-        if not isinstance(result, LossCause):
+        except Exception as exc:
+            # ``file_record`` already answers every delivery failure; this is
+            # the floor under the thread hop and the delivery itself, so the
+            # never-raises contract holds for the whole emitter and not merely
+            # for its body.
+            result = report_lost(record, RecordLost(LossCause.SINK_FAILED, exc), _subject())
+        if not isinstance(result, RecordLost):
             return result
         try:
-            await loss_sink(_loss_fact(record, result))
+            await loss_sink(_loss_fact(record, result.cause))
         except Exception:
             logger.warning(
                 'markup guard: the loss of the %r record (%s) could not be '
-                'handed to the loss sink', record.get('error_type'), result.value,
+                'handed to the loss sink', record.get('error_type'), result.cause.value,
                 exc_info=True,
             )
         return None
 
     return sink
+
+
+def make_escalation_sink(
+    *,
+    worktree: Path,
+    spec: MarkupSinkSpec,
+    subject_task_id: Callable[[], str],
+    loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
+    resolve_root: Callable[[Path], Path | None] = resolve_project_root,
+    open_channel: Callable[[Path], tuple[Any, Any] | None] = open_escalation_channel,
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
+    """Build the emitter that files a boundary guard's records straight into the queue.
+
+    :func:`make_record_sink` over :func:`queue_delivery`. Its body answers the
+    queued id, which the middleware folds into the caller-facing refusal so
+    the payload can be looked up, or ``None`` when nothing was filed (the
+    queue could not take it, or the record came from the eval lane).
+
+    THE PAYLOAD FLOOR IS THE QUEUE OR NOTHING, for every boundary on this
+    sink. A record the queue cannot take is answered with ``None``, which is
+    what makes the middleware tell the caller — the one party still holding
+    the payload — that nothing was preserved and to resend from its own copy.
+    A worktree-local copy was tried and retired (task 4584): it died with the
+    lane unread, while its filename bought the caller a false "preserved
+    verbatim".
+    """
+    return make_record_sink(
+        worktree=worktree,
+        subject_task_id=subject_task_id,
+        loss_sink=loss_sink,
+        deliver=queue_delivery(spec=spec, resolve_root=resolve_root, open_channel=open_channel),
+    )

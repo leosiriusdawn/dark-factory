@@ -1471,7 +1471,7 @@ def pydantic_spec(model: type[BaseModel]) -> type:
 def stamp_stock_routing_config(cfg, *, rules=None):
     """Stamp real (non-MagicMock) stock ``routing.*`` values onto a mock config.
 
-    Every out-of-band dispatch site (steward main + inner triage,
+    Every out-of-band dispatch site (steward main,
     deep_reviewer, module_tagger, unblock_auto) now resolves its route through
     ``orchestrator.routing.resolve_route`` (task η, plans/adaptive-model-
     routing-prd.md).  ``resolve_route`` does real membership/dict ops
@@ -1700,6 +1700,7 @@ def build_usage_gate(
     session_budget_usd: float | None = None,
     probe_interval_secs: int = 300,
     max_probe_interval_secs: int = 1800,
+    probe: Callable[[AccountState], Awaitable[bool]] | None = None,
 ) -> UsageGate:
     """Create a UsageGate with tokens pre-injected (no os.environ lookup).
 
@@ -1724,6 +1725,9 @@ def build_usage_gate(
         Forwarded to UsageCapConfig.
     max_probe_interval_secs:
         Forwarded to UsageCapConfig.
+    probe:
+        The account resume probe the gate fires; ``None`` keeps the default,
+        which finds every account open at once.
 
     Raises
     ------
@@ -1766,7 +1770,7 @@ def build_usage_gate(
     gate._last_account_name = None
     gate._background_tasks = set()
     gate._probe_config_dir = MagicMock()
-    gate._run_probe = AsyncMock(return_value=True)
+    gate._run_probe = probe if probe is not None else AsyncMock(return_value=True)
     gate._accounts = [
         AccountState(name=cfg.name, token=tok)
         for cfg, tok in zip(account_configs, tokens, strict=True)
@@ -1847,13 +1851,12 @@ THE THREE MEASUREMENTS (task 4389, on this branch):
    task 3551 hit does not reach these modules.
 2. NOTHING HAS EVER WRITTEN THROUGH THEM.  ``/tmp/non-existent-for-test``,
    ``/tmp/non-existent`` and ``/tmp/pr`` were all ABSENT from the machine's
-   ``/tmp`` despite a long history of suite runs.  Four ``config.project_root``
+   ``/tmp`` despite a long history of suite runs.  Three ``config.project_root``
    reads can ``mkdir(parents=True)``:
    ``workflow.py::TaskWorkflow._archive_then_cleanup_config_dir`` and
-   ``workflow.py::TaskWorkflow._invoke`` (transcript archive),
+   ``workflow.py::TaskWorkflow._invoke`` (transcript archive), and
    ``workflow.py::TaskWorkflow._run_scoped_verification_with_infra_retry``
-   (verify archive), and ``workflow.py::TaskWorkflow._maybe_file_chronic_flakes``
-   (chronic-flake ledger).  Their absence on disk is direct evidence those paths
+   (verify archive).  Their absence on disk is direct evidence those paths
    are never reached under these mocks.  There is no file leak to fix — and that
    claim is not left to age, it is TRIPWIRED by
    ``TestMockWorkflowProjectRootContract`` in test_steward_scaffolding_guards.py,

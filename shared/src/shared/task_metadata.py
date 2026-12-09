@@ -107,9 +107,9 @@ __all__ = [
 # model_overrides key: resolve_route's layer-1 metadata_override reader
 # keys strictly on `inputs.role_name`, which is always the full dispatch
 # identity from ROLES (e.g. 'reviewer_comprehensive'), never the collapsed
-# config key ('reviewer', 'triage', 'module_tagger' — present here only
+# config key ('reviewer', 'module_tagger' — present here only
 # because they are ModelsConfig fields). An override authored under one of
-# those three collapsed keys passes this shape guard but will silently
+# those two collapsed keys passes this shape guard but will silently
 # never match at resolve time. Authors pinning a model override MUST use
 # the full role_name (see orchestrator.agents.roles.ROLES), not the
 # collapsed config key.
@@ -122,7 +122,6 @@ KNOWN_ROLE_NAMES: frozenset[str] = frozenset(
         'reviewer_comprehensive',
         'merger',
         'steward',
-        'triage',
         'module_tagger',
         'deep_reviewer',
         'judge',
@@ -1783,6 +1782,12 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # fused-memory's amendment advisory (task 4034).
         'plan_text_fp',
         'plan_authored_at',
+        # The plan-time premise corrections written back to the task text (task
+        # 4560): written by orchestrator TaskWorkflow._write_back_premise_corrections
+        # through Scheduler.amend_task_text; read back by
+        # orchestrator/src/orchestrator/premise_correction.py::amendment_for as its
+        # idempotency record.
+        'premise_correction',
         # The sha-independent main-break signature a fix-main task owns (task 5471):
         # written by orchestrator/src/orchestrator/main_health_fix_owner.py, which
         # also reads it back through find_tasks_by_metadata as its dedupe key.

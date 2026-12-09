@@ -96,7 +96,7 @@ class TestKnownRoleNamesDriftGuard:
 
     def test_every_models_config_field_is_a_known_role_name(self):
         """KNOWN_ROLE_NAMES's docstring also claims it is a superset of
-        ModelsConfig's collapsed keys (e.g. 'reviewer', 'triage',
+        ModelsConfig's collapsed keys ('reviewer',
         'module_tagger') -- accepted-but-inert at resolve time (they never
         match `inputs.role_name`), but still meant to shape-validate without
         an unknown_key rejection. This tripwires that second mirrored

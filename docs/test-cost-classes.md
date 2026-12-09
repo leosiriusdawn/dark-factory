@@ -16,7 +16,7 @@ option 4).
 | Class | May | May not | Budget | Where it runs |
 |---|---|---|---|---|
 | `small` (no mark) | import its module; use `tmp_path`, fakes, an in-memory store | spawn a process, sleep ≥ 50 ms, open a socket, walk the tree, read git, read outside the worktree | 1 s | every verify: task, merge and the offline lane |
-| `medium` | use one shared parsed tree (a session fixture), localhost sockets, sqlite on tmp, one subprocess of a first-party script, git | spawn a toolchain, touch the deployed host | 10 s | every verify: task, merge and the offline lane |
+| `medium` | use one shared parsed tree (a session fixture), localhost sockets the test serves itself (or that nothing serves), sqlite on tmp, one subprocess of a first-party script, git | spawn a toolchain, touch the deployed host | 10 s | every verify: task, merge and the offline lane |
 | `large` | spawn any hermetic toolchain (`uv run`, pyright, npx/node, a nested pytest, bwrap); use real services on localhost | touch the deployed host | 120 s | its module's `cost-class-off-gate-<leg>` offline-lane entry, never a gate (see "Not built yet") |
 | `host` | touch the deployed machine: `/etc`, systemctl, `~/.config`, cron, a non-loopback address, another checkout on the machine (one an eval fixture names by absolute path, or a ref only the operator's clone carries; a verify host has neither, so the test would skip there and run on the reference, breaking skip parity in `docs/verify-host-preflight.md`) | nothing more | n/a | its module's `cost-class-off-gate-<leg>` offline-lane entry, never a gate |
 
@@ -60,10 +60,24 @@ test:
 
 | Call | Intercepted at | Class it requires |
 |---|---|---|
-| spawn | `subprocess.Popen._execute_child`, `os.system`, `os.posix_spawn[p]`, `os.fork` | `large` for a toolchain (`LARGE_EXECUTABLES`, `python -m pytest`/`pyright`, also inside a `<shell> [options] -c` script unless `-n`/`-o noexec` makes the shell only parse it); `host` for a host tool resolving outside the repo and temp root; `medium` otherwise |
-| connect | `socket.socket.connect`, `connect_ex` | `medium` for AF_UNIX and loopback; `host` for any other address |
-| sleep | `time.sleep`, `asyncio.sleep` | `medium` at 50 ms or more; nothing below |
+| spawn | `subprocess.Popen._execute_child`, `os.system`, `os.posix_spawn[p]`, `os.fork` | `large` for a toolchain (`LARGE_EXECUTABLES`, `python -m pytest`/`pyright`); `host` for a host tool resolving outside the repo and temp root; `medium` otherwise. The classifier looks through exec wrappers (`timeout`, `nice`, `ionice`, `setsid`, `stdbuf`, `env`, `exec`, `command`; `command -v` runs nothing) and into a `<shell> [options] -c` script, unless `-n`/`-o noexec` makes the shell only parse it. In a script it reads shell keywords, grouping and newline-separated commands, and follows nested `<shell> -c` scripts. PATH assignments (a prefix, a standalone one, `export`, `env PATH=…`) steer which program a name resolves to |
+| connect | `socket.socket.connect`, `connect_ex` | `medium` for AF_UNIX, and for a loopback port that nothing, or the test's own process tree, listens on: a port this process bound, otherwise a `/proc/net/tcp{,6}` listener whose socket inode the tree holds; `large` for a loopback port a stranger serves; `host` for any other address |
+| sleep | `time.sleep`, `asyncio.sleep` | `medium` at 50 ms or more; nothing below. An `asyncio.sleep` on a loop that declares a virtual clock (`shared/src/shared/testing_virtual_clock.py`) costs nothing |
 | walk | `os.walk`, `Path.walk`, `Path.rglob`, `Path.glob('**…')`, recursive `glob.glob`/`iglob` | nothing under the temp root or an interpreter prefix; `medium` in the repo; `host` anywhere else |
+
+Every row is an entry point of `df_pytest_interception.py`, the one
+interception layer that this raiser and the verify-result cache's per-test
+observer both listen to. Each entry point is wrapped once per process, the
+first time a listener asks for its kind, and never unwrapped: a test that calls
+`listen` installs the wrappers of its kinds for the rest of that worker's
+session, and a monkeypatch active at that moment is captured as the original.
+Arguments that do not bind to an entry point's signature are left for the
+original to refuse; any other parser failure propagates. A call made on a
+thread while the layer parses a call or runs any listener there (any plugin's
+bookkeeping) is delivered to no one. A call nested inside an entry point of the
+same kind is part of that call: `subprocess.run` is one spawn, not also the
+`os.posix_spawn` inside it. A new entry point is added once, as a row of that
+layer's table (`df_pytest_interception.py::_ENTRY_POINTS`).
 
 A program that cannot run, a path that names no executable file, costs a
 spawn: `medium`. A toolchain or host name that resolves, through the spawn's
@@ -90,15 +104,22 @@ Stated residuals, which the raiser does not see:
 - names bound before arming, such as `from time import sleep` or
   `from asyncio import sleep`;
 - multiprocessing's spawn and forkserver contexts;
+- in a `-c` script, backtick command substitution and heredoc bodies;
+- `env -S` strings, and tilde expansion inside a PATH assignment;
+- a loopback listener the host's `/proc/net` tables do not show (another
+  network namespace, NAT with no host listener), which reads as nothing
+  listening;
+- a server the test started but daemonised out of its process tree, which
+  reads as a stranger's;
 - traversals built on `os.scandir`, such as `shutil.copytree`, `shutil.rmtree`,
   `os.fwalk` and hand-written `iterdir` recursion;
-- `open()` and reads outside the worktree, which the verify-result cache's
-  per-test observer ζ1 (`df_verify_cache_plugin.py`, the `repo_state` mark)
-  owns. That observer installs its own per-item patches over the same entry
-  points rather than sharing this module's layer; merging the two is follow-up
-  work. Meanwhile this module resolves a spawned program's PATH through
-  `os.stat` and `os.access` bound at import, so the observer never charges
-  that lookup to the test.
+- `open()`, existence probes and directory listings, which the verify-result
+  cache's per-test observer ζ1 (`df_verify_cache_plugin.py`, the `repo_state`
+  mark) owns; it listens to the same layer. This module resolves a spawned
+  program's PATH through `os.stat` and `os.access` bound at import, and reads
+  `/proc` for a loopback listener through `io.open`, `os.listdir` and
+  `os.readlink` bound the same way, so a test's fake of any of them does not
+  steer those lookups.
 
 ## Fixtures
 
@@ -121,11 +142,13 @@ requesting `first_party_tree` reads as `medium`: "one shared parsed tree".
 ## Observing what a test is charged
 
 `add_item_observer(config, factory)`, called from `pytest_configure` after
-`arm_cost_class_enforcement`, feeds every costful call charged to a test to the
-observer `factory(item)` made for that test, with the phase or fixture the call
-came through, before enforcement sees it. The census is the first such
-observer, and so far the only one: the verify-result cache's observer ζ1 does
-not use this seam.
+`arm_cost_class_enforcement`, feeds the classified costful calls charged to
+one test on its own thread to the observer `factory(item)` made for that test,
+each with its `via` (the phase or fixture it came through), before enforcement
+sees it. The census uses it. The verify-result cache's observer ζ1 listens to
+`df_pytest_interception.py` directly instead: it keys raw paths, cwd, env and
+addresses, and attributes work a test hands to a thread or the event loop by
+walking frames. A new entry point belongs in that layer's table, not here.
 
 ## Keeping large and host off the gate
 

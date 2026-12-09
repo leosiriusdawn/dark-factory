@@ -1334,6 +1334,55 @@ async def test_stamper_non_git_root_copies_everything_and_logs(tmp_path, caplog)
     )
 
 
+@pytest.mark.asyncio
+async def test_stamper_copies_a_sidecar_premise_verbatim(tmp_path):
+    """A dated premise rides the sidecar->metadata copy (task 4700).
+
+    The absent check names a path the seed tree holds, so the polarity lint
+    accepts it; the premise-less sibling's entry carries no premise key at all.
+    """
+    premise = {'stated': f'{_POL_SEED_REL} still exists', 'as_of': '2026-08-24'}
+    sidecar = {
+        'prd': 'plans/dated-prd.md',
+        'schema_version': 1,
+        'tasks': [{
+            'label': 'alpha',
+            'task_id': None,
+            'title': 'Premise fixture alpha',
+            'capabilities': [
+                {
+                    'name': 'seed_retired',
+                    'binding': 'premise fixture seed_retired',
+                    'verdict': 'PASS',
+                    'delivered_check': {
+                        'kind': 'path', 'expect': 'absent', 'paths': [_POL_SEED_REL],
+                        'premise': premise,
+                    },
+                },
+                {
+                    'name': 'future_symbol',
+                    'binding': 'premise fixture future_symbol',
+                    'verdict': 'PASS',
+                    'delivered_check': {
+                        'kind': 'grep', 'pattern': _POL_FUTURE, 'expect': 'present',
+                        'paths': [_POL_SEED_REL],
+                    },
+                },
+            ],
+        }],
+    }
+    root = _polarity_git_repo(tmp_path / 'proj')
+    report, interceptor, _ = await _stamp_polarity(
+        root, yaml.safe_dump(sidecar, sort_keys=False),
+        prd_stem='dated', label='alpha', files=[_POL_SEED_REL],
+    )
+
+    assert report['errors'] == []
+    copied = {c['name']: c for c in _copied_checks(interceptor)}
+    assert copied['seed_retired']['premise'] == premise
+    assert 'premise' not in copied['future_symbol']
+
+
 # ---------------------------------------------------------------------------
 # Every PRD-bound batch task lands in exactly one report bucket, and a report
 # that needs action says so (task 5276). The stamper never blocks the flip,

@@ -9,7 +9,7 @@ module in a fresh interpreter and fails if doing so loads any other
 The map's keys are the ``metadata.stage`` values of the two per-cycle
 ``kind='cycle_summary'`` pools; its values are those pools' ``recon_pool``
 tags. Tagging semantics live in
-services/memory_service.py::_apply_cycle_summary_metadata_tagging, and the
+services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging, and the
 pool-cap trim in reconciliation/summary_pool.py::enforce_summary_pool_cap.
 
 Before task 2140 these values were duplicated three ways — once here (well,

@@ -38,6 +38,7 @@ from orchestrator.workflow import (
     WorkflowOutcome,
     build_workflow,
 )
+from orchestrator.workflow_types import TerminalReport
 
 from .architect_eval import (
     ArchitectEvalDeps,
@@ -447,6 +448,15 @@ WORKFLOW_CELL_TIMEOUT_MINUTES = 180
 ARCHITECT_CELL_TIMEOUT_MINUTES = 60
 """A plan-only architect cell runs no verify."""
 
+CAP_PATIENCE_SPENT_OUTCOME = 'cap_patience_spent'
+"""The cell waited out the cap-wait sanity bound on the account pool, so it says nothing of the candidate."""
+
+PROVIDER_LIMIT_OUTCOME = 'provider_limit'
+"""The candidate's provider refused on its own quota or billing, so the cell says nothing of the candidate."""
+
+PROVIDER_LIMIT_STATUSES = frozenset({402, 429})
+"""The HTTP statuses a provider refuses with on a quota (429) or billing (402) limit."""
+
 
 def cell_timeout_minutes(task: dict, timeout_override: float | None, default: float) -> float:
     """The cell's wall-clock ceiling: the caller's override, else the fixture's timeout_minutes, else *default*."""
@@ -777,7 +787,16 @@ async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: s
         return WorkflowOutcome.BLOCKED.value
     if deadline.expired():
         return _timed_out(cell, timeout_minutes)
+    return _report_outcome(report)
+
+
+def _report_outcome(report: TerminalReport) -> str:
+    """The cell outcome *report* states, read from its structured fields only."""
+    if report.cap_patience_spent:
+        return CAP_PATIENCE_SPENT_OUTCOME
     outcome = report.outcome
+    if outcome is not WorkflowOutcome.DONE and report.api_error_status in PROVIDER_LIMIT_STATUSES:
+        return PROVIDER_LIMIT_OUTCOME
     return outcome.value if isinstance(outcome, WorkflowOutcome) else str(outcome)
 
 

@@ -28,7 +28,7 @@ from _task_facts_rows import task_facts_rows
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import EntityMintConfig, FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.entity_mint_authz import (
     resolve_entity_mint_authorization,
     validate_mint_name,
@@ -535,12 +535,10 @@ class TestEnsureEntityNodeToolGate:
 class TestMintNameTaskVerification:
     """Guard 4: the referent must name a task the live registry actually has.
 
-    The THREE-VALUED distinction this needs is exactly what
-    ``_claim_task_statuses`` cannot express — its documented contract is "an
-    ABSENT key is the unresolvable signal", so "no such task" and "could not
-    consult" collapse to the same absence. Guard 4 must refuse on the former
-    ONLY: refusing on the latter would make the tool unusable on any deployment
-    without the registry.
+    The registry's answer is THREE-VALUED: found, no such task, or could not
+    consult. Guard 4 must refuse on "no such task" ONLY: refusing on "could not
+    consult" would make the tool unusable on any deployment without the
+    registry.
     """
 
     @staticmethod
@@ -774,7 +772,7 @@ class TestRefusalEnvelopeShape:
     Amendment (review finding: api-consistency). The tool returns refusals from
     two places — the tool-layer guards here in ``server/tools.py`` (authz, the
     canonical-name guard, the unknown-task guard) and the service-layer ones in
-    ``services/memory_service.py::MemoryService.ensure_entity_node``
+    ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
     (the ``EntityMintAmbiguousName`` value, and ``IdentityLockBusy``, raised and
     rendered by ``server/tool_errors.py::mcp_tool_errors``). The service half has
     always carried ``status='refused'``; the tool half did not, so

@@ -4,7 +4,7 @@ This module provides code-level annotation of Stage 1's ``items_flagged``
 output.  The LLM has no memory of prior cycles, so the same (task_id,
 flag_type) pair can be emitted cycle after cycle.  Dedup/suppression/
 acknowledge state is persisted in the ``recon_ledger`` SQLite-backed table
-(:mod:`fused_memory.reconciliation.recon_ledger`), reached through
+(:mod:`fused_memory.recon_state.recon_ledger`), reached through
 ``memory_service.recon_ledger`` (task 2227).  The ledger is authoritative
 and the only thing this module reads back.  ``dedup_flags``'s Mem0
 ``stage1_flag_marker`` mirror write has been retired (task 2406, option
@@ -97,12 +97,13 @@ for this task to choose between.  The outcome:
   ``know_live/3833,3839``) — one logical finding, keyed by whichever
   citations each cycle happened to emit.
 * **Option (c) — route this complaint class through
-  :func:`filter_already_tracked_systemic_patterns` — does NOT subsume the
+  ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns`` — does NOT subsume the
   need**, even though its stated blocker was removed when task 4711 widened
-  ``_NEVER_TRACKED_PHRASES`` to reach the "no fix task has been filed"
-  wording.  :func:`_is_systemic_pattern_candidate` is a CONJUNCTION and 4711
+  ``tracked_task_terms.py::_NEVER_TRACKED_PHRASES`` to reach the "no fix task has been filed"
+  wording.  ``flag_filters/systemic_pattern.py::_is_systemic_pattern_candidate`` is a CONJUNCTION and 4711
   widened only its second conjunct; the first still requires
-  ``category``/``flag_type == 'systemic_pattern'``, which the repro flag's
+  ``category == 'systemic_pattern'`` or a ``flag_type``
+  ``flag_filters/systemic_pattern.py::SYSTEMIC_PATTERN_FAMILY`` matches, which the repro flag's
   ``remediation_payload_live_workflow_signals_gap`` is not.  Widening that
   conjunct is rejected on the MERITS rather than on scope: that filter drops
   on text coverage alone, with no citation, no HIT requirement (it would drop
@@ -172,18 +173,24 @@ Suppression (task-1186, task-1966; ledger-backed as of task 2227)
 per-flag marker loop.  ``filter_suppressed`` reads
 ``memory_service.recon_ledger.list_suppressions(project_id)`` — one
 indexed ``(project_id, record_kind, state)`` ledger query, no Mem0 search
-— and drops flags matched by an active ``stage1_flag_suppression`` row. A
-row with ``flag_type == ''`` is a WILDCARD (blanket-suppresses every
-flag_type for its task_id); a row with a non-empty ``flag_type`` is
-SCOPED to that pair AND any flag_type FAMILY VARIANT of it (task 2503) —
-see ``canonical_flag_type_family``.  Family matching is word-order
-insensitive, an ACCEPTED RISK reviewed and documented at both
+— and drops flags matched by an active ``stage1_flag_suppression`` row.
+Both the row's and the flag's ``task_id`` are read with
+``flag_identity.parse_flag_subject``, so either may be composite
+(``'3105,4223'``), and a row matches a flag when it shares ANY component
+with it (task 9733).  A row with ``flag_type == ''`` is a WILDCARD
+(blanket-suppresses every flag_type for its components); a row with a
+non-empty ``flag_type`` is SCOPED to that flag_type AND any FAMILY VARIANT
+of it (task 2503) — see ``canonical_flag_type_family``.  Family matching is
+word-order insensitive, an ACCEPTED RISK reviewed and documented at both
 ``canonical_flag_type_family``'s and ``filter_suppressed``'s docstrings
-(the latter's row-scan logs a WARNING, at most once per (project_id,
+(``filter_suppressed`` logs a WARNING, at most once per (project_id,
 task_id, family) for the process lifetime, on an observed family collision
-as a partial audit mitigation).  When both a wildcard and a scoped row
-exist for the same task_id, the wildcard wins (union semantics — a blanket
-suppression cannot be narrowed by a more specific record).
+as a partial audit mitigation).  A drop that leaves a flag component
+covered by no matching row is PARTIAL: each matching row records it in its
+payload's ``partial_hits`` (newest ``MAX_PARTIAL_HITS``) and
+``partial_hit_count``, and ``filter_suppressed`` returns the count as
+``SuppressionFilterOutcome.partial_drops``, published by Stage 1 as
+``stage1_flag_suppression_partial_drops``.
 A SECOND, independent suppression path runs inside the per-flag loop: the
 cross-project fix-task gate (task 4381 / esc-3841-1), which drops a
 CARRIED-FORWARD finding once a live, non-cancelled fix task for it exists in
@@ -196,7 +203,7 @@ citation re-enters the SAME resolver, so both producers inherit one status
 policy, one done-suppression ceiling and one set of ``stats`` counters
 rather than forking a second.  Discovery is HIT-only, FOREIGN-only, scoped
 to flags whose text actually ASSERTS nothing has been filed
-(:func:`_asserts_never_tracked` — the complaint class the gate answers, not
+(``tracked_task_terms.py::asserts_never_tracked`` — the complaint class the gate answers, not
 every carried-forward flag), prefers an OPEN match over an already-``done``
 one, and is lazy (a cycle with no qualifying flag issues zero ``get_tasks``
 calls), and its citation is an in-memory gate input that never reaches the
@@ -209,8 +216,9 @@ flag_type.  Suppression rows never expire (``expires_at=None``) — they are
 operator-managed and persist until explicitly cleared.  Before upserting,
 ``write_suppression_record`` also runs a PRE-WRITE COVERAGE CHECK
 (task 2503): it skips both the ledger upsert(s) and the Mem0 mirror for any
-requested flag_type already covered by an existing wildcard row, or by an
-existing scoped row whose flag_type family matches — the fix for the
+requested flag_type that ``filter_suppressed``'s own rule already covers for
+EVERY component of the requested task_id, by wildcard rows or by scoped
+rows whose flag_type family matches — the fix for the
 Mem0-mirror-never-upserts companion-record sprawl (mem0 c3a1bdfd on task
 544) — and additionally dedups the requested flag_types AGAINST EACH OTHER
 by family within the same call, so one call cannot mint its own
@@ -311,9 +319,12 @@ Public API
 Flag identity (signatures, the content fingerprint, marker-key validation and
 flag_type families) lives in :mod:`fused_memory.reconciliation.flag_identity`.
 
-- ``filter_suppressed(memory_service, project_id, flags)`` — async, one
-  indexed ``recon_ledger`` query; drops suppressed flags (by exact match or
-  flag_type family match, task 2503) before signature dedup.
+- ``filter_suppressed(memory_service, project_id, flags, *, run_id)`` — async,
+  one indexed ``recon_ledger`` query; drops flags sharing any task_id
+  component with a wildcard or flag_type-family-matching row (task 2503,
+  task 9733) before signature dedup, records partial drops as
+  ``partial_hits`` on the matching rows, and returns a
+  ``SuppressionFilterOutcome(kept_flags, partial_drops)``.
 - ``dedup_flags(memory_service, project_id, run_id, flags)`` — async, calls
   ``filter_suppressed`` first, then UPSERTs a ``stage1_flag_marker`` ledger
   row per (task_id, flag_type) signature; best-effort (exceptions are
@@ -322,8 +333,9 @@ flag_type families) lives in :mod:`fused_memory.reconciliation.flag_identity`.
 - ``write_suppression_record(memory_service, *, project_id, task_id,
   flag_types=None, causation_id=None)`` — async, upserts
   ``stage1_flag_suppression`` ledger row(s) for *task_id*.  Runs a pre-write
-  coverage check first (task 2503): a requested flag_type already covered by
-  an existing wildcard/family-matching row is skipped for BOTH the ledger
+  coverage check first (task 2503): a requested flag_type whose every
+  task_id component is already covered by wildcard/family-matching rows
+  (the same rule ``filter_suppressed`` applies) is skipped for BOTH the ledger
   upsert and the Mem0 mirror; fails open (writes normally) on a ledger read
   failure or absent ledger.
 - ``acknowledge_flag_marker(memory_service, *, project_id, run_id, task_id,
@@ -340,23 +352,30 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 
 from shared.task_statuses import TaskStatus
 
 from fused_memory.models.memory import AddMemoryResponse
+from fused_memory.recon_state.recon_ledger import (
+    SUPPRESSION_STATE_ACTIVE,
+    ReconLedgerRecord,
+    nonnegative_int_from_payload,
+)
 from fused_memory.reconciliation.flag_identity import (
+    FamilyMatch,
+    FlagSubject,
     FlagTypeFamily,
     canonical_flag_type_family,
     compute_marker_signature,
     extract_flag_uuids,
     is_content_fingerprint_task_id,
     is_valid_marker_task_id,
-    normalize_description,
     parse_flag_subject,
 )
 from fused_memory.reconciliation.flag_record_contract import (
@@ -365,22 +384,30 @@ from fused_memory.reconciliation.flag_record_contract import (
     canonical_flag_types,
     normalize_flag_record_metadata,
 )
-from fused_memory.reconciliation.flag_shape import collect_str_values, contains_any_casefolded
+from fused_memory.reconciliation.flag_shape import collect_str_values
 from fused_memory.reconciliation.internal_writers import is_internal_writer
-from fused_memory.reconciliation.recon_ledger import (
-    ReconLedgerRecord,
-    nonnegative_int_from_payload,
-)
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_TOKEN_FAMILIES,
     STATE_ACTIVE,
 )
 from fused_memory.reconciliation.task_corroboration import (
+    MAX_CITED_TASK_STR_CHARS,
     LookupVerdict,
     TaskLookup,
     confirm_task_present,
     corroborate_task_lookups,
     safe_get_task,
+    safe_get_task_or_none,
+    titles_corroborate,
+)
+from fused_memory.reconciliation.tracked_task_terms import (
+    ABANDONED_TASK_STATUS_VALUES,
+    NON_CANCELLED_TASK_STATUSES,
+    TrackedTask,
+    asserts_never_tracked,
+    extract_tracked_task_terms,
+    match_extracted_tracked_tasks,
+    significant_terms,
 )
 from fused_memory.utils.async_utils import gather_collect
 
@@ -402,8 +429,7 @@ class _SuppressionMetadata(TypedDict):
     per-component query (``filters={'task_id': '544'}``) does NOT match it —
     only an exact-composite-string query does. Per-component matching for a
     composite record is provided solely by the ``recon_ledger`` read path
-    (``filter_suppressed``, via :func:`_decompose_suppression_task_id`), not
-    by the Mem0 mirror.
+    (``filter_suppressed``), not by the Mem0 mirror.
 
     Reader (``filter_suppressed``) tolerates and str-coerces both ``int``
     and ``str`` task_ids for backward compat with legacy hand-authored
@@ -436,105 +462,210 @@ class SuppressionPayload(TypedDict):
     metadata: _SuppressionMetadata
 
 
-def _decompose_suppression_task_id(tid: str) -> list[str]:
-    """Split a ``stage1_flag_suppression`` ledger row's ``task_id`` into its
-    component id string(s) (task 2454).
+@dataclass(frozen=True)
+class _ActiveSuppression:
+    """One active ``stage1_flag_suppression`` row, parsed once for matching.
 
-    A single-id row (e.g. ``'42'``) decomposes to a one-element list
-    (``['42']``). A composite comma-joined row (e.g. ``'2405,540,544'``, a
-    signature spanning multiple projects) decomposes to one entry per id,
-    each stripped of surrounding whitespace. Falsy/empty input (or input
-    that decomposes to only blank components, e.g. ``','``) returns ``[]``.
-
-    Only the SUPPRESSION row's task_id is ever decomposed by this helper --
-    a flag's own task_id is never split (see :func:`filter_suppressed`).
-    :func:`_flag_candidate_task_ids` (task 3476) is the separate
-    splitter that DOES decompose a flag's own composite task_id, for its own
-    task-resolution purposes; that claim above stays true of this helper.
-
-    Pure, sync, no I/O.
+    ``components`` is :func:`parse_flag_subject` of the row's ``task_id``;
+    ``family`` is :func:`canonical_flag_type_family` of its ``flag_type``, or
+    ``None`` for a wildcard (``flag_type == ''``) row.
     """
-    if not tid:
-        return []
-    return [p.strip() for p in tid.split(',') if p.strip()]
+
+    record: ReconLedgerRecord
+    components: frozenset[str]
+    family: str | None
 
 
-#: ``(project_id, task_id, family)`` keys for which :func:`filter_suppressed`
-#: has already logged a flag_type-family-collision WARNING (task 2503
-#: amendment, reviewer_comprehensive robustness_log_noise). Suppression rows
-#: never expire (``expires_at=None``), and ``filter_suppressed`` rebuilds its
-#: ``suppressed`` map from scratch on every call with no memory of prior
-#: calls -- so a pre-existing (e.g. legacy or composite-seeded) collision
-#: between two distinct raw flag_types would otherwise re-emit the identical
-#: WARNING on EVERY reconciliation cycle indefinitely. This module-level set
-#: makes the log "once per distinct collision key for the life of the
-#: process" rather than "once per call". Tests that assert on this WARNING
-#: must reset this between cases -- see the
+@dataclass(frozen=True)
+class _SuppressionMatch:
+    """The rows matching one flag subject, and the components none of them covers."""
+
+    rows: tuple[_ActiveSuppression, ...]
+    uncovered: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SuppressionFilterOutcome:
+    """What :func:`filter_suppressed` kept, and how many drops were partial.
+
+    ``partial_drops`` counts dropped flags with a task_id component that no
+    matching row covers.
+    """
+
+    kept_flags: list[dict[str, Any]]
+    partial_drops: int
+
+
+class SuppressionPartialHit(TypedDict):
+    """One partial drop, as recorded on a suppression row's payload.
+
+    ``subject`` is the flag's task_id as carried (:attr:`FlagSubject.raw`);
+    ``uncovered`` lists its components that no matching row covers.
+    """
+
+    run_id: str
+    subject: str
+    uncovered: list[str]
+
+
+#: Payload key of a suppression row's newest :class:`SuppressionPartialHit` entries.
+PARTIAL_HITS_PAYLOAD_KEY = 'partial_hits'
+#: Payload key of the total number of partial hits ever recorded on a row.
+PARTIAL_HIT_COUNT_PAYLOAD_KEY = 'partial_hit_count'
+#: How many :class:`SuppressionPartialHit` entries a row keeps, newest last.
+MAX_PARTIAL_HITS = 10
+
+
+#: ``(project_id, task_id component, family)`` keys for which
+#: :func:`filter_suppressed` has already logged a flag_type-family-collision
+#: WARNING (task 2503 amendment, reviewer_comprehensive
+#: robustness_log_noise). Suppression rows never expire (``expires_at=None``)
+#: and every call re-reads them, so a pre-existing collision between two
+#: distinct raw flag_types would otherwise re-emit the identical WARNING on
+#: EVERY reconciliation cycle. This set makes the log "once per distinct
+#: collision key for the life of the process". Tests that assert on this
+#: WARNING must reset it between cases -- see the
 #: ``_reset_flag_type_family_collision_warning_cache`` autouse fixture in
 #: test_flag_dedup.py.
 #:
 #: UNBOUNDED GROWTH (task 2503 amendment, reviewer_comprehensive
-#: robustness_resource): this set has no eviction and accumulates for the
-#: life of the process -- one entry per distinct ``(project_id, task_id,
-#: family)`` collision ever observed, never per reconciliation cycle or per
-#: flag filtered. Accepted as-is rather than capped (e.g. LRU/maxlen): actual
-#: cardinality is bounded by the number of distinct legacy/composite-seeded
-#: flag_type collisions across all suppression rows ever written, which is
-#: expected to be small (a collision is a data-quality signal, not the common
-#: case) -- and a size-based cap would let the WARNING re-fire for an evicted
-#: key on a later cycle, silently breaking the "once per process lifetime"
-#: contract this cache exists to provide, for exactly the long-lived-process
-#: case a cap would aim to help. Revisit with a bounded cache only if this
-#: assumption is ever observed to not hold in practice.
+#: robustness_resource): no eviction, one entry per distinct collision ever
+#: observed. Accepted rather than capped: a collision is a data-quality signal,
+#: not the common case, and a size-based cap would let the WARNING re-fire for
+#: an evicted key, breaking the "once per process lifetime" contract.
 _WARNED_FLAG_TYPE_FAMILY_COLLISIONS: set[tuple[str, str, str]] = set()
+
+
+def _parse_active_suppressions(rows: list[ReconLedgerRecord]) -> list[_ActiveSuppression]:
+    """Parse the listed rows, skipping any whose task_id has no components."""
+    return [
+        _ActiveSuppression(
+            record=row,
+            components=frozenset(components),
+            family=canonical_flag_type_family(row.flag_type) if row.flag_type else None,
+        )
+        for row in rows
+        if (components := parse_flag_subject(row.task_id).components)
+    ]
+
+
+def _warn_flag_type_family_collisions(
+    project_id: str, active: list[_ActiveSuppression]
+) -> None:
+    """Log each scoped family that groups DISTINCT raw flag_types for one component.
+
+    See :func:`filter_suppressed`'s ACCEPTED RISK paragraph.  A component
+    already covered by a wildcard row seen earlier is not examined further.
+    """
+    wildcard_components: set[str] = set()
+    raw_types_by_component: dict[str, dict[str, set[str]]] = {}
+    for row in active:
+        flag_type = row.record.flag_type
+        for component in sorted(row.components):
+            if component in wildcard_components:
+                continue
+            if row.family is None:
+                wildcard_components.add(component)
+                continue
+            families = raw_types_by_component.setdefault(component, {})
+            raw_variants = families.setdefault(row.family, set())
+            if raw_variants and flag_type not in raw_variants:
+                _log_family_collision_once(
+                    project_id, component, row.family, raw_variants | {flag_type}
+                )
+            raw_variants.add(flag_type)
+
+
+def _log_family_collision_once(
+    project_id: str, component: str, family: str, raw_flag_types: set[str]
+) -> None:
+    collision_key = (project_id, component, family)
+    if collision_key in _WARNED_FLAG_TYPE_FAMILY_COLLISIONS:
+        return
+    _WARNED_FLAG_TYPE_FAMILY_COLLISIONS.add(collision_key)
+    logger.warning(
+        'filter_suppressed: flag_type family collision for project'
+        ' %s task_id=%s: family=%r groups distinct raw flag_types'
+        ' %r -- verify these describe the same finding (task 2503'
+        ' accepted over-suppression risk; logged once per'
+        ' project/task_id/family for the process lifetime)',
+        project_id,
+        component,
+        family,
+        sorted(raw_flag_types),
+    )
+
+
+def _match_suppressions(
+    active: list[_ActiveSuppression], subject: FlagSubject, flag_type: object
+) -> _SuppressionMatch:
+    """The suppression rule, shared by the filter and the writer's coverage check.
+
+    A row matches when it covers any of *subject*'s components AND it is a
+    wildcard or its family is *flag_type*'s family.  A *flag_type* with an
+    empty family (``None``, ``''``, or separators only) matches only wildcard
+    rows.
+    """
+    flag_family = '' if flag_type is None else canonical_flag_type_family(str(flag_type))
+    rows = tuple(
+        row
+        for row in active
+        if subject.covered_by(row.components)
+        and (row.family is None or (flag_family and row.family == flag_family))
+    )
+    covered = {component for row in rows for component in subject.covered_by(row.components)}
+    return _SuppressionMatch(
+        rows=rows, uncovered=tuple(c for c in subject.components if c not in covered)
+    )
 
 
 async def filter_suppressed(
     memory_service: Any,
     project_id: str,
     flags: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
+    *,
+    run_id: str,
+) -> SuppressionFilterOutcome:
     """Drop flags matched by an active ``stage1_flag_suppression`` ledger record.
 
     Reads ``memory_service.recon_ledger.list_suppressions(project_id)`` -- an
     indexed ``(project_id, record_kind, state)`` query on the
-    ``recon_ledger`` table (no Mem0 search) -- then builds a
-    ``task_id -> (wildcard | flag_types)`` map from the returned rows'
-    ``task_id``/``flag_type`` columns:
+    ``recon_ledger`` table (no Mem0 search).  Both a row's ``task_id`` and a
+    flag's ``task_id`` are read with :func:`parse_flag_subject`, so either
+    may be a composite comma-joined id (``'2405,540,544'``).
 
-    - A row's ``task_id`` is DECOMPOSED into its component id(s) via
-      :func:`_decompose_suppression_task_id` before indexing (task 2454): a
-      single-id row (e.g. ``'42'``) decomposes to one component, while a
-      composite comma-joined row (e.g. ``'2405,540,544'``, mixing ids across
-      projects) decomposes to one entry per id -- so a single-component flag
-      lookup (e.g. ``task_id=544``) matches even though the ledger row is a
-      composite. Read-time decomposition (rather than write-time fan-out)
-      also matches any pre-existing/opaque composite row. Only the
-      SUPPRESSION row's task_id is decomposed -- the flag-side task_id
-      (below) is never split.
-    - A row with ``flag_type == ''`` is a WILDCARD -- it blanket-suppresses
-      every flag_type for each of its component task_id(s).
-    - A row with a non-empty ``flag_type`` is SCOPED -- it suppresses that
-      (component task_id, flag_type) pair AND any FAMILY VARIANT of
-      ``flag_type`` (task 2503): the scoped allowlist stores
-      :func:`canonical_flag_type_family` of each row's ``flag_type`` rather
-      than the raw string, so a case/separator/whitespace/word-order
-      variant (e.g. ``'deliverable_missing'`` for a seeded
-      ``'missing_deliverable'`` row) is also recognized as suppressed.
-      Family matching is a strict superset of exact-string matching -- an
-      exact match still matches, since :func:`canonical_flag_type_family`
-      is a pure function of its input.
-    - When both a scoped and a wildcard row (or component) exist for the
-      same task_id (in either row order), the wildcard wins -- union
-      semantics, since a blanket suppression cannot be narrowed by a more
-      specific record.
+    - A row with ``flag_type == ''`` is a WILDCARD: it suppresses every
+      flag_type for each of its components.
+    - A row with a non-empty ``flag_type`` is SCOPED: it suppresses that
+      flag_type and any FAMILY VARIANT of it (task 2503), compared through
+      :func:`canonical_flag_type_family`, so ``'deliverable_missing'``
+      matches a ``'missing_deliverable'`` row.  A flag with no
+      ``flag_type`` matches only wildcard rows.
 
-    A flag is dropped iff its ``task_id`` has a wildcard entry, or has a
-    scoped entry whose family set contains the flag's (str-coerced,
-    family-canonicalized) ``flag_type``. A flag with no ``flag_type``
-    (``None``/absent) can never match a scoped entry -- it is kept unless
-    the task_id entry is a wildcard. The remaining flags are returned
-    unchanged so they can proceed through the signature-dedup loop.
+    A flag is DROPPED when any row matches it: the row shares at least one
+    component with the flag's task_id and is a wildcard or of the flag's
+    family.  So a row ``'3105'`` drops flags ``'3105'``, ``'3105,4223'`` and
+    ``'4223,3105'``.  A flag whose task_id has no components (``None``,
+    ``''``, ``','``, a bool or a float) is always kept, as is a row with
+    none.  The kept flags are returned unchanged in
+    :attr:`SuppressionFilterOutcome.kept_flags`, so they can proceed through
+    the signature-dedup loop.
+
+    PARTIAL DROPS.  A drop is PARTIAL when some component of the flag's
+    task_id is covered by no matching row (a row ``'3105'`` dropping
+    ``'3105,4223'`` leaves ``'4223'`` uncovered).  Each matching row of a
+    partial drop records it on its payload: :data:`PARTIAL_HITS_PAYLOAD_KEY`
+    holds the newest :data:`MAX_PARTIAL_HITS` :class:`SuppressionPartialHit`
+    entries (``run_id`` is *run_id*), and :data:`PARTIAL_HIT_COUNT_PAYLOAD_KEY`
+    counts every hit ever recorded.  Every drop is decided first; then each
+    row gets ONE read-modify-write per call, of the payload this call listed,
+    through ``upsert_if_state`` gated on ``SUPPRESSION_STATE_ACTIVE`` so a row lifted
+    meanwhile is never revived.  A hit lost to a concurrent write of the same
+    row is accepted.  The record is best-effort: a payload that is not a JSON
+    object is left untouched, a malformed history restarts from this call's
+    hits, and a failed write is logged at WARNING.  The drop stands in every
+    case.  :attr:`SuppressionFilterOutcome.partial_drops` counts the
+    partially dropped flags.
 
     ACCEPTED RISK -- word-order collisions (task 2503 review;
     reviewer_comprehensive over-suppression-risk): :func:`canonical_flag_type_family`
@@ -548,34 +679,26 @@ async def filter_suppressed(
     (see the task 2503 design_decisions entry and
     :func:`canonical_flag_type_family`'s docstring): under-suppression (missing
     a genuine reworded/reordered-variant match) was judged the worse failure
-    mode. As a partial mitigation, the row-scan below logs a WARNING whenever
+    mode. As a partial mitigation, the row parse logs a WARNING whenever
     it observes two DISTINCT raw ``flag_type`` values for the same task_id
     collapsing into the same family, so an operator can audit the ledger for a
     suspected collision -- this can only detect a collision AMONG SUPPRESSION
-    ROWS themselves, not between a row and a flag being filtered, since only
-    the ledger side is available for comparison in this function. Since
+    ROWS themselves, not between a row and a flag being filtered. Since
     suppression rows never expire, this WARNING is throttled to at most once
     per ``(project_id, task_id, family)`` for the life of the process (task
     2503 amendment, reviewer_comprehensive robustness_log_noise) -- see
-    :data:`_WARNED_FLAG_TYPE_FAMILY_COLLISIONS` -- so a persistent benign
-    collision in a pre-existing (legacy or composite-seeded) row cannot flood
-    the log with an identical WARNING on every reconciliation cycle.
-
-    Rows with ``task_id == ''`` (or which decompose to no components) are
-    skipped when building the map (a degenerate/malformed suppression with
-    no task target) -- this mirrors the old producer-side guard that
-    rejected a missing/empty ``task_id``.
+    :data:`_WARNED_FLAG_TYPE_FAMILY_COLLISIONS`.
 
     Conservative pass-through (zero I/O beyond the attribute check itself):
     when *flags* is empty, or ``memory_service.recon_ledger`` is unset/
-    ``None`` (ledger disabled or not yet wired), *flags* is returned
-    unchanged -- the same "no suppression in effect" contract the old
-    Mem0-search-exception path provided. The same pass-through applies, with
-    a WARNING logged, when ``list_suppressions`` itself raises -- a ledger
-    read failure must never abort the caller's whole ``dedup_flags`` batch.
+    ``None`` (ledger disabled or not yet wired), every flag is kept -- the
+    same "no suppression in effect" contract the old Mem0-search-exception
+    path provided. The same pass-through applies, with a WARNING logged, when
+    ``list_suppressions`` itself raises -- a ledger read failure must never
+    abort the caller's whole ``dedup_flags`` batch.
     """
     if not flags:
-        return []
+        return SuppressionFilterOutcome(kept_flags=[], partial_drops=0)
 
     ledger = getattr(memory_service, 'recon_ledger', None)
     if ledger is None:
@@ -585,7 +708,7 @@ async def filter_suppressed(
             project_id,
             len(flags),
         )
-        return flags
+        return SuppressionFilterOutcome(kept_flags=list(flags), partial_drops=0)
 
     try:
         rows = await ledger.list_suppressions(project_id)
@@ -599,93 +722,88 @@ async def filter_suppressed(
             len(flags),
             exc_info=True,
         )
-        return flags
+        return SuppressionFilterOutcome(kept_flags=list(flags), partial_drops=0)
 
-    # task_id (str) -> None (wildcard/blanket) | dict[family -> set(raw
-    # flag_type strings observed for that family)].  See docstring for
-    # wildcard-wins union semantics.  Each row's task_id is decomposed into
-    # its component id(s) (task 2454) so a composite comma-joined row indexes
-    # every component.  The inner dict (rather than a flat set[str] of
-    # families) retains the raw strings purely so a FAMILY COLLISION -- two
-    # distinct raw flag_types landing in the same family bucket -- can be
-    # logged as a monitoring/audit signal (see "ACCEPTED RISK" above);
-    # membership testing for suppression matching (`family in allowlist`,
-    # below in `_keep`) is unaffected by this extra bookkeeping since `in` on
-    # a dict tests its keys.
-    suppressed: dict[str, dict[str, set[str]] | None] = {}
-    for row in rows:
-        if not row.task_id:
-            continue  # degenerate row with no task target; can never match a kept flag
+    active = _parse_active_suppressions(rows)
+    _warn_flag_type_family_collisions(project_id, active)
+    kept: list[dict[str, Any]] = []
+    hits_by_row: dict[_ActiveSuppression, list[SuppressionPartialHit]] = {}
+    partial_drops = 0
+    for flag in flags:
+        subject = parse_flag_subject(flag.get('task_id'))
+        match = _match_suppressions(active, subject, flag.get('flag_type'))
+        if not match.rows:
+            kept.append(flag)
+            continue
+        if not match.uncovered:
+            continue
+        partial_drops += 1
+        hit: SuppressionPartialHit = {
+            'run_id': run_id,
+            'subject': subject.raw or '',
+            'uncovered': list(match.uncovered),
+        }
+        for row in match.rows:
+            hits_by_row.setdefault(row, []).append(hit)
 
-        for tid_str in _decompose_suppression_task_id(row.task_id):
-            if tid_str in suppressed and suppressed[tid_str] is None:
-                continue  # already wildcard for this task_id; cannot be narrowed further
+    for row, hits in hits_by_row.items():
+        await _record_partial_hits(ledger, project_id, row.record, hits)
+    return SuppressionFilterOutcome(kept_flags=kept, partial_drops=partial_drops)
 
-            if not row.flag_type:
-                # Wildcard/blanket row -> overrides any scoped entry accumulated
-                # so far for this task_id (union semantics: wildcard wins).
-                suppressed[tid_str] = None
-                continue
 
-            scoped = suppressed.get(tid_str)
-            if not isinstance(scoped, dict):
-                scoped = {}
-                suppressed[tid_str] = scoped
-            # Store the flag_type FAMILY key (task 2503), not the raw string, so a
-            # case/separator/word-order variant is recognized as the same finding.
-            family = canonical_flag_type_family(row.flag_type)
-            raw_variants = scoped.setdefault(family, set())
-            if raw_variants and row.flag_type not in raw_variants:
-                # Monitoring/audit signal (task 2503 amendment,
-                # reviewer_comprehensive over-suppression-risk): two DISTINCT
-                # raw flag_type strings for the same task_id collapsed into the
-                # same family. This may be a benign reworded/reordered variant
-                # of the SAME finding (the intended case) or a genuine
-                # token-multiset collision between two DIFFERENT findings (the
-                # accepted-risk failure mode) -- this function cannot tell
-                # which, so it surfaces both raw values for operator review.
-                # Logged at most ONCE per (project_id, task_id, family) for the
-                # life of the process (task 2503 amendment,
-                # reviewer_comprehensive robustness_log_noise): suppression
-                # rows never expire, so an unfixed benign collision would
-                # otherwise flood the log with an identical WARNING on every
-                # reconciliation cycle.
-                collision_key = (project_id, tid_str, family)
-                if collision_key not in _WARNED_FLAG_TYPE_FAMILY_COLLISIONS:
-                    _WARNED_FLAG_TYPE_FAMILY_COLLISIONS.add(collision_key)
-                    logger.warning(
-                        'filter_suppressed: flag_type family collision for project'
-                        ' %s task_id=%s: family=%r groups distinct raw flag_types'
-                        ' %r -- verify these describe the same finding (task 2503'
-                        ' accepted over-suppression risk; logged once per'
-                        ' project/task_id/family for the process lifetime)',
-                        project_id,
-                        tid_str,
-                        family,
-                        sorted(raw_variants | {row.flag_type}),
-                    )
-            raw_variants.add(row.flag_type)
-
-    def _keep(f: dict[str, Any]) -> bool:
-        flag_tid = f.get('task_id')
-        if flag_tid is None or flag_tid == '':
-            return True  # symmetric with producer-side suppression-record guard above
-        tid_str = str(flag_tid)
-        if tid_str not in suppressed:
-            return True
-        allowlist = suppressed[tid_str]
-        if allowlist is None:
-            return False  # wildcard/blanket suppression
-        flag_type = f.get('flag_type')
-        if flag_type is None:
-            return True  # cannot match a scoped allowlist without a flag_type
-        # ACCEPTED RISK (see docstring): this is a TOKEN-MULTISET (word-order
-        # insensitive) match, so a flag_type that merely shares tokens with an
-        # unrelated suppressed finding for this task_id (e.g. 'missing_user'
-        # vs 'user_missing') is treated as covered here.
-        return canonical_flag_type_family(str(flag_type)) not in allowlist
-
-    return [f for f in flags if _keep(f)]
+async def _record_partial_hits(
+    ledger: Any, project_id: str, record: ReconLedgerRecord, hits: list[SuppressionPartialHit]
+) -> None:
+    """Append *hits* to *record*'s payload while the row is still active; never raises."""
+    try:
+        payload = json.loads(record.payload_json)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        logger.warning(
+            'filter_suppressed: suppression row project=%s task_id=%s flag_type=%r has a'
+            ' payload that is not a JSON object; %d partial hit(s) not recorded',
+            project_id,
+            record.task_id,
+            record.flag_type,
+            len(hits),
+        )
+        return
+    history = payload.get(PARTIAL_HITS_PAYLOAD_KEY)
+    updated = {
+        **payload,
+        PARTIAL_HITS_PAYLOAD_KEY: [*(history if isinstance(history, list) else []), *hits][
+            -MAX_PARTIAL_HITS:
+        ],
+        PARTIAL_HIT_COUNT_PAYLOAD_KEY: (
+            nonnegative_int_from_payload(payload, PARTIAL_HIT_COUNT_PAYLOAD_KEY) + len(hits)
+        ),
+    }
+    try:
+        written = await ledger.upsert_if_state(
+            replace(record, payload_json=json.dumps(updated)),
+            existing_state=SUPPRESSION_STATE_ACTIVE,
+        )
+    except Exception:
+        logger.warning(
+            'filter_suppressed: recording %d partial hit(s) on suppression row project=%s'
+            ' task_id=%s flag_type=%r failed; the flags stay dropped',
+            len(hits),
+            project_id,
+            record.task_id,
+            record.flag_type,
+            exc_info=True,
+        )
+        return
+    if not written:
+        logger.info(
+            'filter_suppressed: suppression row project=%s task_id=%s flag_type=%r was'
+            ' lifted before its %d partial hit(s) were recorded; not reviving it',
+            project_id,
+            record.task_id,
+            record.flag_type,
+            len(hits),
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -695,37 +813,36 @@ async def filter_suppressed(
 # (stamps-omitted) match path: an LLM-emitted recon flag that omits the
 # structured entity_uuid/grounds stamps is matched to an active standing
 # decision by (a) recovering every UUID it cites anywhere in its free text and
-# (b) gating on whether its flag_type belongs to the decision's grounds→token
-# family. See filter_entity_standing_decisions (step-4/6) for the composition.
+# (b) gating on whether the decision's grounds family in
+# ENTITY_STANDING_GROUNDS_FAMILIES matches its flag_type. See
+# filter_entity_standing_decisions (step-4/6) for the composition.
 # --------------------------------------------------------------------------- #
 
-def _flag_type_in_grounds_family(flag_type: Any, grounds: Any) -> bool:
-    """Return True iff *flag_type* belongs to *grounds*' bound token family.
+#: Drift signal shared by every grounds family: a flag_type that complains of
+#: an entity's edge count or topic mix but holds no stem is probably meant for
+#: the family.  Each token is a multi-word phrase because a drift token is a
+#: substring test too: a bare ``'edge'`` sits inside ``knowledge`` and a bare
+#: ``'entity'`` or ``'topic'`` in every entity- or topic-class finding, so the
+#: line fired every cycle on vocabulary unrelated to size.
+_ENTITY_GROUNDS_DRIFT_TOKENS = frozenset({
+    'edge_count', 'many_edges', 'multi_topic', 'mixed_topic', 'too_big',
+})
 
-    Guards a non-``str``/empty *flag_type* → ``False``. Looks up the token
-    family bound to *grounds* in
-    :data:`~fused_memory.reconciliation.standing_decision_constants.GROUNDS_TOKEN_FAMILIES`;
-    an unknown/empty grounds (no bound family) → ``False``. Otherwise returns
-    True when any family stem is a casefolded SUBSTRING of the whole
-    *flag_type*.
-
-    Substring, NOT ``_``-split token equality (unlike
-    :func:`canonical_flag_type_family`, whose splitter this deliberately does
-    not reuse): the family is a list of stems precisely so ``'conflat'`` can
-    match ``topic_conflation`` and ``'size'`` can match ``oversized_entity``,
-    neither of which is a whole ``_``-delimited token. Splitting first would
-    silently narrow the gate to the stems that happen to be complete words.
-
-    The safety of a substring test therefore rests entirely on the family
-    holding stems that appear in NO unrelated flag_type — the property
-    ``GROUNDS_TOKEN_FAMILIES``' own comment makes a precondition of adding one.
-    A stem that is a common word (``count``, ``scope``) matches unrelated
-    findings and, for an entity under an active decision, DROPS them. Pure,
-    sync, no I/O.
-    """
-    if not isinstance(flag_type, str) or not flag_type:
-        return False
-    return contains_any_casefolded(flag_type, GROUNDS_TOKEN_FAMILIES.get(grounds) or ())
+#: One STEMS family per grounds, derived from GROUNDS_TOKEN_FAMILIES, the stems'
+#: one home.  Stems rather than canonical tokens, so ``'conflat'`` matches
+#: ``topic_conflation`` and ``'size'`` matches ``oversized_entity``, neither a
+#: whole ``_``-delimited token.  A substring gate is safe only while no stem
+#: appears in an unrelated flag_type, the precondition GROUNDS_TOKEN_FAMILIES'
+#: comment sets for adding one: under an active decision a match is DROPPED.
+ENTITY_STANDING_GROUNDS_FAMILIES: Mapping[str, FlagTypeFamily] = MappingProxyType({
+    grounds: FlagTypeFamily(
+        name=grounds,
+        spellings=frozenset(stems),
+        drift_tokens=_ENTITY_GROUNDS_DRIFT_TOKENS,
+        match=FamilyMatch.STEMS,
+    )
+    for grounds, stems in GROUNDS_TOKEN_FAMILIES.items()
+})
 
 
 @dataclass(frozen=True)
@@ -788,8 +905,8 @@ def _match_entity_standing_decision(
     -only).
 
     FALLBACK (stamps omitted): the flag's free text cites exactly ONE distinct
-    UUID, that UUID names an active row, AND the flag's ``flag_type`` belongs to
-    that row's grounds token family. The exactly-one-UUID gate is the escape
+    UUID, that UUID names an active row, AND that row's grounds family in
+    :data:`ENTITY_STANDING_GROUNDS_FAMILIES` matches the flag's ``flag_type``. The exactly-one-UUID gate is the escape
     hatch protecting this low-signal free-text guess — a second cited UUID
     (≈ an edge/new-fact citation) means "never suppress via fallback". Together
     with the active-row requirement and the token-family gate, this preserves
@@ -807,8 +924,10 @@ def _match_entity_standing_decision(
     if len(uuids) == 1:
         sole = next(iter(uuids))
         row = active_by_uuid.get(sole)
-        if row is not None and _flag_type_in_grounds_family(
-            flag.get('flag_type'), row.flag_type
+        if (
+            row is not None
+            and (family := ENTITY_STANDING_GROUNDS_FAMILIES.get(row.flag_type)) is not None
+            and family.matches(flag.get('flag_type'))
         ):
             return sole
     return None
@@ -921,6 +1040,11 @@ async def filter_entity_standing_decisions(
     ``expires_at``, so the two are string-comparable; tests inject a fixed
     value.
 
+    With at least one decision indexed, logs
+    ``reconciliation.entity_standing_decision_filter_possible_drift`` once for
+    each grounds those decisions bind, naming every flag_type that carries the
+    family's drift tokens but no stem.
+
     Returns an :class:`EntityStandingSuppressionResult`; the caller assigns
     ``kept_flags`` back to ``items_flagged`` and reads ``suppressed_by_decision``
     for the stat / storm escalation. Suppression is NOT resolution — the caller
@@ -975,6 +1099,11 @@ async def filter_entity_standing_decisions(
             grounds_by_decision={},
             suppression_evaluated=True,
         )
+    for grounds in sorted({row.flag_type for row in active_by_uuid.values()}):
+        if (family := ENTITY_STANDING_GROUNDS_FAMILIES.get(grounds)) is not None:
+            family.log_drift(
+                flags, log_event='reconciliation.entity_standing_decision_filter_possible_drift',
+            )
 
     kept: list[dict[str, Any]] = []
     suppressed_by_decision: dict[str, int] = {}
@@ -1096,33 +1225,6 @@ def _extract_deduped_against_uuids(flag: dict[str, Any]) -> list[str]:
 #: reads.
 _CITED_TASK_PAYLOAD_KEYS: tuple[str, ...] = ('project_id', 'task_id', 'title')
 
-#: Hard ceiling on the length of any STRING value in a sanitized
-#: ``cited_tasks`` entry (task 4381 amendment).  No longer bounds a persisted
-#: row (task 4712 retired that write); it now bounds only the in-memory
-#: value :func:`_resolve_live_cross_project_fix_task` compares on every
-#: cycle.  An LLM emitting a pathologically long ``title`` (a pasted stack
-#: trace, a whole task description) would otherwise hand
-#: :func:`_cited_task_corroborated` an unbounded string to normalise and
-#: compare.  200 characters comfortably exceeds every real task title in
-#: this factory (the longest are ~130), so truncation only ever fires on
-#: junk.
-#:
-#: **Truncation parity (task 4864).**  Truncation used to be a silent
-#: matching hazard: the citation was cut to this bound while the live record's
-#: ``title`` was compared at full length, so the gate's own sanitizer could
-#: mutate a perfectly good citation into one that could never corroborate the
-#: task it was copied from.  :func:`_titles_corroborate` now truncates BOTH
-#: sides to this bound before normalising, which makes the sanitizer's
-#: mutation provably lossless for MATCHING at any value of this constant —
-#: the invariant holds however the cap is later tuned, rather than depending
-#: on it exceeding every real title.  The documented consequence is that two
-#: titles differing ONLY past character 200 compare equal; that is the cap's
-#: intended semantics (it is a bound on how much title the gate reads at
-#: all), not a prefix match — a SHORT cited title is still compared in full
-#: against the truncated live title, so a long live title that merely begins
-#: with a short citation does NOT corroborate.
-_MAX_CITED_TASK_STR_CHARS: int = 200
-
 
 def _sanitize_cited_tasks(flag: dict[str, Any]) -> list[dict[str, Any]] | None:
     """Project *flag*'s ``cited_tasks`` down to a gate-safe list, or ``None``.
@@ -1132,16 +1234,16 @@ def _sanitize_cited_tasks(flag: dict[str, Any]) -> list[dict[str, Any]] | None:
     (``str``/``int``/``float``/``bool``) or ``None``.  Entries that are not
     dicts are skipped entirely, and an entry that projects down to nothing is
     dropped rather than kept as an empty dict.  Every ``str`` value is
-    additionally truncated to :data:`_MAX_CITED_TASK_STR_CHARS` characters
+    additionally truncated to :data:`MAX_CITED_TASK_STR_CHARS` characters
     (task 4381 amendment) — see that constant for why.
 
     Sanitizing is NOT decorative.  The result is handed to
     :func:`_resolve_live_cross_project_fix_task` (via ``dedup_flags``), which
     compares each entry's ``title`` against a live task record
-    (:func:`_titles_corroborate`); an unsanitized LLM-authored value (a
+    (:func:`titles_corroborate`); an unsanitized LLM-authored value (a
     nested object, a datetime, a mock) could make that comparison raise
     instead of failing open.  The truncation this applies is NOT lossy for
-    that comparison: :func:`_titles_corroborate` truncates the live title to
+    that comparison: :func:`titles_corroborate` truncates the live title to
     the same bound first (task 4864), so a citation this function shortened
     still corroborates the record it was copied from.  This is now the sanitizer's ONLY job — task
     4712 retired the marker-payload write it used to also protect (the
@@ -1171,13 +1273,13 @@ def _sanitize_cited_tasks(flag: dict[str, Any]) -> list[dict[str, Any]] | None:
             if key not in entry:
                 continue
             value = entry[key]
-            if isinstance(value, str) and len(value) > _MAX_CITED_TASK_STR_CHARS:
+            if isinstance(value, str) and len(value) > MAX_CITED_TASK_STR_CHARS:
                 logger.debug(
                     'flag_dedup: cited_tasks %r truncated from %d to %d chars'
                     ' for the cross-project fix-task gate',
-                    key, len(value), _MAX_CITED_TASK_STR_CHARS,
+                    key, len(value), MAX_CITED_TASK_STR_CHARS,
                 )
-                value = value[:_MAX_CITED_TASK_STR_CHARS]
+                value = value[:MAX_CITED_TASK_STR_CHARS]
             if value is None or isinstance(value, (str, int, float, bool)):
                 projected[key] = value
         if projected:
@@ -1415,8 +1517,10 @@ async def dedup_flags(
             When supplied, ``'cross_project_fix_task_suppressed'``,
             ``'cross_project_fix_task_suppressed_weakly_corroborated'`` (the
             subset of those suppressions whose citation title did NOT
-            corroborate — task 4864 amendment) and
-            ``'cross_project_fix_task_suppression_exhausted'`` are incremented
+            corroborate — task 4864 amendment),
+            ``'cross_project_fix_task_suppression_exhausted'`` and
+            ``'suppression_partial_drops'`` (the suppression gate's
+            :attr:`SuppressionFilterOutcome.partial_drops`) are incremented
             (creating the keys as needed) so the caller can publish them as
             ``report.stats`` entries.  Without it, a cross-project drop is
             indistinguishable from a ``filter_suppressed`` drop in a cycle
@@ -1430,7 +1534,12 @@ async def dedup_flags(
     # Drop flags for tasks with active stage1_flag_suppression records BEFORE
     # the signature-dedup loop so suppressed flags never reach the per-flag
     # marker path.
-    flags = await filter_suppressed(memory_service, project_id, flags)
+    suppression = await filter_suppressed(memory_service, project_id, flags, run_id=run_id)
+    flags = suppression.kept_flags
+    if stats is not None and suppression.partial_drops:
+        stats['suppression_partial_drops'] = (
+            stats.get('suppression_partial_drops', 0) + suppression.partial_drops
+        )
 
     result: list[dict[str, Any]] = []
     # ONE cross-project get_task memo for the whole batch (task 4381
@@ -1447,7 +1556,7 @@ async def dedup_flags(
     # flag while pinning tens of MB live for the whole call.  Populated LAZILY
     # — a cycle with no qualifying flag never touches it, so it stays empty and
     # no get_tasks call is issued at all.
-    discovery_tracked_terms: dict[str, list[_TrackedTask] | None] = {}
+    discovery_tracked_terms: dict[str, list[TrackedTask] | None] = {}
     for flag in flags:
         sig = compute_marker_signature(flag, project_id=project_id)
         if sig is None:
@@ -1793,43 +1902,36 @@ def _canonicalize_suppression_task_id(task_id: int | str) -> str:
     """Validate and canonicalize *task_id* to the ``str`` form used by
     ``stage1_flag_suppression`` records.
 
-    Accepts a single numeric id (``int`` or numeric ``str``) OR a
-    comma-joined composite of numeric ids (e.g. ``'2405,540,544'``, mixing
-    ids across projects) — a composite's components are stripped of
-    surrounding whitespace before joining (``'2405, 540'`` canonicalizes to
-    ``'2405,540'``). Raises a descriptive, chained ``ValueError`` (mentioning
-    ``build_suppression_payload`` and the offending value, with
-    ``__cause__`` set to the original ``ValueError``/``TypeError``) for
-    anything else — the same contract :func:`build_suppression_payload` has
-    always exposed publicly; the error message keeps mentioning
-    ``build_suppression_payload`` rather than this helper's own name since
-    that is the documented public entry point callers see.
+    *task_id* is read with :func:`parse_flag_subject`: one non-negative id
+    (``int`` or numeric ``str``) or a comma-joined composite of them (e.g.
+    ``'2405,540,544'``, mixing ids across projects).  Every component is
+    int-normalized and duplicates are dropped, keeping first position, so
+    ``' 2405 , 540 '`` -> ``'2405,540'``, ``'007,8'`` -> ``'7,8'`` and
+    ``'540,540'`` -> ``'540'``.  Anything else (a ``bool``, a ``float``, a
+    negative or non-numeric component, or no component at all) raises a
+    descriptive ``ValueError`` naming ``build_suppression_payload`` (the
+    documented public entry point) and the offending value, chained from the
+    underlying ``ValueError``.
 
-    Extracted as a standalone helper (task 2503 amendment,
-    reviewer_comprehensive efficiency_reuse) so :func:`write_suppression_record`
-    can validate/canonicalize *task_id* up front WITHOUT constructing a full
-    :class:`SuppressionPayload` (content string + metadata dict) merely to
-    read back ``metadata['task_id']`` and discard the rest.
-    :func:`build_suppression_payload` itself now delegates here too, so the
-    validation logic has exactly one implementation.
+    Shared by :func:`build_suppression_payload` and
+    :func:`write_suppression_record`, so the validation has one
+    implementation.
 
     Pure, sync, no I/O.
     """
+    components = parse_flag_subject(task_id).components
     try:
-        return str(int(task_id))
-    except (TypeError, ValueError) as e:
-        # Composite fallback: a comma-joined list of numeric ids (e.g. a
-        # cross-project signature like '2405,540,544'). Mirrors the
-        # numeric/comma-joined validation convention in
-        # is_valid_marker_task_id. Only reached when the single-id int()
-        # fast-path above fails.
-        components = [c.strip() for c in task_id.split(',')] if isinstance(task_id, str) else []
-        if len(components) >= 2 and all(c.isdigit() for c in components):
-            return ','.join(components)
+        if not components:
+            raise ValueError('no task id component')
+        ids = [int(component) for component in components]
+        if any(i < 0 for i in ids):
+            raise ValueError('negative task id')
+    except ValueError as e:
         raise ValueError(
-            f'build_suppression_payload: task_id must be an int or numeric '
-            f'string, got {task_id!r}'
+            f'build_suppression_payload: task_id must be a non-negative int, a numeric '
+            f'string, or a comma-joined list of them, got {task_id!r}'
         ) from e
+    return ','.join(dict.fromkeys(str(i) for i in ids))
 
 
 def build_suppression_payload(
@@ -1853,8 +1955,7 @@ def build_suppression_payload(
     stores the full joined string, so only an exact-composite-string query
     matches it; a per-component query does not. Per-component matching for a
     composite record is provided solely by the ``recon_ledger`` read path
-    (:func:`filter_suppressed`, via :func:`_decompose_suppression_task_id`),
-    not by the Mem0 mirror.
+    (:func:`filter_suppressed`), not by the Mem0 mirror.
 
     ``project_id`` is intentionally absent — it is a write-time concern that
     must be passed separately to ``memory_service.add_memory``, keeping this
@@ -1890,55 +1991,19 @@ def build_suppression_payload(
     }
 
 
-async def _existing_suppression_coverage(
+async def _read_active_suppressions(
     ledger: Any, project_id: str, tid: str
-) -> tuple[bool, set[str]]:
-    """Return the existing ``stage1_flag_suppression`` coverage for *tid*.
+) -> list[_ActiveSuppression]:
+    """The active suppression rows *write_suppression_record* checks coverage against.
 
-    Returns ``(wildcard_present, scoped_families)``: ``wildcard_present`` is
-    True iff an existing active row covering *tid* is a blanket/wildcard row
-    (``flag_type == ''``); ``scoped_families`` is the set of
-    :func:`canonical_flag_type_family` keys already covered by existing
-    scoped rows for *tid*. A row covers *tid* iff ``tid == row.task_id``
-    (exact match, catching an exact-composite duplicate) OR ``tid`` is one of
-    ``row.task_id``'s components per :func:`_decompose_suppression_task_id`
-    (task 2503 step-8; reuses task 2454's read-time decomposition) -- so a
-    single-id write is recognized as covered by a pre-existing composite
-    cross-project row (e.g. ``'2405,540,544'``). Coverage across multiple
-    covering rows is aggregated (union): wildcard OR'd, families unioned.
-
-    KNOWN ASYMMETRY -- composite *tid* writes (task 2503 amendment,
-    reviewer_comprehensive efficiency_completeness): decomposition above is
-    applied only to ``row.task_id`` (existing rows), never to *tid* itself.
-    A single-id *tid* is therefore recognized as covered by a pre-existing
-    composite row, but the reverse does NOT hold -- when *tid* is ITSELF
-    composite (e.g. ``'2405,540'``), it is covered only by an existing row
-    whose (possibly-decomposed) task_id equals the FULL composite string; it
-    is NOT considered covered merely because every one of its own components
-    (``'2405'``, ``'540'``) already has separate matching single-id
-    suppression rows. In that (rare) case the composite write proceeds and
-    mints a fresh ledger row / Mem0 companion even though each component is
-    individually already suppressed elsewhere. This is an accepted,
-    deliberately out-of-scope edge case rather than a bug: composite task_ids
-    are a rare cross-project signature shape, and biasing toward one extra
-    companion record over risking a wrongly-skipped suppression matches this
-    function's fail-open philosophy (see the "Never raises" paragraph below
-    and task 2503's plan.json design_decisions). Closing this gap would mean
-    additionally decomposing *tid* itself and requiring every component to be
-    individually covered (by family) before treating the whole write as
-    covered -- left for a future task if composite-write sprawl is ever
-    observed in practice.
-
-    Returns ``(False, set())`` -- no coverage -- when *ledger* is None.
-
-    Never raises: a ``list_suppressions`` failure is caught and degrades to
-    ``(False, set())`` with a WARNING logged -- the caller must never wrongly
-    skip a suppression write on a transient ledger read error (mirrors
-    :func:`filter_suppressed`'s conservative pass-through on a ledger read
-    failure).
+    Returns ``[]`` when *ledger* is None.  Never raises: a
+    ``list_suppressions`` failure degrades to ``[]`` with a WARNING, because
+    wrongly skipping an operator's suppression write on a transient ledger
+    read error is worse than one extra companion record (mirrors
+    :func:`filter_suppressed`'s pass-through on a ledger read failure).
     """
     if ledger is None:
-        return False, set()
+        return []
     try:
         rows = await ledger.list_suppressions(project_id)
     except Exception as e:
@@ -1952,17 +2017,8 @@ async def _existing_suppression_coverage(
             e,
             exc_info=True,
         )
-        return False, set()
-    wildcard = False
-    families: set[str] = set()
-    for row in rows:
-        if tid != row.task_id and tid not in _decompose_suppression_task_id(row.task_id):
-            continue
-        if not row.flag_type:
-            wildcard = True
-        else:
-            families.add(canonical_flag_type_family(row.flag_type))
-    return wildcard, families
+        return []
+    return _parse_active_suppressions(rows)
 
 
 async def write_suppression_record(
@@ -1982,18 +2038,20 @@ async def write_suppression_record(
     without constructing a full :class:`SuppressionPayload` up front just to
     discard everything but the tid) to derive the canonicalized *tid*, then
     -- before writing anything -- runs a PRE-WRITE COVERAGE CHECK (task 2503):
-    :func:`_existing_suppression_coverage` is queried for *tid*, and the
-    requested ``(flag_types or [''])`` is filtered down to the subset NOT
-    already covered by an existing active row -- covered by either an
-    existing wildcard row for *tid*, or an existing scoped row whose
-    :func:`canonical_flag_type_family` matches. This is the writer-side fix
-    for the stage1_flag_suppression companion-record sprawl (task 544): the
+    the requested ``(flag_types or [''])`` is filtered down to the subset NOT
+    already covered by the active rows.  A requested flag_type is covered
+    when a flag with *tid* as its task_id and that flag_type would already be
+    dropped by :func:`filter_suppressed` with no component left uncovered:
+    every component of *tid* is covered by a wildcard row or by a scoped row
+    of the flag_type's :func:`canonical_flag_type_family`, possibly spread
+    over several rows (so rows ``'2405'`` and ``'540'``, or one row
+    ``'2405,540,544'``, cover a write of ``'2405,540'``).  A blanket request
+    is covered by wildcard rows only.  This is the writer-side fix for the
+    stage1_flag_suppression companion-record sprawl (task 544): the
     ``recon_ledger`` UPSERT below already self-collapses EXACT (task_id,
     flag_type) identity, but the Mem0 mirror's ``add_memory`` NEVER upserts,
     so a flag_type wording variant previously minted a fresh Mem0 companion
-    on every write. Coverage for a COMPOSITE *tid* is checked as a whole
-    string, not per-component -- see :func:`_existing_suppression_coverage`'s
-    "KNOWN ASYMMETRY" paragraph for the accepted edge case this leaves open.
+    on every write.
 
     - If EVERY requested flag_type is already covered, BOTH the ledger
       upsert(s) AND the Mem0 mirror are skipped entirely: a structured
@@ -2082,16 +2140,12 @@ async def write_suppression_record(
     requested = flag_types or ['']
     is_blanket = not flag_types
 
-    wildcard_covered, covered_families = await _existing_suppression_coverage(
-        ledger, project_id, tid
-    )
+    subject = parse_flag_subject(tid)
+    active = await _read_active_suppressions(ledger, project_id, tid)
 
     def _is_covered(ft: str) -> bool:
-        if wildcard_covered:
-            return True
-        if not ft:
-            return False  # a blanket write is only covered by an existing wildcard
-        return canonical_flag_type_family(ft) in covered_families
+        match = _match_suppressions(active, subject, ft)
+        return bool(match.rows) and not match.uncovered
 
     # In-call family dedup (task 2503 amendment, reviewer_comprehensive
     # correctness-completeness): the coverage check above only guards against
@@ -2134,7 +2188,7 @@ async def write_suppression_record(
                 project_id=project_id,
                 record_kind=STAGE1_FLAG_SUPPRESSION_KIND,
                 payload_json=payload_json,
-                state='active',
+                state=SUPPRESSION_STATE_ACTIVE,
                 created_at=now_iso,
                 task_id=tid,
                 flag_type=str(ft),
@@ -2210,12 +2264,7 @@ _INCORRECT_WORD_RE: re.Pattern[str] = re.compile(r'\bincorrect\b', re.IGNORECASE
 #: Count-group regex: matches ≥2 integers joined by separators that appear in
 #: task-count snapshot strings.  The separators allow optional status words
 #: (done|cancelled|pending|in-progress|blocked|deferred|review|total|merge-deferred)
-#: between the integers, mirroring the lexicon in recon_prose_grammar.COUNT_SNAPSHOT_RE.
-#:
-#: NOTE: this is a LOCAL copy of the snapshot-detection lexicon from
-#: recon_prose_grammar.COUNT_SNAPSHOT_RE to honour the no-import-inversion convention
-#: (reconciliation must not import from middleware).  If recon_prose_grammar's status-word
-#: list ever changes, update this regex accordingly.
+#: between the integers.
 #:
 #: The pattern requires at least 2 integers (arity≥2) so that stray single-digit
 #: numerals (e.g. the '1' in 'off by 1') are structurally excluded from being
@@ -2225,7 +2274,7 @@ _COUNT_GROUP_RE: re.Pattern[str] = re.compile(
     r'(?:'                                           # separator group (non-capturing)
     r'[\s,/]+'                                       # plain separator: space, comma, slash
     r'(?:'                                           # optional status-word interleave
-    # Status-word alternation kept aligned with recon_prose_grammar.COUNT_SNAPSHOT_RE:
+    # Status-word alternation:
     #   cancell?ed  — matches both 'canceled' (US) and 'cancelled' (UK)
     #   in[-_ ]?progress — matches 'in-progress', 'in_progress', 'in progress'
     #   merge[-_ ]?deferred — matches 'merge-deferred', 'merge_deferred', 'merge deferred'
@@ -2301,19 +2350,10 @@ def filter_stale_count_snapshot_corrections(
     large discrepancies, count DECREASES, arity mismatches, reversed-order phrasings,
     and flags without extractable snapshot pairs are never silently discarded.
 
-    This is the third (finding-side) layer of the snapshot-discipline defense:
-    - Layer 1 (input-side): ``strip_snapshot_lines`` / ``is_count_snapshot`` in
-      ``recon_prose_grammar.py`` strips count-snapshot lines from the pre-assembled payload.
-    - Layer 2 (write-side): ``ReconSnapshotWriteRejected`` server guard in
-      ``server/tools.py`` blocks ``recon-stage-*`` agents from writing
-      ``temporal_facts`` count-snapshot edges.
-    - Layer 3 (this function): post-processor over ``items_flagged`` that drops
-      findings whose text matches the stale-by-design oscillation signature.
-
-    The first two layers miss the finding because the Stage 1 LLM can discover stale
-    snapshot edges via its own live ``search``/``get_entity`` calls mid-run; this
-    filter catches those findings before they reach ``dedup_flags`` and write a
-    ``stage1_flag_marker`` or trigger a Stage 2 action.
+    It post-processes Stage 1's ``items_flagged``: the Stage 1 LLM finds stale
+    snapshot edges through its own live ``search``/``get_entity`` calls mid-run,
+    and this filter catches those findings before they reach ``dedup_flags`` and
+    write a ``stage1_flag_marker`` or trigger a Stage 2 action.
 
     Pure, sync, no I/O — safe to call from any context.
 
@@ -2391,498 +2431,6 @@ def filter_stale_count_snapshot_corrections(
     return kept
 
 
-# --------------------------------------------------------------------------- #
-# Terminal-metadata guard helpers (task-1725)
-# --------------------------------------------------------------------------- #
-
-#: The finding that a task has stale / left-over metadata blobs.
-STALE_METADATA_FAMILY = FlagTypeFamily(
-    name='stale_metadata',
-    spellings=frozenset({'stale_metadata', 'task_metadata_stale'}),
-    drift_tokens=frozenset({'stale'}),
-)
-
-#: Task statuses that represent terminal states with no further execution need.
-#: A task in one of these states will never re-execute, so its metadata blobs
-#: have no execution-time consumer and stale_metadata flags for it are noise.
-#:
-#: Deliberately excludes ``'deferred'`` and ``'blocked'``: although the steward
-#: treats those as terminal decisions, a deferred or blocked task *may* resume
-#: and still have live execution-time need for its metadata.  Add them here only
-#: if it is confirmed that deferred/blocked tasks are permanently non-executable
-#: in this deployment.
-TERMINAL_STATUSES: frozenset[str] = frozenset({
-    'cancelled',
-    'done',
-})
-
-
-def _extract_terminal_status(result: object) -> str:
-    """Extract task status from a get_task result, mirroring task_interceptor._extract_status.
-
-    Checks top-level ``status`` first, then ``data['status']``, else returns
-    ``'unknown'``.  Returns ``'unknown'`` for any non-dict input.
-
-    This is a local copy of the extraction logic to honour the no-import-inversion
-    convention (reconciliation must not import from middleware).
-
-    **Sibling copies** — keep in sync if the get_task response shape ever changes:
-
-    * ``middleware/task_interceptor._extract_status`` (~line 3292) — canonical source
-    """
-    if not isinstance(result, dict):
-        return 'unknown'
-    status = result.get('status')
-    if isinstance(status, str) and status:
-        return status
-    data = result.get('data')
-    if isinstance(data, dict):
-        nested = data.get('status')
-        if isinstance(nested, str) and nested:
-            return nested
-    return 'unknown'
-
-
-async def filter_terminal_metadata_flags(
-    taskmaster: Any,
-    project_root: str,
-    flags: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Drop stale_metadata flags for tasks that are in a terminal state.
-
-    For each flag whose ``flag_type`` :data:`STALE_METADATA_FAMILY` matches
-    (case/separator/word-order variants included) and that carries a
-    ``task_id``, calls ``taskmaster.get_task(task_id, project_root)`` and DROPS
-    the flag iff the extracted status is in ``TERMINAL_STATUSES``
-    (``'cancelled'`` or ``'done'``).
-
-    **Fail-safe direction**: this filter DROPS flags, so it drops ONLY on
-    positively-confirmed terminal status.  get_task errors, non-dict results,
-    ``'unknown'`` status, or any non-terminal status => KEEP the flag.  This
-    is the conservative default: a transient get_task failure costs at most one
-    extra dedup cycle and self-heals next cycle.
-
-    Non-stale-metadata flags and stale-metadata flags without a ``task_id``
-    are passed through unchanged without any get_task call.
-
-    Degrades to a no-op pass-through when ``taskmaster`` or ``project_root`` is
-    falsy (mirrors filter_false_absence_flags).
-
-    Args:
-        taskmaster: Object with an async ``get_task(task_id, project_root)``
-            method, typically ``self.taskmaster`` in MemoryConsolidator.
-        project_root: Project root path passed through to get_task.
-        flags: List of flag dicts from Stage 1 ``items_flagged``.
-
-    Returns:
-        Filtered list with stale_metadata flags for terminal tasks removed.
-    """
-    if not taskmaster or not project_root:
-        return list(flags)
-
-    # Split flags into those requiring a get_task lookup and pass-throughs.
-    check_positions: list[int] = []
-    check_task_ids: list[Any] = []
-
-    for i, flag in enumerate(flags):
-        if STALE_METADATA_FAMILY.matches(flag.get('flag_type')) and flag.get('task_id') is not None:
-            check_positions.append(i)
-            check_task_ids.append(flag.get('task_id'))
-
-    STALE_METADATA_FAMILY.log_drift(
-        flags, log_event='reconciliation.terminal_metadata_filter_possible_drift',
-    )
-
-    if not check_positions:
-        return list(flags)
-
-    # Fails SAFE to None (KEEP the flag), NOT to safe_get_task's error dict:
-    # this filter classifies a lookup by whether a task body came back.
-    lookup_results: list[Any] = await asyncio.gather(
-        *[
-            _safe_get_task_or_none(
-                taskmaster,
-                tid,
-                project_root,
-                log_event='reconciliation.terminal_metadata_filter_get_task_error',
-            )
-            for tid in check_task_ids
-        ]
-    )
-    results_by_pos: dict[int, Any] = dict(zip(check_positions, lookup_results, strict=True))
-
-    kept: list[dict[str, Any]] = []
-    for i, flag in enumerate(flags):
-        if i not in results_by_pos:
-            kept.append(flag)
-            continue
-
-        result = results_by_pos[i]
-        status = _extract_terminal_status(result)
-        task_id = flag.get('task_id')
-
-        if status in TERMINAL_STATUSES:
-            logger.info(
-                'reconciliation.terminal_metadata_flag_dropped task_id=%s status=%s',
-                task_id, status,
-            )
-            # drop: task is terminal; metadata blobs have no execution-time consumer
-        else:
-            kept.append(flag)
-
-    return kept
-
-
-# --------------------------------------------------------------------------- #
-# Stale-bulk-get_statuses guard helpers (task-3007)
-# --------------------------------------------------------------------------- #
-
-#: The finding that the SQLite backend's bulk ``get_statuses`` returned a
-#: census that is stale relative to a live/scoped read.  The canonical spelling
-#: the Stage-1/Stage-3 harness emits is ``stale_bulk_get_statuses_recurrence``;
-#: the recurrence-less ``stale_bulk_get_statuses`` is a genuinely-distinct
-#: token multiset, so it is listed too.
-STALE_BULK_GET_STATUSES_FAMILY = FlagTypeFamily(
-    name='stale_bulk_get_statuses',
-    spellings=frozenset({'stale_bulk_get_statuses_recurrence', 'stale_bulk_get_statuses'}),
-    drift_tokens=frozenset({'statuses'}),
-)
-
-
-async def filter_stale_bulk_get_statuses_flags(
-    taskmaster: Any,
-    project_root: str,
-    flags: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Drop ``stale_bulk_get_statuses_recurrence`` flags whose divergence does not reproduce live.
-
-    The recurring "stale bulk get_statuses" finding is a MISDIAGNOSIS of benign
-    capture-time-vs-live read-skew in the reconciliation harness: the cycle-start
-    UNSCOPED status census is captured once and frozen for the whole multi-minute
-    cycle, then compared against LIVE reads (a live ``get_task`` / scoped
-    ``get_statuses``) minutes later.  A task that transitions ``pending -> done``
-    after cycle-start capture but during the cycle therefore appears one way in
-    the frozen census and another in a live read — a capture-time artifact that
-    cannot persist.  The SQLite backend read path has no cache/TTL/materialized
-    view, and scoped and unscoped ``get_statuses`` run the identical unpinnable
-    autocommit-connection path, so within one process they cannot persistently
-    disagree (verified: tasks 2455/2651/2694 already hardened the connection
-    layer, and existing tests prove bulk+scoped reads observe committed writes).
-
-    For each flag whose ``flag_type`` :data:`STALE_BULK_GET_STATUSES_FAMILY`
-    matches and that carries a ``task_id``, this filter re-runs the flag's OWN
-    A/B claim LIVE — a fresh unscoped ``taskmaster.get_statuses(project_root)``
-    and a fresh scoped ``taskmaster.get_statuses(project_root, ids=[tid])`` —
-    and DROPS the flag iff the two now AGREE on the cited task (both report the
-    same non-None status), proving the alleged divergence was a benign
-    capture-time artifact that does not reproduce.
-
-    **Fail-safe direction is KEEP**: this filter drops ONLY on positively-confirmed
-    live agreement.  A live-reproduced divergence, a cited status absent/None on
-    either read, a read error, a missing ``task_id``, or a falsy
-    ``taskmaster``/``project_root`` all KEEP the flag — so a hypothetical genuine
-    backend regression is surfaced, never silenced.  A transient read failure
-    costs at most one extra dedup cycle and self-heals next cycle.
-
-    Non-matching flag types, and matching flags without a ``task_id``, are passed
-    through unchanged without any ``get_statuses`` call.  Degrades to a no-op
-    pass-through when ``taskmaster`` or ``project_root`` is falsy (mirrors
-    :func:`filter_terminal_metadata_flags` / :func:`filter_false_absence_flags`).
-
-    Args:
-        taskmaster: Object with an async ``get_statuses(project_root, ids=None)``
-            method, typically ``self.taskmaster`` in MemoryConsolidator (a raw
-            ``SqliteTaskBackend``).
-        project_root: Project root path passed through to ``get_statuses``.
-        flags: List of flag dicts from Stage 1 ``items_flagged``.
-
-    Returns:
-        Filtered list with non-reproducing stale-bulk-get_statuses flags removed.
-    """
-    if not taskmaster or not project_root:
-        return list(flags)
-
-    check_positions: list[int] = []
-    for i, flag in enumerate(flags):
-        if (
-            STALE_BULK_GET_STATUSES_FAMILY.matches(flag.get('flag_type'))
-            and flag.get('task_id') is not None
-        ):
-            check_positions.append(i)
-
-    STALE_BULK_GET_STATUSES_FAMILY.log_drift(
-        flags, log_event='reconciliation.stale_bulk_get_statuses_filter_possible_drift',
-    )
-
-    if not check_positions:
-        return list(flags)
-
-    # The UNSCOPED bulk census is identical for every flag within one filter
-    # invocation, so fetch it ONCE and share it across all per-task scoped
-    # re-checks — otherwise each matching flag would re-read the entire project
-    # census (N full-census reads for N flags).  Fail-safe: any error fetching
-    # the shared census KEEPS every flag (mirrors the per-flag KEEP-on-error).
-    try:
-        bulk = await taskmaster.get_statuses(project_root)
-    except Exception as exc:
-        logger.debug(
-            'reconciliation.stale_bulk_get_statuses_filter_bulk_read_error error=%s',
-            exc,
-        )
-        return list(flags)  # KEEP all flags on bulk-census read error (fail-safe)
-    bulk_map: dict[Any, Any] = bulk if isinstance(bulk, dict) else {}
-
-    async def _safe_ab_check(task_id: Any) -> tuple[bool, str | None]:
-        """Re-run the flag's own bulk-vs-scoped A/B check LIVE.
-
-        Returns ``(should_drop, agreed_status)``.  Compares the cited task's
-        status in the shared unscoped ``bulk_map`` against a fresh per-task
-        scoped read.  DROP only when both report a non-None status for the cited
-        task AND those statuses are equal.  Any exception on the scoped read, a
-        missing/None cited status on either read, or a live divergence => KEEP
-        (fail-closed).
-        """
-        tid = str(task_id)
-        try:
-            scoped = await taskmaster.get_statuses(project_root, ids=[tid])
-        except Exception as exc:
-            logger.debug(
-                'reconciliation.stale_bulk_get_statuses_filter_read_error task_id=%s error=%s',
-                tid, exc,
-            )
-            return False, None  # KEEP flag on error (fail-safe)
-        bulk_status = bulk_map.get(tid)
-        scoped_status = scoped.get(tid) if isinstance(scoped, dict) else None
-        if bulk_status is not None and bulk_status == scoped_status:
-            return True, bulk_status  # live reads AGREE → benign artifact → DROP
-        return False, None  # divergence / missing status → KEEP
-
-    check_task_ids = [flags[i].get('task_id') for i in check_positions]
-    lookup_results: list[tuple[bool, str | None]] = await asyncio.gather(
-        *[_safe_ab_check(tid) for tid in check_task_ids]
-    )
-    results_by_pos: dict[int, tuple[bool, str | None]] = dict(
-        zip(check_positions, lookup_results, strict=True)
-    )
-
-    kept: list[dict[str, Any]] = []
-    for i, flag in enumerate(flags):
-        decision = results_by_pos.get(i)
-        if decision is not None and decision[0]:
-            logger.info(
-                'reconciliation.stale_bulk_get_statuses_flag_dropped task_id=%s status=%s',
-                flag.get('task_id'), decision[1],
-            )
-            continue  # DROP: alleged divergence did not reproduce live
-        kept.append(flag)
-
-    return kept
-
-
-# --------------------------------------------------------------------------- #
-# Absence guard helpers
-# --------------------------------------------------------------------------- #
-
-#: Flag types that assert a task is absent or phantom.  Flags of these types
-#: must be validated by filter_false_absence_flags before Stage 2 can act on
-#: them, because delete_memory is irreversible.
-ABSENCE_FLAG_TYPES: frozenset[str] = frozenset({
-    'task_absent',
-    'phantom_task',
-    'orphaned_knowledge',
-})
-
-#: Phrase produced by the sqlite backend when a task ID is not found.
-#: Matched case-insensitively to tolerate minor message variations.
-_NOT_FOUND_PHRASE: str = 'no tasks found for id'
-
-
-async def filter_false_absence_flags(
-    taskmaster: Any,
-    project_root: str,
-    flags: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Drop absence-asserting flags that cannot be positively confirmed absent.
-
-    For each flag whose ``flag_type`` is in ``ABSENCE_FLAG_TYPES`` and that
-    carries a ``task_id``, calls ``taskmaster.get_task(task_id, project_root)``
-    and keeps the flag ONLY when ``confirm_task_absent`` returns ``True`` (task
-    positively absent).  Flags that are present, inconclusive, or whose lookup
-    raises are dropped — fail-closed, because delete_memory is irreversible.
-
-    **Raised-exception path** (production RAW backend): The sqlite backend (and
-    its TaskInterceptor middleware) RAISES ``TaskmasterError(
-    'TASKMASTER_TOOL_ERROR', 'No tasks found for ID(s): N')`` on absence rather
-    than returning a dict.  When get_task raises, the exception is normalised to
-    ``{'error': str(exc), 'error_type': type(exc).__name__}`` and passed to
-    ``confirm_task_absent``.  If that returns True (the not-found phrase is in
-    ``str(exc)``), the flag is kept (task positively absent); otherwise it is
-    dropped (fail-closed: TASKMASTER_UNAVAILABLE / timeout / generic raise →
-    inconclusive → drop).
-
-    Non-absence flags and absence flags without a ``task_id`` are passed through
-    unchanged without issuing any get_task call.
-
-    Degrades to a no-op pass-through when ``taskmaster`` or ``project_root`` is
-    falsy (e.g. stage running without a configured Taskmaster backend).
-
-    Structured drop observations are logged via
-    ``logger.info('reconciliation.false_absence_flag_dropped', ...)`` with
-    ``task_id`` and the reason (``'present'``, ``'inconclusive'``).
-
-    Args:
-        taskmaster: Object with an async ``get_task(task_id, project_root)``
-            method, typically ``self.taskmaster`` in MemoryConsolidator.
-        project_root: Project root path passed through to get_task.
-        flags: List of flag dicts from Stage 1 ``items_flagged``.
-
-    Returns:
-        Filtered list with false-absence flags removed.
-    """
-    if not taskmaster or not project_root:
-        return list(flags)
-
-    async def _safe_get_task_for_root(task_id: Any) -> Any:
-        """Fetch task with normalised exception handling, for THIS filter's root.
-
-        Delegates to ``task_corroboration.py::safe_get_task``, binding the
-        single fixed *project_root* this filter was called with (that binding
-        is the only reason it remains a closure — task 4381 amendment
-        superseded the former "keep the two in sync" NOTE by extracting the
-        shared body, so the normalised ``{'error', 'error_type'}`` shape
-        ``confirm_task_absent`` classifies can no longer drift between call
-        sites).
-        """
-        return await safe_get_task(taskmaster, task_id, project_root)
-
-    # Split flags into those requiring a get_task lookup and pass-throughs.
-    # Track original position so the output list preserves input order.
-    check_positions: list[int] = []  # indices of flags needing lookup
-    check_task_ids: list[Any] = []
-
-    for i, flag in enumerate(flags):
-        flag_type = flag.get('flag_type')
-        if flag_type in ABSENCE_FLAG_TYPES and flag.get('task_id') is not None:
-            check_positions.append(i)
-            check_task_ids.append(flag.get('task_id'))
-
-    # Issue all get_task calls concurrently (typically only a handful per cycle).
-    lookup_results: list[Any] = await asyncio.gather(
-        *[_safe_get_task_for_root(tid) for tid in check_task_ids]
-    )
-    results_by_pos: dict[int, Any] = dict(zip(check_positions, lookup_results, strict=True))
-
-    kept: list[dict[str, Any]] = []
-    for i, flag in enumerate(flags):
-        if i not in results_by_pos:
-            # Non-absence flag or absence flag without task_id — pass through.
-            kept.append(flag)
-            continue
-
-        result = results_by_pos[i]
-        flag_type = flag.get('flag_type')
-        task_id = flag.get('task_id')
-        if confirm_task_absent(result):
-            kept.append(flag)
-        else:
-            reason = 'present' if isinstance(result, dict) and 'error' not in result else 'inconclusive'
-            logger.info(
-                'reconciliation.false_absence_flag_dropped task_id=%s flag_type=%s reason=%s',
-                task_id, flag_type, reason,
-            )
-            # drop: task is present or result is inconclusive
-
-    return kept
-
-
-def confirm_task_absent(get_task_result: object) -> bool:
-    """Fail-closed classifier: True ONLY when get_task POSITIVELY confirms absence.
-
-    Recognises the not-found signal produced by the SQLite task backend /
-    get_task MCP wrapper: a dict where **both** of the following hold:
-
-    * ``error_type`` is ``'TaskmasterError'`` or ``'TaskNotFoundError'`` —
-      tightens the match to the structured backend error class(es) rather
-      than relying on a phrase alone. ``TaskNotFoundError`` is the more
-      specific ``TaskmasterError`` subclass that ``get_task`` raises on a
-      definitive zero-row absence (task-2521); ``TaskmasterError`` itself is
-      kept for backward compatibility with any caller still surfacing the
-      base type (e.g. an older MCP wrapper).
-    * The ``error`` string contains 'No tasks found for ID(s)' (case-insensitive).
-
-    Requiring the structured ``error_type`` reduces the risk of misclassifying
-    an unrelated backend message that happens to embed the not-found phrase,
-    while still matching the MCP-wrapper ``{error, error_type}`` dict and the
-    normalised ``{'error': str(exc), 'error_type': type(exc).__name__}`` dict
-    produced by filter_false_absence_flags for raised TaskmasterErrors (base
-    or the TaskNotFoundError subclass).
-
-    All other inputs — a valid task record, a generic/inconclusive error, None,
-    an empty dict, or a non-dict value — return False (fail-closed).  The
-    fail-closed contract is intentional: delete_memory is irreversible, so an
-    inconclusive lookup must block deletion exactly like a present task.
-
-    Args:
-        get_task_result: The raw value returned by taskmaster.get_task() (or
-            mcp__fused-memory__get_task).  Expected to be either a task dict
-            (present) or an error dict (absent / inconclusive).
-
-    Returns:
-        True if and only if the result is a dict whose ``error_type`` is
-        ``'TaskmasterError'`` or ``'TaskNotFoundError'`` and whose ``error``
-        string contains the canonical not-found phrase.  False in all other
-        cases.
-    """
-    if not isinstance(get_task_result, dict):
-        return False
-    error = get_task_result.get('error')
-    if not isinstance(error, str):
-        return False
-    error_type = get_task_result.get('error_type', '')
-    return error_type in {'TaskmasterError', 'TaskNotFoundError'} and _NOT_FOUND_PHRASE in error.lower()
-
-
-def _titles_corroborate(cited_title: object, live_title: object) -> bool:
-    """True iff a cited title and a live task title name the SAME task.
-
-    Both sides are truncated to :data:`_MAX_CITED_TASK_STR_CHARS` and then
-    normalised with :func:`normalize_description` (casefold +
-    whitespace-collapse) before comparison.
-
-    **Truncating BOTH sides is the point** (task 4864).  ``_sanitize_cited_tasks``
-    already cut the citation to that bound, but the live record read back from
-    the backend is not cut, so comparing them at different lengths let the
-    gate's own sanitizer mutate a good citation into one that could never
-    match.  Truncating symmetrically makes that mutation lossless for matching
-    at ANY cap value, so the invariant survives future tuning of the constant
-    instead of resting on "200 exceeds every real title".
-
-    This is a symmetric truncated-equality test, NOT a prefix match: a short
-    cited title is compared in full against the truncated live title, so a long
-    live title that merely BEGINS with a short citation does not corroborate.
-    The one documented consequence is that two titles differing only PAST the
-    cap compare equal — that is what a cap on how much title the gate reads
-    means, and it is bounded by the cap rather than open-ended.
-
-    Fails safe (``False``) on a missing, blank or non-``str`` value on either
-    side, matching this module's suppress-only-on-positive-confirmation
-    posture.
-
-    Pure, sync, no I/O — never raises.
-    """
-    if not isinstance(cited_title, str) or not isinstance(live_title, str):
-        return False
-    normalized_cited = normalize_description(
-        cited_title[:_MAX_CITED_TASK_STR_CHARS]
-    )
-    normalized_live = normalize_description(
-        live_title[:_MAX_CITED_TASK_STR_CHARS]
-    )
-    if not normalized_cited or not normalized_live:
-        return False
-    return normalized_cited == normalized_live
-
-
 def _cited_task_corroborated(cited: dict[str, Any], get_task_result: object) -> bool:
     """True iff *get_task_result* positively corroborates the *cited* candidate.
 
@@ -2896,8 +2444,8 @@ def _cited_task_corroborated(cited: dict[str, Any], get_task_result: object) -> 
     occupy the cited id (task-2525 amendment).
 
     This helper additionally requires the resolved record's ``title`` to
-    match the cited candidate's ``title`` via :func:`_titles_corroborate`
-    (symmetric truncation to :data:`_MAX_CITED_TASK_STR_CHARS`, then casefold
+    match the cited candidate's ``title`` via :func:`titles_corroborate`
+    (symmetric truncation to :data:`MAX_CITED_TASK_STR_CHARS`, then casefold
     + whitespace-collapse, so incidental case/spacing differences and the
     sanitizer's own truncation are both tolerated) before treating the lookup
     as positive corroboration of the SAME task the finding cited.
@@ -2920,65 +2468,10 @@ def _cited_task_corroborated(cited: dict[str, Any], get_task_result: object) -> 
     if not confirm_task_present(get_task_result):
         return False
     # confirm_task_present already proved get_task_result is a dict.
-    return _titles_corroborate(
+    return titles_corroborate(
         cited.get('title'),
         get_task_result.get('title'),  # type: ignore[union-attr]
     )
-
-
-#: Task statuses that mean the work was ABANDONED rather than merely filed
-#: (task 4381 amendment).  This is the NAMED SEAM the module's two
-#: cross-project guards share, and it exists because the semantics being
-#: encoded are "this status means the work was FILED and not abandoned" —
-#: which a "everything except CANCELLED" derivation gets backwards for any
-#: future abandonment-flavoured member (``rejected``, ``wontfix``,
-#: ``obsolete``).  Such a status would otherwise SILENTLY gain suppression
-#: power over a never-tracked finding, which is exactly the permanent-
-#: silencing failure mode the CANCELLED exclusion exists to prevent.  Adding
-#: one is now a one-line edit here rather than a behavioural change nobody
-#: reviewed.
-_ABANDONED_TASK_STATUSES: frozenset[TaskStatus] = frozenset({TaskStatus.CANCELLED})
-
-#: The raw string values of :data:`_ABANDONED_TASK_STATUSES`, for comparing
-#: against a backend-supplied ``status`` string.  (``TaskStatus`` is a
-#: ``StrEnum``, so this is equality-compatible with the members themselves;
-#: the explicit projection keeps the intent legible at the call site.)
-_ABANDONED_TASK_STATUS_VALUES: frozenset[str] = frozenset(
-    s.value for s in _ABANDONED_TASK_STATUSES
-)
-
-
-async def _safe_get_task_or_none(
-    taskmaster: Any,
-    task_id: Any,
-    project_root: str,
-    *,
-    log_event: str,
-) -> Any:
-    """Fetch ONE task, failing SAFE to ``None`` and WARNing under *log_event*.
-
-    The sibling of :func:`safe_get_task` for the filters that classify a
-    lookup by PRESENCE of a task body rather than by an error dict: a caller
-    that cannot read a body cannot positively confirm anything, so it KEEPS the
-    flag.  ``None`` says exactly that, where an ``{'error', 'error_type'}``
-    dict would be one more shape each such caller has to recognise as "no
-    body".
-
-    *log_event* is the caller's own event name, so a WARNING still identifies
-    which filter degraded.  WARN, not debug: a swallowed lookup error is a real
-    degraded outcome and must be visible without raising the log level — a
-    broad handler returning an empty value with NO ``WARN+`` log is signature
-    (b) of ``tests/repo_guards/test_silent_fallthrough_gate.py``.
-
-    ``CancelledError`` / ``KeyboardInterrupt`` / ``SystemExit`` need no explicit
-    re-raise clause: all three are ``BaseException`` subclasses, which a bare
-    ``except Exception`` already lets propagate.
-    """
-    try:
-        return await taskmaster.get_task(task_id, project_root)
-    except Exception as exc:
-        logger.warning('%s task_id=%s error=%s', log_event, task_id, exc)
-        return None  # KEEP flag on error (fail-safe)
 
 
 def _cited_fix_task_live(cited: dict[str, Any], get_task_result: object) -> bool:
@@ -3010,14 +2503,14 @@ def _cited_fix_task_live(cited: dict[str, Any], get_task_result: object) -> bool
 
        Title agreement is still computed, as a STRENGTH signal rather than a
        gate: :func:`_resolve_live_cross_project_fix_task` records it on
-       :class:`_LiveFixTask` (via :func:`_titles_corroborate`) and ``dedup_flags``
+       :class:`_LiveFixTask` (via :func:`titles_corroborate`) and ``dedup_flags``
        — the only place that knows whether a suppression actually HAPPENED —
        logs the weak case at WARNING and counts it in ``stats``, so the weaker
        decision is distinguishable from the stronger one instead of being
        indistinguishable from it.
     2. **The status policy is "filed and not abandoned"** (Leo's ruling,
        2026-08-17, task 4381 / esc-3841-1).  Any status outside
-       :data:`_ABANDONED_TASK_STATUS_VALUES` counts, INCLUDING ``pending`` and
+       :data:`ABANDONED_TASK_STATUS_VALUES` counts, INCLUDING ``pending`` and
        ``blocked``: the complaint these findings raise is literally "no fix
        task has been filed", which a filed-but-unstarted task already answers.
        An ABANDONED (today: ``cancelled``) task must NOT count — treating it as
@@ -3031,7 +2524,7 @@ def _cited_fix_task_live(cited: dict[str, Any], get_task_result: object) -> bool
        own that policy because it needs the marker's cross-cycle counter.
     3. **An absent or non-``str`` status is INCONCLUSIVE** and returns False,
        matching this module's suppress-only-on-positive-confirmation posture
-       (:func:`confirm_task_present` / :func:`confirm_task_absent`).  In
+       (:func:`confirm_task_present` / ``flag_filters/task_state_refutations.py::confirm_task_absent``).  In
        practice ``sqlite_task_backend._row_to_task`` always emits ``status``,
        so this costs nothing against a healthy backend and fails safe against
        an unhealthy one.
@@ -3058,7 +2551,7 @@ def _cited_fix_task_live(cited: dict[str, Any], get_task_result: object) -> bool
         return False
     # confirm_task_present already proved get_task_result is a dict.
     status = get_task_result.get('status')  # type: ignore[union-attr]
-    return isinstance(status, str) and status not in _ABANDONED_TASK_STATUS_VALUES
+    return isinstance(status, str) and status not in ABANDONED_TASK_STATUS_VALUES
 
 
 class _LiveFixTask(NamedTuple):
@@ -3089,7 +2582,7 @@ class _LiveFixTask(NamedTuple):
     cited: dict[str, Any]
     status: str
     #: Whether the citation's ``title`` agreed with the live record's
-    #: (:func:`_titles_corroborate`).  A STRENGTH signal, never an admission
+    #: (:func:`titles_corroborate`).  A STRENGTH signal, never an admission
     #: test (task 4864).  The resolver notes the ``False`` case at INFO; this
     #: field is what carries it to the DECISION SITE, which is the only place
     #: that knows whether a suppression actually happened and therefore owns
@@ -3124,7 +2617,7 @@ async def _resolve_live_cross_project_fix_task(
     resolve the finding's own subject task, which is trivially "live", and so
     every flag with a live subject task would self-suppress on the very next
     cycle.  Note this is the OPPOSITE scope from
-    :func:`filter_already_tracked_systemic_patterns`, which queries ALL known
+    ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns``, which queries ALL known
     projects — that filter matches on TEXT coverage, where a same-project
     match is genuine evidence, whereas this one matches on citation IDENTITY.
 
@@ -3220,7 +2713,7 @@ async def _resolve_live_cross_project_fix_task(
         result = cache[key]
         if _cited_fix_task_live(cited, result):
             live_title = result.get('title')
-            title_corroborated = _titles_corroborate(cited.get('title'), live_title)
+            title_corroborated = titles_corroborate(cited.get('title'), live_title)
             if not title_corroborated:
                 # Titles are cosmetic for THIS gate (task 4864), so a missing,
                 # empty or stale title no longer vetoes the resolution — but a
@@ -3268,15 +2761,16 @@ async def _resolve_live_cross_project_fix_task(
 
 #: Flag types that assert a Stage 2 self-reported ``tasks_created`` count is
 #: phantom (no corroborating task found in the origin project).  Flags of
-#: these types must be validated by filter_false_phantom_task_creation_flags
+#: this family must be validated by filter_false_phantom_task_creation_flags
 #: before being treated as a genuine phantom, because the created task may
 #: legitimately live in a DIFFERENT known project via documented
 #: cross-project routing (``submit_task`` called with another project's
 #: ``project_root``) — an origin-project-only check cannot see that.
-PHANTOM_TASK_CREATION_FLAG_TYPES: frozenset[str] = frozenset({
-    'phantom_tasks_created',
-    'tasks_created_phantom',
-})
+PHANTOM_TASK_CREATION_FAMILY = FlagTypeFamily(
+    name='phantom_task_creation',
+    spellings=frozenset({'phantom_tasks_created', 'tasks_created_phantom'}),
+    drift_tokens=frozenset({'phantom'}),
+)
 
 
 async def filter_false_phantom_task_creation_flags(
@@ -3286,7 +2780,7 @@ async def filter_false_phantom_task_creation_flags(
 ) -> list[dict[str, Any]]:
     """Drop phantom-tasks_created findings corroborated by a cross-project task.
 
-    For each flag whose ``flag_type`` is in :data:`PHANTOM_TASK_CREATION_FLAG_TYPES`,
+    For each flag whose ``flag_type`` :data:`PHANTOM_TASK_CREATION_FAMILY` matches,
     resolves every ``cited_tasks`` entry's ``project_id`` to a root via
     ``known_projects`` and calls ``taskmaster.get_task(task_id, root)`` for each
     resolvable entry, concurrently. DROPS the flag iff :func:`_cited_task_corroborated`
@@ -3298,7 +2792,7 @@ async def filter_false_phantom_task_creation_flags(
     integers, so an id match alone is routinely a coincidence with an unrelated
     task in the resolved project. Keeps the flag otherwise: absent, inconclusive,
     title-mismatched, or unresolvable-project citations all fail safe, mirroring
-    :func:`confirm_task_absent`'s fail-safe posture applied in the corroboration
+    ``flag_filters/task_state_refutations.py::confirm_task_absent``'s fail-safe posture applied in the corroboration
     direction — never suppress a genuine phantom on uncertain data.
 
     A ``cited_tasks`` entry is unresolvable (and therefore skipped, issuing no
@@ -3332,11 +2826,14 @@ async def filter_false_phantom_task_creation_flags(
     """
     if not taskmaster or not known_projects:
         return list(flags)
+    PHANTOM_TASK_CREATION_FAMILY.log_drift(
+        flags, log_event='reconciliation.false_phantom_task_creation_filter_possible_drift',
+    )
 
     lookup_flag_indices: list[int] = []  # flat lookup index -> owning flag index
     lookups: list[TaskLookup] = []
     for i, flag in enumerate(flags):
-        if flag.get('flag_type') not in PHANTOM_TASK_CREATION_FLAG_TYPES:
+        if not PHANTOM_TASK_CREATION_FAMILY.matches(flag.get('flag_type')):
             continue
         cited_tasks = flag.get('cited_tasks')
         if not isinstance(cited_tasks, list):
@@ -3385,607 +2882,12 @@ async def filter_false_phantom_task_creation_flags(
 
 
 # --------------------------------------------------------------------------- #
-# Already-tracked systemic-pattern guard (task-2416)
-# --------------------------------------------------------------------------- #
-
-#: Every task status EXCEPT ``cancelled`` — the "filed and not cancelled"
-#: vocabulary :func:`filter_already_tracked_systemic_patterns` queries with,
-#: superseding task 2416's original ``statuses=['done']`` pin under Leo's
-#: 2026-08-17 ruling (task 4381 / esc-3841-1): a task that has merely been
-#: FILED already answers a finding whose complaint is that no task was filed,
-#: while a CANCELLED one must never suppress or the complaint is silenced
-#: forever.
-#:
-#: DERIVED from ``shared.task_statuses.TaskStatus`` (the closed status
-#: vocabulary) minus the NAMED abandonment set
-#: :data:`_ABANDONED_TASK_STATUSES`, rather than hardcoded as a literal or
-#: spelled as an inline ``is not CANCELLED`` test.  A status added to the
-#: vocabulary later is therefore included here automatically, while a future
-#: ABANDONMENT status is excluded by a one-line edit at the named seam instead
-#: of silently gaining suppression power over never-tracked findings (task 4381
-#: amendment).  Sorted for a stable, assertable ordering.
-_NON_CANCELLED_TASK_STATUSES: list[str] = sorted(
-    s.value for s in TaskStatus if s not in _ABANDONED_TASK_STATUSES
-)
-
-#: Fixed lexicon of phrases that assert an idea/pattern was never converted
-#: into a tracked task.  Case-insensitive substring match
-#: (:func:`_asserts_never_tracked`), mirroring
-#: _CORRECTION_LANGUAGE_SUBSTRINGS' fixed-lexicon approach.
-#:
-#: **Every entry MUST retain a negation token** ('no ', 'never', or 'not ').
-#: Because matching is plain case-insensitive substring containment, an
-#: entry that drops its negation matches the OPPOSITE claim: e.g. 'fix task
-#: has been filed' (no negation) matches 'A fix task has been filed for
-#: this recurring finding' — a finding announcing that a task DOES exist —
-#: which would let this filter DROP a real, unresolved complaint and
-#: silence it permanently. This is why 'has been filed', 'task has been
-#: filed' and 'fix task has been filed' are deliberately NOT entries here,
-#: even though they would otherwise widen coverage.
-#:
-#: The seven task-4711 entries below ('no task has been filed' ..
-#: 'task has not been filed') were added to reach the "no fix task has
-#: been filed" complaint class — the wording of Leo's 2026-08-17 ruling on
-#: gate 3841, from the originating know_live flag e3527208 / dark_factory
-#: task 598 — which the original five "never .../no tracked task" entries
-#: did not match. Two other candidates were considered and deliberately
-#: EXCLUDED as over-broad: 'untracked' (matches unrelated findings like
-#: 'The git working tree has untracked files ...' — cf. flag_types
-#: untracked_process_gap, git_working_tree_missing_operator_decision) and
-#: 'no task' (matches 'This flag has no task_id attached, so Stage 2
-#: cannot route it.'). See TestNeverTrackedLexiconWidening in
-#: test_flag_dedup.py for the reproduced counterexamples backing both
-#: exclusions.
-#:
-#: task-4711 REVIEW-AMENDMENT narrowing: the entries below are not the
-#: literal wording first landed. 'no fix task has been filed' was dropped
-#: — it is entirely subsumed by 'no fix task has been' (any text
-#: containing the former already contains the latter), so keeping both was
-#: dead weight in the frozenset. The bare 'no fix task', 'no follow-up
-#: task' and 'not been filed' entries were over-broad generics of exactly
-#: the kind excluded above, reproduced as false candidates: 'no fix task'
-#: matched 'The flag has no fix task id recorded in metadata.';
-#: 'no follow-up task' matched 'No follow-up task ordering is enforced by
-#: the scheduler.'; 'not been filed' matched 'The escalation record shows
-#: the decision has not been filed yet.' (subject is a decision, not a
-#: task). Anchoring each to '...has been'/'task has not been filed'
-#: preserves the originating wording (still reachable as a substring)
-#: while excluding all three counterexamples. An unhyphenated 'no follow
-#: up task has been' variant sits alongside the hyphenated one since
-#: matching is plain substring containment with no whitespace/punctuation
-#: normalisation.
-#:
-#: _STOPWORDS is deliberately NOT extended with 'fix' even though it is now
-#: boilerplate from the "no fix task has been filed" wrapper: stopwording a
-#: term shrinks the denominator of every candidate's coverage computation,
-#: which makes the filter strictly LOOSER (more false drops) for every
-#: caller of _significant_terms, not just this widened class.
-_NEVER_TRACKED_PHRASES: frozenset[str] = frozenset({
-    'never converted to a tracked task',
-    'was never converted to a task',
-    'never tracked',
-    'never filed as a task',
-    'no tracked task',
-    # task 4711 additions, re-anchored by the review-amendment pass — see
-    # the docstring above for the negation-token invariant and the
-    # deliberately excluded/narrowed 'untracked', 'no task', bare 'no fix
-    # task', bare 'no follow-up task' and bare 'not been filed'.
-    'no task has been filed',
-    'no fix task has been',
-    'no follow-up task has been',
-    'no follow up task has been',
-    'no task exists',
-    'never been filed',
-    'task has not been filed',
-})
-
-#: Small English + domain stopword set for _significant_terms.  The domain
-#: words (e.g. 'never', 'tracked', 'task', 'idea') are deliberately excluded
-#: from the key-term set because they are boilerplate from the never-tracked
-#: assertion wrapper itself, not part of the distinctive idea a candidate
-#: finding is about — keeping them would dilute coverage matching against an
-#: unrelated done task that happens to also mention "task".
-_STOPWORDS: frozenset[str] = frozenset({
-    # Common English stopwords.
-    'the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'at', 'for',
-    'is', 'are', 'was', 'were', 'be', 'been', 'being', 'this', 'that',
-    'these', 'those', 'with', 'as', 'by', 'from', 'it', 'its', 'into',
-    'over', 'than', 'then', 'not', 'no', 'but', 'if', 'so', 'do', 'does',
-    'has', 'have', 'had', 'will', 'would', 'should', 'could', 'can', 'may',
-    'about', 'each', 'every', 'any', 'all', 'more', 'most', 'such', 'via',
-    'once', 'again', 'also', 'out', 'up', 'down',
-    # Domain / boilerplate words from the never-tracked assertion wrapper.
-    'never', 'tracked', 'track', 'task', 'tasks', 'converted', 'convert',
-    'idea', 'pattern', 'systemic', 'filed', 'file', 'finding', 'findings',
-})
-
-#: Splits on runs of non-alphanumeric characters — underscore and punctuation
-#: are both treated as separators so identifier-style terms like
-#: 'project_status_correction' or 'get_statuses' split into their component
-#: words, which is what lets them overlap with a done task's prose title/
-#: description.
-_TERM_SPLIT_RE: re.Pattern[str] = re.compile(r'[^a-z0-9]+')
-
-
-class _CoverageMatch(NamedTuple):
-    """The best already-tracked task covering one systemic-pattern candidate."""
-
-    project_id: str
-    task_id: Any
-    coverage: float
-    #: The matched task's ``status`` as the bulk listing reported it, or
-    #: ``None`` when it carried none (task 4864 amendment).  Read only by the
-    #: discovery path's non-``done`` preference — see
-    #: :func:`_match_extracted_tracked_tasks`' *prefer_non_done*.  Defaulted so
-    #: every pre-existing construction of this tuple is unaffected.
-    status: str | None = None
-
-
-class _TrackedTask(NamedTuple):
-    """One already-filed task, reduced to exactly what coverage matching needs.
-
-    :func:`_extract_tracked_task_terms` turns a fetched task dict into one of
-    these and drops the dict, so a project's multi-MB payload becomes
-    garbage-collectable as soon as its terms are extracted — including when a
-    caller RETAINS the result for a whole batch, as ``dedup_flags``' discovery
-    memo does.
-    """
-
-    project_id: str
-    task_id: Any
-    status: str | None
-    terms: set[str]
-
-
-def _extract_tracked_task_terms(
-    project_ids: list[str],
-    project_task_lists: list[list[Any] | None],
-) -> list[list[_TrackedTask] | None]:
-    """Extract each task's key terms, per project, aligned with *project_ids*.
-
-    The EXPENSIVE half of coverage matching, split out of
-    :func:`_match_already_tracked_candidates` so a caller matching MANY
-    candidates against the SAME backlog pays for it once rather than once per
-    candidate (task 4864 amendment).  Measured against the live dark_factory
-    backlog, term extraction alone is ~0.6s of blocking CPU for ~4.2k tasks /
-    ~8MB of description text, multiplied by the number of known projects
-    queried; memoising the raw task lists instead of these terms does NOT
-    avoid that cost, it only avoids the re-fetch.
-
-    A ``None`` entry in *project_task_lists* means that project's lookup
-    FAILED and is preserved as ``None`` in the result, so a caller can still
-    distinguish "every project errored" from "every project is empty" after
-    the raw lists are gone.  Tasks that are not dicts, that carry an ABANDONED
-    status (:data:`_ABANDONED_TASK_STATUS_VALUES` — belt-and-braces, since the
-    query already excludes them, so that a backend ignoring the ``statuses``
-    kwarg still cannot permanently silence a complaint), or whose title +
-    description yield no key terms at all cannot match and are dropped here.
-
-    Pure, sync, no I/O, no logging — safe to hand to :func:`asyncio.to_thread`
-    — and never raises.
-    """
-    extracted: list[list[_TrackedTask] | None] = []
-    for project_id, tasks in zip(project_ids, project_task_lists, strict=True):
-        if tasks is None:
-            extracted.append(None)
-            continue
-        tracked: list[_TrackedTask] = []
-        for task in tasks:
-            if not isinstance(task, dict):
-                continue
-            status = task.get('status')
-            if isinstance(status, str) and status in _ABANDONED_TASK_STATUS_VALUES:
-                continue
-            task_terms = _significant_terms(
-                f"{task.get('title') or ''} {task.get('description') or ''}"
-            )
-            if not task_terms:
-                continue
-            tracked.append(_TrackedTask(
-                project_id,
-                task.get('id'),
-                status if isinstance(status, str) else None,
-                task_terms,
-            ))
-        extracted.append(tracked)
-    return extracted
-
-
-def _match_extracted_tracked_tasks(
-    tracked: list[_TrackedTask],
-    candidate_terms: list[set[str]],
-    min_key_terms: int,
-    match_coverage: float,
-    min_task_term_precision: float,
-    *,
-    prefer_non_done: bool = False,
-) -> dict[int, _CoverageMatch]:
-    """Return ``{candidate index -> best covering task}`` over pre-extracted *tracked*.
-
-    The CHEAP half of coverage matching: the O(candidates x tasks)
-    set-intersection sweep, with no term extraction at all (that is
-    :func:`_extract_tracked_task_terms`, whose result a batching caller
-    memoises).
-
-    A candidate with fewer than *min_key_terms* distinct terms (or none at all,
-    which would otherwise divide by zero) is never matched — too little signal
-    to trust a coverage match.  A task qualifies only when it covers at least
-    *match_coverage* of the candidate's terms AND at least
-    *min_task_term_precision* of the task's own terms come from that overlap.
-
-    Among qualifying tasks the highest coverage wins, ties going to the first
-    seen.  When *prefer_non_done* is set, a non-``done`` qualifying task
-    outranks a ``done`` one REGARDLESS of coverage (task 4864 amendment): the
-    discovery path feeds its single match to a gate whose ``done`` branch is
-    bounded to :data:`_MAX_DONE_FIX_TASK_SUPPRESSION_CYCLES` cycles, so letting
-    a marginally-better ``done`` task beat a still-open one would burn that
-    ceiling and re-assert the finding — logging "the cited fix task is done yet
-    the finding keeps recurring" — while an OPEN fix task for it sits in the
-    same backlog.  Off by default, so
-    :func:`filter_already_tracked_systemic_patterns`, which only asks whether
-    the idea is tracked AT ALL, keeps its pure highest-coverage semantics.
-
-    Pure, sync, no I/O, no logging (the caller owns the drop log so it stays on
-    the event loop) — never raises.
-    """
-    def _rank(match: _CoverageMatch) -> tuple[int, float]:
-        """Sort key ``(open_rank, coverage)``.
-
-        *open_rank* is constant unless *prefer_non_done*, in which case a
-        ``done`` task ranks below every non-``done`` one at any coverage.
-        """
-        open_rank = (
-            0 if (prefer_non_done and match.status == TaskStatus.DONE.value) else 1
-        )
-        return (open_rank, match.coverage)
-
-    matches: dict[int, _CoverageMatch] = {}
-    for index, finding_terms in enumerate(candidate_terms):
-        if not finding_terms or len(finding_terms) < min_key_terms:
-            continue
-        best: _CoverageMatch | None = None
-        for entry in tracked:
-            overlap = len(finding_terms & entry.terms)
-            coverage = overlap / len(finding_terms)
-            if coverage < match_coverage:
-                continue
-            # Precision floor: an overlap that clears match_coverage can still
-            # be incidental if the task's own description is large and generic
-            # (reviewer_comprehensive, task 2416 amendment) — a qualifying task
-            # must also derive a meaningful share of its own terms from the
-            # overlap, not just happen to contain it somewhere in a much
-            # larger, unrelated body of text.
-            if overlap / len(entry.terms) < min_task_term_precision:
-                continue
-            match = _CoverageMatch(
-                entry.project_id, entry.task_id, coverage, entry.status,
-            )
-            if best is None or _rank(match) > _rank(best):
-                best = match
-        if best is not None:
-            matches[index] = best
-    return matches
-
-
-def _match_already_tracked_candidates(
-    project_ids: list[str],
-    project_task_lists: list[list[Any] | None],
-    candidate_terms: list[set[str]],
-    min_key_terms: int,
-    match_coverage: float,
-    min_task_term_precision: float,
-) -> dict[int, _CoverageMatch]:
-    """Return ``{candidate index -> best covering task}`` for the drops to make.
-
-    The whole CPU-bound half of :func:`filter_already_tracked_systemic_patterns`
-    — key-term extraction over every fetched task's title+description, then the
-    O(candidates x tasks) set-intersection sweep — as ONE pure, synchronous
-    function the caller hands to :func:`asyncio.to_thread` (task 4381
-    amendment), because run inline it stalls the whole reconciliation event
-    loop for seconds on any cycle that has a never-tracked candidate.
-
-    Since task 4864 this is a thin composition of
-    :func:`_extract_tracked_task_terms` and
-    :func:`_match_extracted_tracked_tasks` — behaviour identical, but the two
-    halves are separately callable so ``dedup_flags``' discovery path can
-    memoise the expensive extraction across a batch instead of repeating it per
-    flag.  Those two docstrings carry the measurements and the full semantics.
-
-    *project_task_lists* is positionally aligned with *project_ids*; a ``None``
-    entry means that project's lookup FAILED and is skipped (its tasks cannot
-    contribute evidence).
-
-    Pure, sync, no I/O, no logging — never raises.
-    """
-    tracked = [
-        entry
-        for per_project in _extract_tracked_task_terms(
-            project_ids, project_task_lists,
-        )
-        if per_project is not None
-        for entry in per_project
-    ]
-    return _match_extracted_tracked_tasks(
-        tracked,
-        candidate_terms,
-        min_key_terms,
-        match_coverage,
-        min_task_term_precision,
-    )
-
-
-def _asserts_never_tracked(text: str) -> bool:
-    """Return True iff *text* asserts that an idea/pattern was never tracked as a task.
-
-    Case-insensitive substring match against the fixed lexicon
-    :data:`_NEVER_TRACKED_PHRASES`, mirroring :func:`_has_correction_language`'s
-    fixed-lexicon substring approach.
-
-    Pure, sync, no I/O.
-    """
-    if not text:
-        return False
-    lowered = text.lower()
-    return any(phrase in lowered for phrase in _NEVER_TRACKED_PHRASES)
-
-
-def _significant_terms(text: str) -> set[str]:
-    """Extract the distinctive lowercase key terms from *text*.
-
-    Lowercases *text*, splits on runs of non-alphanumeric characters (see
-    :data:`_TERM_SPLIT_RE`), then drops stopwords (:data:`_STOPWORDS`) and
-    tokens shorter than 3 characters.  Returns a deduped set — callers only
-    ever measure set overlap (coverage), never sequence.
-
-    Pure, sync, no I/O.
-    """
-    if not text:
-        return set()
-    tokens = _TERM_SPLIT_RE.split(text.lower())
-    return {t for t in tokens if len(t) >= 3 and t not in _STOPWORDS}
-
-
-def _is_systemic_pattern_candidate(flag: dict[str, Any]) -> bool:
-    """Return True iff *flag* is a never-tracked systemic_pattern candidate.
-
-    A flag qualifies iff its ``category`` OR ``flag_type`` is
-    ``'systemic_pattern'`` (LLM-authored flags may carry the finding kind
-    under either field — checking both is robust to shaping/naming drift,
-    mirroring ``STALE_METADATA_FAMILY``' both-spellings robustness) AND
-    its ``description`` asserts never-tracked language per
-    :func:`_asserts_never_tracked`.
-
-    Pure, sync, no I/O.
-    """
-    category = flag.get('category')
-    flag_type = flag.get('flag_type')
-    if category != 'systemic_pattern' and flag_type != 'systemic_pattern':
-        return False
-    return _asserts_never_tracked(flag.get('description') or '')
-
-
-async def filter_already_tracked_systemic_patterns(
-    taskmaster: Any,
-    known_projects: dict[str, str] | None,
-    flags: list[dict[str, Any]],
-    *,
-    min_key_terms: int = 4,
-    match_coverage: float = 0.75,
-    min_task_term_precision: float = 0.2,
-) -> list[dict[str, Any]]:
-    """Drop systemic_pattern 'never tracked' findings already covered by a filed task.
-
-    Hardens against the e61b38f9/1938 false-positive incident: Stage 1 asserted
-    an idea ("diff project_status_correction cache vs live get_statuses every
-    cycle") was never converted to a tracked task, despite dark_factory task
-    1938 (done, merged 2026-07-01) already implementing it — the false finding
-    spawned duplicate dark_factory task 2412.
-
-    A flag is a CANDIDATE iff :func:`_is_systemic_pattern_candidate` returns
-    True for it.  Non-candidate flags always pass through unchanged, and when
-    there are ZERO candidates in the batch this returns immediately WITHOUT
-    issuing any ``get_tasks`` call at all.
-
-    A candidate whose :func:`_significant_terms` count is below
-    ``min_key_terms`` is KEPT unconditionally, with no match attempted —
-    too few distinctive terms to trust a coverage match.  Otherwise, fetches
-    each known project's non-cancelled tasks ONCE via ``taskmaster.get_tasks(
-    project_root, statuses=_NON_CANCELLED_TASK_STATUSES)`` and precomputes
-    each task's key terms from ``title`` + ``description``
-    (:func:`_significant_terms`).  A candidate is DROPPED iff some tracked
-    task's key terms cover at least ``match_coverage`` (fraction) of the
-    candidate's own key terms (extracted from its ``description``):
-    ``|finding_terms ∩ task_terms| / |finding_terms|``, AND that same task's
-    own terms are not so broad that the overlap is incidental —
-    ``|finding_terms ∩ task_terms| / |task_terms|`` must also be at least
-    ``min_task_term_precision`` (default 0.2).  This precision floor guards
-    against a verbose, unrelated task whose large title+description happens
-    to sweep up most of a narrow finding's key terms by coincidence
-    (reviewer_comprehensive, task 2416 amendment pass): such a task's own
-    term set is large relative to the overlap, so its precision is low even
-    when its coverage of the finding clears ``match_coverage``. Both
-    thresholds are evaluated per tracked task and maximised (by coverage)
-    over all *qualifying* tasks.  Order-preserving: surviving flags keep
-    their original relative order.
-
-    **"Filed and not cancelled", NOT done-only (task 4381).**  This
-    SUPERSEDES task 2416's original ``statuses=['done']`` pin and its
-    "task 2412 cannot self-suppress its own duplicate finding" rationale.
-    Under Leo's 2026-08-17 ruling (esc-3841-1) a task that has merely been
-    FILED — pending, blocked, in-progress, review, deferred, infra-hold,
-    merge-deferred or done — now DOES suppress, because the finding's own
-    complaint is literally that no task was filed; answering it with "one is
-    filed but has not landed yet" is a correct answer.  The accepted
-    consequence, stated rather than discovered later: a finding that itself
-    spawned a still-pending task now self-suppresses on the next cycle.  The
-    live repro was exactly this shape — dark_factory 3833/3839 were
-    blocked/pending, which is why the observed flag survived the done-only
-    filter.  ``cancelled`` is the one excluded status: a cancelled task means
-    the work was explicitly abandoned, so letting it suppress would silence
-    the complaint forever.  The vocabulary is DERIVED from
-    :data:`_NON_CANCELLED_TASK_STATUSES` (itself derived from
-    ``shared.task_statuses.TaskStatus``), and a task whose ``status`` is
-    ``'cancelled'`` is ALSO skipped client-side, so a backend that ignores
-    the ``statuses`` kwarg still cannot cause a false suppression.
-
-    **All known projects are queried** — unlike :func:`dedup_flags`'
-    cross-project fix-task gate, which is deliberately FOREIGN-project-only.
-    The distinction matters: that gate matches on cited-task IDENTITY, where
-    a finding's own subject task is routinely its own first citation, so a
-    same-project match would make every such flag self-suppress.  This filter
-    matches on TEXT coverage, where a same-project match is genuine evidence
-    — the original 1938/2412 incident was entirely intra-dark_factory.
-
-    **Fail-open** in every direction, mirroring
-    :func:`filter_terminal_metadata_flags`'s drop-only-on-positive-
-    confirmation posture (losing a genuine systemic-pattern signal is worse
-    than one extra dedup cycle):
-
-    * A falsy ``taskmaster`` or ``known_projects`` degrades to a no-op
-      ``list(flags)`` pass-through with no ``get_tasks`` call — e.g. a
-      harness/test that never populates the cross-project routing map.
-    * A ``get_tasks`` exception (other than ``asyncio.CancelledError`` /
-      ``KeyboardInterrupt`` / ``SystemExit``, which re-raise) is logged and
-      that ONE project is skipped; the remaining projects still contribute,
-      so a single unreachable backend cannot blind the whole filter.  When
-      EVERY project errors the result is KEEP-all, which preserves the
-      original single-project contract exactly.
-    * A malformed result (not a dict, or missing/None/non-list ``'tasks'``)
-      is treated as zero tasks for that project — every candidate survives
-      the matching loop with coverage 0.
-
-    A structured ``logger.info('reconciliation.systemic_pattern_already_tracked_dropped',
-    ...)`` is emitted per dropped flag with the matched task's owning
-    project_id and id plus the finding's key terms, mirroring the sibling
-    filters' drop observability.
-
-    Args:
-        taskmaster: Object with an async ``get_tasks(project_root, *,
-            statuses=[...])`` method, typically ``self.taskmaster`` in
-            MemoryConsolidator.
-        known_projects: The harness cross-project routing map
-            ``{project_id: project_root}`` (``self.known_projects`` on any
-            stage), matching :func:`filter_false_phantom_task_creation_flags`'
-            parameter shape.
-        flags: List of flag dicts from Stage 1 ``items_flagged``.
-        min_key_terms: Minimum distinct key terms a candidate must have
-            before a match is even attempted (default 4).
-        match_coverage: Minimum key-term coverage fraction required to drop a
-            candidate (default 0.75).
-        min_task_term_precision: Minimum fraction of a qualifying task's OWN
-            key terms that must be part of the overlap (default 0.2) — a
-            precision floor that keeps a large, generic task description from
-            coincidentally outweighing a narrow finding's coverage match.
-
-    Returns:
-        Filtered list with already-tracked systemic_pattern flags removed.
-    """
-    if not taskmaster or not known_projects:
-        # Degrade to a no-op pass-through — mirrors filter_terminal_metadata_flags
-        # / filter_false_absence_flags (task 2416 step-8).
-        return list(flags)
-
-    candidate_positions: list[int] = []
-    candidate_terms: list[set[str]] = []
-    for i, flag in enumerate(flags):
-        if _is_systemic_pattern_candidate(flag):
-            candidate_positions.append(i)
-            candidate_terms.append(_significant_terms(flag.get('description') or ''))
-
-    if not candidate_positions:
-        # No candidates at all — skip the get_tasks fan-out entirely, not just
-        # the matching loop below (scope guard, task 2416 step-6).  This guard
-        # is what bounds the added cost of querying N projects with 8 statuses
-        # instead of 1 project with 1: a batch with no never-tracked
-        # systemic_pattern candidate (the common case) issues no I/O at all.
-        return list(flags)
-
-    lookup_projects = [
-        (project_id, root) for project_id, root in known_projects.items() if root
-    ]
-    if not lookup_projects:
-        return list(flags)
-
-    async def _safe_get_tasks(project_root: str) -> list[Any] | None:
-        """Fetch one project's non-cancelled tasks; None iff the lookup FAILED.
-
-        Per-project fail-open (task 4381): one unreachable backend must not
-        blind the filter to every other known project.  A malformed-but-
-        successful result is normalised to ``[]`` (zero tasks) rather than
-        None, so it is not miscounted as an error by the all-projects-failed
-        KEEP-all check.
-        """
-        try:
-            result = await taskmaster.get_tasks(
-                project_root, statuses=_NON_CANCELLED_TASK_STATUSES,
-            )
-        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-            raise
-        except Exception as exc:
-            # WARN, not info: one project's backend being unreachable degrades
-            # this filter's coverage, and the silent-fallthrough gate requires
-            # a degraded empty/None return to be audible at WARN+.
-            logger.warning(
-                'reconciliation.systemic_pattern_already_tracked_get_tasks_error '
-                'project_root=%s error=%s',
-                project_root, exc,
-            )
-            return None
-        # Tolerate a malformed result (not a dict, or missing/None/non-list
-        # 'tasks') — degrades to "zero tasks", so every candidate KEEPS below.
-        tasks = result.get('tasks') if isinstance(result, dict) else None
-        return list(tasks) if isinstance(tasks, list) else []
-
-    # PLAIN gather (no return_exceptions) — _safe_get_tasks already normalises
-    # every failure to None, which is what tests/test_gather_convention_guard.py
-    # requires of any gather under src/fused_memory.
-    project_results = await asyncio.gather(
-        *(_safe_get_tasks(root) for _project_id, root in lookup_projects)
-    )
-
-    if all(result is None for result in project_results):
-        # EVERY known project errored — fail-open KEEP-all, preserving the
-        # single-project KEEP-all-on-error contract this filter shipped with.
-        return list(flags)
-
-    # Term extraction + the coverage sweep are pure CPU over every fetched
-    # task's title+description across every known project — seconds of blocking
-    # work on a big backlog — so they run OFF the event loop (task 4381
-    # amendment).  See _match_already_tracked_candidates for the measurements.
-    matches = await asyncio.to_thread(
-        _match_already_tracked_candidates,
-        [project_id for project_id, _root in lookup_projects],
-        project_results,
-        candidate_terms,
-        min_key_terms,
-        match_coverage,
-        min_task_term_precision,
-    )
-    # Release every project's task payload now that only the slim term sets
-    # inside the matcher were needed — these lists are multi-MB per project.
-    del project_results
-
-    drop_positions: set[int] = set()
-    for index, match in matches.items():
-        drop_positions.add(candidate_positions[index])
-        logger.info(
-            'reconciliation.systemic_pattern_already_tracked_dropped '
-            'matched_project_id=%s matched_task_id=%s coverage=%.2f '
-            'finding_terms=%s',
-            match.project_id, match.task_id, match.coverage,
-            sorted(candidate_terms[index]),
-        )
-
-    return [flag for i, flag in enumerate(flags) if i not in drop_positions]
-
-
-# --------------------------------------------------------------------------- #
 # Deterministic cross-project fix-task DISCOVERY (task 4864)
 # --------------------------------------------------------------------------- #
 
 #: Match thresholds for :func:`_discover_foreign_fix_task_citations`.
 #:
-#: Deliberately the SAME values :func:`filter_already_tracked_systemic_patterns`
+#: Deliberately the SAME values ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns``
 #: defaults to (min_key_terms=4, match_coverage=0.75,
 #: min_task_term_precision=0.2), named here so the reuse is a stated contract
 #: rather than a coincidence of two default arguments that could drift apart.
@@ -3999,7 +2901,7 @@ async def filter_already_tracked_systemic_patterns(
 #: additionally STRICTER than that filter at the same numbers: its result must
 #: still survive the task-4381 gate's HIT-only, foreign-only, non-cancelled and
 #: done-bounded checks before anything is suppressed, whereas
-#: filter_already_tracked_systemic_patterns drops on text coverage alone.
+#: ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns`` drops on text coverage alone.
 _DISCOVERY_MIN_KEY_TERMS: int = 4
 _DISCOVERY_MATCH_COVERAGE: float = 0.75
 _DISCOVERY_MIN_TASK_TERM_PRECISION: float = 0.2
@@ -4011,7 +2913,7 @@ async def _discover_foreign_fix_task_citations(
     project_id: str,
     candidates: list[dict[str, Any]],
     *,
-    tracked_terms_cache: dict[str, list[_TrackedTask] | None] | None = None,
+    tracked_terms_cache: dict[str, list[TrackedTask] | None] | None = None,
     get_task_cache: dict[tuple[str, str], Any] | None = None,
     min_key_terms: int = _DISCOVERY_MIN_KEY_TERMS,
     match_coverage: float = _DISCOVERY_MATCH_COVERAGE,
@@ -4046,21 +2948,21 @@ async def _discover_foreign_fix_task_citations(
     HIT at all — strictly worse than the inertness this fixes.  This function
     therefore takes the flags read-only and never mutates them.
 
-    **Reused wholesale**: :func:`_significant_terms` for candidate terms and
-    :func:`_match_already_tracked_candidates` for the matching sweep — the
-    same pure, ``asyncio.to_thread``-safe matcher
-    :func:`filter_already_tracked_systemic_patterns` uses, called off the
+    **Reused wholesale**: :func:`significant_terms` for candidate terms and
+    :func:`extract_tracked_task_terms` plus :func:`match_extracted_tracked_tasks`
+    for the matching sweep — the same pure, ``asyncio.to_thread``-safe matcher
+    ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns`` uses, called off the
     event loop for the same reason (~0.6s of blocking CPU per project on a
     real backlog), including its client-side
-    :data:`_ABANDONED_TASK_STATUS_VALUES` skip so a backend that ignores the
+    :data:`ABANDONED_TASK_STATUS_VALUES` skip so a backend that ignores the
     ``statuses`` kwarg still cannot let a CANCELLED task be discovered and
     silence a complaint forever.
 
     **CANDIDACY IS NARROWED TO THE COMPLAINT CLASS THE GATE ANSWERS**
     (task 4864 amendment).  A candidate is only matched when its description
     actually ASSERTS that nothing has been filed, per
-    :func:`_asserts_never_tracked` — the same lexicon
-    :func:`_is_systemic_pattern_candidate` uses, widened by task 4711 to reach
+    :func:`asserts_never_tracked` — the same lexicon
+    ``flag_filters/systemic_pattern.py::_is_systemic_pattern_candidate`` uses, widened by task 4711 to reach
     the "no fix task has been filed" wording.  Without that predicate this
     would apply to EVERY carried-forward flag, replacing the citation path's
     anchor (an LLM's judgment that the cited task FIXES the finding) with bare
@@ -4071,7 +2973,7 @@ async def _discover_foreign_fix_task_citations(
     the flags that actually make the assertion.
 
     **A ``done`` match NEVER beats an open one** (*prefer_non_done*, see
-    :func:`_match_extracted_tracked_tasks`).  Exactly one citation is
+    :func:`match_extracted_tracked_tasks`).  Exactly one citation is
     synthesised per candidate, and the gate bounds a ``done`` fix task to
     :data:`_MAX_DONE_FIX_TASK_SUPPRESSION_CYCLES` cycles — so a marginally
     better-covering ``done`` task winning over a still-open one would burn that
@@ -4079,7 +2981,7 @@ async def _discover_foreign_fix_task_citations(
     the same backlog.
 
     **FOREIGN-ONLY**, mirroring :func:`_resolve_live_cross_project_fix_task`
-    rather than :func:`filter_already_tracked_systemic_patterns`: the running
+    rather than ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns``: the running
     *project_id* is never queried at all.  A finding's own subject task lives
     in its own project and routinely covers the finding's own wording, so a
     same-project match would make every such flag self-suppress.
@@ -4100,7 +3002,7 @@ async def _discover_foreign_fix_task_citations(
     from the bulk listing, and a citation is only synthesised when that read
     positively confirms a titled record.  That is what makes a discovered
     citation corroborate BY CONSTRUCTION under
-    :func:`_titles_corroborate`, so the discovered path takes the gate's
+    :func:`titles_corroborate`, so the discovered path takes the gate's
     strongly-corroborated (INFO) branch and never its weakly-corroborated
     (WARNING) one — the WARNING stays a signal about genuinely stale
     LLM-authored citations.
@@ -4117,13 +3019,13 @@ async def _discover_foreign_fix_task_citations(
             batch shape is kept because the reused matcher is batch-shaped and
             a single ``to_thread`` hop can serve any number of candidates.
         tracked_terms_cache: OPTIONAL ``project_id ->
-            list[_TrackedTask] | None`` memo shared by the caller across every
+            list[TrackedTask] | None`` memo shared by the caller across every
             flag in one batch, so N qualifying flags fetch AND term-extract
             each project's backlog ONCE, not N times.  It holds the EXTRACTED
             TERMS rather than the raw ``get_tasks`` payloads deliberately
             (task 4864 amendment): extraction — not the fetch — is the
             expensive half (~0.6s of blocking CPU per ~4.2k-task project, see
-            :func:`_extract_tracked_task_terms`), so memoising the payloads
+            :func:`extract_tracked_task_terms`), so memoising the payloads
             alone would still pay it once per flag while additionally pinning
             tens of MB of task dicts live for the whole ``dedup_flags`` call.
             A failed lookup caches ``None`` and is not retried within the
@@ -4158,8 +3060,8 @@ async def _discover_foreign_fix_task_citations(
     for flag in candidates:
         description = (flag.get('description') or '') if isinstance(flag, dict) else ''
         candidate_terms.append(
-            _significant_terms(description)
-            if _asserts_never_tracked(description)
+            significant_terms(description)
+            if asserts_never_tracked(description)
             else set()
         )
     if not any(len(terms) >= min_key_terms for terms in candidate_terms):
@@ -4183,14 +3085,14 @@ async def _discover_foreign_fix_task_citations(
         """Fetch one project's non-cancelled tasks; None iff the lookup FAILED.
 
         Same per-project fail-open shape as
-        :func:`filter_already_tracked_systemic_patterns`' closure: one
+        ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns``' closure: one
         unreachable backend must not blind discovery to every other project,
         and a malformed-but-successful result normalises to ``[]`` rather than
         None so it is not miscounted as an error.
         """
         try:
             result = await taskmaster.get_tasks(
-                project_root, statuses=_NON_CANCELLED_TASK_STATUSES,
+                project_root, statuses=NON_CANCELLED_TASK_STATUSES,
             )
         except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
             raise
@@ -4221,7 +3123,7 @@ async def _discover_foreign_fix_task_citations(
         # after.  Memoising `fetched` instead would re-extract every task of
         # every foreign project for every qualifying flag.
         extracted = await asyncio.to_thread(
-            _extract_tracked_task_terms,
+            extract_tracked_task_terms,
             [cited_project_id for cited_project_id, _root in uncached],
             fetched,
         )
@@ -4243,9 +3145,9 @@ async def _discover_foreign_fix_task_citations(
     # The coverage sweep is still pure CPU over every extracted task; run it
     # OFF the event loop exactly as the sibling filter does.  prefer_non_done
     # keeps an already-`done` task from beating a still-open one — see
-    # _match_extracted_tracked_tasks.
+    # match_extracted_tracked_tasks.
     matches = await asyncio.to_thread(
-        _match_extracted_tracked_tasks,
+        match_extracted_tracked_tasks,
         [entry for tracked in per_project if tracked is not None for entry in tracked],
         candidate_terms,
         min_key_terms,
@@ -4310,75 +3212,12 @@ async def _discover_foreign_fix_task_citations(
 
 
 # --------------------------------------------------------------------------- #
-# Task-count snapshot finding filter for Stage 3
-# --------------------------------------------------------------------------- #
-
-#: Categories that are subject to snapshot suppression.  Only flags
-#: in these categories whose text matches the task-count-snapshot signature are
-#: dropped; all other categories pass through unchanged (fail-open).
-_SUPPRESSED_SNAPSHOT_CATEGORIES: frozenset[str] = frozenset({
-    'missing_knowledge',
-    'memory_stale',
-})
-
-#: Case-insensitive marker substrings that identify a finding as being about a
-#: task-count snapshot temporal_fact edge.  The list targets the absence-wording
-#: shape used by Stage-3 LLM findings (no raw numbers) — catching both
-#: 'task-count snapshot' phrasings and the temporal_fact category reference.
-#:
-#: The numeric-signal branch (is_count_snapshot) handles memory_stale findings
-#: that quote raw paired count strings; these markers handle the missing_knowledge
-#: 'absence' shape that carries no numbers.
-#:
-#: NOTE: bare 'count snapshot' / 'count-snapshot' are intentionally excluded —
-#: they are substrings of unrelated phrases such as 'account snapshot', which
-#: could cause legitimate findings to be silently suppressed.  The more specific
-#: 'task-count snapshot' and 'task count snapshot' already subsume all intended
-#: phrasings produced by the Stage-3 LLM.
-_TASK_COUNT_SNAPSHOT_MARKERS: tuple[str, ...] = (
-    'task-count snapshot',
-    'task count snapshot',
-    'snapshot temporal_fact',
-    'snapshot temporal fact',
-    'task-count temporal',
-)
-
-
-def _is_task_count_snapshot_finding(flag: dict[str, Any]) -> bool:
-    """Return True iff *flag* is about a task-count snapshot temporal_fact edge.
-
-    Combines two detection strategies:
-    1. Marker-phrase scan (catches missing_knowledge 'absence' findings that
-       carry no raw count numbers): the combined description + suggested_action
-       text contains any substring from :data:`_TASK_COUNT_SNAPSHOT_MARKERS`
-       (case-insensitive).
-    2. ``is_count_snapshot`` from recon_prose_grammar (catches memory_stale findings
-       that quote raw paired count strings like '607 done / 148 cancelled').
-
-    Pure, sync, no I/O.
-    """
-    from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
-
-    description = flag.get('description') or ''
-    suggested_action = flag.get('suggested_action') or ''
-    combined = f'{description} {suggested_action}'.lower()
-
-    # Branch 1: marker-phrase scan
-    if any(marker in combined for marker in _TASK_COUNT_SNAPSHOT_MARKERS):
-        return True
-
-    # Branch 2: raw count-string detection (handles numeric memory_stale shape)
-    return is_count_snapshot(f'{description} {suggested_action}')
-
-
-# --------------------------------------------------------------------------- #
 # Retired-contamination-ceiling finding filter for Stage 3 (task-2818/2826)
 # --------------------------------------------------------------------------- #
 
 #: Categories that are subject to contamination-ceiling suppression.  Only flags
 #: in these categories whose text matches the contamination-ceiling signature are
-#: dropped; all other categories pass through unchanged (fail-open).  Mirrors
-#: :data:`_SUPPRESSED_SNAPSHOT_CATEGORIES`.
+#: dropped; all other categories pass through unchanged (fail-open).
 _SUPPRESSED_CEILING_CATEGORIES: frozenset[str] = frozenset({
     'missing_knowledge',
     'memory_stale',
@@ -4400,8 +3239,7 @@ _SUPPRESSED_CEILING_CATEGORIES: frozenset[str] = frozenset({
 #: Stage-3 LLM actually produces ('contamination ceiling guardrail', 'task-ID
 #: ceiling guardrail', 'ID-magnitude ceiling guardrail') are already subsumed as
 #: substrings of these qualified markers, so no separate bare-'... guardrail'
-#: marker is needed to catch them.  This keeps the blast radius tight — exactly
-#: mirroring the bare-'count snapshot' exclusion in :data:`_TASK_COUNT_SNAPSHOT_MARKERS`.
+#: marker is needed to catch them.  This keeps the blast radius tight.
 _CONTAMINATION_CEILING_MARKERS: tuple[str, ...] = (
     'contamination ceiling',
     'contamination-ceiling',
@@ -4417,10 +3255,8 @@ def _is_contamination_ceiling_finding(flag: dict[str, Any]) -> bool:
     Case-insensitive substring scan of the combined ``description`` +
     ``suggested_action`` text against :data:`_CONTAMINATION_CEILING_MARKERS`.
 
-    Unlike :func:`_is_task_count_snapshot_finding`, there is NO numeric
-    (``is_count_snapshot``) branch — the retired ceiling was a hand-maintained
-    task-ID threshold, not a paired count string, so a marker-phrase scan is the
-    only applicable strategy.
+    The retired ceiling was a hand-maintained task-ID threshold, not a paired
+    count string, so a marker-phrase scan is the only applicable strategy.
 
     Pure, sync, no I/O.
     """
@@ -4475,7 +3311,7 @@ async def acknowledge_flag_marker(
 
     Args:
         memory_service: Service exposing ``.recon_ledger`` (a
-            :class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore`).
+            :class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore`).
         project_id: Project scope for the ledger lookup/update.
         run_id: Current reconciliation run identifier; stamped as both
             ``addressed_by`` and ``addressed_run_id``.
@@ -4616,33 +3452,6 @@ async def acknowledge_resolved_flags(
         else:
             total += result
     return total
-
-
-def filter_task_count_snapshot_findings(
-    flags: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Drop Stage-3 findings that a task-count snapshot is missing or stale.
-
-    No project writes a task-count snapshot (task 10081), so such a finding is
-    a false positive everywhere. A flag is dropped iff its ``category`` is in
-    :data:`_SUPPRESSED_SNAPSHOT_CATEGORIES` and
-    :func:`_is_task_count_snapshot_finding` matches it; every other flag passes
-    through, with a ``logger.debug`` line per drop.
-    """
-    kept: list[dict[str, Any]] = []
-    for flag in flags:
-        category = flag.get('category') or ''
-        if category in _SUPPRESSED_SNAPSHOT_CATEGORIES and _is_task_count_snapshot_finding(flag):
-            logger.debug(
-                'filter_task_count_snapshot_findings: dropping %s finding for task_id=%s '
-                '(no project keeps a task-count snapshot)',
-                category,
-                flag.get('task_id'),
-            )
-        else:
-            kept.append(flag)
-
-    return kept
 
 
 def filter_contamination_ceiling_findings(
@@ -4949,7 +3758,8 @@ async def filter_style_only_authorship_flags(
 #: ``'memory_cluster_growth_detected'``).
 #:
 #: That token arm is deliberately BROADER than the sibling families
-#: (:data:`STALE_METADATA_FAMILY`, :data:`STALE_BULK_GET_STATUSES_FAMILY`,
+#: (``flag_filters/task_state_refutations.py::STALE_METADATA_FAMILY``,
+#: ``flag_filters/task_state_refutations.py::STALE_BULK_GET_STATUSES_FAMILY``,
 #: :data:`AUTHORSHIP_SUSPICION_FAMILY`), which match only canonical variants
 #: of their spellings and carry no ``unseen_spelling_tokens``.  Over-matching
 #: is safe HERE in a way it is not for :func:`filter_suppressed`, whose family
@@ -5090,11 +3900,6 @@ def _flag_candidate_task_ids(flag: dict[str, Any]) -> list[str]:
        ``project_id`` is deliberately NOT filtered on; see
        :func:`filter_accounted_cluster_growth_flags`' docstring.
 
-    NOT :func:`_decompose_suppression_task_id`: that helper's contract reserves
-    comma-decomposition for suppression LEDGER rows and states that a flag's
-    own task_id is never split by it.  ``parse_flag_subject`` is the separate
-    splitter for a flag's own task_id.
-
     Total over malformed LLM-authored input.  Results are deduped ACROSS both
     channels, keeping first position; returns ``[]`` when nothing resolvable
     is present.
@@ -5203,7 +4008,7 @@ async def _drop_flags_accounted_in_task_text(
     # a task whose text is unreadable can neither confirm a drop nor veto one.
     lookup_results: list[Any] = await asyncio.gather(
         *[
-            _safe_get_task_or_none(
+            safe_get_task_or_none(
                 taskmaster,
                 tid,
                 project_root,
@@ -5379,7 +4184,7 @@ async def filter_already_recorded_caveat_flags(
 
     **Fail direction is KEEP** on any erroring or inconclusive ``get_task``,
     deliberately the opposite of the fail-closed
-    :func:`filter_false_absence_flags`.  That sibling guards an irreversible
+    ``flag_filters/task_state_refutations.py::filter_false_absence_flags``.  That sibling guards an irreversible
     ``delete_memory``; here a wrong KEEP costs one extra cycle, while a wrong
     DROP would silence a genuinely missing caveat on every cycle.
 

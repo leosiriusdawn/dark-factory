@@ -67,7 +67,7 @@ class TestConfigRole:
 
     @pytest.mark.parametrize(
         'dispatch_name',
-        ['reviewer_', 'reviewerx', 'Architect', ''],
+        ['reviewer_', 'reviewerx', 'Architect', '', 'triage'],
     )
     def test_names_outside_the_vocabulary_are_rejected(self, dispatch_name: str) -> None:
         with pytest.raises(UnknownRole) as caught:

@@ -12,15 +12,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import builtins
 import functools
-import glob
 import importlib.util
-import inspect
 import io
-import ipaddress
 import json
-import linecache
 import os
 import pathlib
 import re
@@ -40,6 +35,8 @@ from types import FrameType, MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Any
 
 import pytest
+
+import df_pytest_interception as interception
 
 if TYPE_CHECKING:
     import coverage
@@ -77,6 +74,12 @@ _INFRASTRUCTURE_PACKAGES = (
 )
 _INFRASTRUCTURE_ROOT_FILES = ('df_verify_cache_plugin.py',)
 _TRANSPARENT_ROOT_FILES = ('df_pytest_isolation.py', 'df_pytest_child_env.py')
+#: The shared layer's wrappers run the test's own calls, so it is walked through too.
+_INTERCEPTION_FILE = os.path.abspath(interception.__file__)
+_OBSERVED_KINDS = frozenset({
+    interception.Read, interception.SourceLines, interception.Probe, interception.Stat, interception.Listing,
+    interception.Spawn, interception.Connect, interception.Bind,
+})
 _ENFORCEMENT_ADVICE = (
     'A test that reads outside the tracked tree, runs a subprocess in the repository or opens a network '
     f'connection must declare it with @pytest.mark.{REPO_STATE_MARKER} '
@@ -243,18 +246,19 @@ def classify_subprocess(
     return Access(AccessKind.SUBPROCESS, target, read_class, f'subprocess runs in {place.value} at {target}')
 
 
-def classify_connect(family: int, address: object, scope: ObservationScope, *, bound: Collection[int]) -> Access:
-    """A connection to *address*: keyless only to a loopback port this process
-    bound, or to a unix socket under the session basetemp."""
+def classify_connect(connect: interception.Connect, scope: ObservationScope, *, bound: Collection[int]) -> Access:
+    """A connection: keyless only to a loopback port this process bound, or to a
+    unix socket under the session basetemp."""
+    family, address = connect.family, connect.address
     if family == socket.AF_UNIX and isinstance(address, str | bytes):
         target = os.fsdecode(address)
         if target.startswith('/') and _under(os.path.normpath(target), scope.test_tmp):
             return Access(AccessKind.CONNECT, target, ReadClass.SCRATCH, f'unix socket {target} under the session basetemp')
         return Access(AccessKind.CONNECT, target, ReadClass.UNKEYABLE, f'connection to unix socket {target}')
-    if family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and len(address) >= 2:
-        host, port = str(address[0]), address[1]
+    if connect.endpoint is not None:
+        host, port = connect.endpoint
         target = f'{host}:{port}'
-        if _is_loopback(host) and port in bound:
+        if connect.is_loopback and port in bound:
             return Access(AccessKind.CONNECT, target, ReadClass.SCRATCH, f'connection to {target}, a port this process bound')
         return Access(
             AccessKind.CONNECT, target, ReadClass.UNKEYABLE,
@@ -279,7 +283,9 @@ def arm_verify_cache_plugin(config: pytest.Config) -> None:
     config.addinivalue_line('markers', _MARKER_LINE)
     modes = modes_from_environ(os.environ)
     if modes.observes:
-        config.pluginmanager.register(_VerifyCachePlugin(modes), PLUGIN_NAME)
+        plugin = _VerifyCachePlugin(modes)
+        config.pluginmanager.register(plugin, PLUGIN_NAME)
+        config.add_cleanup(interception.listen(_OBSERVED_KINDS, plugin._on_call))
     if modes.replay is not None:
         config.pluginmanager.register(_ReplayPlugin(read_replay_manifest(modes.replay), config), REPLAY_PLUGIN_NAME)
 
@@ -342,11 +348,9 @@ class _VerifyCachePlugin:
         if self._recorder is None:
             return (yield)
         self._observation = self._collection
-        saved = _install_patches(self)
         try:
             return (yield)
         finally:
-            _restore_patches(saved)
             self._observation = None
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
@@ -361,11 +365,9 @@ class _VerifyCachePlugin:
         if self._recorder is not None:
             self._recorder.enter(item)
         hidden = _hide_session_env()
-        saved = _install_patches(self)
         try:
             return (yield)
         finally:
-            _restore_patches(saved)
             os.environ.update(hidden)
             self._observation = None
             if self._recorder is not None:
@@ -408,14 +410,37 @@ class _VerifyCachePlugin:
         if self._recorder is not None:
             self._recorder.finish(session.config, self._scope, self._collection)
 
+    def _on_call(self, call: interception.Call, frame: FrameType | None) -> None:
+        if self._observation is None:
+            return
+        match call:
+            case interception.Read(path=path, base=base) | interception.Probe(path=path, base=base):
+                self.note_read(frame, path, base=base)
+            case interception.SourceLines():
+                self.note_source_read(frame, call.filename)
+            case interception.Stat():
+                self.note_direct_read(frame, call.path, base=call.base)
+            case interception.Listing():
+                self.note_listing(frame, call.path)
+            case interception.Spawn():
+                self.note_spawn(frame, call)
+            case interception.Connect():
+                self.note_connect(frame, call)
+            case interception.Bind():
+                self.note_bind(call)
+
     def note_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
         if self._watching(frame):
             self._note_read(path, base)
 
-    def note_direct_read(self, frame: FrameType, path: Any, *, base: str | None = None) -> None:
+    def note_direct_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
         """A read counted only when *frame*, its immediate caller, is the test's own code."""
-        if self._observation is not None and self._origins.own(frame):
+        if self._observation is not None and frame is not None and self._origins.own(frame):
             self._note_read(path, base)
+
+    def note_source_read(self, frame: FrameType | None, filename: str) -> None:
+        if self._watching(frame) and os.path.isabs(filename) and os.path.exists(filename):
+            self._note_read(filename, None)
 
     def _note_read(self, path: Any, base: str | None) -> None:
         try:
@@ -428,13 +453,13 @@ class _VerifyCachePlugin:
             functools.partial(_classify_absolute_read, existed=os.path.exists(target)), target, resolved,
         )
 
-    def note_spawn(self, frame: FrameType | None, arguments: Mapping[str, Any]) -> None:
+    def note_spawn(self, frame: FrameType | None, call: interception.Spawn) -> None:
         if not self._watching(frame):
             return
-        cwd = arguments.get('cwd')
+        cwd = call.cwd
         try:
             child_cwd = os.getcwd() if cwd is None else _anchored(cwd, None)
-            spawn = _spawn(arguments, child_cwd)
+            spawn = _spawn(call, child_cwd)
         except _BOOKKEEPING_FAILURES as exc:
             self._pend(functools.partial(_unplaced, AccessKind.SUBPROCESS, repr(cwd), _failure(exc)))
             return
@@ -453,13 +478,14 @@ class _VerifyCachePlugin:
             functools.partial(_classify_absolute_listing, existed=os.path.isdir(target)), target, resolved,
         )
 
-    def note_connect(self, frame: FrameType | None, family: int, address: object) -> None:
+    def note_connect(self, frame: FrameType | None, call: interception.Connect) -> None:
         if self._watching(frame):
-            self._pend(functools.partial(classify_connect, family, address, bound=self._bound))
+            self._pend(functools.partial(classify_connect, call, bound=self._bound))
 
-    def note_bind(self, sock: socket.socket) -> None:
-        if sock.family in (socket.AF_INET, socket.AF_INET6):
-            self._bound.add(sock.getsockname()[1])
+    def note_bind(self, call: interception.Bind) -> None:
+        endpoint = call.endpoint
+        if endpoint is not None:
+            self._bound.add(endpoint[1])
 
     def _watching(self, frame: FrameType | None) -> bool:
         return self._observation is not None and self._origins.attributed(frame)
@@ -1029,6 +1055,7 @@ class _OriginIndex:
         self._libraries = (
             *(os.fspath(root) for root in environment_roots),
             *(os.fspath(REPO_ROOT / name) for name in _TRANSPARENT_ROOT_FILES),
+            _INTERCEPTION_FILE,
         )
         self._origins: dict[str, _Origin] = {}
 
@@ -1064,200 +1091,12 @@ class _OriginIndex:
         return _Origin.TEST
 
 
-def _observed_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_open(file: Any, mode: Any = 'r', *args: Any, **kwargs: Any) -> Any:
-        if _mode_reads(mode) and not isinstance(file, int):
-            plugin.note_read(sys._getframe(1), file)
-        return original(file, mode, *args, **kwargs)
-    return observed_open
-
-
-def _observed_path_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_path_open(self: pathlib.Path, mode: Any = 'r', *args: Any, **kwargs: Any) -> Any:
-        if _mode_reads(mode):
-            plugin.note_read(sys._getframe(1), self)
-        return original(self, mode, *args, **kwargs)
-    return observed_path_open
-
-
-def _observed_os_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_os_open(path: Any, flags: int, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
-        if _flags_read(flags) and not isinstance(path, int):
-            plugin.note_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
-        return original(path, flags, *args, dir_fd=dir_fd, **kwargs)
-    return observed_os_open
-
-
-def _observed_getlines(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    """linecache reads source through tokenize's own captured ``open``, or from
-    its cache with no open at all, so ``inspect.getsource`` of a body the test
-    never calls is seen here, where every source read lands."""
-    @functools.wraps(original)
-    def observed_getlines(filename: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(filename, str) and os.path.isabs(filename) and os.path.exists(filename):
-            plugin.note_read(sys._getframe(1), filename)
-        return original(filename, *args, **kwargs)
-    return observed_getlines
-
-
-def _observed_popen_init(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    signature = inspect.signature(original)
-
-    @functools.wraps(original)
-    def observed_popen_init(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> None:
-        try:
-            arguments = signature.bind(self, *args, **kwargs).arguments
-        except TypeError:
-            return original(self, *args, **kwargs)
-        plugin.note_spawn(sys._getframe(1), arguments)
-        return original(self, *args, **kwargs)
-    return observed_popen_init
-
-
-def _observed_listing(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_listing(path: Any = None, *args: Any, **kwargs: Any) -> Any:
-        if not isinstance(path, int):
-            plugin.note_listing(sys._getframe(1), '.' if path is None else path)
-        return original(*(() if path is None else (path,)), *args, **kwargs)
-    return observed_listing
-
-
-def _observed_bound_listing(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> staticmethod[..., Any]:
-    """Python 3.13's glob._StringGlobber binds os.scandir at class definition,
-    so pathlib's glob and rglob list through that attribute, not os's."""
-    return staticmethod(_observed_listing(original, plugin))
-
-
-def _observed_probe(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    """An existence probe is a read of the path: its oid, or its absence, keys it."""
-    @functools.wraps(original)
-    def observed_probe(path: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(path, str | bytes | os.PathLike):
-            plugin.note_read(sys._getframe(1), path)
-        return original(path, *args, **kwargs)
-    return observed_probe
-
-
-def _observed_stat(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    """A stat-class probe of a path, as an existence probe; *dir_fd* anchors a relative one."""
-    @functools.wraps(original)
-    def observed_stat(path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
-        if isinstance(path, str | bytes | os.PathLike):
-            plugin.note_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
-        return original(path, *args, dir_fd=dir_fd, **kwargs)
-    return observed_stat
-
-
-def _observed_direct_stat(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    """``os.stat``/``os.lstat`` are what the standard library itself stats with
-    (``realpath`` lstats every ancestor of the path it resolves), so only a
-    call the test's own code makes is a probe; the library's probing helpers
-    each carry their own patch."""
-    @functools.wraps(original)
-    def observed_direct_stat(path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
-        if isinstance(path, str | bytes | os.PathLike):
-            plugin.note_direct_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
-        return original(path, *args, dir_fd=dir_fd, **kwargs)
-    return observed_direct_stat
-
-
-def _observed_connect(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_connect(sock: socket.socket, address: Any) -> Any:
-        plugin.note_connect(sys._getframe(1), sock.family, address)
-        return original(sock, address)
-    return observed_connect
-
-
-def _observed_bind(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_bind(sock: socket.socket, address: Any) -> None:
-        original(sock, address)
-        plugin.note_bind(sock)
-    return observed_bind
-
-
-_GLOBBER: type = getattr(glob, '_StringGlobber', object)
-
 #: The frame every event-loop callback, a Task's step included, runs under.
 _LOOP_CALLBACK = asyncio.events.Handle._run.__code__
-
-#: The os capability sets a caller may test a function's identity against.
-_OS_CAPABILITY_SETS: tuple[set[Callable[..., Any]], ...] = (
-    os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks, os.supports_effective_ids,
-)
-
-#: Every patch the observer installs for one item: owner, attribute, wrapper factory.
-#: asyncio's Unix subprocess transport spawns through subprocess.Popen, so the
-#: Popen patch covers it; asyncio.create_subprocess_* stay unpatched because
-#: orchestrator/tests/_spawn_seam_guard.py fails a test whose seam identity moves.
-_PATCHES: tuple[tuple[object, str, Callable[[Any, _VerifyCachePlugin], Callable[..., Any]]], ...] = (
-    (builtins, 'open', _observed_open),
-    (io, 'open', _observed_open),
-    (pathlib.Path, 'open', _observed_path_open),
-    (os, 'open', _observed_os_open),
-    (linecache, 'getlines', _observed_getlines),
-    (os, 'scandir', _observed_listing),
-    (os, 'listdir', _observed_listing),
-    (os.path, 'exists', _observed_probe),
-    (os.path, 'isfile', _observed_probe),
-    (os.path, 'isdir', _observed_probe),
-    (pathlib.Path, 'exists', _observed_probe),
-    (pathlib.Path, 'is_file', _observed_probe),
-    (pathlib.Path, 'is_dir', _observed_probe),
-    (pathlib.Path, 'stat', _observed_probe),
-    (os.path, 'lexists', _observed_probe),
-    (os.path, 'islink', _observed_probe),
-    (os.path, 'getsize', _observed_probe),
-    (os.path, 'getmtime', _observed_probe),
-    (os.path, 'getatime', _observed_probe),
-    (os.path, 'getctime', _observed_probe),
-    (os, 'access', _observed_stat),
-    (os, 'stat', _observed_direct_stat),
-    (os, 'lstat', _observed_direct_stat),
-    (subprocess.Popen, '__init__', _observed_popen_init),
-    (socket.socket, 'connect', _observed_connect),
-    (socket.socket, 'connect_ex', _observed_connect),
-    (socket.socket, 'bind', _observed_bind),
-    *(
-        ((_GLOBBER, 'scandir', _observed_bound_listing),)
-        if isinstance(vars(_GLOBBER).get('scandir'), staticmethod) else ()
-    ),
-)
-_MISSING = object()
 
 #: What the observer's own bookkeeping can raise (a removed cwd, a path the
 #: call itself will refuse); it is recorded, never raised into the test.
 _BOOKKEEPING_FAILURES = (OSError, ValueError, TypeError)
-
-
-def _install_patches(plugin: _VerifyCachePlugin) -> tuple[tuple[object, str, object], ...]:
-    """Install every patch; a wrapper joins each os capability set its original
-    is in, so ``os.stat in os.supports_follow_symlinks`` still answers True."""
-    saved = tuple((owner, attribute, vars(owner).get(attribute, _MISSING)) for owner, attribute, _wrap in _PATCHES)
-    for owner, attribute, wrap in _PATCHES:
-        original = getattr(owner, attribute)
-        wrapper = wrap(original, plugin)
-        for capabilities in _OS_CAPABILITY_SETS:
-            if original in capabilities and owner is not _GLOBBER:
-                capabilities.add(wrapper)
-        setattr(owner, attribute, wrapper)
-    return saved
-
-
-def _restore_patches(saved: tuple[tuple[object, str, object], ...]) -> None:
-    for owner, attribute, original in saved:
-        wrapper = vars(owner)[attribute]
-        for capabilities in _OS_CAPABILITY_SETS:
-            capabilities.discard(wrapper)
-        if original is _MISSING:
-            delattr(owner, attribute)
-        else:
-            setattr(owner, attribute, original)
 
 
 def _hide_session_env() -> dict[str, str]:
@@ -1267,13 +1106,11 @@ def _hide_session_env() -> dict[str, str]:
     return {name: os.environ.pop(name) for name in _SESSION_ONLY_ENV if name in os.environ}
 
 
-def _spawn(arguments: Mapping[str, Any], child_cwd: str) -> Spawn:
-    """What a Popen with bound *arguments*, run in *child_cwd*, was asked to run."""
-    argv = _argv_strings(arguments.get('args', ()))
-    env = arguments.get('env')
-    environ = os.environ if env is None else env
-    executable = arguments.get('executable')
-    program = os.fsdecode(executable) if isinstance(executable, str | bytes | os.PathLike) else (argv[0] if argv else '')
+def _spawn(call: interception.Spawn, child_cwd: str) -> Spawn:
+    """What the spawn *call*, run in *child_cwd*, was asked to run."""
+    argv = _argv_strings(call.args)
+    environ = os.environ if call.env is None else call.env
+    program = call.executable if call.executable is not None else (argv[0] if argv else '')
     return Spawn(
         argv=argv,
         git_locations=tuple(
@@ -1284,16 +1121,13 @@ def _spawn(arguments: Mapping[str, Any], child_cwd: str) -> Spawn:
     )
 
 
-def _argv_strings(args: object) -> tuple[str, ...]:
-    if isinstance(args, str | bytes | os.PathLike):
-        line = os.fsdecode(args)
-        try:
-            return tuple(shlex.split(line))
-        except ValueError:
-            return tuple(line.split())
-    if isinstance(args, Sequence):
-        return tuple(os.fsdecode(arg) for arg in args if isinstance(arg, str | bytes | os.PathLike))
-    return ()
+def _argv_strings(args: str | tuple[str, ...]) -> tuple[str, ...]:
+    if not isinstance(args, str):
+        return args
+    try:
+        return tuple(shlex.split(args))
+    except ValueError:
+        return tuple(args.split())
 
 
 def _argument_paths(argv: Sequence[str]) -> tuple[str, ...]:
@@ -1324,25 +1158,6 @@ def _runs_python(program: str, child_cwd: str, search_path: object) -> bool:
     except OSError:
         return False
     return first_line.startswith(b'#!') and b'python' in first_line
-
-
-def _mode_reads(mode: object) -> bool:
-    return isinstance(mode, str) and ('r' in mode or '+' in mode)
-
-
-def _flags_read(flags: int) -> bool:
-    if flags & os.O_ACCMODE == os.O_WRONLY:
-        return False
-    return not flags & (os.O_TRUNC | getattr(os, 'O_DIRECTORY', 0))
-
-
-def _dir_fd_path(dir_fd: int | None) -> str | None:
-    if dir_fd is None:
-        return None
-    try:
-        return os.readlink(f'/proc/self/fd/{dir_fd}')
-    except OSError:
-        return None
 
 
 def _enforcement_message(nodeid: str, unkeyable: list[Access]) -> str:
@@ -1450,15 +1265,6 @@ def _under(target: str, root: Path) -> bool:
 
 def _under_root(target: str, root: str) -> bool:
     return target == root or target.startswith(root.rstrip('/') + '/')
-
-
-def _is_loopback(host: str) -> bool:
-    if host == 'localhost':
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def _switch(environ: Mapping[str, str], name: str) -> bool:

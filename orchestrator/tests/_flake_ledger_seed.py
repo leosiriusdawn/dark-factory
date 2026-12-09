@@ -53,6 +53,7 @@ def seed_debt(
     prior_resolved_at: str | None = None,
     prior_resolving_commit: str | None = None,
     last_occurrence_at: str | None = None,
+    owner_assigned_at: str | None = None,
 ) -> None:
     """Insert one flake_debt row with raw sqlite3 (never through open_debt/resolve_debt)."""
     conn = sqlite3.connect(str(db_path))
@@ -60,8 +61,8 @@ def seed_debt(
         conn.execute(
             'INSERT INTO flake_debt '
             '(test_id, project_id, opened_at, resolved_at, owner_task_id, open_count, '
-            ' prior_resolved_at, prior_resolving_commit, last_occurrence_at) '
-            "VALUES (?, 'dark_factory', ?, ?, ?, ?, ?, ?, ?)",
+            ' prior_resolved_at, prior_resolving_commit, last_occurrence_at, owner_assigned_at) '
+            "VALUES (?, 'dark_factory', ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 test_id,
                 opened_at,
@@ -71,6 +72,7 @@ def seed_debt(
                 prior_resolved_at,
                 prior_resolving_commit,
                 last_occurrence_at or opened_at,
+                owner_assigned_at,
             ),
         )
         conn.commit()

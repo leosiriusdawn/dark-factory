@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
+from _gate_fixtures import TEST_CODE_CHECKOUT, TEST_DEPLOYED_SHA, gated_remote_runner
 
 from orchestrator import verify_hosts
 from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
@@ -538,6 +538,18 @@ class TestRemoteRunnerFactory:
 
         with pytest.raises(RuntimeError, match='6565'):
             build('laptop')
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestRemoteRunnerFor:
+    @pytest.mark.parametrize('window', [600.0, None])
+    def test_the_runners_watchdog_window_reaches_the_built_runner(self, tmp_path, window):
+        runner = verify_hosts.remote_runner_for(
+            _config(tmp_path), _runner_config('laptop', watchdog_heartbeat_timeout_secs=window), tmp_path,
+            deployed_sha=TEST_DEPLOYED_SHA, code_checkout=TEST_CODE_CHECKOUT,
+        )
+
+        assert runner.watchdog_heartbeat_timeout_secs == window
 
 
 @pytest.mark.usefixtures('code_default_config')

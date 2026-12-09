@@ -297,8 +297,10 @@ absolute paths rather than `cd`-ing into it. The full rule's single home is
 
 ### Write operations
 
-Prefer `add_memory` (0-3 LLM calls) over `add_episode` (5-15); category
-routing is in the fused-memory server instructions.
+Prefer `add_memory` over `add_episode` (5-15 LLM calls); category routing is
+in the fused-memory server instructions. Only a Mem0-primary category is cheap
+(0-3 LLM calls): a Graphiti-primary category, or `dual_write=True`, runs
+Graphiti's full entity and edge extraction on the content, as `add_episode` does.
 
 ```
 add_memory(content="Task 3127 moved retries into the caller because they hid latency",

@@ -1,37 +1,19 @@
-"""Chronic pool-infra flake auto-file detector (task 2358).
+"""reify's chronic-flaky WARNING lines as flake-ledger occurrences (tasks 2358, 3794).
 
-Policy (Leo, 2026-07-08, verify-flakiness survey follow-up): after a verify
-completes, detect a chronic pool-infra flake and auto-file a medium-priority
-De-flake fix task into the project's task tree — non-blocking (the gate
-stays green; retry-once already absorbed the failure) — so the flake debt
-becomes visible, owned work instead of a warning nobody reads.
+reify's ``tests/infra/run_all.sh`` writes ``WARNING: chronic flaky member <name>
+(flaky in <count> of last <M> recorded runs; N=<n>) -- ...`` to STDERR for each
+member that failed its pool run and passed the serial retry-once, which verify
+merges into ``test_output`` (``orchestrator/src/orchestrator/verify.py::_run_cmd``).
+reify runs it only for the merge/background verify roles: plans/flake-ledger-prd.md
+§5.10.
 
-Substrate (reify task 5142, cross-project runtime — NOT a DF-code
-dependency): reify's ``tests/infra/run_all.sh`` appends every serial-retry
-pass to ``<project_root>/data/verify-logs/flaky-ledger.jsonl`` as
-``{ts, test, role, task, branch, run_id}`` rows, and writes
-``WARNING: chronic flaky member <name> (flaky in <count> of last <M> recorded
-runs; N=<n>) -- ...`` to STDERR, which verify merges into ``test_output``
-(``orchestrator/src/orchestrator/verify.py::_run_cmd``). Merge/background
-tier only: ``plans/flake-ledger-prd.md`` §5.10.
+:func:`parse_chronic_flaky_markers` reads those lines, and
+:func:`record_chronic_markers` records each as one ``chronic_marker`` occurrence
+through ``flake_recorder.record_call_site_observations``; the ledger's own debt
+invariant then owns the de-flake task.
 
-Detection strategy (hedges reify's windowing ambiguity): the WARNING line
-(parsed from verify output) is reify's own authoritative "this is chronic"
-trigger; the LEDGER read (from the stable project-root path) supplies the rich
-evidence (dates/counts/roles) for the filed task's description AND an
-independent/fallback trigger via this module's own configured
-threshold/window. :func:`maybe_file_chronic_flake_tasks` unions both.
-
-This module never talks to the fused-memory MCP directly —
-:class:`ChronicFlakeTaskClient` is the pluggable seam, and
-:class:`SchedulerChronicFlakeTaskClient` is the concrete adapter over a
-:class:`SchedulerTaskStore` (self-contained here to avoid a
-workflow<->harness import cycle).
-
-Non-blocking guarantee: :func:`maybe_file_chronic_flake_tasks` is internally
-catch-all-defensive, so a ledger/MCP/search error can never fail the
-verify/merge path; callers (``TaskWorkflow._maybe_file_chronic_flakes``)
-wrap it in a second try/except as belt-and-suspenders.
+:class:`SchedulerChronicFlakeTaskClient` is the flake ledger's task-store adapter
+over a :class:`SchedulerTaskStore`; its relocation out of this module is task 7209.
 """
 
 from __future__ import annotations
@@ -41,12 +23,11 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypeGuard
+from typing import Final, Protocol, TypeGuard
 
 from shared.mcp_envelope import EnvelopeParseError, parse_tool_result, tool_error_text
-from shared.safe_io import load_json_or_warn
 from shared.status_paging import (
     StatusPage,
     StatusPagingError,
@@ -55,18 +36,21 @@ from shared.status_paging import (
     walk_status_pages,
 )
 from shared.task_read import TASK_NOT_FOUND_ERROR_TYPE
-from shared.task_statuses import TERMINAL
 from shared.task_submit import SubmitFailed, SubmitOutcome
 
-if TYPE_CHECKING:
-    from orchestrator.config import OrchestratorConfig
+from orchestrator.flake_ledger import (
+    DebtContext,
+    DebtTrigger,
+    EvidenceKind,
+    FailureEvidence,
+    FlakeCallSite,
+    FlakeSuppression,
+    FlakeVerdict,
+    RecentOccurrence,
+)
+from orchestrator.flake_recorder import record_call_site_observations
 
 logger = logging.getLogger(__name__)
-
-# Default relpath (under project_root) for the persistent per-test filing
-# rate-limit ledger — sibling to the scheduler's other small persisted-state
-# JSON files under data/orchestrator/.
-_DEFAULT_FILINGS_RELPATH = Path('data') / 'orchestrator' / 'chronic_flake_filings.json'
 
 
 # ---------------------------------------------------------------------------
@@ -109,418 +93,91 @@ def parse_chronic_flaky_markers(output: str) -> list[ChronicFlakeMarker]:
 
 
 # ---------------------------------------------------------------------------
-# Flaky ledger read + chronic-test computation (step-5/step-6)
+# reify's WARNING lines as flake-ledger occurrences (plans/flake-ledger-prd.md §5.10)
 # ---------------------------------------------------------------------------
 
-
-def read_flaky_ledger(path: str | Path) -> list[dict]:
-    """Best-effort read of reify's ``flaky-ledger.jsonl`` (task 5142): one
-    JSON object per line, shaped as the module docstring's Substrate says.
-
-    Tolerant by design — this is evidence-gathering for a non-blocking
-    filing decision, never a correctness-critical parse: blank lines,
-    malformed JSON, and well-formed-but-non-dict rows are logged and
-    skipped rather than raising. A missing ledger file (reify:5142 not yet
-    landed, or no flakes recorded yet) returns ``[]``.
-    """
-    ledger_path = Path(path)
-    if not ledger_path.exists():
-        return []
-    entries: list[dict] = []
-    for line in ledger_path.read_text().splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            logger.warning('Skipping malformed flaky-ledger line: %s', line[:120])
-            continue
-        if not isinstance(row, dict):
-            logger.warning('Skipping non-dict flaky-ledger line: %s', line[:120])
-            continue
-        entries.append(row)
-    return entries
+# VerifyRunnerPool.dispatch re-stamps only a carried FlakeSuppression's runner, so the
+# host that ran reify's retry is not known here.
+CHRONIC_MARKER_RUNNER: Final = 'unattributed'
 
 
-@dataclass
-class ChronicFlakeEvidence:
-    """Evidence bundle for a test computed as chronic from the last
-    ``window`` flaky-ledger entries — feeds
-    :func:`build_chronic_flake_fix_task_arguments`'s description."""
-
-    test: str
-    count: int
-    window: int
-    dates: list[str]
-    roles: list[str]
-    entries: list[dict]
-
-
-def compute_chronic_flakes(
-    entries: list[dict], threshold: int, window: int
-) -> list[ChronicFlakeEvidence]:
-    """Group the last *window* ledger *entries* by ``test`` and flag every
-    test occurring ``>= threshold`` times as chronic.
-
-    Entries are assumed chronologically ordered (oldest first, as appended
-    by reify's ``run_all.sh``), so "the last `window` entries" is a plain
-    tail slice. Sub-threshold tests are excluded. Returns ``[]`` for empty
-    *entries* or when nothing meets *threshold*.
-    """
-    if not entries:
-        return []
-    considered = entries[-window:] if window > 0 else []
-    by_test: dict[str, list[dict]] = {}
-    for entry in considered:
-        if not isinstance(entry, dict):
-            continue
-        test = entry.get('test')
-        if not test:
-            continue
-        by_test.setdefault(test, []).append(entry)
-    evidence = []
-    for test, matches in by_test.items():
-        count = len(matches)
-        if count < threshold:
-            continue
-        dates = [str(match.get('ts', '')) for match in matches]
-        roles = sorted({str(match['role']) for match in matches if match.get('role')})
-        evidence.append(
-            ChronicFlakeEvidence(
-                test=test, count=count, window=window, dates=dates, roles=roles, entries=matches
-            )
-        )
-    return evidence
-
-
-# ---------------------------------------------------------------------------
-# De-flake fix-task argument builder (step-7/step-8)
-# ---------------------------------------------------------------------------
-
-# Fixed root-cause guidance, always appended to the filed task's
-# description. Deliberately steers AWAY from the laziest "fix": widening a
-# sleep/timeout, which just makes the flake rarer and harder to reproduce
-# later. Condition-polling (wait for the actual state the test needs) and
-# structural asserts (assert on the state itself, not on prose/log output)
-# are the durable fix per the infra-test-wallclock-deflake toolkit.
-_ROOT_CAUSE_INSTRUCTION = (
-    'ROOT-CAUSE this, do not paper over it: replace wall-clock sleeps with '
-    'condition-polling (wait for the actual state the test depends on) and '
-    'prefer structural asserts (assert on state, not on log/prose output) '
-    'per the infra-test-wallclock-deflake toolkit. NEVER "fix" this with a '
-    'blind timeout bump — that only makes the flake rarer and harder to '
-    'reproduce, it does not remove it.'
-)
-
-
-def build_chronic_flake_fix_task_arguments(
-    evidence: ChronicFlakeEvidence, project_root: str | Path
-) -> dict:
-    """Build the ``submit_task`` argument block for an auto-filed De-flake
-    fix task (task 2358).
-
-    Unlike the offline lane's fix task, this fires on a test that is CURRENTLY
-    GREEN overall (retry-once absorbed the flake) — so it is filed at
-    ``priority='medium'``, non-blocking, purely to make the flake debt
-    visible and owned.
-    """
-    dates_str = ', '.join(evidence.dates) if evidence.dates else '(none recorded)'
-    roles_str = ', '.join(evidence.roles) if evidence.roles else '(none recorded)'
-    title = f'De-flake {evidence.test}: chronic pool flake (auto-filed)'
-    description = (
-        f'The chronic-flake auto-file detector observed {evidence.test} flaky '
-        f'{evidence.count} time(s) within the last {evidence.window} '
-        f'flaky-ledger-recorded run(s) — at or above the configured chronic '
-        f'threshold.\n\n'
-        f'Evidence (from data/verify-logs/flaky-ledger.jsonl):\n'
-        f'  test:    {evidence.test}\n'
-        f'  count:   {evidence.count}\n'
-        f'  window:  {evidence.window}\n'
-        f'  dates:   {dates_str}\n'
-        f'  role(s): {roles_str}\n\n'
-        f'{_ROOT_CAUSE_INSTRUCTION}\n\n'
-        f'This task was auto-filed by the chronic-flake detector (task 2358) '
-        f'after a verify completed. The gate stayed green — retry-once '
-        f'already absorbed the failure — so this is non-blocking, visible '
-        f'flake debt, not an incident.'
+def chronic_marker_evidence_line(marker: ChronicFlakeMarker) -> str:
+    """*marker* as display text, formatted from its fields and never parsed back."""
+    return (
+        f'reify run_all.sh: chronic flaky member {marker.test} '
+        f'(flaky in {marker.count} of last {marker.window} recorded runs)'
     )
-    return {
-        'title': title,
-        'description': description,
-        'priority': 'medium',
-        'project_root': str(project_root),
-        'metadata': {
-            'spawn_context': 'chronic_flake_auto_file',
-            'chronic_flake_test': evidence.test,
-            'chronic_flake_count': evidence.count,
-            'chronic_flake_window': evidence.window,
-            'roles': evidence.roles,
-        },
-    }
 
 
-# ---------------------------------------------------------------------------
-# FilingLedger: persistent per-test rate-limit store (step-9/step-10)
-# ---------------------------------------------------------------------------
+def chronic_marker_observation(
+    marker: ChronicFlakeMarker, *, observed_at: str, head: str,
+) -> tuple[FlakeSuppression, DebtContext]:
+    """The occurrence *marker* records at *head*, and the debt context it hands the drain."""
+    line = chronic_marker_evidence_line(marker)
+    suppression = FlakeSuppression(
+        verdict=FlakeVerdict.passes_in_isolation,
+        test_ids=(marker.test,),
+        observed_at=observed_at,
+        call_site=FlakeCallSite.chronic_marker,
+        runner=CHRONIC_MARKER_RUNNER,
+        psi_cpu_some10=None,
+        unconfirmable_reason=None,
+        evidence={marker.test: FailureEvidence(EvidenceKind.failed, line)},
+    )
+    context = DebtContext(
+        call_site=FlakeCallSite.chronic_marker,
+        trigger=DebtTrigger.reported_chronic,
+        heads=(head,) if head else (),
+        evidence=(
+            RecentOccurrence(pass_id=None, head=head or None, kind=EvidenceKind.failed, first_line=line),
+        ),
+    )
+    return suppression, context
 
 
-class FilingLedger:
-    """Persistent JSON store of the last auto-filed timestamp per test
-    (``{test: last_filed_iso}``), backing the per-test rate limit that keeps
-    :func:`maybe_file_chronic_flake_tasks` from re-filing the same chronic
-    flake on every verify run.
-
-    Loaded eagerly at construction time (mirrors
-    :class:`~orchestrator.merge_lane.landed_outbox.LandedOutbox`'s warm-at-construction
-    cache) via ``shared.safe_io.load_json_or_warn`` — fail-open: a missing
-    file (first run) or a corrupt file (disk/process failure) both yield an
-    empty ledger rather than raising, since losing rate-limit history only
-    risks filing a little sooner than ideal, never a correctness bug.
-
-    ``now`` is always caller-injected (never ``datetime.now()`` internally)
-    so callers/tests can drive rate-limit-elapsed scenarios deterministically.
-    """
-
-    def __init__(self, path: str | Path) -> None:
-        self._path = Path(path)
-        self._data: dict[str, str] = self.load()
-
-    def load(self) -> dict[str, str]:
-        """(Re)load the on-disk ledger; best-effort — a missing or corrupt
-        file yields ``{}`` rather than raising."""
-        data, ok = load_json_or_warn(self._path, default={}, on_corrupt='warn')
-        if not ok or not isinstance(data, dict):
-            return {}
-        return {
-            test: last_filed_iso
-            for test, last_filed_iso in data.items()
-            if isinstance(test, str) and isinstance(last_filed_iso, str)
-        }
-
-    def should_file(self, test: str, now: datetime, days: int) -> bool:
-        """True if *test* has never been filed, or its last filing was at
-        least *days* days before *now*."""
-        last_filed_iso = self._data.get(test)
-        if last_filed_iso is None:
-            return True
-        try:
-            last_filed = datetime.fromisoformat(last_filed_iso)
-        except ValueError:
-            # Hand-edited/schema-drifted entry — fail-open (treat as unfiled).
-            return True
-        return now - last_filed >= timedelta(days=days)
-
-    def record(self, test: str, now: datetime) -> None:
-        """Record *test* as filed at *now* (in-memory only — call
-        :meth:`save` to persist)."""
-        self._data[test] = now.isoformat()
-
-    def save(self) -> None:
-        """Best-effort persist the in-memory ledger to disk (mkdir parents)."""
-        try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(self._data))
-        except OSError as exc:
-            logger.warning(
-                'chronic_flake: failed to save filing ledger at %s: %s', self._path, exc,
-            )
-
-
-# ---------------------------------------------------------------------------
-# maybe_file_chronic_flake_tasks: detect + dedup + file (step-11/step-12)
-# ---------------------------------------------------------------------------
-
-
-class ChronicFlakeTaskClient(Protocol):
-    """Pluggable task-filing seam so this module never talks to the
-    fused-memory MCP directly.
-    :class:`SchedulerChronicFlakeTaskClient` (step-15/step-16) is the
-    concrete adapter over a :class:`SchedulerTaskStore`.
-
-    That adapter now serves a SECOND consumer:
-    ``orchestrator/src/orchestrator/flake_ledger.py::FlakeLedgerTaskClient``,
-    the seam ``open_debt`` files its de-flake task through (task ζ). It was
-    grown in place — with ``get_statuses`` and ``commit_planning`` — rather
-    than duplicated, because two adapters over one ``dispatch_tool`` seam is
-    precisely the drift this facility exists to avoid. The ledger satisfies
-    that Protocol STRUCTURALLY, so no import edge exists in either direction
-    and ``flake_ledger``'s ``shared``-only dependency set is preserved. Those
-    two methods are NOT declared here: this module does not use them, and
-    adding them would oblige every ``ChronicFlakeTaskClient`` to grow a
-    surface only the ledger needs.
-
-    Note the SHAPE DIFFERENCE that seam imposes: ``get_statuses`` returns a
-    ``(statuses, error)`` PAIR (``scheduler.py::SchedulerFacade.get_statuses``'
-    convention), not a bare mapping, because the ledger reads an id missing
-    from a successful read as a corroborated absence and files against it —
-    so a failed read reported as ``{}`` would be acted on as a deletion. This
-    module's own path never calls it; only the ledger's does."""
-
-    async def submit_task(self, arguments: dict) -> SubmitOutcome:
-        """Submit a new task from a ``submit_task``-shaped argument block
-        (see :func:`build_chronic_flake_fix_task_arguments`) and return its
-        typed outcome (submit is two-phase server-side, so this module reads
-        it for logging only — never for dedup)."""
-        ...
-
-    async def search_tasks(self, query: str) -> list[dict]:
-        """Semantic search over already-filed tasks; each result carries at
-        least ``title`` and ``status`` (mirrors the fused-memory
-        ``search_tasks`` MCP tool's result shape)."""
-        ...
-
-
-def _merge_evidence_by_test(
-    verify_output: str, ledger_entries: list[dict], threshold: int, window: int,
-) -> dict[str, ChronicFlakeEvidence]:
-    """Union the ledger-computed chronic tests with reify's chronic-flaky
-    WARNING lines parsed from *verify_output*, keyed by test name.
-
-    The ledger's own evidence (dates/roles/entries) is preferred when a test
-    is chronic by BOTH signals; a marker-only test (chronic per reify's own
-    determination but not — or not yet — at DF's configured threshold in the
-    ledger) falls back to a thin evidence record built from the marker's own
-    fields. Dict insertion order (ledger-chronic tests first, in
-    ``compute_chronic_flakes``' order, then marker-only tests in the order
-    they appear in *verify_output*) is what :func:`maybe_file_chronic_flake_tasks`
-    treats as "deterministic order".
-    """
-    evidence_by_test: dict[str, ChronicFlakeEvidence] = {
-        evidence.test: evidence
-        for evidence in compute_chronic_flakes(ledger_entries, threshold, window)
-    }
-    for marker in parse_chronic_flaky_markers(verify_output):
-        if marker.test in evidence_by_test:
-            continue
-        evidence_by_test[marker.test] = ChronicFlakeEvidence(
-            test=marker.test, count=marker.count, window=marker.window,
-            dates=[], roles=[], entries=[],
-        )
-    return evidence_by_test
-
-
-def _is_open_status(status: str | None) -> bool:
-    """True if *status* denotes a live, still-open task.
-
-    Mirrors the ``status in TERMINAL_STATUSES or status == 'deferred'``
-    idiom used elsewhere (e.g. ``TaskWorkflow._resolve_and_resubmit``) to
-    mean "closed" — this is the negation. ``None``/``''`` (task no longer
-    exists, or an unrecognised search-result shape) is treated as NOT open,
-    fail-safe towards filing rather than silently dedup-suppressing forever.
-    """
-    if not status:
-        return False
-    return status not in TERMINAL and status != 'deferred'
-
-
-async def _has_open_dedup_match(task_client: ChronicFlakeTaskClient, test: str) -> bool:
-    """True if a ``search_tasks`` result's title mentions *test* and that
-    task is still OPEN (the local dedup guard, layer (b) — see module
-    docstring).
-
-    A ``search_tasks`` failure degrades to "no match" (fail-open towards
-    filing, never towards blocking) rather than propagating — part of the
-    non-blocking guarantee (step-13/step-14): a flaky search backend must
-    never prevent a legitimate filing.
-    """
-    try:
-        results = await task_client.search_tasks(test)
-    except Exception:
-        logger.warning(
-            'chronic_flake: search_tasks failed for %s; treating as no match', test, exc_info=True,
-        )
-        return False
-    for result in results or []:
-        if not isinstance(result, dict):
-            continue
-        if test in (result.get('title') or '') and _is_open_status(result.get('status')):
-            return True
-    return False
-
-
-async def maybe_file_chronic_flake_tasks(
+async def record_chronic_markers(
     verify_output: str,
-    config: OrchestratorConfig,
-    task_client: ChronicFlakeTaskClient | None,
     *,
+    enabled: bool,
+    project_root: Path,
+    project_id: str,
+    head_sha: str,
+    observing_task_id: str | None,
     now: datetime | None = None,
-    ledger_path: str | Path | None = None,
-    filings_path: str | Path | None = None,
-) -> list[str]:
-    """After a verify completes, detect chronic pool-infra flakes and
-    auto-file a medium-priority De-flake fix task per test — see the module
-    docstring for the full policy. Returns the list of test names actually
-    filed this call (``[]`` when disabled, unwired, or nothing chronic/dedup
-    -eligible was found).
-
-    *ledger_path*/*filings_path* default to ``<project_root>/<ledger_relpath>``
-    and ``<project_root>/data/orchestrator/chronic_flake_filings.json``
-    respectively when not given (real callers); tests pass tmp fixtures
-    explicitly. *now* defaults to the current UTC time.
-
-    Non-blocking guarantee (step-13/step-14): this function never raises.
-    The whole body below the enabled/task_client gates runs under a
-    catch-all so a ledger/config surprise degrades to ``[]`` instead of
-    propagating, and each per-test filing attempt is independently
-    try/excepted so one bad test (a raising ``submit_task``) cannot stop
-    the rest from being considered.
-    """
-    cfg = config.chronic_flake
-    if not cfg.enabled:
-        return []
-    if task_client is None:
-        logger.info('chronic_flake: no task_client wired; skipping (log-only no-op)')
-        return []
-
+) -> None:
+    """Record each reify chronic-flaky WARNING line in *verify_output* as one
+    ``chronic_marker`` occurrence of its test at *head_sha*, every one debt-eligible,
+    through the one recorder body.  A no-op unless *enabled* (``chronic_flake.enabled``).
+    Never raises: a lost observation must not fail a verify or stall the merge queue."""
+    if not enabled:
+        return
     try:
-        project_root = Path(config.project_root)
-        if ledger_path is None:
-            ledger_path = project_root / cfg.ledger_relpath
-        if filings_path is None:
-            filings_path = project_root / _DEFAULT_FILINGS_RELPATH
-        if now is None:
-            now = datetime.now(UTC)
-
-        try:
-            ledger_entries = read_flaky_ledger(ledger_path)
-        except OSError:
-            logger.warning(
-                'chronic_flake: failed to read flaky ledger at %s', ledger_path, exc_info=True,
-            )
-            ledger_entries = []
-
-        evidence_by_test = _merge_evidence_by_test(
-            verify_output, ledger_entries, cfg.threshold, cfg.window
+        markers = parse_chronic_flaky_markers(verify_output)
+        if not markers:
+            return
+        observed_at = (now or datetime.now(UTC)).isoformat()
+        observations = [
+            chronic_marker_observation(m, observed_at=observed_at, head=head_sha) for m in markers
+        ]
+        await record_call_site_observations(
+            [suppression for suppression, _ in observations],
+            call_site=FlakeCallSite.chronic_marker,
+            project_root=project_root,
+            project_id=project_id,
+            head_sha=head_sha,
+            observing_task_id=observing_task_id,
+            debt_eligible={
+                m.test: context for m, (_, context) in zip(markers, observations, strict=True)
+            },
         )
-        if not evidence_by_test:
-            return []
-
-        filings = FilingLedger(filings_path)
-        filed: list[str] = []
-        for test, evidence in evidence_by_test.items():
-            try:
-                if not filings.should_file(test, now, cfg.rate_limit_days):
-                    continue
-                if await _has_open_dedup_match(task_client, test):
-                    continue
-                arguments = build_chronic_flake_fix_task_arguments(evidence, project_root)
-                await task_client.submit_task(arguments)
-                filings.record(test, now)
-                filed.append(test)
-            except Exception:
-                logger.warning(
-                    'chronic_flake: failed to file De-flake task for %s', test, exc_info=True,
-                )
-                continue
-
-        filings.save()
-        return filed
     except Exception:
         logger.warning(
-            'chronic_flake: maybe_file_chronic_flake_tasks failed unexpectedly', exc_info=True,
+            'chronic_flake: could not record the chronic-flaky markers at head %s '
+            '(observing task %s)',
+            head_sha,
+            observing_task_id,
+            exc_info=True,
         )
-        return []
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +412,8 @@ def _extract_metadata_matches(result: object) -> tuple[list[dict], bool, Excepti
 
 
 _SUBMIT_TASK_TIMEOUT_SECS = 30
+
+CHRONIC_FLAKE_CALLER_AGENT_ID = 'orchestrator-chronic-flake'
 # The server's cap on one lookup page (fused-memory server/tools.py::find_tasks_by_metadata).
 _METADATA_LOOKUP_PAGE = 100
 
@@ -772,12 +431,11 @@ class SchedulerTaskStore(Protocol):
 
 
 class SchedulerChronicFlakeTaskClient:
-    """Concrete :class:`ChronicFlakeTaskClient` adapter over a
+    """The flake ledger's ``FlakeLedgerTaskClient`` adapter over a
     :class:`SchedulerTaskStore`.
 
-    Self-contained here (not in ``harness.py``) so this module never talks
-    to the fused-memory MCP directly and avoids a workflow<->harness import
-    cycle.
+    Self-contained here (not in ``harness.py``) so the ledger never talks to
+    the fused-memory MCP directly and avoids a workflow<->harness import cycle.
     """
 
     def __init__(self, scheduler: SchedulerTaskStore, project_root: str | Path) -> None:
@@ -786,23 +444,20 @@ class SchedulerChronicFlakeTaskClient:
 
     async def submit_task(self, arguments: dict) -> SubmitOutcome:
         """Submit *arguments* (see
-        :func:`build_chronic_flake_fix_task_arguments`) through
+        ``flake_ledger.py::build_deflake_task_arguments``) through
         ``orchestrator/src/orchestrator/scheduler.py::Scheduler.submit_task``,
         which owns the response parse, and return its outcome verbatim.
 
-        For this module's own path the outcome is log-only (submit is two-phase
-        server-side); for ``flake_ledger``'s a ``SubmittedTask`` is the
-        ``owner_task_id`` the §5.9 invariant is stored against, which is why
-        that path's argument block carries ``planning_mode: True``.
+        A ``SubmittedTask`` is the ``owner_task_id`` the flake ledger's §5.9
+        invariant is stored against, which is why its argument block carries
+        ``planning_mode: True``.
 
         ``project_root`` is INJECTED when absent, over a copy of *arguments*
         so a caller's dict is never mutated. ``flake_ledger.open_debt`` holds
         a ``db_path``, not a project root, and deriving one from it would be a
         silent, position-dependent inversion of ``ledger_db_path``; this
         adapter already holds the root, so the fact lives here. ``setdefault``
-        rather than assignment keeps this module's own path — where
-        :func:`build_chronic_flake_fix_task_arguments` always sets the key —
-        byte-identical on the wire.
+        rather than assignment leaves a caller-supplied root untouched.
 
         A ``shared/src/shared/task_submit.py::SubmitFailed`` is logged with its reason,
         which carries the server's own text when it gave one.
@@ -977,12 +632,20 @@ class SchedulerChronicFlakeTaskClient:
                 '(response=%r) — they may still be deferred', list(task_ids), result,
             )
 
-    async def search_tasks(self, query: str) -> list[dict]:
+    async def search_tasks(self, query: str, *, caller_task_id: str | None = None) -> list[dict]:
         """Semantic search over already-filed tasks via
         ``dispatch_tool('search_tasks', ...)``; returns the parsed
         ``results`` list (each entry carrying at least ``title``/``status``),
-        or ``[]`` for a malformed/unrecognised response envelope."""
-        result = await self._scheduler.dispatch_tool(
-            'search_tasks', {'project_root': self._project_root, 'query': query},
-        )
+        or ``[]`` for a malformed/unrecognised response envelope.
+
+        The call is attributed in fused-memory's journal as
+        CHRONIC_FLAKE_CALLER_AGENT_ID, plus *caller_task_id* when given
+        (plans/fused-recall-relations-and-routes-prd.md C4)."""
+        arguments = {
+            'project_root': self._project_root, 'query': query,
+            'caller_agent_id': CHRONIC_FLAKE_CALLER_AGENT_ID,
+        }
+        if caller_task_id is not None:
+            arguments['caller_task_id'] = caller_task_id
+        result = await self._scheduler.dispatch_tool('search_tasks', arguments)
         return _extract_results_list(result)

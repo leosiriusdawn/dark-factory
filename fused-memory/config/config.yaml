@@ -151,6 +151,10 @@ queue:
   retry_base_seconds: ${QUEUE_RETRY_BASE:5}
   retry_max_delay_seconds: ${QUEUE_RETRY_MAX_DELAY:300}
   write_timeout_seconds: ${QUEUE_WRITE_TIMEOUT:120}
+  # A queued write that overruns its attempt budget gets double the budget on
+  # its next attempt, up to this cap. Graphiti's add_episode pipeline runs under
+  # this cap too. Restart-only, like the rest of queue.*.
+  write_timeout_max_seconds: ${QUEUE_WRITE_TIMEOUT_MAX:480}
   backend_read_timeout_seconds: ${BACKEND_READ_TIMEOUT:30}
   backend_write_timeout_seconds: ${BACKEND_WRITE_TIMEOUT:120}
   search_timeout_seconds: ${SEARCH_TIMEOUT:30}
@@ -403,10 +407,11 @@ task_metadata:
 task_status:
   enforce_transitions: true
 
-# cancel_children.enforce — green-tier observe/enforce flag for the cancel-with-children gate;
-# see plans/cancel-with-children-prd.md §4.14 (task 8147 flips it, task 8148 removes it).
+# cancel_children.enforce — green-tier observe/enforce flag for the cancel-with-children gate.
+# Enforcing since ζ (task 8147); task 8148 (η) removes the leaf. See
+# plans/cancel-with-children-prd.md §4.14.
 cancel_children:
-  enforce: false
+  enforce: true
 
 reconciliation:
   enabled: true
@@ -450,7 +455,7 @@ reconciliation:
   #
   # The fit is deliberately conservative and comes from two points on two
   # different tiers — re-derive it from live data with
-  # `python -m fused_memory.reconciliation.throughput --db ... --project ...`
+  # `python -m fused_memory.recon_state.throughput --db ... --project ...`
   # rather than trusting it indefinitely.
   conditional_trigger_ratio: 0.6
   # Task 4278 (recon lever 3). Folds repeat task_status_changed events (except
@@ -557,7 +562,8 @@ reconciliation:
     wait_for_reset: true
     probe_interval_secs: 300
     max_probe_interval_secs: 1800
-    accounts_file: "${DARK_FACTORY_ROOT:/home/leo/src/dark-factory}/config/usage-accounts.yaml"
+    # A relative path resolves against the dark-factory checkout (shared/src/shared/config_models.py::UsageCapConfig).
+    accounts_file: "${USAGE_ACCOUNTS_FILE:config/usage-accounts.yaml}"
 
 curator:
   # Relative registry paths resolve against taskmaster.project_root (the
@@ -692,6 +698,9 @@ link_heal:
   # Writes stay off until gate θ (task 6191, the report-mode week) and task ξ (6192) turn them on;
   # a writing sweep also needs a passing calibration (INV-12 owned hold; runbook: OPERATIONS.md).
   writes: false
+  # Re-based 2026-12-07 from the hand links to the triage population the sweep adjudicates
+  # (plans/write-triage-link-healing-prd.md section 9, "Threshold home and re-bases").
+  misfile_share_ceiling: 0.50
 #   # Heal actions a sweep may stage; the rest are recorded as not_enabled.
 #   sweep_actions: [detach, relabel]
 #   # How far back the first sweep looks; later sweeps resume from the last complete one.

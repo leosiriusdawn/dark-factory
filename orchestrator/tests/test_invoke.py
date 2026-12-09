@@ -39,7 +39,6 @@ from orchestrator.agents.invoke import (
     invoke_agent,
 )
 from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE, ROLES
-from orchestrator.agents.triage import TRIAGE
 
 pytestmark = pytest.mark.medium
 
@@ -529,7 +528,7 @@ class TestCodexDroppedToolSpecWarning:
         assert self._invoke_warnings(caplog) == []
 
     @pytest.mark.parametrize(
-        'role', [*ROLES.values(), TRIAGE], ids=[*ROLES, TRIAGE.name],
+        'role', list(ROLES.values()), ids=list(ROLES),
     )
     def test_no_role_dispatch_warns_about_an_uncalled_builtin(self, role, caplog) -> None:
         caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')
@@ -698,8 +697,8 @@ class TestSandboxCallerPropagatesTimedOut:
         timed_result = SubprocessResult(stdout='', stderr='timeout', returncode=1,
                                          duration_ms=100, timed_out=True)
         with (
-            patch('orchestrator.agents.sandbox.is_bwrap_available', return_value=True),
-            patch('orchestrator.agents.sandbox.build_bwrap_command', side_effect=lambda cmd, *a, **k: cmd),
+            patch('shared.sandbox.bwrap.is_bwrap_available', return_value=True),
+            patch('shared.sandbox.bwrap.build_bwrap_command', side_effect=lambda cmd, *a, **k: cmd),
         ):
             agent = await _invoke_claude_with_sandbox(
                 prompt='hello', system_prompt='sys', cwd=tmp_path,

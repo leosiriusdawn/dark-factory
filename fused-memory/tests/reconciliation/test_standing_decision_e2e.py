@@ -50,8 +50,8 @@ import pytest_asyncio
 from _fm_helpers import load_script_module
 
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation import cli_stage_runner
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
@@ -60,7 +60,8 @@ from fused_memory.reconciliation.standing_decision_constants import (
     STATE_ACTIVE,
 )
 from fused_memory.server.recon_report import ReconReportState
-from reconciliation.consolidator_fixtures import make_consolidator, make_scope
+from reconciliation.consolidator_fixtures import make_consolidator
+from reconciliation.stage_builders import run_stage
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -155,7 +156,7 @@ def make_memory_service(ledger) -> AsyncMock:
     """A mem0/graphiti façade with *ledger* mounted, resolving the one entity."""
     service = AsyncMock()
     service.recon_ledger = ledger
-    service.graphiti.get_valid_edges_for_node = AsyncMock(
+    service.valid_edges_for_node = AsyncMock(
         return_value=[{'uuid': f'edge-{n}'} for n in range(SEEDED_EDGE_COUNT)]
     )
     service.get_memory_by_id = AsyncMock(side_effect=_resolve_reify_record)
@@ -331,8 +332,7 @@ async def run_one_cycle(ledger, items_flagged: list[dict]) -> tuple[StageReport,
     directly is the point: the gate must observe the WIRED stat and the wired
     ordering, not the filter's return value in isolation.
     """
-    stage = make_consolidator('/proj')
-    stage.scope = make_scope(PROJECT_ID, '/proj')
+    stage = make_consolidator('/proj', project_id=PROJECT_ID)
     stage.memory.recon_ledger = ledger
 
     dedup_seen: list = []
@@ -353,7 +353,8 @@ async def run_one_cycle(ledger, items_flagged: list[dict]) -> tuple[StageReport,
         ),
         patch(f'{module}.acknowledge_resolved_flags', new=AsyncMock(return_value=0)),
     ):
-        report = await stage.run(
+        report = await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id=PROJECT_ID),
             prior_reports=[],

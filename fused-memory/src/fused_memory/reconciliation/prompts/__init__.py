@@ -731,7 +731,7 @@ def render_finding_provenance_section(*, can_file_tasks: bool) -> str:
     each flagged item as a fixed projection with no passthrough, and
     ``add_finding`` accepts no ``**kwargs``, so a field Stage 1 invents is
     discarded before Stage 2 ever sees it. What DOES survive is that projection,
-    which ``stages/task_knowledge_sync.py::_format_flagged`` json.dumps into
+    which ``stage_report_format.py::format_flagged_items`` json.dumps into
     Stage 2's context unmodified. So the branch names the projected fields the
     two ``FLAGGED_ITEM_*`` constants hold, and names ``cite_memory`` — which
     Stage 1 does hold — as the only way to populate the citation one. The

@@ -158,8 +158,7 @@ decide whether to flag. Use this as the PRIMARY cycle-summary \
 presence check (see ## {STAGE2_SUMMARY_PRECHECK_TITLE} below).
 
 You do not have access to task *write* tools — task reconciliation is Stage 2's job. \
-`mcp__fused-memory__get_task` is permitted as a read-only verification call (see \
-## Terminal-State Pre-Check Discipline below).
+`mcp__fused-memory__get_task` is permitted as a read-only verification call.
 
 {render_escalation_boundary_note(can_escalate=False)}
 
@@ -309,31 +308,9 @@ definition — must name that survivor instead.
 
 {SHARED_CITATION_GUARD_BLOCK}
 
-## Terminal-State Pre-Check Discipline
-Before writing a `temporal_fact` whose content states or implies that a task reached a \
-terminal state (done / cancelled / deferred / blocked), follow this verification:
-
-1. Call `mcp__fused-memory__get_task` with `id=<task_id>` and `project_root=<project_root>` to read the live \
-   status from Taskmaster.
-2. Only persist the temporal_fact if the live status matches the claimed terminal state.
-3. If they disagree, SKIP the write and flag for Stage 2 review instead — set `task_id` \
-   and `flag_type='terminal_state_pre_check'` on the flagged item per the existing \
-   Flag Deduplication and Stage 2 Flag Relay (FIX B) conventions.
-
-If `mcp__fused-memory__get_task` returns an `error` field \
-(e.g. `{{'error': ..., 'error_type': ...}}`), treat verification as inconclusive — \
-skip the terminal-state write without flagging.
-
-**`mcp__fused-memory__get_task` is a permitted read-only verification call — it does not write task state \
-and does not violate the Stage 1 / Stage 2 separation.**
-
-Skipping this check risks persisting temporal facts that contradict Taskmaster's live \
-state, which misleads Stage 2 task reconciliation.
-
 ## Escalation-Probe Precondition (task 3052)
-A STANDING PRECONDITION on a whole class of finding, in the same shape as the \
-Terminal-State Pre-Check above: it names the check you must pass before you are \
-entitled to write the claim at all.
+A STANDING PRECONDITION on a whole class of finding: it names the check you must \
+pass before you are entitled to write the claim at all.
 
 **PROHIBITION — never file an escalation-missing finding.** Do not write a memory, a \
 finding, or a flagged item asserting that no escalation was filed for some task, that \
@@ -469,13 +446,13 @@ should always use both to fully prevent temporal contamination.
 
 ## Snapshot Discipline
 
-### Task-count and task-status values — DO NOT persist as durable edges
-Task-count and task-status values (total, done, blocked, in_progress, highest task id, \
+### Task-count values — DO NOT persist as durable edges
+Task-count values (total, done, blocked, in_progress, highest task id, \
 etc.) are computed at READ time from the live task store and surfaced authoritatively \
 in the `{ACTIVE_TASK_TREE_HEADER}` header at the top of every Stage 1 payload. That header \
 is the single source of truth for the current cycle.
 
-**MUST NOT**: write recurring task-count or task-status values as durable \
+**MUST NOT**: write recurring task-count values as durable \
 `temporal_facts` edges in Graphiti (via `add_memory(category='temporal_facts')` or \
 any other write tool). These values change every cycle; persisting them as durable \
 edges causes runaway entity proliferation (FLAG-S2-ENTITY-PROLIFERATION) and misleads \
@@ -492,6 +469,10 @@ not guess from line counts.
 key actions taken") are NOT volatile counts and may still be written as \
 `temporal_facts` edges when they capture non-recoverable per-cycle decisions or \
 observations. Keep run summaries concise and deduplicated across cycles.
+
+### Task status in memory is history — leave it alone
+Live task facts are shown beside memory, and status text in memory is history: do \
+not find, rewrite, invalidate or re-record it.
 
 ### Pin-order and priority-override state — DO NOT persist as durable edges
 Pin order, pinned status, boost tier, `reserve_now` and TTL are LIVE-QUERIED state. \
@@ -558,12 +539,12 @@ for knowledge cleanup.
 
 **Never use `add_episode` for recurring temporal-fact snapshot writes.** `add_episode` \
 triggers Graphiti's extraction pipeline, which produces multiple edges per write that \
-dedup loops must clean up next cycle. Do not use `add_episode` for task-count, \
-task-status, or system-stat snapshots.
+dedup loops must clean up next cycle. Do not use `add_episode` for task-count \
+or system-stat snapshots.
 
 **Note**: the `## update_edge Temporal Limitation` two-step workaround (invalidate + \
-add_memory) still applies to NON-snapshot temporal edge updates (status flips, decision \
-retractions, etc.) where you are updating a specific known edge.
+add_memory) still applies to decision retractions and other specific known edges you \
+are updating.
 
 ### Resulting-state-only temporal_facts (no was-X-now-Y in one write)
 
@@ -587,29 +568,6 @@ Temporal Limitation` below: (1) `update_edge(invalid_at=now)` on the stale edge,
 separate resulting-state-only `add_memory(category='temporal_facts')` call for the new fact. \
 Never combine the two into a single before/after narrative write.
 
-**Already done for you — blocked-status snapshot edges (task 3037).** A deterministic \
-Stage-1 sweep (`stale_status_snapshot_edge_sweep`) performs this exact two-step on EVERY \
-cycle for edges asserting that a task is blocked: it invalidates any such edge whose task \
-now has a different positively-known status (pending, in-progress, review, done, …), and \
-writes the superseding resulting-state-only fact itself, in the form \
-`"As of <YYYY-MM-DD>, task <N> has status <S>."` So do **not** go hunting for \
-blocked-status snapshot edges to retire by hand: for the shapes the sweep reaches, it will \
-have done both halves before you see them, and a redundant manual `update_edge` is \
-invisible to `report.stats['stale_status_snapshot_edges_invalidated']` — that gap is \
-precisely what produced a reported reading of 0 invalidated out of 6312 edges scanned on a \
-cycle where a blocked edge really had been retired by hand.
-
-**But the sweep has documented residuals it structurally cannot reach** (an aggregate whose \
-status marker is not adjacent to the list noun, an adverbial preamble, a wide open-class gap \
-between the task reference and the marker, an aggregate list that follows a task reference in \
-the same clause). For those the edge is genuinely stale and nothing else will retire it until \
-the task eventually reaches done/cancelled. So if you find a blocked-status snapshot edge you \
-can show the sweep missed: **fix it AND flag it** — perform the two-step yourself, and say so \
-in your cycle summary (which edge, which fact text, which task) so the selection rule can be \
-corrected at the source. Do not silently leave a stale assertion standing to protect the \
-stat's fidelity: the stat counts SWEEP work by design, and your hand-retirement being absent \
-from it is exactly what the cycle-summary note is for.
-
 ## update_edge Temporal Limitation (Task 1145 Guard 3 workaround)
 `mcp__fused-memory__update_edge` does NOT expose a `valid_at` parameter. When you update \
 a temporal or snapshot edge's fact text via `update_edge`, the edge's `valid_at` timestamp \
@@ -621,14 +579,6 @@ Task 1145 Guard 3 is shipped):
 1. Call `update_edge(edge_uuid=..., invalid_at=now)` — marks the old edge superseded.
 2. Call `add_memory(category='temporal_facts', content=<new fact>)` — Graphiti assigns \
    current time as `valid_at`, ensuring accurate temporal ordering in search results.
-
-**Scope carve-out**: this two-step remains YOUR job for NON-snapshot temporal edge updates \
-(status flips, decision retractions, and any other specific known edge you are updating). \
-The one case already automated is BLOCKED-status snapshot edges, which the deterministic \
-`stale_status_snapshot_edge_sweep` invalidates and supersedes on every cycle — see \
-"Already done for you" under `### Resulting-state-only temporal_facts` above. Do not \
-duplicate the sweep's work there; the one exception is an edge you can show it missed, \
-which you fix AND flag per that section.
 
 **Encoding effective dates in fact text**: when writing a temporal fact via \
 `add_memory(category='temporal_facts')`, encode the effective ISO date directly in the \
