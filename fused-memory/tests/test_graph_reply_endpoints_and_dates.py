@@ -189,7 +189,7 @@ class _NameReadDown(ConnectionError):
     pass
 
 
-def _failingname_graph(_NODE_NAMES) -> RoutingGraph:
+def _failing_name_graph() -> RoutingGraph:
     def refuse(_params: dict[str, Any]) -> Rows:
         raise _NameReadDown('node-name read refused')
 
@@ -282,7 +282,7 @@ class TestSearchHitsNameTheirEndpoints:
     async def test_a_failing_name_read_fails_the_graph_leg(self, mock_config, make_backend, build_memory_service):
         from fused_memory.services.memory_service import SearchResults
 
-        graph = _failingname_graph(_NODE_NAMES)
+        graph = _failing_name_graph()
 
         results = await _graph_search_results(
             mock_config, make_backend, build_memory_service, graph, [_entity_edge('e1', 'n-42', 'n-r')],
