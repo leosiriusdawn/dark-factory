@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
 import math
 import subprocess
@@ -55,10 +56,6 @@ def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
 
 def _production_plan() -> dict:
     return copy.deepcopy({**PLAN, 'task_id': '4242'})
-
-
-_AS_PRODUCTION: Any = object()
-"""A request's default plan: production's, as the coordinator hands it over."""
 
 
 def _cell(
@@ -109,13 +106,13 @@ class _Rig:
         *,
         shape: ShadowShape = ShadowShape.IMPLEMENTER,
         candidate: EvalConfig = _CANDIDATE,
-        plan: dict | None = _AS_PRODUCTION,
+        plan: dict | None = None,
     ) -> CellRequest:
         return CellRequest(
             cell=_cell(self.base_sha, shape=shape, candidate=candidate),
             task=dict(_TASK),
             candidate=candidate,
-            plan=_production_plan() if plan is _AS_PRODUCTION else plan,
+            plan=plan if plan is not None else _production_plan(),
         )
 
     def worktrees(self) -> str:
@@ -196,7 +193,7 @@ def test_a_fresh_plan_carries_none_of_productions_deviation_records() -> None:
 @pytest.mark.asyncio
 async def test_a_missing_production_plan_is_refused_before_any_worktree_exists(rig: _Rig) -> None:
     with pytest.raises(ProductionPlanMissing, match='4242'):
-        await rig.runner().prepare(rig.request(plan=None))
+        await rig.runner().prepare(dataclasses.replace(rig.request(), plan=None))
 
     assert not eval_worktree_root(rig.repo).exists()
 
