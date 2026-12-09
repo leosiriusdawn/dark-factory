@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import sqlite3
 from pathlib import Path
@@ -1845,3 +1846,37 @@ class TestCostByTaskInWindow:
         store = CostStore(tmp_path / 'costs.db')
         with pytest.raises(RuntimeError, match='CostStore not opened'):
             await store.cost_by_task_in_window(BillingMode.API, _WINDOW_START, _WINDOW_END)
+
+
+@pytest.mark.asyncio
+class TestNoWriteTransactionOutlivesItsStatement:
+    async def test_a_write_whose_coroutine_never_resumes_leaves_the_file_writable(
+        self, tmp_path: Path
+    ) -> None:
+        """Reproduces the runs.db 'database is locked' self-deadlock (esc-7976-3, the test_startup_crash_loop_breaker.py flake)."""
+        db = tmp_path / 'runs.db'
+        async with CostStore(db) as store:
+            write = asyncio.create_task(
+                store.save_account_event(
+                    account_name='max-d',
+                    event_type='reserve_config',
+                    project_id='p',
+                    run_id='r',
+                    details='{}',
+                    created_at='2026-12-09T00:00:00+00:00',
+                )
+            )
+            await asyncio.sleep(0)
+            write.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await write
+            await store.account_events_in_window(
+                '2000-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00'
+            )
+            with contextlib.closing(sqlite3.connect(db, timeout=0)) as other:
+                other.execute(
+                    'INSERT INTO account_events (account_name, event_type, created_at) '
+                    "VALUES ('max-e', 'switch', '2026-12-09T00:00:01+00:00')"
+                )
+                other.commit()
+                assert other.execute('SELECT COUNT(*) FROM account_events').fetchone() == (2,)
