@@ -1038,7 +1038,6 @@ class TestNeverTrackedLexiconWidening:
         from fused_memory.reconciliation.flag_filters.systemic_pattern import (
             _is_systemic_pattern_candidate,
         )
-
         from fused_memory.reconciliation.tracked_task_terms import asserts_never_tracked
 
         assert asserts_never_tracked('no fix task has been filed') is True
