@@ -14,7 +14,9 @@ pytest-timeout's own handler. Stopping is public API that never raises into loop
 internals, so the loop returns at the end of its iteration wherever the raise
 landed. Because the raise itself can still be swallowed, the verdict is enforced
 at the end of the setup, call or teardown phase: once the alarm has fired, the
-phase fails with pytest-timeout's own message whatever it raised or returned.
+phase fails with pytest-timeout's own message whatever it raised or returned,
+except an exception that ends the session (KeyboardInterrupt, SystemExit,
+pytest.exit), which passes through unchanged as asyncio's own catches let it.
 
 The signal-vs-thread trade is decided in tests/scripts/test_timeout_method_policy.py.
 A root arms this from its tests/conftest.py ``pytest_configure`` with
@@ -38,7 +40,8 @@ __all__ = ['PLUGIN_NAME', 'arm_timeout_delivery']
 PLUGIN_NAME = 'shared-pytest-timeout-delivery'
 
 _ARMED = pytest.StashKey[bool]()
-_FIRED_TIMEOUT = pytest.StashKey[float]()
+_FIRED_TIMEOUT = pytest.StashKey[BaseException]()
+_SESSION_ENDING = (KeyboardInterrupt, SystemExit, pytest.exit.Exception)
 
 
 def arm_timeout_delivery(config: pytest.Config) -> None:
@@ -51,44 +54,44 @@ def _stop_running_loop() -> None:
         asyncio.get_running_loop().stop()
 
 
-def _fire(item: pytest.Item, settings: Any) -> None:
+def _fire(item: pytest.Item, settings: pytest_timeout.Settings) -> None:
     __tracebackhide__ = True
     if not settings.disable_debugger_detection and pytest_timeout.is_debugging():
         return
-    item.stash[_FIRED_TIMEOUT] = settings.timeout
     _stop_running_loop()
-    pytest_timeout.timeout_sigalrm(item, settings)
+    try:
+        pytest_timeout.timeout_sigalrm(item, settings)
+    except pytest.fail.Exception as timeout:
+        item.stash[_FIRED_TIMEOUT] = timeout
+        raise
 
 
 def _enforce_fired_timeout(item: pytest.Item) -> Generator[None, Any, Any]:
     try:
         result = yield
     except BaseException as exc:
-        message = _pop_fired_message(item)
-        if message is None or _is_timeout_failure(exc, message):
+        timeout = _pop_fired_timeout(item)
+        if timeout is None or exc is timeout or isinstance(exc, _SESSION_ENDING):
             raise
-        raise pytest.fail.Exception(message, pytrace=True) from exc
-    message = _pop_fired_message(item)
-    if message is not None:
-        pytest.fail(message)
+        raise pytest.fail.Exception(str(timeout), pytrace=True) from exc
+    timeout = _pop_fired_timeout(item)
+    if timeout is not None:
+        pytest.fail(str(timeout))
     return result
 
 
-def _pop_fired_message(item: pytest.Item) -> str | None:
+def _pop_fired_timeout(item: pytest.Item) -> BaseException | None:
     timeout = item.stash.get(_FIRED_TIMEOUT, None)
-    if timeout is None:
-        return None
-    del item.stash[_FIRED_TIMEOUT]
-    return pytest_timeout.PYTEST_FAILURE_MESSAGE % timeout
-
-
-def _is_timeout_failure(exc: BaseException, message: str) -> bool:
-    return isinstance(exc, pytest.fail.Exception) and str(exc) == message
+    if timeout is not None:
+        del item.stash[_FIRED_TIMEOUT]
+    return timeout
 
 
 class _TimeoutDelivery:
     @pytest.hookimpl(tryfirst=True, optionalhook=True)
-    def pytest_timeout_set_timer(self, item: pytest.Item, settings: Any) -> bool | None:
+    def pytest_timeout_set_timer(
+        self, item: pytest.Item, settings: pytest_timeout.Settings,
+    ) -> bool | None:
         if settings.method != 'signal' or threading.current_thread() is not threading.main_thread():
             return None
 
