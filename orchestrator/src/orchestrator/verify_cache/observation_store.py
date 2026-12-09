@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import resource
 import shutil
+import subprocess
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -17,6 +19,7 @@ from typing import TypeVar
 from shared.project_layout import CheckoutRootError, main_checkout_of, orchestrator_data_dir
 from shared.safe_io import atomic_write_text
 
+from orchestrator.deployed_sha import checkout_head
 from orchestrator.offline_lane_records import EndedBy
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -28,6 +31,8 @@ RETENTION = timedelta(days=30)
 
 RECORD_FORMAT = 1
 _RECORD_NAME = 'pass.json'
+_NOTES_NAME = 'store.log'
+FALLBACK_PREFIX = 'df-verify-cache-audit-'
 
 _RECORD_KEYS = frozenset({'format', 'head', 'observed', 'started_at', 'modules'})
 _MODULE_KEYS = frozenset({'module', 'cpu_user', 'cpu_system', 'ended', 'completed'})
@@ -189,7 +194,7 @@ class ObservationStore:
                     shutil.rmtree(path)
                     removed.append(path)
             except OSError as exc:
-                failed.append((path, f'{type(exc).__name__}: {exc}'))
+                failed.append((path, _described(exc)))
         return Pruned(tuple(removed), tuple(failed))
 
     def _run_directories(self) -> list[os.DirEntry[str]]:
@@ -221,3 +226,75 @@ def _read_record(path: Path) -> PassRecord:
         return PassRecord.from_json(json.loads(path.read_text(encoding='utf-8')), 'PassRecord')
     except (TypeError, ValueError) as exc:
         raise MalformedPassRecord(f'{path}: {exc}') from exc
+
+
+@dataclass(frozen=True)
+class RunDirectory:
+    """Where one audit run's logs go; ``store`` is None when the run fell back outside the store.
+
+    Its store.log is the only place a store problem is told (I20): the lane reads the audit's
+    stdout and stderr as its report, so nothing here prints or logs.
+    """
+
+    path: Path
+    started_at: datetime
+    store: ObservationStore | None
+
+    def note(self, problem: str) -> None:
+        """Append *problem* to this run's store.log; the last resort, so a failure to write it is dropped."""
+        with contextlib.suppress(OSError), (self.path / _NOTES_NAME).open('a', encoding='utf-8') as notes:
+            notes.write(f'{problem}\n')
+
+    def record_pass(self, tree: Path, observed: Observed, modules: Sequence[ModulePass]) -> None:
+        """Write this run's pass record for *tree*'s head into its directory, or note why it could not."""
+        if self.store is None:
+            self.note('no pass record written: this run has no observation store')
+            return
+        try:
+            record = PassRecord(checkout_head(tree), observed, self.started_at, tuple(modules))
+            self.store.write_record(self.path, record)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            self.note(f'no pass record written for {tree}: {_described(exc)}')
+
+
+def open_run_directory(store: ObservationStore | StoreMissing, started_at: datetime) -> RunDirectory:
+    """A new directory for one audit run's logs: in *store*, once pruned, or under the system temp dir
+    when the store is missing or unusable, so the logs never land in a tree.
+
+    Each problem is noted in the directory's store.log and none raises; only a failure to make the
+    fallback directory itself does.
+    """
+    if isinstance(store, StoreMissing):
+        return _fallback(started_at, (store.reason,))
+    problems = _pruning_problems(store, started_at)
+    try:
+        path = store.new_pass_directory(started_at)
+    except OSError as exc:
+        return _fallback(started_at, (*problems, f'store {store.root} unusable: {_described(exc)}'))
+    return _noted(RunDirectory(path, started_at, store), problems)
+
+
+def _pruning_problems(store: ObservationStore, now: datetime) -> tuple[str, ...]:
+    try:
+        pruned = store.prune(now)
+    except OSError as exc:
+        return (f'store {store.root} not pruned: {_described(exc)}',)
+    return tuple(f'could not prune {path}: {why}' for path, why in pruned.failed)
+
+
+def _fallback(started_at: datetime, problems: Sequence[str]) -> RunDirectory:
+    path = Path(tempfile.mkdtemp(prefix=f'{_stamp(started_at)}{FALLBACK_PREFIX}'))
+    return _noted(RunDirectory(path, started_at, None), problems)
+
+
+def _noted(run: RunDirectory, problems: Sequence[str]) -> RunDirectory:
+    for problem in problems:
+        run.note(problem)
+    return run
+
+
+def _described(exc: OSError | subprocess.CalledProcessError) -> str:
+    text = f'{type(exc).__name__}: {exc}'
+    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+        return f'{text} {str(exc.stderr).strip()}'
+    return text

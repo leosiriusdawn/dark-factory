@@ -295,7 +295,9 @@ class TestRecordPass:
         run = open_run_directory(StoreMissing('why'), _STARTED)
         run.record_pass(lane, Observed.NO, _MODULES)
         assert list(run.path.glob('*.json')) == []
-        assert not store_of(lane).root.exists()
+        lane_store = store_of(lane)
+        assert isinstance(lane_store, ObservationStore)
+        assert not lane_store.root.exists()
 
     def test_a_note_into_a_removed_directory_is_dropped_quietly(self, store: ObservationStore) -> None:
         run = open_run_directory(store, _STARTED)
