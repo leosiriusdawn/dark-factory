@@ -691,3 +691,136 @@ def test_a_deterministic_tasks_subcheck_passes_once_its_entry_landed(tmp_path, c
 
     assert rc == 0, lines
     assert verdict["checked"] == {key: "applied"}
+
+
+# ---------------------------------------------------------------------------
+# --expect-absent: a key, or a list entry, that must be gone
+# ---------------------------------------------------------------------------
+
+CENSUS_ENTRY = f"{LANE_COMMANDS}[name=verify-cache-env-census]"
+WITH_CENSUS = _lanes(_lane("verify-cache-audit", AUDIT_COMMAND), _lane("verify-cache-env-census"))
+WITHOUT_CENSUS = _lanes(_lane("verify-cache-audit", AUDIT_COMMAND), _lane("verify-cache-report"))
+
+
+def _args_run(capsys, tmp_path, body, *args, **report_fields):
+    """(exit code, stdout lines, verdict, server) of a run given raw *args*
+    whose reload of its own config, if reached, reports *report_fields*."""
+    with FakeEscalationMcp() as server:
+        config = _write_config(tmp_path, server.port, body)
+        server.report = reload_report(config_path=str(config), **report_fields)
+        rc, lines, verdict = _run_args(capsys, config, *args)
+    return rc, lines, verdict, server
+
+
+def test_an_entry_still_on_disk_has_not_landed_its_removal(tmp_path, capsys):
+    rc, lines, verdict, server = _args_run(
+        capsys, tmp_path, WITH_CENSUS, "--expect-absent", CENSUS_ENTRY)
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {CENSUS_ENTRY: "not_landed"}
+    assert server.received == []
+    explained = next(line for line in lines if line.startswith(f"FAIL  {CENSUS_ENTRY}"))
+    assert "verify-cache-env-census" in explained.split(" is ", 1)[1], explained
+    assert "expected absent" in explained, explained
+
+
+@pytest.mark.parametrize(
+    ("report_fields", "disposition", "exit_code"),
+    [
+        ({"applied": LANES_CHANGED}, "applied", 0),
+        ({}, "already_live", 0),
+        ({"restart_required": LANES_CHANGED}, "restart_required", 1),
+    ],
+    ids=["applied", "already_live", "restart_required"],
+)
+def test_an_absent_entry_takes_its_lists_disposition(
+    tmp_path, capsys, report_fields, disposition, exit_code,
+):
+    rc, lines, verdict, _ = _args_run(
+        capsys, tmp_path, WITHOUT_CENSUS, "--expect-absent", CENSUS_ENTRY, **report_fields)
+
+    assert rc == exit_code, lines
+    assert verdict["checked"] == {CENSUS_ENTRY: disposition}
+
+
+@pytest.mark.parametrize(
+    ("section", "disposition", "exit_code"),
+    [({"other": "on"}, "already_live", 0), ({"mode": "on", "other": "on"}, "not_landed", 1)],
+    ids=["absent", "present"],
+)
+def test_a_plain_key_may_be_expected_absent(tmp_path, capsys, section, disposition, exit_code):
+    rc, lines, verdict, _ = _args_run(
+        capsys, tmp_path, {"merge_known_red": section}, "--expect-absent", KNOWN_RED_MODE)
+
+    assert rc == exit_code, lines
+    assert verdict["checked"] == {KNOWN_RED_MODE: disposition}
+
+
+def test_an_absent_expectation_matching_two_entries_is_refused(tmp_path, capsys):
+    body = _lanes(_lane("verify-cache-env-census"), _lane("verify-cache-env-census"))
+    rc, lines, verdict, server = _args_run(capsys, tmp_path, body, "--expect-absent", CENSUS_ENTRY)
+
+    assert rc == 1, lines
+    assert verdict["checked"] == {CENSUS_ENTRY: "ambiguous_entry"}
+    assert server.received == []
+
+
+def test_expect_and_expect_absent_report_in_command_line_order(tmp_path, capsys):
+    body = {**WITHOUT_CENSUS, "merge_test_schedule": {"mode": "log"}, "merge_known_red": {"mode": "on"}}
+    rc, lines, verdict, _ = _args_run(
+        capsys, tmp_path, body,
+        "--expect", f"{KNOWN_RED_MODE}=on", "--expect-absent", CENSUS_ENTRY,
+        "--expect", f"{SCHEDULE_MODE}=log",
+    )
+
+    assert rc == 0, lines
+    assert list(verdict["checked"]) == [KNOWN_RED_MODE, CENSUS_ENTRY, SCHEDULE_MODE]
+
+
+@pytest.mark.parametrize(
+    ("args", "named"),
+    [
+        (("--expect-absent", "a.b=1"), "'a.b=1'"),
+        (("--expect-absent", "a..b"), "'a..b'"),
+        (("--expect", "a.b=1", "--expect-absent", "a.b"), "a.b more than once"),
+    ],
+    ids=["a_value_given", "an_empty_segment", "expected_and_absent"],
+)
+def test_a_malformed_or_contradictory_expect_absent_is_a_usage_error(tmp_path, capsys, args, named):
+    with FakeEscalationMcp() as server:
+        config = _schedule_config(tmp_path, server.port)
+        with pytest.raises(SystemExit) as exited:
+            main(["--config", str(config), *args])
+
+    assert exited.value.code == 2
+    assert named in capsys.readouterr().err
+    assert server.received == []
+
+
+def test_a_reload_that_never_ran_names_an_absent_key_as_absent(tmp_path, capsys):
+    config = tmp_path / "dark-factory-orchestrator.yaml"
+    with ClosedPort() as closed:
+        _write_config(tmp_path, closed.port, WITHOUT_CENSUS)
+        _, lines, _ = _run_args(capsys, config, "--expect-absent", CENSUS_ENTRY)
+
+    refusal = next(line for line in lines if "never reached the tool" in line)
+    assert CENSUS_ENTRY in refusal and "absent" in refusal, refusal
+    assert "<object object" not in "\n".join(lines), lines
+
+
+RHO_X_SUBCHECK = """.venv/bin/python scripts/reload_orchestrator_config.py --expect-absent 'git.offline_lane_commands[name=verify-cache-env-census]'"""
+
+
+@pytest.mark.parametrize(
+    ("body", "disposition", "exit_code"),
+    [(WITHOUT_CENSUS, "applied", 0), (WITH_CENSUS, "not_landed", 1)],
+    ids=["census_removed", "census_still_there"],
+)
+def test_the_census_removal_subcheck_passes_once_the_entry_is_gone(
+    tmp_path, capsys, body, disposition, exit_code,
+):
+    rc, lines, verdict, _ = _args_run(
+        capsys, tmp_path, body, *_script_args(RHO_X_SUBCHECK), applied=LANES_CHANGED)
+
+    assert rc == exit_code, lines
+    assert verdict["checked"] == {CENSUS_ENTRY: disposition}
