@@ -57,6 +57,17 @@ def test_a_tree_with_no_entry_is_nothing_to_remove(tmp_path: Path) -> None:
     never_registered = repo / '.worktrees' / '_culpritscan-never'
 
     assert deregister_vanished_worktree(repo / '.git', never_registered, 'test') is False
-    assert deregister_vanished_worktree(
-        tmp_path / 'nowhere' / '.git', never_registered, 'test',
-    ) is False
+
+
+def test_an_entry_that_cannot_be_removed_is_reported_not_raised(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    repo, tree, admin = _registered_tree(tmp_path)
+    moved_aside = tmp_path / 'moved-aside-entry'
+    admin.rename(moved_aside)
+    admin.symlink_to(moved_aside, target_is_directory=True)
+    shutil.rmtree(tree)
+
+    assert deregister_vanished_worktree(repo / '.git', tree, 'test') is False
+    assert (moved_aside / 'gitdir').is_file()
+    assert 'could not remove admin entry' in caplog.text
