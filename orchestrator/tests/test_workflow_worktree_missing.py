@@ -241,7 +241,11 @@ async def _submit_then_cancel(
         wf._submit_to_merge_queue('task/x', pre_rebased=False)
     )
     try:
-        await asyncio.wait_for(wf.merge_queue.get(), timeout=2)
+        request = await asyncio.wait_for(wf.merge_queue.get(), timeout=2)
+        assert request.lane_assignment is None, (
+            f'intake assigned a lane ({request.lane_assignment!r}), so the '
+            'enqueue read git: the fixture left narrow_merge_gate on'
+        )
         cancel_event.set()
         with pytest.raises(WorkflowCancelled) as excinfo:
             await asyncio.wait_for(submit, timeout=2)
