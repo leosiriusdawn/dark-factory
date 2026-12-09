@@ -26,9 +26,9 @@ from fused_memory.backends.graphiti_client import (
     StaleSummaryResult,
 )
 
-#: The logger the service hands both stale probes, detect_stale_with_edges and
-#: detect_stale_dry_run, for the policy warning.
-_SERVICE_LOG = logging.getLogger('fused_memory.services.memory_service')
+#: The logger rebuild_entity_summaries hands both stale probes,
+#: detect_stale_with_edges and detect_stale_dry_run, for the policy warning.
+_MUTATIONS_LOG = logging.getLogger('fused_memory.services.graph_mutations')
 
 
 def _make_svc(mock_config, build_memory_service):
@@ -589,7 +589,7 @@ class TestRebuildEntitySummariesDataFlow:
         await svc.rebuild_entity_summaries(project_id='test', force=False, dry_run=False)
 
         injected_backends(svc).graphiti.detect_stale_with_edges.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+            group_id='test', log=_MUTATIONS_LOG
         )
         injected_backends(svc).graphiti.detect_stale_dry_run.assert_not_awaited()
 
@@ -614,7 +614,7 @@ class TestRebuildEntitySummariesDataFlow:
 
         # Service dispatches to detect_stale_dry_run for force=False+dry_run=True
         injected_backends(svc).graphiti.detect_stale_dry_run.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+            group_id='test', log=_MUTATIONS_LOG
         )
         injected_backends(svc).graphiti.detect_stale_with_edges.assert_not_awaited()
         # Bulk edge fetch must NOT be issued
@@ -790,7 +790,7 @@ class TestRebuildEntitySummariesErrorHandling:
         assert ok_detail['edge_count'] == 0
 
         injected_backends(svc).graphiti.detect_stale_with_edges.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+            group_id='test', log=_MUTATIONS_LOG
         )
         assert injected_backends(svc).graphiti.rebuild_entity_from_edges.await_count == 2
 

@@ -4382,7 +4382,7 @@ class GraphitiBackend:
                 (the referent repair pass, which catches the refusal and books
                 the finding ``'unrepairable'`` rather than ``'failed'`` — the
                 backend did not fail, it declined).
-                ``MemoryService.ensure_entity_node`` does not call this method;
+                ``services/graph_mutations.py::GraphMutations.ensure_entity_node`` does not call this method;
                 it mints through :meth:`_mint_entity_node` after its own
                 pre-read.
 
@@ -4426,7 +4426,7 @@ class GraphitiBackend:
         duplicate-name pair the identity gate exists to prevent. Its two
         callers establish it differently:
         ``GraphitiBackend.ensure_entity_node`` after its resolver returns None,
-        and ``services/memory_service.py::MemoryService.ensure_entity_node``
+        and ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
         after its guard-2 pre-read returns ``[]``.
 
         Provisions indices first (PRD D6, ``docs/prds/falkordb-index-provisioning.md``):

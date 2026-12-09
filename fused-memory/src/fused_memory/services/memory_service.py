@@ -23,13 +23,9 @@ from fused_memory.backends.graphiti_client import (
     DatedEdgeDict,
     EdgeDict,
     GraphitiBackend,
-    ReadCompleteness,
     build_llm_client,
-    read_all_valid_edges_checked,
-    read_entity_nodes_checked,
 )
 from fused_memory.backends.graphiti_entity_types import entity_types_for
-from fused_memory.backends.llm_token_usage import TokenMeasurement
 from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
     Mem0Backend,
@@ -44,9 +40,6 @@ from fused_memory.memory_metadata import (
     ParentHasChildrenError,
 )
 from fused_memory.middleware import dead_letter_escalator
-from fused_memory.middleware.entity_mint_storm_escalator import (
-    emit_entity_mint_storm_escalation,
-)
 from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.models.enums import (
     CATEGORY_SOURCE_METADATA_KEY,
@@ -86,13 +79,6 @@ from fused_memory.reconciliation.flag_record_contract import (
 from fused_memory.reconciliation.recon_pool_map import (
     CYCLE_SUMMARY_TTL_DAYS,
 )
-from fused_memory.reconciliation.standing_decision_constants import (
-    EXPIRY_REASON_MERGE,
-    STATE_ACTIVE,
-)
-from fused_memory.reconciliation.standing_decision_writer import (
-    expire_entity_standing_decision,
-)
 from fused_memory.reconciliation.summary_pool import decode_cycle_summary_agent_outcome
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.routing.router import ReadRouter
@@ -117,8 +103,9 @@ from fused_memory.services.episode_identity import (
     EpisodeIdentityReconciler,
     EpisodeWriteResult,
 )
+from fused_memory.services.graph_mutations import GraphMutations, RemoveEdgesResult
 from fused_memory.services.id_resolver import IdResolver
-from fused_memory.services.journaled_ops import journaled_op
+from fused_memory.services.journaled_ops import EventSink, journaled_backend_call, journaled_op
 from fused_memory.services.mem0_add_outcome import (
     RAISED_MEM0_ADD,
     Mem0AddOutcome,
@@ -191,7 +178,7 @@ from fused_memory.services.write_journal import (
     decode_mem0_intent_metadata,
     decode_mem0_intent_write_method,
 )
-from fused_memory.utils.async_utils import gather_collect, gather_or_raise
+from fused_memory.utils.async_utils import gather_or_raise
 from fused_memory.utils.mem0_content_keys import mem0_payload_text
 from fused_memory.utils.referent_resolution import (
     resolve_referents,
@@ -211,7 +198,7 @@ logger = logging.getLogger(__name__)
 # FalkorDB/Qdrant localhost driver teardown completes in well under 1s; 3s gives
 # headroom under load while capping a hung network-driver close so no single
 # backend can consume the whole shutdown budget or starve the durable-flush
-# SQLite closes (_write_journal/_event_buffer) that run after it. The paired
+# SQLite closes (_write_journal/the event buffer) that run after it. The paired
 # outer step budget lives in server/main.py as _MEMORY_CLOSE_STEP_TIMEOUT and
 # must dominate MemoryService.close_budget_secs() (guarded by TestShutdownBudgetArithmetic).
 _SUBCLOSE_TIMEOUT = 3.0
@@ -558,14 +545,6 @@ class StoreInventory:
                 )
 
 
-@dataclass(frozen=True)
-class RemoveEdgesResult:
-    """How many edges a remove_edges call asked for, and how many existed and were removed."""
-
-    requested: int
-    removed: int
-
-
 _T = TypeVar('_T')
 
 
@@ -578,11 +557,6 @@ async def _listed(
             return tuple(await read), None
     except Exception as exc:
         return None, str(exc) or type(exc).__name__
-
-
-def _elapsed_ms_since(started: float) -> float:
-    """Milliseconds since a ``time.perf_counter()`` reading, to 3 decimals."""
-    return round((time.perf_counter() - started) * 1000, 3)
 
 
 class MemoryService:
@@ -653,12 +627,15 @@ class MemoryService:
         self.durable_queue.register_callback(
             QueueCallback.REFRESH_ENTITY_SUMMARIES, self._refresh_summaries_callback
         )
-        self._event_buffer: EventBuffer | None = None
+        self._events = EventSink()
         self._write_journal = write_journal
         self.taskmaster = taskmaster
         self.planned_episode_registry = planned_registry
         # Public: recon's O4 handoff reads flags through it (task 6137).
         self.overreach_shadow: OverreachShadow | None = None
+        # Constructor-only for merge invalidation: GraphMutations takes this
+        # same ledger below, so reassigning it later never reaches
+        # merge_entities' standing-decision expiry.
         self.recon_ledger = recon_ledger
         # Read-only runs-table source for get_cycle_summary_presence; the
         # harness owns every journal write.
@@ -671,6 +648,14 @@ class MemoryService:
             write_journal=write_journal,
             known_projects=self._known_projects,
             taskmaster=taskmaster,
+        )
+        self._graph_mutations = GraphMutations(
+            graphiti=self._graphiti,
+            write_journal=write_journal,
+            config=config,
+            known_projects=self._known_projects,
+            events=self._events,
+            recon_ledger=recon_ledger,
         )
         # INV-4 storm escape for update_memory's silent-rewrite primitive (task
         # 3088). Both are constructed UNCONDITIONALLY — never obtained from
@@ -692,30 +677,12 @@ class MemoryService:
             },
             KNOWN_PROJECTS_REMEDY,
         )
-        # INV-4 storm escape for the ensure_entity_node MCP tool (task 4932),
-        # keyed per `(agent_id, project_id)` for the same attribution reason as
-        # the update_memory registry above: one agent's mints in another
-        # project cannot inflate the count filed into this project's queue.
-        # No escalator OBJECT beside it: `middleware/entity_mint_storm_escalator`
-        # is a module FUNCTION taking project_root explicitly, so there is no
-        # queue cache to own.
-        self._entity_mint_storm_counters = AgentProjectStormCounters()
-        # Warn-ONCE latch for a corrupt/absent `entity_mint.storm_*` leaf. The
-        # corrupt-leaf branch of `_record_entity_mint` is reached on EVERY mint
-        # (unlike the `_known_projects` miss beside it, which only fires at a
-        # breach), so an unconditional WARN would put one line per mint in the
-        # log and drown the operator it exists to reach. Cleared whenever the
-        # leaves read back valid, so a green-tier hot reload that fixes and
-        # later re-breaks them earns a second line.
-        self._entity_mint_storm_config_warned = False
         # INV-4 storm escape for WriteClassifier LLM fallbacks on the unlabelled
         # write path: services/classification_fallback_alarm.py.
         self._classification_fallback_alarm = ClassificationFallbackAlarm()
         # Test seam for the injectable-clock convention: a 3600s window has to
         # be exercised by advancing a fake clock, not by sleeping.
         self._mem0_update_storm_time_provider: Callable[[], float] = time.time
-        # Same seam for the entity-mint burst alarm's own 3600s window.
-        self._entity_mint_storm_time_provider: Callable[[], float] = time.time
         # Process-start baselines for uptime reporting
         self._started_at: datetime = datetime.now(UTC)
         self._start_monotonic: float = time.monotonic()
@@ -735,7 +702,7 @@ class MemoryService:
         """Wire the reconciliation event buffer: the one setter allowed, and only before start()."""
         if self.durable_queue.started:
             raise RuntimeError('event_buffer wired after start()')
-        self._event_buffer = buffer
+        self._events.wire(buffer)
 
     @property
     def write_journal(self) -> WriteJournal:
@@ -760,19 +727,6 @@ class MemoryService:
         interface, as ``UnknownKeyStormDetector.tracked_writers`` argues.
         """
         return self._mem0_update_storm_counters.tracked_agents
-
-    @property
-    def entity_mint_storm_tracked_agents(self) -> frozenset[str]:
-        """The ``agent_id`` labels holding an ``ensure_entity_node`` storm window in any project.
-
-        The same bound as :attr:`mem0_update_storm_tracked_agents`, for the
-        entity-mint burst alarm.
-        """
-        return self._entity_mint_storm_counters.tracked_agents
-
-    async def _emit_event(self, event: ReconciliationEvent) -> None:
-        if self._event_buffer:
-            await self._event_buffer.push(event)
 
     async def _count_parked_writes(self) -> int:
         return (await self.durable_queue.get_stats())['counts'].get('parked', 0)
@@ -945,7 +899,7 @@ class MemoryService:
             ('graphiti', self._graphiti, _SUBCLOSE_TIMEOUT),
             ('mem0', self._mem0, _SUBCLOSE_TIMEOUT),
             ('write_journal', self._write_journal, _SUBCLOSE_TIMEOUT),
-            ('event_buffer', self._event_buffer, _SUBCLOSE_TIMEOUT),
+            ('event_buffer', self._events.buffer, _SUBCLOSE_TIMEOUT),
             ('planned_episode_registry', self.planned_episode_registry, _SUBCLOSE_TIMEOUT),
             ('classifier', self.classifier, _POOL_RELEASE_TIMEOUT),
             ('router', self.router, _POOL_RELEASE_TIMEOUT),
@@ -972,78 +926,6 @@ class MemoryService:
         signature, so every call site's keywords stay checked.
         """
         return functools.partial(journaled_op, self._write_journal)
-
-    def _bounded_identity_lock(self, group_id: str):
-        """``identity_lock`` with the MCP/reconciliation bound, read live per call."""
-        return self._graphiti.identity_lock(
-            group_id, timeout=self.config.identity_lock.acquire_timeout_seconds,
-        )
-
-    async def _journaled_backend_call(
-        self,
-        write_op_id: str | None,
-        causation_id: str | None,
-        backend: str,
-        operation: str,
-        payload: dict[str, Any],
-        coro: Any,
-        *,
-        token_probe: Callable[[], contextlib.AbstractAsyncContextManager[TokenMeasurement]]
-        | None = None,
-        on_landed: Callable[[], None] | None = None,
-    ) -> Any:
-        """Execute a backend call and log to write journal.
-
-        Every backend inherits ``duration_ms`` (the awaited call's wall time,
-        on success and failure alike) from this choke point, with no
-        per-call-site opt-in. A ``token_probe`` window wraps only the awaited
-        call, and the LLM tokens it measured are journaled with the row. A
-        probe that fails to open is journaled as this call's failure, and
-        ``coro`` is closed unawaited. Only a failed or cancelled BACKEND call
-        is journaled as a failure: an interrupted success-row write journals
-        nothing rather than a false failure. ``on_landed`` lets a queue
-        executor declare the moment its write landed: it runs once the call
-        returns, before its success row is journaled.
-        """
-        measurement = TokenMeasurement()
-        started = time.perf_counter()
-        try:
-            async with (
-                token_probe() if token_probe is not None else contextlib.nullcontext(measurement)
-            ) as measurement:
-                result = await coro
-        except (Exception, asyncio.CancelledError) as e:
-            if asyncio.iscoroutine(coro):
-                coro.close()
-            await self._write_journal.log_backend_op(
-                write_op_id=write_op_id,
-                causation_id=causation_id,
-                backend=backend,
-                operation=operation,
-                payload=payload,
-                success=False,
-                error=f'{type(e).__name__}: {e}',
-                duration_ms=_elapsed_ms_since(started),
-                llm_tokens=measurement.usage,
-                llm_tokens_by_model=measurement.by_model,
-            )
-            raise
-        duration_ms = _elapsed_ms_since(started)
-        if on_landed is not None:
-            on_landed()
-        await self._write_journal.log_backend_op(
-            write_op_id=write_op_id,
-            causation_id=causation_id,
-            backend=backend,
-            operation=operation,
-            payload=payload,
-            result_summary=str(result)[:500] if result else None,
-            success=True,
-            duration_ms=duration_ms,
-            llm_tokens=measurement.usage,
-            llm_tokens_by_model=measurement.by_model,
-        )
-        return result
 
     async def _record_queue_terminal_outcome(
         self,
@@ -1105,7 +987,7 @@ class MemoryService:
         terminal-outcome hook beside this one correctly skips.
 
         PROJECT ROOT resolution has NO FALLBACK, exactly as in
-        ``_record_entity_mint``. Falling back to
+        ``services/graph_mutations.py::GraphMutations._record_entity_mint``. Falling back to
         ``config.taskmaster.project_root`` is forbidden: it defaults to ``'.'``,
         so the fallback would file into the server's cwd, where no operator
         watches, and report success while doing it — a silent misfile is
@@ -1137,7 +1019,8 @@ class MemoryService:
             # is a synchronous fsync-flushed filesystem write and this hook runs
             # on the event loop inside the durable queue's worker, so calling it
             # directly would stall the pool that is draining every other group.
-            # Same call-site discipline as _record_entity_mint.
+            # Same call-site discipline as
+            # services/graph_mutations.py::GraphMutations._record_entity_mint.
             await asyncio.to_thread(
                 dead_letter_escalator.emit_dead_letter_escalation,
                 project_root,
@@ -1322,7 +1205,8 @@ class MemoryService:
         # Graphiti-only critical section — _execute_mem0_write never acquires
         # this lock (B3). This is the ONE unbounded holder (D8).
         async with self._graphiti.identity_lock(group_id, timeout=None):
-            result = await self._journaled_backend_call(
+            result = await journaled_backend_call(
+                self._write_journal,
                 write_op_id=envelope.write_op_id,
                 causation_id=envelope.causation_id,
                 backend='graphiti',
@@ -1470,7 +1354,8 @@ class MemoryService:
             agent_id=envelope.agent_id, session_id=envelope.session_id,
             causation_id=causation_id, write_op_id=envelope.write_op_id,
         ) as op:
-            result = await self._journaled_backend_call(
+            result = await journaled_backend_call(
+                self._write_journal,
                 write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='mem0',
@@ -1536,7 +1421,8 @@ class MemoryService:
             agent_id=scope.agent_id, session_id=scope.session_id,
             causation_id=causation_id, write_op_id=value.envelope.write_op_id,
         ) as op:
-            result = await self._journaled_backend_call(
+            result = await journaled_backend_call(
+                self._write_journal,
                 write_op_id=op.write_op_id,
                 causation_id=causation_id,
                 backend='mem0',
@@ -1834,7 +1720,7 @@ class MemoryService:
             )
             op.result_summary = {'episode_id': episode_id, 'status': 'queued'}
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.episode_added,
             source=EventSource.agent,
@@ -2157,7 +2043,7 @@ class MemoryService:
             if failure:
                 op.fail(failure)
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.memory_added,
             source=EventSource.agent,
@@ -2344,7 +2230,8 @@ class MemoryService:
                 zero_ids_anomalous = True
             case _:
                 assert_never(write_method)
-        raw = await self._journaled_backend_call(
+        raw = await journaled_backend_call(
+            self._write_journal,
             write_op_id=write_op_id,
             causation_id=causation_id,
             backend='mem0',
@@ -2687,7 +2574,7 @@ class MemoryService:
             if leg.error:
                 _event_payload['error'] = leg.error
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.memory_added,
             source=EventSource.agent,
@@ -4545,7 +4432,8 @@ class MemoryService:
             agent_id=agent_id, session_id=session_id, causation_id=causation_id,
         ) as op:
             if source == SourceStore.graphiti:
-                await self._journaled_backend_call(
+                await journaled_backend_call(
+                    self._write_journal,
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     backend='graphiti',
@@ -4555,7 +4443,8 @@ class MemoryService:
                 )
                 result = {'status': 'deleted', 'store': 'graphiti', 'id': memory_id}
             else:
-                del_result = await self._journaled_backend_call(
+                del_result = await journaled_backend_call(
+                    self._write_journal,
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     backend='mem0',
@@ -4568,7 +4457,7 @@ class MemoryService:
                     result['cascaded_child_ids'] = cascaded_child_ids
             op.result_summary = result
 
-        await self._emit_event(ReconciliationEvent(
+        await self._events.emit(ReconciliationEvent(
             id=str(uuid_mod.uuid4()),
             type=EventType.memory_deleted,
             source=EventSource.agent,
@@ -4830,7 +4719,7 @@ class MemoryService:
         # Placement mirrors add_memory's (see the note at its call site):
         # AFTER the §5(c) read leg's existence check and the delta, so the
         # EFFECTIVE post-patch custom subset is what gets judged; BEFORE
-        # `scope` and every _journaled_backend_call below, so a rejection can
+        # `scope` and every journaled_backend_call below, so a rejection can
         # never leave a journal row or a half-applied patch behind.
         #
         # GATED ON A METADATA DELTA EXISTING. A content-only amend leaves the
@@ -4898,7 +4787,8 @@ class MemoryService:
                 # tag_cgl_eta_rehome_scope.apply_tags already had to solve; the
                 # mem0-owned keys are deliberately NOT forwarded because mem0
                 # restores or recomputes each of them itself.
-                result_data = await self._journaled_backend_call(
+                result_data = await journaled_backend_call(
+                    self._write_journal,
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     backend='mem0',
@@ -5003,7 +4893,8 @@ class MemoryService:
                         memory_id, list(metadata_delete_keys or ()), scope,
                     )
 
-                await self._journaled_backend_call(
+                await journaled_backend_call(
+                    self._write_journal,
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     backend='mem0',
@@ -5026,7 +4917,7 @@ class MemoryService:
         # consolidator to re-read — announcing it would be noise on a channel
         # whose consumers act on changed CONTENT.
         if content is not None or emit_event:
-            await self._emit_event(ReconciliationEvent(
+            await self._events.emit(ReconciliationEvent(
                 id=str(uuid_mod.uuid4()),
                 type=EventType.memory_updated,
                 source=EventSource.agent,
@@ -5052,147 +4943,11 @@ class MemoryService:
         invalid_at: datetime | None = None,
         clear_invalid_at: bool = False,
     ) -> dict:
-        """Update an existing Graphiti edge's fact text and/or invalidate it.
-
-        At least one of ``fact``, ``invalid_at``, or ``clear_invalid_at`` must
-        be supplied. Setting ``invalid_at`` marks the edge as superseded as of
-        that moment (used by reconciliation to retire contradicted facts without
-        destroying their audit trail). Setting ``clear_invalid_at=True`` resets
-        ``invalid_at`` to ``None``, restoring the edge to active status.
-
-        **Guard-2 verification (TOCTOU note):** when *fact* is supplied, a
-        ``get_edge_text`` readback is performed after the save to confirm
-        persistence. When *clear_invalid_at* is supplied, a separate
-        ``get_edge_invalid_at`` readback confirms the edge was actually
-        restored to active status — this is independent of the fact
-        verdict, so a combined ``fact`` + ``clear_invalid_at`` call is
-        ``verified`` only when *both* readbacks confirm. A pure
-        ``invalid_at=<timestamp>`` supersede (no fact, no clear) is not
-        readback-verified — it is the same targeted ``SET e.invalid_at``
-        write the clear uses, only without a readback. There is a small
-        TOCTOU window between each save and its readback — if a concurrent
-        writer updates the same edge in that window (another reconciliation
-        cycle, an interactive agent, or a retry) the readback may return a
-        different value and ``verified`` will be ``False`` even though *our*
-        save did persist.  This is a known false-negative mode; reconciliation
-        is mostly single-writer per edge so it is rare in practice.
-        Undercounting ``edges_updated`` (the conservative outcome) is safer
-        than overcounting, so the behaviour is intentional.  Both readbacks
-        (``get_edge_text`` and ``get_edge_invalid_at``) resolve their Cypher
-        through the same per-``group_id`` graph object
-        (``GraphitiBackend._graph_for``) that the backend's targeted
-        ``invalid_at`` write uses, so read-after-write consistency for
-        *our own* write is expected within that connection — the TOCTOU risk
-        above is about a *different* writer racing us, not about our own
-        write lagging its readback.
-        """
-        if fact is None and invalid_at is None and not clear_invalid_at:
-            raise ValueError('update_edge requires fact, invalid_at, or clear_invalid_at to be set')
-
-        params: dict[str, Any] = {'edge_uuid': edge_uuid}
-        if fact is not None:
-            # Truncated copy for journal/payload logging only.  The full fact
-            # is passed to graphiti.update_edge and used for the Guard-2
-            # readback comparison.  A verified=False journal entry will show
-            # params['fact'] (truncated) as the 'expected' value — the actual
-            # equality check was against the un-truncated string.
-            params['fact'] = fact[:200]
-        if invalid_at is not None:
-            params['invalid_at'] = invalid_at.isoformat()
-        if clear_invalid_at:
-            params['clear_invalid_at'] = True
-
-        async with self._journaled_op(
-            'update_edge', params, source=_source, project_id=project_id,
-            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
-        ) as op:
-            result_data = await self._journaled_backend_call(
-                write_op_id=op.write_op_id,
-                causation_id=causation_id,
-                backend='graphiti',
-                operation='update_edge',
-                payload=params,
-                coro=self._graphiti.update_edge(
-                    edge_uuid, fact, group_id=project_id, invalid_at=invalid_at,
-                    clear_invalid_at=clear_invalid_at,
-                ),
-            )
-            result = {'status': 'updated', 'store': 'graphiti', **result_data}
-
-            # Guard 2: post-write persistence verification.
-            # Only when fact text was supplied — invalid_at-only updates have nothing to compare.
-            if fact is not None:
-                try:
-                    _name, readback_fact = await self._graphiti.get_edge_text(
-                        edge_uuid, group_id=project_id
-                    )
-                    result['verified'] = readback_fact == fact
-                    if not result['verified']:
-                        result['verification_error'] = (
-                            f'Readback fact mismatch: expected {fact!r}, got {readback_fact!r}'
-                        )
-                except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-                    raise
-                except Exception as e:
-                    # Log unexpected exceptions (e.g. AttributeError from a future
-                    # signature change) so they remain observable in logs even
-                    # though we don't re-raise — the save succeeded and must be
-                    # reported; only the verification signal is lost.
-                    logger.exception(
-                        'update_edge verification readback failed for edge %s',
-                        edge_uuid,
-                        exc_info=e,
-                    )
-                    result['verified'] = False
-                    result['verification_error'] = f'{type(e).__name__}: {e}'
-            else:
-                # No fact supplied — nothing to compare yet. May be revised below
-                # by the clear_invalid_at readback; a pure invalid_at=<timestamp>
-                # supersede (no fact, no clear) stays trivially verified here.
-                result['verified'] = True
-
-            # Guard 2b: post-write clear_invalid_at verification, independent of
-            # the fact verdict above. Combines via AND — a fact+clear call is
-            # verified only when both readbacks confirm.
-            if clear_invalid_at:
-                try:
-                    readback_invalid_at = await self._graphiti.get_edge_invalid_at(
-                        edge_uuid, group_id=project_id
-                    )
-                    cleared = readback_invalid_at is None
-                    result['verified'] = bool(result.get('verified', True)) and cleared
-                    if not cleared:
-                        error_msg = f'invalid_at not cleared: readback={readback_invalid_at!r}'
-                        existing_error = result.get('verification_error')
-                        result['verification_error'] = (
-                            f'{existing_error}; {error_msg}' if existing_error else error_msg
-                        )
-                except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-                    raise
-                except Exception as e:
-                    logger.exception(
-                        'update_edge clear_invalid_at verification readback failed for edge %s',
-                        edge_uuid,
-                        exc_info=e,
-                    )
-                    result['verified'] = False
-                    error_msg = f'{type(e).__name__}: {e}'
-                    existing_error = result.get('verification_error')
-                    result['verification_error'] = (
-                        f'{existing_error}; {error_msg}' if existing_error else error_msg
-                    )
-            op.result_summary = result
-
-        await self._emit_event(ReconciliationEvent(
-            id=str(uuid_mod.uuid4()),
-            type=EventType.memory_updated,
-            source=EventSource.agent,
-            project_id=project_id,
-            timestamp=datetime.now(UTC),
-            payload={'edge_uuid': edge_uuid, 'store': 'graphiti'},
-        ))
-
-        return result
+        return await self._graph_mutations.update_edge(
+            edge_uuid=edge_uuid, fact=fact, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id, _source=_source,
+            invalid_at=invalid_at, clear_invalid_at=clear_invalid_at,
+        )
 
     async def reassign_edge(
         self,
@@ -5205,64 +4960,11 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Re-point one Graphiti edge's endpoint to a different Entity node, losslessly.
-
-        Delegates to GraphitiBackend.reassign_edge(), which moves ONE end
-        (``which_end='source'`` or ``'target'``) of the edge onto
-        ``new_endpoint_uuid`` via an atomic uuid-preserving CREATE-new +
-        DELETE-old, carrying every stored property by the relocation rule
-        (``backends/relates_to_schema.py::relocation_set_clause``), then
-        refreshes the two affected endpoint summaries. Journals the operation
-        and emits a memory_updated event (mirroring update_edge).
-
-        Args:
-            edge_uuid: UUID of the RELATES_TO edge to reassign.
-            new_endpoint_uuid: UUID of the Entity node the endpoint moves onto.
-            which_end: Which end to move — ``'source'`` or ``'target'``.
-            project_id: Project scope (graph key + journal logging).
-            agent_id: Which agent is calling (optional).
-            session_id: Session context (optional).
-            causation_id: Reconciliation causation ID (optional).
-            _source: Source label for the journal entry.
-
-        Returns:
-            ``{'status': 'reassigned', 'store': 'graphiti', **audit}`` where
-            audit is the backend's dict (uuid, which_end, old/new/unchanged
-            endpoint uuids, moved, refreshed_nodes).
-        """
-        async with self._journaled_op(
-            'reassign_edge', {
-                'edge_uuid': edge_uuid,
-                'new_endpoint_uuid': new_endpoint_uuid,
-                'which_end': which_end,
-            },
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            async with self._bounded_identity_lock(project_id):
-                result = await self._graphiti.reassign_edge(
-                    edge_uuid, new_endpoint_uuid, which_end=which_end, group_id=project_id,
-                )
-            op.result_summary = result
-
-        # Reached only on a SUCCESSFUL reassign (a backend failure re-raises
-        # out of the journaled block above, never landing here). Emit the
-        # memory_updated event ONLY when the edge actually moved: a no-op
-        # reassign (moved=False — the new endpoint already equals the current
-        # one) changed nothing in the graph, so emitting would trigger spurious
-        # downstream reconciliation for an edge that did not change. The journal
-        # still records the (successful) no-op call as an accurate audit trail.
-        if result.get('moved'):
-            await self._emit_event(ReconciliationEvent(
-                id=str(uuid_mod.uuid4()),
-                type=EventType.memory_updated,
-                source=EventSource.agent,
-                project_id=project_id,
-                timestamp=datetime.now(UTC),
-                payload={'edge_uuid': edge_uuid, 'store': 'graphiti'},
-            ))
-
-        return {'status': 'reassigned', 'store': 'graphiti', **result}
+        return await self._graph_mutations.reassign_edge(
+            edge_uuid=edge_uuid, new_endpoint_uuid=new_endpoint_uuid, which_end=which_end,
+            project_id=project_id, agent_id=agent_id, session_id=session_id,
+            causation_id=causation_id, _source=_source,
+        )
 
     async def ensure_entity_node(
         self,
@@ -5275,225 +4977,10 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Resolve an Entity node by exact name, MINTING one if none exists.
-
-        Composes three ``backends/graphiti_client.py::GraphitiBackend``
-        primitives — ``identity_lock``, ``get_nodes_by_exact_name`` and
-        ``_mint_entity_node`` — under the two guards an MCP-reachable mint needs
-        and the backend deliberately does not carry.
-
-        GUARD 1 — BOUNDED IDENTITY LOCK. The pre-read and the mint run under
-        ``identity_lock`` with the ``identity_lock.acquire_timeout_seconds``
-        bound. On expiry ``IdentityLockBusy`` propagates, journaled as a failed
-        op, and the MCP layer renders it as a refusal. The mint makes an
-        embedding round trip inside the lock, so its hold time matters too.
-
-        GUARD 2 — EXACT-NAME PRE-READ under that lock, via the read-only
-        ``get_nodes_by_exact_name``. It is the mint's ONLY identity read: on 0
-        matches the wrapper calls ``_mint_entity_node``, which has no resolve
-        arm, so the irreversible >=2 COLLAPSE is unreachable from this tool by
-        construction. The pre-read is therefore load-bearing — removing it
-        would mint duplicates. 1 match short-circuits to a pure resolve with no
-        backend write, and >=2 returns a structured refusal that merges NOTHING.
-
-        The ambiguity refusal is a VALUE, not a raise, so an MCP caller gets the
-        conflicting uuids an operator needs to adjudicate them.
-
-        Args:
-            name: The node name to resolve or mint. Callers are expected to have
-                validated it with ``server/entity_mint_authz.py::validate_mint_name``;
-                this layer does not re-parse it.
-            project_id: Project scope (graph key, lock key, journal logging).
-            summary: Optional summary for a newly minted node.
-            agent_id: Which agent is calling (journal + storm attribution).
-            session_id: Session context (optional).
-            causation_id: Reconciliation causation ID (optional).
-            _source: Source label for the journal entry.
-
-        Returns:
-            ``{'status': 'minted'|'resolved', 'store': 'graphiti', 'uuid': str,
-            'minted': bool, 'name': str}`` on success, or
-            ``{'status': 'refused', 'error': str, 'error_type': str, ...}`` on a
-            refusal.
-
-        Raises:
-            IdentityLockBusy: the identity lock stayed held past the bound.
-        """
-        async with self._journaled_op(
-            'ensure_entity_node', {'name': name, 'summary': summary},
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            async with self._bounded_identity_lock(project_id):
-                existing = await self._graphiti.get_nodes_by_exact_name(
-                    name, group_id=project_id,
-                )
-                if len(existing) >= 2:
-                    uuids = [n.get('uuid') for n in existing]
-                    result = {
-                        'status': 'refused',
-                        'error_type': 'EntityMintAmbiguousName',
-                        'error': (
-                            f'{len(existing)} Entity nodes already carry the name '
-                            f'{name!r} in project {project_id!r}, so this tool '
-                            'refuses to act. Collapsing them is irreversible and '
-                            'is deliberately NOT done here — adjudicate the '
-                            f'duplicates by hand. Conflicting uuids: {uuids!r}.'
-                        ),
-                        'name': name,
-                        'uuids': uuids,
-                    }
-                    op.fail(result['error_type'])
-                elif len(existing) == 1:
-                    # A pure resolve: no backend call, no write of any kind.
-                    result = {
-                        'status': 'resolved',
-                        'store': 'graphiti',
-                        'uuid': existing[0].get('uuid'),
-                        'minted': False,
-                        'name': name,
-                    }
-                else:
-                    # 0 matches observed under the lock we hold: the primitive's precondition.
-                    uuid = await self._graphiti._mint_entity_node(
-                        name, group_id=project_id, summary=summary,
-                    )
-                    result = {
-                        'status': 'minted',
-                        'store': 'graphiti',
-                        'uuid': uuid,
-                        'minted': True,
-                        'name': name,
-                    }
-            op.result_summary = result
-
-        # GUARD 7, the MINT branch only, and only once the lock is released. A
-        # resolve created nothing and a refusal wrote nothing, so neither is
-        # evidence of a mint storm.
-        if result.get('minted'):
-            await self._record_entity_mint(project_id, agent_id)
-
-        return result
-
-    async def _record_entity_mint(
-        self, project_id: str, agent_id: str | None,
-    ) -> None:
-        """Count one MINT; escalate on a burst (INV-4, guard 7).
-
-        Post-write and never blocking: this is a monitoring alarm, not a rate
-        limiter. Crossing the threshold must not reject the mint that crossed
-        it, or a legitimate large repair batch would fail mid-run over its own
-        success count — precisely when the batch is going well.
-
-        Counts the MINT branch ONLY. A resolve makes no backend call at all and
-        the two refusals write nothing, so counting them would measure tool
-        TRAFFIC while the operator question is how many new nodes entered the
-        identity graph. Nothing sweeps orphan minted nodes, which is what makes
-        that the load-bearing number.
-
-        Called AFTER the identity lock is released, and the emit is dispatched
-        through ``asyncio.to_thread`` because ``EscalationQueue.submit`` is a
-        synchronous filesystem write — holding the lock across it would extend
-        exactly the hold time the bounded acquire in ``ensure_entity_node``
-        exists to bound, and would stall the event loop besides.
-
-        One counter per ``(agent_id, project_id)``. Two independently-busy
-        agents cannot sum into a false alarm, and one agent's mints in another
-        project cannot inflate the count filed into this project's queue, so
-        the number is reproducible from this project's own
-        ``ensure_entity_node`` journal rows. Recon stage ids
-        (``recon-stage-<stage>``) are project-independent, which is why the
-        project is part of the key. The threshold and window are read LIVE off
-        the shared config and passed INTO ``record()`` per call — captured
-        once, they would make both green-tier leaves restart-only in disguise.
-        """
-        label = agent_id or '<unattributed>'
-        cfg = getattr(self.config, 'entity_mint', None)
-        threshold = getattr(cfg, 'storm_threshold', None)
-        window_seconds = getattr(cfg, 'storm_window_seconds', None)
-        if not isinstance(threshold, int) or isinstance(threshold, bool) \
-                or not isinstance(window_seconds, int | float) \
-                or isinstance(window_seconds, bool):
-            # A corrupt or absent config leaf costs the ALARM, never the mint
-            # that already landed — but it says so. Returning silently here
-            # would disable the only signal a mint loop produces and tell
-            # nobody, which is the same silent-degradation shape this alarm
-            # exists to rule out; an operator who mistypes a leaf would lose
-            # the alarm and never learn it. Deliberately LOUDER than the
-            # `_record_content_amend` branch this otherwise mirrors, and in
-            # the same shape as the `_known_projects` miss below: name the
-            # offending leaf, carry its value, say what it costs, and say that
-            # minting continues.
-            if not self._entity_mint_storm_config_warned:
-                self._entity_mint_storm_config_warned = True
-                logger.warning(
-                    'entity mint storm alarm DISABLED by a malformed config '
-                    'leaf: entity_mint.storm_threshold=%r (want a non-bool '
-                    'int), entity_mint.storm_window_seconds=%r (want a '
-                    'non-bool int/float). No mint burst can be escalated '
-                    'until this is fixed; minting continues meanwhile. Both '
-                    'leaves are green-tier, so reload_config repairs this '
-                    'with no restart. Logged once per contiguous run of bad '
-                    'config, not once per mint.',
-                    threshold, window_seconds,
-                )
-            return
-        self._entity_mint_storm_config_warned = False
-
-        # agent_id is caller-supplied and unbounded; KeyedStormCounters sweeps
-        # the dormant ones on every record.
-        storm = self._entity_mint_storm_counters.record(
-            label,
-            project_id,
-            threshold=threshold,
-            window_seconds=float(window_seconds),
-            now=self._entity_mint_storm_time_provider(),
+        return await self._graph_mutations.ensure_entity_node(
+            name=name, project_id=project_id, summary=summary, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id, _source=_source,
         )
-        if storm is None:
-            return
-
-        # PROJECT ROOT resolution has NO FALLBACK. graphiti's ``group_id`` IS
-        # the ``project_id``, so ``_known_projects`` is the correct and only
-        # answer. Falling back to ``config.taskmaster.project_root`` is
-        # forbidden: it defaults to ``'.'``, so the fallback files into the
-        # server's cwd, where no operator watches, and reports success doing it
-        # — a silent misfile is strictly worse than a logged refusal, because it
-        # also destroys the evidence that the alarm ever fired.
-        project_root = self._known_projects.get(project_id)
-        if not project_root:
-            logger.warning(
-                'entity mint storm from agent_id=%r in project_id=%r '
-                '(count=%s, threshold=%s, window_seconds=%s) could NOT be '
-                'escalated: the project is absent from `_known_projects`, so '
-                'no project queue can be resolved. %s to restore this alarm. '
-                'Minting continues.',
-                label, project_id, storm['count'], storm['threshold'],
-                storm['window_seconds'], KNOWN_PROJECTS_REMEDY,
-            )
-            return
-
-        # Never let the alarm's own failure reach the caller: the mint already
-        # landed, and turning a completed mint into an exception would be
-        # strictly worse than losing the signal. The escalator is itself
-        # never-raise; this is the belt to its braces.
-        try:
-            await asyncio.to_thread(
-                emit_entity_mint_storm_escalation,
-                project_root,
-                project_id=project_id,
-                agent_id=label,
-                count=storm['count'],
-                threshold=storm['threshold'],
-                window_seconds=storm['window_seconds'],
-            )
-        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
-            raise
-        except Exception:
-            logger.exception(
-                'entity mint storm escalation failed for agent %r in project %r '
-                '(count=%s); the mint itself succeeded',
-                label, project_id, storm['count'],
-            )
 
     async def delete_episode(
         self,
@@ -5505,32 +4992,10 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Delete a Graphiti episode's node; no cascade is applied, whatever *cascade* asks.
-
-        The entities and RELATES_TO edges extracted from it survive and keep
-        citing its uuid in ``r.episodes``. The cascade policy is human-gated:
-        docs/dangling-episode-refs-sweep-2026-12/investigation.md.
-        """
-        async with self._journaled_op(
-            'delete_episode', {'episode_id': episode_id, 'cascade': cascade},
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            await self._journaled_backend_call(
-                write_op_id=op.write_op_id,
-                causation_id=causation_id,
-                backend='graphiti',
-                operation='remove_episode',
-                payload={'episode_id': episode_id},
-                coro=self._graphiti.remove_episode(episode_id, group_id=project_id),
-            )
-            result = {
-                'status': 'deleted', 'episode_id': episode_id,
-                'cascade_requested': cascade, 'cascade_applied': False,
-            }
-            op.result_summary = result
-
-        return result
+        return await self._graph_mutations.delete_episode(
+            episode_id=episode_id, project_id=project_id, cascade=cascade, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id, _source=_source,
+        )
 
     async def redact_episode_content(
         self,
@@ -5542,44 +5007,10 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Replace one Graphiti episode's raw content in place, preserving its edges.
-
-        The non-destructive counterpart to ``delete_episode`` for an episode
-        whose text carries a leaked serialized tool-call fragment (task 3083).
-        ``delete_episode`` would orphan its extracted edges' provenance, so the
-        leak is neutralised in the raw text and the extracted knowledge is left alone.
-
-        See ``GraphitiBackend.redact_episode_content`` for the full rationale
-        and for the loud refusals (blank replacement, or a replacement that
-        still carries a leak, or an absent episode uuid).
-
-        Returns:
-            ``{status, store, uuid, old_content, new_content}``.
-        """
-        # Truncated copies for the journal only — the full strings are
-        # returned to the caller for audit.
-        params = {'episode_uuid': episode_uuid, 'new_content': new_content[:200]}
-        async with self._journaled_op(
-            'redact_episode_content', params, source=_source, project_id=project_id,
-            agent_id=agent_id, session_id=session_id, causation_id=causation_id,
-        ) as op:
-            result_data = await self._journaled_backend_call(
-                write_op_id=op.write_op_id,
-                causation_id=causation_id,
-                backend='graphiti',
-                operation='redact_episode_content',
-                payload={'episode_uuid': episode_uuid},
-                coro=self._graphiti.redact_episode_content(
-                    episode_uuid, group_id=project_id, new_content=new_content,
-                ),
-            )
-            op.result_summary = {'status': 'redacted'}
-
-        return {
-            'status': 'redacted',
-            'store': 'graphiti',
-            **(result_data or {}),
-        }
+        return await self._graph_mutations.redact_episode_content(
+            episode_uuid=episode_uuid, new_content=new_content, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id, _source=_source,
+        )
 
     async def refresh_entity_summary(
         self,
@@ -5591,53 +5022,11 @@ class MemoryService:
         _source: str = 'mcp_tool',
         entity_name: str | None = None,
     ) -> dict:
-        """Regenerate a Graphiti entity node's summary from its valid edges.
-
-        Accepts either *entity_uuid* (canonical identifier) or *entity_name*
-        (resolved via an exact name lookup).  When both are supplied, entity_uuid
-        takes precedence.  Raises ValueError if neither is provided.
-
-        Delegates to GraphitiBackend.refresh_entity_summary(), which queries
-        remaining valid edges, deduplicates their facts, and writes back a
-        clean summary. Logs the operation via write journal if available.
-
-        Args:
-            entity_uuid: UUID of the Entity node to refresh (optional when entity_name is given).
-            entity_name: Exact entity name to resolve to a UUID (optional when entity_uuid is given).
-            project_id: Project scope (for journal logging).
-            agent_id: Which agent is calling (optional).
-            session_id: Session context (optional).
-            causation_id: Reconciliation causation ID (optional).
-            _source: Source label for journal entry.
-
-        Returns:
-            Dict from backend: {uuid, name, old_summary, new_summary, edge_count}.
-
-        Raises:
-            ValueError: if neither entity_uuid nor entity_name is provided.
-        """
-        if entity_uuid is None and entity_name is None:
-            raise ValueError('Either entity_uuid or entity_name must be provided')
-
-        # Resolve entity_name → UUID when UUID is not directly supplied
-        if entity_uuid is None:
-            assert entity_name is not None  # guaranteed by the ValueError check above
-            entity_uuid = await self._graphiti.resolve_entity_by_name(
-                entity_name, group_id=project_id
-            )
-
-        journal_params: dict = {'entity_uuid': entity_uuid}
-        if entity_name is not None:
-            journal_params['entity_name'] = entity_name
-        async with self._journaled_op(
-            'refresh_entity_summary', journal_params,
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            result = await self._graphiti.refresh_entity_summary(entity_uuid, group_id=project_id)
-            op.result_summary = result
-
-        return result
+        return await self._graph_mutations.refresh_entity_summary(
+            entity_uuid=entity_uuid, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id, _source=_source,
+            entity_name=entity_name,
+        )
 
     async def set_entity_summary(
         self,
@@ -5650,59 +5039,11 @@ class MemoryService:
         _source: str = 'mcp_tool',
         entity_name: str | None = None,
     ) -> dict:
-        """Overwrite a Graphiti entity node's summary with explicit text, verbatim.
-
-        Unlike refresh_entity_summary (which regenerates the summary from the
-        entity's currently-valid edges), this writes *summary* exactly as given —
-        it never reads or derives from edges. An empty string clears the summary
-        entirely. This is the operator/reconciliation escape hatch for stale
-        narrative text that edge-derived regeneration cannot remove.
-
-        Accepts either *entity_uuid* (canonical identifier) or *entity_name*
-        (resolved via an exact name lookup). When both are supplied, entity_uuid
-        takes precedence. Raises ValueError if neither is provided, or if
-        summary is not provided.
-
-        Args:
-            entity_uuid: UUID of the Entity node to overwrite (optional when entity_name is given).
-            summary: Exact text to write as the new summary. May be '' to clear.
-            entity_name: Exact entity name to resolve to a UUID (optional when entity_uuid is given).
-            project_id: Project scope (for journal logging).
-            agent_id: Which agent is calling (optional).
-            session_id: Session context (optional).
-            causation_id: Reconciliation causation ID (optional).
-            _source: Source label for journal entry.
-
-        Returns:
-            Dict from backend: {uuid, name, old_summary, new_summary}.
-
-        Raises:
-            ValueError: if summary is None, or if neither entity_uuid nor entity_name is provided.
-        """
-        if summary is None:
-            raise ValueError('summary must be provided')
-        if entity_uuid is None and entity_name is None:
-            raise ValueError('Either entity_uuid or entity_name must be provided')
-
-        # Resolve entity_name → UUID when UUID is not directly supplied
-        if entity_uuid is None:
-            assert entity_name is not None  # guaranteed by the ValueError check above
-            entity_uuid = await self._graphiti.resolve_entity_by_name(
-                entity_name, group_id=project_id
-            )
-
-        journal_params: dict = {'entity_uuid': entity_uuid}
-        if entity_name is not None:
-            journal_params['entity_name'] = entity_name
-        async with self._journaled_op(
-            'set_entity_summary', journal_params,
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            result = await self._graphiti.set_entity_summary(entity_uuid, summary, group_id=project_id)
-            op.result_summary = result
-
-        return result
+        return await self._graph_mutations.set_entity_summary(
+            entity_uuid=entity_uuid, summary=summary, project_id=project_id, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id, _source=_source,
+            entity_name=entity_name,
+        )
 
     async def rename_entity(
         self,
@@ -5715,63 +5056,11 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Rename a Graphiti entity node to *new_name*, verbatim.
-
-        Operator-facing escape hatch that corrects a mis-cased/mis-pluralized
-        task-entity node name (e.g. 'task 132' -> 'Task 132') minted by
-        graphiti-core's LLM entity extraction, for pre-existing bad nodes an
-        episode may never re-touch (task 2110). Mirrors set_entity_summary's
-        identifier-resolution, validation, and journal-logging contract.
-
-        Accepts either *entity_uuid* (canonical identifier) or *entity_name*
-        (resolved via an exact name lookup). When both are supplied, entity_uuid
-        takes precedence. Raises ValueError if neither is provided, or if
-        new_name is not provided or is empty.
-
-        Args:
-            new_name: Exact new name to write. Must be non-empty.
-            entity_uuid: UUID of the Entity node to rename (optional when entity_name is given).
-            entity_name: Exact entity name to resolve to a UUID (optional when entity_uuid is given).
-            project_id: Project scope (for journal logging and group_id).
-            agent_id: Which agent is calling (optional).
-            session_id: Session context (optional).
-            causation_id: Reconciliation causation ID (optional).
-            _source: Source label for journal entry.
-
-        Returns:
-            Dict from backend: {uuid, old_name, new_name}.
-
-        Raises:
-            ValueError: if new_name is None/empty, or if neither entity_uuid nor
-                        entity_name is provided.
-        """
-        if not new_name:
-            raise ValueError('new_name must be provided')
-        if entity_uuid is None and entity_name is None:
-            raise ValueError('Either entity_uuid or entity_name must be provided')
-
-        # Resolve entity_name → UUID when UUID is not directly supplied
-        if entity_uuid is None:
-            assert entity_name is not None  # guaranteed by the ValueError check above
-            entity_uuid = await self._graphiti.resolve_entity_by_name(
-                entity_name, group_id=project_id
-            )
-
-        journal_params: dict = {'entity_uuid': entity_uuid, 'new_name': new_name}
-        if entity_name is not None:
-            journal_params['entity_name'] = entity_name
-        async with self._journaled_op(
-            'rename_entity', journal_params,
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            async with self._bounded_identity_lock(project_id):
-                result = await self._graphiti.rename_entity_node(
-                    entity_uuid, new_name, group_id=project_id,
-                )
-            op.result_summary = result
-
-        return result
+        return await self._graph_mutations.rename_entity(
+            new_name=new_name, entity_uuid=entity_uuid, entity_name=entity_name,
+            project_id=project_id, agent_id=agent_id, session_id=session_id,
+            causation_id=causation_id, _source=_source,
+        )
 
     async def rebuild_entity_summaries(
         self,
@@ -5784,220 +5073,11 @@ class MemoryService:
         _source: str = 'mcp_tool',
         entity_uuids: list[str] | None = None,
     ) -> dict:
-        """Batch-rebuild Entity node summaries from their current valid edges.
-
-        Orchestrates the rebuild pipeline:
-        1. Target selection — entity_uuids (targeted, bypasses detection) takes
-           precedence over detect_stale_with_edges (force=False) or the
-           whole node read (force=True).
-        2. Fan-out — asyncio.Semaphore(20) + gather_collect (fused_memory.utils.async_utils)
-           calling graphiti.rebuild_entity_from_edges for each target.
-        3. Error accumulation — two-tier: gather_collect's Pass 1 (cancellation
-           propagation) then per-entity dict accumulation (Pass 2).
-
-        Logs the operation via write journal if available.
-
-        Args:
-            project_id: Project scope (determines FalkorDB graph).
-            force: Rebuild every entity regardless of staleness.
-            dry_run: Detect stale entities but do not write any summaries.
-            agent_id: Which agent is calling (optional).
-            session_id: Session context (optional).
-            causation_id: Reconciliation causation ID (optional).
-            _source: Source label for journal entry.
-            entity_uuids: When provided (non-empty), force-regenerate exactly
-                these entities from their currently-valid edges, bypassing
-                staleness detection entirely (takes precedence over force).
-
-        Returns:
-            Dict with keys: total_entities, stale_entities, rebuilt, skipped,
-            errors, details, and the tri-state read completeness
-            entities_complete / entities_incomplete_kind / edges_complete /
-            edges_incomplete_kind.  True: the read was proven complete.
-            False: it was observed incomplete; the rebuild proceeded on what
-            was fetched and the policy warned.  None: no verdict for that
-            read on this path, because the read was not issued.  The
-            force=False dry_run probe issues no whole-graph edge read, so its
-            edges_* are None and its entities_* carry the probe's node-read
-            verdict.  Gate on ``is True``.  The raise/warn split is
-            fused-memory/src/fused_memory/backends/graphiti_client.py::apply_incompleteness_policy.
-        """
-        async with self._journaled_op(
-            'rebuild_entity_summaries', {'force': force, 'dry_run': dry_run, 'entity_uuids': entity_uuids},
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            # --- Target selection ---
-            targets: list[dict] = []
-            all_edges: dict[str, list] = {}
-            total_entities: int = 0
-            not_found_details: list[dict] = []
-            entities_completeness: ReadCompleteness | None = None
-            edges_completeness: ReadCompleteness | None = None
-
-            if entity_uuids is not None and len(entity_uuids) > 0:
-                requested = list(dict.fromkeys(entity_uuids))  # dedupe, preserve order
-                all_entities, entities_completeness = await read_entity_nodes_checked(
-                    self._graphiti, group_id=project_id, log=logger
-                )
-                by_uuid = {e['uuid']: e for e in all_entities}
-                targets = [
-                    {'uuid': u, 'name': by_uuid[u]['name'], 'old_summary': by_uuid[u]['summary']}
-                    for u in requested
-                    if u in by_uuid
-                ]
-                not_found_details = [
-                    {'uuid': u, 'name': None, 'status': 'not_found'}
-                    for u in requested
-                    if u not in by_uuid
-                ]
-                total_entities = len(targets)
-                if not dry_run:
-                    all_edges, edges_completeness = await read_all_valid_edges_checked(
-                        self._graphiti, group_id=project_id, log=logger
-                    )
-            elif entity_uuids is not None:
-                # entity_uuids == [] — explicit zero-count no-op, no backend calls.
-                pass
-            elif force:
-                all_entities, entities_completeness = await read_entity_nodes_checked(
-                    self._graphiti, group_id=project_id, log=logger
-                )
-                targets = [
-                    {'uuid': e['uuid'], 'name': e['name'], 'old_summary': e['summary']}
-                    for e in all_entities
-                ]
-                total_entities = len(all_entities)
-                if not dry_run:
-                    all_edges, edges_completeness = await read_all_valid_edges_checked(
-                        self._graphiti, group_id=project_id, log=logger
-                    )
-            else:
-                if dry_run:
-                    probe = await self._graphiti.detect_stale_dry_run(
-                        group_id=project_id, log=logger
-                    )
-                    stale = probe.stale
-                    total_entities = probe.total_count
-                    entities_completeness = probe.entities_completeness
-                else:
-                    detect_result = await self._graphiti.detect_stale_with_edges(
-                        group_id=project_id, log=logger
-                    )
-                    stale = detect_result.stale
-                    all_edges = detect_result.all_edges
-                    total_entities = detect_result.total_count
-                    entities_completeness = detect_result.entities_completeness
-                    edges_completeness = detect_result.edges_completeness
-                targets = [
-                    {'uuid': s['uuid'], 'name': s['name'], 'old_summary': s['summary']}
-                    for s in stale
-                ]
-
-            stale_entities = len(targets)
-            rebuilt = 0
-            skipped = 0
-            errors = 0
-            details: list[dict] = []
-
-            if dry_run:
-                skipped = stale_entities
-                for t in targets:
-                    details.append({
-                        'uuid': t['uuid'],
-                        'name': t['name'],
-                        'status': 'skipped_dry_run',
-                    })
-            else:
-                sem = asyncio.Semaphore(20)
-
-                async def _rebuild_one(t: dict) -> dict:
-                    async with sem:
-                        edges = all_edges.get(t['uuid'], [])
-                        return await self._graphiti.rebuild_entity_from_edges(
-                            t['uuid'], t['name'], edges,
-                            group_id=project_id,
-                            old_summary=t['old_summary'],
-                        )
-
-                # Pass 1: propagate CancelledError before per-entity accumulation.
-                try:
-                    gather_results = await gather_collect(_rebuild_one(t) for t in targets)
-                except BaseException as e:
-                    if not isinstance(e, Exception):
-                        logger.warning(
-                            'rebuild_entity_summaries: cancellation signal received '
-                            'group=%s rebuilt_so_far=%d errors_so_far=%d; propagating',
-                            project_id, rebuilt, errors,
-                        )
-                    raise
-
-                # Pass 2: per-entity accumulation.
-                for t, r in zip(targets, gather_results, strict=True):
-                    if isinstance(r, Exception):
-                        errors += 1
-                        logger.error(
-                            'rebuild_entity_summaries: failed to rebuild node=%s name=%r: %s',
-                            t['uuid'], t['name'], r,
-                        )
-                        details.append({
-                            'uuid': t['uuid'],
-                            'name': t['name'],
-                            'status': 'error',
-                            'error': str(r),
-                        })
-                    else:
-                        if not isinstance(r, dict):
-                            raise TypeError(
-                                f'rebuild_entity_summaries: rebuild_entity_from_edges returned '
-                                f'unexpected type {type(r).__name__!r} for node={t["uuid"]} '
-                                f'name={t["name"]!r}'
-                            )
-                        rebuilt += 1
-                        details.append({
-                            'uuid': t['uuid'],
-                            'name': t['name'],
-                            'status': 'rebuilt',
-                            'old_summary': r.get('old_summary', ''),
-                            'new_summary': r.get('new_summary', ''),
-                            'edge_count': r.get('edge_count', 0),
-                        })
-
-            # Requested UUIDs absent from the graph are reported alongside the
-            # rebuilt/skipped/error details in both dry_run and write modes,
-            # without affecting rebuilt/skipped/errors counts.
-            details.extend(not_found_details)
-
-            completeness = {
-                **ReadCompleteness.result_keys('entities', entities_completeness),
-                **ReadCompleteness.result_keys('edges', edges_completeness),
-            }
-            logger.info(
-                'rebuild_entity_summaries: group=%s total=%d stale=%d rebuilt=%d '
-                'skipped=%d errors=%d dry_run=%s force=%s entities_complete=%s '
-                'edges_complete=%s',
-                project_id, total_entities, stale_entities, rebuilt, skipped, errors,
-                dry_run, force, completeness['entities_complete'],
-                completeness['edges_complete'],
-            )
-            result = {
-                'total_entities': total_entities,
-                'stale_entities': stale_entities,
-                'rebuilt': rebuilt,
-                'skipped': skipped,
-                'errors': errors,
-                'details': details,
-                **completeness,
-            }
-            op.result_summary = {
-                key: result[key]
-                for key in (
-                    'total_entities', 'stale_entities', 'rebuilt', 'skipped', 'errors',
-                    'entities_complete', 'edges_complete',
-                )
-            }
-
-        return result
+        return await self._graph_mutations.rebuild_entity_summaries(
+            project_id=project_id, force=force, dry_run=dry_run, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id, _source=_source,
+            entity_uuids=entity_uuids,
+        )
 
     async def merge_entities(
         self,
@@ -6009,128 +5089,10 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Merge two Graphiti entity nodes by redirecting edges and deleting the deprecated.
-
-        Delegates to GraphitiBackend.merge_entities(), which validates both nodes,
-        redirects all RELATES_TO edges AND relocates Episodic MENTIONS provenance
-        from the deprecated node onto the surviving node, deletes the deprecated
-        node, and refreshes the surviving node's summary.
-        Logs the operation via write journal if available.
-
-        Args:
-            deprecated_uuid: UUID of the entity node to be deleted.
-            surviving_uuid: UUID of the entity node that absorbs the edges.
-            project_id: Project scope (for journal logging).
-            agent_id: Which agent is calling (optional).
-            session_id: Session context (optional).
-            causation_id: Reconciliation causation ID (optional).
-            _source: Source label for journal entry.
-
-        Returns:
-            Audit dict from backend: {surviving_uuid, surviving_name, deprecated_uuid,
-            deprecated_name, deprecated_summary, edges_redirected,
-            mentions_redirected, residual_relationships_destroyed,
-            duplicate_edges_removed, surviving_summary}.
-
-            This dict is exactly what the journaled op persists as
-            `result_summary` below, so the merge's provenance record — including
-            the deprecated node's summary text, which nothing else preserves — is
-            durable in the write journal and not only in the backend's log line.
-        """
-        async with self._journaled_op(
-            'merge_entities', {'deprecated_uuid': deprecated_uuid, 'surviving_uuid': surviving_uuid},
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            async with self._bounded_identity_lock(project_id):
-                result = await self._graphiti.merge_entities(
-                    deprecated_uuid, surviving_uuid, group_id=project_id,
-                )
-            op.result_summary = result
-
-        # ζ (task 2899) — best-effort standing-decision invalidation. Reached
-        # only on a SUCCESSFUL merge (a backend failure re-raises out of the
-        # journaled block above, never landing here). The post-merge entity is a new
-        # subject, so any ACTIVE decision on either merged uuid no longer
-        # applies and is flipped to expired/merge. merge_entities is the
-        # authoritative operation; this secondary consequence must NEVER break
-        # it — a hook failure is logged and swallowed (the row simply stays
-        # ACTIVE, caught later by TTL or the growth sweep).
-        try:
-            await self._expire_standing_decisions_for_merge(
-                project_id, deprecated_uuid, surviving_uuid
-            )
-        except Exception as hook_exc:
-            logger.warning(
-                'merge_entities: standing-decision invalidation hook failed for '
-                'deprecated=%s surviving=%s project_id=%s (merge already '
-                'committed; row left ACTIVE for TTL/growth sweep): %s',
-                deprecated_uuid,
-                surviving_uuid,
-                project_id,
-                hook_exc,
-            )
-
-        return result
-
-    async def _expire_standing_decisions_for_merge(
-        self,
-        project_id: str,
-        deprecated_uuid: str,
-        surviving_uuid: str,
-    ) -> int:
-        """Expire ACTIVE ``entity_standing_decision`` rows on EITHER merged uuid.
-
-        ζ's ``merge_entities`` invalidation hook (task 2899). A merge fuses two
-        entity nodes into one new subject, so a prior "this class of complaint
-        about entity X was dismissed" decision on either the deprecated or the
-        surviving uuid no longer applies — re-deriving the complaint once
-        against the merged entity is correct (PRD §Staleness; also the first fix
-        for the dangling-uuid hazard, research fact 9).
-
-        Enumerates ACTIVE standing rows via ``list_entity_standing_decisions``
-        (state=active) and filters to those whose ``entity_uuid`` is one of the
-        two merged uuids, flipping each through the single-source
-        :func:`~fused_memory.reconciliation.standing_decision_writer.expire_entity_standing_decision`
-        primitive with ``reason='merge'``. List+filter is used (NOT
-        ``get_active_entity_standing_decision``, which raises on >1 active
-        grounds for one entity) so this stays robust to the future
-        multiple-active-grounds-per-entity case.
-
-        Returns the number of rows expired. An unwired ledger
-        (``self.recon_ledger is None``) is a no-op returning ``0`` (did-not-run,
-        never a spurious miss) — matching the ledger-None-returns-0 convention
-        of the ζ growth sweep and the writer's guard.
-        """
-        ledger = getattr(self, 'recon_ledger', None)
-        if ledger is None:
-            return 0
-        rows = await ledger.list_entity_standing_decisions(project_id, state=STATE_ACTIVE)
-        merged_uuids = {deprecated_uuid, surviving_uuid}
-        expired = 0
-        for row in rows:
-            if row.entity_uuid not in merged_uuids:
-                continue
-            # Per-row fail-safe: a single malformed row (e.g. a payload missing
-            # edge_count_at_decision, which the flip helper reads directly) must
-            # NOT block the sibling merged uuid's flip. Leave the bad row ACTIVE
-            # (re-caught later by TTL or the growth sweep) and continue — the
-            # same per-row guard _sweep_entity_standing_decision_growth uses.
-            try:
-                await expire_entity_standing_decision(
-                    ledger, row, reason=EXPIRY_REASON_MERGE
-                )
-                expired += 1
-            except Exception:
-                logger.warning(
-                    '_expire_standing_decisions_for_merge: flip to expired/merge '
-                    'failed for entity_uuid=%s project_id=%s (left active for '
-                    'TTL/growth sweep)',
-                    row.entity_uuid,
-                    project_id,
-                    exc_info=True,
-                )
-        return expired
+        return await self._graph_mutations.merge_entities(
+            deprecated_uuid=deprecated_uuid, surviving_uuid=surviving_uuid, project_id=project_id,
+            agent_id=agent_id, session_id=session_id, causation_id=causation_id, _source=_source,
+        )
 
     async def delete_entity(
         self,
@@ -6142,43 +5104,10 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Delete a Graphiti entity node by UUID, refreshing connected neighbours.
-
-        Delegates to GraphitiBackend.delete_entity(), which validates the node
-        exists, guards against accidental deletion of nodes with active edges
-        (unless force=True), collects neighbours before deletion, performs
-        DETACH DELETE, then refreshes each neighbour's summary.
-        Logs the operation via write journal if available.
-
-        Args:
-            entity_uuid: UUID of the entity node to delete.
-            project_id: Project scope (for Graphiti group_id and journal logging).
-            force: When True, bypass the active-edges guard.
-            agent_id: Which agent is calling (optional).
-            session_id: Session context (optional).
-            causation_id: Reconciliation causation ID (optional).
-            _source: Source label for journal entry.
-
-        Returns:
-            Audit dict from backend: {deleted_uuid, deleted_name, active_edge_count,
-            forced, connected_refreshed}.
-
-        Raises:
-            NodeNotFoundError: if the entity does not exist.
-            ActiveEdgesError: if the node has valid active edges and force=False.
-        """
-        async with self._journaled_op(
-            'delete_entity', {'entity_uuid': entity_uuid, 'force': force},
-            source=_source, project_id=project_id, agent_id=agent_id,
-            session_id=session_id, causation_id=causation_id,
-        ) as op:
-            async with self._bounded_identity_lock(project_id):
-                result = await self._graphiti.delete_entity(
-                    entity_uuid, group_id=project_id, force=force,
-                )
-            op.result_summary = result
-
-        return result
+        return await self._graph_mutations.delete_entity(
+            entity_uuid=entity_uuid, project_id=project_id, force=force, agent_id=agent_id,
+            session_id=session_id, causation_id=causation_id, _source=_source,
+        )
 
     async def remove_edges(
         self,
@@ -6188,23 +5117,9 @@ class MemoryService:
         reason: str,
         _source: str = 'maintenance',
     ) -> RemoveEdgesResult:
-        """Delete RELATES_TO edges by uuid, journaling one ``remove_edges`` row with *reason*.
-
-        Takes no identity lock, like update_edge. An empty *uuids* touches
-        neither the graph nor the journal. The row carries every uuid, unbounded:
-        it is the audit record of exactly which edges an operator run deleted,
-        and its callers are operator runs bounded by their own window or list.
-        """
-        edge_uuids = list(uuids)
-        if not edge_uuids:
-            return RemoveEdgesResult(requested=0, removed=0)
-        async with self._journaled_op(
-            'remove_edges', {'uuids': edge_uuids, 'reason': reason},
-            source=_source, project_id=project_id,
-        ) as op:
-            removed = await self._graphiti.bulk_remove_edges(edge_uuids, group_id=project_id)
-            op.result_summary = {'requested': len(edge_uuids), 'removed': removed}
-        return RemoveEdgesResult(requested=len(edge_uuids), removed=removed)
+        return await self._graph_mutations.remove_edges(
+            uuids=uuids, project_id=project_id, reason=reason, _source=_source,
+        )
 
     # ------------------------------------------------------------------
     # Read surface (C7): what in-process consumers read, never which backend

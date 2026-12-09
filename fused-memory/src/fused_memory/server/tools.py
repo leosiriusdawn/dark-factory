@@ -8213,7 +8213,7 @@ def create_mcp_server(
             (``EntityMintToolDisabled`` / ``EntityMintNotAuthorized``,
             ``EntityMintNonCanonicalName`` / ``EntityMintNonTaskName``,
             ``EntityMintUnknownTask``), the service-layer one returned by
-            ``services/memory_service.py::MemoryService.ensure_entity_node``
+            ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
             (``EntityMintAmbiguousName``) and ``IdentityLockBusy`` (the
             project's identity lock stayed held past
             ``identity_lock.acquire_timeout_seconds``; rendered by

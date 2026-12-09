@@ -1,7 +1,8 @@
 """Tests for the merge_entities → entity_standing_decision invalidation hook (task 2899 ζ).
 
-Covers ``MemoryService._expire_standing_decisions_for_merge`` (the merge-invalidation
-helper) and its best-effort wiring into ``MemoryService.merge_entities``:
+Covers ``services/graph_mutations.py::GraphMutations.merge_entities``' merge-invalidation
+hook, driven on a directly built GraphMutations, and its best-effort wiring
+through the ``MemoryService.merge_entities`` delegate:
 
 * a successful merge expires ACTIVE standing decisions on EITHER merged uuid with
   ``expiry_reason='merge'`` (the post-merge entity is a new subject, so a prior
@@ -16,10 +17,12 @@ the fail-safe wiring. NOT Hook A re-read (γ/η) nor the TTL gc flip (α).
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _graph_mutations_fixtures import build_graph_mutations, graph_double
 from _injected_backends import injected_backends
 
 from fused_memory.recon_state.recon_ledger import (
@@ -40,6 +43,8 @@ _SURVIVING_UUID = 'ssssssss-2222-2222-2222-222222222222'
 _UNRELATED_UUID = 'uuuuuuuu-3333-3333-3333-333333333333'
 _DECIDED_AT = '2026-07-01T00:00:00+00:00'
 _EXPIRES_AT = '2026-09-29T00:00:00+00:00'
+_GRAPH_MUTATIONS_LOGGER = 'fused_memory.services.graph_mutations'
+_HOOK_FAILED_LOG = 'standing-decision invalidation hook failed'
 
 
 async def _seed_active_decision(ledger, *, entity_uuid, edge_count=5):
@@ -68,54 +73,76 @@ async def _expired_row(ledger, entity_uuid):
     return next((r for r in rows if r.entity_uuid == entity_uuid), None)
 
 
-@pytest_asyncio.fixture
-async def merge_memory_service(mock_config, tmp_path, build_memory_service):
-    """MemoryService with a REAL initialized ReconLedgerStore wired via
-    ``set_recon_ledger`` and a mocked graphiti backend whose ``merge_entities``
-    succeeds (mirrors test_merge_entities.py's service fixture + the
-    writer test's real-ledger-on-tmp_path fixture)."""
-    ledger = ReconLedgerStore(tmp_path / 'reconciliation.db')
-    await ledger.initialize()
+_MERGE_RESULT = {
+    'surviving_uuid': _SURVIVING_UUID,
+    'surviving_name': 'SurvivingName',
+    'deprecated_uuid': _DEPRECATED_UUID,
+    'deprecated_name': 'DeprecatedName',
+    'edges_redirected': {
+        'outgoing_redirected': 2, 'incoming_redirected': 1, 'inter_node_deleted': 0,
+    },
+    'surviving_summary': {'before': 'old', 'after': 'new', 'edge_count': 3},
+}
 
-    svc = build_memory_service(
-        mock_config, graphiti=MagicMock(), mem0=MagicMock(), recon_ledger=ledger,
+
+def _merging_graph():
+    """A graph double whose merge_entities succeeds with _MERGE_RESULT."""
+    graphiti = graph_double()
+    graphiti.merge_entities = AsyncMock(return_value=dict(_MERGE_RESULT))
+    return graphiti
+
+
+async def _merge(mutations):
+    return await mutations.merge_entities(
+        deprecated_uuid=_DEPRECATED_UUID,
+        surviving_uuid=_SURVIVING_UUID,
+        project_id=_PROJECT_ID,
     )
-    injected_backends(svc).graphiti.merge_entities = AsyncMock(return_value={
-        'surviving_uuid': _SURVIVING_UUID,
-        'surviving_name': 'SurvivingName',
-        'deprecated_uuid': _DEPRECATED_UUID,
-        'deprecated_name': 'DeprecatedName',
-        'edges_redirected': {
-            'outgoing_redirected': 2, 'incoming_redirected': 1, 'inter_node_deleted': 0,
-        },
-        'surviving_summary': {'before': 'old', 'after': 'new', 'edge_count': 3},
-    })
+
+
+@pytest_asyncio.fixture
+async def ledger(tmp_path):
+    """A REAL initialized ReconLedgerStore on tmp_path."""
+    store = ReconLedgerStore(tmp_path / 'reconciliation.db')
+    await store.initialize()
+    try:
+        yield store
+    finally:
+        await store.close()
+
+
+@pytest.fixture
+def merge_mutations(mock_config, ledger):
+    """GraphMutations wired with the real ledger over a graph whose merge succeeds."""
+    return build_graph_mutations(mock_config, _merging_graph(), recon_ledger=ledger)
+
+
+@pytest.fixture
+def merge_memory_service(mock_config, ledger, build_memory_service):
+    """MemoryService with the REAL ledger wired at construction and a mocked
+    graphiti backend whose ``merge_entities`` succeeds (mirrors
+    test_merge_entities.py's service fixture + the writer test's
+    real-ledger-on-tmp_path fixture)."""
+    svc = build_memory_service(
+        mock_config, graphiti=_merging_graph(), mem0=MagicMock(), recon_ledger=ledger,
+    )
     svc.durable_queue = MagicMock()
     svc.durable_queue.enqueue = AsyncMock(return_value=1)
-    try:
-        yield svc
-    finally:
-        await ledger.close()
+    return svc
 
 
 class TestExpireStandingDecisionsForMerge:
-    """MemoryService._expire_standing_decisions_for_merge(project_id, dep, sur)
-    expires ACTIVE decisions on EITHER merged uuid with reason='merge', leaving
-    unrelated rows untouched, and returns the count expired."""
+    """GraphMutations.merge_entities expires ACTIVE decisions on EITHER merged
+    uuid with reason='merge', leaving unrelated rows untouched."""
 
     @pytest.mark.asyncio
-    async def test_expires_row_on_deprecated_uuid(self, merge_memory_service):
+    async def test_expires_row_on_deprecated_uuid(self, merge_mutations, ledger):
         """(a) A row on the DEPRECATED uuid flips to expired with
         payload expiry_reason=='merge'."""
-        svc = merge_memory_service
-        ledger = svc.recon_ledger
         await _seed_active_decision(ledger, entity_uuid=_DEPRECATED_UUID)
 
-        count = await svc._expire_standing_decisions_for_merge(
-            _PROJECT_ID, _DEPRECATED_UUID, _SURVIVING_UUID
-        )
+        await _merge(merge_mutations)
 
-        assert count == 1
         assert _DEPRECATED_UUID not in await _active_uuids(ledger)
         flipped = await _expired_row(ledger, _DEPRECATED_UUID)
         assert flipped is not None
@@ -123,17 +150,12 @@ class TestExpireStandingDecisionsForMerge:
         assert json.loads(flipped.payload_json)['expiry_reason'] == EXPIRY_REASON_MERGE
 
     @pytest.mark.asyncio
-    async def test_expires_row_on_surviving_uuid(self, merge_memory_service):
+    async def test_expires_row_on_surviving_uuid(self, merge_mutations, ledger):
         """(b) A row on the SURVIVING uuid also flips to expired/merge."""
-        svc = merge_memory_service
-        ledger = svc.recon_ledger
         await _seed_active_decision(ledger, entity_uuid=_SURVIVING_UUID)
 
-        count = await svc._expire_standing_decisions_for_merge(
-            _PROJECT_ID, _DEPRECATED_UUID, _SURVIVING_UUID
-        )
+        await _merge(merge_mutations)
 
-        assert count == 1
         assert _SURVIVING_UUID not in await _active_uuids(ledger)
         flipped = await _expired_row(ledger, _SURVIVING_UUID)
         assert flipped is not None
@@ -141,58 +163,54 @@ class TestExpireStandingDecisionsForMerge:
         assert json.loads(flipped.payload_json)['expiry_reason'] == EXPIRY_REASON_MERGE
 
     @pytest.mark.asyncio
-    async def test_unrelated_uuid_stays_active(self, merge_memory_service):
-        """(c) A row on an unrelated uuid is left ACTIVE (count 0)."""
-        svc = merge_memory_service
-        ledger = svc.recon_ledger
+    async def test_unrelated_uuid_stays_active(self, merge_mutations, ledger):
+        """(c) A row on an unrelated uuid is left ACTIVE."""
         await _seed_active_decision(ledger, entity_uuid=_UNRELATED_UUID)
 
-        count = await svc._expire_standing_decisions_for_merge(
-            _PROJECT_ID, _DEPRECATED_UUID, _SURVIVING_UUID
-        )
+        await _merge(merge_mutations)
 
-        assert count == 0
         assert _UNRELATED_UUID in await _active_uuids(ledger)
         assert await _expired_row(ledger, _UNRELATED_UUID) is None
 
     @pytest.mark.asyncio
-    async def test_ledger_none_returns_zero(self, merge_memory_service):
-        """(d) recon_ledger unwired ⇒ returns 0, no raise (did-not-run)."""
-        svc = merge_memory_service
-        svc.recon_ledger = None
-        count = await svc._expire_standing_decisions_for_merge(
-            _PROJECT_ID, _DEPRECATED_UUID, _SURVIVING_UUID
-        )
-        assert count == 0
+    async def test_an_unwired_ledger_leaves_the_merge_whole(self, mock_config, caplog):
+        """(d) recon_ledger unwired ⇒ the hook is a no-op, not a swallowed failure,
+        and the merge still returns its result."""
+        mutations = build_graph_mutations(mock_config, _merging_graph(), recon_ledger=None)
+
+        with caplog.at_level(logging.WARNING, logger=_GRAPH_MUTATIONS_LOGGER):
+            result = await _merge(mutations)
+
+        assert result == _MERGE_RESULT
+        assert not [
+            record for record in caplog.records
+            if _HOOK_FAILED_LOG in record.getMessage()
+        ]
 
     @pytest.mark.asyncio
-    async def test_return_value_counts_both_expired(self, merge_memory_service):
-        """Return value == number of rows expired: both merged uuids flip while
-        the unrelated row stays ACTIVE (robust to multiple grounds/rows)."""
-        svc = merge_memory_service
-        ledger = svc.recon_ledger
+    async def test_both_merged_uuids_expire_and_the_unrelated_row_stays(
+        self, merge_mutations, ledger,
+    ):
+        """Both merged uuids flip while the unrelated row stays ACTIVE (robust to
+        multiple grounds/rows)."""
         await _seed_active_decision(ledger, entity_uuid=_DEPRECATED_UUID)
         await _seed_active_decision(ledger, entity_uuid=_SURVIVING_UUID)
         await _seed_active_decision(ledger, entity_uuid=_UNRELATED_UUID)
 
-        count = await svc._expire_standing_decisions_for_merge(
-            _PROJECT_ID, _DEPRECATED_UUID, _SURVIVING_UUID
-        )
+        await _merge(merge_mutations)
 
-        assert count == 2
         assert await _active_uuids(ledger) == {_UNRELATED_UUID}
+        for entity_uuid in (_DEPRECATED_UUID, _SURVIVING_UUID):
+            assert await _expired_row(ledger, entity_uuid) is not None
 
     @pytest.mark.asyncio
-    async def test_malformed_row_does_not_block_sibling_flip(self, merge_memory_service):
+    async def test_malformed_row_does_not_block_sibling_flip(self, merge_mutations, ledger):
         """Per-row fail-safe: a malformed ACTIVE row on ONE merged uuid (payload
         missing ``edge_count_at_decision`` → ``KeyError`` inside the flip helper)
         must NOT abort the loop before the well-formed sibling row on the OTHER
         merged uuid is flipped. The bad row is left ACTIVE (re-caught later by
-        TTL or the growth sweep); the good row still flips to expired/merge; the
-        returned count reflects only the successful flip — mirroring the per-row
-        guard in ``_sweep_entity_standing_decision_growth``."""
-        svc = merge_memory_service
-        ledger = svc.recon_ledger
+        TTL or the growth sweep); the good row still flips to expired/merge —
+        mirroring the per-row guard in ``_sweep_entity_standing_decision_growth``."""
         # Well-formed ACTIVE row on the deprecated uuid.
         await _seed_active_decision(ledger, entity_uuid=_DEPRECATED_UUID)
         # Malformed ACTIVE row on the surviving uuid seeded via the low-level
@@ -216,13 +234,11 @@ class TestExpireStandingDecisionsForMerge:
             )
         )
 
-        count = await svc._expire_standing_decisions_for_merge(
-            _PROJECT_ID, _DEPRECATED_UUID, _SURVIVING_UUID
-        )
+        result = await _merge(merge_mutations)
 
-        # Only the well-formed row flipped; the malformed row's KeyError was
-        # swallowed per-row and did NOT abort the sibling's flip.
-        assert count == 1
+        # The merge is authoritative; the malformed row's KeyError was swallowed
+        # per-row and did NOT abort the sibling's flip.
+        assert result == _MERGE_RESULT
         good = await _expired_row(ledger, _DEPRECATED_UUID)
         assert good is not None
         assert good.state == STATE_EXPIRED

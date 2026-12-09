@@ -35,6 +35,7 @@ from _fm_helpers import (
     install_identity_mocks,
 )
 from _graph_access_fake import FakeGraphAccess
+from _graph_mutations_fixtures import build_graph_mutations, graph_double
 from _injected_backends import injected_backends
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -411,7 +412,7 @@ class TestEntityMintStormAlarm:
     fail the mint that crossed it, or a legitimate repair batch would break
     mid-run over its own success count.
 
-    The emitter is monkeypatched at the ``services.memory_service`` module
+    The emitter is monkeypatched at the ``services.graph_mutations`` module
     symbol rather than asserted through a real escalation file: the
     ``escalation`` package is a DEFENSIVE OPTIONAL import and is absent in
     minimal envs, so a test that filed for real would be environment-coupled and
@@ -426,38 +427,45 @@ class TestEntityMintStormAlarm:
         return {_PROJECT: '/tmp/df-root'}
 
     @pytest.fixture
-    def stormy(self, service, monkeypatch):
-        """Service + fake clock + stubbed emitter."""
+    def graphiti(self):
+        """Every exact-name pre-read answers no match, so every call mints."""
+        return graph_double()
+
+    @pytest.fixture
+    def stormy(self, mock_config, graphiti, known_projects, monkeypatch):
+        """GraphMutations on a fake clock + stubbed emitter."""
         clock = _FakeClock()
-        service._entity_mint_storm_time_provider = clock
+        mutations = build_graph_mutations(
+            mock_config, graphiti, known_projects=known_projects, mint_storm_clock=clock,
+        )
         emitter = MagicMock(return_value='esc-entity-mint-storm-1')
         monkeypatch.setattr(
-            'fused_memory.services.memory_service.emit_entity_mint_storm_escalation',
+            'fused_memory.services.graph_mutations.emit_entity_mint_storm_escalation',
             emitter,
         )
-        return service, clock, emitter
+        return mutations, clock, emitter
 
     @staticmethod
     async def _mint(
-        service, agent_id: str | None = 'curator-x', project_id: str = _PROJECT,
+        mutations, agent_id: str | None = 'curator-x', project_id: str = _PROJECT,
     ):
-        return await service.ensure_entity_node(
+        return await mutations.ensure_entity_node(
             name=_NAME, project_id=project_id, agent_id=agent_id,
         )
 
     @pytest.mark.asyncio
-    async def test_a_burst_of_mints_fires_the_emitter_exactly_once(self, stormy):
-        service, _clock, emitter = stormy
-        threshold = service.config.entity_mint.storm_threshold
+    async def test_a_burst_of_mints_fires_the_emitter_exactly_once(self, stormy, mock_config):
+        mutations, _clock, emitter = stormy
+        threshold = mock_config.entity_mint.storm_threshold
 
         for _ in range(threshold - 1):
-            await self._mint(service)
+            await self._mint(mutations)
         assert emitter.call_count == 0, (
             f'{threshold - 1} mints is BELOW the bar; firing here would page an '
             'operator for a batch that never breached'
         )
 
-        await self._mint(service)
+        await self._mint(mutations)
 
         emitter.assert_called_once()
         kwargs = emitter.call_args.kwargs
@@ -465,81 +473,81 @@ class TestEntityMintStormAlarm:
         assert kwargs['project_id'] == _PROJECT
         assert kwargs['count'] == threshold
         assert kwargs['threshold'] == threshold
-        assert kwargs['window_seconds'] == service.config.entity_mint.storm_window_seconds
+        assert kwargs['window_seconds'] == mock_config.entity_mint.storm_window_seconds
 
         # A sustained storm keeps minting but does not keep paging.
         for _ in range(threshold):
-            await self._mint(service)
+            await self._mint(mutations)
         emitter.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_the_project_root_is_the_referents_own_project(self, stormy):
+    async def test_the_project_root_is_the_referents_own_project(self, stormy, mock_config):
         """Filed into the project's OWN queue, never the server cwd."""
-        service, _clock, emitter = stormy
+        mutations, _clock, emitter = stormy
 
-        for _ in range(service.config.entity_mint.storm_threshold):
-            await self._mint(service)
+        for _ in range(mock_config.entity_mint.storm_threshold):
+            await self._mint(mutations)
 
         emitter.assert_called_once()
         args, kwargs = emitter.call_args
         assert (args[0] if args else kwargs.get('project_root')) == '/tmp/df-root'
 
     @pytest.mark.asyncio
-    async def test_resolves_never_count(self, stormy):
+    async def test_resolves_never_count(self, stormy, mock_config, graphiti):
         """Only MINTS count. A resolve creates nothing to sweep."""
-        service, _clock, emitter = stormy
-        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
+        mutations, _clock, emitter = stormy
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[_node('uuid-existing')],
         )
 
-        for _ in range(service.config.entity_mint.storm_threshold * 2):
-            await self._mint(service)
+        for _ in range(mock_config.entity_mint.storm_threshold * 2):
+            await self._mint(mutations)
 
         emitter.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_ambiguous_refusals_never_count(self, stormy):
-        service, _clock, emitter = stormy
-        injected_backends(service).graphiti.get_nodes_by_exact_name = AsyncMock(
+    async def test_ambiguous_refusals_never_count(self, stormy, mock_config, graphiti):
+        mutations, _clock, emitter = stormy
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=[_node('uuid-a'), _node('uuid-b')],
         )
 
-        for _ in range(service.config.entity_mint.storm_threshold * 2):
-            await self._mint(service)
+        for _ in range(mock_config.entity_mint.storm_threshold * 2):
+            await self._mint(mutations)
 
         emitter.assert_not_called()
 
     @virtual_clock_test
-    async def test_identity_lock_busy_raises_never_count(self, stormy):
+    async def test_identity_lock_busy_raises_never_count(self, stormy, mock_config, graphiti):
         """A refused mint minted nothing, so it is not evidence of a mint storm."""
-        service, _clock, emitter = stormy
-        service.config.identity_lock.acquire_timeout_seconds = 0.01
-        async with identity_lock_held_by_another_task(injected_backends(service).graphiti, _PROJECT):
-            for _ in range(service.config.entity_mint.storm_threshold * 2):
+        mutations, _clock, emitter = stormy
+        mock_config.identity_lock.acquire_timeout_seconds = 0.01
+        async with identity_lock_held_by_another_task(graphiti, _PROJECT):
+            for _ in range(mock_config.entity_mint.storm_threshold * 2):
                 with pytest.raises(IdentityLockBusy):
-                    await self._mint(service)
+                    await self._mint(mutations)
 
         emitter.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_threshold_and_window_are_read_live(self, stormy):
+    async def test_threshold_and_window_are_read_live(self, stormy, mock_config):
         """What EARNS the green-tier classification of both leaves.
 
         A threshold captured at construction could not observe this in-place
         mutation, which would leave `entity_mint.storm_threshold` restart-only
         while sitting in RELOADABLE_FIELDS as if it were hot-reloadable.
         """
-        service, _clock, emitter = stormy
+        mutations, _clock, emitter = stormy
 
-        await self._mint(service)
-        await self._mint(service)
+        await self._mint(mutations)
+        await self._mint(mutations)
         emitter.assert_not_called()
 
         # reload_config mutates the shared config object IN PLACE, exactly so.
-        service.config.entity_mint.storm_threshold = 3
-        service.config.entity_mint.storm_window_seconds = 60.0
+        mock_config.entity_mint.storm_threshold = 3
+        mock_config.entity_mint.storm_window_seconds = 60.0
 
-        await self._mint(service)
+        await self._mint(mutations)
 
         emitter.assert_called_once()
         kwargs = emitter.call_args.kwargs
@@ -548,32 +556,32 @@ class TestEntityMintStormAlarm:
         assert kwargs['window_seconds'] == 60.0
 
     @pytest.mark.asyncio
-    async def test_mints_outside_the_window_are_evicted(self, stormy):
+    async def test_mints_outside_the_window_are_evicted(self, stormy, mock_config):
         """A slow steady trickle never trips it — the window is a real window."""
-        service, clock, emitter = stormy
-        threshold = service.config.entity_mint.storm_threshold
-        window = service.config.entity_mint.storm_window_seconds
+        mutations, clock, emitter = stormy
+        threshold = mock_config.entity_mint.storm_threshold
+        window = mock_config.entity_mint.storm_window_seconds
 
         for _ in range(threshold * 3):
-            await self._mint(service)
+            await self._mint(mutations)
             clock.advance(window)
 
         emitter.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_an_emitter_that_raises_never_breaks_the_mint(self, stormy):
+    async def test_an_emitter_that_raises_never_breaks_the_mint(self, stormy, mock_config, graphiti):
         """The mint has ALREADY landed by the time the alarm runs.
 
         Turning a completed mint into an exception because the COMPLAINT about
         it failed would be strictly worse than losing the signal.
         """
-        service, _clock, emitter = stormy
+        mutations, _clock, emitter = stormy
         emitter.side_effect = RuntimeError('escalation queue down')
-        threshold = service.config.entity_mint.storm_threshold
+        threshold = mock_config.entity_mint.storm_threshold
 
         result = None
         for _ in range(threshold):
-            result = await self._mint(service)
+            result = await self._mint(mutations)
 
         # Without this the leg is VACUOUS: none of the assertions below depend
         # on the emitter ever being called, so a silently-dead alarm (a bad
@@ -583,12 +591,12 @@ class TestEntityMintStormAlarm:
         assert result is not None
         assert result['minted'] is True, result
         assert result['status'] == 'minted'
-        assert injected_backends(service).graphiti._mint_entity_node.await_count == threshold
+        assert graphiti._mint_entity_node.await_count == threshold
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('known_projects', [{}])
     async def test_an_unregistered_project_escalates_nothing_and_says_so(
-        self, stormy, caplog,
+        self, stormy, mock_config, caplog,
     ):
         """NO FALLBACK: a silent misfile is strictly worse than a logged refusal.
 
@@ -602,14 +610,14 @@ class TestEntityMintStormAlarm:
         This class's ``known_projects`` fixture always populates the registry,
         so this branch would otherwise never be exercised.
         """
-        service, _clock, emitter = stormy
+        mutations, _clock, emitter = stormy
 
         with caplog.at_level(
-            logging.WARNING, logger='fused_memory.services.memory_service',
+            logging.WARNING, logger='fused_memory.services.graph_mutations',
         ):
             result = None
-            for _ in range(service.config.entity_mint.storm_threshold):
-                result = await self._mint(service)
+            for _ in range(mock_config.entity_mint.storm_threshold):
+                result = await self._mint(mutations)
 
         assert result is not None
         assert result['minted'] is True, (
@@ -626,7 +634,7 @@ class TestEntityMintStormAlarm:
 
     @pytest.mark.asyncio
     async def test_a_non_numeric_threshold_skips_the_alarm_without_raising(
-        self, stormy, caplog,
+        self, stormy, mock_config, caplog,
     ):
         """A corrupt config leaf costs the alarm, never the write.
 
@@ -635,13 +643,13 @@ class TestEntityMintStormAlarm:
         silent-degradation shape this module argues the burst alarm exists to
         rule out.
         """
-        service, _clock, emitter = stormy
-        service.config.entity_mint.storm_threshold = 'ten'
+        mutations, _clock, emitter = stormy
+        mock_config.entity_mint.storm_threshold = 'ten'
 
         with caplog.at_level(
-            logging.WARNING, logger='fused_memory.services.memory_service',
+            logging.WARNING, logger='fused_memory.services.graph_mutations',
         ):
-            result = await self._mint(service)
+            result = await self._mint(mutations)
 
         assert result['minted'] is True, result
         emitter.assert_not_called()
@@ -655,15 +663,15 @@ class TestEntityMintStormAlarm:
 
     @pytest.mark.asyncio
     async def test_a_non_numeric_window_skips_the_alarm_without_raising(
-        self, stormy, caplog,
+        self, stormy, mock_config, caplog,
     ):
-        service, _clock, emitter = stormy
-        service.config.entity_mint.storm_window_seconds = None
+        mutations, _clock, emitter = stormy
+        mock_config.entity_mint.storm_window_seconds = None
 
         with caplog.at_level(
-            logging.WARNING, logger='fused_memory.services.memory_service',
+            logging.WARNING, logger='fused_memory.services.graph_mutations',
         ):
-            result = await self._mint(service)
+            result = await self._mint(mutations)
 
         assert result['minted'] is True, result
         emitter.assert_not_called()
@@ -673,7 +681,7 @@ class TestEntityMintStormAlarm:
 
     @pytest.mark.asyncio
     async def test_the_corrupt_leaf_warning_is_warn_once_and_re_arms(
-        self, stormy, caplog,
+        self, stormy, mock_config, caplog,
     ):
         """Once per contiguous run of bad config, not once per mint.
 
@@ -684,29 +692,29 @@ class TestEntityMintStormAlarm:
         hot-reloadable, so an operator can fix the leaf and later break it
         again, and the second break deserves its own line.
         """
-        service, _clock, _emitter = stormy
-        service.config.entity_mint.storm_threshold = 'ten'
+        mutations, _clock, _emitter = stormy
+        mock_config.entity_mint.storm_threshold = 'ten'
 
         with caplog.at_level(
-            logging.WARNING, logger='fused_memory.services.memory_service',
+            logging.WARNING, logger='fused_memory.services.graph_mutations',
         ):
             for _ in range(3):
-                await self._mint(service)
+                await self._mint(mutations)
 
         assert caplog.text.count('entity_mint.storm_threshold') == 1, (
             f'expected exactly one WARN across three mints, got {caplog.text!r}'
         )
 
         # Operator fixes the leaf (hot reload), then breaks it again.
-        service.config.entity_mint.storm_threshold = 10
-        await self._mint(service)
-        service.config.entity_mint.storm_threshold = 'ten'
+        mock_config.entity_mint.storm_threshold = 10
+        await self._mint(mutations)
+        mock_config.entity_mint.storm_threshold = 'ten'
         caplog.clear()
 
         with caplog.at_level(
-            logging.WARNING, logger='fused_memory.services.memory_service',
+            logging.WARNING, logger='fused_memory.services.graph_mutations',
         ):
-            await self._mint(service)
+            await self._mint(mutations)
 
         assert 'entity_mint.storm_threshold' in caplog.text, (
             'the warning must re-arm once the config has gone valid again, '
@@ -714,18 +722,18 @@ class TestEntityMintStormAlarm:
         )
 
     @pytest.mark.asyncio
-    async def test_counters_are_keyed_per_agent(self, stormy):
+    async def test_counters_are_keyed_per_agent(self, stormy, mock_config):
         """Two independently-busy agents must not sum into a false alarm."""
-        service, _clock, emitter = stormy
-        threshold = service.config.entity_mint.storm_threshold
+        mutations, _clock, emitter = stormy
+        threshold = mock_config.entity_mint.storm_threshold
 
         # (threshold - 1) each: individually innocent, jointly well past the
         # bar. A shared counter would page here.
         for i in range((threshold - 1) * 2):
-            await self._mint(service, agent_id=f'curator-{i % 2}')
+            await self._mint(mutations, agent_id=f'curator-{i % 2}')
 
         emitter.assert_not_called()
-        assert service.entity_mint_storm_tracked_agents == {
+        assert mutations.entity_mint_storm_tracked_agents == {
             'curator-0', 'curator-1',
         }
 
@@ -734,26 +742,26 @@ class TestEntityMintStormAlarm:
         'proj_a': '/tmp/df-root-a', 'proj_b': '/tmp/df-root-b',
     }])
     async def test_one_agent_minting_in_two_projects_files_a_per_project_count(
-        self, stormy,
+        self, stormy, mock_config,
     ):
         """Recon and curator agent ids are project-independent.
 
         So the count filed into a project's queue must be reproducible from
         that project's own journal rows, never pooled across projects.
         """
-        service, _clock, emitter = stormy
-        service.config.entity_mint.storm_threshold = 3
+        mutations, _clock, emitter = stormy
+        mock_config.entity_mint.storm_threshold = 3
 
         for project_id in ('proj_a', 'proj_a', 'proj_b', 'proj_b'):
-            await self._mint(service, project_id=project_id)
+            await self._mint(mutations, project_id=project_id)
 
         assert emitter.call_count == 0, (
             'each project is BELOW the bar; a count pooled across projects '
             'would page here'
         )
 
-        await self._mint(service, project_id='proj_b')
-        await self._mint(service, project_id='proj_a')
+        await self._mint(mutations, project_id='proj_b')
+        await self._mint(mutations, project_id='proj_a')
 
         def filed(call):
             args, kwargs = call
@@ -764,56 +772,56 @@ class TestEntityMintStormAlarm:
             ('/tmp/df-root-b', 'proj_b', 'curator-x', 3),
             ('/tmp/df-root-a', 'proj_a', 'curator-x', 3),
         ], 'each project breaches on its own count and files into its own root'
-        assert service.entity_mint_storm_tracked_agents == {'curator-x'}, (
+        assert mutations.entity_mint_storm_tracked_agents == {'curator-x'}, (
             'one agent label, not one per project'
         )
 
     @pytest.mark.asyncio
-    async def test_an_unattributed_mint_labels_as_unattributed(self, stormy):
+    async def test_an_unattributed_mint_labels_as_unattributed(self, stormy, mock_config):
         """A missing agent_id still counts — there is simply nothing to name it."""
-        service, _clock, emitter = stormy
+        mutations, _clock, emitter = stormy
 
-        for _ in range(service.config.entity_mint.storm_threshold):
-            await self._mint(service, agent_id=None)
+        for _ in range(mock_config.entity_mint.storm_threshold):
+            await self._mint(mutations, agent_id=None)
 
         emitter.assert_called_once()
         assert emitter.call_args.kwargs['agent_id'] == '<unattributed>'
-        assert service.entity_mint_storm_tracked_agents == {'<unattributed>'}
+        assert mutations.entity_mint_storm_tracked_agents == {'<unattributed>'}
 
     @pytest.mark.asyncio
-    async def test_dormant_counters_are_evicted(self, stormy):
+    async def test_dormant_counters_are_evicted(self, stormy, mock_config):
         """agent_id is caller-supplied and unbounded in cardinality.
 
         Each counter self-prunes its own deque, but nothing would drop the
         counter OBJECT — so a server running for weeks between restarts would
         accumulate one dead counter per agent it ever saw.
         """
-        service, clock, _emitter = stormy
-        window = service.config.entity_mint.storm_window_seconds
+        mutations, clock, _emitter = stormy
+        window = mock_config.entity_mint.storm_window_seconds
 
-        await self._mint(service, agent_id='curator-gone')
-        assert 'curator-gone' in service.entity_mint_storm_tracked_agents
+        await self._mint(mutations, agent_id='curator-gone')
+        assert 'curator-gone' in mutations.entity_mint_storm_tracked_agents
 
         clock.advance(window * 2)
-        await self._mint(service, agent_id='curator-live')
+        await self._mint(mutations, agent_id='curator-live')
 
-        assert service.entity_mint_storm_tracked_agents == {'curator-live'}, (
+        assert mutations.entity_mint_storm_tracked_agents == {'curator-live'}, (
             'a counter whose window has gone empty must be dropped, not merely '
             'self-pruned'
         )
 
     @pytest.mark.asyncio
-    async def test_a_malformed_storm_leaf_tracks_no_agent(self, stormy):
+    async def test_a_malformed_storm_leaf_tracks_no_agent(self, stormy, mock_config):
         """A bad leaf disables the alarm; it must not also leak a key per agent.
 
         The sweep never runs while the leaf is bad, so a counter minted per
         agent BEFORE the config check would accumulate without bound for as
         long as the leaf stays malformed.
         """
-        service, _clock, _emitter = stormy
-        service.config.entity_mint.storm_threshold = 'ten'
+        mutations, _clock, _emitter = stormy
+        mock_config.entity_mint.storm_threshold = 'ten'
 
-        await self._mint(service, agent_id='curator-a')
-        await self._mint(service, agent_id='curator-b')
+        await self._mint(mutations, agent_id='curator-a')
+        await self._mint(mutations, agent_id='curator-b')
 
-        assert service.entity_mint_storm_tracked_agents == frozenset()
+        assert mutations.entity_mint_storm_tracked_agents == frozenset()

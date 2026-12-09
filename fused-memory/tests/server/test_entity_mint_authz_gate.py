@@ -772,7 +772,7 @@ class TestRefusalEnvelopeShape:
     Amendment (review finding: api-consistency). The tool returns refusals from
     two places — the tool-layer guards here in ``server/tools.py`` (authz, the
     canonical-name guard, the unknown-task guard) and the service-layer ones in
-    ``services/memory_service.py::MemoryService.ensure_entity_node``
+    ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
     (the ``EntityMintAmbiguousName`` value, and ``IdentityLockBusy``, raised and
     rendered by ``server/tool_errors.py::mcp_tool_errors``). The service half has
     always carried ``status='refused'``; the tool half did not, so
