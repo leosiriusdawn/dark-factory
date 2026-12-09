@@ -1563,9 +1563,12 @@ class ShadowCoordinator:
     # -- lifetime -----------------------------------------------------------
 
     async def join(self) -> None:
-        """Wait for every live trigger and drive, including any one of them spawned."""
-        while self._triggers or self._drives:
-            await asyncio.gather(*self._triggers, *self._drives, return_exceptions=True)
+        """Wait for every trigger and drive still running, including any one of them spawned.
+
+        A finished task can still sit in its set until its done-callback runs on a later loop turn.
+        """
+        while running := [task for task in (*self._triggers, *self._drives) if not task.done()]:
+            await asyncio.gather(*running, return_exceptions=True)
 
     async def aclose(self) -> None:
         """Cancel every drive, then fail whatever cell this run still holds (INV-6).
