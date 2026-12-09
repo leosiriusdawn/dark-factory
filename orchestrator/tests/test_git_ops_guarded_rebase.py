@@ -14,6 +14,8 @@ patched.
 from __future__ import annotations
 
 import logging
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -147,3 +149,16 @@ async def test_stack_train_branches_ejects_a_member_whose_abort_wedged(
         if 'task/tc' in r.getMessage() and str(tc_wt) in r.getMessage()
     ]
     assert wedge_warnings, [r.getMessage() for r in caplog.records]
+
+
+async def test_an_abandoned_index_lock_does_not_fail_a_clean_rebase(tmp_path: Path) -> None:
+    """An unheld two-hour-old index.lock is swept before the rebase, not after."""
+    _, wt = _task_worktree(tmp_path, main_text=_BASE + 'appended\n')
+    lock = Path(git(wt, 'rev-parse', '--absolute-git-dir')) / 'index.lock'
+    lock.touch()
+    two_hours_ago = time.time() - 7200
+    os.utime(lock, (two_hours_ago, two_hours_ago))
+    ops = _make_git_ops(tmp_path / 'repo')
+
+    assert await ops.rebase_onto_main(wt) is True
+    assert not lock.exists()

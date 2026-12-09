@@ -37,6 +37,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import errno
+import itertools
 import json
 import logging
 import os
@@ -1743,6 +1744,122 @@ class TestGitOpsAbortUniformity:
             and node.func.attr == 'guarded_abort'
         ]
         assert len(routed) >= 4, [node.lineno for node in routed]
+
+
+def _build_conflict_free_branch(root: Path) -> Path:
+    """An isolated repo checked out on ``side``, which rebases onto main cleanly."""
+    repo = _build_conflicting_branches(root, 'repo')
+    _git_ok(repo, 'checkout', '-qb', 'side', 'main~1')
+    (repo / 'g.txt').write_text('side\n')
+    _git_ok(repo, 'add', 'g.txt')
+    _git_ok(repo, 'commit', '-qm', 'side edit')
+    return repo
+
+
+@pytest.mark.asyncio
+class TestGuardedRebase:
+    """Every rebase spawn runs the preflight first and carries the rerere-off prefix."""
+
+    async def test_the_rebase_carries_the_rerere_disabling_prefix(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        recorded: list[list[str]] = []
+
+        await rebase_recovery.guarded_rebase(
+            _recording_run(recorded), repo, '--onto', 'main', 'base',
+        )
+
+        assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', '--onto', 'main', 'base']]
+        assert recorded[0].index('rerere.enabled=false') < recorded[0].index('rebase')
+
+    async def test_the_preflight_runs_BEFORE_the_rebase(self, tmp_path: Path) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        observed: list[str] = []
+        real_preflight = rebase_recovery.preflight_rebase_recovery
+
+        def spy_preflight(worktree, **kwargs):
+            observed.append('preflight')
+            return real_preflight(worktree, **kwargs)
+
+        async def spy_run(cmd, cwd=None, **kwargs):
+            observed.append('rebase')
+            return 0, '', ''
+
+        with patch.object(
+            rebase_recovery, 'preflight_rebase_recovery', side_effect=spy_preflight,
+        ):
+            await rebase_recovery.guarded_rebase(spy_run, repo, 'main')
+
+        assert observed == ['preflight', 'rebase']
+
+    async def test_an_abandoned_index_lock_is_swept_before_the_rebase(
+        self, tmp_path: Path,
+    ) -> None:
+        """Measured on git 2.43: without the sweep this rebase exits 1 with
+        'Unable to create ... index.lock' before any rebase state exists."""
+        repo = _build_conflict_free_branch(tmp_path)
+        lock = _plant_lock(repo / '.git', 'index.lock', age_seconds=_STALE * 2)
+
+        rc, _, err = await rebase_recovery.guarded_rebase(_isolated_run, repo, 'main')
+
+        assert rc == 0, err
+        assert not lock.exists()
+
+    async def test_a_held_lock_is_logged_and_the_rebase_still_runs(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        lock = _plant_lock(repo / '.git', 'MERGE_RR.lock', age_seconds=_STALE * 2)
+        recorded: list[list[str]] = []
+
+        with lock.open('a'), caplog.at_level(
+            logging.WARNING, logger='orchestrator.rebase_recovery',
+        ):
+            await rebase_recovery.guarded_rebase(_recording_run(recorded), repo, 'main')
+
+        logged = '\n'.join(r.getMessage() for r in caplog.records)
+        assert str(os.getpid()) in logged, logged
+        assert str(lock) in logged, logged
+        assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', 'main']]
+
+
+def _bare_rebase_argv_lines(path: Path) -> list[int]:
+    """Lines of list/tuple literals in *path* holding 'git' immediately followed by 'rebase'."""
+    offenders = []
+    for node in ast.walk(ast.parse(path.read_text())):
+        if not isinstance(node, (ast.List, ast.Tuple)):
+            continue
+        values = [elt.value if isinstance(elt, ast.Constant) else None for elt in node.elts]
+        if any(a == 'git' and b == 'rebase' for a, b in itertools.pairwise(values)):
+            offenders.append(node.lineno)
+    return offenders
+
+
+class TestEveryRebaseRunsWithRerereOff:
+    """No orchestrator source spawns a bare ``git rebase`` (task 5697).
+
+    With rerere on, a conflicting rebase dies on a stale ``MERGE_RR.lock``
+    before writing its stop state, and ``rerere.autoupdate`` silently stages a
+    stale recorded resolution.  A ``-c rerere.enabled=false`` on the starting
+    rebase does not carry into a later ``--continue``, so the scan covers
+    every argv rather than one verb.  It bans no ``--continue`` token: the
+    sanctioned form ``[*RECOVERY_GIT, 'rebase', ...]`` (or
+    ``rebase_recovery.guarded_rebase``) exists for every call site, which is
+    why this is not the trap esc-4797-12 warned about.
+    """
+
+    def test_no_bare_git_rebase_argv_survives(self) -> None:
+        import orchestrator
+
+        src = Path(orchestrator.__file__).parent
+        offenders = {
+            str(path.relative_to(src)): lines
+            for path in sorted(src.rglob('*.py'))
+            if (lines := _bare_rebase_argv_lines(path))
+        }
+
+        assert offenders == {}
 
 
 # ---------------------------------------------------------------------------

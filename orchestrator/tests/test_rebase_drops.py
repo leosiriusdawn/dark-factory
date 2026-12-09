@@ -527,3 +527,33 @@ class TestRunRebaseReportingDrops:
             shape.bump_dropped.label in w and 'not recorded' in w for w in warnings
         ), warnings
         assert await _dropped_refs(shape.repo) == []
+
+
+@pytest.mark.asyncio
+class TestTheRebaseRunsWithRerereOff:
+    """rerere.autoupdate would silently stage a stale recorded resolution
+    (task 5697); the rebase runs with rerere disabled, so the conflict stays
+    unmerged for whoever resolves it."""
+
+    async def test_a_recorded_resolution_is_not_auto_staged(self, repo: Path) -> None:
+        await _init_repo(repo)
+        await _git(repo, 'config', 'rerere.enabled', 'true')
+        await _git(repo, 'config', 'rerere.autoupdate', 'true')
+        await _commit(repo, 'base', {'f.txt': 'line1\nbase\nline3\n'})
+        wt = await _add_worktree(repo, '1', 'main')
+        original_tip = await _commit(wt, 'feature', {'f.txt': 'line1\nFEATURE\nline3\n'})
+        await _commit(repo, 'main edit', {'f.txt': 'line1\nMAIN\nline3\n'})
+        rc, _, _ = await _run(['git', 'rebase', 'main'], cwd=wt)
+        assert rc != 0, 'fixture expected a conflict for rerere to record'
+        (wt / 'f.txt').write_text('line1\nRESOLVED\nline3\n')
+        await _git(wt, 'add', 'f.txt')
+        await _git(wt, '-c', 'core.editor=true', 'rebase', '--continue')
+        await _git(wt, 'reset', '--hard', original_tip)
+
+        result = await run_rebase_reporting_drops(_run, wt, onto='main')
+
+        assert result.ok is False
+        assert 'f.txt' in await _git(wt, 'ls-files', '-u')
+        git_dir = Path((await _git(wt, 'rev-parse', '--absolute-git-dir')).strip())
+        assert not (git_dir / 'MERGE_RR').exists()
+        await _git(wt, '-c', 'rerere.enabled=false', 'rebase', '--abort')
