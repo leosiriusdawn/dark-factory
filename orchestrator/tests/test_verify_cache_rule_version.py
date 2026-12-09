@@ -208,6 +208,6 @@ def test_the_rule_matches_its_recorded_version(tmp_path: Path) -> None:
     )
 
 
-def test_the_history_is_append_only() -> None:
+def test_the_history_ends_at_the_current_version_with_distinct_digests() -> None:
     assert max(RULE_HISTORY) == RULE_VERSION
     assert len(set(RULE_HISTORY.values())) == len(RULE_HISTORY)

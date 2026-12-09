@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -25,12 +25,13 @@ from orchestrator.verify_cache.definition_graph import (
     build_graph,
     closure,
 )
-from orchestrator.verify_cache.graph_parts import PartStore
+from orchestrator.verify_cache.graph_parts import PART_RETENTION, PartStore
 from orchestrator.verify_cache.source_model import (
     RULE_VERSION,
     FallbackReason,
     ImportBinding,
     Place,
+    model,
 )
 
 _NOW = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
@@ -135,6 +136,17 @@ class TestBuild:
         assert set(edited.requested) == {git_blob_id(edited_source), git_blob_id(_PYPROJECT)}
         assert graph.files['helpers/util.py'].oid == git_blob_id(edited_source)
 
+    def test_a_build_prunes_other_generations_and_stale_parts(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        other_generation = PartStore(store.db_path, rule_version=RULE_VERSION + 1)
+        stale_source = b'STALE = 1\n'
+        stale_oid = git_blob_id(stale_source)
+        other_generation.save({stale_oid: model(stale_source)}, _NOW)
+        store.save({stale_oid: model(stale_source)}, _NOW - PART_RETENTION - timedelta(days=1))
+        _build(MemoryTree(_BASE_FILES), store)
+        assert other_generation.load([stale_oid], _NOW) == {}
+        assert store.load([stale_oid], _NOW) == {}
+
     def test_no_listing_raises_naming_the_tree(self, tmp_path: Path) -> None:
         tree = _NoListing(_BASE_FILES)
         with pytest.raises(GraphBuildError, match=tree.tree):
@@ -232,8 +244,8 @@ _RESOLUTION_FILES: dict[str, bytes] = {
 
 
 def _import(graph: DefinitionGraph, path: str, name: str) -> ImportBinding:
-    model = graph.files[path].model
-    (binding,) = [b for statement in model.statements for b in statement.imports if b.name == name]
+    source = graph.files[path].model
+    (binding,) = [b for statement in source.statements for b in statement.imports if b.name == name]
     return binding
 
 
