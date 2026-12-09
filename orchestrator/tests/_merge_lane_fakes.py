@@ -713,6 +713,10 @@ class FakeClock:
     ``content_probes``, the way ``sleeps`` keeps every requested sleep.
     ``verify_cpu_ticks`` mirrors it for the verify process tree's CPU time:
     ``cpu_ticks`` advanced by ``cpu_tick`` per probe, roots in ``cpu_probes``.
+
+    A ``deadline`` moves only when told to, like the rest of the fake: it is
+    never scheduled, every requested duration lands in ``deadlines``, and
+    ``expire_deadline`` lands the most recent one as ``TimeoutError``.
     """
 
     def __init__(
@@ -740,6 +744,8 @@ class FakeClock:
         self.waits: list[float] = []
         self.content_probes: list[Path] = []
         self.cpu_probes: list[Path] = []
+        self.deadlines: list[float] = []
+        self._latest_deadline: asyncio.Timeout | None = None
 
     def now(self) -> float:
         return self.time
@@ -780,6 +786,16 @@ class FakeClock:
         done, _ = await asyncio.wait(aws, timeout=min(timeout, self.wait_cap))
         self.mono += timeout
         return done
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        self.deadlines.append(secs)
+        self._latest_deadline = asyncio.timeout(None)
+        return self._latest_deadline
+
+    def expire_deadline(self) -> None:
+        if self._latest_deadline is None:
+            raise RuntimeError('expire_deadline: this FakeClock has handed out no deadline')
+        self._latest_deadline.reschedule(asyncio.get_running_loop().time())
 
 
 _FAKE_CLOCK_IS_A_CLOCK_PORT: ClockPort = FakeClock()
