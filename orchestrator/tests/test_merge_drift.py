@@ -258,6 +258,14 @@ def _local_verdict(sha: str = 'local-sha', request_id: str = 'req-local') -> Vou
     return VouchingVerdict(request_id=request_id, merge_sha=sha, host='local')
 
 
+def _remote_double(name: str, verify: AsyncMock) -> MagicMock:
+    remote = MagicMock()
+    remote.name = name
+    remote.is_local = False
+    remote.run_merge_verify = verify
+    return remote
+
+
 @dataclasses.dataclass
 class _ManualWindow:
     """The drift check's sleep port: it records each window asked for and ends when *elapse* is set."""
@@ -311,10 +319,7 @@ class _DriftScene:
         config.setdefault('merge_verify_breadth', 'full')
         config.setdefault('verify_drift_check_every_n_lands', 1)
         config.setdefault('verify_env_probes', _LEVER_C_OFF)
-        remote = MagicMock()
-        remote.name = 'laptop'
-        remote.is_local = False
-        remote.run_merge_verify = remote_verify or AsyncMock(return_value=_PASS)
+        remote = _remote_double('laptop', remote_verify or AsyncMock(return_value=_PASS))
         quarantine: set[str] = set()
         return cls(
             config=registry_config(
@@ -351,6 +356,12 @@ class _DriftScene:
             halted=lambda: self.halt,
             sleep=self.window,
         ))
+
+    def add_remote(self, name: str, verify: AsyncMock) -> MagicMock:
+        """A second remote *name* beside the laptop; build checks after adding it."""
+        remote = _remote_double(name, verify)
+        self.allocator = HostAllocator([self.remote, remote], quarantine=self.quarantine)
+        return remote
 
     def _bench(self, name: str) -> None:
         """The lane's sink as the scene's allocator sees it: *name* is quarantined; its slot state then is noted."""
@@ -1064,10 +1075,12 @@ def _laptop_hangs_then(gate: asyncio.Event, entered: asyncio.Event, *then: Verif
     return AsyncMock(side_effect=_body)
 
 
-def _owed_sample(*, remote: VerifyResult | None = _ACCEPTED, local: VerifyResult | None = None) -> DriftCheckState:
+def _owed_sample(
+    *, remote: VerifyResult | None = _ACCEPTED, local: VerifyResult | None = None, first_host: str = 'laptop',
+) -> DriftCheckState:
     return DriftCheckState(land_count=1, owed=True, sample=DriftSample(
         merge_sha='drift-sha', task_id='task-sampled', request_id='req-laptop',
-        first_host='laptop', local=local, remote=remote,
+        first_host=first_host, local=local, remote=remote,
     ))
 
 
@@ -1272,6 +1285,129 @@ class TestANarrowerFirstLegRunsOnItsOwnHost:
         assert verifier.entered_count == 1, 'the recorded local leg is not run again'
         assert scene.parity_events() == 1
         assert scene.store.load() == DriftCheckState(land_count=1)
+
+
+# ---------------------------------------------------------------------------
+# task 7316: a remote leg moves off a host it cannot claim to an eligible remote
+# ---------------------------------------------------------------------------
+
+
+def _parity_remote_runners(scene: _DriftScene) -> list[str]:
+    return [d['remote_runner'] for d in scene.event_store.data_for(EventType.verdict_parity_ok)]
+
+
+@pytest.mark.asyncio
+class TestARemoteLegMovesOffAnUnclaimableHost:
+    """A quarantined or retired first host hands its owed leg to an eligible remote, persisted."""
+
+    async def test_a_quarantined_first_host_moves_the_leg_to_an_eligible_remote(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        desktop = scene.add_remote('desktop', AsyncMock(return_value=_PASS))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        desktop.run_merge_verify.assert_awaited_once()
+        assert desktop.run_merge_verify.await_args.args[0] == 'drift-sha'
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['desktop']
+        assert any(
+            r.levelno == logging.INFO and 'from laptop' in r.getMessage()
+            and 'quarantined' in r.getMessage() and 'to desktop' in r.getMessage()
+            for r in caplog.records
+        ), 'the move must say from where, why and to where'
+        assert scene.store.load() == DriftCheckState(land_count=1)
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
+
+    async def test_a_busy_first_host_is_claimable_so_nothing_moves(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        desktop = scene.add_remote('desktop', AsyncMock(return_value=_PASS))
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+
+        legs = await scene.land(scene.check(), _laptop_verdict())
+        assert legs is not None
+        await _settle()
+        desktop.run_merge_verify.assert_not_awaited()
+        assert not legs.done()
+
+        await scene.allocator.release(merge)
+        await _finished(legs)
+
+        scene.remote.run_merge_verify.assert_awaited_once()
+        desktop.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['laptop']
+
+    async def test_the_move_persists_across_a_restart(self, tmp_path: Path) -> None:
+        state_path = tmp_path / 'drift_check_state.json'
+        scene = _DriftScene.build(tmp_path, state_path=state_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        gate, entered = asyncio.Event(), asyncio.Event()
+        desktop = scene.add_remote('desktop', _laptop_hangs_then(gate, entered, _PASS))
+        before = scene.check()
+
+        assert await scene.land(before, _laptop_verdict()) is not None
+        await wait_responsive(entered.wait(), timeout=_WAIT_SECS, label='desktop leg entered')
+        await before.stop()
+
+        persisted = DriftStateStore(state_path).load().sample
+        assert persisted is not None and persisted.remote_moved_to == 'desktop'
+
+        scene.allocator.clear_quarantine('laptop')
+        scene.store = DriftStateStore(state_path)
+        await _finished(scene.check().resume(scene.config))
+
+        assert desktop.run_merge_verify.await_count == 2
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert _parity_remote_runners(scene) == ['desktop']
+
+    async def test_a_moved_legs_red_reruns_on_the_moved_host(self, tmp_path: Path) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        desktop = scene.add_remote('desktop', _laptop_runs(_LAPTOP_RED, _PASS))
+
+        await _finished(await scene.land(scene.check(), _laptop_verdict()))
+
+        assert _outcomes(scene) == [EventType.drift_check_flaked]
+        first, again = desktop.run_merge_verify.await_args_list
+        assert again == first
+        scene.remote.run_merge_verify.assert_not_awaited()
+        assert scene.benched == []
+
+    async def test_a_first_host_no_longer_a_verify_host_moves_to_the_eligible_remote(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.store.save(_owed_sample(first_host='retired', remote=None, local=_PASS))
+
+        await _finished(scene.check().resume(scene.config))
+
+        scene.remote.run_merge_verify.assert_awaited_once()
+        assert _parity_remote_runners(scene) == ['laptop']
+
+    async def test_with_no_eligible_remote_a_retired_host_holds_the_leg_with_a_reason(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        scene.quarantine.add('laptop')
+        scene.store.save(_owed_sample(first_host='retired', remote=None, local=_PASS))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
+            await _finished(scene.check().resume(scene.config))
+
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert any(
+            r.levelno == logging.INFO and 'retired is no longer a verify host' in r.getMessage()
+            for r in caplog.records
+        )
+        scene.remote.run_merge_verify.assert_not_awaited()
+        sample = scene.store.load().sample
+        assert sample is not None
+        assert (sample.pending_legs, sample.remote_moved_to) == ((DriftLeg.REMOTE,), None)
+        assert {h['slot_state'] for h in scene.allocator.host_states()} == {'free'}
 
 
 # ---------------------------------------------------------------------------
