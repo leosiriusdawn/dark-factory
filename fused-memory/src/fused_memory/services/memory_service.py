@@ -984,7 +984,7 @@ class MemoryService:
         terminal-outcome hook beside this one correctly skips.
 
         PROJECT ROOT resolution has NO FALLBACK, exactly as in
-        ``_record_entity_mint``. Falling back to
+        ``services/graph_mutations.py::GraphMutations._record_entity_mint``. Falling back to
         ``config.taskmaster.project_root`` is forbidden: it defaults to ``'.'``,
         so the fallback would file into the server's cwd, where no operator
         watches, and report success while doing it — a silent misfile is
@@ -1016,7 +1016,8 @@ class MemoryService:
             # is a synchronous fsync-flushed filesystem write and this hook runs
             # on the event loop inside the durable queue's worker, so calling it
             # directly would stall the pool that is draining every other group.
-            # Same call-site discipline as _record_entity_mint.
+            # Same call-site discipline as
+            # services/graph_mutations.py::GraphMutations._record_entity_mint.
             await asyncio.to_thread(
                 dead_letter_escalator.emit_dead_letter_escalation,
                 project_root,

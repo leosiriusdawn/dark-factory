@@ -9,6 +9,7 @@ never through the service.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import inspect
 import json
 import pathlib
@@ -459,6 +460,32 @@ def mutator_call_sites(tree: ast.Module, rel: str) -> list[tuple[str, int]]:
     return hits
 
 
+_SERVICE_MODULE = 'fused_memory.services.memory_service'
+
+
+def _import_targets(node: ast.Import | ast.ImportFrom, package: str) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    base = importlib.util.resolve_name('.' * node.level + (node.module or ''), package)
+    return [base, *(f'{base}.{alias.name}' for alias in node.names)]
+
+
+def service_import_sites(tree: ast.Module, package: str) -> list[int]:
+    """Line of every import of the service module, function bodies and ``if TYPE_CHECKING:`` blocks included.
+
+    *package* is the scanned module's own package, which anchors its relative imports.
+    """
+    return [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        and any(
+            target == _SERVICE_MODULE or target.startswith(f'{_SERVICE_MODULE}.')
+            for target in _import_targets(node, package)
+        )
+    ]
+
+
 def private_backend_reads(tree: ast.Module) -> list[tuple[str, int]]:
     """Rule (iii): every ``._graphiti`` / ``._mem0`` read on a receiver other than ``self``."""
     return [
@@ -518,10 +545,9 @@ class TestBoundary16OverTheTree:
         assert hits == {}
 
     @pytest.mark.parametrize('collaborator', ['episode_identity.py', 'graph_mutations.py'])
-    def test_a_service_collaborator_names_no_service(self, collaborator):
-        source = (_PACKAGE_ROOT / 'services' / collaborator).read_text()
-        assert 'MemoryService' not in source
-        assert 'memory_service' not in source
+    def test_a_service_collaborator_imports_no_service(self, collaborator):
+        tree = ast.parse((_PACKAGE_ROOT / 'services' / collaborator).read_text())
+        assert service_import_sites(tree, 'fused_memory.services') == []
 
 
 class TestGraphitiMutatorsConstant:
@@ -613,3 +639,32 @@ class TestBoundary16SeededFixtures:
     def test_self_private_backend_is_not_flagged(self, tmp_path):
         tree = _parse(tmp_path, 'class C:\n    def f(self):\n        return self._mem0\n')
         assert private_backend_reads(tree) == []
+
+    @pytest.mark.parametrize('statement', [
+        'from fused_memory.services.memory_service import MemoryService',
+        'import fused_memory.services.memory_service as service_module',
+        'from fused_memory.services import memory_service',
+        'from .memory_service import MemoryService',
+        'from . import memory_service',
+        'from ..services.memory_service import MemoryService',
+    ])
+    def test_a_function_local_service_import_is_flagged(self, tmp_path, statement):
+        tree = _parse(tmp_path, f'def f():\n    {statement}\n')
+        assert service_import_sites(tree, 'fused_memory.services') == [2]
+
+    def test_a_type_checking_service_import_is_flagged(self, tmp_path):
+        tree = _parse(tmp_path, """
+            from typing import TYPE_CHECKING
+
+            if TYPE_CHECKING:
+                from fused_memory.services.memory_service import MemoryService
+        """)
+        assert service_import_sites(tree, 'fused_memory.services') == [5]
+
+    def test_prose_naming_the_service_is_not_flagged(self, tmp_path):
+        tree = _parse(tmp_path, '''
+            """Mirrors services/memory_service.py::MemoryService._record_content_amend."""
+            from fused_memory.services.journaled_ops import journaled_op
+            from . import memory_service_helpers
+        ''')
+        assert service_import_sites(tree, 'fused_memory.services') == []
