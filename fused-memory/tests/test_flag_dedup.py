@@ -2824,7 +2824,7 @@ class TestFilterFalseAbsenceFlags:
 
 
 # ---------------------------------------------------------------------------
-# task-2525 step-3: PHANTOM_TASK_CREATION_FLAG_TYPES +
+# task-2525 step-3: PHANTOM_TASK_CREATION_FAMILY +
 # filter_false_phantom_task_creation_flags (RED tests)
 # ---------------------------------------------------------------------------
 
@@ -2839,8 +2839,9 @@ class TestFilterFalsePhantomTaskCreationFlags:
     project citations — fail-safe: never suppress a genuine phantom on
     uncertain data.
 
-    RED until step-4 adds PHANTOM_TASK_CREATION_FLAG_TYPES and
-    filter_false_phantom_task_creation_flags to flag_dedup.py.
+    RED until step-4 adds the phantom-creation vocabulary (now
+    PHANTOM_TASK_CREATION_FAMILY) and filter_false_phantom_task_creation_flags
+    to flag_dedup.py.
     """
 
     @staticmethod

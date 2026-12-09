@@ -3330,15 +3330,16 @@ async def _resolve_live_cross_project_fix_task(
 
 #: Flag types that assert a Stage 2 self-reported ``tasks_created`` count is
 #: phantom (no corroborating task found in the origin project).  Flags of
-#: these types must be validated by filter_false_phantom_task_creation_flags
+#: this family must be validated by filter_false_phantom_task_creation_flags
 #: before being treated as a genuine phantom, because the created task may
 #: legitimately live in a DIFFERENT known project via documented
 #: cross-project routing (``submit_task`` called with another project's
 #: ``project_root``) — an origin-project-only check cannot see that.
-PHANTOM_TASK_CREATION_FLAG_TYPES: frozenset[str] = frozenset({
-    'phantom_tasks_created',
-    'tasks_created_phantom',
-})
+PHANTOM_TASK_CREATION_FAMILY = FlagTypeFamily(
+    name='phantom_task_creation',
+    spellings=frozenset({'phantom_tasks_created', 'tasks_created_phantom'}),
+    drift_tokens=frozenset({'phantom'}),
+)
 
 
 async def filter_false_phantom_task_creation_flags(
@@ -3348,7 +3349,7 @@ async def filter_false_phantom_task_creation_flags(
 ) -> list[dict[str, Any]]:
     """Drop phantom-tasks_created findings corroborated by a cross-project task.
 
-    For each flag whose ``flag_type`` is in :data:`PHANTOM_TASK_CREATION_FLAG_TYPES`,
+    For each flag whose ``flag_type`` :data:`PHANTOM_TASK_CREATION_FAMILY` matches,
     resolves every ``cited_tasks`` entry's ``project_id`` to a root via
     ``known_projects`` and calls ``taskmaster.get_task(task_id, root)`` for each
     resolvable entry, concurrently. DROPS the flag iff :func:`_cited_task_corroborated`
@@ -3394,11 +3395,14 @@ async def filter_false_phantom_task_creation_flags(
     """
     if not taskmaster or not known_projects:
         return list(flags)
+    PHANTOM_TASK_CREATION_FAMILY.log_drift(
+        flags, log_event='reconciliation.false_phantom_task_creation_filter_possible_drift',
+    )
 
     lookup_flag_indices: list[int] = []  # flat lookup index -> owning flag index
     lookups: list[TaskLookup] = []
     for i, flag in enumerate(flags):
-        if flag.get('flag_type') not in PHANTOM_TASK_CREATION_FLAG_TYPES:
+        if not PHANTOM_TASK_CREATION_FAMILY.matches(flag.get('flag_type')):
             continue
         cited_tasks = flag.get('cited_tasks')
         if not isinstance(cited_tasks, list):
