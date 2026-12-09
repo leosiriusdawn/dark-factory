@@ -527,7 +527,10 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
     promotion is not applied, because the probe note could not confirm it live. MiMo exhaustion
     fails safe: no exhaustion response has been captured, so any HTTP refusal of the last
     candidate invocation, on a run that did not reach DONE, settles `credits_exhausted` until a
-    real response is captured and the classifier narrowed. The capture is the cell result's
+    real response is captured and the classifier narrowed. A refusal the run recovered from, meaning
+    one followed by any later implementer or debugger invocation, never brakes: each persisted
+    refusal carries `later_candidate_invocations`, and only the one at 0 is classified
+    (`orchestrator/src/orchestrator/evals/metrics.py::terminal_refusal`). The capture is the cell result's
     `candidate_refusals` plus the shadow runner's WARNING. The classifier seam is
     `orchestrator/src/orchestrator/evals/credit_exhaustion.py`, keyed by credit plan, where task
     7530 adds GLM.
