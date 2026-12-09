@@ -514,7 +514,8 @@ architect, burn an agent, and land an L2 anyway.
 
 The dispatch gate reads the task **as it stands at dispatch**, so a marker or
 a `metadata.files` list stamped **after** creation (the `files_tagged_at`
-shape) is honoured too — a submit-time gate structurally cannot see those.
+shape of the retired module tagger's historical stamps) is honoured too — a
+submit-time gate structurally cannot see those.
 
 **Merely CITING another project's paths in prose is not a scope error.** A
 task whose description references `orchestrator/src/foo.py` as evidence, as

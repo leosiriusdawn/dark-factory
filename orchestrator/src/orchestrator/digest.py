@@ -829,8 +829,8 @@ def _compute_turn_cap_saturation(
     report None (fail-open — not 0/1, which would misleadingly claim zero or
     total saturation for an unmeasured cap).
 
-    Only roles that emit invocation_end are covered — module_tagger
-    goes through invoke_with_cap_retry and emits none.
+    Only roles that emit invocation_end are covered — historical
+    module_tagger rows have no invocation_end.
     """
     max_turns_rows = conn.execute(
         "SELECT role, MAX(json_extract(data, '$.max_turns')) FROM events "
