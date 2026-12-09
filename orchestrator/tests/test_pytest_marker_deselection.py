@@ -3035,6 +3035,7 @@ class TestRunScopedVerificationWidensTheFallback:
             _SMOKE_DESELECTING_PYPROJECT,
         )
         assert self._plan_pytest_run(result)['kept_by'] == []
+        assert result.plan is not None
         for run in result.plan['runs']:
             assert {target for target, _ in run['kept_by']} <= set(run['scoped_targets'])
 
