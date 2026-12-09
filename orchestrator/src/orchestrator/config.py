@@ -6814,9 +6814,10 @@ class OrchestratorConfig(BaseSettings):
         _build_agent_env's ``role_env_overrides.get(role.name, {})`` lookup --
         this makes that silent no-op visible at config load/reload.
 
-        CAVEAT: KNOWN_ROLE_NAMES is a superset that also includes collapsed
-        config-only keys ('reviewer', 'module_tagger') which pass
-        this check but are still inert here -- exactly as documented for
+        CAVEAT: KNOWN_ROLE_NAMES is a superset that also includes the
+        collapsed config-only key 'reviewer' and the retired names in
+        shared.task_metadata.RETIRED_ROLE_NAMES, which pass this check but
+        are still inert here -- exactly as documented for
         metadata.model_overrides -- because _build_agent_env keys strictly on
         the full dispatch role.name (e.g. 'reviewer_comprehensive'), never the
         collapsed key. This validator only catches keys that are not even a
