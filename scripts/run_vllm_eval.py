@@ -42,6 +42,7 @@ from orchestrator.evals.configs import (
     EvalConfig,
     get_config_by_name,
 )
+from orchestrator.evals.outcome import EvalOutcome, is_excluded_outcome
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import WORKFLOW_CELL_TIMEOUT_MINUTES, cell_timeout_minutes
 from orchestrator.evals.snapshots import eval_worktree_root
@@ -201,7 +202,7 @@ class EvalSummary:
 
     task_id: str
     config_name: str
-    status: str  # "done" | "blocked" | "timeout" | "crashed" | "unknown"
+    status: str  # the EvalOutcome value the cell recorded, else the launcher's own "crashed" / "unknown"
     outcome: str | None
     cost_usd: float | None
     duration_s: float | None
@@ -1267,13 +1268,19 @@ def log_one_summary(s: EvalSummary) -> None:
     """Per-task one-line log. Replaces the misleading 'EVAL PASSED' log."""
     cost = f"${s.cost_usd:.2f}" if s.cost_usd is not None else "$?"
     dur = f"{s.duration_s:.0f}s" if s.duration_s is not None else "?s"
-    if s.status == "done":
+    if s.status == EvalOutcome.DONE:
         log(
             f"EVAL DONE: task={s.task_id} config={s.config_name} "
             f"outcome={s.outcome} cost={cost} duration={dur} "
             f"tests={s.tests_pass} lint={s.lint_clean} type={s.typecheck_clean}"
         )
-    elif s.status in ("blocked", "timeout"):
+    elif is_excluded_outcome(s.status):
+        log(
+            f"EVAL EXCLUDED: task={s.task_id} config={s.config_name} "
+            f"outcome={s.outcome} cost={cost} duration={dur} "
+            "(a limit, not the model, ended the cell)"
+        )
+    elif s.status in EvalOutcome:
         log(
             f"EVAL FAILED: task={s.task_id} config={s.config_name} "
             f"outcome={s.outcome} cost={cost} duration={dur} "
