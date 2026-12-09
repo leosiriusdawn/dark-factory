@@ -33,10 +33,17 @@ The metrics, over the window:
 - change recall: (task-role red verifies + det-red merge verifies with no
   skipped det file) / (task-role red verifies + every det-red merge verify).
   A det red whose file the task role ran was not catchable earlier, since the
-  task tree lacked the defect, so it counts as caught on time. Task-role reds
-  have no per-node record, so they count per verify.
-- registry drift: the distinct det-escape files that are not whole-tree guard
-  members at their merge sha, which the guard registry would have kept.
+  task tree lacked the defect, so it counts as caught on time. A task-role red
+  verify is a distinct task-stage run with a failing or erroring execution in
+  the per-test outcome store
+  (orchestrator/src/orchestrator/verify_outcome_store.py::non_passing), counted
+  per run, since a red task verify writes no workflow_verify row. A project
+  without that store has no task-role red count and no change recall.
+- registry drift: the distinct det-escape files that carried no whole-tree
+  guard marker at their merge sha, the selection gap the guard registry did not
+  cover. A guard member is never narrowed out inside its own module, so this
+  differs from the distinct det-escape files only when a guard member escaped
+  through a leg that did not run.
 """
 from __future__ import annotations
 
@@ -65,9 +72,9 @@ from orchestrator.red_node_attribution import (
     attribute_red_node,
     record_attributions,
 )
-from orchestrator.verify_evidence import VerifySite
+from orchestrator.verify_outcome_store import Stage, non_passing
 from orchestrator.verify_selection import SelectionReason, TaskSelectionRecord, selection_of
-from shared.project_layout import runs_db
+from shared.project_layout import runs_db, verify_outcomes_db
 from shared.whole_tree_guard_family import is_whole_tree_guard_module
 from suite_census_evidence import PytestFunction, archived_junit_evidence, verify_modules
 from suite_census_outcomes import census_outcomes
@@ -97,7 +104,7 @@ class HostSkew:
 class WeeklyMetrics:
     verifies: int
     landings: int
-    task_role_reds: int
+    task_role_reds: int | None
     skip_share_by_runtime: float | None
     cpu_saved_s: float | None
     seconds_by_reason: Mapping[SelectionReason, float]
@@ -139,7 +146,7 @@ def weekly_metrics(
     runtimes: Mapping[str, float],
     attributions: Sequence[RedNodeAttribution],
     landings: int,
-    task_role_reds: int,
+    task_role_reds: int | None,
     guard_member: Callable[[str | None, str], bool],
 ) -> WeeklyMetrics:
     """The window's metrics, as the module docstring defines them."""
@@ -186,7 +193,9 @@ def _skipped_runtime(
     return priced, skipped, by_reason
 
 
-def _change_recall(task_role_reds: int, det_reds: Sequence[RedNodeAttribution]) -> float | None:
+def _change_recall(task_role_reds: int | None, det_reds: Sequence[RedNodeAttribution]) -> float | None:
+    if task_role_reds is None:
+        return None
     missed = {row.merge_sha for row in det_reds if row.skipped_at_prev_role}
     merges = {row.merge_sha for row in det_reds}
     return _ratio(task_role_reds + len(merges - missed), task_role_reds + len(merges))
@@ -210,7 +219,7 @@ def render_markdown(project: str, metrics: WeeklyMetrics) -> str:
     summary = _table(
         ['project', 'role', 'task verifies', 'landings', 'task-role reds', 'change recall', 'skip share (runtime)',
          'CPU saved (s)', 'extra lane verifies', 'registry drift', 'unattributable', 'excluded unconfirmable'],
-        [[project, 'task', str(metrics.verifies), str(metrics.landings), str(metrics.task_role_reds),
+        [[project, 'task', str(metrics.verifies), str(metrics.landings), _cell(metrics.task_role_reds),
           _cell(metrics.change_recall, '.2%'), _cell(metrics.skip_share_by_runtime, '.2%'),
           _cell(metrics.cpu_saved_s, '.1f'), str(metrics.extra_lane_verifies), str(metrics.registry_drift),
           str(metrics.unattributable), str(metrics.excluded_unconfirmable)]],
@@ -324,6 +333,17 @@ def _attributions(
     return attributions
 
 
+def _task_role_reds(root: Path, *, since: datetime, until: datetime) -> int | None:
+    """The distinct task-stage runs in [since, until] with a failing or erroring execution; None without an outcome store."""
+    db = verify_outcomes_db(root)
+    if not db.is_file():
+        return None
+    executions = non_passing(db, since=since, until=until)
+    if executions is None:
+        return None
+    return len({execution.run_key for execution in executions if execution.stage is Stage.TASK})
+
+
 def project_report(root: Path, *, since: datetime, until: datetime) -> str:
     """Attribute *root*'s merge-gate reds in [since, until], record the attributions, and render its report."""
     db = runs_db(root)
@@ -350,10 +370,7 @@ def project_report(root: Path, *, since: datetime, until: datetime) -> str:
         runtimes=_runtimes(root),
         attributions=attributions,
         landings=landings,
-        task_role_reds=sum(
-            event.data.get('site') == VerifySite.IMPLEMENT and event.data.get('passed') is False
-            for event in verify_rows
-        ),
+        task_role_reds=_task_role_reds(root, since=since, until=until),
         guard_member=guard_member,
     )
     return render_markdown(root.name, metrics)
@@ -376,7 +393,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     until: datetime = args.until or datetime.now(UTC)
-    until = until if until.tzinfo is not None else until.replace(tzinfo=UTC)
+    until = (until if until.tzinfo is not None else until.replace(tzinfo=UTC)).astimezone(UTC)
     since = until - timedelta(days=args.days)
     sections = [f'# Task-role selection recall, {since.isoformat()} to {until.isoformat()}\n']
     missing = []

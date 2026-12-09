@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import subprocess
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -19,6 +19,7 @@ from orchestrator.flake_ledger import (
 from orchestrator.red_node_attribution import DiffCause, RedNodeAttribution, read_attributions
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import VerifySite, workflow_verify_event_data
+from orchestrator.verify_outcome_store import NodeExecution, Outcome, RunIdentity, Stage, record_leg
 from orchestrator.verify_plan import derive_verify_plan
 from orchestrator.verify_selection import (
     FLOOR_SELECTOR,
@@ -41,7 +42,7 @@ from selection_recall_weekly import (
     resolve_test_file,
     weekly_metrics,
 )
-from shared.project_layout import runs_db
+from shared.project_layout import runs_db, verify_outcomes_db
 from suite_census_fixtures import git_tree, junit_xml, write_gz
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -256,6 +257,11 @@ class TestChangeRecall:
     def test_no_red_anywhere_has_no_recall(self):
         assert _metrics().change_recall is None
 
+    def test_no_task_role_red_count_has_no_recall(self):
+        metrics = _metrics(task_role_reds=None, attributions=[_attribution(1, skipped=False)])
+
+        assert metrics.change_recall is None
+
 
 class TestRegistryDrift:
     def test_drift_counts_distinct_escaped_files_outside_the_guard_registry(self):
@@ -298,6 +304,12 @@ class TestRenderMarkdown:
 
         assert 'no data' in text
         assert '| det | 1 | no data |' in text
+
+    def test_an_unknown_task_role_red_count_renders_as_no_data(self):
+        summary = _summary(render_markdown('dark_factory', _metrics(task_role_reds=None)))
+
+        assert summary['task-role reds'] == 'no data'
+        assert summary['change recall'] == 'no data'
 
 
 _E2E_TOUCHED = 'orchestrator/tests/test_touched.py'
@@ -365,6 +377,7 @@ class _Project:
         _red(root, 'A', 'tests/test_touched.py::test_touched', FlakeVerdict.fails_in_isolation, now + timedelta(minutes=2), sha, 'local')
         _red(root, 'B', 'tests/test_flaky.py::test_flaky', FlakeVerdict.passes_in_isolation, now + timedelta(minutes=3), sha, 'local')
         _red(root, 'A', 'tests/test_other.py::test_other', FlakeVerdict.unconfirmable, now + timedelta(minutes=4), sha, 'laptop')
+        self._record_task_outcomes(root, now)
         write_gz(
             root / 'data' / 'verify-logs' / 'A' / 'attempt-1.orchestrator.junit-20261201T000000_1Z.xml.gz',
             junit_xml(now.isoformat(), [
@@ -373,8 +386,34 @@ class _Project:
             ]),
         )
 
-    def run(self, out: Path) -> int:
-        return main(['--project-root', str(self.root), '--until', self.until, '--days', '7', '--out', str(out)])
+    @staticmethod
+    def _record_task_outcomes(root: Path, now: datetime) -> None:
+        """One red task-stage run failing twice, one green task-stage run, and one red merge-stage run."""
+        runs = [
+            (Stage.TASK, 'red-task', [Outcome.FAIL, Outcome.ERROR]),
+            (Stage.TASK, 'green-task', [Outcome.PASS, Outcome.PASS]),
+            (Stage.MERGE, 'red-merge', [Outcome.FAIL, Outcome.PASS]),
+        ]
+        for stage, run_key, outcomes in runs:
+            identity = RunIdentity(
+                run_key, stage, 'local', 'A', 1, 't' * 40, 'b' * 40 if stage is Stage.TASK else None, None,
+            )
+            executions = [
+                NodeExecution(
+                    f'orchestrator/tests/test_touched.py::test_{index}', outcome, 1.0,
+                    exc_type='AssertionError' if outcome is not Outcome.PASS else None,
+                )
+                for index, outcome in enumerate(outcomes)
+            ]
+            assert record_leg(
+                verify_outcomes_db(root), identity, leg='orchestrator', segment=None, executions=executions,
+                recorded_at=now,
+            )
+
+    def run(self, out: Path, *, until: str | None = None) -> int:
+        return main([
+            '--project-root', str(self.root), '--until', until or self.until, '--days', '7', '--out', str(out),
+        ])
 
 
 def _summary(text: str) -> dict[str, str]:
@@ -411,6 +450,18 @@ class TestWeeklyPass:
         assert summary['registry drift'] == '1'
         assert summary['excluded unconfirmable'] == '1'
         assert summary['skip share (runtime)'] == '60.00%'
+        assert summary['task-role reds'] == '1'
+        assert summary['change recall'] == '50.00%'
+
+    def test_an_until_with_a_non_utc_offset_keeps_rows_at_the_window_start(self, project, tmp_path):
+        until = (datetime.fromisoformat(project.since) + timedelta(days=7)).astimezone(timezone(timedelta(hours=5)))
+        out = tmp_path / 'offset.md'
+
+        assert project.run(out, until=until.isoformat()) == 0
+
+        summary = _summary(out.read_text())
+        assert summary['landings'] == '2'
+        assert summary['task-role reds'] == '1'
 
     def test_one_attribution_per_labelled_red(self, project, report):
         rows = read_attributions(runs_db(project.root), since=project.since)
@@ -432,6 +483,20 @@ class TestWeeklyPass:
         assert project.run(tmp_path / 'again.md') == 0
 
         assert read_attributions(runs_db(project.root), since=project.since) == before
+
+    def test_a_project_without_an_outcome_store_has_no_task_role_red_count(self, tmp_path):
+        root = git_tree(tmp_path / 'no-outcomes', {'README.md': 'x\n'})
+        EventStore(runs_db(root), run_id='weekly-fixture').emit(
+            EventType.merge_attempt, task_id='A', data={'outcome': 'done'},
+        )
+        out = tmp_path / 'out.md'
+
+        assert main(['--project-root', str(root), '--out', str(out)]) == 0
+
+        summary = _summary(out.read_text())
+        assert summary['task-role reds'] == 'no data'
+        assert summary['change recall'] == 'no data'
+        assert not verify_outcomes_db(root).exists()
 
     def test_a_project_without_runs_db_fails_naming_the_path(self, tmp_path, capsys):
         root = git_tree(tmp_path / 'bare', {'README.md': 'x\n'})
