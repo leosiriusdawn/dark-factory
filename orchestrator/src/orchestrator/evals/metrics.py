@@ -18,10 +18,10 @@ from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_
 from orchestrator.config import ENV_OVERRIDE_ROLES
 from orchestrator.routing import configured_model
 from orchestrator.shadow_types import ReferenceKind
-from orchestrator.workflow_types import WorkflowOutcome
 
 from .cell_sandbox import CellSandbox
 from .measurement import UnmeasuredRecord, workflow_invocation_errors
+from .outcome import EvalOutcome
 from .plan_predicates import is_scorable_plan
 
 if TYPE_CHECKING:
@@ -816,7 +816,7 @@ def is_null_work(m: EvalMetrics) -> bool:
 def reached_done(outcome: str) -> bool:
     """Did the cell's workflow reach DONE? The one predicate the persisted composite
     and the report's hard gate both read."""
-    return outcome == WorkflowOutcome.DONE.value
+    return outcome == EvalOutcome.DONE
 
 
 def compute_composite(m: EvalMetrics) -> float:

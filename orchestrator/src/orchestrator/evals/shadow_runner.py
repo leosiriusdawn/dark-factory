@@ -37,8 +37,8 @@ from orchestrator.evals.credit_exhaustion import exhausting_refusal
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
 from orchestrator.evals.metrics import EvalMetrics, ProviderRefusalRecord, reached_done
+from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
-from orchestrator.evals.runner import CAP_PATIENCE_SPENT_OUTCOME, PROVIDER_LIMIT_OUTCOME
 from orchestrator.evals.shadow_invocation import run_shadow_eval
 from orchestrator.evals.snapshots import (
     cleanup_eval_worktree,
@@ -70,8 +70,8 @@ _EXECUTION_RECORDS = ('deviations',)
 """Per-item records production appends while executing (``artifacts.py::TaskArtifacts.append_step_deviation``)."""
 
 _RUN_ENDS: Mapping[str, RunEnd] = MappingProxyType({
-    CAP_PATIENCE_SPENT_OUTCOME: RunEnd.USAGE_CAP,
-    PROVIDER_LIMIT_OUTCOME: RunEnd.PROVIDER_LIMIT,
+    EvalOutcome.CAP_PATIENCE_SPENT: RunEnd.USAGE_CAP,
+    EvalOutcome.PROVIDER_LIMIT: RunEnd.PROVIDER_LIMIT,
 })
 """The eval outcomes that say nothing of the candidate; every other outcome is a completed run."""
 
@@ -136,7 +136,7 @@ def _run_end(
     outcome: str, metrics: EvalMetrics, candidate: EvalConfig,
 ) -> tuple[RunEnd, ProviderRefusalRecord | None]:
     """How the run ended, with the refusal that ended it CREDITS_EXHAUSTED (None for any other end)."""
-    if outcome == CAP_PATIENCE_SPENT_OUTCOME:
+    if outcome == EvalOutcome.CAP_PATIENCE_SPENT:
         return RunEnd.USAGE_CAP, None
     if not reached_done(outcome):
         refusal = exhausting_refusal(candidate.model, metrics.candidate_refusals or ())

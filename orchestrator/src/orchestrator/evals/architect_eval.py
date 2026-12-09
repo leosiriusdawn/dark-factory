@@ -64,6 +64,7 @@ from .metrics import (
     resolve_cost_usd,
     resolve_terminal_kind,
 )
+from .outcome import EvalOutcome
 from .plan_predicates import is_scorable_plan
 from .replay_frame import REPLAY_FRAME_ID, ReplayFramedBriefingAssembler
 from .results import CellName, ResultStore
@@ -200,7 +201,7 @@ class ArchitectAttempt:
 
     address: CellName
     worktree: Path
-    outcome: str
+    outcome: EvalOutcome
     plan: dict
     declines: Mapping[str, dict | None]
     endpoint_kind: EndpointKind
@@ -226,7 +227,7 @@ class _Progress:
 class _Exit:
     """How the architect call ended, and what it had reached by then."""
 
-    outcome: str
+    outcome: EvalOutcome
     plan: dict
     usage: ArchitectUsage = dataclasses.field(default_factory=ArchitectUsage)
     unmeasured: Unmeasured | None = None
@@ -462,8 +463,8 @@ def _read_the_answer(
         plan = artifacts.read_plan() or {}
     except Exception as e:
         logger.error(f'Architect eval {label} failed: {e}')
-        return _Exit('blocked', {}, usage, refusal or _harness_marker(e, spent_usd))
-    return _Exit('done' if result.success else 'blocked', plan, usage, refusal)
+        return _Exit(EvalOutcome.BLOCKED, {}, usage, refusal or _harness_marker(e, spent_usd))
+    return _Exit(EvalOutcome.DONE if result.success else EvalOutcome.BLOCKED, plan, usage, refusal)
 
 
 def _refusal(
@@ -489,7 +490,7 @@ def _timed_out(label: str, timeout_minutes: float, spent_usd: float) -> _Exit:
         MeasurementStage.ARCHITECT, UnmeasuredCause.TIMEOUT,
         f'no answer within {timeout_minutes}m', cost_usd=spent_usd,
     )
-    return _Exit('timeout', {}, unmeasured=marker)
+    return _Exit(EvalOutcome.TIMEOUT, {}, unmeasured=marker)
 
 
 def _cap_exhausted(
@@ -507,7 +508,7 @@ def _cap_exhausted(
         MeasurementStage.ARCHITECT, UnmeasuredCause.CAP_EXHAUSTED,
         clip_reason(str(exc)), cost_usd=spent_usd,
     )
-    return _Exit('blocked', _reread_plan(label, artifacts), unmeasured=marker)
+    return _Exit(EvalOutcome.BLOCKED, _reread_plan(label, artifacts), unmeasured=marker)
 
 
 def _reread_plan(label: str, artifacts: TaskArtifacts | None) -> dict:
@@ -526,7 +527,7 @@ def _reread_plan(label: str, artifacts: TaskArtifacts | None) -> dict:
 
 def _harness_error(label: str, exc: Exception, spent_usd: float) -> _Exit:
     logger.error(f'Architect eval {label} failed: {exc}')
-    return _Exit('blocked', {}, unmeasured=_harness_marker(exc, spent_usd))
+    return _Exit(EvalOutcome.BLOCKED, {}, unmeasured=_harness_marker(exc, spent_usd))
 
 
 def _harness_marker(exc: Exception, spent_usd: float) -> Unmeasured:

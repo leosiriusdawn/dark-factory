@@ -100,6 +100,7 @@ from .metrics import (
     sum_role_usage,
     workflow_taint_stamps,
 )
+from .outcome import EvalOutcome
 from .profile import apply_eval_profile
 from .replay_frame import REPLAY_FRAME_ID, ReplayFramedBriefingAssembler
 from .results import CellName, EvalResult, ResultStore
@@ -446,12 +447,6 @@ WORKFLOW_CELL_TIMEOUT_MINUTES = 180
 ARCHITECT_CELL_TIMEOUT_MINUTES = 60
 """A plan-only architect cell runs no verify."""
 
-CAP_PATIENCE_SPENT_OUTCOME = 'cap_patience_spent'
-"""The cell waited out the cap-wait sanity bound on the account pool, so it says nothing of the candidate."""
-
-PROVIDER_LIMIT_OUTCOME = 'provider_limit'
-"""The candidate's provider refused on its own quota or billing, so the cell says nothing of the candidate."""
-
 PROVIDER_LIMIT_STATUSES = frozenset({402, 429})
 """The HTTP statuses a provider refuses with on a quota (429) or billing (402) limit."""
 
@@ -765,7 +760,7 @@ def _cell_workflow(
     return workflow
 
 
-async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: str) -> str:
+async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: str) -> EvalOutcome:
     """The workflow's terminal outcome, where a ceiling that fired or a raise becomes the cell's outcome.
 
     A workflow can absorb the deadline's cancellation and return CANCELLED, or
@@ -782,25 +777,25 @@ async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: s
         if deadline.expired():
             return _timed_out(cell, timeout_minutes)
         logger.error(f'Eval {cell} failed: {e}')
-        return WorkflowOutcome.BLOCKED.value
+        return EvalOutcome.BLOCKED
     if deadline.expired():
         return _timed_out(cell, timeout_minutes)
     return _report_outcome(report)
 
 
-def _report_outcome(report: TerminalReport) -> str:
+def _report_outcome(report: TerminalReport) -> EvalOutcome:
     """The cell outcome *report* states, read from its structured fields only."""
     if report.cap_patience_spent:
-        return CAP_PATIENCE_SPENT_OUTCOME
+        return EvalOutcome.CAP_PATIENCE_SPENT
     outcome = report.outcome
     if outcome is not WorkflowOutcome.DONE and report.api_error_status in PROVIDER_LIMIT_STATUSES:
-        return PROVIDER_LIMIT_OUTCOME
-    return outcome.value if isinstance(outcome, WorkflowOutcome) else str(outcome)
+        return EvalOutcome.PROVIDER_LIMIT
+    return EvalOutcome.of_workflow(outcome)
 
 
-def _timed_out(cell: str, timeout_minutes: float) -> str:
+def _timed_out(cell: str, timeout_minutes: float) -> EvalOutcome:
     logger.error(f'Eval {cell} timed out after {timeout_minutes}m')
-    return 'timeout'
+    return EvalOutcome.TIMEOUT
 
 
 async def _cell_metrics(
