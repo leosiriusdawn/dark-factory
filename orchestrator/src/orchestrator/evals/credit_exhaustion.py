@@ -30,12 +30,19 @@ def exhaustion_classifier(plan: CreditPlan) -> ExhaustionClassifier | None:
     return EXHAUSTION_CLASSIFIERS.get(plan)
 
 
-def plan_exhausted(model: str, refusals: Sequence[ProviderRefusalRecord]) -> bool:
-    """Whether *model*'s credit plan says the refusal of the run's last candidate invocation
-    means the plan is exhausted. A run whose last candidate invocation was not refused is not."""
+def exhausting_refusal(
+    model: str, refusals: Sequence[ProviderRefusalRecord],
+) -> ProviderRefusalRecord | None:
+    """The refusal of the run's last candidate invocation when *model*'s credit plan reads it as
+    exhaustion; None when the plan has no classifier, the last invocation was not refused, or the
+    classifier says the refusal is something else."""
     tariff = CREDIT_TARIFFS.get(model)
     classifier = exhaustion_classifier(tariff.plan) if tariff is not None else None
     terminal = terminal_refusal(refusals)
-    if classifier is None or terminal is None:
-        return False
-    return classifier(terminal)
+    if classifier is None or terminal is None or not classifier(terminal):
+        return None
+    return terminal
+
+
+def plan_exhausted(model: str, refusals: Sequence[ProviderRefusalRecord]) -> bool:
+    return exhausting_refusal(model, refusals) is not None

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from orchestrator.evals.credit_exhaustion import exhaustion_classifier, plan_exhausted
+from orchestrator.evals.credit_exhaustion import (
+    exhausting_refusal,
+    exhaustion_classifier,
+    plan_exhausted,
+)
 from orchestrator.evals.credits import CreditPlan
 from orchestrator.evals.metrics import ProviderRefusalRecord
 
@@ -41,6 +45,15 @@ def test_a_refusal_the_run_recovered_from_is_no_exhaustion() -> None:
 
 def test_the_refusal_of_the_last_candidate_invocation_is_judged() -> None:
     assert plan_exhausted('mimo-v2.6-pro', [_refusal(503, later=3), _refusal(403, later=0)]) is True
+
+
+def test_the_exhausting_refusal_is_the_one_judged() -> None:
+    terminal = _refusal(403, later=0)
+    assert exhausting_refusal('mimo-v2.6-pro', [_refusal(503, later=3), terminal]) == terminal
+
+
+def test_no_exhausting_refusal_without_a_classifier() -> None:
+    assert exhausting_refusal('glm-5.3', [_refusal(429)]) is None
 
 
 @pytest.mark.parametrize('model', ['glm-5.3', 'glm-5.3-flash'])

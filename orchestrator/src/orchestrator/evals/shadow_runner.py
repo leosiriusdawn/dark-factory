@@ -33,10 +33,10 @@ from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import OrchestratorConfig
 from orchestrator.evals.configs import EvalConfig
-from orchestrator.evals.credit_exhaustion import plan_exhausted
+from orchestrator.evals.credit_exhaustion import exhausting_refusal
 from orchestrator.evals.credits import credits_for_usage
 from orchestrator.evals.live_fixture import build_live_fixture, live_verify_commands
-from orchestrator.evals.metrics import EvalMetrics, reached_done, terminal_refusal
+from orchestrator.evals.metrics import EvalMetrics, ProviderRefusalRecord, reached_done
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import CAP_PATIENCE_SPENT_OUTCOME, PROVIDER_LIMIT_OUTCOME
 from orchestrator.evals.shadow_invocation import run_shadow_eval
@@ -132,12 +132,17 @@ def _served_model(metrics: EvalMetrics) -> str | None:
     return next((record['served_model_id'] for record in records if record['served_model_id']), None)
 
 
-def _run_end(outcome: str, metrics: EvalMetrics, candidate: EvalConfig) -> RunEnd:
+def _run_end(
+    outcome: str, metrics: EvalMetrics, candidate: EvalConfig,
+) -> tuple[RunEnd, ProviderRefusalRecord | None]:
+    """How the run ended, with the refusal that ended it CREDITS_EXHAUSTED (None for any other end)."""
     if outcome == CAP_PATIENCE_SPENT_OUTCOME:
-        return RunEnd.USAGE_CAP
-    if not reached_done(outcome) and plan_exhausted(candidate.model, metrics.candidate_refusals or ()):
-        return RunEnd.CREDITS_EXHAUSTED
-    return _RUN_ENDS.get(outcome, RunEnd.COMPLETED)
+        return RunEnd.USAGE_CAP, None
+    if not reached_done(outcome):
+        refusal = exhausting_refusal(candidate.model, metrics.candidate_refusals or ())
+        if refusal is not None:
+            return RunEnd.CREDITS_EXHAUSTED, refusal
+    return _RUN_ENDS.get(outcome, RunEnd.COMPLETED), None
 
 
 def _cost_credits(request: CellRequest, metrics: EvalMetrics, started_at: datetime, ended_at: datetime) -> float:
@@ -164,9 +169,7 @@ def _cost_credits(request: CellRequest, metrics: EvalMetrics, started_at: dateti
     return charge.credits
 
 
-def _log_exhaustion(request: CellRequest, metrics: EvalMetrics, result_path: Path) -> None:
-    refusal = terminal_refusal(metrics.candidate_refusals or ())
-    assert refusal is not None, 'credits_exhausted is only read from a terminal refusal'
+def _log_exhaustion(request: CellRequest, refusal: ProviderRefusalRecord, result_path: Path) -> None:
     logger.warning(
         f'Shadow cell {request.cell.cell_id}: {request.candidate.model} plan read as credits_exhausted '
         f'from its {refusal["role"]} refusal, HTTP {refusal["status"]}: {refusal["message"]} (result {result_path})'
@@ -177,10 +180,10 @@ def _run_outcome(
     request: CellRequest, result: EvalResult, results: ResultStore, started_at: datetime, ended_at: datetime,
 ) -> CellRunOutcome:
     metrics = EvalMetrics.from_dict(result.metrics)
-    end = _run_end(result.outcome, metrics, request.candidate)
+    end, exhausting = _run_end(result.outcome, metrics, request.candidate)
     result_path = results.path_for(result)
-    if end is RunEnd.CREDITS_EXHAUSTED:
-        _log_exhaustion(request, metrics, result_path)
+    if exhausting is not None:
+        _log_exhaustion(request, exhausting, result_path)
     return CellRunOutcome(
         end=end,
         metrics=metrics,
