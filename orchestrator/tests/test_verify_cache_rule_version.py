@@ -167,10 +167,17 @@ _TREE_FILES: dict[str, bytes] = {
     'app/fixtures.py': b'fixture_value = globals()\n',
     'app/loaded.py': b'import app.core\nREADY = app.core.OTHER\nprint(vars())\n',
     'app/broken.py': _UNPARSABLE,
+    'app/plugins/__init__.py': b'',
+    'app/plugins/hook.py': b'HOOK = 1\n',
+    'app/wiring.py': b'import app.plugins.hook\n\ndef wire():\n    return inspect_members(app)\n',
 }
 
 _START = StartSet(
-    executed={'tests/test_flow.py': frozenset({'test_flow'}), 'app/service.py': frozenset({'run'})},
+    executed={
+        'tests/test_flow.py': frozenset({'test_flow'}),
+        'app/service.py': frozenset({'run'}),
+        'app/wiring.py': frozenset({'wire'}),
+    },
     whole=frozenset({'tests/test_flow.py', 'tests/conftest.py'}),
     loads_started=frozenset({'app/loaded.py'}),
     ran_at_load={'app/models.py': frozenset({'Record.__post_init__'})},

@@ -35,6 +35,8 @@ from orchestrator.verify_cache.source_model import (
 
 _NOW = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 
+_BARE_DOTTED_DEFECT = 'review:13307:unaliased-bare-use'
+
 _PYPROJECT = dedent_source(
     '''
     [project]
@@ -221,6 +223,7 @@ _RESOLUTION_FILES: dict[str, bytes] = {
         from json import dumps
         '''
     ),
+    'pkg/src/app/dotted.py': b'import svc.config\n',
     'shared_mod.py': b'R = 1\n',
     'helpers/shared_mod.py': b'R = 2\n',
     'helpers/helper_mod.py': b'H = 2\n',
@@ -291,6 +294,19 @@ class TestResolution:
         self, graph: DefinitionGraph, name: str, rest: tuple[str, ...], target: Target
     ) -> None:
         assert self._resolve(graph, 'pkg/src/app/main.py', name, rest) == target
+
+    @pytest.mark.defect(_BARE_DOTTED_DEFECT)
+    @pytest.mark.parametrize(
+        ('rest', 'target'),
+        [
+            ((), Target('pkg/src/svc/__init__.py', None)),
+            (('config', 'Cfg'), Target('pkg/src/svc/config.py', 'Cfg')),
+        ],
+    )
+    def test_an_unaliased_dotted_import_binds_its_first_package(
+        self, graph: DefinitionGraph, rest: tuple[str, ...], target: Target
+    ) -> None:
+        assert self._resolve(graph, 'pkg/src/app/dotted.py', 'svc', rest) == target
 
     @pytest.mark.parametrize('name', ['os', 'dumps'])
     def test_a_module_outside_the_tree_resolves_to_none(self, graph: DefinitionGraph, name: str) -> None:
@@ -427,6 +443,7 @@ _WHOLE_FILES: dict[str, bytes] = {
     'uses_half_lazy.py': b'from half_lazy import X\n\ndef f():\n    return X\n',
     'registers.py': b'import pkg.mod as m\n\ndef f():\n    register(m)\n',
     'imports_unused.py': b'import pkg.other\n',
+    'inspects.py': b'import pkg.mod\n\ndef f():\n    return inspect_members(pkg)\n',
     'selfref.py': b'import selfref as me\n\ndef f():\n    return me\n',
     'broken.py': b'def f(:\n',
     'uses_broken.py': b'from broken import X\n\ndef f():\n    return X\n',
@@ -488,9 +505,34 @@ class TestClosureWholeFiles:
         result = _whole_closure(tmp_path, StartSet(executed={'registers.py': frozenset({'f'})}))
         assert 'pkg/mod.py' in _whole_paths(result)
 
+    def test_an_aliased_dotted_import_used_as_an_object_keys_only_the_aliased_module(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'registers.py': frozenset({'f'})}))
+        assert 'pkg/mod.py' in _whole_paths(result)
+        assert 'pkg/__init__.py' not in _whole_paths(result)
+
+    @pytest.mark.defect(_BARE_DOTTED_DEFECT)
+    def test_an_unaliased_dotted_import_used_bare_keys_the_package_and_the_module_whole(
+        self, tmp_path: Path
+    ) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'inspects.py': frozenset({'f'})}))
+        assert {'pkg/__init__.py', 'pkg/mod.py'} <= _whole_paths(result)
+
+    @pytest.mark.defect(_BARE_DOTTED_DEFECT)
+    def test_an_edit_to_the_package_a_bare_dotted_import_binds_moves_the_key(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        start = StartSet(executed={'inspects.py': frozenset({'f'})})
+        edited_init = b'def register(x, y):\n    return x, y\n\nADDED = 1\n'
+        tree = MemoryTree(_WHOLE_FILES)
+        before = closure(_build(tree, store), start)
+        after = closure(_build(tree.edited({'pkg/__init__.py': edited_init}), store), start)
+        assert before.items != after.items
+        assert ClosureItem(ItemKind.WHOLE_FILE, 'pkg/__init__.py', '', git_blob_id(edited_init)) in after.items
+
+    @pytest.mark.defect(_BARE_DOTTED_DEFECT)
     def test_an_unused_import_of_a_whole_file_keys_the_module_whole(self, tmp_path: Path) -> None:
         result = _whole_closure(tmp_path, StartSet(whole=frozenset({'imports_unused.py'})))
         assert 'pkg/other.py' in _whole_paths(result)
+        assert 'pkg/__init__.py' in _whole_paths(result)
 
     def test_a_reference_to_the_file_itself_keys_nothing_extra(self, tmp_path: Path) -> None:
         result = _whole_closure(tmp_path, StartSet(executed={'selfref.py': frozenset({'f'})}))
