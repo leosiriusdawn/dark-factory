@@ -321,6 +321,12 @@ class TestAssembleMetrics:
         assert metrics.replay_frame == REPLAY_FRAME_ID
         assert metrics.tests_pass is None
 
+    @pytest.mark.parametrize('backend', ['landlock', 'none', 'refused', None])
+    def test_the_cell_records_what_its_architect_ran_under(self, backend):
+        metrics = assemble_metrics(_attempt(sandbox_backend=backend), PlanScoring.FLOORED, None)
+
+        assert metrics.sandbox_backend == backend
+
     def test_plan_steps_tolerates_a_null_steps_list(self):
         metrics = assemble_metrics(
             _attempt(plan={'steps': None}), PlanScoring.FLOORED, None,

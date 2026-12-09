@@ -20,7 +20,7 @@ from orchestrator.agents.roles import ARCHITECT, ROLES, AgentRole
 from orchestrator.agents.sandbox_dispatch import Backend, resolve_active_backend
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
-from orchestrator.evals.architect_eval import architect_eval_mcp_scope
+from orchestrator.evals.architect_eval import architect_eval_isolation
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.runner import eval_mcp_lifecycle
@@ -153,22 +153,20 @@ def architect_eval_leg(
 ) -> LegInvocation:
     """The leg ``evals/architect_eval.py::architect_invocation`` dispatches for a live architect.
 
-    Built from the same two producers that invocation spreads, the cell's
-    ``invocation_scope`` and ``architect_eval_mcp_scope``, as ``workflow_leg``
-    is built from ``TaskWorkflow._invoke``'s. The write set it adds is not
-    isolation-bearing here, and deriving it needs a real linked worktree.
+    Read from ``architect_eval_isolation``, the kwargs that invocation spreads
+    unchanged. The write set it adds is not isolation-bearing here, and
+    deriving it needs a real linked worktree.
     """
-    scope = invocation_scope(config, ARCHITECT)
-    mcp_scope = architect_eval_mcp_scope(cwd, markup_outbox=scope.sandboxed)
-    modules = scope.sandbox_modules
+    isolation = architect_eval_isolation(config, cwd)
+    modules = isolation['sandbox_modules']
     sandbox_modules = None if modules is None else tuple(modules)
     return LegInvocation(
         dispatch=LegDispatch.ARCHITECT_EVAL,
         role=ARCHITECT.name,
         task_id=str(task['id']),
         cwd=cwd,
-        strict_mcp_config=mcp_scope['strict_mcp_config'] is True,
-        mcp_servers=_server_names(mcp_scope['mcp_config']),
+        strict_mcp_config=isolation['strict_mcp_config'] is True,
+        mcp_servers=_server_names(isolation['mcp_config']),
         sandboxed_role=ARCHITECT.sandboxed,
         sandbox_modules=sandbox_modules,
         sandbox_backend=None if sandbox_modules is None else resolve_backend(),

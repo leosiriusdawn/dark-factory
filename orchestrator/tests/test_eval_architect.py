@@ -42,6 +42,7 @@ from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals.architect_eval import (
     ArchitectAttempt,
     ArchitectEvalDeps,
+    architect_eval_isolation,
     architect_invocation,
     invoke_architect,
     open_eval_artifacts,
@@ -58,7 +59,6 @@ from orchestrator.evals.measurement import (
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.evals.results import ResultStore
 from orchestrator.mcp import markup_outbox, plan_tools
-from orchestrator.workflow import _meta_root_for_worktree
 
 # ---------------------------------------------------------------------------
 # EvalMetrics.plan_quality / role_under_test fields (step-1/2)
@@ -1530,13 +1530,15 @@ class TestArchitectInvocationSandbox:
         task = _sandbox_task(checkout)
         candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
 
-        kwargs = architect_invocation(
+        dispatch = architect_invocation(
             task, candidate, 'P', worktree, _sandboxed_orch(checkout),
         )
 
         write_set = compute_write_set(
-            worktree, task_id=task['id'], task_root=_meta_root_for_worktree(worktree),
+            worktree, task_id=task['id'], task_root=open_eval_artifacts(worktree).task_root,
         )
+        kwargs = dispatch.kwargs
+        assert dispatch.write_set == write_set
         assert kwargs['sandbox_modules'] == []
         assert kwargs['sandbox_extras'] == [str(p) for p in write_set.writable_paths()]
         assert sandbox_tool_env(write_set).items() <= kwargs['env_overrides'].items()
@@ -1552,7 +1554,7 @@ class TestArchitectInvocationSandbox:
 
         kwargs = architect_invocation(
             _sandbox_task(checkout), candidate, 'P', worktree, _sandboxed_orch(checkout),
-        )
+        ).kwargs
 
         assert kwargs['env_overrides']['npm_config_cache'] == '/candidate/npm'
         assert kwargs['env_overrides']['EXTRA'] == '1'
@@ -1560,10 +1562,12 @@ class TestArchitectInvocationSandbox:
     def test_a_sandbox_disabled_cell_is_unconfined_and_files_directly(self, tmp_path: Path):
         candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
 
-        kwargs = architect_invocation(
+        dispatch = architect_invocation(
             _sandbox_task(tmp_path), candidate, 'P', Path('/fake/wt'), _unsandboxed_orch(tmp_path),
         )
 
+        kwargs = dispatch.kwargs
+        assert dispatch.write_set is None
         assert kwargs.get('sandbox_modules') is None
         assert kwargs.get('sandbox_extras') is None
         assert kwargs['env_overrides'] is None
@@ -1582,7 +1586,7 @@ class TestArchitectInvocationSandbox:
         kwargs = architect_invocation(
             _sandbox_task(checkout), EvalConfig('probe', 'claude', 'sonnet', 'high'),
             'P', worktree, orch,
-        )
+        ).kwargs
 
         env = kwargs['env_overrides']
         assert env['CARGO_HOME'] == '/tmp/fixture-cargo'
@@ -1598,7 +1602,7 @@ class TestArchitectInvocationSandbox:
         )
         orch = _sandboxed_orch(checkout, role_env_overrides={'architect': {'SHARED': 'project'}})
 
-        kwargs = architect_invocation(_sandbox_task(checkout), candidate, 'P', worktree, orch)
+        kwargs = architect_invocation(_sandbox_task(checkout), candidate, 'P', worktree, orch).kwargs
 
         assert kwargs['env_overrides']['EXTRA'] == '1'
         assert kwargs['env_overrides']['SHARED'] == 'project'
@@ -1611,9 +1615,35 @@ class TestArchitectInvocationSandbox:
         kwargs = architect_invocation(
             _sandbox_task(tmp_path), EvalConfig('probe', 'claude', 'sonnet', 'high'),
             'P', Path('/fake/wt'), orch,
-        )
+        ).kwargs
 
         assert kwargs['env_overrides'] == {'CARGO_HOME': '/tmp/fixture-cargo'}
+
+    # The shadow isolation probe builds its architect leg from
+    # architect_eval_isolation (shadow_isolation.py::architect_eval_leg), so the
+    # dispatch must carry those values unchanged or the probe gates on a leg
+    # the cell never runs.
+    @pytest.mark.medium
+    def test_a_sandboxed_dispatch_carries_the_isolation_the_probe_reads(self, tmp_path: Path):
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        orch = _sandboxed_orch(checkout)
+
+        kwargs = architect_invocation(
+            _sandbox_task(checkout), EvalConfig('probe', 'claude', 'sonnet', 'high'),
+            'P', worktree, orch,
+        ).kwargs
+
+        assert architect_eval_isolation(orch, worktree).items() <= kwargs.items()
+
+    def test_an_unconfined_dispatch_carries_the_isolation_the_probe_reads(self, tmp_path: Path):
+        orch = _unsandboxed_orch(tmp_path)
+
+        kwargs = architect_invocation(
+            _sandbox_task(tmp_path), EvalConfig('probe', 'claude', 'sonnet', 'high'),
+            'P', Path('/fake/wt'), orch,
+        ).kwargs
+
+        assert architect_eval_isolation(orch, Path('/fake/wt')).items() <= kwargs.items()
 
 
 def _sandbox_cell_deps(tmp_path: Path, worktree: Path, invoke: AsyncMock) -> ArchitectEvalDeps:
@@ -1658,6 +1688,75 @@ class TestArchitectCellRunsUnderItsSandbox:
         assert attempt.unmeasured.stage is MeasurementStage.ARCHITECT
         assert attempt.unmeasured.cause is UnmeasuredCause.HARNESS_ERROR
         assert 'SandboxUnavailable' in attempt.unmeasured.reason
+        assert attempt.sandbox_backend == 'refused'
+
+    @pytest.mark.medium
+    async def test_a_confined_cell_records_the_backend_it_ran_under(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setattr('shared.sandbox.landlock.is_landlock_available', lambda: True)
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+
+        attempt = await _run_sandbox_cell(
+            tmp_path, _sandbox_task(checkout), worktree,
+            _sandboxed_orch(checkout, backend='landlock'),
+            AsyncMock(return_value=AgentResult(success=True, output='')),
+        )
+
+        assert attempt.sandbox_backend == 'landlock'
+
+    async def test_an_unconfined_cell_records_that_it_ran_unconfined(self, tmp_path: Path):
+        attempt = await _run_sandbox_cell(
+            tmp_path, _sandbox_task(tmp_path), tmp_path / 'wt', _unsandboxed_orch(tmp_path),
+            AsyncMock(return_value=AgentResult(success=True, output='')),
+        )
+
+        assert attempt.sandbox_backend == 'none'
+
+    @pytest.mark.medium
+    async def test_a_carve_out_that_cannot_be_created_is_logged_with_the_cell(
+        self, tmp_path: Path, monkeypatch, caplog,
+    ):
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        home = tmp_path / 'home-is-a-file'
+        home.write_text('')
+        monkeypatch.setenv('HOME', str(home))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.evals.architect_eval'):
+            await _run_sandbox_cell(
+                tmp_path, _sandbox_task(checkout), worktree,
+                _sandboxed_orch(checkout, backend='none'),
+                AsyncMock(return_value=AgentResult(success=True, output='')),
+            )
+
+        fleet = str((home / '.claude' / 'fleet').resolve())
+        (warning,) = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and fleet in r.getMessage()
+        ]
+        assert 'df_task_3262 × probe' in warning
+
+    @pytest.mark.medium
+    async def test_a_sandboxed_cell_derives_its_write_set_once(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        derivations: list[Path] = []
+
+        def counting(cwd: Path, **kwargs):
+            derivations.append(cwd)
+            return compute_write_set(cwd, **kwargs)
+
+        monkeypatch.setattr('orchestrator.evals.architect_eval.compute_write_set', counting)
+        await _run_sandbox_cell(
+            tmp_path, _sandbox_task(checkout), worktree,
+            _sandboxed_orch(checkout, backend='none'),
+            AsyncMock(return_value=AgentResult(success=True, output='')),
+        )
+
+        assert derivations == [worktree]
 
     @pytest.mark.medium
     async def test_a_sandboxed_cell_delivers_the_plan_tools_outbox(
