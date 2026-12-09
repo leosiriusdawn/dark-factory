@@ -253,3 +253,140 @@ class TestFunctionsAnEarlierTestStarted:
         assert ('pkg/gens.py', 'parked') not in _names(two.functions)
         assert ('pkg/gens.py', 'parked') in _names(one.functions)
         assert ('pkg/gens.py', 'parked') not in _names(one.thread_functions)
+
+
+_FX = '''\
+def session_setup():
+    return 1
+
+
+def session_teardown():
+    return 2
+
+
+def module_setup():
+    return 3
+
+
+def module_teardown():
+    return 4
+
+
+def function_setup():
+    return 5
+
+
+def function_teardown():
+    return 6
+
+
+def both():
+    return 7
+
+
+def last_body():
+    return 8
+'''
+
+_FIXTURES = '''\
+import pytest
+
+from pkg import fx
+
+
+@pytest.fixture(scope='session')
+def shared_session():
+    fx.session_setup()
+    fx.both()
+    yield
+    fx.session_teardown()
+
+
+@pytest.fixture(scope='module')
+def per_module(shared_session):
+    fx.module_setup()
+    yield
+    fx.module_teardown()
+
+
+@pytest.fixture
+def per_test():
+    fx.function_setup()
+    yield
+    fx.function_teardown()
+
+
+@pytest.fixture(scope='session')
+def lazy_session():
+    fx.both()
+'''
+
+_FIXTURE_TESTS = '''\
+from pkg import fx
+
+
+def test_one(per_module, per_test):
+    fx.both()
+
+
+def test_two(request):
+    fx.both()
+    request.getfixturevalue('lazy_session')
+
+
+def test_three(shared_session):
+    fx.last_body()
+'''
+
+
+def _fixture_names(record: ItemFunctions, argname: str, phase: str) -> set[tuple[str, str]]:
+    found = [functions for work, functions in record.fixtures.items() if (work.argname, work.phase) == (argname, phase)]
+    assert len(found) == 1, (argname, phase, list(record.fixtures))
+    return _names(found[0])
+
+
+class TestAWiderFixturesWorkIsTheFixtures:
+    """Row 39, for executed functions: a wider fixture's setup and teardown are recorded under the
+    fixture, in the record of the test they ran during, not in that test's own set."""
+
+    @pytest.fixture
+    def records(self, inner: pytest.Pytester) -> dict[str, ItemFunctions]:
+        inner.makeconftest(_FIXTURES)
+        collector = _observe(inner, 3, **{'pkg/fx': _FX, 'test_inner': _FIXTURE_TESTS})
+        return {nodeid.removeprefix('test_inner.py::'): record for nodeid, record in collector.records.items()}
+
+    def test_a_session_fixtures_setup_is_its_own_not_the_tests(self, records: dict[str, ItemFunctions]) -> None:
+        one = records['test_one']
+        setup = _fixture_names(one, 'shared_session', df_test_observer.Phase.SETUP)
+        assert {('pkg/fx.py', 'session_setup'), ('pkg/fx.py', 'both'), ('conftest.py', 'shared_session')} <= setup
+        assert not {('pkg/fx.py', name) for name in ('session_setup', 'session_teardown', 'module_setup')} & _names(one.functions)
+        assert df_test_observer.FixtureWork('', 'shared_session', 'session', df_test_observer.Phase.SETUP) in one.fixtures
+
+    def test_a_function_fixture_is_the_tests_own(self, records: dict[str, ItemFunctions]) -> None:
+        one = _names(records['test_one'].functions)
+        assert {('pkg/fx.py', 'both'), ('pkg/fx.py', 'function_setup'), ('pkg/fx.py', 'function_teardown')} <= one
+
+    def test_a_dependent_module_fixtures_setup_is_kept_apart(self, records: dict[str, ItemFunctions]) -> None:
+        assert ('pkg/fx.py', 'module_setup') in _fixture_names(records['test_one'], 'per_module', df_test_observer.Phase.SETUP)
+
+    def test_a_helper_run_by_the_test_and_then_a_fixture_is_in_both(self, records: dict[str, ItemFunctions]) -> None:
+        two = records['test_two']
+        assert ('pkg/fx.py', 'both') in _fixture_names(two, 'lazy_session', df_test_observer.Phase.SETUP)
+        assert ('pkg/fx.py', 'both') in _names(two.functions)
+
+    def test_teardowns_are_the_fixtures_and_kept_apart(self, records: dict[str, ItemFunctions]) -> None:
+        three = records['test_three']
+        module = _fixture_names(three, 'per_module', df_test_observer.Phase.TEARDOWN)
+        session = _fixture_names(three, 'shared_session', df_test_observer.Phase.TEARDOWN)
+        assert ('pkg/fx.py', 'module_teardown') in module
+        assert ('pkg/fx.py', 'session_teardown') not in module
+        assert ('pkg/fx.py', 'session_teardown') in session
+        assert ('pkg/fx.py', 'module_teardown') not in session
+        own = _names(three.functions)
+        assert ('pkg/fx.py', 'last_body') in own
+        assert not {('pkg/fx.py', 'module_teardown'), ('pkg/fx.py', 'session_teardown')} & own
+
+    def test_a_test_that_neither_set_up_nor_tore_down_a_fixture_has_no_entry_for_it(
+        self, records: dict[str, ItemFunctions],
+    ) -> None:
+        assert not {'shared_session', 'per_module'} & {work.argname for work in records['test_two'].fixtures}
