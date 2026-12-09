@@ -1,19 +1,31 @@
 """``offline_lane_runs.py``: where a lane command runs, and how the lane provisions its worktree.
 
 ``command_cwd`` keeps a lane command inside the offline-deep worktree;
-``provision_worktree`` provisions that worktree, fail-open.
+``provision_worktree`` provisions that worktree, fail-open; every sub-run
+records its window pressure from the meter it is given.
 """
 
 from __future__ import annotations
 
 import logging
+import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 
 from orchestrator.config import LaneCommand
-from orchestrator.offline_lane_runs import command_cwd, provision_worktree
+from orchestrator.offline_lane_records import Leg, Phase, RunRecord, RunRecordStore, WindowPressure
+from orchestrator.offline_lane_runs import (
+    OutputFormat,
+    command_cwd,
+    command_runner,
+    confirm_runner,
+    launch,
+    provision_worktree,
+)
+from orchestrator.offline_lane_starvation import PressureMeter, PressureTotals
 
 pytestmark = pytest.mark.medium
 
@@ -131,3 +143,121 @@ async def test_provision_worktree_that_cannot_start_returns_false_rather_than_ra
     assert await provision_worktree(tmp_path / 'missing', 'true', _UNREACHED_BOUND_SECS) is False
 
     assert _provision_records(caplog, logging.ERROR)
+
+
+_HEAD = 'abcdef0123456789'
+_STARVED_WINDOW = WindowPressure(60.0, 25.0)
+
+
+class _ScriptedMeter:
+    """Answers a window of 60% CPU and 25% IO some stall over 100 s, one reading per call."""
+
+    def __init__(self) -> None:
+        self._readings: Iterator[PressureTotals] = iter(
+            [PressureTotals(0, 0, 0), PressureTotals(100, 60_000_000, 25_000_000)]
+        )
+
+    def __call__(self) -> PressureTotals | None:
+        return next(self._readings)
+
+
+def _broken_meter() -> PressureTotals | None:
+    raise RuntimeError('psi went away')
+
+
+def _store_with_pass(tmp_path: Path, command: str = 'q') -> tuple[RunRecordStore, Path]:
+    store = RunRecordStore(tmp_path / 'project')
+    store.allocate_pass(command, Leg.GENERIC, _HEAD)
+    worktree = tmp_path / 'wt'
+    worktree.mkdir()
+    return store, worktree
+
+
+def _stored(store: RunRecordStore, command: str, phase: Phase) -> RunRecord:
+    lane_pass = store.current_pass(command)
+    assert lane_pass is not None
+    loaded = store.load_pass(command, lane_pass.pass_id)
+    assert loaded is not None
+    stored = loaded.detect if phase is Phase.DETECT else loaded.confirm
+    assert stored is not None
+    assert store.last_record(command, phase) == stored
+    return stored
+
+
+async def _launch_exit_0(store: RunRecordStore, worktree: Path, meter: PressureMeter) -> RunRecord:
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+    launched = await launch(
+        ['sh', '-c', 'exit 0'],
+        cwd=worktree,
+        env={'PATH': os.environ['PATH']},
+        store=store,
+        lane_pass=lane_pass,
+        phase=Phase.DETECT,
+        output_format=OutputFormat.OPAQUE,
+        timeout_secs=_UNREACHED_BOUND_SECS,
+        meter=meter,
+    )
+    return launched.record
+
+
+@pytest.mark.asyncio
+async def test_a_launched_sub_run_records_the_window_pressure_its_meter_read(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_exit_0(store, worktree, _ScriptedMeter())
+
+    assert record.pressure == _STARVED_WINDOW
+    assert _stored(store, 'q', Phase.DETECT).pressure == _STARVED_WINDOW
+
+
+@pytest.mark.asyncio
+async def test_a_meter_with_no_reading_still_records_the_run_without_one(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_exit_0(store, worktree, lambda: None)
+
+    assert record.returncode == 0
+    assert record.pressure is None
+    assert _stored(store, 'q', Phase.DETECT).pressure is None
+
+
+@pytest.mark.asyncio
+async def test_a_meter_that_raises_is_logged_and_never_fails_the_sub_run(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.WARNING, logger=_PROVISION_LOGGER)
+    store, worktree = _store_with_pass(tmp_path)
+
+    record = await _launch_exit_0(store, worktree, _broken_meter)
+
+    assert record.returncode == 0
+    assert record.pressure is None
+    assert _stored(store, 'q', Phase.DETECT).pressure is None
+    warnings = _provision_records(caplog, logging.WARNING)
+    assert warnings
+    assert all('psi went away' in warning.getMessage() for warning in warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_confirm_sub_run_records_its_own_window(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+    lane_pass = store.current_pass('q')
+    assert lane_pass is not None
+    confirm = confirm_runner(store, lane_pass, lambda: _UNREACHED_BOUND_SECS, meter=_ScriptedMeter())
+
+    launched = await confirm(['sh', '-c', 'exit 0'], cwd=worktree, output_format=OutputFormat.OPAQUE, junit_path=None)
+
+    assert launched.record.phase == Phase.CONFIRM.value
+    assert _stored(store, 'q', Phase.CONFIRM).pressure == _STARVED_WINDOW
+
+
+@pytest.mark.asyncio
+async def test_a_generic_commands_detect_records_its_window(tmp_path: Path):
+    store, worktree = _store_with_pass(tmp_path)
+    run_command = command_runner(store, lambda: _UNREACHED_BOUND_SECS, meter=_ScriptedMeter())
+
+    returncode, _tail = await run_command(LaneCommand(name='q', command='true'), worktree, _HEAD)
+
+    assert returncode == 0
+    assert _stored(store, 'q', Phase.DETECT).pressure == _STARVED_WINDOW
