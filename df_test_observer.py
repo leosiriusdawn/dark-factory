@@ -155,9 +155,7 @@ class FunctionTracer:
     def _on_throw(self, code: CodeType, offset: int, exception: BaseException) -> None:
         """Never returns DISABLE: PY_THROW cannot be disabled, and asking raises ValueError into the
         monitored code (the test's own ``close()`` or ``cancel()``) and removes the callback."""
-        current = self._current
-        if current is not None:
-            current[id(code)] = code
+        self._on_start(code, offset)
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
