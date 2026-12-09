@@ -18,10 +18,20 @@ It runs three steps, and each one refuses before the next can run:
    is not listed at all (`already_live`), passes. A key that is
    `restart_required`, unknown to the running code, or ignored by it fails.
 
-KEY is a dotted config path. VALUE is everything after the first `=`, read as
-JSON when it parses as JSON and as the literal string otherwise: `mode=on` is
-the string "on" and `chain_cap=6` is the int 6. A bool matches only a bool, so
-`flag=1` never matches `true`. Each KEY may be expected once.
+KEY is a dotted config path. A segment may name one entry of a list with a
+selector, `name[field=value]`: the one element of the list at `name` that is a
+mapping whose `field` holds exactly the string `value` (a selector value may
+hold `.` and `=`, never `[` or `]`). So
+`git.offline_lane_commands[name=verify-cache-audit].command` is that lane
+entry's command. No such element reads as absent, so not landed; more than one
+is refused as `ambiguous_entry`. A key's disposition is read at its path with
+selectors removed (`git.offline_lane_commands`), since a reload reports a list
+whole.
+
+KEY ends at the first `=` outside brackets. VALUE is everything after it, read
+as JSON when it parses as JSON and as the literal string otherwise: `mode=on`
+is the string "on" and `chain_cap=6` is the int 6. A bool matches only a bool,
+so `flag=1` never matches `true`. Each KEY may be expected once.
 
 Exit 0 when every key passes, 1 otherwise, 2 on a usage error. All output goes
 to stdout: one PASS, FAIL or SKIP line per key (SKIP: on disk, but not
@@ -36,6 +46,7 @@ from __future__ import annotations
 import argparse
 import enum
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import Callable
@@ -61,29 +72,74 @@ class Disposition(enum.StrEnum):
     RESTART_REQUIRED = 'restart_required'
     UNKNOWN_KEY = 'unknown_key'
     IGNORED_KEY = 'ignored_key'
+    AMBIGUOUS_ENTRY = 'ambiguous_entry'
 
 
 PASSING = frozenset({Disposition.APPLIED, Disposition.ALREADY_LIVE})
 NEVER_A_FAILURE = PASSING | {Disposition.LANDED}
 
 
+_SEGMENT = re.compile(r'(?P<name>[^.\[\]=]+)(?:\[(?P<field>[^\[\]=]+)=(?P<value>[^\[\]]+)\])?')
+_KEY_GRAMMAR = 'DOTTED.KEY, where a segment may be key[field=value]'
+
+
+@dataclass(frozen=True)
+class Selector:
+    field: str
+    value: str
+
+    def __str__(self) -> str:
+        return f'{self.field}={self.value}'
+
+    def matches(self, element: object) -> bool:
+        return (isinstance(element, dict) and type(element.get(self.field)) is str
+                and element[self.field] == self.value)
+
+
+@dataclass(frozen=True)
+class Segment:
+    name: str
+    selector: Selector | None = None
+
+    def __str__(self) -> str:
+        return self.name if self.selector is None else f'{self.name}[{self.selector}]'
+
+
+def _leading_key(text: str) -> tuple[tuple[Segment, ...], str] | None:
+    """The key *text* opens with, and the text after it; None when *text*
+    does not open with a well-formed key."""
+    segments, pos = [], 0
+    while (match := _SEGMENT.match(text, pos)) is not None:
+        field, value = match.group('field', 'value')
+        segments.append(Segment(match['name'], Selector(field, value) if field else None))
+        pos = match.end()
+        if not text.startswith('.', pos):
+            return tuple(segments), text[pos:]
+        pos += 1
+    return None
+
+
 @dataclass(frozen=True)
 class Expectation:
-    path: tuple[str, ...]
+    path: tuple[Segment, ...]
     value: object
 
     @property
     def key(self) -> str:
-        return '.'.join(self.path)
+        return '.'.join(map(str, self.path))
+
+    @property
+    def report_path(self) -> tuple[str, ...]:
+        return tuple(segment.name for segment in self.path)
 
     @classmethod
     def parse(cls, text: str) -> Expectation:
-        key, equals, raw_value = text.partition('=')
-        path = tuple(key.split('.'))
-        if not equals or not all(path):
+        leading = _leading_key(text)
+        if leading is None or not leading[1].startswith('='):
             raise argparse.ArgumentTypeError(
-                f'{text!r} is not DOTTED.KEY=VALUE: it needs an "=" after a key whose '
-                f'dot-separated segments are all non-empty')
+                f'{text!r} is not KEY=VALUE with KEY a {_KEY_GRAMMAR}: it needs an "=" '
+                f'after a key whose dot-separated segments are all well-formed')
+        path, raw_value = leading[0], leading[1][1:]
         try:
             value = json.loads(raw_value)
         except json.JSONDecodeError:
@@ -128,12 +184,30 @@ class ConfigUnreadable(Exception):
     """The config file cannot be read as a mapping; the message says why."""
 
 
-def value_at(doc: object, path: tuple[str, ...]) -> object:
+class AmbiguousEntry(Exception):
+    """More than one element of a list matches a selector, which must pick one."""
+
+    def __init__(self, list_key: str, selector: Selector, count: int):
+        super().__init__(f'{list_key} holds {count} entries with {selector}')
+
+
+def value_at(doc: object, path: tuple[Segment, ...]) -> object:
+    """The value at *path* in *doc*, ABSENT when nothing is there; raises
+    AmbiguousEntry when a selector matches more than one element."""
     node = doc
-    for segment in path:
-        if not isinstance(node, dict) or segment not in node:
+    for depth, segment in enumerate(path):
+        if not isinstance(node, dict) or segment.name not in node:
             return ABSENT
-        node = node[segment]
+        node = node[segment.name]
+        if segment.selector is None:
+            continue
+        matches = [e for e in node if segment.selector.matches(e)] if isinstance(node, list) else []
+        if len(matches) > 1:
+            list_key = '.'.join([*map(str, path[:depth]), segment.name])
+            raise AmbiguousEntry(list_key, segment.selector, len(matches))
+        if not matches:
+            return ABSENT
+        node = matches[0]
     return node
 
 
@@ -172,7 +246,12 @@ def read_config(path: Path) -> dict:
 
 
 def landed_outcome(config: Path, doc: dict, expectation: Expectation) -> Outcome:
-    on_disk = value_at(doc, expectation.path)
+    try:
+        on_disk = value_at(doc, expectation.path)
+    except AmbiguousEntry as exc:
+        return Outcome(expectation.key, Disposition.AMBIGUOUS_ENTRY,
+                       f'{exc} in {config}; a selector must match one entry, '
+                       f'so no reload was attempted')
     if same_value(on_disk, expectation.value):
         return Outcome(expectation.key, Disposition.LANDED,
                        f'{expectation.key} in {config} is {shown(on_disk)}; '
@@ -195,8 +274,11 @@ def landed_config(config: Path, expectations: list[Expectation]) -> dict:
     return doc
 
 
+ESCALATION_PORT = (Segment('escalation'), Segment('port'))
+
+
 def escalation_port(doc: dict) -> int | None:
-    port = value_at(doc, ('escalation', 'port'))
+    port = value_at(doc, ESCALATION_PORT)
     if isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535:
         return port
     return None
@@ -208,7 +290,7 @@ def reload_port(config: Path, doc: dict, expectations: list[Expectation]) -> int
     if port is None:
         raise Refused(every_key(
             expectations, Disposition.NO_ESCALATION_PORT,
-            f'escalation.port in {config} is {shown(value_at(doc, ("escalation", "port")))}, '
+            f'escalation.port in {config} is {shown(value_at(doc, ESCALATION_PORT))}, '
             f'not a port in 1..65535; there is no orchestrator to reload'))
     return port
 
@@ -283,7 +365,7 @@ def outcome_in(report: dict, expectation: Expectation) -> Outcome:
     for reported in REPORTED_IN_PRECEDENCE_ORDER:
         matched = {
             p: e for p, e in reported.paths_in(report).items()
-            if _overlaps(tuple(p.split('.')), expectation.path)}
+            if _overlaps(tuple(p.split('.')), expectation.report_path)}
         if matched:
             return Outcome(expectation.key, reported.disposition, reported.prose(matched))
     return Outcome(expectation.key, Disposition.ALREADY_LIVE,
@@ -350,8 +432,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument('--expect', action='append', required=True, type=Expectation.parse,
                         metavar='DOTTED.KEY=VALUE')
     args = parser.parse_args(argv)
-    counts = Counter(e.key for e in args.expect)
-    repeated = [key for key, count in counts.items() if count > 1]
+    counts = Counter(e.path for e in args.expect)
+    repeated = list(dict.fromkeys(e.key for e in args.expect if counts[e.path] > 1))
     if repeated:
         parser.error(f'--expect names {", ".join(repeated)} more than once; '
                      f'give each key one expected value')
