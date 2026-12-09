@@ -12,9 +12,15 @@ or a module-level name bound to one.  The forms are:
   operand and a flag_type expression, either side;
 - ``module_constant``: the same compare where the operand is a module-level
   name;
-- ``any_loop``: ``any(tok in <flag_type expr> for tok in <collection>)``;
+- ``any_loop``: ``any(tok in <flag_type expr> for tok in <collection>)``, or
+  the same loop calling a ``str_method`` per token;
 - ``helper_call``: a call passed both a flag_type expression and a collection
-  operand, such as ``contains_any_casefolded(flag.get('flag_type'), STEMS)``.
+  operand, such as ``contains_any_casefolded(flag.get('flag_type'), STEMS)``;
+- ``str_method``: a ``startswith``/``endswith``/``find``/``rfind``/``index``/
+  ``rindex``/``count`` call on a flag_type expression passed a vocabulary
+  operand;
+- ``match_case``: a ``match`` statement on a flag_type expression with a
+  str-constant ``case`` pattern.
 
 A flag_type expression is one containing a name or attribute whose identifier
 contains ``flag_type``, an ``X.get('flag_type')`` or an ``X['flag_type']``.  A
@@ -41,10 +47,20 @@ from fused_memory.reconciliation.flag_identity import FlagTypeFamily
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
-ViolationForm =Literal['compare', 'module_constant', 'any_loop', 'helper_call']
+ViolationForm = Literal[
+    'compare',
+    'module_constant',
+    'any_loop',
+    'helper_call',
+    'str_method',
+    'match_case',
+]
 
 _COMPARE_OPS = (ast.Eq, ast.NotEq, ast.In, ast.NotIn)
 _COLLECTION_BUILDERS = frozenset({'frozenset', 'set', 'tuple', 'list'})
+_STR_SEARCH_METHODS = frozenset(
+    {'startswith', 'endswith', 'find', 'rfind', 'index', 'rindex', 'count'}
+)
 _KEY = 'flag_type'
 
 
@@ -146,6 +162,15 @@ def _compare_form(node: ast.Compare, vocab: _ModuleVocabularies) -> ViolationFor
     return None
 
 
+def _is_flag_type_str_search(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _STR_SEARCH_METHODS
+        and _is_flag_type_expr(node.func.value)
+    )
+
+
 def _is_any_loop(node: ast.Call, vocab: _ModuleVocabularies) -> bool:
     if not (isinstance(node.func, ast.Name) and node.func.id == 'any' and len(node.args) == 1):
         return False
@@ -153,12 +178,16 @@ def _is_any_loop(node: ast.Call, vocab: _ModuleVocabularies) -> bool:
     if not isinstance(gen, ast.GeneratorExp):
         return False
     elt = gen.elt
-    return (
+    tests_each_token = _is_flag_type_str_search(elt) or (
         isinstance(elt, ast.Compare)
         and [type(op) for op in elt.ops] == [ast.In]
         and _is_flag_type_expr(elt.comparators[0])
-        and any(vocab.is_collection(g.iter) for g in gen.generators)
     )
+    return tests_each_token and any(vocab.is_collection(g.iter) for g in gen.generators)
+
+
+def _is_str_method(node: ast.Call, vocab: _ModuleVocabularies) -> bool:
+    return _is_flag_type_str_search(node) and any(vocab.is_operand(a) for a in node.args)
 
 
 def _is_helper_call(node: ast.Call, vocab: _ModuleVocabularies) -> bool:
@@ -168,22 +197,48 @@ def _is_helper_call(node: ast.Call, vocab: _ModuleVocabularies) -> bool:
     )
 
 
+def _call_form(node: ast.Call, vocab: _ModuleVocabularies) -> ViolationForm | None:
+    if _is_any_loop(node, vocab):
+        return 'any_loop'
+    if _is_str_method(node, vocab):
+        return 'str_method'
+    if _is_helper_call(node, vocab):
+        return 'helper_call'
+    return None
+
+
+def _expression_form(
+    node: ast.Compare | ast.Call, vocab: _ModuleVocabularies,
+) -> ViolationForm | None:
+    if isinstance(node, ast.Compare):
+        return _compare_form(node, vocab)
+    return _call_form(node, vocab)
+
+
+def _is_vocabulary_match(node: ast.Match) -> bool:
+    return _is_flag_type_expr(node.subject) and any(
+        isinstance(pattern, ast.MatchValue) and _is_str(pattern.value)
+        for case in node.cases
+        for pattern in ast.walk(case.pattern)
+    )
+
+
 def scan_source(text: str, path: Path) -> list[Violation]:
     """Every ad-hoc flag_type vocabulary test in *text*, in line order."""
     tree = ast.parse(text, filename=str(path))
     vocab = _ModuleVocabularies.of(tree)
 
-    def violation(node: ast.expr, form: ViolationForm) -> Violation:
-        return Violation(path, node.lineno, form, ast.get_source_segment(text, node) or '')
+    def segment(node: ast.AST) -> str:
+        return ast.get_source_segment(text, node) or ''
 
     found: list[Violation] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Compare) and (form := _compare_form(node, vocab)):
-            found.append(violation(node, form))
-        elif isinstance(node, ast.Call) and _is_any_loop(node, vocab):
-            found.append(violation(node, 'any_loop'))
-        elif isinstance(node, ast.Call) and _is_helper_call(node, vocab):
-            found.append(violation(node, 'helper_call'))
+        if isinstance(node, (ast.Compare, ast.Call)) and (form := _expression_form(node, vocab)):
+            found.append(Violation(path, node.lineno, form, segment(node)))
+        elif isinstance(node, ast.Match) and _is_vocabulary_match(node):
+            found.append(
+                Violation(path, node.lineno, 'match_case', f'match {segment(node.subject)}')
+            )
     return sorted(found, key=lambda v: v.line)
 
 
@@ -344,6 +399,50 @@ def test_each_pre_gamma_live_shape_is_reported(source, form, reported):
     assert [(v.form, v.source) for v in violations] == [(form, reported)], _report(violations)
 
 
+_IN_MODULE_EVASIONS = {
+    'startswith_str': (
+        "flag_type.startswith('phantom')\n",
+        'str_method',
+        "flag_type.startswith('phantom')",
+    ),
+    'startswith_tuple_on_get': (
+        "flag.get('flag_type', '').startswith(('a', 'b'))\n",
+        'str_method',
+        "flag.get('flag_type', '').startswith(('a', 'b'))",
+    ),
+    'find_module_constant': (
+        "_STEM = 'absen'\nflag_type.casefold().find(_STEM)\n",
+        'str_method',
+        'flag_type.casefold().find(_STEM)',
+    ),
+    'any_startswith_loop': (
+        "any(flag_type.startswith(p) for p in ('a', 'b'))\n",
+        'any_loop',
+        "any(flag_type.startswith(p) for p in ('a', 'b'))",
+    ),
+    'match_statement': (
+        """
+        match flag.get('flag_type'):
+            case 'task_absent' | 'phantom_task':
+                pass
+        """,
+        'match_case',
+        "match flag.get('flag_type')",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ('source', 'form', 'reported'),
+    list(_IN_MODULE_EVASIONS.values()),
+    ids=list(_IN_MODULE_EVASIONS),
+)
+def test_each_in_module_evasion_is_reported(source, form, reported):
+    violations = _scan(source)
+
+    assert [(v.form, v.source) for v in violations] == [(form, reported)], _report(violations)
+
+
 @pytest.mark.parametrize(
     'source',
     [
@@ -353,6 +452,10 @@ def test_each_pre_gamma_live_shape_is_reported(source, form, reported):
         "category == 'systemic_pattern'\n",
         "'flag_type' in metadata\n",
         "FlagTypeFamily(name='x', spellings=frozenset({'a'}), drift_tokens=frozenset({'a'}))\n",
+        'flag_type.startswith(prefix)\n',
+        "description.startswith('phantom')\n",
+        "match flag.get('category'):\n    case 'systemic_pattern':\n        pass\n",
+        'match flag.get(\'flag_type\'):\n    case str(text):\n        pass\n',
     ],
     ids=[
         'family_matches',
@@ -361,6 +464,10 @@ def test_each_pre_gamma_live_shape_is_reported(source, form, reported):
         'category_compare',
         'key_membership',
         'family_construction',
+        'str_method_on_a_parameter',
+        'str_method_on_another_field',
+        'match_on_another_field',
+        'match_capturing_flag_type',
     ],
 )
 def test_an_allowed_form_is_not_reported(source):
