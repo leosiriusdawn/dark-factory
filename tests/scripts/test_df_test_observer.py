@@ -432,3 +432,21 @@ class TestAFailedStartIsNotObservingAndSaysSo:
         assert isinstance(collector.started, df_test_observer.NotObserving)
         assert 'sys.monitoring' in collector.started.reason
         assert collector.registered is None
+
+    def test_a_refusal_after_the_id_is_taken_releases_it(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+        register = _monitoring().register_callback
+
+        def refuse_registering(tool: int, event: int, callback: object) -> object:
+            if callback is not None:
+                raise ValueError('refused by the test')
+            return register(tool, event, callback)
+
+        before = _tool_count(df_test_observer.TOOL_NAME)
+        monkeypatch.setattr(_monitoring(), 'register_callback', refuse_registering)
+        collector, result = self._run(inner)
+        monkeypatch.undo()
+        result.assert_outcomes(passed=2)
+        assert isinstance(collector.started, df_test_observer.NotObserving)
+        assert 'refused by the test' in collector.started.reason
+        assert collector.registered is None
+        assert _tool_count(df_test_observer.TOOL_NAME) == before

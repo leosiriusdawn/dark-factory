@@ -75,15 +75,28 @@ class NotObserving:
 
 
 def arm(config: pytest.Config, repo_root: str | os.PathLike[str]) -> FunctionTracer | NotObserving:
-    """Start tracing first-party code under *repo_root* for *config*'s session, until its cleanup."""
+    """Start tracing first-party code under *repo_root* for *config*'s session, until its cleanup.
+    When it cannot start, nothing stays taken or registered, and one stderr line says why."""
     monitoring: Any = getattr(sys, 'monitoring', None)
-    tool_id = next(tool for tool in TOOL_IDS if monitoring.get_tool(tool) is None)
-    monitoring.use_tool_id(tool_id, TOOL_NAME)
-    tracer = FunctionTracer(monitoring, tool_id, _FirstParty(repo_root))
-    tracer._start()
+    if monitoring is None:
+        return _not_observing('this interpreter has no sys.monitoring')
+    free = [tool for tool in TOOL_IDS if monitoring.get_tool(tool) is None]
+    if not free:
+        held = ', '.join(f'{tool} is held by {monitoring.get_tool(tool)!r}' for tool in TOOL_IDS)
+        return _not_observing(f'no monitoring tool id of {TOOL_IDS} is free: {held}')
+    tracer = FunctionTracer(monitoring, free[0], _FirstParty(repo_root))
+    try:
+        tracer._start()
+    except (ValueError, RuntimeError) as exc:
+        return _not_observing(f'sys.monitoring refused tool id {free[0]}: {type(exc).__name__}: {exc}')
     config.pluginmanager.register(tracer, PLUGIN_NAME)
     config.add_cleanup(tracer.stop)
     return tracer
+
+
+def _not_observing(reason: str) -> NotObserving:
+    print(f'{PLUGIN_NAME}: not observing: {reason}', file=sys.stderr)
+    return NotObserving(reason)
 
 
 class FunctionTracer:
@@ -114,16 +127,24 @@ class FunctionTracer:
             return
         self._armed = False
         self._current = None
-        self._monitoring.set_events(self._tool_id, 0)
-        for event in self._callbacks:
-            self._monitoring.register_callback(self._tool_id, event, None)
-        self._monitoring.free_tool_id(self._tool_id)
+        try:
+            self._monitoring.set_events(self._tool_id, 0)
+            for event in self._callbacks:
+                self._monitoring.register_callback(self._tool_id, event, None)
+        finally:
+            self._monitoring.free_tool_id(self._tool_id)
 
     def _start(self) -> None:
+        """Take the tool id and set the callbacks; a refusal after the id is taken releases it."""
+        self._monitoring.use_tool_id(self._tool_id, TOOL_NAME)
         self._armed = True
-        for event, callback in self._callbacks.items():
-            self._monitoring.register_callback(self._tool_id, event, callback)
-        self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._callbacks))
+        try:
+            for event, callback in self._callbacks.items():
+                self._monitoring.register_callback(self._tool_id, event, callback)
+            self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._callbacks))
+        except BaseException:
+            self.stop()
+            raise
 
     def _on_start(self, code: CodeType, offset: int) -> object:
         current = self._current
