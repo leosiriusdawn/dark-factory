@@ -46,6 +46,7 @@ _CANDIDATE = EvalConfig('probe', 'claude', 'sonnet', 'high')
 _OTHER_CANDIDATE = EvalConfig('other-probe', 'claude', 'haiku', 'high')
 _TASK = {'id': '4242', 'title': PLAN['title'], 'description': PLAN['analysis'], 'metadata': {}}
 _OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
+_CELL_DIRECTORY_LEAK = 'followup:5388:esc-5388-2-shadow-runner'
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -209,7 +210,8 @@ async def test_an_architect_shape_is_not_wired(rig: _Rig) -> None:
 
 
 @pytest.mark.asyncio
-async def test_release_removes_the_worktree_and_the_fixture(rig: _Rig) -> None:
+@pytest.mark.defect(_CELL_DIRECTORY_LEAK)
+async def test_release_removes_the_worktree_the_fixture_and_the_cell_directory(rig: _Rig) -> None:
     request = rig.request()
     shadow = rig.runner()
     worktree = await shadow.prepare(request)
@@ -219,9 +221,43 @@ async def test_release_removes_the_worktree_and_the_fixture(rig: _Rig) -> None:
     assert str(worktree) not in rig.worktrees()
     assert not worktree.exists()
     assert not _fixture_of(worktree).exists()
+    assert worktree.parent == eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+    assert not worktree.parent.exists()
 
 
 @pytest.mark.asyncio
+async def test_a_worktree_git_refuses_to_remove_keeps_its_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    shadow = rig.runner()
+    worktree = await shadow.prepare(request)
+    _git(rig.repo, 'worktree', 'lock', str(worktree))
+
+    try:
+        await shadow.release(request, worktree)
+
+        assert str(worktree) in rig.worktrees()
+        assert worktree.is_dir()
+        assert worktree.parent.is_dir()
+    finally:
+        _git(rig.repo, 'worktree', 'unlock', str(worktree))
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect(_CELL_DIRECTORY_LEAK)
+async def test_a_prepare_that_cannot_write_its_fixture_leaves_no_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+    (cell_directory / 'fixture.json').mkdir(parents=True)
+
+    with pytest.raises(IsADirectoryError):
+        await rig.runner().prepare(request)
+
+    assert str(cell_directory) not in rig.worktrees()
+    assert not cell_directory.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect(_CELL_DIRECTORY_LEAK)
 async def test_two_cells_of_one_task_are_prepared_and_released_apart(rig: _Rig) -> None:
     shadow = rig.runner()
     first, second = rig.request(), rig.request(candidate=_OTHER_CANDIDATE)
@@ -231,6 +267,8 @@ async def test_two_cells_of_one_task_are_prepared_and_released_apart(rig: _Rig) 
     assert first_wt.parent != second_wt.parent
     assert _fixture_of(first_wt) != _fixture_of(second_wt)
     await shadow.release(first, first_wt)
+    assert not first_wt.parent.exists()
+    assert second_wt.parent.is_dir()
     assert second_wt.is_dir()
     assert _fixture_of(second_wt).is_file()
     assert str(second_wt) in rig.worktrees()
