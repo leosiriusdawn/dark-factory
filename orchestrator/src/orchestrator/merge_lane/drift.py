@@ -20,9 +20,10 @@ resumes on the same commit with only the legs still owed (:meth:`DriftCheck.resu
 
 A leg honours the halts a merge dispatch honours (operator halt, the restart
 drain's admission halt), checked before it claims and again once the slot is
-handed over; a halted leg, a remote leg whose host is quarantined when it
-claims, or a local leg whose warm lane cannot be seeded runs nothing, holds
-nothing and stays owed for the next landing.  A remote that raises
+handed over.  A remote leg whose host is quarantined or no longer a verify
+host moves to an eligible remote, persisted on the sample.  A halted leg, a
+remote leg with no claimable host, or a local leg whose warm lane cannot be
+seeded runs nothing, holds nothing and stays owed for the next landing.  A remote that raises
 RunnerUnavailable is benched before its slot is released.  The env probes
 run once at the tick that owes a check, against a remote named without a
 lease, so they take no slot.
@@ -161,9 +162,24 @@ def _starved_waits_on(sample: DriftSample | None, allocator: HostAllocator) -> s
         return "it is unsampled: no landing has rested on a remote host's verdict on main since it fell owed"
     legs = [str(leg) for leg in sample.pending_legs]
     return (
-        f'commit {sample.merge_sha} still owes legs {legs}, its remote leg on {sample.first_host} '
+        f'commit {sample.merge_sha} still owes legs {legs}, its remote leg on {sample.remote_host} '
         f'(hosts: {_hosts_line(allocator)})'
     )
+
+
+def _unclaimable_because(allocator: HostAllocator, sample: DriftSample) -> str | None:
+    """Why the host *sample*'s owed remote leg would run on cannot be claimed; None when it can.
+
+    A busy or parked host can: its slot is handed over when it frees.
+    """
+    host = sample.remote_host
+    if sample.remote is not None:
+        return None
+    if allocator.remote_runner(host) is None:
+        return 'no longer a verify host'
+    if allocator.is_quarantined(host):
+        return 'quarantined'
+    return None
 
 
 def _same_sample(left: DriftSample, right: DriftSample) -> bool:
@@ -192,7 +208,7 @@ class _SampleRun:
         return cls(config, sample, allocator, module_configs, spec)
 
     def host(self, leg: DriftLeg) -> str:
-        return self.allocator.local_name if leg is DriftLeg.LOCAL else self.sample.first_host
+        return self.allocator.local_name if leg is DriftLeg.LOCAL else self.sample.remote_host
 
 
 @dataclass(eq=False)
@@ -382,7 +398,9 @@ class DriftCheck:
         return self._legs
 
     async def _check(self, config: OrchestratorConfig, sample: DriftSample) -> None:
-        run = _SampleRun.of(config, sample, self._ports.allocator(config))
+        allocator = self._ports.allocator(config)
+        sample = self._claimable_remote_leg(allocator, sample)
+        run = _SampleRun.of(config, sample, allocator)
         try:
             result = await self._detector(run).check(sample.merge_sha, run.spec, probe=self._probe(run))
         except _DriftLegHeld as held:
@@ -398,6 +416,24 @@ class DriftCheck:
             )
             return
         self._record_outcome(sample, result)
+
+    def _claimable_remote_leg(self, allocator: HostAllocator, sample: DriftSample) -> DriftSample:
+        """*sample* with its owed remote leg moved to an eligible remote when its host cannot be claimed."""
+        because = _unclaimable_because(allocator, sample)
+        eligible = None if because is None else allocator.unleased_remote()
+        if eligible is None:
+            return sample
+        self._record_move(sample, eligible.name)
+        logger.info(
+            'Drift check of commit %s moves its remote leg from %s (%s) to %s',
+            sample.merge_sha, sample.remote_host, because, eligible.name,
+        )
+        return sample.remote_moved(eligible.name)
+
+    def _record_move(self, sample: DriftSample, host: str) -> None:
+        state = self._store.load()
+        if state.sample is not None and _same_sample(state.sample, sample) and state.sample.remote is None:
+            self._store.save(state.with_remote_moved(host))
 
     def _detector(self, run: _SampleRun) -> DriftDetector:
         """The detector over *run*'s legs; a leg benches its own unavailable remote, so the pool has no sink."""
@@ -448,8 +484,9 @@ class DriftCheck:
     async def _claim(self, run: _SampleRun, leg: DriftLeg) -> HostLease:
         """*leg*'s host slot, the next one free.
 
-        A halt before or at the hand-over holds the leg, as does a remote
-        quarantined when the leg claims it: a quarantined slot is never handed over.
+        A halt before or at the hand-over holds the leg, as does a remote that
+        is quarantined or no longer a verify host when the leg claims it: a
+        quarantined slot is never handed over.
         """
         if self._ports.halted():
             raise _DriftLegHeld('the merge queue is halted')
@@ -482,7 +519,9 @@ class DriftCheck:
         )
 
     async def _claim_remote(self, run: _SampleRun) -> HostLease:
-        host = run.sample.first_host
+        host = run.sample.remote_host
+        if run.allocator.remote_runner(host) is None:
+            raise _DriftLegHeld(f'remote {host} is no longer a verify host')
         if run.allocator.is_quarantined(host):
             raise _DriftLegHeld(f'remote {host} is quarantined')
         return await run.allocator.acquire_remote_when_free(host)
