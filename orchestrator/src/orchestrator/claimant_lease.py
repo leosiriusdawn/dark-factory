@@ -81,8 +81,9 @@ class ClaimantLease:
     """Reconciles the claim columns against an ownership snapshot, and keeps their heartbeats fresh.
 
     A task a workflow owns keeps the identity its workflow stamped; every other
-    held task is stamped once with :func:`lease_claimant_run_id`. A task no
-    longer held is cleared. Every row call is bounded and abandoned, never
+    held task is stamped with :func:`lease_claimant_run_id`, once that stamp
+    lands, and each reconcile retries one that did not. A task no longer held
+    is cleared. Every row call is bounded and abandoned, never
     awaited, past ``call_timeout_secs``, so the lock is never held across an
     unbounded await. :meth:`stop` freezes the claims rather than clearing them.
     """
@@ -180,7 +181,8 @@ class ClaimantLease:
                 return
             if status not in TERMINAL:
                 stamp = self._rows.set_task_claimant(task_id, claimant_run_id=identity, heartbeat_at=self._beat_at())
-                await self._bounded(task_id, stamp)
+                if not await self._bounded(task_id, stamp):
+                    return
         except _RowCallFailed:
             return
         self._stamped[task_id] = _Stamp.PROCESS

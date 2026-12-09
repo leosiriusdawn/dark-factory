@@ -59,7 +59,7 @@ async def test_a_recovered_merge_request_is_stamped_with_the_lease_identity_at_s
     config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     scheduler = Scheduler(config, mcp_session=HermeticMcpSession())
-    writes = AsyncMock(return_value=None)
+    writes = AsyncMock(return_value=True)
     monkeypatch.setattr(scheduler, 'get_status', AsyncMock(return_value='pending'))
     monkeypatch.setattr(scheduler, 'set_task_claimant', writes)
     harness = _make_harness(config, scheduler)

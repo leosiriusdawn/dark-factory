@@ -136,8 +136,9 @@ def _record_row_writes(scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch) ->
     """Log every claimant write and every scheduler release, in order, on a pending row."""
     log: list[_Entry] = []
 
-    async def _set_task_claimant(task_id: str, **columns: Any) -> None:
+    async def _set_task_claimant(task_id: str, **columns: Any) -> bool:
         log.append(('claimant', task_id, columns))
+        return True
 
     real_release = scheduler.release
 
