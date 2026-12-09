@@ -9,19 +9,23 @@ the null memory sentinel are inherited from ``EVAL_PROFILE``, never re-set.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
 
 from orchestrator.config import OrchestratorConfig, SandboxConfig, diff_config
 from orchestrator.evals import runner
+from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.fixture_gate import fixture_task_gate
 from orchestrator.evals.live_fixture import build_live_fixture
+from orchestrator.evals.metrics import DECLINE_READERS, RoleUnderTest
+from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import (
     CellProfile,
     build_eval_orch_config,
@@ -31,6 +35,7 @@ from orchestrator.evals.runner import (
 from orchestrator.evals.shadow_invocation import (
     SHADOW_PROFILE,
     build_shadow_orch_config,
+    run_shadow_architect_eval,
     run_shadow_end_to_end,
     run_shadow_eval,
 )
@@ -295,3 +300,76 @@ async def test_run_shadow_end_to_end_gates_its_cell_with_productions_scoped_veri
     )
 
     assert kwargs['task_verify'] is run_scoped_verification
+
+
+_ARCHITECT = EvalConfig('arch', 'claude', 'opus', 'high', role=RoleUnderTest.ARCHITECT)
+
+
+class _ArchitectAsked(Exception):
+    """The architect double was invoked."""
+
+
+def _architect_deps(tmp_path: Path) -> tuple[ArchitectEvalDeps, AsyncMock, AsyncMock]:
+    """Deps that cut a fake worktree and record the architect invoke, which raises."""
+    artifacts = MagicMock()
+    artifacts.read_plan.return_value = {}
+    for reader in DECLINE_READERS.values():
+        getattr(artifacts, reader).return_value = None
+    create_worktree = AsyncMock(return_value=(tmp_path / 'wt', 'run-arch'))
+    invoke = AsyncMock(side_effect=_ArchitectAsked)
+
+    async def no_cap_retry(_gate, _label, *, invoke_fn, backend, work_class, **kwargs):
+        return await invoke_fn(**kwargs)
+
+    deps = ArchitectEvalDeps(
+        store=MagicMock(spec=ResultStore),
+        create_worktree=create_worktree,
+        cleanup_worktree=AsyncMock(),
+        open_artifacts=MagicMock(return_value=artifacts),
+        build_prompt=AsyncMock(return_value='ARCH PROMPT'),
+        invoke=invoke,
+        judge=AsyncMock(),
+        read_reference_diff=AsyncMock(return_value=''),
+        cap_retry=no_cap_retry,
+    )
+    return deps, create_worktree, invoke
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fixture_id', ['df_task_12', '4242'], ids=['corpus-id', 'production-id'])
+async def test_run_shadow_architect_eval_refuses_a_non_shadow_fixture_before_any_worktree(
+    tmp_path: Path, monkeypatch, fixture_id: str,
+) -> None:
+    fixture = {**_shadow_fixture(tmp_path), 'id': fixture_id}
+    monkeypatch.setattr(runner, 'load_task', lambda _path: fixture)
+    deps, create_worktree, invoke = _architect_deps(tmp_path)
+
+    with pytest.raises(ValueError, match=fixture_id):
+        await run_shadow_architect_eval(
+            tmp_path / 'task.json', _ARCHITECT, OrchestratorConfig(project_root=tmp_path),
+            usage_gate=None, deps=deps,
+        )
+
+    create_worktree.assert_not_awaited()
+    invoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_run_shadow_architect_eval_asks_the_architect_for_a_shadow_fixture(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setattr(runner, 'load_task', lambda _path: _shadow_fixture(tmp_path))
+    deps, create_worktree, invoke = _architect_deps(tmp_path)
+
+    await run_shadow_architect_eval(
+        tmp_path / 'task.json', _ARCHITECT, OrchestratorConfig(project_root=tmp_path),
+        usage_gate=None, deps=deps,
+    )
+
+    create_worktree.assert_awaited_once()
+    invoke.assert_awaited_once()
+    assert invoke.await_args.kwargs['model'] == 'opus'
+
+
+def test_run_shadow_architect_eval_takes_no_memory_endpoint() -> None:
+    assert 'memory_endpoint' not in inspect.signature(run_shadow_architect_eval).parameters

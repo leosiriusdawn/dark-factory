@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import logging
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from _architect_eval_harness import (
@@ -28,6 +29,10 @@ from _architect_plan_shapes import create_plan_stub, stub_with_steps, well_forme
 from _eval_refusal import REFUSAL_TEXT, refused_agent_result
 from shared.cli_invoke import AllAccountsCappedException
 
+from orchestrator.evals import runner
+from orchestrator.evals.architect_eval import ArchitectEvalDeps
+from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.fixture_gate import fixture_task_gate
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import (
     MeasurementStage,
@@ -37,6 +42,7 @@ from orchestrator.evals.measurement import (
 )
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.evals.results import ResultStore
+from orchestrator.evals.runner import CellProfile
 
 # ---------------------------------------------------------------------------
 # EvalMetrics.plan_quality / role_under_test fields (step-1/2)
@@ -1450,3 +1456,100 @@ class TestPersistedScoringFieldsAreStable:
             field: cell.metrics[field] for field in _SCORING_FIELDS
         }
         assert observed == pytest.approx(expected)
+
+
+# ---------------------------------------------------------------------------
+# The architect cell runs under an injected profile (task 5390)
+#
+# The cell's OrchestratorConfig is built once, through the profile's builder,
+# before a worktree is cut, so a builder's refusal stops the cell before
+# anything is spent instead of being scored as a harness_error cell.
+# ---------------------------------------------------------------------------
+
+
+class _WorktreeReached(Exception):
+    """Stops an architect cell the moment it asks for a worktree."""
+
+
+class _BuilderRefused(Exception):
+    """A profile builder refusing the cell."""
+
+
+class _ArchitectCellRecorder:
+    """Records the order in which the cell builds its config and cuts its worktree."""
+
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.events: list[str] = []
+        self.builder_calls: list[dict] = []
+        self.refuse = refuse
+
+    def builder(self, config, task, base_config=None, memory_endpoint=None, **extra):
+        self.events.append('build')
+        self.builder_calls.append({
+            'config': config, 'task': task, 'base_config': base_config,
+            'memory_endpoint': memory_endpoint, **extra,
+        })
+        if self.refuse:
+            raise _BuilderRefused
+        return object()
+
+    async def create_worktree(self, *_args, **_kwargs):
+        self.events.append('create_worktree')
+        raise _WorktreeReached
+
+    def deps(self):
+        return ArchitectEvalDeps(
+            store=MagicMock(spec=ResultStore), create_worktree=self.create_worktree,
+        )
+
+
+async def _run_profiled_architect_cell(monkeypatch, recorder, **kwargs) -> None:
+    task = {
+        'id': 'df_task_2605', 'project_root': '/fake/project',
+        'pre_task_commit': 'basecommit123', 'task_definition': {},
+    }
+    monkeypatch.setattr(runner, 'load_task', lambda _path: task)
+    cfg = EvalConfig('architect-probe', 'claude', 'opus', 'high', role=RoleUnderTest.ARCHITECT)
+    await runner.run_architect_eval(
+        Path('/fake/task.json'), cfg, None, memory_endpoint='http://127.0.0.1:9',
+        deps=recorder.deps(), usage_gate=None, **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+class TestArchitectCellProfile:
+    async def test_the_profile_builder_builds_the_config_once_before_the_worktree(
+        self, monkeypatch,
+    ):
+        recorder = _ArchitectCellRecorder()
+        with pytest.raises(_WorktreeReached):
+            await _run_profiled_architect_cell(
+                monkeypatch, recorder,
+                profile=CellProfile(recorder.builder, fixture_task_gate),
+            )
+
+        assert recorder.events == ['build', 'create_worktree']
+        (call,) = recorder.builder_calls
+        assert call['memory_endpoint'] == 'http://127.0.0.1:9'
+        assert call['task']['id'] == 'df_task_2605'
+        assert call['config'].name == 'architect-probe'
+
+    async def test_without_a_profile_the_corpus_builder_builds_the_config(
+        self, monkeypatch,
+    ):
+        recorder = _ArchitectCellRecorder()
+        monkeypatch.setattr(runner, 'build_eval_orch_config', recorder.builder)
+        with pytest.raises(_WorktreeReached):
+            await _run_profiled_architect_cell(monkeypatch, recorder)
+
+        assert recorder.events == ['build', 'create_worktree']
+
+    async def test_a_refusing_builder_raises_before_any_worktree_is_cut(self, monkeypatch):
+        recorder = _ArchitectCellRecorder(refuse=True)
+        with pytest.raises(_BuilderRefused):
+            await _run_profiled_architect_cell(
+                monkeypatch, recorder,
+                profile=CellProfile(recorder.builder, fixture_task_gate),
+            )
+
+        assert recorder.events == ['build']
