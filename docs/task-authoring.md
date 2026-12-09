@@ -2282,6 +2282,16 @@ Tier-A blessed. Only the status writers write it: `set_task_status` and
 `deferral_write_authority`; an unchanged echo of the stored record passes.
 Its shapes and use are §9 "Deferring a task".
 
+`merge_rejoin` is a registered submodel
+(`shared/src/shared/merge_rejoin_record.py::MergeRejoinRecord`, cardinality
+dict), machine-only and deliberately neither Tier-A blessed nor
+`x_`-namespaced. It holds a restart rejoin's `stamp` and the `count` of
+rejoins since the task last landed (plans/one-merge-request-per-task-prd.md
+D18, D19). Its writers are the recovered-merge owner, which stamps it; the
+rejoining workflow, which consumes the stamp; and `Scheduler.mark_done`,
+which resets it. Each writes the one key in merge mode. Authors must not
+write it. Operator meaning: `OPERATIONS.md` §"Restart rejoin".
+
 `superseded_by` and `cancel_dispositions` are the cancel-with-children
 vocabulary (contract `plans/cancel-with-children-prd.md` §4.8). Their shapes
 live in `shared/src/shared/cancel_dispositions.py`; read them there. A

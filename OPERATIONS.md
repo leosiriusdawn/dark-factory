@@ -2603,6 +2603,55 @@ held for as long as its request is live. The two-pass count starts only once
 the request resolves without landing (blocked, cancelled, or superseded into
 a train that derailed). Re-read the task after any non-landed outcome.
 
+### Restart rejoin: a recovered merge request that failed fixably (task 10216)
+
+A merge request recovered from the journal at startup has no workflow
+awaiting it. When it fails in a way the task's own workflow can fix, the
+task is sent back to that workflow at the merge phase instead of being
+blocked. The outcomes that rejoin are the keys of
+`orchestrator/src/orchestrator/recovered_merge_owner.py::REJOIN_ON`; read the
+table there. In short: a content conflict with main, and a red merge verify.
+Every other outcome keeps the task-7277 behaviour: the task is blocked and
+one L1 is filed.
+
+**The record.** A rejoin writes the task's `merge_rejoin` metadata record
+(`shared/src/shared/merge_rejoin_record.py::MergeRejoinRecord`): a `stamp`
+naming the request, its outcome kind, reason, branch tip, files and
+`stamped_at`, and a `count` of rejoins since the task last landed. The stamp
+is written before the task is moved to `pending`. The count is bounded at 2;
+a third fixable failure before a landing blocks the task and files the L1
+instead. The record is reset when the task goes `done`.
+
+**The workflow side.** On its next dispatch the workflow consumes the stamp
+(the count is kept). If the worktree still contains the stamped tip and the
+plan lists files, it goes straight to the merge phase, skipping planning,
+execution and review. Otherwise it runs the full pipeline.
+
+**The event.** Each step emits `task_rejoined_merge` with `step`:
+`stamped` (the owner wrote the stamp), `entered_merge_phase`, or
+`fell_through` with a `cause` of `no_plan`, `plan_has_no_files` or
+`work_missing`.
+
+**The held files.** The task keeps the files its recovered request held
+from startup until it is dispatched again, so no other task takes them in
+between. The stamp owns that hold, and a restart restores it from the stamp
+(`lock_acquired` with reason `rejoin_stamp`). At dispatch the task's own
+files are added to the held ones; nothing is released. The hold ends early
+only if the task goes `done` or `cancelled`.
+
+**The wait bound.** `merge_rejoin.max_wait_secs` (default 21600, six hours;
+green tier, read at each pass) bounds how long a stamped task may wait for
+its dispatch. The `rejoin-wait` service runs on
+`stranded_reconcile_interval_secs` and files one `merge_request_stuck` L1
+from `harness-rejoin-wait` per overdue stamp. The hold is kept. The key is
+deliberately absent from project yaml until every orchestrator has restarted
+on this code.
+
+**What you do with that L1.** Find out why the task is not dispatching: its
+dependencies, a pin, run-slot pressure, or a status that is no longer
+`pending`. If the work should not land, cancel the task; that releases the
+hold. If it should, clear what blocks the dispatch and close the L1.
+
 ### Bringing up or checking a verify host (roster file, task 11733)
 
 The roster file, the contract and both scripts are described in SETUP.md §12;
