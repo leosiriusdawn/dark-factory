@@ -18,6 +18,7 @@ GIT_READ_TIMEOUT_SECS = 60.0
 
 _STDERR_TAIL_CHARS = 500
 _PLAIN_FILE_MODE = '100644'
+_GITLINK_MODE = '160000'
 _MODE_LOOKUP_PATHS_PER_CALL = 1000
 _OBJECT_LINE = re.compile(r'([0-9a-f]{40}|[0-9a-f]{64}) (blob|tree|commit)')
 _BLOB_HEADER = re.compile(rb'(?:[0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)')
@@ -41,7 +42,7 @@ _ENTRY_TYPE_OF_MODE = {
     '100755': EntryType.FILE,
     '120000': EntryType.SYMLINK,
     '040000': EntryType.DIRECTORY,
-    '160000': EntryType.SUBMODULE,
+    _GITLINK_MODE: EntryType.SUBMODULE,
 }
 
 
@@ -49,6 +50,14 @@ _ENTRY_TYPE_OF_MODE = {
 class DirectoryEntry:
     name: str
     type: EntryType
+
+
+@dataclass(frozen=True)
+class Gitlink:
+    """A submodule entry of a tree: its path and the commit it pins."""
+
+    path: str
+    commit: str
 
 
 @dataclass(frozen=True)
@@ -117,6 +126,48 @@ async def directory_entries(
             DirectoryEntry(item.name, _entry_type(item.mode, path, tree)) for item in listed
         ))
     return listings
+
+
+async def gitlinks(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, Gitlink | None]:
+    """{path: the gitlink at or above it in *tree*, None where there is none}.
+
+    One batch-check over every ancestor-or-self prefix; a prefix batch-check
+    reports missing is looked up in its parent's listing, since batch-check
+    reports a gitlink whose commit is not in the store as missing."""
+    wanted = list(dict.fromkeys(paths))
+    found = await _objects(repo, tree, (prefix for path in wanted for prefix in _prefixes(path)))
+    listings: dict[str, tuple[_ListedEntry, ...]] = {}
+    return {path: await _gitlink_above(repo, tree, path, found, listings) for path in wanted}
+
+
+async def _gitlink_above(
+    repo: Path, tree: str, path: str,
+    found: dict[str, tuple[str, str] | None], listings: dict[str, tuple[_ListedEntry, ...]],
+) -> Gitlink | None:
+    """Walk *path*'s prefixes shallow to deep; the first that is not a tree decides."""
+    parent = tree
+    for prefix in _prefixes(path):
+        entry = found[prefix]
+        if entry is not None and entry[1] == 'tree':
+            parent = entry[0]
+            continue
+        if entry is not None:
+            return Gitlink(prefix, entry[0]) if entry[1] == 'commit' else None
+        if parent not in listings:
+            listings[parent] = await _tree_listing(repo, parent)
+        name = prefix.rpartition('/')[2]
+        return next(
+            (Gitlink(prefix, item.oid) for item in listings[parent]
+             if item.name == name and item.mode == _GITLINK_MODE),
+            None,
+        )
+    return None
+
+
+def _prefixes(path: str) -> list[str]:
+    """'a/b/c' -> ['a', 'a/b', 'a/b/c']; '' has none."""
+    parts = path.split('/') if path else []
+    return ['/'.join(parts[:depth]) for depth in range(1, len(parts) + 1)]
 
 
 def _entry_type(mode: str, path: str, tree: str) -> EntryType:
