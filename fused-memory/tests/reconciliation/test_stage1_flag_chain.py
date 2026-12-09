@@ -123,6 +123,25 @@ async def test_chain_publishes_false_absence_drop_count():
 
 
 @pytest.mark.asyncio
+async def test_chain_publishes_a_zero_stat_for_each_task_state_and_systemic_filter():
+    unrelated = _flag('100', 'missing_deliverable')
+
+    outcome = await _run(
+        [unrelated],
+        _context(_taskmaster_returning({'id': '100', 'title': 'real task 100', 'status': 'pending'})),
+    )
+
+    assert [f['task_id'] for f in outcome.kept_flags] == ['100']
+    for stat_key in (
+        'terminal_metadata_flags_dropped',
+        'stale_bulk_get_statuses_flags_dropped',
+        'systemic_pattern_already_tracked_dropped',
+        'false_absence_flags_dropped',
+    ):
+        assert outcome.stats[stat_key] == 0, stat_key
+
+
+@pytest.mark.asyncio
 async def test_resolving_drops_are_acknowledged_and_dedup_suppressions_are_not():
     resolved = _flag('3438', 'task_absent')
     suppressed = _flag('200', 'missing_deliverable')

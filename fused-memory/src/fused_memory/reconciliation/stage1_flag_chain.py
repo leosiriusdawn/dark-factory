@@ -42,12 +42,16 @@ from fused_memory.reconciliation.flag_dedup import (
     dedup_flags,
     filter_accounted_cluster_growth_flags,
     filter_already_recorded_caveat_flags,
-    filter_already_tracked_systemic_patterns,
     filter_entity_standing_decisions,
-    filter_false_absence_flags,
-    filter_stale_bulk_get_statuses_flags,
     filter_stale_count_snapshot_corrections,
     filter_style_only_authorship_flags,
+)
+from fused_memory.reconciliation.flag_filters.systemic_pattern import (
+    filter_already_tracked_systemic_patterns,
+)
+from fused_memory.reconciliation.flag_filters.task_state_refutations import (
+    filter_false_absence_flags,
+    filter_stale_bulk_get_statuses_flags,
     filter_terminal_metadata_flags,
 )
 from fused_memory.reconciliation.flag_identity import compute_marker_signature

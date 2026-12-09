@@ -27,7 +27,7 @@ from _merged_branch_repo import (
 
 from fused_memory.models.reconciliation import EventSource, EventType, ReconciliationEvent
 from fused_memory.reconciliation.cli_stage_runner import FINDING_ITEM_SCHEMA
-from fused_memory.reconciliation.flag_dedup import (
+from fused_memory.reconciliation.flag_filters.task_state_refutations import (
     STALE_METADATA_FAMILY,
     TASK_ABSENCE_FAMILY,
 )
