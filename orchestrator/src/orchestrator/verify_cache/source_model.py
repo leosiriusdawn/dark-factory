@@ -16,6 +16,9 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
+from typing import TypeVar
+
+from orchestrator.verify_cache.wire import optional_field, typed_field, wire_fields
 
 RULE_VERSION = 1
 
@@ -623,3 +626,186 @@ def _chain(node: ast.Attribute) -> tuple[Reference | None, ast.expr]:
     if isinstance(base, ast.Name):
         return Reference(base.id, tuple(reversed(rest))), base
     return None, base
+
+
+_WireObject = dict[str, object]
+
+_MODEL_FIELDS = frozenset({'syntax_error', 'statements', 'uses', 'functions', 'classes', 'places'})
+_STATEMENT_FIELDS = frozenset({'kind', 'binds', 'digest', 'references', 'imports', 'stars'})
+_REFERENCE_FIELDS = frozenset({'root', 'rest'})
+_BINDING_FIELDS = frozenset({'name', 'module', 'level', 'imported', 'alias', 'type_checking', 'digest'})
+_STAR_FIELDS = frozenset({'module', 'level', 'type_checking'})
+_FUNCTION_FIELDS = frozenset({'qualname', 'top_level', 'body_digest', 'references', 'local_imports'})
+_LOCAL_IMPORT_FIELDS = frozenset({'binding', 'rest'})
+_PLACE_FIELDS = frozenset({'qualname', 'reason'})
+
+
+def to_wire(model: SourceModel) -> _WireObject:
+    """The model as plain JSON values: what the part store persists and what the rule-version pin hashes."""
+    return {
+        'syntax_error': model.syntax_error,
+        'statements': [_statement_wire(statement) for statement in model.statements],
+        'uses': {name: [list(rest) for rest in sorted(rests)] for name, rests in sorted(model.uses.items())},
+        'functions': [_function_wire(function) for _, function in sorted(model.functions.items())],
+        'classes': list(model.classes),
+        'places': [{'qualname': qualname, 'reason': reason.value} for qualname, reason in model.places],
+    }
+
+
+def from_wire(raw: object) -> SourceModel:
+    """The model *raw* encodes; TypeError naming the field for a missing, extra or mistyped one."""
+    where = 'source_model'
+    fields = wire_fields(raw, _MODEL_FIELDS, where)
+    uses = typed_field(fields, 'uses', dict, where)
+    return SourceModel(
+        syntax_error=optional_field(fields, 'syntax_error', str, where),
+        statements=tuple(
+            _statement_from(item, f'{where}.statements[{i}]') for i, item in enumerate(_list(fields, 'statements', where))
+        ),
+        uses={
+            _text(name, f'{where}.uses'): frozenset(
+                _strings(rest, f'{where}.uses.{name}') for rest in _items(rests, f'{where}.uses.{name}')
+            )
+            for name, rests in uses.items()
+        },
+        functions={
+            function.qualname: function
+            for function in (
+                _function_from(item, f'{where}.functions[{i}]') for i, item in enumerate(_list(fields, 'functions', where))
+            )
+        },
+        classes=_strings(fields['classes'], f'{where}.classes'),
+        places=tuple(_place_from(item, f'{where}.places[{i}]') for i, item in enumerate(_list(fields, 'places', where))),
+    )
+
+
+def _statement_wire(statement: Statement) -> _WireObject:
+    return {
+        'kind': statement.kind.value,
+        'binds': list(statement.binds),
+        'digest': statement.digest,
+        'references': [_reference_wire(reference) for reference in statement.references],
+        'imports': [_binding_wire(binding) for binding in statement.imports],
+        'stars': [{'module': s.module, 'level': s.level, 'type_checking': s.type_checking} for s in statement.stars],
+    }
+
+
+def _reference_wire(reference: Reference) -> _WireObject:
+    return {'root': reference.root, 'rest': list(reference.rest)}
+
+
+def _binding_wire(binding: ImportBinding) -> _WireObject:
+    return {
+        'name': binding.name,
+        'module': binding.module,
+        'level': binding.level,
+        'imported': binding.imported,
+        'alias': binding.alias,
+        'type_checking': binding.type_checking,
+        'digest': binding.digest,
+    }
+
+
+def _function_wire(function: Function) -> _WireObject:
+    return {
+        'qualname': function.qualname,
+        'top_level': function.top_level,
+        'body_digest': function.body_digest,
+        'references': [_reference_wire(reference) for reference in function.references],
+        'local_imports': [{'binding': _binding_wire(b), 'rest': list(rest)} for b, rest in function.local_imports],
+    }
+
+
+def _statement_from(raw: object, where: str) -> Statement:
+    fields = wire_fields(raw, _STATEMENT_FIELDS, where)
+    return Statement(
+        kind=_enum(StatementKind, fields, 'kind', where),
+        binds=_strings(fields['binds'], f'{where}.binds'),
+        digest=typed_field(fields, 'digest', str, where),
+        references=_references(fields, where),
+        imports=tuple(_binding_from(item, f'{where}.imports[{i}]') for i, item in enumerate(_list(fields, 'imports', where))),
+        stars=tuple(_star_from(item, f'{where}.stars[{i}]') for i, item in enumerate(_list(fields, 'stars', where))),
+    )
+
+
+def _references(fields: Mapping[str, object], where: str) -> tuple[Reference, ...]:
+    found = []
+    for i, item in enumerate(_list(fields, 'references', where)):
+        at = f'{where}.references[{i}]'
+        reference = wire_fields(item, _REFERENCE_FIELDS, at)
+        found.append(Reference(typed_field(reference, 'root', str, at), _strings(reference['rest'], f'{at}.rest')))
+    return tuple(found)
+
+
+def _binding_from(raw: object, where: str) -> ImportBinding:
+    fields = wire_fields(raw, _BINDING_FIELDS, where)
+    return ImportBinding(
+        name=typed_field(fields, 'name', str, where),
+        module=typed_field(fields, 'module', str, where),
+        level=typed_field(fields, 'level', int, where),
+        imported=optional_field(fields, 'imported', str, where),
+        alias=optional_field(fields, 'alias', str, where),
+        type_checking=typed_field(fields, 'type_checking', bool, where),
+        digest=typed_field(fields, 'digest', str, where),
+    )
+
+
+def _star_from(raw: object, where: str) -> StarImport:
+    fields = wire_fields(raw, _STAR_FIELDS, where)
+    return StarImport(
+        module=typed_field(fields, 'module', str, where),
+        level=typed_field(fields, 'level', int, where),
+        type_checking=typed_field(fields, 'type_checking', bool, where),
+    )
+
+
+def _function_from(raw: object, where: str) -> Function:
+    fields = wire_fields(raw, _FUNCTION_FIELDS, where)
+    local_imports = []
+    for i, item in enumerate(_list(fields, 'local_imports', where)):
+        at = f'{where}.local_imports[{i}]'
+        pair = wire_fields(item, _LOCAL_IMPORT_FIELDS, at)
+        local_imports.append((_binding_from(pair['binding'], f'{at}.binding'), _strings(pair['rest'], f'{at}.rest')))
+    return Function(
+        qualname=typed_field(fields, 'qualname', str, where),
+        top_level=typed_field(fields, 'top_level', str, where),
+        body_digest=typed_field(fields, 'body_digest', str, where),
+        references=_references(fields, where),
+        local_imports=tuple(local_imports),
+    )
+
+
+def _place_from(raw: object, where: str) -> tuple[str, FallbackReason]:
+    fields = wire_fields(raw, _PLACE_FIELDS, where)
+    return typed_field(fields, 'qualname', str, where), _enum(FallbackReason, fields, 'reason', where)
+
+
+_E = TypeVar('_E', StatementKind, FallbackReason)
+
+
+def _enum(kind: type[_E], fields: Mapping[str, object], name: str, where: str) -> _E:
+    value = typed_field(fields, name, str, where)
+    try:
+        return kind(value)
+    except ValueError:
+        raise TypeError(f'{where}.{name} must be a {kind.__name__}, got {value!r}') from None
+
+
+def _list(fields: Mapping[str, object], name: str, where: str) -> list[object]:
+    return typed_field(fields, name, list, where)
+
+
+def _items(value: object, where: str) -> list[object]:
+    if not isinstance(value, list):
+        raise TypeError(f'{where} must be list, got {type(value).__name__}')
+    return value
+
+
+def _text(value: object, where: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f'{where} must hold str, got {type(value).__name__} {value!r}')
+    return value
+
+
+def _strings(value: object, where: str) -> tuple[str, ...]:
+    return tuple(_text(item, where) for item in _items(value, where))
