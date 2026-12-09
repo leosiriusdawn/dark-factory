@@ -1,4 +1,4 @@
-"""Tests for scripts/legibility/finding_area.py — contract §3's one path → area rule,
+"""Tests for shared/src/shared/finding_area.py — contract §3's one path → area rule,
 read from a project's review briefing and its /review-all overlay."""
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ import re
 from pathlib import Path
 
 import pytest
-from legibility import finding_area
+
+from shared import finding_area
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
