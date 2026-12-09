@@ -36,3 +36,10 @@ EXCLUDED_OUTCOMES: frozenset[EvalOutcome] = frozenset({
 
 def is_excluded_outcome(outcome: str) -> bool:
     return outcome in EXCLUDED_OUTCOMES
+
+
+_RECORDED_VALUES: frozenset[str] = frozenset(o.value for o in EvalOutcome)
+
+
+def is_recorded_outcome(outcome: str) -> bool:
+    return outcome in _RECORDED_VALUES

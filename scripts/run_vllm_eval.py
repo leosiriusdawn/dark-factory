@@ -42,7 +42,7 @@ from orchestrator.evals.configs import (
     EvalConfig,
     get_config_by_name,
 )
-from orchestrator.evals.outcome import EvalOutcome, is_excluded_outcome
+from orchestrator.evals.outcome import EvalOutcome, is_excluded_outcome, is_recorded_outcome
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import WORKFLOW_CELL_TIMEOUT_MINUTES, cell_timeout_minutes
 from orchestrator.evals.snapshots import eval_worktree_root
@@ -1280,7 +1280,7 @@ def log_one_summary(s: EvalSummary) -> None:
             f"outcome={s.outcome} cost={cost} duration={dur} "
             "(a limit, not the model, ended the cell)"
         )
-    elif s.status in EvalOutcome:
+    elif is_recorded_outcome(s.status):
         log(
             f"EVAL FAILED: task={s.task_id} config={s.config_name} "
             f"outcome={s.outcome} cost={cost} duration={dur} "
