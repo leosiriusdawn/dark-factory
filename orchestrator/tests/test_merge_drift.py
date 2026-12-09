@@ -259,6 +259,18 @@ def _local_verdict(sha: str = 'local-sha', request_id: str = 'req-local') -> Vou
 
 
 @dataclasses.dataclass
+class _ManualWindow:
+    """The drift check's sleep port: it records each window asked for and ends when *elapse* is set."""
+
+    requested: list[float] = dataclasses.field(default_factory=list)
+    elapse: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    async def __call__(self, secs: float) -> None:
+        self.requested.append(secs)
+        await self.elapse.wait()
+
+
+@dataclasses.dataclass
 class _DriftScene:
     """A :class:`DriftCheck` over a git_ops double and a REAL allocator with a 'laptop' double.
 
@@ -281,6 +293,7 @@ class _DriftScene:
     halt: bool = False
     benched: list[str] = dataclasses.field(default_factory=list)
     slot_when_benched: list[str] = dataclasses.field(default_factory=list)
+    window: _ManualWindow = dataclasses.field(default_factory=_ManualWindow)
 
     @classmethod
     def build(
@@ -336,6 +349,7 @@ class _DriftScene:
             escalation_queue=lambda: self.escalations,
             on_unavailable=lambda name, _exc: self._bench(name),
             halted=lambda: self.halt,
+            sleep=self.window,
         ))
 
     def _bench(self, name: str) -> None:
@@ -1453,6 +1467,117 @@ class TestAStarvedCheckWarns:
 
         assert scene.store.load().owed_landings == 1
         assert _lane_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
+# task 7316: a leg's slot claim that outlasts one merge verify's budget is reported
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestAnOverdueSlotWaitWarns:
+    """A leg still waiting for its slot after one merge verify's budget gets one WARNING."""
+
+    @pytest.mark.defect('review:7316:8f74bf0a0c17')
+    async def test_the_window_is_the_merge_verify_cold_budget_not_the_warm_fallback(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _DriftScene.build(
+            tmp_path, merge_verify_cold_command_timeout_secs=5400, verify_command_timeout_secs=1800,
+        )
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        legs = await scene.land(scene.check(), _laptop_verdict())
+        await _until(lambda: bool(scene.window.requested))
+
+        assert scene.window.requested == [5400]
+        await scene.allocator.release(merge)
+        await _finished(legs)
+
+    async def test_an_overdue_local_wait_warns_once_and_the_leg_still_runs(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await _until(lambda: bool(scene.window.requested))
+            scene.window.elapse.set()
+            await _until(lambda: bool(_lane_warnings(caplog)))
+            await _settle()
+
+            (overdue,) = _lane_warnings(caplog)
+            assert 'drift-sha' in overdue
+            assert 'local leg' in overdue
+            assert 'local (busy)' in overdue
+            assert f'{scene.window.requested[0]:.0f}s' in overdue
+            assert not legs.done() and scene.slot('local') == 'busy'
+
+            await scene.allocator.release(merge)
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert len(_lane_warnings(caplog)) == 1
+
+    async def test_a_claim_granted_in_time_warns_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+        merge = scene.allocator.acquire_local(lambda: None)
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            await _until(lambda: bool(scene.window.requested))
+            await scene.allocator.release(merge)
+            await _finished(legs)
+            scene.window.elapse.set()
+            await _settle()
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert _lane_warnings(caplog) == []
+
+    async def test_a_free_slot_warns_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            await _finished(await scene.land(scene.check(), _laptop_verdict()))
+            scene.window.elapse.set()
+            await _settle()
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert _lane_warnings(caplog) == []
+
+    async def test_an_overdue_remote_wait_warns_naming_the_remote_host(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, merge_verify_breadth='scoped')
+        merge = scene.allocator.acquire_remote(name='laptop')
+        assert merge is not None
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            legs = await scene.land(scene.check(), _laptop_verdict())
+            assert legs is not None
+            await _until(lambda: bool(scene.window.requested))
+            scene.window.elapse.set()
+            await _until(lambda: bool(_lane_warnings(caplog)))
+            await _settle()
+
+            (overdue,) = _lane_warnings(caplog)
+            assert 'remote leg' in overdue
+            assert 'laptop (busy)' in overdue
+
+            await scene.allocator.release(merge)
+            await _finished(legs)
+
+        assert _outcomes(scene) == [EventType.verdict_parity_ok]
+        assert len(_lane_warnings(caplog)) == 1
 
 
 # ---------------------------------------------------------------------------
