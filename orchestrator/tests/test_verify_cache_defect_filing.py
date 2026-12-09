@@ -1,0 +1,765 @@
+"""The defect-row filing helper: keys, severities and row checks, then whole attempts over a fake task server."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from _fake_task_server import FakeTaskServer
+from shared.finding_key import finding_key
+from shared.testing_sockets import refused_port
+
+from orchestrator.verify_cache.defect_filing import (
+    ChildReadSite,
+    CodeSite,
+    DefectRow,
+    DefectTable,
+    Filed,
+    FilingInProgress,
+    FilingRun,
+    FilingState,
+    Instrument,
+    RunRecordUnreadable,
+    Severity,
+    file_rows,
+    read_run_record,
+    row_key,
+    run_record_path,
+    severity_of,
+)
+
+pytestmark = pytest.mark.medium
+
+_MEMBERS = ('orchestrator', 'fused-memory', 'shared')
+
+
+class _FirstSegmentArea:
+    """A stand-in for the contract §3 rule: a member's top directory, else repo."""
+
+    def area_of(self, anchor: str) -> str:
+        head = anchor.partition('/')[0]
+        return head if head in _MEMBERS else 'repo'
+
+
+RULE = _FirstSegmentArea()
+
+
+def _row(
+    site: CodeSite | ChildReadSite | None = None,
+    table: DefectTable = DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT,
+    *,
+    seconds: float = 1.0,
+    tests: tuple[str, ...] = ('orchestrator/tests/test_x.py::test_y',),
+    statement: str = 'reads the user git configuration',
+) -> DefectRow:
+    return DefectRow(
+        site=site or CodeSite('orchestrator/tests/test_x.py::test_y'),
+        table=table,
+        tests=tests,
+        seconds=seconds,
+        statement=statement,
+    )
+
+
+class TestRowKey:
+    def test_a_code_site_key_is_the_finding_key_of_its_area_anchor_and_table(self) -> None:
+        row = _row(CodeSite('orchestrator/tests/test_x.py::test_y'))
+
+        assert row_key(row, RULE) == finding_key(
+            'orchestrator',
+            'orchestrator/tests/test_x.py::test_y',
+            'kind:depends-on-what-it-should-not',
+        )
+
+    def test_a_child_read_site_is_anchored_child_program_path(self) -> None:
+        site = ChildReadSite(program='git', path='~/.gitconfig')
+        row = _row(site)
+
+        assert site.anchor == 'child:git:~/.gitconfig'
+        assert row_key(row, RULE) == finding_key(
+            'repo', 'child:git:~/.gitconfig', 'kind:depends-on-what-it-should-not',
+        )
+
+    def test_the_table_is_part_of_the_key(self) -> None:
+        site = CodeSite('orchestrator/src/orchestrator/config.py')
+
+        first = row_key(_row(site, DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT), RULE)
+        third = row_key(_row(site, DefectTable.FAILS_ONLY_UNDER_OBSERVATION), RULE)
+
+        assert first != third
+
+    def test_the_same_site_and_table_mint_the_same_key_every_time(self) -> None:
+        site = ChildReadSite(program='git', path='~/.gitconfig')
+
+        assert row_key(_row(site), RULE) == row_key(_row(site, seconds=99.0), RULE)
+
+
+class TestCodeSiteRefusals:
+    @pytest.mark.parametrize('anchor', [
+        '/home/leo/src/dark-factory/orchestrator/x.py',
+        'orchestrator\\src\\x.py',
+        'orchestrator/../shared/x.py',
+        'slug:verify-cache',
+        'child:git:~/.gitconfig',
+        'orchestrator/src/orchestrator/config.py:12',
+        ' orchestrator/src/orchestrator/config.py',
+        'orchestrator/src/orchestrator/config.py ',
+        'orchestrator/tests/test_x.py::TestA::test_b',
+        'orchestrator/tests/test_x.py::',
+        '::TestA.test_b',
+        '',
+    ])
+    def test_an_anchor_outside_the_code_site_form_is_refused(self, anchor: str) -> None:
+        with pytest.raises(ValueError) as refusal:
+            CodeSite(anchor)
+
+        assert repr(anchor) in str(refusal.value)
+
+    def test_the_one_double_colon_frame_form_is_not_refused(self) -> None:
+        site = CodeSite('orchestrator/tests/test_x.py::TestA.test_b')
+
+        assert site.anchor == 'orchestrator/tests/test_x.py::TestA.test_b'
+
+
+class TestChildReadSiteRefusals:
+    @pytest.mark.parametrize(('program', 'path', 'named'), [
+        ('', '~/.gitconfig', "''"),
+        ('git:x', '~/.gitconfig', "'git:x'"),
+        ('my git', '~/.gitconfig', "'my git'"),
+        ('git', '', "''"),
+        ('git', '42', "'child:git:42'"),
+        ('git', '~/.gitconfig ', "'child:git:~/.gitconfig '"),
+        ('git', 'a::b::c', "'child:git:a::b::c'"),
+        ('/usr/bin/git', '~/.gitconfig', "'/usr/bin/git'"),
+    ])
+    def test_a_site_whose_anchor_is_not_reproducible_is_refused(
+        self, program: str, path: str, named: str,
+    ) -> None:
+        with pytest.raises(ValueError) as refusal:
+            ChildReadSite(program=program, path=path)
+
+        assert named in str(refusal.value)
+
+    @pytest.mark.parametrize('under_home', ['', '/.gitconfig', '/.config/git/config'])
+    def test_a_path_in_the_home_is_refused_unless_written_with_a_tilde(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, under_home: str,
+    ) -> None:
+        monkeypatch.setenv('HOME', str(tmp_path))
+        path = f'{tmp_path}{under_home}'
+
+        with pytest.raises(ValueError, match='~/') as refusal:
+            ChildReadSite(program='git', path=path)
+
+        assert repr(path) in str(refusal.value)
+
+    @pytest.mark.parametrize(('program', 'path'), [
+        ('git', '~/.gitconfig'),
+        ('scripts/verify_cache/probe.sh', 'orchestrator/pyproject.toml'),
+        ('git', '/etc/gitconfig'),
+    ])
+    def test_the_contract_forms_are_not_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str, path: str,
+    ) -> None:
+        monkeypatch.setenv('HOME', str(tmp_path))
+
+        assert ChildReadSite(program=program, path=path).anchor == f'child:{program}:{path}'
+
+
+class TestDefectRowRefusals:
+    def test_a_row_without_tests_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='tests'):
+            _row(tests=())
+
+    def test_a_row_with_negative_seconds_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='-1'):
+            _row(seconds=-1.0)
+
+    def test_a_row_without_a_statement_is_refused(self) -> None:
+        with pytest.raises(ValueError, match='statement'):
+            _row(statement='')
+
+
+class TestSeverity:
+    @pytest.mark.parametrize(('table', 'seconds', 'severity'), [
+        (DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, 29.9, Severity.LOW),
+        (DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, 30.0, Severity.MEDIUM),
+        (DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT, 300.0, Severity.HIGH),
+        (DefectTable.FAILS_ONLY_UNDER_OBSERVATION, 1.0, Severity.MEDIUM),
+        (DefectTable.FAILS_ONLY_UNDER_OBSERVATION, 300.0, Severity.HIGH),
+        (DefectTable.CENSUS_WORKING_DIRECTORY, 1.0, Severity.HIGH),
+        (DefectTable.CENSUS_HOME_AND_GIT, 1.0, Severity.HIGH),
+    ])
+    def test_the_time_band_is_raised_to_the_table_floor(
+        self, table: DefectTable, seconds: float, severity: Severity,
+    ) -> None:
+        assert severity_of(_row(table=table, seconds=seconds)) is severity
+
+    def test_severity_values_are_task_priorities(self) -> None:
+        assert {s.value for s in Severity} == {'high', 'medium', 'low'}
+
+
+class TestInstrument:
+    def test_the_report_tables_belong_to_the_report(self) -> None:
+        assert DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT.instrument is Instrument.REPORT
+        assert DefectTable.FAILS_ONLY_UNDER_OBSERVATION.instrument is Instrument.REPORT
+        assert Instrument.REPORT.value == 'verify-cache-report'
+
+    def test_the_census_lists_belong_to_the_census(self) -> None:
+        assert DefectTable.CENSUS_WORKING_DIRECTORY.instrument is Instrument.CENSUS
+        assert DefectTable.CENSUS_HOME_AND_GIT.instrument is Instrument.CENSUS
+        assert Instrument.CENSUS.value == 'verify-cache-env-census'
+
+    def test_each_table_value_is_its_primary_tag(self) -> None:
+        assert [t.value for t in DefectTable] == [
+            'kind:depends-on-what-it-should-not',
+            'kind:fails-only-under-observation',
+            'kind:census-working-directory',
+            'kind:census-home-and-git',
+        ]
+
+    def test_the_run_record_is_one_file_per_instrument_under_data(self, tmp_path: Path) -> None:
+        assert run_record_path(tmp_path, Instrument.REPORT) == (
+            tmp_path / 'data' / 'verify_cache' / 'defect_filing' / 'verify-cache-report.json'
+        )
+
+
+# --- whole attempts over the fake task server ---------------------------------
+
+T0 = datetime(2026, 12, 1, 6, 0, tzinfo=UTC)
+CAP = 10
+WINDOW_HOURS = 24
+H2_HOLD = "under the user's home before the home switch (H2)"
+
+
+def _run(tmp_path: Path, at: datetime, run_id: str = 'run-1') -> FilingRun:
+    return FilingRun(
+        project_root=tmp_path, instrument=Instrument.REPORT, run_id=run_id, at=at, area_rule=RULE,
+    )
+
+
+def _numbered_rows(count: int, holds: Sequence[int] = ()) -> list[DefectRow]:
+    """*count* table-1 rows; row i reaches i % 3 + 1 tests summing 10 * (i + 1) seconds."""
+    return [
+        DefectRow(
+            site=CodeSite(f'orchestrator/src/orchestrator/module_{i:02d}.py::Thing.method'),
+            table=DefectTable.DEPENDS_ON_WHAT_IT_SHOULD_NOT,
+            tests=tuple(f'orchestrator/tests/test_m{i:02d}.py::test_{n}' for n in range(i % 3 + 1)),
+            seconds=10.0 * (i + 1),
+            statement=f'module {i:02d} reads the user git configuration at import',
+            hold=H2_HOLD if i in holds else None,
+        )
+        for i in range(count)
+    ]
+
+
+def _key(row: DefectRow) -> str:
+    return row_key(row, RULE)
+
+
+def _largest(rows: Sequence[DefectRow], count: int) -> list[DefectRow]:
+    return sorted(rows, key=lambda row: (-row.seconds, _key(row)))[:count]
+
+
+async def _attempt(url: str, rows: Sequence[DefectRow], run: FilingRun) -> Filed:
+    return await file_rows(url, rows, cap=CAP, since_last_filing_hours=WINDOW_HOURS, run=run)
+
+
+class TestRow45:
+    """Forty rows, six runs a day: at most ten tasks, never one for a keyed or held site."""
+
+    KEYED_PENDING = (39, 30, 5)
+    KEYED_CANCELLED = 38
+    HELD = (37, 20, 10, 0)
+
+    def _seeded(self, fake: FakeTaskServer) -> list[DefectRow]:
+        rows = _numbered_rows(40, holds=self.HELD)
+        for i in self.KEYED_PENDING:
+            fake.seed('pending', {'x_finding_key': [_key(rows[i])]})
+        fake.seed('cancelled', {'x_finding_key': _key(rows[self.KEYED_CANCELLED])})
+        return rows
+
+    def _fileable(self, rows: list[DefectRow]) -> list[DefectRow]:
+        skipped = {*self.KEYED_PENDING, self.KEYED_CANCELLED, *self.HELD}
+        return [row for i, row in enumerate(rows) if i not in skipped]
+
+    @pytest.mark.asyncio
+    async def test_six_runs_in_a_day_file_ten_tasks_and_never_a_keyed_or_held_site(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        rows = self._seeded(fake)
+        never = {
+            _key(rows[i])
+            for i in (*self.KEYED_PENDING, self.KEYED_CANCELLED, *self.HELD)
+        }
+
+        with fake.serve() as server:
+            attempts = [
+                await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=4 * n), f'run-{n}'))
+                for n in range(6)
+            ]
+
+        expected = {_key(row) for row in _largest(self._fileable(rows), CAP)}
+        created = fake.created_tasks()
+        assert len(created) == CAP
+        assert {task['metadata']['x_finding_key'][0] for task in created} == expected
+        assert never.isdisjoint(fake.submitted_keys())
+        assert all(a.counts()[FilingState.NOT_YET_FILED] == 22 for a in attempts)
+        first, last = attempts[0], attempts[-1]
+        assert first.counts()[FilingState.FILED] == CAP
+        assert first.counts()[FilingState.ALREADY_KEYED] == 4
+        assert first.counts()[FilingState.HELD] == 4
+        assert {o.task_id for o in first.of(FilingState.FILED)} == {task['id'] for task in created}
+        assert last.counts()[FilingState.ALREADY_KEYED] == 14
+        assert last.counts()[FilingState.HELD] == 4
+        assert last.counts()[FilingState.FILED] == 0
+
+    @pytest.mark.asyncio
+    async def test_a_filed_task_carries_the_key_the_run_and_the_source(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = self._seeded(fake)
+        run = _run(tmp_path, T0)
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, rows, run)
+
+        by_key = {_key(row): row for row in rows}
+        assert len(filed.of(FilingState.FILED)) == CAP
+        for outcome in filed.of(FilingState.FILED):
+            assert outcome.task_id is not None
+            task = fake.task(outcome.task_id)
+            row = by_key[outcome.key]
+            assert task['metadata'] == {
+                'x_finding_key': [outcome.key],
+                'x_finding_run': run.run_id,
+                'source': 'verify-cache-report',
+            }
+            assert task['priority'] == severity_of(row).value
+            assert row.site.anchor in task['title']
+            assert row.statement in task['description']
+            assert outcome.key in task['description']
+            assert f'Tests affected: {len(row.tests)}' in task['description']
+
+    @pytest.mark.asyncio
+    async def test_the_window_reopens_after_the_interval(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = self._seeded(fake)
+
+        with fake.serve() as server:
+            await _attempt(server.url, rows, _run(tmp_path, T0))
+            last_in_window = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=20)))
+            seventh = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=24)))
+
+        assert last_in_window.counts()[FilingState.FILED] == 0
+        largest = _largest(self._fileable(rows), 2 * CAP)
+        assert {o.key for o in seventh.of(FilingState.FILED)} == {_key(row) for row in largest[CAP:]}
+        assert seventh.counts()[FilingState.NOT_YET_FILED] == 12
+        assert len(fake.created_tasks()) == 2 * CAP
+
+    @pytest.mark.asyncio
+    async def test_the_run_record_holds_the_stamp_and_the_attempt(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = self._seeded(fake)
+
+        with fake.serve() as server:
+            await _attempt(server.url, rows, _run(tmp_path, T0))
+
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_filing_at == T0
+        assert record.last_attempt is not None
+        assert record.last_attempt.server_answered is True
+        assert record.last_attempt.submitted == CAP
+        assert record.last_attempt.lookup_calls == 40
+
+
+class TestOneAttemptAtATime:
+    @pytest.mark.asyncio
+    async def test_an_attempt_begun_while_another_runs_is_refused_and_files_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        rows = _numbered_rows(2 * CAP)
+
+        with fake.serve() as server:
+            running, overlapping = await asyncio.gather(
+                _attempt(server.url, rows, _run(tmp_path, T0, 'run-a')),
+                _attempt(server.url, rows, _run(tmp_path, T0, 'run-b')),
+                return_exceptions=True,
+            )
+            later = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=1), 'run-c'))
+
+        assert isinstance(running, Filed)
+        assert running.counts()[FilingState.FILED] == CAP
+        assert isinstance(overlapping, FilingInProgress)
+        assert later.server_answered is True
+        assert len(fake.calls('submit_task')) == CAP
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_attempt is not None and record.last_attempt.run_id == 'run-c'
+
+
+class TestRefusedBeforeAnyCall:
+    @pytest.mark.asyncio
+    async def test_a_row_of_another_instrument_is_refused(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        census_row = _row(table=DefectTable.CENSUS_HOME_AND_GIT)
+
+        with fake.serve() as server, pytest.raises(ValueError, match='kind:census-home-and-git'):
+            await _attempt(server.url, [census_row], _run(tmp_path, T0))
+
+        assert fake.calls() == ()
+
+    @pytest.mark.asyncio
+    async def test_two_rows_with_one_key_are_refused(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        twin = _row(seconds=5.0)
+
+        with fake.serve() as server, pytest.raises(ValueError, match=_key(twin)):
+            await _attempt(server.url, [_row(seconds=1.0), twin], _run(tmp_path, T0))
+
+        assert fake.calls() == ()
+
+
+class TestTicketStatuses:
+    """One fileable row; the fake scripts what its ticket resolves to."""
+
+    @staticmethod
+    def _row() -> DefectRow:
+        return _numbered_rows(1)[0]
+
+    @staticmethod
+    async def _attempts(
+        fake: FakeTaskServer, tmp_path: Path, rows: Sequence[DefectRow], *hours: float,
+    ) -> list[Filed]:
+        with fake.serve() as server:
+            return [
+                await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=h), f'run-{n}'))
+                for n, h in enumerate(hours)
+            ]
+
+    @pytest.mark.parametrize('existing', [
+        ['fk-aaaaaaaaaaaa', 'fk-bbbbbbbbbbbb'], 'fk-cccccccccccc',
+    ], ids=['list', 'scalar'])
+    @pytest.mark.asyncio
+    async def test_a_combine_adds_the_key_to_the_target_task(
+        self, tmp_path: Path, existing: list[str] | str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        target = fake.seed('pending', {'x_finding_key': existing})
+        fake.script_next_ticket(_key(row), {'status': 'combined', 'task_id': target})
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
+
+        old = existing if isinstance(existing, list) else [existing]
+        assert fake.task(target)['metadata']['x_finding_key'] == [*old, _key(row)]
+        [filed] = first.of(FilingState.FILED)
+        assert filed.task_id == target
+        [keyed] = second.of(FilingState.ALREADY_KEYED)
+        assert keyed.task_id == target
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.parametrize(('status', 'reason'), [
+        ('refused', 'premise_cancelled'), ('cancelled', 'user_cancelled'),
+    ])
+    @pytest.mark.asyncio
+    async def test_a_refused_or_cancelled_ticket_drops_the_key_for_good(
+        self, tmp_path: Path, status: str, reason: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': status, 'reason': reason})
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
+
+        [dropped] = first.of(FilingState.DROPPED)
+        assert dropped.reason == reason
+        entry = read_run_record(tmp_path, Instrument.REPORT).dropped[_key(row)]
+        assert (entry.status, entry.reason, entry.ticket) == (status, reason, dropped.ticket)
+        assert entry.ticket is not None
+        assert second.counts()[FilingState.DROPPED] == 1
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.parametrize('combine_step', ['get_task', 'update_task'])
+    @pytest.mark.asyncio
+    async def test_a_combine_whose_key_was_not_written_is_completed_at_the_next_attempt(
+        self, tmp_path: Path, combine_step: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        target = fake.seed('pending', {'x_finding_key': ['fk-aaaaaaaaaaaa']})
+        fake.script_next_ticket(_key(row), {'status': 'combined', 'task_id': target})
+        fake.refuse_next(combine_step)
+
+        first, second, third = await self._attempts(fake, tmp_path, [row], 0, 1, 2)
+
+        [awaiting] = first.of(FilingState.AWAITING_TICKET)
+        [filed] = second.of(FilingState.FILED)
+        assert (filed.ticket, filed.task_id) == (awaiting.ticket, target)
+        assert fake.task(target)['metadata']['x_finding_key'] == ['fk-aaaaaaaaaaaa', _key(row)]
+        [keyed] = third.of(FilingState.ALREADY_KEYED)
+        assert keyed.task_id == target
+        assert len(fake.calls('resolve_ticket')) == 2
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_submission_that_gets_no_ticket_leaves_the_window_open(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.refuse_next('submit_task')
+
+        with fake.serve() as server:
+            first = await _attempt(server.url, [row], _run(tmp_path, T0))
+            after_first = read_run_record(tmp_path, Instrument.REPORT)
+            second = await _attempt(server.url, [row], _run(tmp_path, T0 + timedelta(hours=1)))
+
+        [unfiled] = first.of(FilingState.NOT_YET_FILED)
+        assert unfiled.reason is not None and 'ToolError' in unfiled.reason
+        assert after_first.last_filing_at is None
+        assert after_first.tickets == {}
+        assert second.counts()[FilingState.FILED] == 1
+        assert read_run_record(tmp_path, Instrument.REPORT).last_filing_at == T0 + timedelta(hours=1)
+        assert len(fake.calls('submit_task')) == 2
+
+    @pytest.mark.parametrize('reason', ['server_restart', 'unknown_ticket'])
+    @pytest.mark.asyncio
+    async def test_a_retryable_failure_is_resubmitted_once_and_then_files(
+        self, tmp_path: Path, reason: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': reason})
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
+
+        assert first.counts()[FilingState.NOT_YET_FILED] == 1
+        assert fake.submitted_keys() == (_key(row), _key(row))
+        assert second.counts()[FilingState.FILED] == 1
+
+    @pytest.mark.asyncio
+    async def test_an_open_ticket_the_server_lost_is_resubmitted_when_the_window_opens(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(
+            _key(row), {'status': 'pending', 'reason': 'wait_timeout'},
+            {'status': 'failed', 'reason': 'unknown_ticket'},
+        )
+
+        first, second, third = await self._attempts(fake, tmp_path, [row], 0, 1, 25)
+
+        assert first.counts()[FilingState.AWAITING_TICKET] == 1
+        [unfiled] = second.of(FilingState.NOT_YET_FILED)
+        assert unfiled.ticket is None
+        assert len(fake.calls('submit_task')) == 2
+        assert third.counts()[FilingState.FILED] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_second_server_restart_drops_the_key(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        restart = {'status': 'failed', 'reason': 'server_restart'}
+
+        with fake.serve() as server:
+            fake.script_next_ticket(_key(row), restart)
+            await _attempt(server.url, [row], _run(tmp_path, T0))
+            fake.script_next_ticket(_key(row), restart)
+            second = await _attempt(server.url, [row], _run(tmp_path, T0 + timedelta(hours=25)))
+            await _attempt(server.url, [row], _run(tmp_path, T0 + timedelta(hours=50)))
+
+        assert second.counts()[FilingState.DROPPED] == 1
+        assert len(fake.calls('submit_task')) == 2
+
+    @pytest.mark.asyncio
+    async def test_any_other_failure_drops_the_key_at_once(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'worker_dead'})
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
+
+        assert first.counts()[FilingState.DROPPED] == 1
+        assert second.counts()[FilingState.DROPPED] == 1
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.parametrize('open_status', ['pending', 'awaiting_curation'])
+    @pytest.mark.asyncio
+    async def test_an_open_ticket_is_resolved_again_never_resubmitted(
+        self, tmp_path: Path, open_status: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(
+            _key(row), {'status': open_status, 'reason': 'wait_timeout'}, {'status': 'created'},
+        )
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 1)
+
+        [awaiting] = first.of(FilingState.AWAITING_TICKET)
+        assert awaiting.ticket is not None
+        assert fake.calls('resolve_ticket')[-1]['ticket'] == awaiting.ticket
+        assert len(fake.calls('resolve_ticket')) == 2
+        assert len(fake.calls('submit_task')) == 1
+        [filed] = second.of(FilingState.FILED)
+        assert filed.task_id == fake.created_tasks()[0]['id']
+
+    @pytest.mark.asyncio
+    async def test_a_recorded_ticket_is_followed_after_its_row_is_gone(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'created'})
+
+        with fake.serve() as server:
+            first = await _attempt(server.url, [row], _run(tmp_path, T0))
+            second = await _attempt(server.url, [], _run(tmp_path, T0 + timedelta(hours=1)))
+            third = await _attempt(server.url, [], _run(tmp_path, T0 + timedelta(hours=2)))
+
+        assert first.counts()[FilingState.AWAITING_TICKET] == 1
+        assert second.outcomes == () and third.outcomes == ()
+        assert [call['value'] for call in fake.calls('find_tasks_by_metadata')] == [_key(row)] * 3
+        assert len(fake.calls('resolve_ticket')) == 2
+        assert len(fake.created_tasks()) == 1
+        assert _key(row) not in read_run_record(tmp_path, Instrument.REPORT).tickets
+
+    @pytest.mark.asyncio
+    async def test_a_key_awaiting_resubmission_leaves_the_record_once_its_row_is_gone(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'server_restart'})
+
+        with fake.serve() as server:
+            await _attempt(server.url, [row], _run(tmp_path, T0))
+            freed = read_run_record(tmp_path, Instrument.REPORT).tickets[_key(row)]
+            await _attempt(server.url, [], _run(tmp_path, T0 + timedelta(hours=1)))
+            lookups_before = len(fake.calls('find_tasks_by_metadata'))
+            await _attempt(server.url, [], _run(tmp_path, T0 + timedelta(hours=2)))
+
+        assert freed.ticket is None
+        assert read_run_record(tmp_path, Instrument.REPORT).tickets == {}
+        [probe] = fake.calls('find_tasks_by_metadata')[lookups_before:]
+        assert 'value' not in probe
+
+
+class TestLookupFact:
+    """Every attempt asks the task server, and records whether it answered."""
+
+    @pytest.mark.asyncio
+    async def test_nothing_to_file_still_looks_every_key_up(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        filed_row, held_row, keyed_row = _numbered_rows(3, holds=(1,))
+        rows = [filed_row, held_row, keyed_row]
+        fake.seed('done', {'x_finding_key': [_key(keyed_row)]})
+
+        with fake.serve() as server:
+            await _attempt(server.url, rows, _run(tmp_path, T0))
+            lookups_before = len(fake.calls('find_tasks_by_metadata'))
+            second = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=25)))
+
+        second_lookups = fake.calls('find_tasks_by_metadata')[lookups_before:]
+        assert sorted(call['value'] for call in second_lookups) == sorted(_key(row) for row in rows)
+        assert len(fake.calls('submit_task')) == 1
+        assert second.server_answered is True
+        assert second.counts()[FilingState.ALREADY_KEYED] == 2
+        assert second.counts()[FilingState.HELD] == 1
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_filing_at == T0
+        assert record.last_attempt is not None
+        assert record.last_attempt.server_answered is True
+        assert record.last_attempt.lookup_calls == 3
+        assert record.last_attempt.submitted == 0
+
+    @pytest.mark.asyncio
+    async def test_no_rows_sends_one_probe(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, [], _run(tmp_path, T0))
+
+        [probe] = fake.calls('find_tasks_by_metadata')
+        assert 'value' not in probe
+        assert probe['key'] == 'x_finding_key'
+        assert filed.server_answered is True
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_attempt is not None
+        assert record.last_attempt.server_answered is True
+        assert record.last_attempt.lookup_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_server_files_nothing_and_says_so(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        dropped_row, awaiting_row, held_row, new_row = _numbered_rows(4, holds=(2,))
+        fake.script_next_ticket(_key(dropped_row), {'status': 'refused', 'reason': 'premise_cancelled'})
+        fake.script_next_ticket(_key(awaiting_row), {'status': 'pending', 'reason': 'wait_timeout'})
+        with fake.serve() as server:
+            await _attempt(server.url, [dropped_row, awaiting_row, held_row], _run(tmp_path, T0))
+        before = read_run_record(tmp_path, Instrument.REPORT)
+
+        with refused_port() as port:
+            filed = await _attempt(
+                f'http://127.0.0.1:{port}', [dropped_row, awaiting_row, held_row, new_row],
+                _run(tmp_path, T0 + timedelta(hours=25)),
+            )
+
+        assert filed.server_answered is False
+        assert filed.lookup_failure is not None and '0 of 4 lookups answered' in filed.lookup_failure
+        assert [o.state for o in filed.outcomes] == [
+            FilingState.DROPPED, FilingState.AWAITING_TICKET, FilingState.HELD, FilingState.NOT_YET_FILED,
+        ]
+        assert filed.outcomes[1].ticket == before.tickets[_key(awaiting_row)].ticket
+        after = read_run_record(tmp_path, Instrument.REPORT)
+        assert after.last_attempt is not None
+        assert after.last_attempt.server_answered is False
+        assert after.last_attempt.failure == filed.lookup_failure
+        assert after.last_attempt.lookup_calls == 0
+        assert (after.tickets, after.dropped, after.last_filing_at) == (
+            before.tickets, before.dropped, before.last_filing_at,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_lookup_refused_for_one_key_files_nothing(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        rows = _numbered_rows(3)
+        fake.refuse_lookup(_key(rows[1]))
+
+        with fake.serve() as server:
+            filed = await _attempt(server.url, rows, _run(tmp_path, T0))
+
+        assert filed.server_answered is False
+        assert filed.lookup_failure is not None and 'ToolError' in filed.lookup_failure
+        assert '2 of 3 lookups answered' in filed.lookup_failure
+        assert filed.counts()[FilingState.NOT_YET_FILED] == 3
+        assert fake.calls('submit_task') == ()
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_attempt is not None
+        assert record.last_attempt.server_answered is False
+        assert record.last_attempt.failure == filed.lookup_failure
+        assert record.last_attempt.lookup_calls == 3
+        assert record.last_filing_at is None
+
+    @pytest.mark.parametrize('text', [
+        '{not json',
+        '{"format": 99, "last_filing_at": null, "last_attempt": null, "tickets": {}, "dropped": {}}',
+        '{"format": 1, "last_filing_at": null, "tickets": {}, "dropped": {}}',
+        '{"format": 1, "last_filing_at": null, "last_attempt": null, "tickets": [], "dropped": {}}',
+        '{"format": 1, "last_filing_at": null, "last_attempt": null,'
+        ' "tickets": {"fk-aaaaaaaaaaaa": {"ticket": null, "submits": true}}, "dropped": {}}',
+    ], ids=['invalid-json', 'unknown-format', 'missing-field', 'wrong-type', 'boolean-count'])
+    @pytest.mark.asyncio
+    async def test_an_unreadable_run_record_stops_the_attempt_before_any_call(
+        self, tmp_path: Path, text: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        path = run_record_path(tmp_path, Instrument.REPORT)
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+
+        with fake.serve() as server, pytest.raises(RunRecordUnreadable) as unreadable:
+            await _attempt(server.url, _numbered_rows(2), _run(tmp_path, T0))
+
+        assert str(path) in str(unreadable.value)
+        assert fake.calls() == ()

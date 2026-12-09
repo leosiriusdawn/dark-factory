@@ -249,6 +249,8 @@ never "no match": the finding goes on to step 3, since holding on a
 deterministic refusal would strand it on every run, and the report records
 against that finding that step 2 did not run.
 
+The lane instruments of §13 follow this protocol with the departures listed there.
+
 ## 9. Consumption between instruments
 
 Each instrument reads the others' latest reports as inputs and records
@@ -351,3 +353,99 @@ measurements and claims; a defence of a decision made in deliberation
 goes in the program doc or the task record; rationale that must outlive
 the run goes in `docs/` with a pointer from the code. A report is never
 the home of a rule.
+
+## 13. Lane instruments: the verify cache's stage-1 report and the test-environment census
+
+Two lane commands file findings with no human in the run.
+`verify-cache-report` (`orchestrator verify-cache report`) files its table 1,
+"Depends on what it should not", and its table 3, "Fails only under
+observation", once a test has been flagged in three observed passes running.
+`verify-cache-env-census` files a test that fails in two censuses running,
+per switch. Both file through one helper,
+`orchestrator/src/orchestrator/verify_cache/defect_filing.py::file_rows`. A
+row is one site, and one task is filed per site. The report's tables 2 and 4
+are structural and file nothing (§6). The spec is
+`plans/verify-result-cache-prd-a7-per-test.md` A7.4 and A7.20.
+
+They follow §8 with three departures:
+
+1. **No step 2.** A semantic match needs a reader. Step 1 runs, then step 3.
+2. **The run record is a file under the main checkout's `data/`**,
+   `data/verify_cache/defect_filing/<lane command>.json`, not a committed
+   report, because a lane command cannot commit. It records, for each
+   attempt, whether the task server answered the key lookup.
+3. **A task that carries the key is never filed again**, whatever its
+   status: open, `done`, or `cancelled` with or without
+   `x_acceptance_reason`. This replaces steps 1b and 1c for these
+   instruments.
+
+**Anchor.** A frame or a module takes §1's `path::Type.method` or `path`
+form. A file a child process reads is anchored `child:<program>:<path>`
+(open question 16 of the spec). The program is written repo-relative when
+it is tracked and by its file name otherwise. The path is written `~/…`
+under the user's home, repo-relative inside the checkout and absolute
+otherwise. So the key is reproducible from the row and the same on every
+host. The helper refuses an absolute program and a path in the home not
+written `~/…`. An anchor is already in §2's normal form; the helper refuses one that
+is not (a pytest node id `path::Class::test` is written `path::Class.test`).
+The area is §3's rule applied to the anchor. A `child:` anchor lies
+under no member and takes `repo`.
+
+**Primary tags**, one per table:
+
+| Lane command | Table | Primary tag |
+|---|---|---|
+| `verify-cache-report` | 1, Depends on what it should not | `kind:depends-on-what-it-should-not` |
+| `verify-cache-report` | 3, Fails only under observation | `kind:fails-only-under-observation` |
+| `verify-cache-env-census` | the working-directory list (`--check working-directory`) | `kind:census-working-directory` |
+| `verify-cache-env-census` | the home-and-git list (`--check home-and-git`) | `kind:census-home-and-git` |
+
+**Severity** (open question 10). A band by the row's summed test time:
+`high` at 300 s or more, `medium` at 30 s or more, `low` below. The band is
+raised to a floor per table: table 1 `low`, table 3 `medium`, both census
+lists `high`, because each failing test holds its switch's predicate.
+
+**Metadata.** §8's `x_finding_key` (a list), `x_finding_run` (the attempt's
+run id) and `source` (the lane command's name). Never `metadata.defects`:
+these are test-quality findings, not correctness defects.
+
+**The cap and the hold.** An instrument makes at most `cap` submissions in
+any window of its filing interval, by a last-filing stamp in the run record.
+Every submission counts, a resubmission included. Rows are taken largest
+summed test time first, and rows over the cap are counted "not yet filed".
+Rows the caller holds are not filed: the report holds rows under the user's
+home until the home switch (H2) has landed.
+
+**Tickets**, by `skills/_shared/ticket-failure-handling.md`, with two
+departures, marked below, because a lane command runs again and again with
+no reader to hand a ticket to:
+
+- `created`: filed.
+- `combined`: the key is added to the target task's `x_finding_key`. The
+  union is written with `update_task(metadata_mode='merge')`, because
+  `additive` keeps an old scalar value.
+- `refused` or `cancelled`: dropped in the run record and never submitted
+  again.
+- `failed`: `server_restart` or `unknown_ticket` is resubmitted once, so a
+  key is submitted at most twice. Any other reason is dropped. Departure:
+  `unknown_ticket` is resubmitted at any resolve, not only when a second
+  resolve of an open ticket returns it.
+- `pending` or `awaiting_curation`: resolved again at the next attempt,
+  never resubmitted. Departure: an open ticket is resolved at every attempt
+  until it is decided, not at most twice.
+
+A submitted key stays in the run record until a lookup finds it on a task.
+A key waiting to be resubmitted holds no ticket, so it also leaves once its
+row is gone.
+
+**The lookup.** Every attempt looks up the keys of all its rows, held ones
+included, and of every ticket in its run record. It calls the task server
+even when it has nothing to file. An attempt whose lookup was not answered
+in full files and resolves nothing, and records that it was not answered
+and how many of its lookups were.
+
+**One attempt at a time.** An attempt holds an exclusive lock on its run
+record's `.lock` sibling from reading the record to writing it. An attempt
+by the same lane command that begins meanwhile, say a hand-run report
+during the lane's own pass, raises `FilingInProgress` before any call and
+files nothing, so two attempts cannot both find the window open.
