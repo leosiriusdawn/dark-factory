@@ -34,7 +34,6 @@ from _verify_cache_fixtures import (
     merge_pool,
     module_units,
     pin_interpreter,
-    ran_legs,
     record_outcome,
     record_run,
     task_verify,
@@ -361,8 +360,8 @@ class GateWorkspace:
 
     def ran_tests(self, module: str) -> set[str]:
         """Which of *module*'s tests ran since the last verify started, by name (``t1``, ``flag``...)."""
-        return {name for marker in ran_legs(self.markers) for prefix, _, name in [marker.partition(':')]
-                if prefix == module and name not in _LEGS}
+        return {name for prefix, _, name in (marker.partition(':') for marker in self._marker_runs(legs=False))
+                if prefix == module}
 
     def enforcing(self) -> OrchestratorConfig:
         """The loaded config, its legs failing a test that reads repository state without the repo_state mark."""
@@ -451,8 +450,12 @@ class GateWorkspace:
 
     def leg_runs(self) -> Counter[str]:
         """Each ``<module>:<leg>`` execution since the last verify started, counted: a re-run counts twice."""
+        return self._marker_runs(legs=True)
+
+    def _marker_runs(self, *, legs: bool) -> Counter[str]:
+        """The markers since the last verify started, counted: leg markers when *legs*, test-name markers otherwise."""
         return Counter({marker: runs for marker, runs in marker_counts(self.markers).items()
-                        if marker.partition(':')[2] in _LEGS})
+                        if (marker.partition(':')[2] in _LEGS) == legs})
 
     def ran_legs(self, module: str) -> set[str]:
         """Which legs of *module* ran since the last verify started."""
