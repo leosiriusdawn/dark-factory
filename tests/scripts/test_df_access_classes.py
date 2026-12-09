@@ -5,9 +5,12 @@ filesystem, and the classifier never looks at one.
 """
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
+import exception_register
+import governed_list_agreement
 import pytest
+from shared.governed_exceptions import Policy, governed_exceptions
 
 import df_access_classes as access_classes
 from df_access_classes import (
@@ -25,6 +28,7 @@ from df_access_classes import (
 )
 
 P = PurePosixPath
+REPO_ROOT = Path(__file__).parents[2]
 
 ROOT = P('/home/u/src/repo')
 TREE = TrackedTree(
@@ -327,3 +331,90 @@ def test_every_row_has_a_case() -> None:
     covered = {row for _, _, row, _ in CASES}
 
     assert covered == set(Row), sorted(row.name for row in set(Row) - covered)
+
+
+PLATFORM_PATHS_LIST = governed_exceptions(
+    'df_access_classes.PLATFORM_PATHS',
+    'A path outside the checkout that the platform provides, ignored with everything beneath it because the '
+    'toolchain covers it (plans/verify-result-cache-prd-a7-per-test.md A7.3).',
+    sorted(entry.as_posix() for entry in access_classes.PLATFORM_PATHS),
+    dispositions={
+        '/bin': Policy('inv12-platform-bin'),
+        '/dev': Policy('inv12-platform-dev'),
+        '/etc/gai.conf': Policy('inv12-platform-etc-gai-conf'),
+        '/etc/gnutls': Policy('inv12-platform-etc-gnutls'),
+        '/etc/group': Policy('inv12-platform-etc-group'),
+        '/etc/host.conf': Policy('inv12-platform-etc-host-conf'),
+        '/etc/hosts': Policy('inv12-platform-etc-hosts'),
+        '/etc/ld.so.cache': Policy('inv12-platform-etc-ld-so-cache'),
+        '/etc/ld.so.preload': Policy('inv12-platform-etc-ld-so-preload'),
+        '/etc/localtime': Policy('inv12-platform-etc-localtime'),
+        '/etc/mime.types': Policy('inv12-platform-etc-mime-types'),
+        '/etc/nsswitch.conf': Policy('inv12-platform-etc-nsswitch-conf'),
+        '/etc/os-release': Policy('inv12-platform-etc-os-release'),
+        '/etc/passwd': Policy('inv12-platform-etc-passwd'),
+        '/etc/resolv.conf': Policy('inv12-platform-etc-resolv-conf'),
+        '/etc/selinux': Policy('inv12-platform-etc-selinux'),
+        '/etc/ssl': Policy('inv12-platform-etc-ssl'),
+        '/etc/terminfo': Policy('inv12-platform-etc-terminfo'),
+        '/lib': Policy('inv12-platform-lib'),
+        '/lib64': Policy('inv12-platform-lib64'),
+        '/proc': Policy('inv12-platform-proc'),
+        '/sbin': Policy('inv12-platform-sbin'),
+        '/sys': Policy('inv12-platform-sys'),
+        '/usr/bin': Policy('inv12-platform-usr-bin'),
+        '/usr/lib': Policy('inv12-platform-usr-lib'),
+        '/usr/sbin': Policy('inv12-platform-usr-sbin'),
+        '/usr/share': Policy('inv12-platform-usr-share'),
+    },
+)
+
+
+def test_the_register_reads_the_declaration_as_it_evaluates() -> None:
+    governed_list_agreement.assert_register_reads_as_evaluated(__file__, globals())
+
+
+def test_every_platform_entry_has_its_ratification_row() -> None:
+    table = exception_register.load_ratifications(REPO_ROOT / exception_register.TABLE_PATH)
+    ratified = {row.id for row in table}
+    policies = [d for d in PLATFORM_PATHS_LIST.overrides.values() if isinstance(d, Policy)]
+    missing = sorted(policy.ratified for policy in policies if policy.ratified not in ratified)
+
+    assert len(policies) == len(access_classes.PLATFORM_PATHS)
+    assert missing == [], f'no ratification row in {exception_register.TABLE_PATH} for {missing}'
+
+
+@pytest.mark.parametrize('entry', [pytest.param(entry, id=entry.as_posix()) for entry in access_classes.PLATFORM_PATHS])
+def test_every_platform_entry_is_ignored_as_platform(entry: PurePosixPath) -> None:
+    assert access_classes.classify(_read(entry.as_posix()), LAYOUT, PROCESS_TREE) is Row.PLATFORM
+
+
+@pytest.mark.parametrize(
+    'path',
+    [
+        pytest.param('/usr/local/bin/tool', id='usr-local-is-installed-by-hand-tool'),
+        pytest.param('/usr/local/lib/python3.12/dist-packages', id='usr-local-is-installed-by-hand-dist-packages'),
+        pytest.param('/etc/gitconfig', id='git-system-configuration-is-masked-not-ignored-gitconfig'),
+        pytest.param('/etc/gitattributes', id='git-system-configuration-is-masked-not-ignored-gitattributes'),
+        pytest.param('/run/systemd/system', id='systemd-runtime-directory-is-a-defect'),
+        pytest.param('/var/lib/dpkg/status', id='package-database-is-a-defect'),
+        pytest.param('/etc/shadow', id='shadow-password-file-is-on-no-list'),
+    ],
+)
+def test_an_existing_path_off_every_list_is_a_defect(path: str) -> None:
+    assert access_classes.classify(_read(path), LAYOUT, PROCESS_TREE) is Row.UNLISTED_OUTSIDE_PATH
+
+
+def test_a_probe_of_absent_git_system_configuration_is_ignored() -> None:
+    access = _probe('/etc/gitconfig', found=False)
+
+    assert access_classes.classify(access, LAYOUT, PROCESS_TREE) is Row.NOTHING_FOUND_OUTSIDE
+
+
+def test_the_platform_list_is_absolute_sorted_unique_and_flat() -> None:
+    entries = access_classes.PLATFORM_PATHS
+    nested = [(inner, outer) for inner in entries for outer in entries if inner != outer and inner.is_relative_to(outer)]
+
+    assert all(entry.is_absolute() and '..' not in entry.parts for entry in entries)
+    assert list(entries) == sorted(set(entries))
+    assert nested == []
