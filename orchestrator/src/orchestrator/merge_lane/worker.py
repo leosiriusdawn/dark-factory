@@ -10966,6 +10966,21 @@ class SpeculativeMergeWorker:
         self._drift_base.pop(req.request_id, None)
         self._requeue_request(req)
 
+    async def _hold_back_unstarted_train(self, req: GroupMergeRequest, main_sha: str) -> bool:
+        """Whether a dequeued train must not start its merge; True means skip it.
+
+        Stopping: nothing is done here, because :meth:`_merger_loop`'s outer
+        finally resolves the train, still MERGING, as shutdown-blocked via
+        :meth:`_resolve_merging_requests` (task 12944). Admission halted: the
+        train is stood down (:meth:`_stand_down_train`).
+        """
+        if not self._running:
+            return True
+        if self.is_admission_halted:
+            await self._stand_down_train(req, main_sha)
+            return True
+        return False
+
     async def _stand_down_train(self, req: GroupMergeRequest, main_sha: str) -> None:
         """Keep a dequeued train from starting its verify under an admission halt (task 5371).
 
@@ -11089,7 +11104,9 @@ class SpeculativeMergeWorker:
         )
 
     def _log_park_end(self, train_id: str, pred: MergeRequest, waited_secs: float) -> None:
-        if self.is_admission_halted:
+        if not self._running:
+            logger.info('Train %s: lane stopping while parked behind %s', train_id, pred.task_id)
+        elif self.is_admission_halted:
             logger.info('Train %s: admission halted while parked behind %s', train_id, pred.task_id)
         elif pred.result.done():
             logger.info(
@@ -11594,8 +11611,7 @@ class SpeculativeMergeWorker:
                             # the train's DecidedItem base_sha and the
                             # _redrive_coalesce_members is-ancestor checks.
                             actual_main = await self._git_ops.get_main_sha()
-                        if self.is_admission_halted:
-                            await self._stand_down_train(req, actual_main)
+                        if await self._hold_back_unstarted_train(req, actual_main):
                             continue
                         outcome = await _do_train_merge(self, req)
                         # 1867: coalesce-train derail recovery.
