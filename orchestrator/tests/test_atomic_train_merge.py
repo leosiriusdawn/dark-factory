@@ -1589,7 +1589,9 @@ class TestScenario8MainAdvances:
         advance.assert_not_called()
         _, main_sha_after, _ = await _run(["git", "rev-parse", "main"], cwd=repo)
         assert main_sha_after.strip() == main_sha_before
-        assert req.mark_member_done.call_count == 0  # type: ignore[union-attr]
+        mark_done = req.mark_member_done
+        assert isinstance(mark_done, AsyncMock)
+        mark_done.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

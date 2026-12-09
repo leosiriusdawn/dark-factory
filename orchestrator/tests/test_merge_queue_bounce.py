@@ -748,6 +748,7 @@ class TestBounceBookkeeping:
 
     async def test_a_wedged_rebase_escalates_instead_of_raising(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """A bounce rebase whose abort left the worktree mid-rebase takes the
         escalation path, naming the wedge, and never breaks the acquire loop."""
@@ -758,12 +759,12 @@ class TestBounceBookkeeping:
         )
         tracker.graph = _conflicting(req)
         tracker.signature = ((req.request_id,), 'abc123')
-        git_ops.rebase_onto_main = AsyncMock(  # type: ignore[method-assign]
+        monkeypatch.setattr(git_ops, 'rebase_onto_main', AsyncMock(
             side_effect=WedgedWorktreeError(AbortOutcome(
                 verb='rebase', worktree=req.worktree, rc=128, stdout='',
                 stderr='fatal: injected', wedged=True,
             )),
-        )
+        ))
 
         await tracker.bounce_conflicting_suffix_items()
 
