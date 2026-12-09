@@ -3,9 +3,10 @@ interpreter's monitoring hook (``sys.monitoring``, PEP 669); leaf O2 of
 plans/verify-result-cache-prd-a7-per-test.md.
 
 ``arm`` takes a monitoring tool id for one pytest session. Each item opens a window,
-and the monitoring callbacks add each code object that starts to run to the open
-window. When the item ends its window is frozen into an ``ItemFunctions``, which
-``FunctionTracer.take`` drains. A code object is named only then, lexically, so the
+and so does each setup or teardown of a fixture scoped wider than a test while it
+runs during an item. The monitoring callbacks add each code object that starts to
+run to the window on top. When the item ends its windows are frozen into an
+``ItemFunctions``, which ``FunctionTracer.take`` drains. A code object is named only then, lexically, so the
 tracer makes no filesystem call once armed. Importing this module has no side effect.
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ import sys
 import threading
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from types import CodeType, FrameType, MappingProxyType
 from typing import Any
 
@@ -39,14 +41,30 @@ class FunctionId:
     firstlineno: int
 
 
+class Phase(StrEnum):
+    SETUP = 'setup'
+    TEARDOWN = 'teardown'
+
+
+@dataclass(frozen=True)
+class FixtureWork:
+    """One phase of a fixture scoped wider than a test, by pytest's baseid and argname."""
+
+    baseid: str
+    argname: str
+    scope: str
+    phase: Phase
+
+
 @dataclass(frozen=True)
 class ItemFunctions:
-    """What one test item ran, by pytest's rootdir-relative node id."""
+    """What one test item ran, by pytest's rootdir-relative node id: its own functions, those on
+    other threads' stacks when it started, and each wider fixture's work done during it."""
 
     nodeid: str
     functions: frozenset[FunctionId]
     thread_functions: frozenset[FunctionId]
-    fixtures: Mapping[Any, frozenset[FunctionId]]
+    fixtures: Mapping[FixtureWork, frozenset[FunctionId]]
 
 
 @dataclass(frozen=True)
@@ -81,6 +99,7 @@ class FunctionTracer:
             events.PY_START: self._on_start, events.PY_RESUME: self._on_start, events.PY_THROW: self._on_throw,
         })
         self._current: _Codes | None = None
+        self._item: _OpenItem | None = None
         self._finished: list[ItemFunctions] = []
         self._armed = False
 
@@ -121,21 +140,89 @@ class FunctionTracer:
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
     def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
-        codes: _Codes = {}
-        threads = _other_threads_code()
-        self._current = codes
-        self._monitoring.restart_events()
+        open_item = self._item = _OpenItem(item.nodeid, _other_threads_code())
+        self._switch(open_item.own)
         try:
             return (yield)
         finally:
-            self._current = None
-            self._finished.append(
-                ItemFunctions(item.nodeid, self._functions(codes), self._functions(threads), MappingProxyType({})),
-            )
+            self._item = self._current = None
+            self._finished.append(self._freeze(open_item))
+
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_fixture_setup(
+        self, fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest,
+    ) -> Generator[None, object, object]:
+        """Being the outermost wrapper, the finalizer it adds is the setup's last, so
+        ``FixtureDef.finish``, which runs finalizers last first, enters the teardown first."""
+        open_item = self._item
+        if open_item is None or fixturedef.scope == 'function':
+            return (yield)
+        self._switch(open_item.push(_work(fixturedef, Phase.SETUP)))
+        try:
+            return (yield)
+        finally:
+            request.addfinalizer(functools.partial(self._enter_teardown, fixturedef))
+            self._switch(open_item.pop())
+
+    def pytest_fixture_post_finalizer(self, fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest) -> None:
+        """pytest calls this at the end of every finish, a dependent's repeated finish included;
+        only the one that ends the teardown window on top leaves it."""
+        open_item = self._item
+        if open_item is not None and open_item.tearing_down(fixturedef):
+            self._switch(open_item.pop())
+
+    def _enter_teardown(self, fixturedef: pytest.FixtureDef[Any]) -> None:
+        open_item = self._item
+        if open_item is not None:
+            self._switch(open_item.push(_work(fixturedef, Phase.TEARDOWN), teardown_of=fixturedef))
+
+    def _switch(self, codes: _Codes) -> None:
+        self._current = codes
+        self._monitoring.restart_events()
+
+    def _freeze(self, open_item: _OpenItem) -> ItemFunctions:
+        return ItemFunctions(
+            open_item.nodeid, self._functions(open_item.own), self._functions(open_item.threads),
+            MappingProxyType({work: self._functions(codes) for work, codes in open_item.fixtures.items()}),
+        )
 
     def _functions(self, codes: _Codes) -> frozenset[FunctionId]:
         named = (self._first_party.function(code) for code in codes.copy().values())
         return frozenset(function for function in named if function is not None)
+
+
+@dataclass(frozen=True, eq=False)
+class _Window:
+    codes: _Codes
+    teardown_of: pytest.FixtureDef[Any] | None = None
+
+
+class _OpenItem:
+    """An item while its protocol runs: its own window at the bottom of the stack, and the
+    window of a wider fixture's setup or teardown above it while that runs."""
+
+    def __init__(self, nodeid: str, threads: _Codes) -> None:
+        self.nodeid = nodeid
+        self.threads = threads
+        self.own: _Codes = {}
+        self.fixtures: dict[FixtureWork, _Codes] = {}
+        self._stack = [_Window(self.own)]
+
+    def push(self, work: FixtureWork, teardown_of: pytest.FixtureDef[Any] | None = None) -> _Codes:
+        window = _Window(self.fixtures.setdefault(work, {}), teardown_of)
+        self._stack.append(window)
+        return window.codes
+
+    def pop(self) -> _Codes:
+        self._stack.pop()
+        return self._stack[-1].codes
+
+    def tearing_down(self, fixturedef: pytest.FixtureDef[Any]) -> bool:
+        return self._stack[-1].teardown_of is fixturedef
+
+
+def _work(fixturedef: pytest.FixtureDef[Any], phase: Phase) -> FixtureWork:
+    return FixtureWork(fixturedef.baseid, fixturedef.argname, fixturedef.scope, phase)
 
 
 def _other_threads_code() -> _Codes:
