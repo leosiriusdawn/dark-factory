@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 from _verify_cache_source_fixtures import dedent_source
 
+from orchestrator.verify_cache import source_model
 from orchestrator.verify_cache.source_model import (
     FallbackReason,
     ImportBinding,
@@ -160,6 +161,22 @@ class TestStatements:
 
     def test_parsable_source_has_no_syntax_error(self) -> None:
         assert _model('x = 1\n').syntax_error is None
+
+    def test_source_that_parses_but_nests_too_deeply_to_model_names_modelling(self) -> None:
+        m = model(('x = ' + '+'.join(['1'] * 3000) + '\n').encode())
+        assert m.syntax_error is not None
+        assert m.syntax_error.startswith('modelling failed: RecursionError')
+        assert m.statements == ()
+
+    def test_a_value_error_raised_while_modelling_is_not_recorded_as_unparsable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def broken_digest(node: object, *, cut: bool) -> str:
+            raise ValueError('modelling bug')
+
+        monkeypatch.setattr(source_model, 'digest_of', broken_digest)
+        with pytest.raises(ValueError, match='modelling bug'):
+            model(b'x = 1\n')
 
 
 def _refs(text: str, name: str) -> set[Reference]:

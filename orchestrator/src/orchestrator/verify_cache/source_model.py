@@ -197,13 +197,19 @@ def _is_anonymous(component: str) -> bool:
 
 
 def model(source: bytes) -> SourceModel:
-    """The model of one file's *source*; bytes that do not parse give an empty model naming the error."""
+    """The model of one file's *source*; bytes that do not parse, or nest too deeply to model, give an empty model naming why."""
     try:
-        return _modelled(ast.parse(source))
+        tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
-        return SourceModel(
-            syntax_error=f'{type(exc).__name__}: {exc}', statements=(), uses={}, functions={}, classes=(), places=()
-        )
+        return _unmodelled(f'{type(exc).__name__}: {exc}')
+    try:
+        return _modelled(tree)
+    except (RecursionError, MemoryError) as exc:
+        return _unmodelled(f'modelling failed: {type(exc).__name__}: {exc}')
+
+
+def _unmodelled(reason: str) -> SourceModel:
+    return SourceModel(syntax_error=reason, statements=(), uses={}, functions={}, classes=(), places=())
 
 
 def _modelled(tree: ast.Module) -> SourceModel:
