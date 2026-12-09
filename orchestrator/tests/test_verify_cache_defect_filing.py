@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from _fake_task_server import FakeTaskServer
+from shared.finding_area import load_area_map
 from shared.finding_key import finding_key
 from shared.testing_sockets import refused_port
 
@@ -69,6 +70,22 @@ class TestRowKey:
         row = _row(CodeSite('orchestrator/tests/test_x.py::test_y'))
 
         assert row_key(row, RULE) == finding_key(
+            'orchestrator',
+            'orchestrator/tests/test_x.py::test_y',
+            'kind:depends-on-what-it-should-not',
+        )
+
+    def test_the_contract_area_rule_from_shared_keys_a_code_site_by_its_briefing_member(
+        self, tmp_path: Path,
+    ) -> None:
+        (tmp_path / 'review').mkdir()
+        (tmp_path / 'review' / 'briefing.yaml').write_text('subprojects:\n  orchestrator: {}\n  shared: {}\n')
+        area_map = load_area_map(tmp_path)
+
+        FilingRun(
+            project_root=tmp_path, instrument=Instrument.REPORT, run_id='run-1', at=T0, area_rule=area_map,
+        )
+        assert row_key(_row(CodeSite('orchestrator/tests/test_x.py::test_y')), area_map) == finding_key(
             'orchestrator',
             'orchestrator/tests/test_x.py::test_y',
             'kind:depends-on-what-it-should-not',
