@@ -147,17 +147,52 @@ class MalformedPassRecord(ValueError):
     """A pass record file the store cannot read as a PassRecord; the message names the file and the field."""
 
 
-def _stamp(started_at: datetime) -> str:
-    """*started_at* as the leading part of a run directory's name, so a listing sorts by start."""
-    return f'{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-'
+def make_run_directory(parent: Path, started_at: datetime, prefix: str = '') -> Path:
+    """A new, empty directory under *parent*, made if absent, for one run started at *started_at*.
+
+    Its name is *prefix*, then the start, then a unique tail, so two runs never share one and a
+    listing sorts by start; ``_prune`` keys on the same *prefix*.
+    """
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=f'{prefix}{started_at.astimezone(UTC):%Y%m%dT%H%M%SZ}-', dir=parent))
 
 
 @dataclass(frozen=True)
 class Pruned:
-    """The run directories one prune removed, and each it could not remove with why."""
+    """The run directories one prune removed, and each it could not remove with why; the parent itself when it could not be listed."""
 
     removed: tuple[Path, ...]
     failed: tuple[tuple[Path, str], ...]
+
+
+def _prune(parent: Path, now: datetime, prefix: str = '') -> Pruned:
+    """Remove each real sub-directory of *parent* whose name starts with *prefix* and that was last
+    modified more than RETENTION before *now*, each on its own; one that cannot be removed is left and reported.
+    """
+    cutoff = (now - RETENTION).timestamp()
+    try:
+        candidates = [entry for entry in _sub_directories(parent) if entry.name.startswith(prefix)]
+    except OSError as exc:
+        return Pruned((), ((parent, _described(exc)),))
+    removed: list[Path] = []
+    failed: list[tuple[Path, str]] = []
+    for entry in candidates:
+        path = Path(entry.path)
+        try:
+            if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                shutil.rmtree(path)
+                removed.append(path)
+        except OSError as exc:
+            failed.append((path, _described(exc)))
+    return Pruned(tuple(removed), tuple(failed))
+
+
+def _sub_directories(parent: Path) -> list[os.DirEntry[str]]:
+    """*parent*'s real sub-directories; none when *parent* does not exist yet."""
+    if not parent.is_dir():
+        return []
+    with os.scandir(parent) as entries:
+        return [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
 
 
 @dataclass(frozen=True)
@@ -166,43 +201,21 @@ class ObservationStore:
 
     root: Path
 
-    def new_pass_directory(self, started_at: datetime) -> Path:
-        self.root.mkdir(parents=True, exist_ok=True)
-        return Path(tempfile.mkdtemp(prefix=_stamp(started_at), dir=self.root))
+    def new_run_directory(self, started_at: datetime) -> Path:
+        return make_run_directory(self.root, started_at)
 
-    def write_record(self, pass_dir: Path, record: PassRecord) -> None:
-        atomic_write_text(pass_dir / _RECORD_NAME, json.dumps(record.to_json(), indent=2) + '\n')
+    def write_record(self, run_dir: Path, record: PassRecord) -> None:
+        atomic_write_text(run_dir / _RECORD_NAME, json.dumps(record.to_json(), indent=2) + '\n')
 
     def records(self) -> tuple[PassRecord, ...]:
         """Every pass directory's record, oldest pass first; a directory without one (a confirm's) is skipped."""
-        paths = [Path(entry.path) / _RECORD_NAME for entry in self._run_directories()]
+        paths = [Path(entry.path) / _RECORD_NAME for entry in _sub_directories(self.root)]
         found = [_read_record(path) for path in paths if path.is_file()]
         return tuple(sorted(found, key=lambda record: record.started_at))
 
     def prune(self, now: datetime) -> Pruned:
-        """Remove every run directory last modified more than RETENTION before *now*, each on its own.
-
-        A directory that cannot be removed is left and reported; a failure to list the root raises OSError.
-        """
-        cutoff = (now - RETENTION).timestamp()
-        removed: list[Path] = []
-        failed: list[tuple[Path, str]] = []
-        for entry in self._run_directories():
-            path = Path(entry.path)
-            try:
-                if entry.stat(follow_symlinks=False).st_mtime < cutoff:
-                    shutil.rmtree(path)
-                    removed.append(path)
-            except OSError as exc:
-                failed.append((path, _described(exc)))
-        return Pruned(tuple(removed), tuple(failed))
-
-    def _run_directories(self) -> list[os.DirEntry[str]]:
-        """The root's real sub-directories; none when the root does not exist yet."""
-        if not self.root.is_dir():
-            return []
-        with os.scandir(self.root) as entries:
-            return [entry for entry in entries if entry.is_dir(follow_symlinks=False)]
+        """Remove every run directory last modified more than RETENTION before *now*, each on its own."""
+        return _prune(self.root, now)
 
 
 @dataclass(frozen=True)
@@ -261,30 +274,29 @@ def open_run_directory(store: ObservationStore | StoreMissing, started_at: datet
     """A new directory for one audit run's logs: in *store*, once pruned, or under the system temp dir
     when the store is missing or unusable, so the logs never land in a tree.
 
-    Each problem is noted in the directory's store.log and none raises; only a failure to make the
-    fallback directory itself does.
+    The fallback directories are pruned on the store's RETENTION too, so a store that stays
+    broken does not fill the temp dir. Each problem is noted in the directory's store.log and
+    none raises; only a failure to make the fallback directory itself does.
     """
     if isinstance(store, StoreMissing):
         return _fallback(started_at, (store.reason,))
-    problems = _pruning_problems(store, started_at)
+    problems = _pruning_problems(store.prune(started_at))
     try:
-        path = store.new_pass_directory(started_at)
+        path = store.new_run_directory(started_at)
     except OSError as exc:
         return _fallback(started_at, (*problems, f'store {store.root} unusable: {_described(exc)}'))
     return _noted(RunDirectory(path, started_at, store), problems)
 
 
-def _pruning_problems(store: ObservationStore, now: datetime) -> tuple[str, ...]:
-    try:
-        pruned = store.prune(now)
-    except OSError as exc:
-        return (f'store {store.root} not pruned: {_described(exc)}',)
+def _pruning_problems(pruned: Pruned) -> tuple[str, ...]:
     return tuple(f'could not prune {path}: {why}' for path, why in pruned.failed)
 
 
 def _fallback(started_at: datetime, problems: Sequence[str]) -> RunDirectory:
-    path = Path(tempfile.mkdtemp(prefix=f'{_stamp(started_at)}{FALLBACK_PREFIX}'))
-    return _noted(RunDirectory(path, started_at, None), problems)
+    temp = Path(tempfile.gettempdir())
+    pruning = _pruning_problems(_prune(temp, started_at, FALLBACK_PREFIX))
+    path = make_run_directory(temp, started_at, FALLBACK_PREFIX)
+    return _noted(RunDirectory(path, started_at, None), (*problems, *pruning))
 
 
 def _noted(run: RunDirectory, problems: Sequence[str]) -> RunDirectory:

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import tempfile
 import time
 from collections.abc import Collection, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -45,6 +44,7 @@ from orchestrator.verify_cache.observation_store import (
     ObservationStore,
     Observed,
     StoreMissing,
+    make_run_directory,
     open_run_directory,
 )
 from orchestrator.verify_evidence import COMMAND_FIELD_BY_LEG, Leg
@@ -466,12 +466,6 @@ def _inert(text: str) -> str:
     return ' '.join(unlinked(text).split())
 
 
-def _run_log_dir(log_root: Path) -> Path:
-    """A fresh directory under *log_root* for one run, so the lane's detect and confirm never share a log."""
-    log_root.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix=f'{datetime.now(UTC):%Y%m%dT%H%M%SZ}-', dir=log_root))
-
-
 async def provision(tree: Path, config: OrchestratorConfig) -> bool:
     """Provision *tree* as the merge gate provisions its own (verify.py::_provision_main_tip_worktree);
     False, with the failure printed, when the provision fails."""
@@ -486,9 +480,9 @@ async def provision(tree: Path, config: OrchestratorConfig) -> bool:
 
 
 async def prepare_run(tree: Path, config: OrchestratorConfig, log_root: Path) -> Path | None:
-    """A fresh log directory under *log_root* for one run of *tree*, once the tree is provisioned
-    (``provision``); None when the provision fails."""
-    log_dir = _run_log_dir(log_root)
+    """A fresh log directory under *log_root* for one run of *tree*, so no two runs share a log, once
+    the tree is provisioned (``provision``); None when the provision fails."""
+    log_dir = make_run_directory(log_root, datetime.now(UTC))
     return log_dir if await provision(tree, config) else None
 
 

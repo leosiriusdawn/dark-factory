@@ -57,17 +57,17 @@ def store(tmp_path: Path) -> ObservationStore:
 
 
 def _written(store: ObservationStore, record: PassRecord) -> Path:
-    pass_dir = store.new_pass_directory(record.started_at)
-    store.write_record(pass_dir, record)
-    return pass_dir
+    run_dir = store.new_run_directory(record.started_at)
+    store.write_record(run_dir, record)
+    return run_dir
 
 
-def _record_file(pass_dir: Path) -> Path:
-    [path] = pass_dir.glob('*.json')
+def _record_file(run_dir: Path) -> Path:
+    [path] = run_dir.glob('*.json')
     return path
 
 
-class TestPassDirectories:
+class TestRunDirectories:
     def test_a_written_record_reads_back_equal(self, store: ObservationStore) -> None:
         record = _record()
         _written(store, record)
@@ -80,18 +80,18 @@ class TestPassDirectories:
         _written(store, earlier)
         assert store.records() == (earlier, later)
 
-    def test_a_pass_directory_holding_no_record_is_skipped(self, store: ObservationStore) -> None:
+    def test_a_run_directory_holding_no_record_is_skipped(self, store: ObservationStore) -> None:
         record = _record()
         _written(store, record)
-        store.new_pass_directory(_STARTED + timedelta(minutes=5))
+        store.new_run_directory(_STARTED + timedelta(minutes=5))
         assert store.records() == (record,)
 
     def test_an_absent_store_holds_no_record(self, store: ObservationStore) -> None:
         assert store.records() == ()
 
-    def test_two_passes_started_at_the_same_instant_get_their_own_directories(self, store: ObservationStore) -> None:
-        first = store.new_pass_directory(_STARTED)
-        second = store.new_pass_directory(_STARTED)
+    def test_two_runs_started_at_the_same_instant_get_their_own_directories(self, store: ObservationStore) -> None:
+        first = store.new_run_directory(_STARTED)
+        second = store.new_run_directory(_STARTED)
         assert first != second
         assert first.parent == store.root
         assert second.parent == store.root
@@ -252,6 +252,20 @@ class TestOpenRunDirectory:
         run = open_run_directory(StoreMissing('no main checkout for /lane'), _STARTED)
         assert run.path.parent == system_temp
         assert 'no main checkout for /lane' in _notes(run)
+
+    def test_a_fallback_prunes_only_the_fallback_directories_past_retention(self, system_temp: Path) -> None:
+        old = open_run_directory(StoreMissing('why'), _STARTED - RETENTION - timedelta(days=1)).path
+        young = open_run_directory(StoreMissing('why'), _STARTED - RETENTION + timedelta(days=1)).path
+        _aged(old, _STARTED, RETENTION + timedelta(days=1))
+        _aged(young, _STARTED, RETENTION - timedelta(days=1))
+        foreign = _aged(Path(tempfile.mkdtemp(dir=system_temp)), _STARTED, RETENTION + timedelta(days=1))
+
+        run = open_run_directory(StoreMissing('why'), _STARTED)
+
+        assert not old.exists()
+        assert young.is_dir()
+        assert foreign.is_dir()
+        assert run.path.is_dir()
 
     def test_an_unusable_store_falls_back_and_notes_its_root_and_the_error(
         self, tmp_path: Path, system_temp: Path, capsys: pytest.CaptureFixture[str],

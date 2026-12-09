@@ -912,7 +912,7 @@ class TestPassRecord:
         [logged] = _every_logged(report)
         assert logged.is_relative_to(store.root), report
 
-    async def test_a_run_prunes_the_pass_directories_past_retention(self, lane_tree, capsys):
+    async def test_a_run_prunes_the_run_directories_past_retention(self, lane_tree, capsys):
         store = lane_tree.store()
         old, young = store.root / 'old', store.root / 'young'
         for directory in (old, young):
