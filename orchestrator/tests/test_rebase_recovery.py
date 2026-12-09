@@ -1447,11 +1447,11 @@ class TestGitOpsGuardedAbort:
         repo, conflict_id = build_mid_rebase_repo(tmp_path)
         _make_dangling(repo, conflict_id)
 
-        rc, _, err = await rebase_recovery.guarded_abort(
+        outcome = await rebase_recovery.guarded_abort(
             'rebase', repo, _isolated_run,
         )
 
-        assert rc == 0, err
+        assert outcome.rc == 0, outcome.stderr
         assert not (repo / '.git' / 'rebase-merge').exists()
         assert _git_ok(repo, 'status', '--porcelain') == ''
         backups = _specimens(repo / '.git')
@@ -1604,11 +1604,15 @@ class TestGuardedAbortLogsOnlyAWedgedFailure:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
-            rc, _, _ = await rebase_recovery.guarded_abort(
+            outcome = await rebase_recovery.guarded_abort(
                 'rebase', repo, _failing_run(),
             )
 
-        assert rc == 128
+        assert outcome.rc == 128
+        assert outcome.wedged is True
+        assert outcome.stderr == 'fatal: No rebase in progress?'
+        assert outcome.verb == 'rebase'
+        assert outcome.worktree == repo
         logged = '\n'.join(r.getMessage() for r in caplog.records)
         assert 'STILL THERE' in logged, logged
         assert '128' in logged, logged
@@ -1625,14 +1629,77 @@ class TestGuardedAbortLogsOnlyAWedgedFailure:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
-            rc, _, _ = await rebase_recovery.guarded_abort(
+            outcome = await rebase_recovery.guarded_abort(
                 'rebase', repo, _failing_run(),
             )
 
-        assert rc == 128, 'the failure still reaches the caller unchanged'
+        assert outcome.rc == 128, 'the failure still reaches the caller unchanged'
         assert [r.getMessage() for r in caplog.records] == [], (
             'an abort that found nothing to abort is not a wedged worktree'
         )
+        assert outcome.wedged is False
+
+    async def test_a_successful_abort_is_not_wedged(self, tmp_path: Path) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+
+        outcome = await rebase_recovery.guarded_abort('rebase', repo, _isolated_run)
+
+        assert outcome.rc == 0, outcome.stderr
+        assert outcome.wedged is False
+
+
+def _wedged_outcome(worktree: Path) -> rebase_recovery.AbortOutcome:
+    return rebase_recovery.AbortOutcome(
+        verb='rebase', worktree=worktree, rc=128, stdout='',
+        stderr='fatal: Unable to create index.lock', wedged=True,
+    )
+
+
+class TestAbortOutcomeAndWedgedWorktreeError:
+    """A wedged abort is a value with one invariant, and an error that names the way out."""
+
+    def test_a_successful_abort_cannot_be_wedged(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            rebase_recovery.AbortOutcome(
+                verb='rebase', worktree=tmp_path, rc=0, stdout='', stderr='',
+                wedged=True,
+            )
+
+        assert 'rc 0' in str(excinfo.value)
+        assert str(tmp_path) in str(excinfo.value)
+
+    def test_the_error_names_the_worktree_the_failure_and_the_remedy(
+        self, tmp_path: Path,
+    ) -> None:
+        outcome = _wedged_outcome(tmp_path)
+
+        error = rebase_recovery.WedgedWorktreeError(outcome)
+
+        assert error.outcome is outcome
+        message = str(error)
+        assert str(tmp_path) in message
+        assert '128' in message
+        assert 'fatal: Unable to create index.lock' in message
+        assert rebase_recovery.abort_recovery_hint(tmp_path) in message
+
+    def test_the_recovery_hint_names_the_preflight_and_the_guarded_abort(
+        self, tmp_path: Path,
+    ) -> None:
+        hint = rebase_recovery.abort_recovery_hint(tmp_path)
+
+        assert (
+            f'python -m orchestrator.rebase_recovery preflight --worktree {tmp_path}'
+        ) in hint
+        assert '-c rerere.enabled=false rebase --abort' in hint
+
+    def test_a_clean_outcome_is_not_a_wedged_worktree(self, tmp_path: Path) -> None:
+        clean = rebase_recovery.AbortOutcome(
+            verb='rebase', worktree=tmp_path, rc=128, stdout='',
+            stderr='fatal: No rebase in progress?', wedged=False,
+        )
+
+        with pytest.raises(ValueError):
+            rebase_recovery.WedgedWorktreeError(clean)
 
 
 class TestGitOpsAbortUniformity:
@@ -1820,11 +1887,11 @@ class TestQuarantineFailureDoesNotSwallowTheAbort:
         )
         recorded: list[list[str]] = []
 
-        rc, _, _ = await rebase_recovery.guarded_abort(
+        outcome = await rebase_recovery.guarded_abort(
             'rebase', repo, _recording_run(recorded),
         )
 
-        assert rc == 0
+        assert outcome.rc == 0
         assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', '--abort']]
         assert recorded[0].index('rerere.enabled=false') < recorded[0].index('rebase')
         assert merge_rr.read_bytes() == original
