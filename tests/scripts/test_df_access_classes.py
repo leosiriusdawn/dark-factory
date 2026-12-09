@@ -235,7 +235,52 @@ CHECKOUT_CASES: list[tuple[str, Access, Row, AccessClass]] = [
         AccessClass.IGNORED,
     ),
 ]
-CASES = CHECKOUT_CASES
+OUTSIDE_CASES: list[tuple[str, Access, Row, AccessClass]] = [
+    ('read-under-the-test-temp', _read('/tmp/pytest-of-u/basetemp/test_x0/f'), Row.SCRATCH, AccessClass.NOT_AN_INPUT),
+    ('read-under-the-system-temp', _read('/tmp/other/f'), Row.SCRATCH, AccessClass.NOT_AN_INPUT),
+    ('read-of-a-platform-entry', _read('/etc/ld.so.cache'), Row.PLATFORM, AccessClass.IGNORED),
+    ('read-beneath-a-platform-entry', _read('/usr/lib/x86_64-linux-gnu/libc.so.6'), Row.PLATFORM, AccessClass.IGNORED),
+    ('read-of-a-kernel-pseudo-file', _read('/proc/self/status'), Row.PLATFORM, AccessClass.IGNORED),
+    (
+        'probe-of-the-name-service-cache-socket-found-nothing',
+        _probe('/run/nscd/socket', found=False),
+        Row.NAME_SERVICE_CACHE,
+        AccessClass.IGNORED,
+    ),
+    (
+        'probe-of-the-name-service-cache-socket-by-its-old-path',
+        _probe('/var/run/nscd/socket'),
+        Row.NAME_SERVICE_CACHE,
+        AccessClass.IGNORED,
+    ),
+    (
+        'probe-on-a-path-search-found-nothing',
+        _probe('/home/u/bin/sleep', found=False),
+        Row.NOTHING_FOUND_OUTSIDE,
+        AccessClass.IGNORED,
+    ),
+    (
+        'read-of-a-user-file-found-nothing',
+        _read('/home/u/.gitconfig', found=False),
+        Row.NOTHING_FOUND_OUTSIDE,
+        AccessClass.IGNORED,
+    ),
+    ('probe-of-oldpwd', _probe('/home/u/src/main'), Row.OLDPWD_PROBE, AccessClass.IGNORED),
+    ('listing-of-oldpwd', _listing('/home/u/src/main'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('probe-of-the-filesystem-root', _probe('/'), Row.PASSED_THROUGH, AccessClass.IGNORED),
+    ('probe-of-home', _probe('/home'), Row.PASSED_THROUGH, AccessClass.IGNORED),
+    ('probe-of-an-ancestor-of-the-checkout', _probe('/home/u/src'), Row.PASSED_THROUGH, AccessClass.IGNORED),
+    ('probe-of-an-ancestor-of-a-toolchain-root', _probe('/home/u/.local/share'), Row.PASSED_THROUGH, AccessClass.IGNORED),
+    ('probe-of-etc', _probe('/etc'), Row.PASSED_THROUGH, AccessClass.IGNORED),
+    ('probe-of-usr', _probe('/usr'), Row.PASSED_THROUGH, AccessClass.IGNORED),
+    ('listing-of-an-ancestor-of-the-checkout', _listing('/home/u'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('probe-of-an-ancestor-of-no-anchor', _probe('/home/u/.cache'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('read-of-a-user-file', _read('/home/u/.gitconfig'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('read-in-another-checkout', _read('/home/u/src/other/README.md'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('read-of-the-systemd-runtime-directory', _read('/run/systemd/system'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('read-of-the-package-database', _read('/var/lib/dpkg/status'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+]
+CASES = CHECKOUT_CASES + OUTSIDE_CASES
 
 
 @pytest.mark.parametrize(
