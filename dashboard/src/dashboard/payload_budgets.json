@@ -29,6 +29,11 @@
           "budget_bytes": 9100000,
           "task": "10139",
           "reason": "Measured 2026-11-15 10:27Z against the live dashboard (127.0.0.1:8080): 7,202,113 bytes with no query. 7,256 active rows across 12 projects (dark-factory 3,646, reify 2,760, solar-challenge-platform 576), against 4,953 across 10. Organic growth since task 5824's 2026-10-15 measurement, with no new field: rows grew 46% and bytes per row 13% (879 to 993) as dependencies per row grew (11,623 deps, 9,043 of them titled). Dominant fields: TASKS_SNAPSHOT.{}.rows.value[].meta_files 25%, .deps[].title 16%, .title 13%. This number GRANDFATHERS an unhealthy size; it is not an endorsement of it."
+        },
+        {
+          "budget_bytes": 7800000,
+          "task": "13388",
+          "reason": "Lowered per Leo's 2026-12-09 ruling to shrink the payload rather than raise its budget (esc-13198-1). /tasks rows no longer ship meta_files (in-process only: scheduler.py::_compose_rows reads it for lock_set; active_tasks.wire_rows strips it from the wire) or deps[].title (each dep ships {id, done}; task_row_cells.js::titledDeps titles it client-side from the dep's own row, already in the payload). Measured 2026-12-09 10:32Z against the live dashboard (127.0.0.1:8080), which still ran main: 9,106,933 bytes with no query, 10,304 active rows across 12 projects, 19,404 deps, 13,302 of them titled. Projected m = 6,188,864 bytes (32.0% smaller): that body with every rows.value[].meta_files and every deps[].title removed, re-serialized as Starlette's JSONResponse does (json.dumps ensure_ascii=False, allow_nan=False, separators=(',', ':')), which reproduced the raw body's byte count exactly before the removal. Budget = max(1.25*m, m + 16384) rounded up to 2 significant figures. The synthetic fleet serves 4,099,301 bytes, so the budget is within the slack rule. Dominant fields now (fleet): TASKS_SNAPSHOT.{}.rows.value[].title 23%, .deps[].id 6%, .prd 5%, .id 4%; the live projection agrees on .title 22% and .deps[].id 8%. Confirmed live only once the dashboard runs the merged code (scripts/check_dashboard_payload_budgets.sh)."
         }
       ]
     },
