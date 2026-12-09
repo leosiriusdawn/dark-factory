@@ -14,12 +14,13 @@ Covers:
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from unittest.mock import patch
 
 import pytest
-from _edge_detail_builder import edge_detail
+from _edge_detail_builder import SOURCE_UUID, TARGET_UUID, edge_detail
 from _injected_backends import injected_backends
 from _mem0_record_shapes import mem0_record
 from mcp.server.fastmcp.exceptions import ToolError
@@ -360,6 +361,52 @@ class TestCiteEdge:
         assert len(edges) == 1
         assert edges[0]['edge_uuid'] == self._VALID_UUID
         assert edges[0]['fact_text_snapshot'] == 'some fact'
+
+    @pytest.mark.asyncio
+    async def test_the_response_carries_the_edge_detail(self):
+        detail = edge_detail(uuid=self._VALID_UUID, fact='some fact')
+        state, run_id, finding_id, _ = self._state_and_finding(edge_result=detail)
+
+        result = await state.cite_edge(run_id, finding_id, self._VALID_UUID)
+
+        assert result == {
+            'edge_uuid': self._VALID_UUID,
+            'fact_text_snapshot': 'some fact',
+            'edge': dataclasses.asdict(detail),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_retired_edge_is_cited_and_reported_inactive_with_its_endpoints(self):
+        """esc-102-1's shape: cite_edge resolves an edge that get_entity leaves out."""
+        retired = edge_detail(
+            uuid=self._VALID_UUID, active=False, invalid_at='2026-08-24T00:00:00+00:00',
+        )
+        state, run_id, finding_id, _ = self._state_and_finding(edge_result=retired)
+
+        result = await state.cite_edge(run_id, finding_id, self._VALID_UUID)
+
+        assert 'error' not in result
+        assert result['edge']['active'] is False
+        assert result['edge']['invalid_at'] == '2026-08-24T00:00:00+00:00'
+        assert result['edge']['source']['uuid'] == SOURCE_UUID
+        assert result['edge']['target']['uuid'] == TARGET_UUID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('detail_overrides', [
+        pytest.param({}, id='active'),
+        pytest.param({'active': False, 'invalid_at': '2026-08-24T00:00:00+00:00'}, id='retired'),
+    ])
+    async def test_the_persisted_citation_keeps_only_uuid_and_fact(self, detail_overrides):
+        detail = edge_detail(uuid=self._VALID_UUID, fact='some fact', **detail_overrides)
+        state, run_id, finding_id, _ = self._state_and_finding(edge_result=detail)
+
+        await state.cite_edge(run_id, finding_id, self._VALID_UUID)
+
+        report = state.get_assembled_report(run_id, 'reconciler')
+        assert report is not None
+        assert report['flagged_items'][0]['cited_edges'] == [
+            {'edge_uuid': self._VALID_UUID, 'fact_text_snapshot': 'some fact'},
+        ]
 
     @pytest.mark.asyncio
     async def test_finding_unknown_for_bogus_finding_id(self):
