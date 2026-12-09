@@ -373,6 +373,29 @@ class TestTaskSelectionRecord:
         assert _leg(record, 'a').disposition is LegDisposition.RAN_NARROWED
         assert _leg(record, 'b') == LegSelection('b', LegDisposition.CACHED)
 
+    def test_a_whole_tree_cache_hit_caches_every_leg_that_would_have_run(self):
+        runs = (
+            *_runs('a', _narrowed_run('a', 'a/tests/test_t.py')),
+            *_runs('b', PlannedRun('b', _CMD, ScopeKind.FULL_SUITE, 'pytest: conftest touched')),
+            PlannedRun('c', None, ScopeKind.SKIPPED, 'no files under prefix'),
+        )
+        tree_hit = VerifyUnit('tree', UnitTier.TREE, None, UnitOutcome.CACHE_HIT, 11)
+
+        record = _record(*runs, units=(tree_hit,))
+
+        assert record.legs == (
+            LegSelection('a', LegDisposition.CACHED),
+            LegSelection('b', LegDisposition.CACHED),
+            LegSelection('c', LegDisposition.NOT_RUN),
+        )
+
+    def test_a_ran_tree_unit_leaves_the_legs_ran(self):
+        tree_ran = VerifyUnit('tree', UnitTier.TREE, None, UnitOutcome.RAN_GREEN)
+
+        record = _record(*_runs('a', _narrowed_run('a', 'a/tests/test_t.py')), units=(tree_ran,))
+
+        assert _leg(record, 'a').disposition is LegDisposition.RAN_NARROWED
+
     def test_per_test_hits_inside_a_ran_leg_leave_it_ran(self):
         hit = PerTestHit('a/tests/test_t.py::test_one', 9)
         tally = PerTestTally(cache_hit=1, would_hit=0, ran_green=1, ran_red=0, hits=(hit,), leaks=())

@@ -47,7 +47,7 @@ from orchestrator.verify_cmd import (
     split_chain_tail,
     strip_cwd,
 )
-from orchestrator.verify_evidence import Leg, UnitOutcome, VerifyUnit, module_leg_name
+from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 from orchestrator.verify_fallback_floor import (
     fallback_test_floor_reason,
     has_configured_suite,
@@ -2279,29 +2279,32 @@ def task_selection_record(
 ) -> TaskSelectionRecord | None:
     """What the verify that ran *plan* selected per test file, read from
     :meth:`VerifyPlan.to_dict`'s shape (``VerifyResult.plan``); a test leg
-    whose *units* replayed it whole is cached."""
+    whose *units* replayed it whole, or that ran under a replayed whole tree,
+    is cached."""
     if plan is None:
         return None
     runs = plan['runs']
     if len(runs) == 1 and runs[0]['scope_kind'] == ScopeKind.TRIVIAL:
         return TaskSelectionRecord(selector, ())
-    replayed = {unit.unit for unit in units or () if unit.outcome is UnitOutcome.CACHE_HIT}
+    hits = [unit for unit in units or () if unit.outcome is UnitOutcome.CACHE_HIT]
+    tree_replayed = any(unit.tier is UnitTier.TREE for unit in hits)
+    replayed = {unit.unit for unit in hits}
     runs_by_prefix: dict[str, list[Mapping[str, Any]]] = {}
     for run in runs:
         runs_by_prefix.setdefault(run['module_prefix'], []).append(run)
     return TaskSelectionRecord(selector, tuple(
-        _leg_selection(prefix, prefix_runs, module_leg_name(prefix, Leg.TEST) in replayed)
+        _leg_selection(prefix, prefix_runs, tree_replayed or module_leg_name(prefix, Leg.TEST) in replayed)
         for prefix, prefix_runs in runs_by_prefix.items()
     ))
 
 
 def _leg_selection(prefix: str, runs: Sequence[Mapping[str, Any]], replayed: bool) -> LegSelection:
     module = '' if _is_sentinel_prefix(prefix) else prefix
-    if replayed:
-        return LegSelection(module, LegDisposition.CACHED)
     test_run = next((run for run in runs if _leg_of_reason(run['reason']) is Leg.TEST), None)
     if test_run is None or test_run['cmd'] is None or test_run['scope_kind'] not in _RAN_SCOPES:
         return LegSelection(module, LegDisposition.NOT_RUN)
+    if replayed:
+        return LegSelection(module, LegDisposition.CACHED)
     if test_run['scope_kind'] == ScopeKind.FILE_SCOPED and test_run['scoped_targets']:
         return LegSelection(module, LegDisposition.RAN_NARROWED, _selected_files(test_run))
     return LegSelection(module, LegDisposition.RAN_FULL)
