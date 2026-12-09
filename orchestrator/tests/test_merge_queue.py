@@ -3066,44 +3066,40 @@ class TestSpeculativeMergeWorker:
             side_effect=_verify_chain,
         ):
             worker_task = asyncio.create_task(worker.run())
-            outcome_n = await wait_responsive(
-                req_n.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='chain-n: MergeOutcome',
-            )
-            outcome_n1 = await wait_responsive(
-                req_n1.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='chain-n1: MergeOutcome',
-            )
-            outcome_n2 = await wait_responsive(
-                req_n2.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='chain-n2: MergeOutcome',
-            )
+            try:
+                run = LaneRun(worker_task)
+                outcome_n = await run.outcome(req_n, timeout=None)
+                outcome_n1 = await run.outcome(req_n1, timeout=None)
+                outcome_n2 = await run.outcome(req_n2, timeout=None)
 
-        assert outcome_n.status == 'blocked', (
-            f'N: expected blocked, got {outcome_n}'
-        )
-        assert outcome_n1.status == 'done', (
-            f'N+1: expected done after re-merge against actual main, got {outcome_n1}'
-        )
-        assert outcome_n2.status == 'done', (
-            f'N+2: expected done after chain-invalidation re-merge, got {outcome_n2}. '
-            f'Without fix, N+2 is blocked because it was speculatively built on '
-            f"N+1's stale commit (which contains file_chain_n.py from N)."
-        )
+                assert outcome_n.status == 'blocked', (
+                    f'N: expected blocked, got {outcome_n}'
+                )
+                assert outcome_n1.status == 'done', (
+                    f'N+1: expected done after re-merge against actual main, got {outcome_n1}'
+                )
+                assert outcome_n2.status == 'done', (
+                    f'N+2: expected done after chain-invalidation re-merge, got {outcome_n2}. '
+                    f'Without fix, N+2 is blocked because it was speculatively built on '
+                    f"N+1's stale commit (which contains file_chain_n.py from N)."
+                )
 
-        # Verify git state: N's tainted file must not be on main; N+1 and N+2 must be.
-        _, ls_files, _ = await _run(
-            ['git', 'ls-tree', '--name-only', 'main'], cwd=git_ops.project_root,
-        )
-        assert 'file_chain_n.py' not in ls_files, (
-            'N (tainted) must not appear on main'
-        )
-        assert 'file_chain_n1.py' in ls_files, (
-            'N+1 must appear on main after re-merge'
-        )
-        assert 'file_chain_n2.py' in ls_files, (
-            'N+2 must appear on main after re-merge'
-        )
-
-        await worker.stop()
-        await worker_task
+                # Verify git state: N's tainted file must not be on main; N+1 and N+2 must be.
+                _, ls_files, _ = await _run(
+                    ['git', 'ls-tree', '--name-only', 'main'], cwd=git_ops.project_root,
+                )
+                assert 'file_chain_n.py' not in ls_files, (
+                    'N (tainted) must not appear on main'
+                )
+                assert 'file_chain_n1.py' in ls_files, (
+                    'N+1 must appear on main after re-merge'
+                )
+                assert 'file_chain_n2.py' in ls_files, (
+                    'N+2 must appear on main after re-merge'
+                )
+            finally:
+                await worker.stop()
+                await worker_task
 
     async def test_speculative_cas_failure_retries_until_advanced(
         self, git_ops: GitOps, config: OrchestratorConfig,
