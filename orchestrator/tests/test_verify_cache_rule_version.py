@@ -1,4 +1,5 @@
-"""INV-1 pin of the verify cache's closure rule: what the source model names and hashes, and what the closure reaches.
+"""INV-1 pin of the verify cache's closure rule and reporting key: what the source model names and hashes, what the
+closure reaches, and how the reporting key composes them.
 
 Every figure the report prints carries RULE_VERSION (I17), so a change to the rule must bump it. This module
 hashes a corpus through the whole rule and compares the result with an append-only history (task 13307).
@@ -15,6 +16,14 @@ from _verify_cache_source_fixtures import MemoryTree, dedent_source
 
 from orchestrator.verify_cache.definition_graph import StartSet, build_graph, closure
 from orchestrator.verify_cache.graph_parts import PartStore
+from orchestrator.verify_cache.report_key import (
+    Access,
+    AccessKind,
+    KeyObservation,
+    ObservedCode,
+    WidestKey,
+    reporting_key,
+)
 from orchestrator.verify_cache.source_model import RULE_VERSION, fallback_places, model, to_wire
 
 RULE_HISTORY: dict[int, str] = {
@@ -195,7 +204,10 @@ _TREE_FILES: dict[str, bytes] = {
         '''
     ),
     'app/validators.py': b'def check(v):\n    return v\n',
+    'app/data/settings.json': b'{"mode": "pinned"}\n',
 }
+
+_GITLINKS = {'vendor/lib': '0123456789abcdef0123456789abcdef01234567'}
 
 _START = StartSet(
     executed={
@@ -213,9 +225,32 @@ _START = StartSet(
 )
 
 
+
+def _observed(codes: dict[str, frozenset[str]]) -> frozenset[ObservedCode]:
+    return frozenset(ObservedCode(path, qualname) for path, qualnames in codes.items() for qualname in qualnames)
+
+
+_OBSERVATION = KeyObservation(
+    test_file='tests/test_flow.py',
+    executed=_observed(dict(_START.executed)) | {
+        ObservedCode('app/service.py', 'run.<locals>.<lambda>'),
+        ObservedCode('app/models.py', 'Record'),
+    },
+    ran_at_load=_observed(dict(_START.ran_at_load)),
+    loads_started=_START.loads_started,
+    accesses=frozenset({
+        Access(AccessKind.READ, 'app/data/settings.json'),
+        Access(AccessKind.LISTING, 'app'),
+        Access(AccessKind.LISTING, ''),
+        Access(AccessKind.READ, 'vendor/lib/README'),
+    }),
+    worker_loaded=frozenset({'app/__init__.py', 'app/core.py', 'app/hooks.py', 'app/gone.py'}),
+)
+
+
 def rule_digest(scratch: Path) -> str:
     corpus = model(_CORPUS)
-    tree = MemoryTree(_TREE_FILES)
+    tree = MemoryTree(_TREE_FILES, _GITLINKS)
     graph = build_graph(tree.tree, tree, PartStore(scratch / 'parts.db'), now=datetime(2026, 12, 9, tzinfo=UTC))
     result = closure(graph, _START)
     document = [
@@ -224,6 +259,7 @@ def rule_digest(scratch: Path) -> str:
         [[p.path, p.qualname, p.reason.value] for p in fallback_places(corpus, 'corpus.py')],
         [[i.kind.value, i.path, i.name, i.digest] for i in sorted(result.items)],
         [[p.path, p.qualname, p.reason.value] for p in sorted(result.places)],
+        [reporting_key(_OBSERVATION, graph, tree, widest) for widest in (None, WidestKey.WORKER, WidestKey.IMPORTS)],
     ]
     return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
@@ -231,7 +267,8 @@ def rule_digest(scratch: Path) -> str:
 def test_the_rule_matches_its_recorded_version(tmp_path: Path) -> None:
     digest = rule_digest(tmp_path)
     assert RULE_HISTORY.get(RULE_VERSION) == digest, (
-        f'what the source model names or hashes, or what the closure reaches, changed (digest {digest}): '
+        f'what the source model names or hashes, what the closure reaches, or how the reporting key composes '
+        f'them changed (digest {digest}): '
         'bump RULE_VERSION in verify_cache/source_model.py and add an entry to RULE_HISTORY; '
         'never edit an existing entry'
     )
