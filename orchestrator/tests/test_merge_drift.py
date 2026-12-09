@@ -378,9 +378,16 @@ async def _finished(legs: asyncio.Task[None] | None) -> None:
     await legs
 
 
+_FAR_PAST_ANY_TEST_DEADLINE = 24 * 3600.0
+
+
 @virtual_clock_test
 async def test_the_legs_wait_outlasts_any_wall_clock_bound_and_never_cancels_the_leg() -> None:
-    """A correct leg still running past _WAIT_SECS of loop time is awaited to its end (task 13411)."""
+    """A correct leg still running a virtual day later is awaited to its end (task 13411).
+
+    A day of loop time is past any deadline a test would set, so no bound in
+    _finished survives this, and the virtual clock makes it cost no wall time.
+    """
     released = asyncio.Event()
 
     async def leg() -> None:
@@ -388,7 +395,7 @@ async def test_the_legs_wait_outlasts_any_wall_clock_bound_and_never_cancels_the
 
     legs = asyncio.create_task(leg())
     waiting = asyncio.create_task(_finished(legs))
-    await asyncio.sleep(_WAIT_SECS * 2)
+    await asyncio.sleep(_FAR_PAST_ANY_TEST_DEADLINE)
     assert not waiting.done(), 'the wait gave up on a drift leg that was still running'
     assert not legs.done()
     released.set()
