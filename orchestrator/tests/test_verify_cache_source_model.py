@@ -5,7 +5,15 @@ from __future__ import annotations
 import pytest
 from _verify_cache_source_fixtures import dedent_source
 
-from orchestrator.verify_cache.source_model import SourceModel, Statement, StatementKind, model
+from orchestrator.verify_cache.source_model import (
+    ImportBinding,
+    Reference,
+    SourceModel,
+    StarImport,
+    Statement,
+    StatementKind,
+    model,
+)
 
 
 def _model(text: str) -> SourceModel:
@@ -140,3 +148,77 @@ class TestStatements:
 
     def test_parsable_source_has_no_syntax_error(self) -> None:
         assert _model('x = 1\n').syntax_error is None
+
+
+def _refs(text: str, name: str) -> set[Reference]:
+    return set(_binding(_model(text), name).references)
+
+
+def _imports(text: str) -> dict[str, ImportBinding]:
+    return {binding.name: binding for statement in _model(text).statements for binding in statement.imports}
+
+
+class TestReferencesAndImports:
+    def test_a_signature_refers_to_its_annotations_and_defaults_and_not_its_body(self) -> None:
+        text = 'def g(x: c.T = DEFAULT) -> R:\n    return hidden(x)\n'
+        assert _refs(text, 'g') == {Reference('c', ('T',)), Reference('DEFAULT', ()), Reference('R', ())}
+
+    @pytest.mark.parametrize(
+        ('text', 'expected'),
+        [
+            ('X = a.b(1).c\n', {Reference('a', ('b',))}),
+            ('X = a.b[0]\n', {Reference('a', ('b',))}),
+            ('X = a.b.c\n', {Reference('a', ('b', 'c'))}),
+            ('X: T = V\n', {Reference('T', ()), Reference('V', ())}),
+            ('class X(B):\n    f: T = V\n    def m(self, y: U) -> W:\n        return hidden\n',
+             {Reference('B', ()), Reference('T', ()), Reference('V', ()), Reference('U', ()), Reference('W', ())}),
+        ],
+        ids=['call-stops-chain', 'subscript-stops-chain', 'chain', 'module-annotation', 'class-annotations'],
+    )
+    def test_references_are_attribute_chains_of_loaded_names(self, text: str, expected: set[Reference]) -> None:
+        assert _refs(text, 'X') == expected
+
+    def test_string_annotations_are_not_references(self) -> None:
+        assert _refs("def h(x: 'Foo') -> 'Bar':\n    pass\n", 'h') == set()
+
+    def test_each_imported_name_is_its_own_binding(self) -> None:
+        one = _imports('from b import g\n')
+        two = _imports('from b import g, h\n')
+        assert set(two) == {'g', 'h'}
+        assert two['g'].digest != two['h'].digest
+        assert one['g'].digest == two['g'].digest
+
+    def test_binding_shapes(self) -> None:
+        plain = _imports('import a.b.c\n')['a']
+        assert (plain.module, plain.level, plain.imported, plain.bound_module) == ('a.b.c', 0, None, 'a')
+        aliased = _imports('import a.b as m\n')['m']
+        assert (aliased.module, aliased.imported, aliased.bound_module) == ('a.b', None, 'a.b')
+        from_ = _imports('from x.y import z as w\n')['w']
+        assert (from_.module, from_.level, from_.imported) == ('x.y', 0, 'z')
+
+    def test_relative_imports_record_level_and_module(self) -> None:
+        bindings = _imports('from .. import q\nfrom .sib import r\n')
+        assert (bindings['q'].module, bindings['q'].level, bindings['q'].imported) == ('', 2, 'q')
+        assert (bindings['r'].module, bindings['r'].level, bindings['r'].imported) == ('sib', 1, 'r')
+
+    @pytest.mark.parametrize('guard', ['TYPE_CHECKING', 'typing.TYPE_CHECKING'])
+    def test_type_checking_imports_are_flagged_side_bindings(self, guard: str) -> None:
+        m = _model(f'if {guard}:\n    if True:\n        import guarded\nelse:\n    import runtime\n')
+        (statement,) = m.statements
+        assert statement.kind is StatementKind.SIDE
+        flags = {binding.name: binding.type_checking for binding in statement.imports}
+        assert flags == {'guarded': True, 'runtime': False}
+
+    def test_try_imports_are_not_flagged(self) -> None:
+        bindings = _imports('try:\n    import fast\nexcept ImportError:\n    fast = None\n')
+        assert bindings['fast'].type_checking is False
+
+    def test_uses_are_the_chains_rooted_at_each_imported_name(self) -> None:
+        m = _model('import a.b\nimport unused\nfrom m import k\n\ndef f():\n    a.b.f()\n    return a.b.K, k\n')
+        assert m.uses == {'a': frozenset({('b', 'f'), ('b', 'K')}), 'unused': frozenset(), 'k': frozenset({()})}
+
+    def test_star_imports_are_recorded_and_bind_nothing(self) -> None:
+        (statement,) = _model('from .pkg import *\n').statements
+        assert statement.binds == ()
+        assert statement.imports == ()
+        assert statement.stars == (StarImport(module='pkg', level=1, type_checking=False),)
