@@ -116,6 +116,11 @@ def _refuse_unless_normal(anchor: str) -> None:
             'a defect site anchor must already be in the finding-key normal form '
             f'(contract §2: no surrounding whitespace, backslash or line pin): {anchor!r}'
         )
+    if anchor.count('::') > 1:
+        raise ValueError(
+            'a defect site anchor must hold at most one "::" '
+            f'(contract §2: path::Type.method, every "::" after the first written "."): {anchor!r}'
+        )
 
 
 @dataclass(frozen=True)
