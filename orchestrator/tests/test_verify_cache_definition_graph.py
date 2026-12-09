@@ -1,0 +1,181 @@
+"""The verify cache's whole-code-base definition graph: build, import resolution and the closure rule (task 13307)."""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from _git_fixtures import RepoSeed, seed_repo
+from _orch_helpers import git_env_with_ceiling
+from _verify_cache_source_fixtures import MemoryTree, dedent_source, git_blob_id
+from orchestrator.verify_cache.definition_graph import (
+    DefinitionGraph,
+    GraphBuildError,
+    build_graph,
+)
+
+from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.verify_cache.graph_parts import PartStore
+from orchestrator.verify_cache.source_model import RULE_VERSION, FallbackReason, Place
+
+_NOW = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
+
+_PYPROJECT = dedent_source(
+    '''
+    [project]
+    name = "fixture"
+
+    [tool.pyright]
+    extraPaths = ["pkg/src", "helpers"]
+    '''
+)
+
+
+def _store(tmp_path: Path) -> PartStore:
+    return PartStore(tmp_path / 'parts.db')
+
+
+def _build(tree: MemoryTree, store: PartStore) -> DefinitionGraph:
+    return build_graph(tree.tree, tree, store, now=_NOW)
+
+
+_BASE_FILES: dict[str, bytes] = {
+    'pyproject.toml': _PYPROJECT,
+    'README.md': b'# readme\n',
+    'pkg/src/svc/__init__.py': b'',
+    'pkg/src/svc/config.py': dedent_source(
+        '''
+        def load(name):
+            return getattr(CONFIG, name)
+        '''
+    ),
+    'helpers/util.py': b'X = globals()\n',
+    'broken.py': b'def f(:\n',
+}
+
+
+class _NoListing(MemoryTree):
+    def tree_entries(self, commit: str) -> Mapping[str, str] | None:
+        return None
+
+
+class _NoBlobs(MemoryTree):
+    def blobs(self, ids: Iterable[str]) -> Mapping[str, bytes] | None:
+        return None
+
+
+class _DropsBlob(MemoryTree):
+    def blobs(self, ids: Iterable[str]) -> Mapping[str, bytes] | None:
+        found = dict(super().blobs(ids) or {})
+        found.pop(git_blob_id(self.files['helpers/util.py']), None)
+        return found
+
+
+class TestBuild:
+    def test_every_python_file_and_nothing_else(self, tmp_path: Path) -> None:
+        tree = MemoryTree(_BASE_FILES)
+        graph = _build(tree, _store(tmp_path))
+        assert set(graph.files) == {'pkg/src/svc/__init__.py', 'pkg/src/svc/config.py', 'helpers/util.py', 'broken.py'}
+        for path, graph_file in graph.files.items():
+            assert graph_file.path == path
+            assert graph_file.oid == git_blob_id(tree.files[path])
+        assert graph.files['broken.py'].model.syntax_error
+        assert graph.files['helpers/util.py'].model.syntax_error is None
+        assert graph.rule_version == RULE_VERSION
+        assert graph.tree == tree.tree
+
+    def test_import_roots_come_from_the_pyright_extra_paths_in_order(self, tmp_path: Path) -> None:
+        assert _build(MemoryTree(_BASE_FILES), _store(tmp_path)).import_roots == ('pkg/src', 'helpers')
+
+    @pytest.mark.parametrize(
+        'pyproject',
+        [None, b'[project]\nname = "x"\n', b'[tool.pyright]\ninclude = ["a"]\n'],
+        ids=['no-pyproject', 'no-tool-table', 'no-extra-paths'],
+    )
+    def test_no_declared_roots_means_none(self, tmp_path: Path, pyproject: bytes | None) -> None:
+        tree = MemoryTree(_BASE_FILES).edited({'pyproject.toml': pyproject})
+        assert _build(tree, _store(tmp_path)).import_roots == ()
+
+    def test_a_fresh_store_reads_every_python_blob(self, tmp_path: Path) -> None:
+        tree = MemoryTree(_BASE_FILES)
+        _build(tree, _store(tmp_path))
+        wanted = {git_blob_id(data) for path, data in _BASE_FILES.items() if path.endswith('.py')}
+        assert set(tree.requested) == wanted | {git_blob_id(_PYPROJECT)}
+
+    def test_a_rebuild_reads_only_the_pyproject(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        tree = MemoryTree(_BASE_FILES)
+        first = _build(tree, store)
+        tree.requested.clear()
+        second = _build(tree, store)
+        assert tree.requested == [git_blob_id(_PYPROJECT)]
+        assert second == first
+
+    def test_a_build_after_one_edit_reads_that_blob_only(self, tmp_path: Path) -> None:
+        store = _store(tmp_path)
+        _build(MemoryTree(_BASE_FILES), store)
+        edited_source = b'X = locals()\n'
+        edited = MemoryTree(_BASE_FILES).edited({'helpers/util.py': edited_source})
+        graph = _build(edited, store)
+        assert set(edited.requested) == {git_blob_id(edited_source), git_blob_id(_PYPROJECT)}
+        assert graph.files['helpers/util.py'].oid == git_blob_id(edited_source)
+
+    def test_no_listing_raises_naming_the_tree(self, tmp_path: Path) -> None:
+        tree = _NoListing(_BASE_FILES)
+        with pytest.raises(GraphBuildError, match=tree.tree):
+            _build(tree, _store(tmp_path))
+
+    def test_no_blobs_raises_naming_the_tree(self, tmp_path: Path) -> None:
+        tree = _NoBlobs(_BASE_FILES)
+        with pytest.raises(GraphBuildError, match=tree.tree):
+            _build(tree, _store(tmp_path))
+
+    def test_an_omitted_blob_raises_naming_its_path(self, tmp_path: Path) -> None:
+        with pytest.raises(GraphBuildError, match='helpers/util.py'):
+            _build(_DropsBlob(_BASE_FILES), _store(tmp_path))
+
+    def test_building_on_an_event_loop_thread_is_refused(self, tmp_path: Path) -> None:
+        tree = MemoryTree(_BASE_FILES)
+
+        async def on_loop() -> DefinitionGraph:
+            return _build(tree, _store(tmp_path))
+
+        with pytest.raises(GraphBuildError, match='INV-8'):
+            asyncio.run(on_loop())
+
+    def test_building_through_to_thread_is_allowed(self, tmp_path: Path) -> None:
+        tree = MemoryTree(_BASE_FILES)
+
+        async def off_loop() -> DefinitionGraph:
+            return await asyncio.to_thread(_build, tree, _store(tmp_path))
+
+        assert set(asyncio.run(off_loop()).files) == set(_build(tree, _store(tmp_path)).files)
+
+    def test_fallback_places_are_every_files_places_sorted(self, tmp_path: Path) -> None:
+        graph = _build(MemoryTree(_BASE_FILES), _store(tmp_path))
+        assert graph.fallback_places() == (
+            Place('helpers/util.py', '<module>', FallbackReason.GLOBALS),
+            Place('pkg/src/svc/config.py', 'load', FallbackReason.COMPUTED_GETATTR),
+        )
+
+
+@pytest.mark.medium
+class TestBuildOverGit:
+    def test_a_real_tree_gives_the_files_ls_tree_lists(self, tmp_path: Path) -> None:
+        files = tuple((path, data.decode()) for path, data in _BASE_FILES.items())
+        repo = seed_repo(tmp_path / 'repo', RepoSeed(files=files, message='seed'))
+        env = git_env_with_ceiling(repo)
+        head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, env=env, check=True, capture_output=True, text=True)
+        listing = subprocess.run(
+            ['git', 'ls-tree', '-r', head.stdout.strip()], cwd=repo, env=env, check=True, capture_output=True, text=True
+        )
+        expected = {
+            line.split('\t')[1]: line.split()[2] for line in listing.stdout.splitlines() if line.endswith('.py')
+        }
+        graph = build_graph(head.stdout.strip(), GitCli(repo), _store(tmp_path), now=_NOW)
+        assert {path: graph_file.oid for path, graph_file in graph.files.items()} == expected
+        assert graph.import_roots == ('pkg/src', 'helpers')
