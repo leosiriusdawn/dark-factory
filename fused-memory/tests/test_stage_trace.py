@@ -68,3 +68,27 @@ async def test_a_task_started_inside_the_trace_marks_into_it_across_an_await():
     with stage_trace(trace):
         await asyncio.create_task(backend_read())
     assert trace.completed() == (('task_store.read_row', 2.0),)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_stages_under_one_trace_never_report_a_finished_stage_in_flight():
+    trace = StageTrace(clock=scripted_clock(1.0, 2.0, 3.0, 4.0))
+    b_started = asyncio.Event()
+    a_finished = asyncio.Event()
+    in_flight_after_a: list[tuple[str, float] | None] = []
+
+    async def stage_a() -> None:
+        with mark_stage('a'):
+            await b_started.wait()
+        a_finished.set()
+
+    async def stage_b() -> None:
+        with mark_stage('b'):
+            b_started.set()
+            await a_finished.wait()
+            in_flight_after_a.append(trace.in_flight())
+
+    with stage_trace(trace):
+        await asyncio.gather(stage_a(), stage_b())
+    assert in_flight_after_a == [('b', 2.0)]
+    assert trace.completed() == (('a', 2.0), ('b', 2.0))

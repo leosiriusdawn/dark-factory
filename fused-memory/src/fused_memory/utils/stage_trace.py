@@ -22,7 +22,7 @@ class StageTrace:
         self._completed: list[tuple[str, float]] = []
 
     def in_flight(self) -> tuple[str, float] | None:
-        """The innermost stage still running, as (name, started_at), or None."""
+        """The latest-started stage still running, as (name, started_at), or None."""
         return self._in_flight[-1] if self._in_flight else None
 
     def completed(self) -> tuple[tuple[str, float], ...]:
@@ -31,13 +31,13 @@ class StageTrace:
 
     @contextmanager
     def _stage(self, name: str) -> Iterator[None]:
-        started_at = self._clock()
-        self._in_flight.append((name, started_at))
+        entry = (name, self._clock())
+        self._in_flight.append(entry)
         try:
             yield
         finally:
-            self._in_flight.pop()
-            self._completed.append((name, self._clock() - started_at))
+            self._in_flight.remove(entry)
+            self._completed.append((name, self._clock() - entry[1]))
 
 
 _ACTIVE: ContextVar[StageTrace | None] = ContextVar('active_stage_trace', default=None)
