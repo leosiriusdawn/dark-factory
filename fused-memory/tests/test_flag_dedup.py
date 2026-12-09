@@ -9249,6 +9249,104 @@ class TestFilterAlreadyTrackedSystemicPatterns:
 # ---------------------------------------------------------------------------
 
 
+class TestSystemicPatternFamily:
+    """The flag_type half of the systemic candidate test is SYSTEMIC_PATTERN_FAMILY."""
+
+    @staticmethod
+    def _covering_taskmaster() -> AsyncMock:
+        taskmaster = AsyncMock()
+        taskmaster.get_tasks = AsyncMock(return_value={
+            'tasks': [
+                {
+                    'id': '1938',
+                    'status': 'done',
+                    'title': (
+                        'Diff project_status_correction cache against live '
+                        'get_statuses every cycle'
+                    ),
+                    'description': (
+                        'Implemented a periodic diff of the cached '
+                        'project_status_correction value against a live '
+                        'get_statuses call each cycle to catch drift and correct '
+                        'stale cache entries before they propagate.'
+                    ),
+                },
+            ],
+        })
+        return taskmaster
+
+    @staticmethod
+    def _flag(*, flag_type: str, category: str | None = None) -> dict:
+        flag = _make_never_tracked_flag()
+        del flag['category']
+        flag['flag_type'] = flag_type
+        if category is not None:
+            flag['category'] = category
+        return flag
+
+    def test_the_systemic_pattern_vocabulary_is_a_canonical_family(self):
+        from fused_memory.reconciliation.flag_dedup import SYSTEMIC_PATTERN_FAMILY
+
+        assert SYSTEMIC_PATTERN_FAMILY.match is FamilyMatch.CANONICAL
+        assert SYSTEMIC_PATTERN_FAMILY.spellings == {'systemic_pattern'}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respelled', ['Systemic-Pattern', 'pattern_systemic', 'SYSTEMIC PATTERN'],
+    )
+    async def test_a_respelled_systemic_pattern_flag_is_a_member(self, respelled):
+        from fused_memory.reconciliation.flag_dedup import (
+            filter_already_tracked_systemic_patterns,
+        )
+
+        result = await filter_already_tracked_systemic_patterns(
+            self._covering_taskmaster(), {'dark_factory': '/df'},
+            [self._flag(flag_type=respelled)],
+        )
+
+        assert result == []
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_the_outside_spelling(self, caplog):
+        from fused_memory.reconciliation.flag_dedup import (
+            filter_already_tracked_systemic_patterns,
+        )
+
+        taskmaster = self._covering_taskmaster()
+        flag = self._flag(flag_type='systemic_pattern_recurrence')
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await filter_already_tracked_systemic_patterns(
+                taskmaster, {'dark_factory': '/df'}, [flag],
+            )
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'systemic_pattern_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith('reconciliation.systemic_pattern_filter_possible_drift ')
+        assert 'family=systemic_pattern' in drift[0]
+        assert "unmatched_flag_types=['systemic_pattern_recurrence']" in drift[0]
+        assert result == [flag]
+        taskmaster.get_tasks.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_category_half_still_makes_a_candidate(self):
+        from fused_memory.reconciliation.flag_dedup import (
+            filter_already_tracked_systemic_patterns,
+        )
+
+        flag = self._flag(flag_type='unrelated_finding', category='systemic_pattern')
+
+        result = await filter_already_tracked_systemic_patterns(
+            self._covering_taskmaster(), {'dark_factory': '/df'}, [flag],
+        )
+
+        assert result == []
+
+
 class TestFilterAlreadyTrackedSystemicPatternsCrossProject:
     """Tests for filter_already_tracked_systemic_patterns(taskmaster,
     known_projects, flags) -> list[dict] (task 4381, GAP 2).
