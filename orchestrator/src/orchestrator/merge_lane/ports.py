@@ -140,7 +140,12 @@ class VerifyPort(Protocol):
 
 
 class ClockPort(Protocol):
-    """The worker's clocks, its sleep, bounded wait and deadlines, and its merge-worktree progress probes."""
+    """The worker's clocks, its sleep, bounded wait and deadlines, and its merge-worktree progress probes.
+
+    The progress probes (``newest_content_mtime``, ``verify_cpu_ticks``) are awaited on the
+    lane's event loop, so an implementation must not block it: any host I/O they do runs off
+    the loop thread.
+    """
 
     def now(self) -> float: ...
 
@@ -271,7 +276,7 @@ class ProductionClock:
 
     ``content_mtime`` and ``cpu_ticks`` resolve ``liveness.newest_content_mtime`` and
     ``liveness.verify_tree_cpu_ticks`` as the verify resolvers do, for the same reason;
-    both are blocking host I/O (a ``/proc`` walk, a worktree walk), so run off the loop thread.
+    both are blocking host I/O (a ``/proc`` walk, a worktree walk), so they run off the loop thread.
     """
 
     content_mtime: Resolver[Callable[[Path], float | None]]

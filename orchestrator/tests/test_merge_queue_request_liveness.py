@@ -1505,18 +1505,18 @@ class TestDeadInflightVerifyAborts:
         """SEED PIN, split out from the negative twin above so each test pins one invariant (the twin's
         abort assertions hold via evidence B alone, independent of this one).
 
-        Proves the progress watch's content-mtime sample is seeded unconditionally at verify-task
-        creation — immediately after verify_task is created, before the poll loop's first `await`
-        — rather than lazily on the first probe. Otherwise an unseeded sample would hand a genuinely
-        coasting remote lease one free budget window the first time it probes.
+        Proves the progress watch's content-mtime sample is seeded unconditionally before the verify
+        task is created, and therefore before `run_merge_verify` gets its first turn, rather than
+        lazily on the first probe. Otherwise an unseeded sample would hand a genuinely coasting
+        remote lease one free budget window the first time it probes.
 
-        `newest_content_mtime` is wrapped in a recorder that still delegates to the real
-        implementation, reusing the same real static merge worktree and abort semantics as the
-        negative twin. The stub records, at the very top of `run_merge_verify` (before the dispatch
-        flag even goes live), how many times the recorder had already been called. The seed is
-        awaited before the verify task exists, so `run_merge_verify` cannot get a turn on the event
-        loop until after the seed call has already happened, making "at least one recorded call at
-        that point" a direct pin of the unconditional seed. The clock's probes really suspend, as
+        The clock is a `FakeClock` that counts every content probe in its own `content_probes`,
+        with the same static-merge-worktree abort semantics as the negative twin. The dispatch-start
+        hook, run at the very top of `run_merge_verify` (before the dispatch flag even goes live),
+        records how many content probes the clock had already answered. The seed is awaited before
+        the verify task exists, so `run_merge_verify` cannot get a turn on the event loop until
+        after the seed probe has already happened, making "at least one counted probe at that
+        point" a direct pin of the unconditional seed. The clock's probes really suspend, as
         `ProductionClock`'s thread hop does, so the pin holds in production and not only on a
         fake that never yields.
         """
