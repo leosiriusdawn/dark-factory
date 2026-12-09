@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import types
+from collections.abc import Iterator
+
 import pytest
 from _verify_cache_source_fixtures import dedent_source
 
 from orchestrator.verify_cache.source_model import (
     ImportBinding,
     Reference,
+    Scope,
+    ScopeKind,
     SourceModel,
     StarImport,
     Statement,
@@ -222,3 +227,172 @@ class TestReferencesAndImports:
         assert statement.binds == ()
         assert statement.imports == ()
         assert statement.stars == (StarImport(module='pkg', level=1, type_checking=False),)
+
+
+_SCOPE_CORPUS = '''\
+def top(a):
+    def inner(b):
+        return lambda c: c + b
+    class Local:
+        def method(self):
+            return [x for x in range(3)]
+    return inner, Local, (y for y in a)
+
+
+class C:
+    attr = (lambda: 1)()
+
+    def m(self):
+        return {k: v for k, v in {}.items()}
+
+    @property
+    def p(self):
+        return 1
+
+    @p.setter
+    def p(self, value):
+        self._p = value
+
+    class Nested:
+        def k(self):
+            return {s for s in ()}
+
+
+if True:
+    def conditional():
+        return sum(z for z in ())
+
+square = lambda n: n * n
+'''
+
+
+def _code_qualnames(code: types.CodeType) -> Iterator[str]:
+    yield code.co_qualname
+    for const in code.co_consts:
+        if isinstance(const, types.CodeType):
+            yield from _code_qualnames(const)
+
+
+class TestFunctionsAndNaming:
+    def test_every_code_object_of_the_interpreter_names_a_scope(self) -> None:
+        m = _model(_SCOPE_CORPUS)
+        qualnames = set(_code_qualnames(compile(_SCOPE_CORPUS, 'corpus.py', 'exec')))
+        unnamed = sorted(q for q in qualnames if m.scope_of(q) is None)
+        assert unnamed == []
+
+    @pytest.mark.parametrize(
+        ('code_qualname', 'kind', 'qualname'),
+        [
+            ('<module>', ScopeKind.MODULE, '<module>'),
+            ('<lambda>', ScopeKind.MODULE, '<module>'),
+            ('top', ScopeKind.FUNCTION, 'top'),
+            ('top.<locals>.inner', ScopeKind.FUNCTION, 'top.<locals>.inner'),
+            ('top.<locals>.inner.<locals>.<lambda>', ScopeKind.FUNCTION, 'top.<locals>.inner'),
+            ('top.<locals>.<genexpr>', ScopeKind.FUNCTION, 'top'),
+            ('top.<locals>.Local', ScopeKind.CLASS, 'top.<locals>.Local'),
+            ('top.<locals>.Local.method', ScopeKind.FUNCTION, 'top.<locals>.Local.method'),
+            ('C', ScopeKind.CLASS, 'C'),
+            ('C.<lambda>', ScopeKind.CLASS, 'C'),
+            ('C.m', ScopeKind.FUNCTION, 'C.m'),
+            ('C.p', ScopeKind.FUNCTION, 'C.p'),
+            ('C.Nested', ScopeKind.CLASS, 'C.Nested'),
+            ('C.Nested.k', ScopeKind.FUNCTION, 'C.Nested.k'),
+            ('conditional', ScopeKind.FUNCTION, 'conditional'),
+            ('conditional.<locals>.<genexpr>', ScopeKind.FUNCTION, 'conditional'),
+            ('C.m.<locals>.<dictcomp>', ScopeKind.FUNCTION, 'C.m'),
+        ],
+    )
+    def test_scope_of_folds_anonymous_code_into_its_named_scope(
+        self, code_qualname: str, kind: ScopeKind, qualname: str
+    ) -> None:
+        assert _model(_SCOPE_CORPUS).scope_of(code_qualname) == Scope(kind, qualname)
+
+    def test_an_unknown_qualname_names_no_scope(self) -> None:
+        assert _model(_SCOPE_CORPUS).scope_of('nowhere') is None
+        assert _model(_SCOPE_CORPUS).scope_of('top.<locals>.missing') is None
+
+    def test_classes_are_listed_by_qualname(self) -> None:
+        assert set(_model(_SCOPE_CORPUS).classes) == {'C', 'C.Nested', 'top.<locals>.Local'}
+
+    def test_top_level_is_the_first_qualname_component(self) -> None:
+        functions = _model(_SCOPE_CORPUS).functions
+        assert functions['C.m'].top_level == 'C'
+        assert functions['top.<locals>.inner'].top_level == 'top'
+        assert functions['conditional'].top_level == 'conditional'
+
+    @pytest.mark.parametrize(
+        ('qualname', 'old', 'new'),
+        [
+            ('C.m', '{k: v for k, v in {}.items()}', '{}'),
+            ('C.p', 'return 1\n', 'return 2\n'),
+            ('C.p', 'self._p = value', 'self._q = value'),
+            ('top.<locals>.inner', 'c + b', 'c - b'),
+        ],
+        ids=['method', 'property-getter', 'property-setter', 'nested-function'],
+    )
+    def test_body_digest_moves_for_a_body_edit(self, qualname: str, old: str, new: str) -> None:
+        edited = _SCOPE_CORPUS.replace(old, new)
+        assert edited != _SCOPE_CORPUS
+        before = _model(_SCOPE_CORPUS).functions[qualname].body_digest
+        assert _model(edited).functions[qualname].body_digest != before
+
+    def test_body_digest_holds_for_an_edit_elsewhere(self) -> None:
+        edited = _SCOPE_CORPUS.replace('return 1\n', 'return 2\n')
+        assert _model(edited).functions['C.m'].body_digest == _model(_SCOPE_CORPUS).functions['C.m'].body_digest
+
+    def test_function_references_are_loaded_names_it_does_not_bind(self) -> None:
+        text = '''\
+def f(p, *args, q=DEFAULT, **kw):
+    global G
+    G = 1
+    local = helper(p)
+    for i in items:
+        pass
+    with ctx() as w:
+        pass
+    try:
+        pass
+    except Err as e:
+        pass
+    if (n := compute()):
+        pass
+    match subject:
+        case Point(x=mx):
+            pass
+    import os
+    from pkg import thing
+    def nested(z=NESTED_DEFAULT):
+        return deep_inside
+    @deco
+    class K:
+        pass
+    fn = lambda lp: lp + lam_free
+    return local, i, w, e, n, mx, os, thing, nested, K, fn, mod.attr.chain, args, kw, q
+'''
+        assert set(_model(text).functions['f'].references) == {
+            Reference('G', ()),
+            Reference('helper', ()),
+            Reference('items', ()),
+            Reference('ctx', ()),
+            Reference('Err', ()),
+            Reference('compute', ()),
+            Reference('subject', ()),
+            Reference('Point', ()),
+            Reference('NESTED_DEFAULT', ()),
+            Reference('deco', ()),
+            Reference('lam_free', ()),
+            Reference('mod', ('attr', 'chain')),
+        }
+
+    def test_local_imports_pair_each_import_with_the_chains_used_on_it(self) -> None:
+        text = '''\
+def f():
+    import a.b
+    from c import d
+    import unused
+    def g():
+        import inner_only
+    return a.b.x(), d.y
+'''
+        pairs = {(binding.name, rest) for binding, rest in _model(text).functions['f'].local_imports}
+        assert pairs == {('a', ('b', 'x')), ('d', ('y',)), ('unused', ())}
