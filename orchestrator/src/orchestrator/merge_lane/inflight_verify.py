@@ -519,9 +519,18 @@ class InflightVerifyRun:
 
         The caller seeds *watch* after launching the verify and before the
         first poll, on both lease kinds, so a coasting remote lease gets no
-        free budget window;
-        what counts as progress lives once, at
+        free budget window; what counts as progress lives once, at
         orchestrator/src/orchestrator/merge_lane/liveness.py::VerifyProgressWatch.
+
+        The probes' wall-clock bound (docs/legibility/design-invariants.md
+        INV-8): each probe is a walk run off the loop thread
+        (orchestrator/src/orchestrator/merge_lane/ports.py::ClockPort), and at
+        most one is in flight per verify, because the seed is answered before
+        the first poll and each poll awaits observe's probes before its next
+        wait. A walk takes O(entries below merge_wt) and nothing cuts it
+        short: while it runs, this loop's verdict, abandon and halt checks
+        wait for it, and a cancelled run leaves that one walk to finish on its
+        worker thread.
         """
         lane, clock = self._lane, self._lane.clock
         probe_secs = self._progress_probe_secs()
