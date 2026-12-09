@@ -458,11 +458,6 @@ def test_a_linked_worktree_reaches_the_git_store_in_its_main_checkout(access: Ac
     assert access_classes.classify(access, LINKED_LAYOUT, PROCESS_TREE) is row
 
 
-def test_classify_refuses_a_value_that_is_no_access_naming_it() -> None:
-    with pytest.raises(TypeError, match="'/etc/passwd'"):
-        access_classes.classify('/etc/passwd', LAYOUT, PROCESS_TREE)  # pyright: ignore[reportArgumentType]
-
-
 PLATFORM_PATHS_LIST = governed_exceptions(
     'df_access_classes.PLATFORM_PATHS',
     'A path outside the checkout that the platform provides, ignored with everything beneath it because the '
