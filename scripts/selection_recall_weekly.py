@@ -41,8 +41,13 @@ The metrics, over the window:
   verify is a distinct task-stage run with a failing or erroring execution in
   the per-test outcome store
   (orchestrator/src/orchestrator/verify_outcome_store.py::non_passing), counted
-  per run, since a red task verify writes no workflow_verify row. A project
-  without that store has no task-role red count and no change recall.
+  per run, since a red task verify writes no workflow_verify row. That term is
+  not filtered by cause, and a task that iterates red counts once per red run,
+  so it can dominate the ratio whatever the selector skips. A project without
+  that store has no task-role red count and no change recall.
+- merge-side recall: det-red merge verifies with no det escape / every det-red
+  merge verify, change recall without its task-role term: the pure
+  selection-miss signal, reported with or without an outcome store.
 - registry drift: the distinct det-escape files that carried no whole-tree
   guard marker at their merge sha, the selection gap the guard registry did not
   cover. A guard member is never narrowed out inside its own module, so this
@@ -116,6 +121,7 @@ class WeeklyMetrics:
     escapes_per_100_landings: Mapping[DiffCause, float | None]
     extra_lane_verifies: int
     change_recall: float | None
+    merge_side_recall: float | None
     registry_drift: int
     excluded_unconfirmable: int
     unattributable: int
@@ -160,6 +166,7 @@ def weekly_metrics(
     escapes = [row for row in attributed if row.skipped_at_prev_role]
     det_escapes = [row for row in escapes if row.diff_caused is DiffCause.DET]
     escapes_by_cause = {cause: sum(row.diff_caused is cause for row in escapes) for cause in DiffCause}
+    caught, det_red_merges = _det_red_merges([row for row in attributed if row.diff_caused is DiffCause.DET])
     return WeeklyMetrics(
         verifies=len(verifies),
         landings=landings,
@@ -172,7 +179,10 @@ def weekly_metrics(
             cause: None if landings == 0 else 100 * count / landings for cause, count in escapes_by_cause.items()
         },
         extra_lane_verifies=len({row.merge_sha for row in det_escapes}),
-        change_recall=_change_recall(task_role_reds, [row for row in attributed if row.diff_caused is DiffCause.DET]),
+        change_recall=None if task_role_reds is None else _ratio(
+            task_role_reds + caught, task_role_reds + det_red_merges,
+        ),
+        merge_side_recall=_ratio(caught, det_red_merges),
         registry_drift=len({
             row.test_file for row in det_escapes
             if row.test_file is not None and not guard_member(row.merge_sha, row.test_file)
@@ -197,12 +207,11 @@ def _skipped_runtime(
     return priced, skipped, by_reason
 
 
-def _change_recall(task_role_reds: int | None, det_reds: Sequence[RedNodeAttribution]) -> float | None:
-    if task_role_reds is None:
-        return None
+def _det_red_merges(det_reds: Sequence[RedNodeAttribution]) -> tuple[int, int]:
+    """(det-red merges with no det escape, every det-red merge) among *det_reds*."""
     missed = {row.merge_sha for row in det_reds if row.skipped_at_prev_role}
     merges = {row.merge_sha for row in det_reds}
-    return _ratio(task_role_reds + len(merges - missed), task_role_reds + len(merges))
+    return len(merges - missed), len(merges)
 
 
 def _ratio(numerator: float, denominator: float) -> float | None:
@@ -221,10 +230,11 @@ def _table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
 def render_markdown(project: str, metrics: WeeklyMetrics) -> str:
     """*project*'s report; every metric without data reads 'no data', never 0."""
     summary = _table(
-        ['project', 'role', 'task verifies', 'landings', 'task-role reds', 'change recall', 'skip share (runtime)',
-         'CPU saved (s)', 'extra lane verifies', 'registry drift', 'unattributable', 'excluded unconfirmable'],
+        ['project', 'role', 'task verifies', 'landings', 'task-role reds', 'change recall', 'merge-side recall',
+         'skip share (runtime)', 'CPU saved (s)', 'extra lane verifies', 'registry drift', 'unattributable', 'excluded unconfirmable'],
         [[project, 'task', str(metrics.verifies), str(metrics.landings), _cell(metrics.task_role_reds),
-          _cell(metrics.change_recall, '.2%'), _cell(metrics.skip_share_by_runtime, '.2%'),
+          _cell(metrics.change_recall, '.2%'), _cell(metrics.merge_side_recall, '.2%'),
+          _cell(metrics.skip_share_by_runtime, '.2%'),
           _cell(metrics.cpu_saved_s, '.1f'), str(metrics.extra_lane_verifies), str(metrics.registry_drift),
           str(metrics.unattributable), str(metrics.excluded_unconfirmable)]],
     )

@@ -263,6 +263,28 @@ class TestChangeRecall:
         assert metrics.change_recall is None
 
 
+class TestMergeSideRecall:
+    def test_merge_side_recall_counts_only_det_red_merges(self):
+        metrics = _metrics(task_role_reds=30, attributions=[
+            _attribution(1, merge_sha='caught', skipped=False),
+            _attribution(2, merge_sha='missed', skipped=True),
+            _attribution(3, merge_sha='missed', skipped=False, test_file='orchestrator/tests/test_b.py'),
+            _attribution(4, merge_sha='flaky', skipped=True, cause=DiffCause.FLAKY),
+        ])
+
+        assert metrics.merge_side_recall == pytest.approx(1 / 2)
+
+    def test_it_needs_no_task_role_red_count(self):
+        metrics = _metrics(task_role_reds=None, attributions=[_attribution(1, skipped=False)])
+
+        assert metrics.merge_side_recall == pytest.approx(1.0)
+
+    def test_no_det_red_merge_has_no_merge_side_recall(self):
+        metrics = _metrics(task_role_reds=4, attributions=[_attribution(1, cause=DiffCause.FLAKY)])
+
+        assert metrics.merge_side_recall is None
+
+
 class TestRegistryDrift:
     def test_drift_counts_distinct_escaped_files_outside_the_guard_registry(self):
         guards = {('m1', 'orchestrator/tests/test_guard.py')}
@@ -310,6 +332,13 @@ class TestRenderMarkdown:
 
         assert summary['task-role reds'] == 'no data'
         assert summary['change recall'] == 'no data'
+
+    def test_merge_side_recall_renders_beside_change_recall(self):
+        summary = _summary(render_markdown('dark_factory', _metrics(
+            task_role_reds=None, attributions=[_attribution(1, skipped=False), _attribution(2, merge_sha='m2')],
+        )))
+
+        assert summary['merge-side recall'] == '50.00%'
 
 
 _E2E_TOUCHED = 'orchestrator/tests/test_touched.py'
@@ -452,6 +481,7 @@ class TestWeeklyPass:
         assert summary['skip share (runtime)'] == '60.00%'
         assert summary['task-role reds'] == '1'
         assert summary['change recall'] == '50.00%'
+        assert summary['merge-side recall'] == '0.00%'
 
     def test_an_until_with_a_non_utc_offset_keeps_rows_at_the_window_start(self, project, tmp_path):
         until = (datetime.fromisoformat(project.since) + timedelta(days=7)).astimezone(timezone(timedelta(hours=5)))
