@@ -1866,8 +1866,12 @@ class Scheduler:
         self._mcp_session = mcp_session
         self._dispatched: set[str] = set()
         # Tasks whose locks are a hold restore_hold took and no dispatch has
-        # superseded since; _claim and release end the mark, so it never returns.
+        # superseded since; a confirmed claim and release end the mark, and a
+        # claim undone before its dispatch puts it back.
         self._restored_holds: set[str] = set()
+        # The restored keys an unconfirmed claim unioned over, kept so that
+        # _unclaim leaves the restored hold exactly as it was.
+        self._claimed_over_restored: dict[str, frozenset[str]] = {}
         # Task 2408 mechanism 2: attribute-injected by the Harness right
         # after it constructs its EscalationQueue (harness.py, mirroring the
         # review_checkpoint.escalation_queue injection one line above that
@@ -8523,6 +8527,9 @@ class Scheduler:
             task_id, modules, built_on=plan.attempts, admitted_parks=admitted_parks,
         ):
             return _ClaimOutcome.LOCKS_REFUSED
+        restored = (
+            self.lock_table.held_modules(task_id) if task_id in self._restored_holds else frozenset()
+        )
         attempt = self._create_claim_attempt(task_id)
         try:
             acquired = self.lock_table.try_acquire(
@@ -8538,6 +8545,8 @@ class Scheduler:
                 'which admits() reported admitted; the read and the acquire must agree'
             )
         self._dispatched.add(task_id)
+        if restored:
+            self._claimed_over_restored[task_id] = restored
         self._restored_holds.discard(task_id)
         return _ClaimOutcome.CLAIMED
 
@@ -8653,8 +8662,13 @@ class Scheduler:
         entry and leaves a successor relation in force, since
         ``lock_table.release`` is reserved to :meth:`release`
         (orchestrator/tests/test_lock_release_single_writer_guard.py).
+        A claim over a restored hold withdraws only what it added, and the hold
+        stays restored.
         """
-        self.lock_table.withdraw_acquire(task_id)
+        restored = self._claimed_over_restored.pop(task_id, frozenset())
+        self.lock_table.withdraw_acquire(task_id, keep=restored)
+        if restored:
+            self._restored_holds.add(task_id)
         self._dispatched.discard(task_id)
         self._end_live_attempt(task_id)
 
@@ -8677,6 +8691,7 @@ class Scheduler:
             self._unclaim(task_id)
             raise
         if isinstance(outcome, _ConfirmedClaim):
+            self._claimed_over_restored.pop(task_id, None)
             return outcome
         self._unclaim(task_id)
         if outcome is _DispatchRefusal.NO_LONGER_DISPATCHABLE:
@@ -9364,8 +9379,10 @@ class Scheduler:
         Unlike :meth:`acquire_uncontested` it writes no module cache (a partial
         set cached there would under-lock a later dispatch), status or park.
         Synchronous, so a caller's check and this acquire cannot interleave.
-        The hold stays restored until a release of the task or a dispatch of
-        it ends that for good (:meth:`holds_restored`). The caller is
+        The hold stays restored until a release of the task or a confirmed
+        dispatch of it ends that for good (:meth:`holds_restored`); the
+        dispatch's acquire is a union with it, and a claim refused before its
+        dispatch leaves it as it was. The caller is
         ``orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds``.
         """
         result = self.lock_table.acquire_uncontested(task_id, modules)
@@ -9380,7 +9397,7 @@ class Scheduler:
         return result
 
     def holds_restored(self, tid: str) -> bool:
-        """True while *tid*'s locks are the hold :meth:`restore_hold` took; a dispatch ends it for good."""
+        """True while *tid*'s locks are the hold :meth:`restore_hold` took; a confirmed dispatch ends it for good."""
         return tid in self._restored_holds
 
     def release_restored_hold(self, task_id: str) -> bool:
@@ -9700,6 +9717,7 @@ class Scheduler:
         self._dispatched.discard(task_id)
         self._dispatched_priority.pop(task_id, None)
         self._restored_holds.discard(task_id)
+        self._claimed_over_restored.pop(task_id, None)
         # Consume this task's pending transient-cooldown stamp (task 3317 /
         # PRD contract C3).  UNCONDITIONAL and ahead of the `requeued` branch:
         # the cap-exhaust path records a transient requeue and then releases

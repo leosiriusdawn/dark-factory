@@ -3219,8 +3219,9 @@ class TestFairness:
 
         # A's park covers all three modules.
         assert scheduler.lock_table.has_parks('A')
-        # D cannot acquire tools/src (free slot) because A's park covers it.
-        assert not scheduler.lock_table.try_acquire('D', ['tools/src'])
+        # A's park covers tools/src too: a task holding nothing is refused on it by A.
+        assert scheduler.lock_table.park_owners_blocking('E', ['tools/src']) == ['A']
+        assert not scheduler.lock_table.try_acquire('E', ['tools/src'])
 
     @pytest.mark.asyncio
     async def test_cross_tier_preemption(self, per_tier_config):
