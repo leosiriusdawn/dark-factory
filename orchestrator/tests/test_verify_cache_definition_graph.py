@@ -12,15 +12,21 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import git_env_with_ceiling
 from _verify_cache_source_fixtures import MemoryTree, dedent_source, git_blob_id
+
+from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.definition_graph import (
     DefinitionGraph,
     GraphBuildError,
+    Target,
     build_graph,
 )
-
-from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.graph_parts import PartStore
-from orchestrator.verify_cache.source_model import RULE_VERSION, FallbackReason, Place
+from orchestrator.verify_cache.source_model import (
+    RULE_VERSION,
+    FallbackReason,
+    ImportBinding,
+    Place,
+)
 
 _NOW = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 
@@ -179,3 +185,108 @@ class TestBuildOverGit:
         graph = build_graph(head.stdout.strip(), GitCli(repo), _store(tmp_path), now=_NOW)
         assert {path: graph_file.oid for path, graph_file in graph.files.items()} == expected
         assert graph.import_roots == ('pkg/src', 'helpers')
+
+
+_RESOLUTION_FILES: dict[str, bytes] = {
+    'pyproject.toml': _PYPROJECT,
+    'pkg/src/svc/__init__.py': b'',
+    'pkg/src/svc/config.py': b'class Cfg:\n    attr = 1\n',
+    'pkg/src/svc/sub/__init__.py': b'thing = 1\n',
+    'pkg/src/svc/sub/sibling.py': b'S = 1\n',
+    'pkg/src/svc/sub/deep.py': dedent_source(
+        '''
+        from .. import config
+        from . import thing
+        from . import sibling as sib_module
+        from ..config import Cfg
+        from .sibling import S
+        '''
+    ),
+    'pkg/src/nsp/inner.py': b'K = 1\n',
+    'pkg/src/app/main.py': dedent_source(
+        '''
+        from svc.config import Cfg
+        import svc
+        import svc.config as c
+        from svc import config
+        import nsp
+        import helper_mod
+        import shared_mod
+        import os
+        from json import dumps
+        '''
+    ),
+    'shared_mod.py': b'R = 1\n',
+    'helpers/shared_mod.py': b'R = 2\n',
+    'helpers/helper_mod.py': b'H = 2\n',
+    'tests/helper_mod.py': b'H = 1\n',
+    'tests/test_x.py': b'from helper_mod import H\n',
+    'tests/deep/test_y.py': b'import helper_mod\n',
+}
+
+
+def _import(graph: DefinitionGraph, path: str, name: str) -> ImportBinding:
+    model = graph.files[path].model
+    (binding,) = [b for statement in model.statements for b in statement.imports if b.name == name]
+    return binding
+
+
+class TestResolution:
+    @pytest.fixture
+    def graph(self, tmp_path: Path) -> DefinitionGraph:
+        return _build(MemoryTree(_RESOLUTION_FILES), _store(tmp_path))
+
+    def _resolve(self, graph: DefinitionGraph, path: str, name: str, rest: tuple[str, ...] = ()) -> Target | None:
+        return graph.resolve(path, _import(graph, path, name), rest)
+
+    def test_an_absolute_import_under_a_root_resolves_under_the_roots(self, graph: DefinitionGraph) -> None:
+        assert self._resolve(graph, 'pkg/src/app/main.py', 'Cfg') == Target('pkg/src/svc/config.py', 'Cfg')
+
+    def test_a_package_resolves_to_its_init(self, graph: DefinitionGraph) -> None:
+        assert self._resolve(graph, 'pkg/src/app/main.py', 'svc') == Target('pkg/src/svc/__init__.py', None)
+
+    def test_the_repository_root_comes_before_the_declared_roots(self, graph: DefinitionGraph) -> None:
+        assert self._resolve(graph, 'pkg/src/app/main.py', 'shared_mod') == Target('shared_mod.py', None)
+
+    def test_a_file_under_a_root_does_not_search_its_own_directories(self, graph: DefinitionGraph) -> None:
+        assert self._resolve(graph, 'pkg/src/app/main.py', 'helper_mod') == Target('helpers/helper_mod.py', None)
+
+    def test_a_file_under_no_root_tries_its_own_directory_first(self, graph: DefinitionGraph) -> None:
+        assert self._resolve(graph, 'tests/test_x.py', 'H') == Target('tests/helper_mod.py', 'H')
+
+    def test_a_file_under_no_root_tries_its_ancestors_nearest_first(self, graph: DefinitionGraph) -> None:
+        assert self._resolve(graph, 'tests/deep/test_y.py', 'helper_mod') == Target('tests/helper_mod.py', None)
+
+    @pytest.mark.parametrize(
+        ('name', 'target'),
+        [
+            ('config', Target('pkg/src/svc/config.py', None)),
+            ('thing', Target('pkg/src/svc/sub/__init__.py', 'thing')),
+            ('sib_module', Target('pkg/src/svc/sub/sibling.py', None)),
+            ('Cfg', Target('pkg/src/svc/config.py', 'Cfg')),
+            ('S', Target('pkg/src/svc/sub/sibling.py', 'S')),
+        ],
+    )
+    def test_relative_imports(self, graph: DefinitionGraph, name: str, target: Target) -> None:
+        assert self._resolve(graph, 'pkg/src/svc/sub/deep.py', name) == target
+
+    @pytest.mark.parametrize(
+        ('name', 'rest', 'target'),
+        [
+            ('svc', ('config', 'Cfg', 'attr'), Target('pkg/src/svc/config.py', 'Cfg')),
+            ('svc', ('config',), Target('pkg/src/svc/config.py', None)),
+            ('c', (), Target('pkg/src/svc/config.py', None)),
+            ('c', ('Cfg',), Target('pkg/src/svc/config.py', 'Cfg')),
+            ('config', ('Cfg',), Target('pkg/src/svc/config.py', 'Cfg')),
+            ('Cfg', ('attr',), Target('pkg/src/svc/config.py', 'Cfg')),
+            ('nsp', ('inner', 'K'), Target('pkg/src/nsp/inner.py', 'K')),
+        ],
+    )
+    def test_attribute_chains_walk_submodules(
+        self, graph: DefinitionGraph, name: str, rest: tuple[str, ...], target: Target
+    ) -> None:
+        assert self._resolve(graph, 'pkg/src/app/main.py', name, rest) == target
+
+    @pytest.mark.parametrize('name', ['os', 'dumps'])
+    def test_a_module_outside_the_tree_resolves_to_none(self, graph: DefinitionGraph, name: str) -> None:
+        assert self._resolve(graph, 'pkg/src/app/main.py', name, ('path',)) is None
