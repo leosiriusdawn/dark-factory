@@ -8,6 +8,8 @@ import os
 import re
 import subprocess
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from shared.git_async import run_git
@@ -23,6 +25,37 @@ _BLOB_HEADER = re.compile(rb'(?:[0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)')
 
 class TreeReadError(RuntimeError):
     """git could not answer a read of the dispatched tree."""
+
+
+class EntryType(StrEnum):
+    """What a directory listing shows of an entry: never a file's exec bit."""
+
+    FILE = 'file'
+    SYMLINK = 'symlink'
+    DIRECTORY = 'directory'
+    SUBMODULE = 'submodule'
+
+
+_ENTRY_TYPE_OF_MODE = {
+    '100644': EntryType.FILE,
+    '100755': EntryType.FILE,
+    '120000': EntryType.SYMLINK,
+    '040000': EntryType.DIRECTORY,
+    '160000': EntryType.SUBMODULE,
+}
+
+
+@dataclass(frozen=True, order=True)
+class DirectoryEntry:
+    name: str
+    type: EntryType
+
+
+@dataclass(frozen=True)
+class _ListedEntry:
+    mode: str
+    oid: str
+    name: str
 
 
 async def tree_of(repo: Path, rev: str) -> str:
@@ -66,6 +99,42 @@ async def keyed_ids(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, st
         path: None if entry is None else _mode_led(entry[0], modes.get(path))
         for path, entry in found.items()
     }
+
+
+async def directory_entries(
+    repo: Path, tree: str, paths: Iterable[str],
+) -> dict[str, tuple[DirectoryEntry, ...] | None]:
+    """{path: its direct entries, sorted by name} for each of *paths* that is a
+    directory of *tree*, None for anything else; '' is the top directory."""
+    found = await _objects(repo, tree, paths)
+    listings: dict[str, tuple[DirectoryEntry, ...] | None] = {}
+    for path, entry in found.items():
+        if entry is None or entry[1] != 'tree':
+            listings[path] = None
+            continue
+        listed = await _tree_listing(repo, entry[0])
+        listings[path] = tuple(sorted(
+            DirectoryEntry(item.name, _entry_type(item.mode, path, tree)) for item in listed
+        ))
+    return listings
+
+
+def _entry_type(mode: str, path: str, tree: str) -> EntryType:
+    entry_type = _ENTRY_TYPE_OF_MODE.get(mode)
+    if entry_type is None:
+        raise TreeReadError(f'git listed an entry of unknown mode {mode!r} in {path!r} of {tree}')
+    return entry_type
+
+
+async def _tree_listing(repo: Path, tree_oid: str) -> tuple[_ListedEntry, ...]:
+    """The direct entries of the tree object *tree_oid*, as git lists them."""
+    listing = await _git(repo, ['ls-tree', '-z', tree_oid])
+    entries = []
+    for record in filter(None, listing.split('\0')):
+        meta, _tab, name = record.partition('\t')
+        mode, _kind, oid = meta.split(' ')
+        entries.append(_ListedEntry(mode, oid, name))
+    return tuple(entries)
 
 
 async def _objects(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, tuple[str, str] | None]:
