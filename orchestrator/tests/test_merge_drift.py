@@ -1360,6 +1360,102 @@ class TestAHeldLegStaysOwed:
 
 
 # ---------------------------------------------------------------------------
+# task 7316: a check that stays owed for another whole cadence is reported
+# ---------------------------------------------------------------------------
+
+
+def _lane_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.merge_lane' and r.levelno == logging.WARNING
+    ]
+
+
+async def _land_and_finish(scene: _DriftScene, check: DriftCheck, verdict: VouchingVerdict, **kw: Any) -> None:
+    legs = await scene.land(check, verdict, **kw)
+    if legs is not None:
+        await _finished(legs)
+
+
+@pytest.mark.asyncio
+class TestAStarvedCheckWarns:
+    """Each whole cadence an owed check misses is one WARNING naming what it waits on."""
+
+    async def test_an_unsampled_check_warns_at_each_whole_cadence_it_stays_owed(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        check = scene.check()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            owed_landings = []
+            for n in range(1, 6):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'))
+                owed_landings.append(scene.store.load().owed_landings)
+            assert owed_landings == [0, 0, 1, 2, 3]
+            (starved,) = _lane_warnings(caplog)
+            assert 'owed for 2 counted landings' in starved
+            assert 'cadence 2' in starved
+            assert "no landing has rested on a remote host's verdict on main" in starved
+
+            await _land_and_finish(scene, check, _local_verdict('l6'))
+
+        assert scene.store.load().owed_landings == 4
+        assert len(_lane_warnings(caplog)) == 2
+        assert 'owed for 4 counted landings' in _lane_warnings(caplog)[1]
+
+    async def test_a_held_sampled_check_warns_naming_its_commit_legs_and_host(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        verifier = FakeVerifier()
+        check = scene.check(verifier)
+        scene.halt = True
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            await _land_and_finish(scene, check, _local_verdict('l1'))
+            await _land_and_finish(scene, check, _local_verdict('l2'))
+            await _land_and_finish(scene, check, _laptop_verdict())
+            assert _lane_warnings(caplog) == []
+            await _land_and_finish(scene, check, _local_verdict('l3'))
+
+            (starved,) = _lane_warnings(caplog)
+            assert 'owed for 2 counted landings' in starved
+            assert 'drift-sha' in starved
+            assert "['local']" in starved
+            assert 'laptop' in starved
+            assert verifier.entered_count == 0
+
+            scene.halt = False
+            await _land_and_finish(scene, check, _local_verdict('l4'), counted=False)
+
+            assert scene.parity_events() == 1
+            assert scene.store.load() == DriftCheckState(land_count=4, owed=False, owed_landings=0)
+
+            await _land_and_finish(scene, check, _local_verdict('l5'))
+            await _land_and_finish(scene, check, _local_verdict('l6'))
+
+        assert scene.store.load() == DriftCheckState(land_count=6, owed=True, owed_landings=0)
+        assert len(_lane_warnings(caplog)) == 1, 'a new owed check starts a new episode'
+
+    async def test_an_uncounted_landing_never_advances_the_count(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _DriftScene.build(tmp_path, verify_drift_check_every_n_lands=2)
+        check = scene.check()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+            for n in range(1, 4):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'))
+            assert scene.store.load().owed_landings == 1
+            for n in range(4, 8):
+                await _land_and_finish(scene, check, _local_verdict(f'l{n}'), counted=False)
+
+        assert scene.store.load().owed_landings == 1
+        assert _lane_warnings(caplog) == []
+
+
+# ---------------------------------------------------------------------------
 # task 4537 / 11001: the env probes run at the owed tick and take no slot
 # ---------------------------------------------------------------------------
 
