@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -165,3 +166,51 @@ def test_a_malformed_fixture_program_cannot_run_but_still_helps(tmp_path: Path) 
         [sys.executable, '-I', '-S', str(walk), '--help'], cwd=cwd, env=env, capture_output=True, text=True,
     )
     assert helped.returncode == 0, _output(helped)
+
+
+STILL_CLOCK_READS_BEFORE_RELEASE = 10
+
+
+def _stand_in_walk(tmp_path: Path, body: str) -> Path:
+    stand_in = tmp_path / 'stand_in_walk.py'
+    stand_in.write_text(f'import os, pathlib, signal, time\nprint(os.getpid(), flush=True)\n{body}', encoding='utf-8')
+    return stand_in
+
+
+def test_the_walk_bound_counts_the_walks_own_time_not_the_wall_clock(tmp_path: Path) -> None:
+    """The injected clock never moves, and releases the stand-in only on its
+    STILL_CLOCK_READS_BEFORE_RELEASE-th read, by which time the polls already
+    outlast the budget on the wall clock."""
+    go = tmp_path / 'go'
+    stand_in = _stand_in_walk(
+        tmp_path, f'while not pathlib.Path({str(go)!r}).exists():\n    time.sleep(0.05)\nprint("DONE")\n',
+    )
+    clocked_pids: list[int] = []
+
+    def stall_clock(pid: int) -> Callable[[], float]:
+        clocked_pids.append(pid)
+        reads = 0
+
+        def still_clock() -> float:
+            nonlocal reads
+            reads += 1
+            if reads == STILL_CLOCK_READS_BEFORE_RELEASE:
+                go.touch()
+            return 0.0
+
+        return still_clock
+
+    proc = _walk(stand_in, tmp_path, own_time_budget=0.01, stall_clock=stall_clock)
+
+    assert proc.returncode == 0, _output(proc)
+    assert len(clocked_pids) == 1, clocked_pids
+    assert proc.stdout == f'{clocked_pids[0]}\nDONE\n', _output(proc)
+
+
+def test_a_walk_that_never_exits_is_stopped_on_its_own_time(tmp_path: Path) -> None:
+    stand_in = _stand_in_walk(tmp_path, 'signal.pause()\n')
+
+    with pytest.raises(subprocess.TimeoutExpired) as raised:
+        _walk(stand_in, tmp_path, own_time_budget=1)
+
+    assert raised.value.timeout == 1
