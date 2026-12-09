@@ -2,8 +2,8 @@
 
 Implements ``shadow_eval.ShadowRunner`` (``plans/live-shadow-eval-prd.md``,
 task 5388). A cell is prepared as a detached eval worktree at the cell's base
-with its fixture beside it, run through ``run_shadow_eval``, and released by
-removing both. The runner holds no state between calls and none shared across
+with its fixture beside it in a directory of the cell's own, run through
+``run_shadow_eval``, and released by removing that whole directory. The runner holds no state between calls and none shared across
 cells, so any number of cells run at once.
 
 Waiting on a usage cap belongs to the borrowed gate and
@@ -40,10 +40,15 @@ from orchestrator.evals.metrics import EvalMetrics, reached_done
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import CAP_PATIENCE_SPENT_OUTCOME, PROVIDER_LIMIT_OUTCOME
 from orchestrator.evals.shadow_invocation import run_shadow_eval
-from orchestrator.evals.snapshots import cleanup_eval_worktree, create_eval_worktree
+from orchestrator.evals.snapshots import (
+    cleanup_eval_worktree,
+    create_eval_worktree,
+    eval_worktree_root,
+)
 from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
 from orchestrator.shadow_types import CostBasis, ShadowShape
 from orchestrator.time_sources import resolve_wall_time_source
+from orchestrator.tree_removal import remove_tree
 
 __all__ = [
     'SHADOW_CELL_CEILING_MINUTES',
@@ -59,6 +64,7 @@ SHADOW_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
 """A cell's wall-clock ceiling: never shorter than a cap wait the gate may legitimately sit out (task 11768 replaces it)."""
 
 _FIXTURE_NAME = 'fixture.json'
+_WORKTREE_GLOB = 'run-*'
 _PLAN_ITEM_KINDS = ('prerequisites', 'steps')
 _EXECUTION_RECORDS = ('deviations',)
 """Per-item records production appends while executing (``artifacts.py::TaskArtifacts.append_step_deviation``)."""
@@ -79,10 +85,10 @@ class ShapeNotWired(ValueError):
 
 
 class ProductionPlanMissing(LookupError):
-    """Production has no accepted plan for the task, so there is nothing to re-run."""
+    """Production had no plan for the task at the PLAN -> EXECUTE edge, so there is nothing to re-run."""
 
     def __init__(self, task_id: str) -> None:
-        super().__init__(f'no production plan.json for task {task_id!r}')
+        super().__init__(f'production had no plan for task {task_id!r} at the PLAN -> EXECUTE edge')
         self.task_id = task_id
 
 
@@ -100,6 +106,24 @@ def fresh_plan(plan: Mapping[str, Any]) -> dict:
 
 def _fixture_path(worktree: Path) -> Path:
     return worktree.parent / _FIXTURE_NAME
+
+
+def _worktrees_in(cell_directory: Path) -> list[Path]:
+    return [path for path in cell_directory.glob(_WORKTREE_GLOB) if path.is_dir()]
+
+
+async def _remove_cell(project_root: Path, cell_directory: Path) -> None:
+    """Remove the cell's worktree, if one was cut, then its directory, fixture included.
+
+    When git refuses to let the worktree go, the directory is left whole, so
+    the worktree, its registration and its fixture stay coherent for a later
+    ``git worktree remove``.
+    """
+    for worktree in _worktrees_in(cell_directory):
+        await cleanup_eval_worktree(project_root, worktree)
+    if _worktrees_in(cell_directory):
+        return
+    await remove_tree(cell_directory, ignore_errors=True)
 
 
 def _served_model(metrics: EvalMetrics) -> str | None:
@@ -174,7 +198,6 @@ class ImplementerShadowRunner:
         base_config: OrchestratorConfig,
         *,
         usage_gate: UsageGate | None,
-        production_plan: Callable[[str], dict | None],
         results: ResultStore,
         verify_commands: Callable[[str], dict[str, str]] = live_verify_commands,
         clock: Callable[[], datetime] | None = None,
@@ -182,27 +205,26 @@ class ImplementerShadowRunner:
         self._clock = resolve_wall_time_source(clock)
         self._base_config = base_config
         self._usage_gate = usage_gate
-        self._production_plan = production_plan
         self._results = results
         self._verify_commands = verify_commands
 
     async def prepare(self, request: CellRequest) -> Path:
         fixture = self._fixture(request)
         project_root = self._base_config.project_root
-        worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], request.cell.base_sha)
         try:
+            worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], request.cell.base_sha)
             _fixture_path(worktree).write_text(json.dumps(fixture, indent=2))
         except Exception:
-            await cleanup_eval_worktree(project_root, worktree)
+            await _remove_cell(project_root, eval_worktree_root(project_root) / fixture['id'])
             raise
         return worktree
 
     def _fixture(self, request: CellRequest) -> dict:
-        """The cell's fixture, its plan production's own, reopened and owned by the fixture id."""
+        """The cell's fixture, its plan the one the request carries, reopened and owned by the fixture id."""
         cell = request.cell
         if cell.shape is not ShadowShape.IMPLEMENTER:
             raise ShapeNotWired(cell.shape)
-        plan = self._production_plan(cell.task_id)
+        plan = request.plan
         if plan is None:
             raise ProductionPlanMissing(cell.task_id)
         fixture = build_live_fixture(
@@ -231,5 +253,4 @@ class ImplementerShadowRunner:
         return _run_outcome(request, result, self._results, started_at, self._clock())
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
-        await cleanup_eval_worktree(self._base_config.project_root, worktree)
-        _fixture_path(worktree).unlink(missing_ok=True)
+        await _remove_cell(self._base_config.project_root, worktree.parent)

@@ -71,7 +71,9 @@ type_check_command: "uv run --directory fused-memory pyright src/ tests/ scripts
 #     (shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT)
 #     1800 -> 2340, which overtook bare_magicmock_repo_scan 2160 as this leg's
 #     longest held ceiling, so the ceiling floor now binds over min_budget(W)
-#     and the key rose 4700 -> 4800; the gate in paragraph (8) owns the floor.
+#     and the key rose 4700 -> 4800. Task 13349 raised bare_magicmock_repo_scan
+#     2160 -> 2280, still below whole_tree_scan 2340, with no budget change;
+#     the gate in paragraph (8) owns the floor.
 # Max-not-mean is forced by recorded evidence:
 # scripts/orchestrator.yaml logs a ~3x spread (310.33s -> 914.61s) for a
 # BYTE-IDENTICAL command on a BYTE-IDENTICAL tree — host load at measurement

@@ -7,8 +7,8 @@ Two-phase model
 ---------------
 **Phase 1 — Scan + report (default, --dry-run)**:
   Enumerate every known project's Graphiti entity nodes and valid edges.
-  Detect edges whose ``fact`` text matches the count-snapshot pattern (reused
-  from recon_prose_grammar.COUNT_SNAPSHOT_RE / is_count_snapshot).  Report the matches
+  Detect edges whose ``fact`` text matches the count-snapshot pattern
+  (:data:`COUNT_SNAPSHOT_RE`).  Report the matches
   in structured JSON + a human-readable summary table.  No writes.
 
 **Phase 2 — Invalidate + audit (--apply)**:
@@ -43,19 +43,35 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 if TYPE_CHECKING:
     from fused_memory.maintenance._utils import MaintenanceStores
 
 logger = logging.getLogger('cleanup_count_snapshots')
+
+# Two `<number> <status>` tokens on one line, separated by at least one ',' or
+# '/' (e.g. '1505 done / 148 cancelled', '3355 done, 290 cancelled').  The
+# delimiter keeps incidental two-token sentences such as
+# '2 review comments and 3 pending follow-ups' from matching.
+COUNT_SNAPSHOT_RE: re.Pattern[str] = re.compile(
+    r'\b\d+\s+(?:done|cancell?ed|pending|in[-_ ]?progress|blocked|deferred|review|total|merge[-_ ]?deferred)\b'
+    r'[^,/\n]*[,/][^,/\n]*'
+    r'\b\d+\s+(?:done|cancell?ed|pending|in[-_ ]?progress|blocked|deferred|review|total|merge[-_ ]?deferred)\b',
+    re.IGNORECASE,
+)
+
+
+def is_count_snapshot(text: str) -> bool:
+    """Return True when text contains a count-snapshot pattern (>=2 number+status tokens)."""
+    return bool(COUNT_SNAPSHOT_RE.search(text))
 
 
 # ---------------------------------------------------------------------------

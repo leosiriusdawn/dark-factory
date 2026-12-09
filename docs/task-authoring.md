@@ -514,7 +514,8 @@ architect, burn an agent, and land an L2 anyway.
 
 The dispatch gate reads the task **as it stands at dispatch**, so a marker or
 a `metadata.files` list stamped **after** creation (the `files_tagged_at`
-shape) is honoured too — a submit-time gate structurally cannot see those.
+shape of the retired module tagger's historical stamps) is honoured too — a
+submit-time gate structurally cannot see those.
 
 **Merely CITING another project's paths in prose is not a scope error.** A
 task whose description references `orchestrator/src/foo.py` as evidence, as
@@ -2134,26 +2135,28 @@ effort/budget_usd/max_turns).
 `orchestrator.agents.roles.ROLES` (e.g. `implementer`,
 `reviewer_comprehensive`), not a collapsed config key.
 `resettled_adjudicator` is also a pinnable full dispatch name, though it is
-outside `ROLES`. `reviewer`, `triage`, and `module_tagger` are accepted by
+outside `ROLES`. `reviewer` and `module_tagger` are accepted by
 the shape guard (`KNOWN_ROLE_NAMES` is a superset covering `ROLES`, the
-dispatch identities outside it such as `resettled_adjudicator`, and
-`ModelsConfig`'s collapsed keys) but are accepted-but-**inert** as
-override keys — the resolver's layer-1 reader keys strictly on the literal
-`role_name` it was invoked with, never the collapsed config key, so an
-override authored under one of these three collapsed keys silently never
-matches at resolve time.
+dispatch identities outside it such as `resettled_adjudicator`,
+`ModelsConfig`'s collapsed key `reviewer`, and the retired names in
+`shared.task_metadata.RETIRED_ROLE_NAMES`) but are accepted-but-**inert**
+as override keys — the resolver's layer-1 reader keys strictly on the
+literal `role_name` it was invoked with, never a collapsed config key, and
+no dispatch site uses a retired name, so an override authored under either
+silently never matches at resolve time.
 
 The full known-role set today (`shared.task_metadata.KNOWN_ROLE_NAMES`):
 
 ```
 architect, implementer, debugger, reviewer, reviewer_comprehensive,
-merger, steward, triage, module_tagger, deep_reviewer, judge, simple_task,
+merger, steward, module_tagger, deep_reviewer, judge, simple_task,
 resettled_adjudicator
 ```
 
-Of these, `reviewer`, `triage`, and `module_tagger` are the accepted-but-
-inert collapsed-config-key names — never use them as a `model_overrides`
-key if you want the pin to actually take effect.
+Of these, `reviewer` is the accepted-but-inert collapsed config key, and
+`module_tagger` is a retired name (accepted and inert, kept for historical
+pins only) — never use either as a `model_overrides` key if you want the
+pin to actually take effect.
 
 ---
 
@@ -2200,7 +2203,7 @@ human_decomposed, grammar_confirmed, invariants, optimistic_path,
 capability_manifest, curator_action, curator_justification, combined_at,
 dedupe_skipped, gate_escalated_at, gate_escalated_preconditions,
 before_done_ran_at, before_done_verified_at,
-before_done_verified_pid, files_tagged_at, files_tagged_empty,
+before_done_verified_pid, files_tagged_at,
 source_finding_id, stage1_finding_id, origin_finding_id,
 related_memory_ids, related_tasks, spawned_from, program, program_stream,
 stream, cross_repo, cross_repo_project, human_curator_gate,

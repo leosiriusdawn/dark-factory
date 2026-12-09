@@ -43,6 +43,7 @@ from shared.project_layout import (
     tasks_db,
     usage_accounts_file,
     verify_logs_dir,
+    verify_outcomes_db,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -53,6 +54,7 @@ _ORCHESTRATOR_STORES = (
     (scheduler_overrides_db, 'scheduler_overrides.db'),
     (park_eviction_requests_db, 'park_eviction_requests.db'),
     (scheduler_eligibility_db, 'scheduler_eligibility.db'),
+    (verify_outcomes_db, 'verify_outcomes.db'),
     (startup_failures_json, 'startup_failures.json'),
     (offline_lane_dir, 'offline-lane'),
     (markup_guard_journal_dir, 'markup-guard'),
@@ -86,6 +88,9 @@ class TestStoreLocators:
 
     def test_scheduler_eligibility_db_is_exported(self) -> None:
         assert 'scheduler_eligibility_db' in shared.project_layout.__all__
+
+    def test_verify_outcomes_db_is_exported(self) -> None:
+        assert 'verify_outcomes_db' in shared.project_layout.__all__
 
     def test_markup_guard_journal_dir_is_exported(self) -> None:
         assert 'markup_guard_journal_dir' in shared.project_layout.__all__

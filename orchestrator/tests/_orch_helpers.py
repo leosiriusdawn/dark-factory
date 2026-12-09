@@ -1471,8 +1471,8 @@ def pydantic_spec(model: type[BaseModel]) -> type:
 def stamp_stock_routing_config(cfg, *, rules=None):
     """Stamp real (non-MagicMock) stock ``routing.*`` values onto a mock config.
 
-    Every out-of-band dispatch site (steward main + inner triage,
-    deep_reviewer, module_tagger, unblock_auto) now resolves its route through
+    Every out-of-band dispatch site (steward main,
+    deep_reviewer, unblock_auto) now resolves its route through
     ``orchestrator.routing.resolve_route`` (task η, plans/adaptive-model-
     routing-prd.md).  ``resolve_route`` does real membership/dict ops
     (``candidate not in config.routing.allowed_models``,

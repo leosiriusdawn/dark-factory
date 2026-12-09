@@ -302,9 +302,8 @@ def find_orphan_markers(members: list[dict]) -> list[dict]:
 def find_taskless_markers(members: list[dict]) -> list[dict]:
     """Return members whose metadata lacks a usable ``task_id`` (task 2108).
 
-    Mirrors the ``task_id is None or task_id == ''`` emptiness guard used by
-    ``flag_dedup.filter_suppressed`` — a marker is taskless when its
-    ``task_id`` is missing, ``None``, or ``''``. Numeric and ``fp:``-hash
+    A marker is taskless when its ``task_id`` is missing, ``None``, or
+    ``''``. Numeric and ``fp:``-hash
     task_ids are valid and are never considered taskless, regardless of
     ``kind``.
 

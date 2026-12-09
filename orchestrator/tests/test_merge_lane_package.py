@@ -21,9 +21,10 @@ import dataclasses
 import importlib
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, assert_type
+from typing import Any, Generic, TypeVar, assert_type
 
 import pytest
 from _git_fixtures import seed_repo
@@ -473,7 +474,7 @@ async def test_a_fake_verifier_lane_runs_its_cold_shadow_leg_through_the_fake(
 
 
 # ---------------------------------------------------------------------------
-# The clock port's bounded wait
+# The clock port's bounded wait and deadline
 # ---------------------------------------------------------------------------
 
 
@@ -509,6 +510,52 @@ class TestProductionClockWaitsForAny:
         finally:
             forever.cancel()
             await asyncio.gather(forever, return_exceptions=True)
+
+
+_Reading = TypeVar('_Reading', int, float)
+
+
+@dataclasses.dataclass
+class _ThreadRecordingProbe(Generic[_Reading]):
+    reading: _Reading
+    threads: list[int] = dataclasses.field(default_factory=list)
+    roots: list[Path] = dataclasses.field(default_factory=list)
+
+    def __call__(self, root: Path) -> _Reading:
+        self.threads.append(threading.get_ident())
+        self.roots.append(root)
+        return self.reading
+
+
+class TestProductionClockProbesRunOffTheLoop:
+    """The in-flight verify's progress probes are blocking host I/O.
+
+    One walks every host pid under ``/proc``, the other walks the merge
+    worktree, so the production adapter must run them off the event-loop
+    thread and hand back the resolver's reading unchanged.
+    """
+
+    @pytest.mark.asyncio
+    async def test_verify_cpu_ticks_runs_in_another_thread(self, tmp_path: Path) -> None:
+        probe = _ThreadRecordingProbe(reading=4242)
+        clock = lane_ports.ProductionClock(
+            content_mtime=lambda: _ThreadRecordingProbe(reading=0.0), cpu_ticks=lambda: probe,
+        )
+        loop_thread = threading.get_ident()
+        assert await clock.verify_cpu_ticks(tmp_path) == 4242
+        assert probe.roots == [tmp_path]
+        assert probe.threads and probe.threads[0] != loop_thread
+
+    @pytest.mark.asyncio
+    async def test_newest_content_mtime_runs_in_another_thread(self, tmp_path: Path) -> None:
+        probe = _ThreadRecordingProbe(reading=1700000000.5)
+        clock = lane_ports.ProductionClock(
+            content_mtime=lambda: probe, cpu_ticks=lambda: _ThreadRecordingProbe(reading=0),
+        )
+        loop_thread = threading.get_ident()
+        assert await clock.newest_content_mtime(tmp_path) == 1700000000.5
+        assert probe.roots == [tmp_path]
+        assert probe.threads and probe.threads[0] != loop_thread
 
 
 class TestFakeClockWaitsForAny:
@@ -578,3 +625,45 @@ class TestFakeClockWaitsForAny:
         assert clock.monotonic() - before_mono == 20.0
         assert clock.now() == before_now
         assert clock.waits == [10.0, 10.0]
+
+
+class TestProductionClockDeadline:
+    """``ClockPort.deadline`` on the adapter the running orchestrator uses.
+
+    The deep-chain build runs under it, and the worker's narrow
+    ``except TimeoutError`` relies on both halves of the contract: the
+    deadline's own expiry surfaces as ``TimeoutError``, and a cancel from
+    outside stays ``CancelledError``.
+    """
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_an_overrun_surfaces_as_timeout_error_at_the_context_exit(self) -> None:
+        with pytest.raises(TimeoutError):
+            async with PRODUCTION_CLOCK.deadline(0.01):
+                await asyncio.get_running_loop().create_future()
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_a_body_that_finishes_inside_the_deadline_returns_normally(self) -> None:
+        async with PRODUCTION_CLOCK.deadline(60.0) as entered:
+            assert_type(entered, asyncio.Timeout)
+            await asyncio.sleep(0)
+
+    @pytest.mark.timing(reason='ProductionClock.deadline expires on the real loop clock')
+    @pytest.mark.asyncio
+    async def test_an_external_cancel_stays_cancelled_error(self) -> None:
+        entered: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        async def _body() -> None:
+            async with PRODUCTION_CLOCK.deadline(3600.0):
+                entered.set_result(None)
+                await asyncio.get_running_loop().create_future()
+
+        task = asyncio.create_task(_body())
+        done, _ = await asyncio.wait({task, entered}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            await task
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()

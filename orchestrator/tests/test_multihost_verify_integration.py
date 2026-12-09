@@ -1344,10 +1344,10 @@ class _ShortSleepClock:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def newest_content_mtime(self, root: Path) -> float | None:
+    async def newest_content_mtime(self, root: Path) -> float | None:
         return None
 
-    def verify_cpu_ticks(self, root: Path) -> int | None:
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
         return None
 
     async def sleep(self, secs: float) -> None:
@@ -1362,6 +1362,9 @@ class _ShortSleepClock:
         # this one method wants production semantics exactly, and delegates
         # rather than restating them.
         return await PRODUCTION_CLOCK.wait_for_any(aws, timeout)
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return PRODUCTION_CLOCK.deadline(secs)
 
 
 _SHORT_SLEEP_CLOCK_IS_A_CLOCK_PORT: ClockPort = _ShortSleepClock()

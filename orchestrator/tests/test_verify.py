@@ -13,10 +13,12 @@ import pytest
 from _serial_recovery_helpers import ORCH_SHAPED_PYPROJECT, ROOT_SHAPED_PYPROJECT, addopts_values
 from _verify_virtual_clock import virtual_clock_leg_io
 from _xdist_crash_fixtures import (
+    NESTED_CRASH_QUOTING_NODEID,
     NESTED_RUN_FAILED_NODEID,
     PYTEST_INTERNALERROR_QUOTES_BAILOUT_OUTPUT,
     PYTEST_Q_COMPLETE_ONE_FAILED_OUTPUT,
     PYTEST_Q_NESTED_RUN_IN_CAPTURED_STDOUT_OUTPUT,
+    PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT,
     PYTEST_V_ASSERTION_QUOTES_BAILOUT_OUTPUT,
     PYTEST_V_NESTED_BAILOUT_IN_CAPTURED_STDOUT_OUTPUT,
     XDIST_BAILOUT_COMPLETE_SESSION_OUTPUT,
@@ -2102,6 +2104,14 @@ class TestParsePytestFailures:
             'FAILED tests/a.py::test_x - worker crashed\n'
         )
         assert self._parse(output) == [('tests/a.py::test_x', 'failed', 'worker crashed')]
+
+    def test_a_nested_runs_crash_notice_quoted_in_a_traceback_names_no_failure(self):
+        failures = verify.parse_pytest_failures(PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT)
+        assert verify.node_ids_of(failures) == [NESTED_CRASH_QUOTING_NODEID]
+
+    def test_a_crash_notice_in_a_failed_lines_reason_names_only_that_line(self):
+        output = "FAILED tests/a.py::test_x - RuntimeError: worker 'gw1' crashed while running 'tests/t.py::x'\n"
+        assert verify.node_ids_of(verify.parse_pytest_failures(output)) == ['tests/a.py::test_x']
 
     def test_order_follows_position_across_interleaved_surfaces(self):
         output = (

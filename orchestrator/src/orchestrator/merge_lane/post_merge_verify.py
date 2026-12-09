@@ -571,7 +571,9 @@ class _PostMergeVerify:
         narrow_gate: NarrowGateDecision | None = None,
     ) -> LocalRunner:
         """The local scoped + unscoped bundle; outside the cache unless given *verify_cache*,
-        so the cross-check's trust anchor always runs, and on the full gate unless given *narrow_gate*."""
+        so the cross-check's trust anchor always runs, and on the full gate unless given *narrow_gate*.
+        It carries the dispatch's chain task ids when they are known."""
+        members = None if self.dispatch_facts is None else self.dispatch_facts.members
         return LocalRunner(
             self.merge_wt, self.req.config, self.effective_module_configs, task_files,
             run_scoped=self.verifier.run_scoped,
@@ -581,6 +583,7 @@ class _PostMergeVerify:
             event_store=self.event_store,
             verify_cache=verify_cache,
             narrow_gate=narrow_gate,
+            chain_task_ids=None if members is None else members.task_ids,
         )
 
     def _holds_merge_lane_lease(self) -> bool:

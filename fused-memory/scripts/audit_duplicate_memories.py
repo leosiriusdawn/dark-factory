@@ -228,9 +228,8 @@ from fused_memory.reconciliation.recon_prose_grammar import (
     # `test_no_liveness_member_is_ever_a_delete_candidate` and
     # `test_the_apply_gate_is_never_handed_a_liveness_group`) — and the report
     # is regenerated from scratch every run, so an over-long clause costs a
-    # reviewer one glance and is gone next cycle. Same fail-safe direction as
-    # the two soft-block write gates, which is why `STRICT_CLAUSE_BOUNDARY_RE`
-    # is the WRONG constant here: its narrow alphabet is precisely what
+    # reviewer one glance and is gone next cycle. That fail-safe direction is
+    # why `STRICT_CLAUSE_BOUNDARY_RE` is the WRONG constant here: its narrow alphabet is precisely what
     # returned the empty set on all four real records.
     #
     # Report-only bounds what `--apply` can DELETE, not what the metric
@@ -624,12 +623,11 @@ def extract_liveness_snapshot_fact(record: dict) -> str | None:
     Classification requires BOTH markers:
 
     * ``POINT_IN_TIME_CHECK_RE`` — the timestamped "liveness check performed
-      <date>" framing. Requiring it is not incidental: gate 2628
-      (``recon_prose_grammar.frames_live_task_status_as_current_fact``) BLOCKS the
-      bare current-fact framing in the four gated categories, so every
-      liveness observation written since it landed necessarily carries this
-      framing. Requiring it therefore costs no recall on the corpus this
-      detector sweeps.
+      <date>" framing. Requiring it is not incidental: from task 2628 until
+      task 10087 a reconciliation write gate refused the bare current-fact
+      framing (``recon_prose_grammar.frames_live_task_status_as_current_fact``)
+      in four categories, so the liveness observations written in that window
+      carry this framing.
     * At least one extractable ``<live_field>=<value>`` assignment. A
       ``LIVE_TASK_STATUS_RE`` paraphrase ("actively driven by") names no
       readable fields, so there is no fact to key on.
@@ -795,8 +793,7 @@ def liveness_snapshot_subject_facts(
 
     The clause-scoped key comes from splitting the content with
     ``recon_prose_grammar.WIDE_CLAUSE_BOUNDARY_RE`` and reading each clause's task refs
-    (``TASK_REF_RE``) and ``<field>=<value>`` assignments separately — the
-    technique ``recon_prose_grammar.find_conflicting_task_status_ids`` uses — unioned
+    (``TASK_REF_RE``) and ``<field>=<value>`` assignments separately, unioned
     over the clauses that NAME the subject. A clause ``_readable_field_pairs``
     declines contributes nothing rather than a survivors-only fragment: the
     record-level gate has already proved every recognised field in the whole

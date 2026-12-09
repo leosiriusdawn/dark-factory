@@ -10,11 +10,11 @@ every ``scheduler.py`` / ``harness.py`` call site needs:
 - ``derive_modules``: files -> depth-coarsened module lock keys (READ path).
 - ``sanitize_files_for_persist``: files -> file-level-only files (WRITE path).
 
-``scheduler.py`` (``_get_modules``, ``seed_modules``, the blast-radius cache
-write, ``_persist_files_metadata``) and ``harness.py``
-(``_tag_task_modules``) route through this module instead of
+``scheduler.py`` (``_get_modules``, the blast-radius cache write,
+``_persist_files_metadata``) routes through this module instead of
 re-implementing the strip -> coarsen pipeline inline (the pre-task-2122
-state had 4+ divergent copies of this logic across those two files).
+state had 4+ divergent copies of this logic across scheduler.py and the
+since-retired harness module tagger).
 
 ``workflow.py``'s plan-scoped / train-scoped module lock derivations
 (``_union_train_scope``, ``_reconcile_scope_locks``, and the plan-file

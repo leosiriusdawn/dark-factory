@@ -19,7 +19,6 @@ from fused_memory.reconciliation.dangling_citation import build_dangling_citatio
 from fused_memory.reconciliation.flag_dedup import (
     filter_contamination_ceiling_findings,
     filter_false_phantom_task_creation_flags,
-    filter_task_count_snapshot_findings,
 )
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
@@ -65,25 +64,21 @@ class IntegrityCheck(BaseStage):
         """Execute Stage 3 and post-process with task-dump spot-check.
 
         Calls super().run() first (LLM agent + report extraction), then:
-        1. Applies filter_task_count_snapshot_findings() to drop false-positive
-           findings that a task-count snapshot is missing or stale (no project
-           keeps one).  Records
-           report.stats['task_count_snapshot_findings_dropped'] = before - after.
-        2. Applies filter_false_phantom_task_creation_flags() to drop
+        1. Applies filter_false_phantom_task_creation_flags() to drop
            phantom-tasks_created findings corroborated by a task that was
            legitimately created in a different known project via cross-project
            routing.  Records
            report.stats['phantom_task_creation_findings_dropped'] = before - after.
-        3. Applies filter_contamination_ceiling_findings() to suppress
+        2. Applies filter_contamination_ceiling_findings() to suppress
            false-positive missing_knowledge/memory_stale findings asserting a
            retired Stage-1 task-ID contamination-ceiling guardrail memory is
            missing or stale, for projects whose ceiling is retired-by-design
            (e.g. autopilot_video; task 2818/2826).  Records
            report.stats['contamination_ceiling_findings_dropped'] = before - after.
-        4. Calls scan_cross_run_citations() and appends one finding per
+        3. Calls scan_cross_run_citations() and appends one finding per
            confirmed-absent mem0 citation on a settled run's finding, recording
            the scan's stage3_cross_run_* stats (task 5749).
-        5. Calls record_task_dump_spot_check() to record a non-destructive
+        4. Calls record_task_dump_spot_check() to record a non-destructive
            observability stat when the cached task tree contains contamination
            signals.
 
@@ -93,19 +88,7 @@ class IntegrityCheck(BaseStage):
             events, watermark, prior_reports, run_id, model=model,
         )
 
-        # Layer 3 (finding-side) gate for task-count snapshot false positives.
-        # Mirrors the filter_stale_count_snapshot_corrections idiom in
-        # stages/memory_consolidator.py::MemoryConsolidator.run.
-        if report.items_flagged:
-            _before = len(report.items_flagged)
-            report.items_flagged = filter_task_count_snapshot_findings(report.items_flagged)
-            report.stats['task_count_snapshot_findings_dropped'] = (
-                _before - len(report.items_flagged)
-            )
-        else:
-            report.stats['task_count_snapshot_findings_dropped'] = 0
-
-        # Layer 3 (finding-side) gate for false phantom-tasks_created findings
+        # Finding-side gate for false phantom-tasks_created findings
         # (task-2525): drop a finding only when a cited task is positively
         # confirmed present in a different known project (cross-project routing).
         if report.items_flagged:
@@ -121,11 +104,11 @@ class IntegrityCheck(BaseStage):
         else:
             report.stats['phantom_task_creation_findings_dropped'] = 0
 
-        # Layer 3 (finding-side) gate for retired-contamination-ceiling false
+        # Finding-side gate for retired-contamination-ceiling false
         # positives (task 2818/2826): for projects whose Stage-1 task-ID
         # contamination ceiling is retired-by-design, drop
         # missing_knowledge/memory_stale findings asserting the (correctly absent)
-        # ceiling guardrail memory is missing or stale.  Mirrors the two gates
+        # ceiling guardrail memory is missing or stale.  Mirrors the gate
         # above.
         if report.items_flagged:
             _before = len(report.items_flagged)

@@ -653,8 +653,9 @@ AGENT_CLASS_MARKERS: tuple[AgentMarker, ...] = (
     # skills/recon-escalation-watcher slash command.
     AgentMarker(AgentClass.WATCHER, ('escalation-watcher-auto', 'recon-escalation-watcher')),
     # fused_memory/middleware/task_curator.py's system prompt, the code-module
-    # classifier in orchestrator/src/orchestrator/harness.py, and
-    # orchestrator/src/orchestrator/agents/triage.py::TRIAGE_SYSTEM_PROMPT.
+    # classifier in orchestrator/src/orchestrator/harness.py, and the system
+    # prompt of the retired review-suggestion triage role, kept so archived
+    # transcripts still classify.
     AgentMarker(AgentClass.CURATOR_CLASSIFIER, (
         'task curator for the dark-factory orchestrator', 'code module classifier',
         'review suggestion classifier',

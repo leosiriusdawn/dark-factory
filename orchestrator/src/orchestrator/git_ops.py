@@ -177,7 +177,10 @@ from orchestrator.warm_base_promote import (
 )
 from orchestrator.warm_lane_gc_summary import log_reclaim_outcome
 from orchestrator.warm_lane_pool import WarmLanePool, WarmLanePoolCensus, WarmLanePoolShrink
-from orchestrator.worktree_admin_entries import unlock_dangling_locked_entries
+from orchestrator.worktree_admin_entries import (
+    deregister_vanished_worktree,
+    unlock_dangling_locked_entries,
+)
 from orchestrator.worktree_hooks_arm import arm_worktree_hooks
 from orchestrator.worktree_identity import identities_match, read_worktree_title
 
@@ -3651,12 +3654,14 @@ class GitOps:
         to completion via teardown.py::complete_despite_cancellation, which
         re-raises the cancellation afterwards: scoped ``git worktree remove
         --force <path>`` (a failure is a WARNING), then ``remove_tree(path,
-        ignore_errors=True)``.  This method NEVER issues ``git worktree prune``
-        (DD5 — the comment-only invariant that failed in the 2026-07-04
-        warm-lane broad-prune registration-wipe incident, df 2097-2100): a
-        broad prune would deregister ANY concurrently-active sibling
-        probe/merge worktree, not just this one.  Scoped ``remove --force``
-        deregisters ONLY the path minted here.
+        ignore_errors=True)``, then *path*'s own admin entry if git's remove
+        left it (worktree_admin_entries.py::deregister_vanished_worktree).
+        This method NEVER issues ``git worktree prune`` (DD5 — the
+        comment-only invariant that failed in the 2026-07-04 warm-lane
+        broad-prune registration-wipe incident, df 2097-2100): a broad prune
+        would deregister ANY concurrently-active sibling probe/merge
+        worktree, not just this one.  Scoped ``remove --force``, and the
+        admin-entry drop after it, deregister ONLY the path minted here.
 
         Args:
             kind: Selects the minted directory's prefix band (also its
@@ -3890,7 +3895,7 @@ class GitOps:
             yield path
 
     async def _remove_ephemeral_worktree(self, path: Path, kind: WorktreeKind) -> None:
-        """Scoped ``git worktree remove --force``, never a prune (DD5), then ``remove_tree``; failures are WARNINGs."""
+        """Scoped ``git worktree remove --force``, never a prune (DD5), then ``remove_tree``, then drop *path*'s own admin entry if git's remove left it; failures are WARNINGs."""
         try:
             rc, _out, err = await _run(
                 ['git', 'worktree', 'remove', '--force', str(path)],
@@ -3909,6 +3914,9 @@ class GitOps:
                 )
         finally:
             await remove_tree(path, ignore_errors=True)
+            deregister_vanished_worktree(
+                self.project_root / '.git', path, f'ephemeral_worktree({kind.name})',
+            )
 
     async def reclaim_leaked(self, kind: WorktreeKind) -> tuple[Path, ...]:
         """Remove every *kind* worktree under worktree_base that no live process owns.
@@ -9159,10 +9167,14 @@ class GitOps:
             )
             return WorktreeInfo(path=lane, base_commit=base_commit, reify_debug_port=port)
 
-        except (BranchResetError, branch_stack.RestackFailed):
+        except (
+            BranchResetError, branch_stack.RestackFailed,
+            rebase_recovery.WedgedWorktreeError,
+        ):
             # A RestackFailed keeps its type the same way, so a re-stack
             # conflict requeues and a stopped re-stack blocks, on the
-            # retained lane (task 10473).
+            # retained lane (task 10473).  So does a WedgedWorktreeError, so
+            # a resume rebase left in progress blocks to a human (task 5697).
             #
             # task 2403 (reviewer_comprehensive error_handling finding): a
             # BranchResetError raised by _reuse_warm_lane's guarded rebase
@@ -9185,7 +9197,7 @@ class GitOps:
             # restored) work on the ASSIGNED lane for human recovery,
             # mirroring the raise-not-destroy contract of the
             # orphan-checkout RuntimeError guards above (~4013). Scoped to
-            # BranchResetError only — every other exception (seed/
+            # the types in this tuple — every other exception (seed/
             # worktree-add failure, absent seed script, a WorktreeConflict-
             # Error from commit(), etc.) still flows through the broad
             # handler below unchanged.
@@ -11068,8 +11080,10 @@ class GitOps:
         rebases the branch in *worktree* onto that ref instead.  This is used
         by ``stack_train_branches`` to chain members into a linear stack.
 
-        Returns True on success.  On failure, ATTEMPTS a guarded abort and
-        returns False — which does NOT imply a clean worktree: aborts fail.
+        Returns True on success; False when the rebase failed and its abort
+        left nothing in progress, or when a rebase already in progress refused
+        it (see below).  Raises ``WedgedWorktreeError`` when the abort failed
+        and left the rebase in progress: do not verify or build on the tree.
 
         It never aborts a rebase it did not start (task 10991).  Rebase state
         already in *worktree* is classified first by
@@ -11093,8 +11107,10 @@ class GitOps:
         target = onto if onto is not None else self.config.main_branch
         rebased = await run_rebase_reporting_drops(_run, worktree, onto=target)
         if not rebased.ok:
-            await rebase_recovery.guarded_abort('rebase', worktree, _run)
+            aborted = await rebase_recovery.guarded_abort('rebase', worktree, _run)
             logger.info(f'Pre-merge rebase failed in {worktree}: {rebased.stderr}')
+            if aborted.wedged:
+                raise rebase_recovery.WedgedWorktreeError(aborted)
             return False
         return True
 
@@ -11443,7 +11459,8 @@ class GitOps:
         Returns its restore point, or None when the member must be ejected:
         it could not be un-stacked from an earlier unlanded base, its tip
         could not be read before or after the rebase, or the rebase
-        conflicted.  A member ejected after its rebase keeps its stack-base
+        conflicted or its abort left it mid-rebase.  A member ejected after
+        its rebase keeps its stack-base
         record, so its solo merge un-stacks it.
         """
         member_branch = f'{self.config.branch_prefix}{member_id}'
@@ -11457,7 +11474,11 @@ class GitOps:
                 member_branch,
             )
             return None
-        if not await self.rebase_onto_main(wt_path, onto=onto_branch):
+        try:
+            if not await self.rebase_onto_main(wt_path, onto=onto_branch):
+                return None
+        except rebase_recovery.WedgedWorktreeError as wedged:
+            logger.warning('stack_train_branches: ejecting %s — %s', member_branch, wedged)
             return None
         await self._record_stack_base(member_branch, onto_branch)
         stacked_sha = await self.resolve_branch_sha(member_branch)
@@ -11871,9 +11892,8 @@ class GitOps:
             return None
 
         # Rebase the temporary branch's commits (predecessor_ref..HEAD) onto main.
-        rc, _, err = await _run(
-            ['git', 'rebase', '--onto', self.config.main_branch, predecessor_ref],
-            cwd=solo_wt,
+        rc, _, err = await rebase_recovery.guarded_rebase(
+            _run, solo_wt, '--onto', self.config.main_branch, predecessor_ref,
         )
         if rc != 0:
             await rebase_recovery.guarded_abort('rebase', solo_wt, _run)
@@ -15877,9 +15897,8 @@ class GitOps:
             )
 
             # Try rebasing the merge commit onto current main
-            rebase_rc, _, rebase_err = await _run(
-                ['git', 'rebase', self.config.main_branch],
-                cwd=merge_worktree,
+            rebase_rc, _, rebase_err = await rebase_recovery.guarded_rebase(
+                _run, merge_worktree, self.config.main_branch,
             )
             if rebase_rc == 0:
                 _, new_sha, _ = await _run(

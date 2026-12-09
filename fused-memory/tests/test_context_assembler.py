@@ -1491,7 +1491,7 @@ class TestLiveTaskFactsBlock:
 
         [line] = [ln for ln in _block(payload, event).splitlines() if '(done)' in ln]
         assert f'{done} "Ship the fix" (done)' in line
-        assert line in format_context_items(payload.context_items)[0]
+        assert line in format_context_items(payload.context_items)
 
     @pytest.mark.asyncio
     async def test_results_naming_no_task_add_no_block(self, task_store):

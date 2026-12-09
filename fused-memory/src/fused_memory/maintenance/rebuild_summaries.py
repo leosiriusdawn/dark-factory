@@ -46,7 +46,7 @@ class RebuildResult:
     @property
     def corpus_proven_complete(self) -> bool:
         """Both reads proven complete; the tri-state contract is in
-        fused-memory/src/fused_memory/services/memory_service.py::MemoryService.rebuild_entity_summaries.
+        fused-memory/src/fused_memory/services/graph_mutations.py::GraphMutations.rebuild_entity_summaries.
         """
         return self.entities_complete is True and self.edges_complete is True
 

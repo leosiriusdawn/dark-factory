@@ -612,7 +612,7 @@ class TestSuppressionRoundTrip:
             task_id=self._TASK_ID,
             flag_types=[self._SUPPRESSED_FLAG_TYPE],
         )
-        return await filter_suppressed(recon_service, self._PROJECT, self._candidate_flags())
+        return (await filter_suppressed(recon_service, self._PROJECT, self._candidate_flags(), run_id='run-1')).kept_flags
 
     async def _drive_blanket_round_trip(self, recon_service) -> list[dict]:
         """Producer: write a BLANKET suppression (flag_types=None) for
@@ -624,7 +624,7 @@ class TestSuppressionRoundTrip:
             task_id=self._TASK_ID,
             flag_types=None,
         )
-        return await filter_suppressed(recon_service, self._PROJECT, self._candidate_flags())
+        return (await filter_suppressed(recon_service, self._PROJECT, self._candidate_flags(), run_id='run-1')).kept_flags
 
 
 # ---------------------------------------------------------------------------

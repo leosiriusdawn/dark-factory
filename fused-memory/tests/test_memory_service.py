@@ -1774,69 +1774,6 @@ class TestDeleteMemory:
         injected_backends(service).graphiti.remove_episode.assert_not_called()
 
 
-class TestUpdateEdge:
-    @pytest.mark.asyncio
-    async def test_update_edge_success(self, service):
-        result = await service.update_edge(
-            edge_uuid='edge-1', fact='new fact', project_id='test'
-        )
-        assert result['status'] == 'updated'
-        assert result['store'] == 'graphiti'
-
-    @pytest.mark.asyncio
-    async def test_update_edge_calls_backend(self, service):
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        await service.update_edge(edge_uuid='e-1', fact='new fact', project_id='proj')
-        injected_backends(service).graphiti.update_edge.assert_called_once_with(
-            'e-1', 'new fact', group_id='proj', invalid_at=None,
-            clear_invalid_at=False,
-        )
-
-    @pytest.mark.asyncio
-    async def test_update_edge_invalid_at_only(self, service):
-        from datetime import UTC, datetime
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
-        )
-        ts = datetime(2026, 4, 19, 12, 0, tzinfo=UTC)
-        await service.update_edge(
-            edge_uuid='e-1', project_id='proj', invalid_at=ts,
-        )
-        injected_backends(service).graphiti.update_edge.assert_called_once_with(
-            'e-1', None, group_id='proj', invalid_at=ts,
-            clear_invalid_at=False,
-        )
-
-    @pytest.mark.asyncio
-    async def test_update_edge_requires_fact_or_invalid_at(self, service):
-        with pytest.raises(ValueError, match='fact, invalid_at, or clear_invalid_at'):
-            await service.update_edge(edge_uuid='e-1', project_id='proj')
-
-    @pytest.mark.asyncio
-    async def test_update_edge_not_found_propagates(self, service):
-        from graphiti_core.errors import EdgeNotFoundError
-
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            side_effect=EdgeNotFoundError('e-missing')
-        )
-        with pytest.raises(EdgeNotFoundError):
-            await service.update_edge(
-                edge_uuid='e-missing', fact='x', project_id='test'
-            )
-
-    @pytest.mark.asyncio
-    async def test_update_edge_returns_refreshed_nodes(self, service):
-        injected_backends(service).graphiti.update_edge = AsyncMock(return_value={
-            'uuid': 'e-1', 'fact': 'new', 'refreshed_nodes': ['n-src', 'n-tgt'],
-        })
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='new', project_id='test'
-        )
-        assert result['refreshed_nodes'] == ['n-src', 'n-tgt']
-
-
 # The three arm shapes update_memory accepts, as (label, kwargs). Every
 # assertion about the read leg must hold for ALL THREE: the two metadata-only
 # shapes are the §5(b) fast paths, where Qdrant answers acknowledged/completed
@@ -2118,7 +2055,7 @@ class TestUpdateMemoryContentArm:
 
         buffer = MagicMock()
         buffer.push = AsyncMock()
-        service._event_buffer = buffer
+        service.set_event_buffer(buffer)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -2326,7 +2263,7 @@ class TestUpdateMemoryMetadataArm:
         """
         buffer = MagicMock()
         buffer.push = AsyncMock()
-        service._event_buffer = buffer
+        service.set_event_buffer(buffer)
 
         await service.update_memory(memory_id='point-1', project_id='test', **kwargs)
 
@@ -2365,7 +2302,7 @@ class TestUpdateMemoryMetadataArm:
         """The internal service-layer flag exists, defaulting off (no MCP surface)."""
         buffer = MagicMock()
         buffer.push = AsyncMock()
-        service._event_buffer = buffer
+        service.set_event_buffer(buffer)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -2640,7 +2577,7 @@ class TestUpdateMemoryCombinedArms:
 
         buffer = MagicMock()
         buffer.push = AsyncMock()
-        service._event_buffer = buffer
+        service.set_event_buffer(buffer)
 
         await service.update_memory(
             memory_id='point-1', project_id='test',
@@ -3178,138 +3115,6 @@ class TestUpdateMemoryStormFilesIntoTheProjectQueue:
         assert service.mem0_update_storm_tracked_agents == frozenset({self.AGENT})
 
 
-class TestUpdateEdgeVerification:
-    """Tests for the post-write persistence verification in update_edge (Guard 2)."""
-
-    @pytest.mark.asyncio
-    async def test_update_edge_returns_verified_true_when_readback_matches(self, service):
-        """When get_edge_text returns the same fact text, verified must be True."""
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
-
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='new fact', project_id='test'
-        )
-
-        assert result['verified'] is True
-        injected_backends(service).graphiti.get_edge_text.assert_called_once_with('e-1', group_id='test')
-
-    @pytest.mark.asyncio
-    async def test_update_edge_returns_verified_false_when_readback_differs(self, service):
-        """When get_edge_text returns a different fact text, verified must be False."""
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(
-            return_value=('Edge', 'old stale fact')
-        )
-
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='new fact', project_id='test'
-        )
-
-        assert result['verified'] is False
-
-    @pytest.mark.asyncio
-    async def test_update_edge_returns_verified_false_when_readback_raises(self, service):
-        """When get_edge_text raises EdgeNotFoundError, verified must be False
-        and verification_error must be a non-empty string mentioning EdgeNotFoundError.
-        The save itself succeeded — do NOT re-raise the readback exception.
-        """
-        from graphiti_core.errors import EdgeNotFoundError
-
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(
-            side_effect=EdgeNotFoundError('e-1')
-        )
-
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='new fact', project_id='test'
-        )
-
-        assert result['verified'] is False
-        assert 'verification_error' in result
-        assert 'EdgeNotFoundError' in result['verification_error']
-        assert result['verification_error']  # non-empty string
-
-    @pytest.mark.asyncio
-    async def test_update_edge_invalid_at_only_returns_verified_true_without_readback(
-        self, service
-    ):
-        """When only invalid_at is supplied (no fact), verified must be True
-        and get_edge_text must NOT be called.
-        """
-        from datetime import UTC, datetime
-
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock()
-
-        ts = datetime(2026, 5, 4, tzinfo=UTC)
-        result = await service.update_edge(
-            edge_uuid='e-1', project_id='test', invalid_at=ts
-        )
-
-        assert result['verified'] is True
-        injected_backends(service).graphiti.get_edge_text.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_update_edge_with_empty_string_fact_runs_verification(self, service):
-        """fact='' is not None so get_edge_text must still be called and verified computed.
-
-        Guards against an accidental future change from ``if fact is not None:``
-        to ``if fact:`` which would silently skip verification for empty-string
-        facts and regress the invalid_at-only bypass.
-        """
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': '', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', ''))
-
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='', project_id='test'
-        )
-
-        injected_backends(service).graphiti.get_edge_text.assert_called_once_with('e-1', group_id='test')
-        assert result['verified'] is True
-
-    @pytest.mark.asyncio
-    async def test_update_edge_logs_verified_in_journal(self, service_with_journal):
-        """The verified field must appear in the result_summary logged to the write journal."""
-        journal_mock = MagicMock()
-        journal_mock.log_write_op = AsyncMock()
-        journal_mock.log_backend_op = AsyncMock()
-        service = service_with_journal(journal_mock)
-
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
-
-        # --- matching readback: verified=True ---
-        await service.update_edge(edge_uuid='e-1', fact='new fact', project_id='test')
-
-        call_args = journal_mock.log_write_op.call_args
-        result_summary = call_args.kwargs.get('result_summary', {})
-        assert result_summary.get('verified') is True
-        assert result_summary.get('status') == 'updated'
-
-        # --- mismatched readback: verified=False ---
-        journal_mock.log_write_op.reset_mock()
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale'))
-
-        await service.update_edge(edge_uuid='e-1', fact='new fact', project_id='test')
-
-        call_args = journal_mock.log_write_op.call_args
-        result_summary = call_args.kwargs.get('result_summary', {})
-        assert result_summary.get('verified') is False
-
-
 class TestSearchDeleteRoundtrip:
     @pytest.mark.asyncio
     async def test_search_then_delete_graphiti_roundtrip(self, service):
@@ -3348,50 +3153,11 @@ class TestSearchDeleteRoundtrip:
         injected_backends(service).graphiti.remove_episode.assert_not_called()
 
 
-class TestDeleteEpisode:
-    @pytest.mark.asyncio
-    async def test_delete_episode_still_uses_remove_episode(self, service):
-        """Regression guard: delete_episode must continue to call remove_episode
-        (not the new remove_edge), since episodes are EpisodicNodes."""
-        await service.delete_episode(episode_id='ep-uuid-123', project_id='test')
-        injected_backends(service).graphiti.remove_episode.assert_called_once_with('ep-uuid-123', group_id='test')
-        injected_backends(service).graphiti.remove_edge.assert_not_called()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('cascade', [True, False])
-    async def test_the_response_says_no_cascade_was_applied(self, service, cascade):
-        """No cascade is performed for either value (task 4876, #4779): the
-        Episodic node goes, and every edge extracted from it survives citing it."""
-        injected_backends(service).graphiti.remove_episode.return_value = None
-        result = await service.delete_episode(episode_id='ep-uuid-123', project_id='test', cascade=cascade)
-
-        assert result['cascade_requested'] is cascade
-        assert result['cascade_applied'] is False
-        assert 'cascade' not in result
-        assert injected_backends(service).graphiti.mock_calls == [('remove_episode', ('ep-uuid-123',), {'group_id': 'test'})]
-        injected_backends(service).graphiti.remove_episode.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('cascade', [True, False])
-    async def test_the_journal_records_the_requested_cascade(self, service_with_journal, cascade):
-        journal = MagicMock()
-        journal.log_write_op = AsyncMock()
-        journal.log_backend_op = AsyncMock()
-        service = service_with_journal(journal)
-
-        await service.delete_episode(episode_id='ep-uuid-123', project_id='test', cascade=cascade)
-
-        journal.log_write_op.assert_awaited_once()
-        logged = journal.log_write_op.call_args.kwargs
-        assert logged['params'] == {'episode_id': 'ep-uuid-123', 'cascade': cascade}
-        assert logged['result_summary']['cascade_applied'] is False
-
-
 class TestClose:
     @pytest.mark.asyncio
     async def test_close_calls_all_sub_resource_close_methods(self, service):
         """Bug 3: close() must close durable_queue, graphiti, mem0,
-        _write_journal, and _event_buffer — not just the first two.
+        _write_journal, and the event buffer — not just the first two.
         """
         # Wire up mock close() on all sub-resources
         injected_backends(service).graphiti.close = AsyncMock()
@@ -3403,7 +3169,7 @@ class TestClose:
 
         mock_buffer = MagicMock()
         mock_buffer.close = AsyncMock()
-        service._event_buffer = mock_buffer
+        service.set_event_buffer(mock_buffer)
 
         await service.close()
 
@@ -3428,7 +3194,8 @@ class TestClose:
     @pytest.mark.asyncio
     async def test_durable_flush_closes_run_before_sdk_pool_releases(self, service):
         service._write_journal = MagicMock()
-        service._event_buffer = MagicMock()
+        event_buffer = MagicMock()
+        service.set_event_buffer(event_buffer)
         service.planned_episode_registry = MagicMock()
         order: list[str] = []
         for label, resource in (
@@ -3436,7 +3203,7 @@ class TestClose:
             ('graphiti', injected_backends(service).graphiti),
             ('mem0', injected_backends(service).mem0),
             ('write_journal', service._write_journal),
-            ('event_buffer', service._event_buffer),
+            ('event_buffer', event_buffer),
             ('planned_episode_registry', service.planned_episode_registry),
             ('classifier', service.classifier),
             ('router', service.router),
@@ -3484,7 +3251,7 @@ class TestCloseLogsExceptions:
 
         mock_buffer = MagicMock()
         mock_buffer.close = AsyncMock()
-        service._event_buffer = mock_buffer
+        service.set_event_buffer(mock_buffer)
 
         mock_registry = MagicMock()
         mock_registry.close = AsyncMock()
@@ -3495,7 +3262,7 @@ class TestCloseLogsExceptions:
             'graphiti': injected_backends(service).graphiti,
             'mem0': injected_backends(service).mem0,
             '_write_journal': service._write_journal,
-            '_event_buffer': service._event_buffer,
+            'event_buffer': mock_buffer,
             'planned_episode_registry': service.planned_episode_registry,
         }
 
@@ -3507,7 +3274,7 @@ class TestCloseLogsExceptions:
             ('graphiti', 'graphiti'),
             ('mem0', 'mem0'),
             ('_write_journal', 'write_journal'),
-            ('_event_buffer', 'event_buffer'),
+            ('event_buffer', 'event_buffer'),
             ('planned_episode_registry', 'planned_episode_registry'),
         ],
     )
@@ -3557,7 +3324,7 @@ class TestCloseLogsExceptions:
         resources['graphiti'].close.side_effect = ValueError('graphiti-fail')
         resources['mem0'].close.side_effect = OSError('mem0-fail')
         resources['_write_journal'].close.side_effect = RuntimeError('journal-fail')
-        resources['_event_buffer'].close.side_effect = TimeoutError('buffer-fail')
+        resources['event_buffer'].close.side_effect = TimeoutError('buffer-fail')
         resources['planned_episode_registry'].close.side_effect = RuntimeError('registry-fail')
 
         with caplog.at_level(logging.ERROR, logger=_CLOSE_LOGGER):
@@ -3603,7 +3370,7 @@ class TestCloseBoundsSlowSubclose:
 
         mock_buffer = MagicMock()
         mock_buffer.close = AsyncMock()
-        service._event_buffer = mock_buffer
+        service.set_event_buffer(mock_buffer)
 
         mock_registry = MagicMock()
         mock_registry.close = AsyncMock()
@@ -3614,7 +3381,7 @@ class TestCloseBoundsSlowSubclose:
             'graphiti': injected_backends(service).graphiti,
             'mem0': injected_backends(service).mem0,
             '_write_journal': service._write_journal,
-            '_event_buffer': service._event_buffer,
+            'event_buffer': mock_buffer,
             'planned_episode_registry': service.planned_episode_registry,
         }
 
@@ -3646,7 +3413,7 @@ class TestCloseBoundsSlowSubclose:
         # durable_queue (ordered BEFORE graphiti) ran.
         resources['durable_queue'].close.assert_awaited_once()
         # Every resource ordered AFTER the hung graphiti still closed.
-        for name in ('mem0', '_write_journal', '_event_buffer', 'planned_episode_registry'):
+        for name in ('mem0', '_write_journal', 'event_buffer', 'planned_episode_registry'):
             resources[name].close.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -3683,7 +3450,7 @@ class TestCloseBoundsSlowSubclose:
 
         # Resources ordered AFTER the hung mem0 still closed (not starved).
         resources['_write_journal'].close.assert_awaited_once()
-        resources['_event_buffer'].close.assert_awaited_once()
+        resources['event_buffer'].close.assert_awaited_once()
         resources['planned_episode_registry'].close.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -3736,7 +3503,7 @@ class TestCloseBoundsSlowSubclose:
         # durable_queue (ordered BEFORE both hangs) ran, and every durable-flush
         # close ordered AFTER them still ran — neither hang starved the rest.
         resources['durable_queue'].close.assert_awaited_once()
-        for name in ('_write_journal', '_event_buffer', 'planned_episode_registry'):
+        for name in ('_write_journal', 'event_buffer', 'planned_episode_registry'):
             resources[name].close.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -7433,174 +7200,6 @@ class TestCycleSummaryRunIdBackfillToolsBoundary:
 
 
 # ---------------------------------------------------------------------------
-# Step 3: TRACK B.1 service clear_invalid_at RED tests
-# ---------------------------------------------------------------------------
-
-class TestUpdateEdgeClearInvalidAt:
-    """Service update_edge must forward clear_invalid_at through to the backend."""
-
-    @pytest.mark.asyncio
-    async def test_clear_invalid_at_forwards_to_backend(self, service):
-        """service.update_edge(clear_invalid_at=True) calls backend with clear_invalid_at=True."""
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
-        )
-        await service.update_edge(edge_uuid='e-1', project_id='proj', clear_invalid_at=True)
-        injected_backends(service).graphiti.update_edge.assert_called_once_with(
-            'e-1', None, group_id='proj', invalid_at=None, clear_invalid_at=True,
-        )
-
-    @pytest.mark.asyncio
-    async def test_clear_invalid_at_result_is_verified_true(self, service):
-        """Clear-only update is verified=True when the invalid_at readback confirms the clear.
-
-        Revised (task 1940) from the old 'verified=True without a readback'
-        contract: the no-fact branch used to hardcode verified=True even
-        though the clear itself was never confirmed to have persisted.
-        """
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('edge', 'fact'))
-        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
-        result = await service.update_edge(
-            edge_uuid='e-1', project_id='proj', clear_invalid_at=True
-        )
-        assert result.get('verified') is True, (
-            'clear-only update must be verified=True when invalid_at readback is None'
-        )
-        injected_backends(service).graphiti.get_edge_invalid_at.assert_awaited_once_with(
-            'e-1', group_id='proj'
-        )
-        injected_backends(service).graphiti.get_edge_text.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_clear_only_verified_false_when_still_invalid(self, service):
-        """get_edge_invalid_at returning a non-None value means the clear did not persist."""
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'unchanged', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(
-            return_value='2026-01-01T00:00:00+00:00'
-        )
-        result = await service.update_edge(
-            edge_uuid='e-1', project_id='proj', clear_invalid_at=True
-        )
-        assert result.get('verified') is False
-        assert 'verification_error' in result
-        assert result['verification_error']  # non-empty string
-
-    @pytest.mark.asyncio
-    async def test_fact_plus_clear_verified_false_when_not_cleared(self, service):
-        """fact readback matches but invalid_at readback is non-None → verified False (AND)."""
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
-        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(
-            return_value='2026-01-01T00:00:00+00:00'
-        )
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='new fact', project_id='proj', clear_invalid_at=True
-        )
-        assert result.get('verified') is False, (
-            'verified must be the AND of the fact and invalid_at readbacks'
-        )
-        assert 'invalid_at' in result.get('verification_error', '')
-
-    @pytest.mark.asyncio
-    async def test_fact_plus_clear_verified_true_when_both_ok(self, service):
-        """fact readback matches AND invalid_at readback is None → verified True."""
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'new fact'))
-        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='new fact', project_id='proj', clear_invalid_at=True
-        )
-        assert result.get('verified') is True
-
-    @pytest.mark.asyncio
-    async def test_fact_fail_plus_clear_ok_verified_false(self, service):
-        """fact readback mismatches even though invalid_at readback clears → verified False (AND).
-
-        Exercises the AND logic from the 'fact fails' side: a successful
-        clear must not paper over a failed fact-text verification.
-        """
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale fact'))
-        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(return_value=None)
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='new fact', project_id='proj', clear_invalid_at=True
-        )
-        assert result.get('verified') is False, (
-            'verified must stay False when the fact readback fails, even if invalid_at clears'
-        )
-        assert 'Readback fact mismatch' in result.get('verification_error', '')
-
-    @pytest.mark.asyncio
-    async def test_fact_fail_plus_clear_exception_preserves_fact_error(self, service):
-        """An exception in the clear_invalid_at readback must not discard a prior fact-mismatch error.
-
-        Regression test: the Guard-2b exception handler used to overwrite
-        result['verification_error'] outright, discarding the fact-mismatch
-        diagnostic set by the block above it.
-        """
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'new fact', 'refreshed_nodes': []}
-        )
-        injected_backends(service).graphiti.get_edge_text = AsyncMock(return_value=('Edge', 'stale fact'))
-        injected_backends(service).graphiti.get_edge_invalid_at = AsyncMock(side_effect=RuntimeError('boom'))
-        result = await service.update_edge(
-            edge_uuid='e-1', fact='new fact', project_id='proj', clear_invalid_at=True
-        )
-        assert result.get('verified') is False
-        error = result.get('verification_error', '')
-        assert 'Readback fact mismatch' in error, (
-            'the earlier fact-verification error must be preserved, not overwritten'
-        )
-        assert 'RuntimeError: boom' in error
-
-    @pytest.mark.asyncio
-    async def test_clear_invalid_at_alone_does_not_raise(self, service):
-        """Guard must allow clear_invalid_at=True even when fact and invalid_at are None."""
-        injected_backends(service).graphiti.update_edge = AsyncMock(
-            return_value={'uuid': 'e-1', 'fact': 'f', 'refreshed_nodes': []}
-        )
-        # Should NOT raise ValueError
-        await service.update_edge(edge_uuid='e-1', project_id='proj', clear_invalid_at=True)
-
-    @pytest.mark.asyncio
-    async def test_all_none_still_raises(self, service):
-        """ValueError must still be raised when all three (fact/invalid_at/clear_invalid_at) are falsy."""
-        with pytest.raises(ValueError, match='fact, invalid_at, or clear_invalid_at'):
-            await service.update_edge(
-                edge_uuid='e-1', project_id='proj',
-                fact=None, invalid_at=None, clear_invalid_at=False,
-            )
-
-    @pytest.mark.asyncio
-    async def test_journal_params_include_clear_invalid_at(self, service):
-        """Journal params dict must include clear_invalid_at when True."""
-        logged_params = {}
-
-        async def fake_journaled_call(**kwargs):
-            logged_params.update(kwargs.get('payload', {}))
-            return {'uuid': 'e-1', 'fact': 'f', 'refreshed_nodes': []}
-
-        service._journaled_backend_call = fake_journaled_call
-        await service.update_edge(
-            edge_uuid='e-1', project_id='proj', clear_invalid_at=True
-        )
-        assert logged_params.get('clear_invalid_at') is True, (
-            f'clear_invalid_at must appear in journal params; got {logged_params}'
-        )
-
-
-# ---------------------------------------------------------------------------
 # Step 1 (task-1940): GraphitiBackend.get_edge_invalid_at RED tests
 # ---------------------------------------------------------------------------
 
@@ -10868,7 +10467,7 @@ def _dm_children(svc, child_ids, *, count=None):
 def _dm_event_buffer(svc):
     buffer = MagicMock()
     buffer.push = AsyncMock()
-    svc._event_buffer = buffer
+    svc.set_event_buffer(buffer)
     return buffer
 
 

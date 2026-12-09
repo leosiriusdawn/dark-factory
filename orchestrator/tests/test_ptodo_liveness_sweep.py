@@ -14,11 +14,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-import sqlite3
 import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
@@ -26,6 +26,7 @@ from escalation.queue import EscalationQueue
 from shared.proc_group import scan_process_groups_under_path
 from shared.task_metadata import parse_metadata
 from shared.task_submit import SubmitFailed, SubmittedTask
+from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_own_time import run_on_own_time
 
 from orchestrator.ptodo_liveness_sweep import (
@@ -35,6 +36,7 @@ from orchestrator.ptodo_liveness_sweep import (
     FINGERPRINTS_KEY,
     SPAWN_CONTEXT,
     PtodoFinding,
+    PtodoUnexamined,
     Severity,
     fingerprint,
     parse_audit_findings,
@@ -45,19 +47,55 @@ pytestmark = pytest.mark.medium
 
 
 def _finding_json(
-    path: str, summary: str, *, severity: str = 'High', pattern: str = 'PTodo', evidence: list | None = None,
+    subject_key: str, kind: str, detail: str, *, line: int | None = None, subject: Literal['path', 'task'] = 'path',
+    severity: str = 'High', pattern: str = 'PTodo', evidence: list | None = None,
 ) -> dict:
+    """One finding as reify crates/reify-audit/src/model.rs::FindingWire puts it on the wire."""
+    if evidence is None:
+        located = subject == 'path' and line is not None
+        evidence = [{'FileLine': {'path': subject_key, 'line': line, 'symbol': None}}] if located else []
     return {
         'pattern': pattern,
+        'kind': kind,
         'severity': severity,
-        'task_id': path,
-        'summary': summary,
-        'evidence': evidence if evidence is not None else [{'File': {'path': path}}],
+        'subject': {subject: subject_key},
+        'subject_key': subject_key,
+        'summary': f'{kind}: line {line}: {detail}' if line is not None else f'{kind}: {detail}',
+        'detail': detail,
+        'evidence': evidence,
     }
 
 
 def _stderr_with(findings: list[dict], *, breadcrumb: str = '') -> str:
     return breadcrumb + json.dumps(findings, indent=2) + '\n'
+
+
+_UNEXAMINED_DETAIL = (
+    'PTODO examined nothing this run: git ls-files failed: fatal: not a git repository (or any of the parent '
+    'directories): .git; zero PTODO findings are not a clean result — run it inside a git worktree whose '
+    '`git ls-files` lists the tree'
+)
+#: reify-audit's run-level PTodo finding (subject Subject::Run) on a tree `git ls-files` cannot list, verbatim.
+PTODO_UNEXAMINED_RUN = {
+    'pattern': 'PTodo',
+    'kind': 'unexamined',
+    'severity': 'High',
+    'subject': 'run',
+    'subject_key': '',
+    'summary': f'unexamined: {_UNEXAMINED_DETAIL}',
+    'detail': _UNEXAMINED_DETAIL,
+    'evidence': [],
+}
+#: reify-audit's whole stderr for that run, which exits 1.
+PTODO_UNEXAMINED_STDERR = _stderr_with(
+    [PTODO_UNEXAMINED_RUN],
+    breadcrumb=(
+        'reify-audit: git ls-files failed in /x: fatal: not a git repository (or any of the parent directories): '
+        '.git\n'
+        'reify-audit: PTODO: its status lanes did not run although task statuses were available; its findings are '
+        'NOT a clean bill of health\n'
+    ),
+)
 
 
 class TestFingerprint:
@@ -95,13 +133,13 @@ class TestParseAuditFindings:
     def test_breadcrumb_then_pretty_array(self):
         stderr = _stderr_with(
             [
-                _finding_json('src/a.rs', 'orphaned: line 1: #4242 status=done: // TODO(#4242): heal me'),
-                _finding_json('src/a.rs', 'unknown-id: line 3: #9999: // FIXME(#9999): x', severity='Medium'),
+                _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=1),
+                _finding_json('src/a.rs', 'unknown-id', '#9999: // FIXME(#9999): x', line=3, severity='Medium'),
             ],
             breadcrumb='reify-audit: jcodemunch seam unavailable; P1 skipped\n',
         )
         parsed = parse_audit_findings(stderr)
-        assert parsed is not None
+        assert isinstance(parsed, tuple)
         assert parsed == (
             PtodoFinding(
                 path='src/a.rs',
@@ -122,67 +160,99 @@ class TestParseAuditFindings:
 
     def test_structural_kinds_and_other_patterns_are_dropped(self):
         stderr = _stderr_with([
-            _finding_json('src/a.rs', 'untracked: line 1: // TODO: wire this'),
-            _finding_json('src/a.rs', 'malformed-cite: line 2: // TODO(task-3445): x', severity='Medium'),
-            _finding_json('src/a.rs', 'phantom-tracking: line 3: // tracked separately', severity='Medium'),
-            _finding_json('src/a.rs', 'bare-ignore: line 4: #[ignore]'),
-            _finding_json('77', 'orphaned: line 5: #77 status=done: x', pattern='P5PhantomDone'),
-            _finding_json('src/a.rs', 'orphaned: line 6: #4242 status=done: // TODO(#4242): heal me'),
+            _finding_json('src/a.rs', 'untracked', '// TODO: wire this', line=1),
+            _finding_json('src/a.rs', 'malformed-cite', '// TODO(task-3445): x', line=2, severity='Medium'),
+            _finding_json('src/a.rs', 'phantom-tracking', '// tracked separately', line=3, severity='Medium'),
+            _finding_json('src/a.rs', 'bare-ignore', '#[ignore]', line=4),
+            _finding_json('77', 'orphaned', '#77 status=done: x', line=5, subject='task', pattern='P5PhantomDone'),
+            _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=6),
         ])
         parsed = parse_audit_findings(stderr)
-        assert parsed is not None
+        assert isinstance(parsed, tuple)
         assert [f.kind for f in parsed] == ['orphaned']
 
     def test_inverse_lane_finding_is_not_located_in_tree(self):
         stderr = _stderr_with([
             _finding_json(
-                '123',
-                "task-cites-deleted-path: task #123 cites deleted path 'a/b.rs' (last touched abc)",
-                severity='Medium',
+                '123', 'task-cites-deleted-path', "task #123 cites deleted path 'a/b.rs' (last touched abc)",
+                subject='task', severity='Medium',
                 evidence=[{'MetadataFiles': {'entries': ['a/b.rs']}}, {'Commit': {'sha': 'abc', 'subject': 's'}}],
             ),
             _finding_json(
-                '124',
-                "task-cites-renamed-path: task #124 cites renamed path 'c.rs' (renamed to 'd.rs' in abc)",
-                severity='Medium',
+                '124', 'task-cites-renamed-path', "task #124 cites renamed path 'c.rs' (renamed to 'd.rs' in abc)",
+                subject='task', severity='Medium',
                 evidence=[{'MetadataFiles': {'entries': ['c.rs']}}, {'File': {'path': 'd.rs'}}],
             ),
-            _finding_json('src/a.rs', 'unknown-id: line 3: #9999: // FIXME(#9999): x', severity='Medium'),
+            _finding_json('src/a.rs', 'unknown-id', '#9999: // FIXME(#9999): x', line=3, severity='Medium'),
         ])
         parsed = parse_audit_findings(stderr)
-        assert parsed is not None
+        assert isinstance(parsed, tuple)
         assert [(f.path, f.located_in_tree) for f in parsed] == [('123', False), ('124', False), ('src/a.rs', True)]
 
     def test_empty_array(self):
         assert parse_audit_findings('[]\n') == ()
 
-    def test_evidence_without_a_file_path_is_not_located_in_tree(self):
-        stderr = _stderr_with([_finding_json('src/a.rs', 'orphaned: line 1: #1 status=done: x', evidence=[
-            {'File': None}, 'Unit', {'Commit': {'sha': 'abc'}},
-        ])])
-        parsed = parse_audit_findings(stderr)
-        assert parsed is not None
-        assert [f.located_in_tree for f in parsed] == [False]
+    def test_a_path_subject_cited_only_by_file_line_evidence_is_located_in_tree(self):
+        entry = _finding_json('src/a.rs', 'orphaned', '#1 status=done: x', line=1)
+        assert entry['evidence'] == [{'FileLine': {'path': 'src/a.rs', 'line': 1, 'symbol': None}}]
+
+        parsed = parse_audit_findings(_stderr_with([entry]))
+
+        assert isinstance(parsed, tuple)
+        assert [f.located_in_tree for f in parsed] == [True]
+
+    def test_the_legacy_task_id_mirror_is_ignored(self):
+        typed = _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=1)
+        legacy = {**typed, 'task_id': '9999'}
+
+        parsed = parse_audit_findings(_stderr_with([legacy]))
+
+        assert parsed == (PtodoFinding(
+            path='src/a.rs', severity=Severity.HIGH, summary=typed['summary'], located_in_tree=True,
+        ),)
+        assert parsed == parse_audit_findings(_stderr_with([typed]))
 
     @pytest.mark.parametrize(
         'entry',
         [
             'not an object',
-            {'pattern': 'PTodo', 'severity': 'High', 'summary': 'orphaned: x', 'evidence': []},
-            {**_finding_json('src/a.rs', 'orphaned: x'), 'task_id': 7},
-            {**_finding_json('src/a.rs', 'orphaned: x'), 'summary': None},
-            _finding_json('src/a.rs', 'orphaned: x', severity='Critical'),
-            {**_finding_json('src/a.rs', 'orphaned: x'), 'evidence': {'File': {'path': 'src/a.rs'}}},
-            {**_finding_json('77', 'x'), 'pattern': None},
+            {key: value for key, value in _finding_json('src/a.rs', 'orphaned', 'x').items() if key != 'subject_key'},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject_key': 7},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'summary': None},
+            _finding_json('src/a.rs', 'orphaned', 'x', severity='Critical'),
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject': ['path', 'src/a.rs']},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject': {'line': 'src/a.rs'}},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject': {'path': 'src/b.rs'}},
+            {**PTODO_UNEXAMINED_RUN, 'subject_key': 'src/a.rs'},
+            {**_finding_json('77', 'orphaned', 'x', subject='task'), 'pattern': None},
         ],
         ids=[
-            'non-object', 'missing-task-id', 'int-task-id', 'null-summary', 'unknown-severity', 'evidence-not-a-list',
+            'non-object', 'missing-subject-key', 'int-subject-key', 'null-summary', 'unknown-severity',
+            'subject-a-list', 'subject-of-no-reify-form', 'subject-disagrees-with-its-key', 'run-subject-with-a-key',
             'null-pattern',
         ],
     )
     def test_an_entry_without_the_finding_shape_makes_the_array_unreadable(self, entry):
-        stderr = _stderr_with([_finding_json('src/b.rs', 'orphaned: line 1: #1 status=done: x'), entry])
+        stderr = _stderr_with([_finding_json('src/b.rs', 'orphaned', '#1 status=done: x', line=1), entry])
         assert parse_audit_findings(stderr) is None
+
+    def test_a_run_ptodo_left_unexamined_reads_as_its_run_level_finding(self):
+        parsed = parse_audit_findings(PTODO_UNEXAMINED_STDERR)
+
+        assert parsed == PtodoUnexamined(summary=PTODO_UNEXAMINED_RUN['summary'])
+
+    def test_ptodo_left_unexamined_outweighs_any_other_finding(self):
+        stderr = _stderr_with([ORPHANED_A, PTODO_UNEXAMINED_RUN, DELETED_PATH_123])
+
+        assert parse_audit_findings(stderr) == PtodoUnexamined(summary=PTODO_UNEXAMINED_RUN['summary'])
+
+    def test_another_pattern_s_run_level_finding_is_dropped(self):
+        stderr = _stderr_with([{**PTODO_UNEXAMINED_RUN, 'pattern': 'PDsSentinel'}, ORPHANED_A])
+
+        parsed = parse_audit_findings(stderr)
+
+        assert isinstance(parsed, tuple)
+        assert [f.path for f in parsed] == ['src/a.rs']
 
     def test_setup_error_without_an_array_is_none(self):
         stderr = (
@@ -195,6 +265,8 @@ class TestParseAuditFindings:
 _REIFY_ROOT = Path(os.environ.get('REIFY_ROOT', '/home/leo/src/reify'))
 _REIFY_AUDIT = _REIFY_ROOT / 'target' / 'release' / 'reify-audit'
 _BASELINE_GEN = _REIFY_ROOT / 'target' / 'release' / 'ptodo-baseline-gen'
+#: Each reify binary the pin runs, with the status-source flag it gained in reify task 8811.
+_REIFY_BINARY_STATUS_FLAGS = ((_REIFY_AUDIT, '--statuses-file'), (_BASELINE_GEN, '--fused-memory-url'))
 #: Own-time budget for one reify binary run over the seeded repo; measured at well under a second.
 _REIFY_BINARY_OWN_TIME_BUDGET_SECS = 60.0
 
@@ -204,7 +276,19 @@ def _git(repo: Path, *args: str) -> None:
     subprocess.run(['git', *args], cwd=repo, env=git_env_with_ceiling(repo), check=True, capture_output=True)
 
 
-def _seed_reify_shaped_repo(repo: Path) -> Path:
+#: The one recorded fused-memory get_statuses reply both reify binaries read the seeded tasks' statuses from.
+_FIXTURE_STATUSES_REPLY = {'statuses': {'4242': 'done', '5151': 'pending'}}
+
+
+@dataclass(frozen=True)
+class _ReifyFixtures:
+    """The untracked fixture files a reify-audit ``--tasks-file`` run over the seeded repo reads."""
+
+    tasks_file: Path
+    statuses_file: Path
+
+
+def _seed_reify_shaped_repo(repo: Path) -> _ReifyFixtures:
     """A git repo holding the four things reify-audit's PTODO lanes need to run hermetically."""
     repo.mkdir()
     subprocess.run(['git', 'init', '-b', 'main', str(repo)], check=True, capture_output=True)
@@ -216,27 +300,17 @@ def _seed_reify_shaped_repo(repo: Path) -> Path:
     _git(repo, 'add', 'src')
     _git(repo, 'commit', '--no-verify', '-m', 'seed')
 
-    db_path = repo / '.taskmaster' / 'tasks' / 'tasks.db'
-    db_path.parent.mkdir(parents=True)
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute('CREATE TABLE tasks (id INTEGER, tag TEXT, status TEXT, metadata TEXT)')
-        conn.executemany(
-            'INSERT INTO tasks VALUES (?, ?, ?, ?)',
-            [(4242, 'master', 'done', '{}'), (5151, 'master', 'pending', '{}')],
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
     tasks_file = repo / 'tasks-fixture.json'
     tasks_file.write_text(json.dumps([{
-        'task_id': '5151', 'status': 'pending', 'files': [], 'done_provenance': None, 'title': 'fixture',
+        'task_id': '5151', 'status': _FIXTURE_STATUSES_REPLY['statuses']['5151'], 'files': [],
+        'done_provenance': None, 'title': 'fixture',
         'prd': None, 'consumer_ref': None, 'audit_foundation': None, 'done_at': None,
     }]), encoding='utf-8')
+    statuses_file = repo / 'statuses-fixture.json'
+    statuses_file.write_text(json.dumps(_FIXTURE_STATUSES_REPLY), encoding='utf-8')
     (repo / 'data' / 'orchestrator').mkdir(parents=True)
     (repo / 'data' / 'orchestrator' / 'runs.db').touch()
-    return tasks_file
+    return _ReifyFixtures(tasks_file=tasks_file, statuses_file=statuses_file)
 
 
 class TestFingerprintMatchesReifyBaselineGen:
@@ -244,32 +318,43 @@ class TestFingerprintMatchesReifyBaselineGen:
 
     @pytest.fixture(autouse=True)
     def _require_reify_binaries(self):
-        for binary in (_REIFY_AUDIT, _BASELINE_GEN):
+        for binary, flag in _REIFY_BINARY_STATUS_FLAGS:
             if not os.access(binary, os.X_OK):
                 pytest.skip(f'{binary} is not an executable reify release binary')
+            usage = run_on_own_time([str(binary), '--help'], budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS)
+            if flag not in usage.stdout + usage.stderr:
+                pytest.skip(
+                    f'{binary}: its --help names no {flag} (added by reify task 8811; an older build, or a '
+                    f'renamed flag). Rebuild it with `cargo build --release -p reify-audit` in {_REIFY_ROOT}'
+                )
 
     def test_parsed_fingerprints_equal_baseline_gen_output(self, tmp_path):
         repo = tmp_path / 'repo'
-        tasks_file = _seed_reify_shaped_repo(repo)
+        fixtures = _seed_reify_shaped_repo(repo)
         env = git_env_with_ceiling(repo)
-        env.pop('REIFY_PTODO_TASKS_DB', None)
 
         audit = run_on_own_time(
             [
                 str(_REIFY_AUDIT), '--project-root', str(repo), '--pattern', 'PTODO', '--require-tasks-db',
-                '--tasks-file', str(tasks_file),
+                '--tasks-file', str(fixtures.tasks_file), '--statuses-file', str(fixtures.statuses_file),
             ],
             budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS, cwd=repo, env=env,
         )
-        baseline = run_on_own_time(
-            [str(_BASELINE_GEN), '--project-root', str(repo)],
-            budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS, cwd=repo, env=env,
-        )
+        with StubMcpServer(stateful=False, payload=_FIXTURE_STATUSES_REPLY) as fused_memory:
+            baseline = run_on_own_time(
+                [str(_BASELINE_GEN), '--project-root', str(repo), '--fused-memory-url', f'{fused_memory.url}/mcp'],
+                budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS, cwd=repo, env=env,
+            )
         baseline.check_returncode()
 
         parsed = parse_audit_findings(audit.stderr)
-        assert parsed, f'reify-audit exited {audit.returncode} with no DB-dependent findings:\n{audit.stderr}'
-        assert {f.fingerprint for f in parsed} == set(baseline.stdout.splitlines())
+        assert isinstance(parsed, tuple) and parsed, (
+            f'reify-audit exited {audit.returncode} with no DB-dependent findings:\n{audit.stderr}'
+        )
+        assert {f.fingerprint for f in parsed} == set(baseline.stdout.splitlines()), (
+            f'get_statuses calls: {fused_memory.tool_call_arguments("get_statuses")}\n'
+            f'ptodo-baseline-gen stderr:\n{baseline.stderr}'
+        )
 
 
 #: fused-memory/src/fused_memory/server/tools.py::RESULT_BYTE_BUDGET: a lookup row over it comes back elided.
@@ -435,22 +520,21 @@ def rig(tmp_path: Path) -> SweepRig:
     return built
 
 
-ORPHANED_A = _finding_json('src/a.rs', 'orphaned: line 1: #4242 status=done: // TODO(#4242): heal me')
+ORPHANED_A = _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=1)
 G_ALLOW_B = _finding_json(
-    'src/b.rs', 'g-allow-orphaned: line 3: #4243 status=done: // G-allow: consumer task #4243',
+    'src/b.rs', 'g-allow-orphaned', '#4243 status=done: // G-allow: consumer task #4243', line=3,
 )
 DELETED_PATH_123 = _finding_json(
-    '123',
-    "task-cites-deleted-path: task #123 cites deleted path 'a/b.rs' (last touched abc)",
-    severity='Medium',
+    '123', 'task-cites-deleted-path', "task #123 cites deleted path 'a/b.rs' (last touched abc)",
+    subject='task', severity='Medium',
     evidence=[{'MetadataFiles': {'entries': ['a/b.rs']}}, {'Commit': {'sha': 'abc', 'subject': 's'}}],
 )
-UNTRACKED_A = _finding_json('src/a.rs', 'untracked: line 9: // TODO: wire this')
-UNKNOWN_ID_C = _finding_json('src/c.rs', 'unknown-id: line 4: #9999: // FIXME(#9999): x', severity='Medium')
+UNTRACKED_A = _finding_json('src/a.rs', 'untracked', '// TODO: wire this', line=9)
+UNKNOWN_ID_C = _finding_json('src/c.rs', 'unknown-id', '#9999: // FIXME(#9999): x', line=4, severity='Medium')
 
 
 def _fingerprint_of(entry: dict) -> str:
-    return fingerprint(entry['task_id'], entry['summary'])
+    return fingerprint(entry['subject_key'], entry['summary'])
 
 
 @pytest.mark.asyncio
@@ -569,7 +653,7 @@ class TestCompletedRunFilesOneHealingTask:
 
     async def test_many_new_findings_are_filed_across_passes_in_carriers_one_row_can_return(self, rig: SweepRig):
         findings = [
-            _finding_json(f'src/m{n:02}.rs', f'orphaned: line 1: #{n} status=done: // TODO(#{n}): {"y" * 1000}')
+            _finding_json(f'src/m{n:02}.rs', 'orphaned', f'#{n} status=done: // TODO(#{n}): {"y" * 1000}', line=1)
             for n in range(60)
         ]
         rig.set_audit(_stderr_with(findings), 60)
@@ -699,7 +783,7 @@ class TestFailedRunsSurfaceOneEscalation:
         assert [amendment['agent_role'] for amendment in escalation.amendments] == [ESCALATION_ROLE, 'steward']
 
     async def test_a_malformed_findings_array_opens_one_infra_escalation(self, rig: SweepRig):
-        rig.set_audit(_stderr_with([ORPHANED_A, {**UNKNOWN_ID_C, 'task_id': None}]), 2)
+        rig.set_audit(_stderr_with([ORPHANED_A, {**UNKNOWN_ID_C, 'subject_key': None}]), 2)
 
         report = await rig.run_pass()
 
@@ -708,6 +792,20 @@ class TestFailedRunsSurfaceOneEscalation:
         assert 'unreadable findings array' in escalation.summary
         assert rig.store.submitted == []
         assert report.exit_code == 2
+        assert report.total_findings is None
+
+    async def test_a_run_ptodo_left_unexamined_opens_one_infra_escalation_naming_it(self, rig: SweepRig):
+        rig.set_audit(PTODO_UNEXAMINED_STDERR, 1)
+
+        report = await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert escalation.category == 'infra_issue'
+        assert 'exit 1: PTODO examined nothing this run' in escalation.summary
+        assert 'unreadable' not in escalation.summary
+        assert 'git ls-files failed' in escalation.summary
+        assert rig.store.submitted == []
+        assert report.exit_code == 1
         assert report.total_findings is None
 
     async def test_the_next_completed_run_resolves_the_pending_record(self, rig: SweepRig):

@@ -8179,7 +8179,7 @@ class TestRemoteRunnerCancelVerify:
 
     async def _cancel_mid_verify(self, *, config_path=None, cancel_rc=0, probe_rc=1, probe_error=None):
         """Cancel a real dispatch while its verify ssh is held; return (cancel rc, recorded argvs, runner)."""
-        from orchestrator.verify_runner import RunnerUnavailable
+        from orchestrator.verify_runner import VerifyCancelledByDispatcher
 
         calls: list[list[str]] = []
         entered, release = asyncio.Event(), asyncio.Event()
@@ -8211,7 +8211,7 @@ class TestRemoteRunnerCancelVerify:
         await entered.wait()
         rc = await runner.cancel_verify()
         release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         return rc, calls, runner
 
@@ -8607,7 +8607,7 @@ class TestRemoteRunnerSshKeepalive:
             _SSH_BASE_OPTS,
             SSH_SERVER_ALIVE_COUNT_MAX,
             SSH_SERVER_ALIVE_INTERVAL,
-            RunnerUnavailable,
+            VerifyCancelledByDispatcher,
         )
 
         expected = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
@@ -8624,7 +8624,7 @@ class TestRemoteRunnerSshKeepalive:
         # Site 3: cancel_verify() of that in-flight verify
         await runner.cancel_verify()
         verify_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         # Site 4: probe_clean()
         await runner.probe_clean()
@@ -8662,7 +8662,7 @@ class TestRemoteRunnerSshKeepalive:
             GIT_PUSH_SSH_CONFIG,
             SSH_SERVER_ALIVE_COUNT_MAX,
             SSH_SERVER_ALIVE_INTERVAL,
-            RunnerUnavailable,
+            VerifyCancelledByDispatcher,
         )
 
         block = [
@@ -8682,7 +8682,7 @@ class TestRemoteRunnerSshKeepalive:
         await verify_entered.wait()
         await runner.cancel_verify()
         verify_release.set()
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
         await runner.probe_clean()
 

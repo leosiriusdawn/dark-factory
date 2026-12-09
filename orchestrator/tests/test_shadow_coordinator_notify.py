@@ -7,13 +7,18 @@ the coordinator owns. Which moves are
 phase edges is the pure ``phase_edges`` rule; ``SHAPE_TRIGGERS`` still decides
 which edge opens which shape.
 
+An implementer cell runs production's plan as it stood at the PLAN -> EXECUTE
+edge, so ``notify_transition`` reads that plan inside the workflow's own call
+(task 13285), before production can write to it again.
+
 Real RunStore/EventStore/CostStore on one tmp runs.db; the runner, clock,
-host sample, isolation probe and live task read are faked.
+host sample, isolation probe, live task read and plan read are faked.
 """
 
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
 from datetime import UTC, datetime
 
@@ -192,6 +197,7 @@ class TestNotifiesAreSynchronousAndSafe:
         await rig.coordinator.join()
 
         assert rig.reader.reads == []
+        assert rig.plans.reads == []
         assert _cells(rig) == []
 
     async def test_close_cancels_a_trigger_blocked_in_the_read_and_fails_held_cells(self, rig):
@@ -211,6 +217,95 @@ class TestNotifiesAreSynchronousAndSafe:
         assert cell.task_id == _TASK
         assert cell.state is _S.FAILED
         assert cell.reason == 'cancelled_at_shutdown'
+
+
+@pytest.mark.asyncio
+class TestJoin:
+    async def test_join_returns_when_a_trigger_ended_in_the_loop_turn_join_was_called(self, rig):
+        rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.PLAN)
+        # One loop turn: the trigger's only step ends it first, so join runs
+        # while its done-callback is still queued for the next turn.
+        await asyncio.sleep(0)
+        await rig.coordinator.join()
+
+        assert rig.reader.reads == []
+        assert rig.plans.reads == []
+        assert _cells(rig) == []
+
+
+_ACCEPTED_PLAN = {
+    'task_id': _TASK,
+    '_session_id': f'{_TASK}-planning',
+    '_created_at': '2026-12-09T10:00:00+00:00',
+    'steps': [
+        {'id': 'step-1', 'type': 'test', 'description': 'RED: pin it', 'status': 'pending'},
+        {'id': 'step-2', 'type': 'impl', 'description': 'GREEN: build it', 'status': 'pending'},
+    ],
+}
+
+
+def _written_after_the_edge(plan: dict) -> dict:
+    """What production writes to plan.json once it is executing."""
+    edited = copy.deepcopy(plan)
+    edited['_created_at'] = '2026-12-09T10:05:00+00:00'
+    edited['steps'][0].update(status='done', commit='b' * 40, deviations=[{'kind': 'other'}])
+    edited['steps'][1]['description'] = 'GREEN: build it differently (amended)'
+    return edited
+
+
+@pytest.mark.asyncio
+class TestTheImplementerCellFreezesTheEdgePlan:
+    async def test_the_cell_runs_the_plan_production_had_when_planning_ended(self, rig):
+        accepted = copy.deepcopy(_ACCEPTED_PLAN)
+        rig.plans.plans[_TASK] = accepted
+
+        rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.EXECUTE)
+        rig.plans.plans[_TASK] = _written_after_the_edge(accepted)
+        await rig.coordinator.join()
+
+        [request] = rig.runner.prepared
+        assert request.plan == _ACCEPTED_PLAN
+        assert rig.plans.reads == [_TASK]
+
+    @pytest.mark.parametrize('new', [_W.PLAN, _W.BLOCKED])
+    async def test_a_move_that_opens_no_implementer_cell_reads_no_plan(self, rig, new):
+        rig.plans.plans[_TASK] = copy.deepcopy(_ACCEPTED_PLAN)
+
+        rig.coordinator.notify_transition(_TASK, _W.PLAN, new)
+        await rig.coordinator.join()
+
+        assert rig.plans.reads == []
+
+    async def test_an_architect_cell_is_handed_no_plan(self, tmp_path, costs):
+        rig = build_coordinator(
+            tmp_path, costs, config=shadow_config(shapes=[ShadowShape.ARCHITECT]),
+        )
+        rig.reader.tasks[_TASK] = make_task(_TASK)
+        rig.plans.plans[_TASK] = copy.deepcopy(_ACCEPTED_PLAN)
+
+        rig.coordinator.notify_transition(_TASK, _W.PLAN, _W.PLAN)
+        await rig.coordinator.join()
+
+        [request] = rig.runner.prepared
+        assert request.cell.shape is ShadowShape.ARCHITECT
+        assert request.plan is None
+        assert rig.plans.reads == []
+
+    async def test_an_unreadable_plan_is_logged_by_task_and_the_cell_gets_none(
+        self, rig, caplog,
+    ):
+        rig.plans.raises = OSError('plan.json unreadable')
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
+            await _planning_done(rig)
+
+        [record] = [r for r in caplog.records if 'production plan' in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert _TASK in record.args
+        assert record.exc_info is not None
+        assert record.exc_info[1] is rig.plans.raises
+        [request] = rig.runner.prepared
+        assert request.plan is None
 
 
 class TestProviderLimit:

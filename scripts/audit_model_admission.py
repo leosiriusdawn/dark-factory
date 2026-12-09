@@ -274,7 +274,7 @@ MERGER_ROLE = 'merger'
 # which records the decision AFTER the run's invocation_end. So a run's own
 # decision sits on a different side of the run depending on its role.
 PRE_DISPATCH_DECISION_ROLES = frozenset({
-    'steward', 'triage', 'deep_reviewer', 'unblock_auto', 'module_tagger',
+    'steward', 'deep_reviewer', 'unblock_auto',
 })
 
 

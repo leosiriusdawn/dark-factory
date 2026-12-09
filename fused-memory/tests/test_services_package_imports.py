@@ -34,6 +34,16 @@ _PACKAGE = SRC / 'fused_memory'
             id='episode_identity',
         ),
         pytest.param(
+            'fused_memory.services.graph_mutations',
+            _PACKAGE / 'services' / 'graph_mutations.py',
+            id='graph_mutations',
+        ),
+        pytest.param(
+            'fused_memory.services.journaled_ops',
+            _PACKAGE / 'services' / 'journaled_ops.py',
+            id='journaled_ops',
+        ),
+        pytest.param(
             'fused_memory.middleware.dead_letter_escalator',
             _PACKAGE / 'middleware' / 'dead_letter_escalator.py',
             id='dead_letter_escalator',

@@ -90,6 +90,32 @@ runs the full suite.
 - **Coverage stays monotone in the diff.** A co-committed test only adds a
   target. That is the property task 3294 restored.
 
+## What every task verify records
+
+Each `workflow_verify` row carries a `selection` block: what that verify's
+test selection did with each test file, and why. Its shape is
+`orchestrator/src/orchestrator/verify_selection.py::TaskSelectionRecord`, and
+`orchestrator/src/orchestrator/verify_selection.py::selection_of` is its only
+decoder; readers never re-derive a selection from the plan.
+
+- Each module's test leg ran in full, ran narrowed, was replayed from the
+  verify cache, or did not run.
+- Only a narrowed leg lists its files, each with the reason the floor kept it:
+  `touched_kept` for a touched test, `repo_wide_kept` for a guard-family member
+  or a merge-screen check, none for a consumer test of a touched behavioural
+  artifact. Any other file of that leg decodes as `narrowed_out`.
+- The selector is `task-floor-v1` in mode `off`: the floor above is the whole
+  selection. Task 8396's history selector fills `graph_sha`, `wf_days` and
+  `would_skip` when it lands.
+
+Merge-gate red nodes are attributed to the task verify before them, and to
+their cause, in runs.db's `red_node_attribution` table
+(`orchestrator/src/orchestrator/red_node_attribution.py`).
+`uv run python scripts/selection_recall_weekly.py --project-root <root>`
+refreshes that table and renders the weekly change-recall report that task
+8396's governor and task 8397's gate read. Its module docstring defines each
+metric.
+
 ## When to revisit
 
 Revisit whether to re-widen once the verify-result cache is live at task role

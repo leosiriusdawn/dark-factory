@@ -37,6 +37,7 @@ from graphiti_core.llm_client.config import LLMConfig as GraphitiLLMConfig
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 from openai import AsyncOpenAI
 
+from fused_memory.backends.edge_detail import EdgeDetail, read_edge_detail
 from fused_memory.backends.episode_toolcall_leak_scan import (
     EpisodeToolcallLeakScan,
     read_episode_toolcall_leaks,
@@ -4382,7 +4383,7 @@ class GraphitiBackend:
                 (the referent repair pass, which catches the refusal and books
                 the finding ``'unrepairable'`` rather than ``'failed'`` — the
                 backend did not fail, it declined).
-                ``MemoryService.ensure_entity_node`` does not call this method;
+                ``services/graph_mutations.py::GraphMutations.ensure_entity_node`` does not call this method;
                 it mints through :meth:`_mint_entity_node` after its own
                 pre-read.
 
@@ -4426,7 +4427,7 @@ class GraphitiBackend:
         duplicate-name pair the identity gate exists to prevent. Its two
         callers establish it differently:
         ``GraphitiBackend.ensure_entity_node`` after its resolver returns None,
-        and ``services/memory_service.py::MemoryService.ensure_entity_node``
+        and ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
         after its guard-2 pre-read returns ``[]``.
 
         Provisions indices first (PRD D6, ``docs/prds/falkordb-index-provisioning.md``):
@@ -5218,6 +5219,13 @@ class GraphitiBackend:
             raise EdgeNotFoundError(f'RELATES_TO edge not found: {uuid}')
         row = result.result_set[0]
         return (row[0] or '', row[1] or '')
+
+    @_canonicalize_group_args
+    async def get_edge_detail(self, edge_uuid: str, *, group_id: str) -> EdgeDetail:
+        """The edge *edge_uuid*, active or retired: see edge_detail.py::read_edge_detail."""
+        return await read_edge_detail(
+            OpBoundReader(self.graph_access.graph(group_id), op='get_edge_detail'), edge_uuid,
+        )
 
     @_canonicalize_group_args
     async def get_edges_by_uuids(

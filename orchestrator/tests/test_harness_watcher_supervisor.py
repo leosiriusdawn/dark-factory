@@ -34,6 +34,7 @@ from escalation.actionable_l1 import actionable_l1s
 from escalation.models import RESOLUTION_CLASSES
 from escalation.queue import EscalationQueue
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
+from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
 from shared.project_layout import escalation_queue_dir
 from shared.repo_paths import DARK_FACTORY_ROOT_ENV
 
@@ -2393,7 +2394,6 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple:
     # Mock all startup side-effect methods not under call-order observation.
     h._start_escalation_server = AsyncMock()
     h._start_merge_worker = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()
@@ -3155,10 +3155,14 @@ class TestWatcherSupervisorLoopRecoveryResolvesL2:
 
 # ---------------------------------------------------------------------------
 # Tools SKILL.md depends on are granted and not disallowed (tasks 1501, 2629,
-# 3176, 3726, 3999, 4081, 10426)
+# 3176, 3726, 3999, 4081, 5255, 10426)
 # ---------------------------------------------------------------------------
 
 _FILING_PAIR = ('mcp__fused-memory__submit_task', 'mcp__fused-memory__resolve_ticket')
+_TICKET_FAILURE_PROBE_READS = (
+    'mcp__fused-memory__get_ticket',
+    'mcp__fused-memory__find_tasks_by_metadata',
+)
 _RECORD_AND_MERGE_STATE_READS = (
     'mcp__escalation__get_escalation',
     'mcp__escalation__get_task_escalation_history',
@@ -3187,6 +3191,11 @@ _REQUIRED_GRANTS: tuple[tuple[str, str], ...] = (
     ('mcp__fused-memory__search_tasks',
      "SKILL.md's existence checks call it, so a refused lookup would read as "
      "'no matching task' (task 10426)"),
+    *((tool, "the ticket_failure rule reads the failed ticket's durable "
+             'candidate_json payload with get_ticket and probes for the finding '
+             'by exact metadata with find_tasks_by_metadata before refiling; '
+             'ticket status cannot tell a lost finding from a landed one (task 5255)')
+      for tool in _TICKET_FAILURE_PROBE_READS),
 )
 
 
@@ -3410,6 +3419,7 @@ class TestWatcherSkillDrainProtocol:
 
 _READ_ONLY_GRANTED_MCP_TOOLS = frozenset({
     *_RECORD_AND_MERGE_STATE_READS,
+    *_TICKET_FAILURE_PROBE_READS,
     'mcp__escalation__get_pending_escalations',
     'mcp__escalation__get_task_escalations',
     'mcp__fused-memory__get_task',
@@ -3682,6 +3692,131 @@ class TestWatcherNoParkingSites:
             '(curator_escalator.py::_curator_escalation, ticket_janitor.py); '
             f'missing: {missing}'
         )
+
+
+# ---------------------------------------------------------------------------
+# task 5255: ticket_failure probes before it refiles, and refiles at most once
+# ---------------------------------------------------------------------------
+
+_TICKET_FAILURE_HEADING = '#### `ticket_failure`'
+_MCP_TOOL_TOKEN = r'mcp__[a-z-]+__[a-z0-9_]+'
+_SOURCE_LITERAL = r'["\']source["\']\s*:\s*["\']([^"\']+)["\']'
+
+
+def _ticket_failure_code_blocks() -> list[str]:
+    return _fenced_code_blocks(_skill_section(_watcher_skill_text(), _TICKET_FAILURE_HEADING))
+
+
+def _ticket_failure_submit_code() -> str:
+    code = '\n'.join(block for block in _ticket_failure_code_blocks() if 'submit_task(' in block)
+    assert code, 'the ticket_failure section has no submit_task( code block'
+    return code
+
+
+class TestWatcherTicketFailureRule:
+    """A ticket_failure record is probed by payload, never trusted by status.
+
+    Pins only call shapes and structured tokens of the section: tool names,
+    call order, the refile's source key, resolve_ticket status literals, the
+    server-stamped metadata keys the refile drops and its submit error branch.
+    """
+
+    def test_the_rule_calls_the_probe_reads_and_the_filing_pair(self) -> None:
+        code = '\n'.join(_ticket_failure_code_blocks())
+        called = set(re.findall(_MCP_TOOL_TOKEN, code))
+        required = {*_TICKET_FAILURE_PROBE_READS, 'mcp__fused-memory__search_tasks', *_FILING_PAIR}
+        missing = sorted(required - called)
+        assert not missing, (
+            'the ticket_failure rule must read the payload, probe exactly and '
+            'semantically, then file through the two-phase API; '
+            f'missing from its code blocks: {missing}'
+        )
+
+    def test_the_rule_reads_the_payload_and_probes_before_it_files(self) -> None:
+        code = '\n'.join(_ticket_failure_code_blocks())
+        submit_at = code.find('submit_task(')
+        assert submit_at != -1, 'the ticket_failure section has no submit_task( call'
+        late = [
+            call
+            for call in ('get_ticket(', 'find_tasks_by_metadata(', 'search_tasks(')
+            if not 0 <= code.find(call) < submit_at
+        ]
+        assert not late, (
+            'probe, do not trust status: the rule must read the payload and '
+            f'probe for an owner before it files; absent or after submit_task: {late}'
+        )
+        searches = re.findall(r'search_tasks\([^)]*\)', code, re.S)
+        assert any('score_threshold=' in call for call in searches), (
+            'the semantic probe must pass score_threshold=, so a paraphrased '
+            f'owner is not filtered out by the default; search_tasks calls: {searches}'
+        )
+
+    def test_the_refile_source_is_the_loop_breakers_key(self) -> None:
+        blocks = _ticket_failure_code_blocks()
+        submit_sources = [
+            source
+            for block in blocks
+            if 'submit_task(' in block
+            for source in re.findall(_SOURCE_LITERAL, block)
+        ]
+        assert len(submit_sources) == 1, (
+            'the refile submit_task metadata must carry exactly one "source" '
+            f'literal, the loop-breaker key; found {submit_sources}'
+        )
+        source = submit_sources[0]
+        checks = [block for block in blocks if 'submit_task(' not in block and source in block]
+        assert checks, (
+            f'the refile source {source!r} must also appear in a non-filing code '
+            "block, the loop-breaker check on the failed ticket's candidate "
+            'metadata; a renamed source would otherwise silently disarm it'
+        )
+
+    def test_the_refile_drops_the_submit_stamped_metadata_keys(self) -> None:
+        submit_code = _ticket_failure_submit_code()
+        undropped = [
+            key
+            for key in (DECLARED_SCOPE_METADATA_KEY, '_causation_id')
+            if not re.search(rf'["\']{key}["\']', submit_code)
+        ]
+        assert not undropped, (
+            "get_ticket's candidate metadata is the post-stamp value: a resubmitted "
+            'declared_scope is refused by shared/src/shared/declared_scope.py::stamp_violation, '
+            "and a carried _causation_id misattributes the refile's creation-journal row "
+            f'to the original run; the refile code names no drop of: {undropped}'
+        )
+
+    def test_a_refused_refile_submission_is_promoted_not_indexed(self) -> None:
+        assert re.search(r'["\']error_type["\']', _ticket_failure_submit_code()), (
+            'a submit_task answer with no "ticket" key filed nothing and must be '
+            'promoted with its error; the refile code has no "error_type" branch'
+        )
+
+    def test_resolve_ticket_branches_on_every_status_and_closes_benign_or_converted(self) -> None:
+        blocks = _ticket_failure_code_blocks()
+        resolve_code = '\n'.join(block for block in blocks if 'resolve_ticket(' in block)
+        assert resolve_code, 'the ticket_failure section has no resolve_ticket( code block'
+        missing = [
+            status
+            for status in ('created', 'combined', 'refused', 'failed', 'pending', 'awaiting_curation')
+            if not re.search(rf'["\']{status}["\']', resolve_code)
+        ]
+        assert not missing, (
+            'the refile must branch on every resolve_ticket status as a quoted literal '
+            '(fused-memory/src/fused_memory/server/tools.py::resolve_ticket); '
+            f'missing: {missing}'
+        )
+        class_lines = [
+            line
+            for block in blocks
+            if 'mcp__escalation__resolve_issue(' in block
+            for line in re.findall(r'resolution_class\s*=.*', block)
+        ]
+        classes = {cls for line in class_lines for cls in re.findall(r'["\']([a-z-]+)["\']', line)}
+        assert classes == {'benign', 'converted'}, (
+            "a ticket_failure close is 'converted' when a ticket was refiled, "
+            f"else 'benign'; found {sorted(classes)} on {class_lines}"
+        )
+        assert classes <= RESOLUTION_CLASSES
 
 
 # ---------------------------------------------------------------------------

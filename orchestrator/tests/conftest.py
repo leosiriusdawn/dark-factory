@@ -1016,6 +1016,24 @@ def _neutralize_verify_admission(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _no_stale_root_reap_on_leg_exit(monkeypatch, request):
+    """Stop every in-process verify leg from starting its stale-root reap, except in tests marked ``real_stale_root_reap``.
+
+    Since task 13270, a leg that ends starts its reap on a daemon thread that it
+    does not wait for. In a test, that thread reaps the host's shared
+    ``/tmp/dfpt-<uid>``, which can hold roots of several hundred thousand files,
+    and it keeps running into later tests on the same worker. Any of those tests
+    that patches ``os.rmdir`` breaks ``shutil.rmtree``'s identity check in that
+    thread, and the thread's failure lands in that test's ``caplog``.
+    Guard: ``test_pytest_temp_root.py::test_a_leg_in_an_unmarked_test_starts_no_stale_root_reap``.
+    """
+    _patch_unless_marked(
+        monkeypatch, request, 'real_stale_root_reap',
+        'orchestrator.pytest_temp_root.start_stale_root_reap', lambda roots_dir: None,
+    )
+
+
+@pytest.fixture(autouse=True)
 def _drain_async_mock_coroutines():
     """Fail this test if it called an AsyncMock without awaiting it, closing the orphan first.
 
@@ -1073,14 +1091,7 @@ def make_steward(tmp_path: Path):
       (which task 3514 promoted from convention to an enforced invariant) to
       serve exactly one consumer.  That factory instead adopted this one's
       ``project_root`` recipe directly (task 3551), so the sandbox invariant is
-      shared even though the construction is not;
-    * ``test_verdict_servers_integration_gate.py``'s ``_build_steward_for_triage``
-      (task 2488, after 3514) was FOLDED onto this fixture by task 4452 with NO
-      ``config=`` passthrough: its real config was only needed for
-      ``config.routing.*``, which ``stamp_stock_routing_config`` supplies, and its
-      meta-root pre-init is test-side seeding (``triage_steward``).  A passthrough
-      is a second mode with no consumer; add one only when a caller needs a real
-      config's VALUES, not just its routing containers.
+      shared even though the construction is not.
 
     ENFORCEMENT, so the ruling is checkable rather than merely asserted in prose
     a fourth time: ``test_steward_scaffolding_guards.py`` censuses every steward
@@ -1101,7 +1112,7 @@ def make_steward(tmp_path: Path):
     'wt'``, then ``'wt-2'``, ``'wt-3'``, …) and creates it plus a ``.task`` subdir,
     so the common case is structurally safe, no caller needs to name a path, and
     two default builds in one test never share mutable state (``.task/`` and the
-    ``.task-meta`` sibling that holds ``verdicts/triage.json``).  A
+    ``.task-meta`` sibling that holds ``verdicts/``).  A
     caller-supplied path is asserted to resolve *strictly below* ``tmp_path``
     before anything is created, because the steward derives its artifacts root as
     a SIBLING of the worktree — ``<worktree.parent>/.task-meta/<worktree.name>``,
@@ -1128,12 +1139,11 @@ def make_steward(tmp_path: Path):
       - ``steward_lifetime_budget`` = 12.0, ``steward_max_attempts`` = 3
       - ``steward_max_timeouts_per_escalation`` = 3,
         ``steward_max_empty_outputs_per_escalation`` = 2
-      - ``suggestion_triage_threshold`` = 10
       - ``steward_session_mode`` = the Field's own production default, read off
         ``OrchestratorConfig.model_fields`` so mode-agnostic tests run the
         shipped arm (an unassigned knob would be a MagicMock that silently
         selects one)
-      - triage + steward ``models`` / ``budgets`` / ``max_turns`` / ``effort`` / ``backends``
+      - steward ``models`` / ``budgets`` / ``max_turns`` / ``effort`` / ``backends``
       - ``escalation.host`` / ``escalation.port``
       - ``timeouts.steward`` / ``steward_completion_timeout`` — the
         spawn/completion-timeout path
@@ -1201,13 +1211,7 @@ def make_steward(tmp_path: Path):
         config.steward_max_attempts = 3
         config.steward_max_timeouts_per_escalation = 3
         config.steward_max_empty_outputs_per_escalation = 2
-        config.suggestion_triage_threshold = 10
         config.steward_session_mode = OrchestratorConfig.model_fields['steward_session_mode'].default
-        config.models.triage = 'sonnet'
-        config.budgets.triage = 2.0
-        config.max_turns.triage = 25
-        config.effort.triage = 'medium'
-        config.backends.triage = 'claude'
         config.models.steward = 'opus'
         config.budgets.steward = 5.0
         config.max_turns.steward = 100
@@ -1216,7 +1220,6 @@ def make_steward(tmp_path: Path):
         config.escalation.host = '127.0.0.1'
         config.escalation.port = 8100
         config.timeouts.steward = 1800.0
-        config.timeouts.triage = 300.0
         config.steward_completion_timeout = 300.0
         config.fused_memory.url = 'http://localhost:8002'
         config.fused_memory.project_id = 'dark_factory'

@@ -1,0 +1,1813 @@
+{
+ "summary": {
+  "module": "orchestrator",
+  "cov_run": "runs/orchestrator/E-e1",
+  "fn_run": "runs/orchestrator/E-e1",
+  "tests": 200,
+  "tests_with_missing": 0,
+  "tests_with_empty_coverage_context": 0,
+  "unmapped_lines_by_file": {}
+ },
+ "rows": [
+  {
+   "test": "tests/test_agent_run_home.py::TestPrivateRunHome::test_the_home_is_a_private_directory_with_tmp_and_a_gitconfig",
+   "coverage_functions": 93,
+   "tracer_functions": 101,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_agent_session_reaper.py::TestReaperWiredIntoCrashRecovery::test_not_run_when_pool_storage_absent",
+   "coverage_functions": 166,
+   "tracer_functions": 176,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_architect_all_committed_plan.py::TestArchitectPromptCommittedWorkSection::test_states_verify_is_the_gate",
+   "coverage_functions": 158,
+   "tracer_functions": 170,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_artifacts.py::TestIterationLogProvenance::test_entry_without_source_is_stamped_orchestrator",
+   "coverage_functions": 102,
+   "tracer_functions": 110,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_artifacts.py::TestVerdicts::test_clear_verdict_rejects_unsafe_role[../escape]",
+   "coverage_functions": 101,
+   "tracer_functions": 109,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_auto_eval.py::test_auto_eval_back_link_wire_payload_is_single_key_merge",
+   "coverage_functions": 215,
+   "tracer_functions": 231,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 19,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_auto_eval_redo.py::test_an_original_without_details_sends_no_details_argument[original2]",
+   "coverage_functions": 92,
+   "tracer_functions": 100,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_b3_gate_cli.py::TestCLIMain::test_each_verb_prints_single_parseable_json",
+   "coverage_functions": 156,
+   "tracer_functions": 169,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 13,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_block_disposition.py::TestRunLevelRequeueOutcomeKindSingleSourced::test_disk_pressure_reason_is_single_sourced_from_table",
+   "coverage_functions": 140,
+   "tracer_functions": 150,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_born_at_l2.py::test_alarm_refuses_a_role_outside_the_sentinel_namespace[orchestrator]",
+   "coverage_functions": 91,
+   "tracer_functions": 100,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_branch_probes.py::TestShaBranchReachability::test_either_probe_blowing_up_is_unknown[oserror-merge-base]",
+   "coverage_functions": 122,
+   "tracer_functions": 134,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 12,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_branch_stack.py::TestBaseEdges::test_a_write_that_loses_the_race_for_its_base_does_not_read_an_empty_set",
+   "coverage_functions": 154,
+   "tracer_functions": 167,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_branch_work_landed.py::TestB1NonDecay::test_landing_survives_five_same_path_churn_commits",
+   "coverage_functions": 179,
+   "tracer_functions": 198,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 20,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_briefing_debugger.py::test_a_multiline_or_uncategorised_prior_cause_renders_on_one_line",
+   "coverage_functions": 153,
+   "tracer_functions": 165,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_briefing_escalation_rulings.py::test_no_rulings_append_nothing_to_a_reviewer_prompt[diff_only_reviewer]",
+   "coverage_functions": 159,
+   "tracer_functions": 174,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 18,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_briefing_escalation_rulings.py::test_the_rulings_section_sits_directly_before_the_action_heading_at_its_level[replan]",
+   "coverage_functions": 157,
+   "tracer_functions": 171,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_briefing_followup_items.py::test_the_architect_prompt_numbers_every_item_in_stored_order",
+   "coverage_functions": 174,
+   "tracer_functions": 188,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_briefing_project_scope.py::TestDegradationIsLoud::test_a_reply_with_no_tool_result_is_named_malformed",
+   "coverage_functions": 180,
+   "tracer_functions": 200,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 23,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_chain_telemetry.py::TestSummarizeChainTelemetryLegacyDepthExclusion::test_shallow_or_unreadable_depth_is_not_a_legacy_label[absent]",
+   "coverage_functions": 93,
+   "tracer_functions": 102,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_chronic_flake.py::TestSchedulerClientFindsTasksByMetadata::test_a_none_value_is_a_presence_lookup",
+   "coverage_functions": 104,
+   "tracer_functions": 113,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_cli_verify_merge.py::test_verify_merge_holds_lane_lock_during_warm_run",
+   "coverage_functions": 169,
+   "tracer_functions": 181,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_config_flake_ledger.py::TestValidation::test_out_of_bounds_leaf_is_rejected_by_name[gate_blind_rate_threshold-0]",
+   "coverage_functions": 89,
+   "tracer_functions": 97,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_config_verify_cache.py::TestEnvForcesOff::test_the_decision_point_neither_replays_nor_records",
+   "coverage_functions": 109,
+   "tracer_functions": 117,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_crash_recovery.py::TestSessionResumeArchiveAvailable::test_kill_switch_does_no_archive_lookup_at_all",
+   "coverage_functions": 183,
+   "tracer_functions": 193,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_crash_recovery.py::TestSessionResumeStorm::test_a_run_of_archive_backed_restore_faults_still_pages",
+   "coverage_functions": 194,
+   "tracer_functions": 207,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_delivered_check_gate.py::TestComputeDeliveredCheckCache::test_failed_descriptor_corrected_same_sha_reevaluates_to_delivered",
+   "coverage_functions": 203,
+   "tracer_functions": 219,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 19,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_delivered_check_gate_e2e.py::TestAuthoringDefectIsDistinguishable::test_misauthored_and_undelivered_escalations_differ",
+   "coverage_functions": 569,
+   "tracer_functions": 612,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 47,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_deterministic_runner.py::TestDefaultRunnerInnerTimeoutDeployHonesty::test_deploy_timeout_text_tracks_the_measured_teardown[GROUP_KILLED-no_exit_code]",
+   "coverage_functions": 146,
+   "tracer_functions": 154,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_deterministic_runner.py::TestPredicateModeFailPath::test_predicate_fail_no_unit_inspect",
+   "coverage_functions": 125,
+   "tracer_functions": 134,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_docs_scope.py::TestDocsOnlyPaths::test_any_non_docs_entry_returns_empty[pyproject.toml]",
+   "coverage_functions": 93,
+   "tracer_functions": 101,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_dry_run_unblock.py::TestMergeCompletionRiskClamp::test_low_risk_clamped_when_eligibility_evidence_missing[b-only]",
+   "coverage_functions": 181,
+   "tracer_functions": 195,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_escalation_router.py::TestExitKindFor::test_any_cancellation_is_a_cancelled_exit[WorkflowOutcome.BLOCKED-hard]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_escalation_router.py::TestExitKindFor::test_any_cancellation_is_a_cancelled_exit[WorkflowOutcome.PLANNED-hard]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_escalation_router.py::TestExitKindFor::test_uncancelled_exit_follows_the_outcome[WorkflowOutcome.SOFT_CANCELLED-cancelled]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_eval_candidate_bundles.py::TestCandidatePriceCostBasis::test_per_model_cost_basis_is_pinned[mimo-v2.6-pro-subscription-True]",
+   "coverage_functions": 91,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_eval_composite_candidate_cost.py::test_the_judge_pin_does_not_compress_the_cost_spread",
+   "coverage_functions": 112,
+   "tracer_functions": 120,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_eval_configs.py::TestVllmConfigStructure::test_has_anthropic_api_key_override[minimax-m25-fp8]",
+   "coverage_functions": 89,
+   "tracer_functions": 97,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_eval_live_fixture.py::TestBuildLiveFixtureRefuses::test_task_id_must_be_non_empty[ws]",
+   "coverage_functions": 97,
+   "tracer_functions": 106,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_eval_replay_frame.py::TestBuildReplayFrameBlock::test_missing_base_commit_is_refused_by_name[None]",
+   "coverage_functions": 91,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_first_eligible_seed.py::TestSeedStamps::test_a_pending_candidate_is_stamped_from_its_watchdog_anchor",
+   "coverage_functions": 94,
+   "tracer_functions": 102,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_fleet_drain.py::TestDrainParticipant::test_with_no_lane_an_honoured_request_is_trivially_halted",
+   "coverage_functions": 111,
+   "tracer_functions": 120,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_git_ops.py::TestCreateWorktreeTrain::test_missing_predecessor_branch_raises",
+   "coverage_functions": 147,
+   "tracer_functions": 159,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 13,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_git_ops_no_op_landing.py::TestNetDiffIsEmpty::test_probe_records_parents_of_a_merge_head",
+   "coverage_functions": 142,
+   "tracer_functions": 155,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_git_ops_unstack.py::TestStackReportsPreStackTips::test_member_whose_stacked_tip_does_not_resolve_is_ejected_with_its_base",
+   "coverage_functions": 171,
+   "tracer_functions": 187,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_git_repo_isolation_guard.py::TestGitEnvWithCeiling::test_control_without_ceiling_the_walk_escapes",
+   "coverage_functions": 122,
+   "tracer_functions": 134,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 12,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_halt_owner.py::TestHaltOwnerUnhaltPredicate::test_resolving_non_owner_does_not_unhalt",
+   "coverage_functions": 198,
+   "tracer_functions": 208,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 12,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_harness_already_landed_gate_wiring.py::TestAlreadyLandedGateDeliveredChecksGuard::test_rejected_landing_evidence_never_reaches_the_guard[marker-arm]",
+   "coverage_functions": 193,
+   "tracer_functions": 205,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_harness_landed_dispatch_gate_wiring.py::TestHarnessLandedDispatchGateWiring::test_none_worker_is_noop",
+   "coverage_functions": 154,
+   "tracer_functions": 164,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_harness_pause_visibility.py::TestPausedWaitingDigest::test_a_repended_task_that_left_pending_is_not_waiting[blocked]",
+   "coverage_functions": 455,
+   "tracer_functions": 483,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 32,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_harness_terminal_lane_record_reclaim.py::TestStaleLaneAssignmentCensus::test_resolver_failed_returns_empty",
+   "coverage_functions": 233,
+   "tracer_functions": 246,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 16,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_harness_train_callbacks.py::TestWorkerSideSurface::test_worker_accepts_train_callback_factory_kwarg",
+   "coverage_functions": 123,
+   "tracer_functions": 131,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_harness_watcher_supervisor.py::TestLaunchCheckAndWaitAgree::test_both_readers_reach_the_expected_verdict[triaged-unchanged-fresh]",
+   "coverage_functions": 222,
+   "tracer_functions": 240,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 22,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_harness_watcher_supervisor.py::TestWatcherSupervisorLoopClassification::test_consecutive_unclean_doubles_backoff",
+   "coverage_functions": 153,
+   "tracer_functions": 165,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_invocation_scope.py::test_eval_profile_scopes_every_role_strict[reviewer_comprehensive]",
+   "coverage_functions": 150,
+   "tracer_functions": 162,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_invocation_scope.py::test_sandbox_disabled_leaves_sandboxed_role_ungated",
+   "coverage_functions": 147,
+   "tracer_functions": 159,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_invoke_parsers.py::TestWritePiMcpConfig::test_servers_get_direct_tools_and_preserve_fields",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_landing_evidence.py::TestEffectDivergenceGateSurvivesTheStrEnum::test_the_block_stays_absent_for_every_other_reason",
+   "coverage_functions": 105,
+   "tracer_functions": 114,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_landing_evidence.py::TestResolvedCitationSuppressesIdenticalRefile::test_a_different_citation_sha_still_files",
+   "coverage_functions": 137,
+   "tracer_functions": 146,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_lease_holder_body_types.py::test_holder_mutation_on_a_non_object_body_is_refused_and_touches_nothing[string-heartbeat]",
+   "coverage_functions": 100,
+   "tracer_functions": 108,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_lock_table.py::TestParkAgeSecs::test_age_is_now_minus_install",
+   "coverage_functions": 156,
+   "tracer_functions": 169,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 16,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_main_health_fix_owner.py::TestNoOutcomeTerminatesOwnerless::test_without_a_task_store_every_outcome_still_files_an_escalation[deferred_worker-happy]",
+   "coverage_functions": 249,
+   "tracer_functions": 261,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_mcp_lifecycle.py::TestPlanToolsLaunchCallerRole::test_the_role_follows_its_flag[direct]",
+   "coverage_functions": 91,
+   "tracer_functions": 100,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_memory_recall.py::TestFilterForeignProjectResults::test_all_foreign_keeps_nothing_and_counts_every_drop",
+   "coverage_functions": 95,
+   "tracer_functions": 103,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_memory_recall.py::TestRenderEntityBlock::test_a_fact_the_summary_states_mid_line_is_not_repeated",
+   "coverage_functions": 96,
+   "tracer_functions": 106,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_memory_recall.py::TestRenderEntityBlock::test_an_edge_the_summary_does_not_contain_still_renders",
+   "coverage_functions": 96,
+   "tracer_functions": 106,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_chain_unstack.py::TestUnlandedStackBase::test_branch_stacked_on_unlanded_predecessor_names_the_base",
+   "coverage_functions": 180,
+   "tracer_functions": 196,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_deferred_recovery.py::TestParkedMemberFromTask::test_a_stale_or_absent_claimant_is_not_live[fields2]",
+   "coverage_functions": 98,
+   "tracer_functions": 106,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_disposition.py::TestShellGuardNameWithGenuineLandingIsIndeterminate::test_guard_name_over_genuine_landing_degrades_and_records_observed[reify-5321]",
+   "coverage_functions": 142,
+   "tracer_functions": 156,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_gate_implies_sweep_pin.py::test_a_record_that_needs_a_human_pins_whatever_sits_beside_it['warn'-L3-design_concern-no-filer-info-l2]",
+   "coverage_functions": 98,
+   "tracer_functions": 107,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_lane_dead_base_ledger.py::TestBoundedFifo::test_iteration_is_oldest_first",
+   "coverage_functions": 94,
+   "tracer_functions": 102,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_lane_post_merge_verify.py::test_each_post_merge_verify_name_lives_in_its_concern_module[orchestrator.merge_lane.post_merge_verify-merge_boundary_module_configs]",
+   "coverage_functions": 89,
+   "tracer_functions": 97,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_lane_ratchet_commit_delta.py::TestLegacyLedgerEntries::test_a_malformed_retired_array_is_a_named_hard_failure[raises-not-list]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_lane_ratchet_commit_delta.py::TestLegacyLedgerEntries::test_a_malformed_retired_array_is_a_named_hard_failure[truncated]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_lane_rebased_head.py::TestIsGateReanchor::test_any_other_killer_is_a_void[requeued]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue.py::TestMergeVerifyTimeoutLoopBreaker::test_speculative_worker_abandons_after_threshold",
+   "coverage_functions": 714,
+   "tracer_functions": 778,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 69,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue.py::TestRunPostMergeVerify::test_classified_infra_transient_persistent_holds_loud_no_attempt[semaphore_timeout]",
+   "coverage_functions": 211,
+   "tracer_functions": 230,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 19,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue.py::TestSnapshotOwnedMergeWorktrees::test_d_no_collision_with_existing_keys",
+   "coverage_functions": 170,
+   "tracer_functions": 189,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 19,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue_auto_heal.py::TestAutoHealNonMechanicalEscalates::test_non_mechanical_escalates_without_spawn[test_failure]",
+   "coverage_functions": 174,
+   "tracer_functions": 185,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue_dispatch_fill_redispatch.py::TestHostFreedWhileHeadVerifies::test_parked_item_dispatched_when_host_frees_with_nothing_in_flight",
+   "coverage_functions": 674,
+   "tracer_functions": 729,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 60,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue_frozen_prefix.py::TestVerifyBaseDetectorKey::test_dispatch_on_the_tip_records_nothing",
+   "coverage_functions": 417,
+   "tracer_functions": 455,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 42,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue_multihost_wiring.py::TestDriftCheckTaskGCSafety::test_task_tracked_while_in_flight_and_discarded_on_completion",
+   "coverage_functions": 227,
+   "tracer_functions": 247,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 24,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue_multihost_wiring.py::TestFinalizeInflightRunnerUnavailableWorktreeLedger::test_ru_finalize_disposes_before_remerge",
+   "coverage_functions": 238,
+   "tracer_functions": 252,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 18,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue_request_liveness.py::TestDeadInflightVerifyAborts::test_remote_lease_with_runner_missing_dispatch_in_flight_attr_is_not_progress_aborted",
+   "coverage_functions": 348,
+   "tracer_functions": 369,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 25,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_queue_speculative_probe.py::TestAvailableBuiltDepth::test_lockstep_with_built_depth_tip_across_mixed_entries",
+   "coverage_functions": 132,
+   "tracer_functions": 140,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_request_ledger.py::TestAlarmMergeRequestStuck::test_none_queue_is_noop",
+   "coverage_functions": 93,
+   "tracer_functions": 101,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_speculation.py::TestLateArrivalCleanCAS::test_predecessor_land_no_reverify_clean_advance",
+   "coverage_functions": 754,
+   "tracer_functions": 818,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 69,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_merge_subject_readers.py::TestWriterAndMergeMarker::test_a_revert_subject_is_not_a_marker",
+   "coverage_functions": 193,
+   "tracer_functions": 208,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 16,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_mimo_backend.py::TestMimoVariantAndArgv::test_any_other_effort_becomes_high_with_a_warning[minimal]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_narrow_merge_gate_verify.py::TestNarrowMergeGateDecision::test_a_code_change_is_the_full_gate",
+   "coverage_functions": 252,
+   "tracer_functions": 279,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 33,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_offline_lane_outage_probe.py::test_a_command_with_no_probe_is_confirmed_and_keeps_no_probe_record",
+   "coverage_functions": 319,
+   "tracer_functions": 349,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 33,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_offline_lane_records.py::TestLanePassRecords::test_a_generic_run_is_session_complete_only_with_pytests_final_summary[no-tests-ran]",
+   "coverage_functions": 273,
+   "tracer_functions": 300,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 28,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_plan_markup_stamp.py::TestARefusalBeforeAnyPlanExistsIsBuffered::test_the_event_is_held_in_the_pending_buffer",
+   "coverage_functions": 121,
+   "tracer_functions": 129,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_plan_markup_stamp.py::TestMergeBlockAccumulates::test_the_window_bounds_take_the_min_and_the_max",
+   "coverage_functions": 104,
+   "tracer_functions": 113,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_plan_model.py::TestConfirmedSince::test_no_change_does_not_count",
+   "coverage_functions": 104,
+   "tracer_functions": 116,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 12,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_plan_model.py::TestStamped::test_a_given_fingerprint_and_base_overwrite",
+   "coverage_functions": 108,
+   "tracer_functions": 121,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 13,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_plan_model.py::TestState::test_state_derives_from_steps_and_lifecycle[confirmed-owned]",
+   "coverage_functions": 104,
+   "tracer_functions": 115,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_plan_tools_markup_repair.py::TestRepairWriteBackByteFormat::test_byte_format_parity_with_task_artifacts_write_plan",
+   "coverage_functions": 149,
+   "tracer_functions": 167,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 18,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_plan_tools_step_type.py::test_the_registered_tool_refuses_an_unknown_type",
+   "coverage_functions": 173,
+   "tracer_functions": 187,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_prompt_opt_curator_scorer.py::TestCuratorActionScorerDuckTypedRollout::test_combine_mismatch_via_object_rollout",
+   "coverage_functions": 93,
+   "tracer_functions": 101,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_ptodo_liveness_sweep.py::TestBinaryProvisioning::test_no_binary_and_no_crate_escalates_and_spawns_nothing",
+   "coverage_functions": 143,
+   "tracer_functions": 153,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_pytest_marker_deselection.py::TestLocatePytestConfig::test_the_reader_root_is_named_unprefixed[.]",
+   "coverage_functions": 94,
+   "tracer_functions": 102,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_rebase_branch_reset_guard.py::TestRequeueReuseSitesRouteThroughGuard::test_reuse_warm_lane_raises_on_wipe",
+   "coverage_functions": 232,
+   "tracer_functions": 248,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_reconcile_stranded.py::TestReconcileStrandedInProgress::test_reconcile_uses_get_statuses_not_get_tasks",
+   "coverage_functions": 202,
+   "tracer_functions": 214,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 13,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_recovery_emission.py::TestEscalationAgesSecs::test_empty_and_none_inputs_return_an_empty_mapping",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_recovery_pins.py::TestRecordsPinBlockedDoneFlip::test_preexisting_main_break_plus_design_concern_pins",
+   "coverage_functions": 96,
+   "tracer_functions": 105,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_reify_multi_account.py::TestAllCappedBlockResume::test_gate_blocks_while_all_capped",
+   "coverage_functions": 124,
+   "tracer_functions": 137,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_remove_merge_worktree_guarded.py::TestRemoveMergeWorktreeGuarded::test_lane_lock_open_error_never_unlinks_a_lock_it_did_not_acquire",
+   "coverage_functions": 148,
+   "tracer_functions": 160,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 13,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_resume_age_bound.py::test_downtime_term_counts_every_event_type_as_liveness",
+   "coverage_functions": 95,
+   "tracer_functions": 104,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_resume_claimant_liveness.py::TestGrantDeliveryOnALiveWorkflow::test_a_grant_in_a_key_another_task_also_holds_is_delivered[order0]",
+   "coverage_functions": 321,
+   "tracer_functions": 346,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 29,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_resume_claimant_liveness.py::TestGrantDeliveryOnALiveWorkflow::test_a_grant_needing_an_unheld_lock_is_not_widened_into_a_live_plan",
+   "coverage_functions": 310,
+   "tracer_functions": 332,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 26,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_review_attribution.py::TestCheckReviewAttribution::test_check_is_frozen_with_frozenset_fields[reason]",
+   "coverage_functions": 116,
+   "tracer_functions": 130,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_review_suggestions_location.py::TestLocationFile::test_line_range",
+   "coverage_functions": 91,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_review_suggestions_location.py::TestLocationFile::test_unusable_locations_are_none[:42]",
+   "coverage_functions": 91,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_reviewer_trial_runner.py::TestPanelCache::test_any_one_changed_component_reruns[turn-cap]",
+   "coverage_functions": 259,
+   "tracer_functions": 278,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 26,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_reviewer_trial_scorer.py::TestMatchIssues::test_a_valid_match_is_kept_and_its_finding_is_not_a_false_positive",
+   "coverage_functions": 112,
+   "tracer_functions": 120,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_reviewer_trial_workflow.py::TestReviewCycleArchival::test_archive_created_on_review_cycle",
+   "coverage_functions": 89,
+   "tracer_functions": 97,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_roles_grep_lookaround.py::test_grep_lookaround_constants_are_nonempty[GREP_LOOKAROUND_GUIDANCE]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_roles_harness_tool_inventory.py::test_prompt_constant_names_no_phantom_harness_tool[harness_guidance.PKILL_SELF_MATCH_GUIDANCE]",
+   "coverage_functions": 91,
+   "tracer_functions": 100,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_routing.py::TestProbeModelsTargetSet::test_explicit_models_argument_overrides_default",
+   "coverage_functions": 94,
+   "tracer_functions": 102,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_run_vllm_eval.py::TestPodLifecycle::test_multi_task_terminates_pod_once[1]",
+   "coverage_functions": 136,
+   "tracer_functions": 152,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 16,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_sandbox.py::TestBuildBwrapCommandExtras::test_missing_extra_is_skipped_with_warning",
+   "coverage_functions": 92,
+   "tracer_functions": 101,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_scheduler.py::TestIsTransientRejection::test_connection_error_is_transient",
+   "coverage_functions": 90,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_scheduler.py::TestMilestoneTimeGate::test_restart_survival_fresh_scheduler_gates_identically",
+   "coverage_functions": 185,
+   "tracer_functions": 199,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_scheduler_get_task_error_reply.py::test_task_row_logs_no_warning",
+   "coverage_functions": 198,
+   "tracer_functions": 213,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 18,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_scheduler_scoring.py::TestLegacyFormula::test_legacy_formula_is_intact[low-30-9]",
+   "coverage_functions": 184,
+   "tracer_functions": 198,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_scheduler_stranded_blocked_redispatch.py::TestBlockedRedispatchStoreUnreadable::test_read_failure_emits_recovery_left",
+   "coverage_functions": 235,
+   "tracer_functions": 252,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 20,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_scheduler_tool_error_reply.py::test_structured_done_gate_under_is_error_raises_done_gate_rejection",
+   "coverage_functions": 202,
+   "tracer_functions": 219,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 20,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_serial_confirm_pytest.py::test_a_wrapper_is_silent_on_the_ordinary_paths[non-pytest-confirm]",
+   "coverage_functions": 98,
+   "tracer_functions": 107,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_service_restart.py::test_unusable_lease_age_fires_rather_than_deferring_forever[future-dated]",
+   "coverage_functions": 100,
+   "tracer_functions": 109,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_session_hooks.py::test_main_notification_writes_osc_to_stdout",
+   "coverage_functions": 154,
+   "tracer_functions": 162,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_session_records.py::test_a_junk_identity_reads_none[names-another-pid-launcher_identity]",
+   "coverage_functions": 105,
+   "tracer_functions": 113,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_session_registry.py::TestStdlibOnlySelfContainment::test_the_extracted_modules_import_only_downward",
+   "coverage_functions": 91,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_session_registry.py::test_main_refresh_repairs_a_live_record_left_holding_an_exit_code",
+   "coverage_functions": 150,
+   "tracer_functions": 161,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_shadow_open_decision.py::TestGatePrecedence::test_two_failing_gates_report_the_earlier[paused-no_base_sha]",
+   "coverage_functions": 95,
+   "tracer_functions": 104,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_shadow_report.py::TestToDict::test_the_json_lines_and_the_table_rows_are_the_same_rows",
+   "coverage_functions": 214,
+   "tracer_functions": 234,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 20,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_shadow_types.py::TestShadowShape::test_requires_plan_is_total_over_the_vocabulary[architect-False]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_spawn_t3_lane.py::TestAwaitStarted::test_started_copies_the_hand_launched_owner_identity_with_its_pid",
+   "coverage_functions": 242,
+   "tracer_functions": 257,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_spawn_t3_lane.py::TestPairAndStatus::test_status_without_a_descriptor_cannot_select_a_file",
+   "coverage_functions": 117,
+   "tracer_functions": 127,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_starvation_cap.py::TestNextBaseline::test_filing_or_refreshing_records_the_report[refresh]",
+   "coverage_functions": 110,
+   "tracer_functions": 124,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_starvation_state.py::TestFailOpen::test_an_unopenable_file_keeps_the_state_in_memory",
+   "coverage_functions": 98,
+   "tracer_functions": 107,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_status_authority_gate.py::TestB6InfraHoldFirstClass::test_infra_hold_resolved_escalation_repends_for_dispatch",
+   "coverage_functions": 169,
+   "tracer_functions": 179,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 12,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_steward_kill_wording_contract.py::test_a_rendered_kill_is_a_timeout_kill_by_stderr_alone[absolute_cap-bound=7200.0-False-]",
+   "coverage_functions": 92,
+   "tracer_functions": 100,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_storm_window_bound.py::test_longest_run_resets_on_a_gap_at_or_over_the_window",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_stranded_verified_green.py::TestDetectVerifiedGreen::test_positive_match_branch_fallback_when_record_branch_none",
+   "coverage_functions": 134,
+   "tracer_functions": 146,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 12,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_substrate_gate.py::TestRunSubstrateGate::test_returns_true_on_skip",
+   "coverage_functions": 262,
+   "tracer_functions": 281,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 22,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_substrate_gate.py::TestRunSubstrateRecheck::test_stdout_stderr_captured_in_verdict",
+   "coverage_functions": 97,
+   "tracer_functions": 106,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_systemd_inspect.py::TestInspectSystemdUnit::test_malformed_numeric_field_coerces_to_zero_not_raise",
+   "coverage_functions": 91,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_t3_mcp_client.py::TestCheckedOrigin::test_accepts_https_anywhere_and_plain_http_on_loopback[http://[::1]:3773/-http://[::1]:3773]",
+   "coverage_functions": 91,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_task_creation_migration.py::TestRoutingRubricAtEveryFilingSite::test_site_renders_the_routing_rubric[architect-\"execution_class\": \"decision\"]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_task_ground_truth.py::TestResolverKeysOnVetoesDoneFlip::test_info_never_keys_true_at_any_level[0]",
+   "coverage_functions": 100,
+   "tracer_functions": 108,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_task_priority.py::TestOrderKey::test_a_long_wait_promotes_never_past_high[low-1.0-medium]",
+   "coverage_functions": 96,
+   "tracer_functions": 104,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_task_verify_dispatch.py::TestTaskVerifyPolicy::test_remote_modules_must_be_a_tuple[orchestrator]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_train_moved_main.py::test_perpetually_moving_main_exhausts_the_cas_budget_without_landing",
+   "coverage_functions": 647,
+   "tracer_functions": 703,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 60,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_usage_gate.py::TestBuildUsageGateHelper::test_build_usage_gate_run_probe_is_asyncmock",
+   "coverage_functions": 94,
+   "tracer_functions": 102,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_usage_gate.py::TestCostStoreResumedEvent::test_resumed_event_optimistic_probe",
+   "coverage_functions": 114,
+   "tracer_functions": 124,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify.py::TestRunVerificationGovernRouting::test_run_verification_merge_role_wraps_commands",
+   "coverage_functions": 307,
+   "tracer_functions": 337,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 33,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify.py::TestStripXdistGroupSuffix::test_group_suffix_is_stripped[class-qualified]",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify.py::TestSummaryPayloadNamesTheKilledRun::test_control_loudest_nonnegative_rc_is_unchanged",
+   "coverage_functions": 90,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify.py::TestVerifyResultCarriesFailingLegCategories::test_round_trips_losslessly_through_the_remote_codec",
+   "coverage_functions": 93,
+   "tracer_functions": 102,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cache_audit.py::TestAttribute::test_a_unit_that_ran_and_an_unqualified_node_are_unattributed",
+   "coverage_functions": 126,
+   "tracer_functions": 144,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 18,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cache_audit.py::TestAuditHook::test_a_cleared_or_inconclusive_node_is_never_attributed[outcome0]",
+   "coverage_functions": 123,
+   "tracer_functions": 138,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cache_audit_run.py::TestAuditRunCli::test_all_green_exits_zero_and_logs_under_the_default_dir",
+   "coverage_functions": 227,
+   "tracer_functions": 249,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 29,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cache_keys.py::TestRecordedInputs::test_an_import_time_path_repeating_a_pinned_path_or_a_read_is_refused[alpha/src/alpha/__init__.py]",
+   "coverage_functions": 93,
+   "tracer_functions": 104,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cache_keys.py::TestUnitKeyInvariants::test_a_unit_id_of_another_tier_is_rejected",
+   "coverage_functions": 94,
+   "tracer_functions": 102,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cache_plugin.py::TestClassifyListing::test_an_existing_directory_git_tracks_nothing_in_is_unkeyable",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cache_policy.py::TestAdmissible::test_a_leg_that_is_not_a_clean_green_is_refused_naming_why[changed2-named2]",
+   "coverage_functions": 93,
+   "tracer_functions": 101,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cache_registry.py::TestCandidates::test_each_asked_unit_yields_its_most_recent_greens_first",
+   "coverage_functions": 113,
+   "tracer_functions": 127,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cancel.py::TestStartStdinHeartbeat::test_beats_reach_a_real_pipe",
+   "coverage_functions": 91,
+   "tracer_functions": 99,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_classify.py::TestDeterministicLintFailureIsNotSemaphoreTimeout::test_deterministic_fault_is_not_semaphore_timeout[opaque-+ timeout --kill-after=60 45m bash -c 'if test -f gui/sidecar/package-lock.json; then cd gui/sidecar && npm ci; fi'\\nerror: unused import: `std::sync::Mutex`\\n  --> crates/reify-core/src/registry.rs:7:5\\n    |\\n  7 | use std::sync::Mutex;\\n    |     ^^^^^^^^^^^^^^^^\\n    |\\n    = note: `-D unused-imports` implied by `-D warnings`\\nerror: could not compile `reify-core` (lib) due to 1 previous error\\n]",
+   "coverage_functions": 101,
+   "tracer_functions": 112,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_classify.py::TestEnvironmentalGuardsApplyToEveryToolKind::test_enospc_is_disk_full[pyright]",
+   "coverage_functions": 95,
+   "tracer_functions": 104,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_classify.py::TestMergeVerifyCollateralEnvGuard::test_collateral_shape_is_env_transient[getcwd-shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory\\n-pytest]",
+   "coverage_functions": 95,
+   "tracer_functions": 105,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_classify.py::TestMergeVerifyCollateralEnvGuard::test_collateral_shape_is_infra_transient[getcwd-shell-init: error retrieving current directory: getcwd: cannot access parent directories: No such file or directory\\n-npx]",
+   "coverage_functions": 95,
+   "tracer_functions": 105,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_clock_stop.py::TestClockStopConfigValidator::test_disabled_with_empty_markers_does_not_raise",
+   "coverage_functions": 144,
+   "tracer_functions": 156,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cmd.py::TestRenderCanonicalFieldOrder::test_full_field_order",
+   "coverage_functions": 91,
+   "tracer_functions": 101,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cmd.py::TestSerialPytestShedsEveryXdistOption::test_a_raw_chain_carrying_any_xdist_option_is_refused_by_identity[--px-separate]",
+   "coverage_functions": 99,
+   "tracer_functions": 109,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_cmd.py::TestSubshellClauseIntegrity::test_pytest_invocations_own_parens_are_preserved[numprocesses-command-substitution]",
+   "coverage_functions": 131,
+   "tracer_functions": 144,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_command_resources.py::TestWrapRunsTheCommandUnchanged::test_a_signal_death_adds_nothing_to_the_output[sh -c 'kill -KILL $$'-9]",
+   "coverage_functions": 153,
+   "tracer_functions": 170,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_host_skew_bench.py::test_a_restarted_process_resolves_the_skew_l1s_its_predecessor_left_open",
+   "coverage_functions": 384,
+   "tracer_functions": 416,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 36,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_plan.py::TestDeriveVerifyPlanTaskRoleGuardFamily::test_a_new_scanner_joins_the_family_without_a_code_change[[pytest.mark.medium, pytest.mark.whole_tree_guard]]",
+   "coverage_functions": 142,
+   "tracer_functions": 165,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 23,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_plan.py::TestPlanRecordScopedTargets::test_module_path_scoped_targets_nonempty_exactly_for_file_scoped_runs[collectable-test-unscopable-module/task]",
+   "coverage_functions": 129,
+   "tracer_functions": 147,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 18,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_plan.py::TestPlanRecordScopedTargets::test_module_path_scoped_targets_nonempty_exactly_for_file_scoped_runs[test-data-real-chained-module/merge-full-breadth]",
+   "coverage_functions": 113,
+   "tracer_functions": 127,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_plan_integration.py::TestCategoryExhaustiveness::test_real_shipped_table_satisfies_its_own_guard",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_plan_task_screen.py::TestScreenNotes::test_a_module_whose_test_command_cannot_be_scoped_is_noted_and_gets_no_screen_run[opaque]",
+   "coverage_functions": 216,
+   "tracer_functions": 246,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 33,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_runner.py::TestEnvProbeLocalSeamMatchesVerifySeam::test_seam_returns_rc_and_stripped_streams",
+   "coverage_functions": 100,
+   "tracer_functions": 108,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_runner.py::TestRemoteRunnerConstruction::test_health_false_when_ssh_rc_nonzero",
+   "coverage_functions": 109,
+   "tracer_functions": 119,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_verify_scope_kappa.py::TestFallbackPlanAuthorityGoldens::test_fallback_root_conftest_maps_to_dot",
+   "coverage_functions": 252,
+   "tracer_functions": 282,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 33,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_wait_budget_audit.py::TestWaitBudgetAuditHelper::test_arithmetic_over_readable_operands_bills_its_value[sub-div]",
+   "coverage_functions": 105,
+   "tracer_functions": 116,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_warm_lane_pool.py::TestRefreshWarmBaseGuards::test_no_op_when_pool_is_none",
+   "coverage_functions": 129,
+   "tracer_functions": 141,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 13,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_work_product.py::TestReadBranchWork::test_a_timed_out_git_is_a_probe_error",
+   "coverage_functions": 120,
+   "tracer_functions": 132,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 12,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow.py::TestSubmitToMergeQueueStalePathMessage::test_pure_stale_path_message_does_not_blame_the_branch",
+   "coverage_functions": 187,
+   "tracer_functions": 204,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 17,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_branch_base_sha.py::test_setup_worktree_external_rev_parse_failure_logs_warning_and_falls_through",
+   "coverage_functions": 128,
+   "tracer_functions": 138,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 10,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_e2e.py::TestAllAccountsCappedEscalationLevel::test_l0_escalation_with_cap_wait_suggested_action",
+   "coverage_functions": 475,
+   "tracer_functions": 500,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 29,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_factory.py::test_build_workflow_forwards_every_param_by_keyword",
+   "coverage_functions": 90,
+   "tracer_functions": 98,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 8,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_metadata_files_reconcile.py::TestLandedScopeStamp::test_unreadable_backend_stamps_metadata_basis_as_none[corrupt-blob]",
+   "coverage_functions": 134,
+   "tracer_functions": 147,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 13,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_ready_to_merge.py::TestReadyToMergeHappyPath::test_files_no_human_escalation",
+   "coverage_functions": 191,
+   "tracer_functions": 205,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 15,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_ready_to_merge.py::TestReadyToMergeRejects::test_emits_structured_reject_event[cited-commit-is-not-the-tip]",
+   "coverage_functions": 129,
+   "tracer_functions": 140,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 11,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_status_on_resume.py::TestStatusPreservationOnResume::test_scope_violation_resume_with_granted_files_widens_scope",
+   "coverage_functions": 449,
+   "tracer_functions": 480,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 35,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_train_halt_owner.py::test_escalate_train_halt_releases_orphan_halt_on_submit_failure",
+   "coverage_functions": 172,
+   "tracer_functions": 184,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 14,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_workflow_verify_infra_resume.py::TestClassifiedInfraTransientOutcome::test_env_transient_outer_retry_stacks_with_internal_env_serial_retry",
+   "coverage_functions": 114,
+   "tracer_functions": 123,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 9,
+   "coverage_context_empty": false
+  },
+  {
+   "test": "tests/test_write_set.py::TestTaskMetaSymlinkResolution::test_task_root_resolves_through_symlinked_base",
+   "coverage_functions": 132,
+   "tracer_functions": 145,
+   "missing_from_tracer": [],
+   "test_is_first_or_last_on_its_worker_in_tracer_run": false,
+   "extra_in_tracer": 13,
+   "coverage_context_empty": false
+  }
+ ]
+}

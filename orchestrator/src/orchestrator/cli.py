@@ -300,13 +300,11 @@ def main(verbose: bool):
 @click.option('--force-dirty-start', is_flag=True,
               help='project_root with uncommitted changes always starts; this '
                    'silently skips filing the born-at-L2 cleanup escalation')
-@click.option('--retag-modules', is_flag=True,
-              help='Force re-tag all non-done/cancelled tasks with code modules')
 @click.option('--until-idle', is_flag=True,
               help='Exit when the task queue drains (default: run forever, '
                    'idling for newly-scheduled tasks)')
 def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str | None,
-        force_dirty_start: bool, retag_modules: bool, until_idle: bool):
+        force_dirty_start: bool, until_idle: bool):
     """Run the orchestrator against a PRD, or execute existing tasks if no PRD given."""
     from orchestrator.deployed_sha import (
         RUN_STARTUP_MODULE,
@@ -365,7 +363,6 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
         return await harness.run(
             prd, dry_run=dry_run, delay_secs=delay_secs,
             force_dirty_start=force_dirty_start,
-            retag_modules=retag_modules,
             until_idle=until_idle,
             apply_project_slice_weight=True,
         )
@@ -536,23 +533,23 @@ def verify_cache_status_cmd(config: OrchestratorConfig):
 
 @verify_cache_group.command('audit-run')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree audited.')
-@click.option('--log-dir', type=click.Path(path_type=Path), default=None,
-              help='Where each module\'s raw output is written '
-                   '(default: <project_root>/.df-verify-cache-audit).')
 @click.argument('nodes', nargs=-1)
-def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None, nodes: tuple[str, ...]):
+def verify_cache_audit_run_cmd(config: OrchestratorConfig, nodes: tuple[str, ...]):
     """Run every module's test, lint and type legs uncached, printing failures as <module>::<node id>.
 
     A red lint or type leg names no test and prints as <module>::__leg__.py::<leg>.
     The offline lane's verify-cache-audit command (plans/verify-result-cache-prd.md § Audit).
     Given NODES, as it prints them, it runs only those tests, each in its module's serial
     confirm form, and each named lint or type leg whole, as the lane's narrowed confirm does.
+    Each run's logs, and a detect's pass record, go to a new directory of the observation store
+    under the tree's main checkout's data/ (verify_cache/observation_store.py).
     """
-    from orchestrator.verify_cache.audit_run import DEFAULT_LOG_DIR, drop_runner_only_env, run_audit
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env, run_audit
+    from orchestrator.verify_cache.observation_store import store_of
 
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
-    sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR, nodes)))
+    sys.exit(asyncio.run(run_audit(tree, config, store_of(tree), nodes)))
 
 
 @verify_cache_group.command('record-run')

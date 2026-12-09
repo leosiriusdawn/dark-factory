@@ -412,7 +412,7 @@ def build_near_duplicate_block(
     """Build the structured soft-block dict returned by the add_memory tool.
 
     Mirrors the shape of the existing pre-service guards in ``server/tools.py``
-    (``count_snapshot_write_blocked`` et al.): a flat dict with ``error``/
+    (``mixed_temporal_framing_write_blocked`` et al.): a flat dict with ``error``/
     ``error_type``, echoed ``agent_id``/``content_excerpt``, plus fields
     identifying the matched memory and a remediation ``hint``.
 

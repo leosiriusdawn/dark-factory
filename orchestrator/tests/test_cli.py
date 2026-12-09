@@ -703,6 +703,27 @@ class TestRunUntilIdleFlag:
         )
 
 
+class TestRetagModulesFlagRetired:
+    """The LLM module tagger is deleted (task 4523), and its --retag-modules
+    switch with it: an operator still passing it gets click's usage error, not
+    a silently ignored flag."""
+
+    def test_the_retired_retag_flag_is_no_longer_an_option(self, monkeypatch):
+        fake_report = MagicMock()
+        fake_report.blocked = 0
+        fake_report.summary.return_value = 'ok'
+        fake_harness = _wire_run_with_fake_harness(monkeypatch, fake_report)
+
+        result = CliRunner().invoke(
+            main, ['run', '--config', '/dev/null', '--retag-modules']
+        )
+
+        assert result.exit_code == 2, result.output
+        assert 'No such option' in result.output
+        assert '--retag-modules' in result.output
+        fake_harness.run.assert_not_awaited()
+
+
 class TestRunAppliesProjectSliceWeight:
     """`orchestrator run`, every unit's ExecStart, is the one caller that opts
     into startup step 1c1i (docs/cgroup-slice-topology.md §Slice weight)."""

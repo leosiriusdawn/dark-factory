@@ -62,6 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, TypeVar
 
+from orchestrator.rebase_recovery import guarded_rebase
 from orchestrator.ref_ledger import (
     BRANCH_REF_NAMESPACE,
     GitReadError,
@@ -195,17 +196,17 @@ async def run_rebase_reporting_drops(
 
     Each drop is logged as a WARNING and, when a branch is checked out,
     recorded in :class:`RebaseDropLedger`.  A failed rebase is returned as
-    is, NOT aborted: the caller owns the abort.  Measuring the drops never
+    is, NOT aborted: the caller owns the abort.  The rebase runs behind
+    ``orchestrator/src/orchestrator/rebase_recovery.py::guarded_rebase``.
+    Measuring the drops never
     raises and never changes ``ok``; a measurement that fails before any drop
     is detected is logged and reports no drops.
     """
     baseline = await _measured(
         _read_baseline(run, worktree, onto, upstream), None, 'rebase drops', worktree,
     )
-    argv = ['git', 'rebase', onto] if upstream is None else [
-        'git', 'rebase', '--onto', onto, upstream,
-    ]
-    rc, _, err = await run(argv, cwd=worktree)
+    args = (onto,) if upstream is None else ('--onto', onto, upstream)
+    rc, _, err = await guarded_rebase(run, worktree, *args)
     if rc != 0:
         return RebaseRun(ok=False, stderr=err, dropped=())
     dropped: tuple[DroppedCommit, ...] = ()

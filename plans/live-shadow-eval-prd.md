@@ -226,6 +226,10 @@ The implementer cell opens when PLAN hands off to EXECUTE. That is the point whe
 plan.json exists, on the architect path, the initial-plan path, the simple-task fall-through and
 resume alike. A second PLAN → EXECUTE for the same task, as a resume makes, opens no second cell:
 the `already_open` gate refuses it.
+The coordinator reads production's plan.json inside the workflow's own `notify_transition` call
+at that PLAN → EXECUTE edge, before the workflow yields, and hands that snapshot to the cell. So
+nothing production writes to plan.json afterwards (a re-stamp, an amended step) reaches the
+candidate (task 13285).
 
 **Harness variant axis (decision 14).** A candidate name may carry a harness variant,
 `<config>@<variant>` with `variant ∈ {whole-plan, one-step}` (`whole-plan` is today's
@@ -769,7 +773,7 @@ entry in `config.py::RELOADABLE_FIELDS`),
 
 | # | Scenario | Preconditions | Postconditions |
 |---|---|---|---|
-| 1 | Implementer cell opens on PLAN exit | `enabled`, candidate sampled in, plan.json present, isolation landed | one `shadow_cells` row `opened`, its `worktree_path` set to a **detached** eval worktree at `branch_base_sha`; fixture `plan` byte-equal to plan.json |
+| 1 | Implementer cell opens on PLAN exit | `enabled`, candidate sampled in, plan.json present, isolation landed | one `shadow_cells` row `opened`, its `worktree_path` set to a **detached** eval worktree at `branch_base_sha`; fixture `plan` equal to plan.json as it stood at the PLAN → EXECUTE edge, with its items reopened |
 | 2 | Sampled-out task opens nothing | hash outside `sample_rate` | no row; one `shadow_cell_skipped(reason=sampled_out)` event |
 | 3 | Isolation not landed | 4757 or 3096 absent (probe: invocation kwargs lack `strict_mcp_config=True`) | no cell; `skipped(reason=isolation_unavailable)`; coordinator `storm_state.paused=False` |
 | 4 | Production lands | cell `awaiting_reference`; `merge_finalized(state=done, merge_sha=X)` | cell `settled`, `reference_kind=landed`, `reference_sha=X`; result JSON path set; one `shadow_cell_settled` |

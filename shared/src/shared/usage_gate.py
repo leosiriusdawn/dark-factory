@@ -1490,12 +1490,7 @@ class UsageGate:
         so ``_open`` and ``paused_reason`` are left alone, and the same deadline
         raises a :class:`PoolFrozen` naming the reserve and its release time.
         """
-        # Session budget check
-        if (
-            self._config.session_budget_usd is not None
-            and self._cumulative_cost >= self._config.session_budget_usd
-        ):
-            raise SessionBudgetExhausted(self._cumulative_cost)
+        self.check_session_budget()
 
         if not self._accounts:
             raise RuntimeError(f'No OAuth accounts available {_EMPTY_POOL_FIX_HINT}')
@@ -3079,6 +3074,12 @@ class UsageGate:
     def on_agent_complete(self, cost: float) -> None:
         """Accumulate cost for session budget tracking."""
         self._cumulative_cost += cost
+
+    def check_session_budget(self) -> None:
+        """Raise SessionBudgetExhausted once this run's tally reaches usage_cap.session_budget_usd."""
+        budget = self._config.session_budget_usd
+        if budget is not None and self._cumulative_cost >= budget:
+            raise SessionBudgetExhausted(self._cumulative_cost)
 
     async def _account_resume_probe_loop(self, acct: AccountState) -> None:
         """Repeatedly probe an account until it uncaps.

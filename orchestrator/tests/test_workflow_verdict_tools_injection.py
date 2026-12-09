@@ -46,7 +46,7 @@ class TestInjectVerdictToolsMcp:
 
         role = AgentRole(name='reviewer_comprehensive', system_prompt='x', allowed_tools=[])
         wt = Path('/wt')
-        out = _inject_verdict_tools_mcp(None, wt, role, task_root=_TASK_ROOT)
+        out = _inject_verdict_tools_mcp(None, wt, role, task_root=_TASK_ROOT, markup_outbox=False)
 
         assert 'mcpServers' in out
         expected = verdict_tools_mcp_server(
@@ -64,7 +64,7 @@ class TestInjectVerdictToolsMcp:
 
         role = AgentRole(name='reviewer_comprehensive', system_prompt='x', allowed_tools=[])
         wt = Path('/wt')
-        out = _inject_verdict_tools_mcp(None, wt, role, task_root=_TASK_ROOT)
+        out = _inject_verdict_tools_mcp(None, wt, role, task_root=_TASK_ROOT, markup_outbox=False)
 
         args = out['mcpServers']['verdict-tools']['args']
         idx = args.index('--verdict-role')
@@ -77,7 +77,7 @@ class TestInjectVerdictToolsMcp:
 
         role = AgentRole(name='reviewer_comprehensive', system_prompt='x', allowed_tools=[])
         wt = Path('/base/wt')
-        out = _inject_verdict_tools_mcp(None, wt, role, task_root=_TASK_ROOT)
+        out = _inject_verdict_tools_mcp(None, wt, role, task_root=_TASK_ROOT, markup_outbox=False)
 
         args = out['mcpServers']['verdict-tools']['args']
         idx = args.index('--meta-root')
@@ -98,7 +98,9 @@ class TestInjectVerdictToolsMcp:
                 'fused-memory': {'type': 'http', 'url': 'http://x/mcp'},
             },
         }
-        out = _inject_verdict_tools_mcp(existing, Path('/wt'), role, task_root=_TASK_ROOT)
+        out = _inject_verdict_tools_mcp(
+            existing, Path('/wt'), role, task_root=_TASK_ROOT, markup_outbox=False,
+        )
 
         assert 'fused-memory' in out['mcpServers'], (
             f"Expected 'fused-memory' preserved, got {list(out['mcpServers'])}"

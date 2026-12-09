@@ -90,7 +90,6 @@ def merge_lane_harness_factory(
         for step, attr in STUBBED_STEPS:
             if step not in kept_real:
                 setattr(h, attr, MagicMock() if attr in SYNC_STEPS else AsyncMock())
-        h._tag_task_modules = AsyncMock()
         h._tag_prd_metadata = AsyncMock()
 
         h.scheduler = MagicMock()

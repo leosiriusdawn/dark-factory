@@ -444,10 +444,6 @@
         "project_root with uncommitted changes always starts; this silently skips filing the born-at-L2 cleanup escalation"
       ],
       [
-        "--retag-modules",
-        "Force re-tag all non-done/cancelled tasks with code modules"
-      ],
-      [
         "--until-idle",
         "Exit when the task queue drains (default: run forever, idling for newly-scheduled tasks)"
       ],
@@ -485,10 +481,6 @@
       [
         "--config PATH",
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree audited."
-      ],
-      [
-        "--log-dir PATH",
-        "Where each module's raw output is written (default: <project_root>/.df-verify-cache-audit)."
       ],
       [
         "--help",

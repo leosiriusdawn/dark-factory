@@ -42,7 +42,6 @@ from shared import delivered_check_polarity
 from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
 from shared.cli_invoke import (
-    AllAccountsCappedException,
     invoke_with_cap_retry,
     transcript_exists,
 )
@@ -217,11 +216,6 @@ from orchestrator.merge_lane.worker import (
     reconcile_landed_task,
 )
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
-from orchestrator.module_tagger_prompt import (
-    TAGGER_SCHEMA,
-    TAGGER_SYSTEM_PROMPT,
-    build_tagger_prompt,
-)
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
 from orchestrator.overrides import OverrideStore
@@ -280,8 +274,6 @@ from orchestrator.reserve_work_class import (
 )
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
-from orchestrator.routing import RoleDefaults
-from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.run_slots import DispatchScope, RunSlots
 from orchestrator.run_store import RunExitReason, RunStore
 from orchestrator.scheduled_deploy_settle import ScheduledDeploySettler
@@ -437,22 +429,6 @@ _UNDRAINED_SHUTDOWN_WORKFLOWS: set[asyncio.Task] = set()
 # constant so the value stays inside the declared module scope without
 # touching config.py / defaults.yaml.
 _REBLOCK_GUARD_THRESHOLD: int = 3
-
-# Kill switch for the LLM module tagger.  Retirement was ratified 2026-08-20
-# (plans/module-tagger-retirement-prd.md); task 4523 deletes
-# ``_tag_task_modules`` end-to-end once task 3122 lands.  Until then this stops
-# every production call site while leaving the method, its prompt module and
-# its tests intact, so 4523's deletion diff is unchanged.  A module constant
-# rather than a config field for the same reason as _REBLOCK_GUARD_THRESHOLD
-# above, and because PRD decision 7 deletes the ``module_tagger`` config
-# surface -- new config here would only be more for 4523 to remove.
-#
-# Untagged tasks fall back to the synthetic ``task-<id>`` lock until the plan
-# boundary's ``_reconcile_scope_locks`` derives real scope from author-declared
-# files.  The PRD's measured basis for accepting that: the tagger's lock was
-# the sole blocker 0 times ever, against 416/240 blocked pairs from
-# author-declared files.
-_MODULE_TAGGER_ENABLED: bool = False
 
 
 def _utc_now() -> datetime:
@@ -720,7 +696,7 @@ _IDLE_POLL_LOG_SECS: float = 180.0
 # Scoped to what escalation triage actually needs: file reads, foreground
 # escalation.watcher subprocess, safe git reads, and the MCP tools for
 # autonomous dispatch (update_task, add_dependency, resolve_issue), plus the
-# submit_task/resolve_ticket filing pair.
+# submit_task/resolve_ticket filing pair and the ticket_failure probe reads.
 # Defence-in-depth mirrors the unblock-auto precedent (dry_run_unblock.py).
 #
 # NOTE — this allowlist is ADVISORY, not the durable enforcement boundary.
@@ -788,6 +764,11 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__search',
     # Read-only existence lookup for dependency_discovered and workflow_slot_wedged (task 10426)
     'mcp__fused-memory__search_tasks',
+    # Read-only ticket_failure probe (task 5255): the failed ticket's
+    # candidate_json payload, and an exact metadata lookup that also sees
+    # deferred and cancelled tasks, which search_tasks does not.
+    'mcp__fused-memory__get_ticket',
+    'mcp__fused-memory__find_tasks_by_metadata',
     'mcp__fused-memory__update_task',
     'mcp__fused-memory__add_dependency',
     # Convert-to-tracked-work filing (task 3726): submit_task files the
@@ -1652,33 +1633,6 @@ def build_train_callback_factory(
 # scheduler task).  Must match the value accepted by the status pre-check in
 # SpeculativeMergeWorker._do_train_merge exactly; see merge_queue.py.
 _TRAIN_MEMBER_READY_STATUS: str = 'merge-deferred'
-
-
-def _extract_tagger_entries(payload: Any) -> list:
-    """Peel known StructuredOutput wrapper keys and return the entries list.
-
-    The module tagger's output_schema is object-rooted with a top-level
-    ``predictions`` key (renamed from ``tasks`` — task 2561 defect 3). When
-    the schema's sole key collides with the StructuredOutput tool's own
-    parameter name and the prompt's dominant domain noun, the model
-    sometimes double-wraps its answer. This accepts, in order: the current
-    flat ``{"predictions": [...]}`` shape, the legacy single-wrap
-    ``{"tasks": [...]}``, and the legacy double-wrap
-    ``{"tasks": {"tasks": [...]}}``. Bounded to a few iterations so
-    pathological nesting fails safe to ``[]`` — no tagging, no crash —
-    rather than looping, matching the existing bad-output early-return
-    semantics. Pure function, no side effects.
-    """
-    for _ in range(3):
-        if not isinstance(payload, dict):
-            break
-        if 'predictions' in payload:
-            payload = payload['predictions']
-        elif 'tasks' in payload:
-            payload = payload['tasks']
-        else:
-            break
-    return payload if isinstance(payload, list) else []
 
 
 def _already_landed_gate_shape(*, has_open_escalation: bool | None) -> str:
@@ -3157,7 +3111,6 @@ class Harness:
         dry_run: bool = False,
         delay_secs: int = 0,
         force_dirty_start: bool = False,
-        retag_modules: bool = False,
         until_idle: bool = False,
         apply_project_slice_weight: bool = False,
     ) -> HarnessReport:
@@ -3419,12 +3372,6 @@ class Harness:
                     'No pending tasks at startup — entering run-until-stopped '
                     'idle; will pick up tasks as they are filed.'
                 )
-
-            # 2b. Tag tasks with code modules for concurrency locking
-            # (disabled -- see _MODULE_TAGGER_ENABLED)
-            if _MODULE_TAGGER_ENABLED:
-                logger.info('Tagging tasks with code modules...')
-                await self._tag_task_modules(force=retag_modules)
 
             outcomes += await self._run_startup_steps(task_tree_steps, journal)
             not_ok = [o for o in outcomes if o.status is not StepStatus.OK]
@@ -3773,246 +3720,6 @@ class Harness:
 
         if tagged:
             logger.info(f'Tagged {tagged} tasks with PRD: {resolved_prd}')
-
-    async def _tag_task_modules(self, force: bool = False) -> None:
-        """Invoke a Claude agent to tag each task with the files it touches.
-
-        Uses structured output to get a JSON mapping of task_id → [files],
-        then persists via scheduler.update_task() as ``metadata.files``.
-
-        When *force* is ``True``, retag all non-done/cancelled tasks even if
-        they already have file metadata.
-        """
-        tasks = await self.scheduler.get_tasks(statuses=ACTIVE_TASK_STATUSES)
-
-        skip_statuses = {'done', 'cancelled'}
-        untagged = []
-        for t in tasks:
-            if t.get('status') in skip_statuses:
-                continue
-            metadata = t.get('metadata') or {}
-            if metadata.get('task_kind') == 'deterministic':
-                # Deterministic tasks carry no worktree and no code (CLAUDE.md
-                # "Deterministic task kind"), so a file-lock prediction is
-                # meaningless for them — exclude them in every mode, including
-                # a force-retag.
-                continue
-            if not force and (metadata.get('files') or metadata.get('files_tagged_at')):
-                continue
-            untagged.append(t)
-
-        if not untagged:
-            logger.info('No tasks to tag — skipping')
-            return
-
-        if force:
-            logger.info(f'Force-retagging {len(untagged)} tasks with file metadata')
-
-        # Get top-level directory listing for context
-        try:
-            entries = sorted(p.name for p in self.config.project_root.iterdir() if p.is_dir() and not p.name.startswith('.'))
-        except OSError:
-            entries = []
-
-        task_summaries = []
-        for t in untagged:
-            task_summaries.append({
-                'id': str(t.get('id', '')),
-                'title': t.get('title', ''),
-                # Fall back to details when description is empty so the
-                # tagger still has context to predict from.
-                'description': t.get('description') or t.get('details') or '',
-            })
-
-        # Prompt/schema/system-prompt live in the shared module_tagger_prompt
-        # module (task 2540) so the offline replay trial reuses byte-identical
-        # production inputs. Behavior-preserving extraction.
-        prompt = build_tagger_prompt(entries, task_summaries)
-
-        # Route resolution (task η): resolve model/max_turns/budget through the
-        # single layered resolver + emit a routing_decision event. This is a
-        # BATCH tag over many untagged tasks (task_id intentionally omitted), so
-        # no task_id/scheduler/in_memory_task is passed → event only, no
-        # metadata.routing mirror. effort is deliberately NOT wired into the
-        # invoke below: the site never passed it, and invoke_agent(effort=None)
-        # emits no model_reasoning_effort flag, so wiring config.effort.
-        # module_tagger would be a real behaviour change (plan design decision
-        # 4). decision.effort is still carried in the routing_decision event.
-        system_prompt = TAGGER_SYSTEM_PROMPT
-        decision = await resolve_and_record_route(
-            role_name='module_tagger',
-            system_prompt=system_prompt,
-            role_defaults=RoleDefaults(
-                self.config.models.module_tagger,
-                self.config.effort.module_tagger,
-                self.config.budgets.module_tagger,
-                self.config.max_turns.module_tagger,
-            ),
-            config=self.config,
-            event_store=self.event_store,
-            cost_store=self.cost_store,
-        )
-        try:
-            result = await invoke_with_cap_retry(
-                usage_gate=self.usage_gate,
-                label='Module tagging',
-                cost_store=self.cost_store,
-                run_id=self._run_id or '',
-                # task_id intentionally omitted: this invocation isn't
-                # scoped to one task, and invoke_with_cap_retry's own
-                # `task_id or None` normalization turns the default '' into
-                # a NULL invocations.task_id row, matching the module_tagger
-                # fixture in test_digest.py's rollup tests.
-                project_id=self.config.fused_memory.project_id,
-                role='module_tagger',
-                work_class=WorkClass(
-                    kind=WorkKind.BACKGROUND, project_id=self.config.fused_memory.project_id,
-                    role='module_tagger',
-                ),
-                invoke_fn=invoke_agent,
-                prompt=prompt,
-                system_prompt=system_prompt,
-                cwd=self.config.project_root,
-                model=decision.model,
-                max_turns=decision.max_turns,
-                max_budget_usd=decision.budget_usd,
-                output_schema=TAGGER_SCHEMA,
-            )
-        except AllAccountsCappedException as e:
-            logger.warning(
-                f'Module tagging skipped: all accounts capped '
-                f'({e.retries} retries in {e.elapsed_secs:.1f}s)'
-            )
-            return
-
-        if not result.success:
-            logger.warning(f'Module tagger agent failed: {result.output[:200]}')
-            return
-
-        # Parse the structured output. _extract_tagger_entries peels known
-        # StructuredOutput wrapper keys ('predictions', legacy 'tasks') up to
-        # a bounded depth, so it accepts the current flat {"predictions": [...]}
-        # shape, the legacy single-wrap {"tasks": [...]}, and the legacy
-        # double-wrap {"tasks": {"tasks": [...]}} produced when the tool
-        # param name collided with the schema's old 'tasks' key (defect 3).
-        payload = result.structured_output
-        if not payload:
-            try:
-                payload = json.loads(result.output)
-            except (json.JSONDecodeError, TypeError):
-                logger.warning('Module tagger produced no parseable output')
-                return
-
-        # Index predictions by task id. A missing/empty files list normalizes
-        # to [] so a task the agent predicted no files for is still
-        # indexable (defect 1) rather than absent from the mapping.
-        pred_by_id = {
-            str(e.get('id', '')): (e.get('files') or [])
-            for e in _extract_tagger_entries(payload)
-            if isinstance(e, dict) and e.get('id') is not None
-        }
-
-        # Stamp files_tagged_at for EVERY task in the untagged batch — not
-        # just the ones present in the agent's response — so a task the
-        # agent can't (or won't) predict files for still gets marked as
-        # processed and never re-enters the tagging batch on the next cycle
-        # (defect 1: an LLM-spend leak — 73 tagger sessions mined in one
-        # month). The 'files' key is written ONLY when the prediction
-        # sanitizes to a NON-EMPTY file-level list; otherwise the sentinel is
-        # written alone, and scheduler.update_task's default merge mode
-        # preserves any pre-existing real files rather than clobbering them.
-        # This covers three no-clobber cases: the agent omits the task
-        # (files == []), predicts an explicit empty list, OR predicts only
-        # directory-shaped paths (sanitize strips them to []) — the last of
-        # which is why the gate keys off the SANITIZED result, not the raw
-        # (possibly all-directory but truthy) prediction.
-        #
-        # THE EMPTY PREDICTION IS A SIGNAL, NOT AN ABSENCE (task 3122).
-        # Suppressing the 'files' key is a no-clobber measure, but it also
-        # used to discard the verdict entirely: the metadata recorded THAT
-        # the tagger ran (files_tagged_at) and never WHAT it concluded. The
-        # tagger is prompted with the project's own top-level directory
-        # listing and explicitly instructed to "include it with an empty
-        # files list rather than omitting it"
-        # (module_tagger_prompt.py::build_tagger_prompt), so an empty result
-        # is an AFFIRMATIVE verdict from a model that could see the whole
-        # layout. files_tagged_empty preserves it. It is NOT a gate on
-        # its own — it also fires for genuinely-new-file and vague tasks —
-        # but in conjunction with the submit-time soft scope signals it is
-        # strong evidence for the FILELESS misfile class.
-        #
-        # NOTHING READS IT, and task 3121 is NOT its consumer (an earlier
-        # draft of this comment said otherwise). 3121 landed (a66e6ae174)
-        # with exactly two blocking legs -- metadata.cross_repo truthy, and
-        # every declared file absolute and outside project_root -- and a
-        # docstring stating there is deliberately NO leg for
-        # possible_scope_mismatch. A fileless task carries neither, so
-        # cross_repo_gate.py::carries_cross_repo_signal never admits it to
-        # that gate at all. The submit-time soft signals' consumers today are
-        # fused-memory's soft_scope_lint.flagged census line and, under
-        # FUSED_SOFT_SCOPE_ENFORCE, the operator scope_violation escalation;
-        # re-opening 3121 to add a leg is follow-up work.
-        #
-        # INERT ON ARRIVAL, DELIBERATELY. _MODULE_TAGGER_ENABLED is False
-        # (task 4523, commit bdcd9f5eff, already in this branch's base) and
-        # it guards every production call site of _tag_task_modules, so the
-        # files_tagged_empty write below cannot execute in production and
-        # costs nothing -- there is no per-batch spend to weigh, sunk or
-        # otherwise. It lands anyway because
-        # plans/module-tagger-retirement-prd.md decision 4 (Leo, 2026-08-20)
-        # ratified exactly this ordering: 3122 lands the persistence, then
-        # task 4523 (pending, blocked on 3122) "deletes the
-        # files_tagged_empty write path along with the tagger". Deleting it
-        # here instead would break that ratified sequence, not shortcut it.
-        # The code is correct; it is simply waiting for a call site that has
-        # been switched off ahead of its own retirement.
-        tagged_at = datetime.now(UTC).isoformat()
-
-        tagged_count = 0
-        for t in untagged:
-            task_id = str(t.get('id', ''))
-            if not task_id:
-                continue
-            files = pred_by_id.get(task_id, [])
-            metadata_payload: dict[str, Any] = {'files_tagged_at': tagged_at}
-            # Persist file-level paths only: strip directory-shaped entries
-            # before writing so the lock-charter guard on update_task /
-            # task_interceptor.update_task accepts the write. Without this,
-            # any LLM-tagged directory entry makes update_task reject the
-            # ENTIRE payload (LockCharterViolation), silently dropping the
-            # valid file-level entries too. Consistent with the strip in
-            # _persist_files_metadata / _reconcile_metadata_files_for_done.
-            # An all-directory prediction sanitizes to [] and is treated
-            # exactly like an empty/omitted one (sentinel alone, no clobber).
-            sanitized = sanitize_files_for_persist(files) if files else []
-            # Written UNCONDITIONALLY as a bool, unlike its 'files' sibling
-            # above: scheduler.update_task's default merge is shallow
-            # last-write-wins, so a set-only-when-empty write would leave a
-            # stale True from an earlier cycle sitting beside the real files
-            # a force re-tag just predicted — a self-contradicting record
-            # in which an "empty verdict" flag sits beside a non-empty file
-            # list, for whatever eventually reads the pair.
-            metadata_payload['files_tagged_empty'] = not sanitized
-            if sanitized:
-                metadata_payload['files'] = sanitized
-            await self.scheduler.update_task(task_id, json.dumps(metadata_payload))
-            if sanitized:
-                # Populate in-memory cache via the single cache-writing seam.
-                # module_charter.derive_modules (called inside seed_modules)
-                # applies the α strip so a directory-only charter cannot
-                # poison the cache and bypass _get_modules' α strip on the
-                # next tick. Seed with the RAW predicted files (the α strip
-                # lives inside derive_modules); seeding is skipped whenever
-                # the sanitized result is empty, so tagged_count reflects only
-                # tasks that actually received file-level locks.
-                self.scheduler.seed_modules(task_id, files)
-                tagged_count += 1
-
-        logger.info(f'Tagged {tagged_count}/{len(untagged)} tasks with file metadata')
-        logger.info(f'Module cache has {len(self.scheduler._module_cache)} entries')
-        if self.scheduler._module_cache:
-            sample = dict(list(self.scheduler._module_cache.items())[:3])
-            logger.info(f'Module cache sample: {sample}')
 
     def _resolve_recovery_artifact(self, entry: Path, name: str) -> Path:
         """Resolve a LANE-keyed artifact (``agent_session.json``) new-then-old.
@@ -12941,13 +12648,6 @@ class Harness:
             label, review_report.findings_count, len(review_report.tasks_created),
             review_report.cost_usd,
         )
-        # Agents may already have set modules on the tasks they created; the
-        # batch tagger is the fallback for any that lack them.
-        if _MODULE_TAGGER_ENABLED and review_report.tasks_created:
-            try:
-                await self._tag_task_modules()
-            except Exception as tag_err:
-                logger.warning(f'Post-review module tagging failed: {tag_err}')
 
     def _stamp_startup_completed(self) -> datetime:
         """Record on this run's runs row that startup finished; return the instant."""
@@ -18935,9 +18635,8 @@ class Harness:
         alongside it. That is the incident class of commit 54ec90fefc.
         A grant that sanitizes down to what ``metadata.files`` already holds
         (e.g. an all-directory one) skips the ``update_task`` round-trip
-        entirely rather than re-writing an unchanged list: same rule as
-        ``_tag_task_modules``' "an all-directory prediction … is treated
-        exactly like an empty/omitted one (sentinel alone, no clobber)". The
+        entirely rather than re-writing an unchanged list: an all-directory
+        grant is treated as nothing new to persist, never as a clobber. The
         flip and the plan write are unaffected.
 
         Deliberately does NOT call ``handle_blast_radius_expansion``. With no
@@ -19086,10 +18785,9 @@ class Harness:
                 )
             if honest == sanitize_files_for_persist(current):
                 # An all-directory grant widens plan.json but has nothing NEW
-                # to persist to metadata — the same rule _tag_task_modules
-                # applies ("an all-directory prediction sanitizes to [] and is
-                # treated exactly like an empty/omitted one (sentinel alone, no
-                # clobber)"). The flip and the plan write still happen.
+                # to persist to metadata, so it skips the update_task
+                # round-trip rather than clobbering an unchanged list. The
+                # flip and the plan write still happen.
                 logger.info(
                     'granted-files fold: widened task %s plan.files %s → %s; '
                     'metadata.files unchanged (%s — the grant carries no '
