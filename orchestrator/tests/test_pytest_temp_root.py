@@ -453,6 +453,30 @@ async def test_a_leg_ending_does_not_wait_for_a_stale_roots_removal_and_the_remo
     assert list(private_roots_dir().iterdir()) == []
 
 
+@pytest.mark.real_stale_root_reap
+async def test_a_leg_whose_reap_cannot_start_a_thread_still_ends_and_names_the_roots_dir_in_a_warning(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale = _stale_empty_root()
+    real_start = threading.Thread.start
+
+    def start(thread: threading.Thread) -> None:
+        if thread.name == STALE_ROOT_REAP_THREAD_NAME:
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, 'start', start)
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root():
+            pass
+
+    assert stale.is_dir()
+    assert any(
+        record.levelno == logging.WARNING and str(private_roots_dir()) in record.getMessage()
+        for record in caplog.records
+    )
+
+
 async def test_a_roots_dir_opened_to_other_users_is_not_reaped_and_is_named_in_a_warning(
     temp_dir: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:

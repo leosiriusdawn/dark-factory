@@ -625,7 +625,9 @@ task 13392.
   so exactly one reap removes it. A leftover `.reaping-*` entry is a reap
   whose process died or exited mid-reap; it is reaped a day later like any
   other root. A cancelled leg, or one that leaves by an exception, starts no
-  reap.
+  reap. A leg that cannot start the thread, because the host or its cgroup is
+  out of threads, logs a WARNING naming the roots dir and leaves its stale
+  roots to a later leg's reap.
 - **Suspend caveat.** Age is wall-clock mtime age. A leg still running
   across a host suspend longer than `STALE_ROOT_AGE_SECS` looks stale on
   resume, because leg timeouts run on monotonic time, which stops during

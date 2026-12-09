@@ -221,10 +221,17 @@ def _reap_logging_any_failure(roots_dir: Path) -> None:
 
 
 def start_stale_root_reap(roots_dir: Path) -> None:
-    """Run :func:`reap_stale_roots` on *roots_dir* in a daemon thread nobody waits for."""
-    threading.Thread(
+    """Run :func:`reap_stale_roots` on *roots_dir* in a daemon thread nobody waits for; never raises."""
+    reap = threading.Thread(
         target=_reap_logging_any_failure, args=(roots_dir,), name=STALE_ROOT_REAP_THREAD_NAME, daemon=True,
-    ).start()
+    )
+    try:
+        reap.start()
+    except RuntimeError as exc:
+        logger.warning(
+            'could not start a thread to reap stale private pytest temp roots in %s; '
+            'they stay for a later leg to reap: %s', roots_dir, exc,
+        )
 
 
 async def _remove_through_cancels(loop: asyncio.AbstractEventLoop, path: Path) -> None:
