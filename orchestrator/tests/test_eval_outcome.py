@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from orchestrator.evals.outcome import EvalOutcome, is_excluded_outcome
+from orchestrator.evals.outcome import EvalOutcome, is_excluded_outcome, is_recorded_outcome
 from orchestrator.evals.results import EvalResult, ResultStore, load_result
 from orchestrator.workflow_types import WorkflowOutcome
 
@@ -34,6 +34,16 @@ def test_a_limit_outcome_is_excluded(outcome: str) -> None:
 @pytest.mark.parametrize('outcome', ['done', 'blocked', 'timeout', 'cancelled', 'crashed'])
 def test_any_other_outcome_is_not_excluded(outcome: str) -> None:
     assert not is_excluded_outcome(outcome)
+
+
+@pytest.mark.parametrize('value', [o.value for o in EvalOutcome])
+def test_a_vocabulary_value_is_a_recorded_outcome(value: str) -> None:
+    assert is_recorded_outcome(value)
+
+
+@pytest.mark.parametrize('value', ['crashed', 'unknown', 'success', ''])
+def test_a_launcher_status_is_not_a_recorded_outcome(value: str) -> None:
+    assert not is_recorded_outcome(value)
 
 
 def test_an_excluded_outcome_persists_as_its_plain_value(tmp_path) -> None:
