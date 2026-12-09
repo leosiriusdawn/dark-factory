@@ -5212,7 +5212,8 @@ def create_mcp_server(
         **Mem0/Qdrant-only scope:** looks up only memories stored in the
         Mem0/Qdrant backend (categories: observations_and_summaries,
         preferences_and_norms, procedural_knowledge). It does NOT query Graphiti —
-        for graph nodes use ``get_entity`` / ``get_entity_by_uuid``.
+        for graph nodes use ``get_entity`` / ``get_entity_by_uuid``; for a graph
+        edge use ``get_edge_by_uuid``.
 
         **No-silent-fail contract (load-bearing):** a GENUINE not-found returns
         ``{'found': False, ...}`` — a normal result, like

@@ -15,7 +15,9 @@ from _edge_detail_builder import EDGE_UUID, edge_detail
 from _injected_backends import injected_backends
 from graphiti_core.errors import EdgeNotFoundError
 
+from fused_memory.backends.edge_detail import EdgeUuidNotUniqueError
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.write_journal import WriteJournal
 
 
 @pytest.fixture
@@ -29,8 +31,10 @@ def _backend_read(svc) -> AsyncMock:
     return injected_backends(svc).graphiti.get_edge_detail
 
 
-async def _call(svc, edge_uuid: str, project_id: str = 'dark_factory') -> dict:
-    return await create_mcp_server(svc)._tool_manager.call_tool(
+async def _call(
+    svc, edge_uuid: str, project_id: str = 'dark_factory', *, write_journal: WriteJournal | None = None,
+) -> dict:
+    return await create_mcp_server(svc, write_journal=write_journal)._tool_manager.call_tool(
         'get_edge_by_uuid', {'edge_uuid': edge_uuid, 'project_id': project_id},
     )
 
@@ -70,6 +74,30 @@ class TestGetEdgeByUuid:
         result = await _call(service, EDGE_UUID)
 
         assert result == {'error': f'edge {EDGE_UUID} not found', 'error_type': 'EdgeNotFoundError'}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('failure', [
+        pytest.param(
+            EdgeUuidNotUniqueError(f'RELATES_TO edge uuid {EDGE_UUID!r} matched 2 rows'), id='duplicate-uuid',
+        ),
+        pytest.param(TimeoutError('FalkorDB query timed out'), id='backend-timeout'),
+    ])
+    async def test_a_backend_failure_replies_with_an_error_dict_and_journals_a_failed_read(
+        self, service, tmp_path, failure,
+    ):
+        _backend_read(service).side_effect = failure
+        journal = WriteJournal(tmp_path / 'wj')
+        await journal.initialize()
+        try:
+            result = await _call(service, EDGE_UUID, write_journal=journal)
+            rows = await journal.get_stored_ops_since('', kind='read')
+        finally:
+            await journal.close()
+
+        assert result == {'error': str(failure), 'error_type': type(failure).__name__}
+        (row,) = [row for row in rows if row['operation'] == 'get_edge_by_uuid']
+        assert row['success'] == 0
+        assert row['error'] == str(failure)
 
     @pytest.mark.asyncio
     async def test_a_prefix_is_refused_before_any_read(self, service):
