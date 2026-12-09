@@ -1608,7 +1608,7 @@ class TestOutOfBandParity:
         rec = _RecordingEventStore()
         task = {
             'id': '42', 'title': 't', 'description': 'd',
-            'metadata': {'model_overrides': {'steward': 'haiku', 'triage': 'haiku'}},
+            'metadata': {'model_overrides': {'steward': 'haiku'}},
         }
         # make_steward's config stamps models.steward = 'opus' (conftest.py)
         # -- distinct from 'haiku', so the layers genuinely disagree, same

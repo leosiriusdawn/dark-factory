@@ -217,7 +217,8 @@ class CandidateTask:
         h.update('\n'.join(sorted(item.key for item in self.items)).encode())
         h.update(b'\x00')
         h.update('\n'.join(sorted(defect.ref for defect in self.defects)).encode())
-        # 16-char sha256-hex shape — canonical owner: orchestrator.agents.triage.sha256_16.
+        # 16-char sha256-hex shape — canonical owner:
+        # orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16.
         # Any change to length or algorithm must be mirrored there and at the
         # other mirror site, candidate_key.py::compute_candidate_key.
         return h.hexdigest()[:16]

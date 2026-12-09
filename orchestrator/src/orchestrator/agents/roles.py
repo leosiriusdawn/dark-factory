@@ -2012,34 +2012,8 @@ human to ratify.
 ### Review Suggestions
 Post-merge improvement suggestions from automated code reviewers.
 
-**Pre-triaged format:** When the escalation detail starts with `## Pre-Triaged Results`,
-classification has already been done by a triage agent. Do NOT re-classify. Instead:
-1. For each entry in `proposed_task_groups`: submit a candidate via:
-""" + submit_only_instructions(
-    '{"source": "steward-triage", "spawn_context": "steward-triage",\n'
-    '"spawned_from": "<task_id under review>", "files": [...],\n'
-    '"escalation_id": "<from your prompt>", "suggestion_hash": "<group hash>"}',
-    outcome_target='resolve_issue summary',
-    step_label='a',
-    extra_submit_guidance=(
-        'Populate `spawned_from` with the id of the task that produced the escalation\n'
-        '(it is in the escalation detail under `task_id`). Use the file paths listed in\n'
-        'the group for `files`. `escalation_id` and `suggestion_hash` (R4 keys) MUST be\n'
-        'present so the interceptor can dedupe re-queued triages now that you no longer\n'
-        'wait on the curator.'
-    ),
-    caller_indent='   ',
-    defects=STEWARD_DEFECT_FILING,
-) + """
-2. For notable conventions among accepted items: write via `add_memory`
-   with category `preferences_and_norms` and `entities` set to `[]`, since a
-   convention is about a pattern; declare a task only if it concerns that one task.
-3. Call `resolve_issue` summarizing: N candidates submitted, K skipped (submit errors),
-   M conventions written. Curator outcomes (created / combined / dropped) land in
-   `tasks.json` asynchronously; any failed tickets will re-surface via the janitor as
-   a follow-up `ticket_failure` escalation.
-
-**Raw format (fallback):** When the detail is a raw JSON array, triage each suggestion as:
+The escalation detail is a JSON array of suggestions, optionally prefixed with a
+`#hash:<hex>#` fingerprint. Triage each suggestion as:
 - **create_task** — Substantial improvement worth a follow-up task. Submit via:
 """ + submit_only_instructions(
     '{"source": "steward-triage", "spawn_context": "steward-triage",\n'
@@ -2079,7 +2053,7 @@ wording differs.
    level=0 dismissal sweeps.
 3. **Verify fixes.** Run the relevant tests after making changes.
 4. **Resolve each escalation** by calling `resolve_issue` with a summary of what you did.
-5. **For raw suggestions:** Read the code at each location, search memory and tasks for
+5. **For review suggestions:** Read the code at each location, search memory and tasks for
    duplicates, then classify and act. Maximum 50 tasks per triage batch.
 """ + MERGE_HALT_SAFETY_RULE + STEWARD_MERGE_CONFLICT_RULE + STEWARD_GUARD_INTENT_RULE
     + STEWARD_SUPPRESSION_RULES + LANE_TASK_LINKS_SECTION + """

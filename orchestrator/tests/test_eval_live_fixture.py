@@ -25,7 +25,6 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.agents.triage import is_declared_simple_task
 from orchestrator.config import load_config
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import (
@@ -40,6 +39,7 @@ from orchestrator.evals.task_sampler import (
     default_verify_commands,
 )
 from orchestrator.shadow_types import ShadowShape
+from orchestrator.simple_task_gate import is_declared_simple_task
 
 # ---------------------------------------------------------------------------
 # Synthetic live task records + plans (inline, hermetic — no live data)

@@ -22,7 +22,7 @@ existing caller that never sets it is unaffected.
 
 CAVEAT — a role key accepted by this shape guard is not automatically
 *effective*: ``shared.task_metadata.KNOWN_ROLE_NAMES`` also includes a
-few collapsed ``ModelsConfig`` keys ('reviewer', 'triage', 'module_tagger')
+few collapsed ``ModelsConfig`` keys ('reviewer', 'module_tagger')
 that the orchestrator resolver never matches against (it keys strictly on
 the full dispatch ``role_name``, e.g. 'reviewer_comprehensive'). An
 override pinned under one of those collapsed keys passes here but is

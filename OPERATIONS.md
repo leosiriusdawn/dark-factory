@@ -3970,13 +3970,11 @@ rejections) and mirrors the latest decision onto the task's own
 `metadata.routing` — a bounded history (last 5), a routing-tier counter,
 and a `simple_saturated` flag. The event row's `phase` column carries the
 workflow phase the invocation ran in (the live phase inside a task
-workflow, `escalated` for steward and triage, `blocked` for unblock_auto),
+workflow, `escalated` for the steward, `blocked` for unblock_auto),
 so a per-role cap or cost cohort splits by phase from `runs.db` alone; it
 is NULL for the project-level deep_reviewer and the batch module_tagger.
 In-workflow roles, the steward and unblock_auto also emit an
-`invocation_end` row with the same phase. Triage emits none, and its
-`routing_decision` row is written before the lifetime-budget check, so the
-row also exists when that check skips the triage. Today this is
+`invocation_end` row with the same phase. Today this is
 what you read directly (`routing_decision` events, `metadata.routing` per
 task), alongside the per-(model×role) rollup described below.
 

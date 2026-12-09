@@ -340,6 +340,7 @@ from orchestrator.scope_drift import (
 )
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.session_records import build_session_slug
+from orchestrator.simple_task_gate import is_declared_simple_task
 from orchestrator.stale_pick_markers import clear_stale_pick_markers
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -7013,7 +7014,6 @@ class TaskWorkflow:
         (``_stamp_simple_saturated``), the "simple" label is retired and every
         subsequent dispatch takes the full architect path.
         """
-        from orchestrator.agents.triage import is_declared_simple_task
         metadata = self.task.get('metadata') or {}
         return (
             not self.initial_plan
@@ -10938,7 +10938,7 @@ class TaskWorkflow:
         # PRD task η / task 2487: the completion verdict is read from the
         # verdict-tools artifact (verdicts/judge.json) ONLY — the ζ
         # transition-window fallback to result.structured_output is gone,
-        # so all four verdict roles (merger/reviewer/triage/judge) now read
+        # so all three verdict roles (merger/reviewer/judge) now read
         # artifact-only. The judge is completion-gating and this
         # orchestrator self-hosts the PRD's own tasks, so the fail-safe is
         # deliberate: an absent artifact, a non-dict envelope, or a non-dict
@@ -14289,14 +14289,13 @@ class TaskWorkflow:
             self.briefing.build_merger_prompt, conflicts, task_intent,
         )
         # I-FRESH: never consume a stale verdict from a prior invocation on
-        # this same worktree (mirrors steward.py's pre-triage clear).
+        # this same worktree.
         self.artifacts.clear_verdict('merger')
         merger_result = await self._invoke(MERGER, build_prompt, self.worktree)
 
         # Read the merger's structured disposition instead of grepping its
         # free-text output for "BLOCKED" (task 2483 / PRD task γ). Defensive
-        # extraction mirrors extract_triage_verdict's untrusted-shape
-        # contract: only a dict envelope with a dict 'verdict' carrying a
+        # extraction: only a dict envelope with a dict 'verdict' carrying a
         # bool 'blocked' is trusted; anything else is treated as absent.
         envelope = self.artifacts.read_verdict('merger')
         if envelope is None and merger_result.success:
@@ -14304,10 +14303,8 @@ class TaskWorkflow:
             # a missing meta-root would make the verdict-tools server
             # silently no-op its write, and read_verdict() then returns
             # None indistinguishably from a merger that simply never
-            # called submit_merge_disposition — mirrors steward.py's
-            # pre-triage meta-root diagnostic (steward.py:701-719). This
-            # is purely diagnostic; the fail-safe blocked outcome below is
-            # unchanged either way.
+            # called submit_merge_disposition. This is purely diagnostic;
+            # the fail-safe blocked outcome below is unchanged either way.
             verdicts_dir = self.artifacts.artifact_path('verdicts')
             if not verdicts_dir.is_dir():
                 logger.warning(
@@ -19882,7 +19879,7 @@ class TaskWorkflow:
         ``_check_escalation_idempotency`` which matches
         ``(escalation_id, suggestion_hash)`` metadata against existing
         non-cancelled tasks.  Each ticket carries its own item's
-        ``orchestrator.agents.triage.suggestion_hash``, so a suggestion
+        ``orchestrator.review_suggestions.dedup.suggestion_hash``, so a suggestion
         re-submitted in any later batch is marked 'combined' → 0 new rows.  A
         re-review that rewords a suggestion produces a new key; that duplicate
         is left to the curator's semantic dedup.
@@ -20658,7 +20655,8 @@ class TaskWorkflow:
         covers the whole of "the steward is alive":
 
         - ``invocations`` increments after EVERY invocation returns
-          (steward.py:597, and on the pre-triage path) — one tick per completed
+          (``orchestrator/src/orchestrator/steward.py::TaskSteward._handle_escalation``)
+          — one tick per completed
           invocation, including each timeout-kill retry.  That is the "one more
           invocation ceiling legitimately consumed" event
           :meth:`_wait_for_resolution` needs in order to extend its idle window

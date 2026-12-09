@@ -24,7 +24,6 @@ from orchestrator.mcp.verdict_tools import (
     _submit_completion_verdict,
     _submit_merge_disposition,
     _submit_review_verdict,
-    _submit_triage,
     create_server,
 )
 from orchestrator.review_issue_contract import REQUIRED_ISSUE_FIELDS, IssueField
@@ -279,40 +278,6 @@ class TestSubmitCompletionVerdict:
         }
 
 
-class TestSubmitTriage:
-    def test_writes_envelope_and_returns_ok(self, artifacts):
-        accepted = [{
-            'index': 0,
-            'suggestion': 'x',
-            'reason': 'r',
-            'files': ['a.py'],
-            'proposed_task_title': 't',
-        }]
-        proposed_task_groups = [{
-            'title': 'g',
-            'description': 'd',
-            'accepted_indices': [0],
-        }]
-        result = _submit_triage(
-            artifacts,
-            role='triage',
-            session_id='s',
-            accepted=accepted,
-            skipped=[],
-            proposed_task_groups=proposed_task_groups,
-        )
-        assert result == {'status': 'ok', 'role': 'triage'}
-
-        envelope = artifacts.read_verdict('triage')
-        assert envelope is not None
-        assert envelope['role'] == 'triage'
-        assert envelope['verdict'] == {
-            'accepted': accepted,
-            'skipped': [],
-            'proposed_task_groups': proposed_task_groups,
-        }
-
-
 class TestSubmitMergeDisposition:
     def test_writes_envelope_not_blocked(self, artifacts):
         result = _submit_merge_disposition(
@@ -353,7 +318,7 @@ class TestSubmitMergeDisposition:
 @pytest.mark.asyncio
 class TestCreateServer:
     """``create_server(artifacts, role)`` registers EXACTLY ONE tool,
-    selected by role: judge/triage/merger are singleton roles; any other
+    selected by role: judge/merger are singleton roles; any other
     role string is treated as a reviewer-panel member and gets
     ``submit_review_verdict``.
     """
@@ -362,7 +327,6 @@ class TestCreateServer:
         ('role', 'expected_tool'),
         [
             ('judge', 'submit_completion_verdict'),
-            ('triage', 'submit_triage'),
             ('merger', 'submit_merge_disposition'),
             ('test_analyst', 'submit_review_verdict'),
         ],

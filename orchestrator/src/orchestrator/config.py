@@ -318,7 +318,6 @@ class ModelsConfig(BaseModel):
     reviewer: str = Field(default='sonnet')
     merger: str = Field(default='opus')
     steward: str = Field(default='opus')
-    triage: str = Field(default='sonnet')
     module_tagger: str = Field(default='haiku')
     deep_reviewer: str = Field(default='opus')
     judge: str = Field(default='sonnet', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -334,7 +333,6 @@ class BudgetsConfig(BaseModel):
     reviewer: float = Field(default=2.0)
     merger: float = Field(default=5.0)
     steward: float = Field(default=5.0)
-    triage: float = Field(default=2.0)
     module_tagger: float = Field(default=2.0)
     deep_reviewer: float = Field(default=15.0)
     judge: float = Field(default=0.50, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -350,7 +348,6 @@ class TurnsConfig(BaseModel):
     reviewer: int = Field(default=30)
     merger: int = Field(default=50)
     steward: int = Field(default=100)
-    triage: int = Field(default=25)
     module_tagger: int = Field(default=30)
     deep_reviewer: int = Field(default=100)
     judge: int = Field(default=15, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -366,7 +363,6 @@ class EffortConfig(BaseModel):
     reviewer: str = Field(default='medium')
     merger: str = Field(default='high')
     steward: str = Field(default='high')
-    triage: str = Field(default='medium')
     module_tagger: str = Field(default='medium')
     deep_reviewer: str = Field(default='xhigh')
     judge: str = Field(default='medium', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -380,8 +376,8 @@ class TimeoutsConfig(BaseModel):
     claude backend it is a wall-clock limit only until the first assistant
     turn; after that it is the floor of the no-new-turn idle window (see
     ``working_idle_secs``). An ``_invoke`` role routed to a non-claude
-    backend, and ``steward`` and ``triage`` (``steward.py::TaskSteward``),
-    keep it as a flat wall-clock limit. ``module_tagger`` is unread:
+    backend, and ``steward`` (``steward.py::TaskSteward``), keep it as a flat
+    wall-clock limit. ``module_tagger`` is unread:
     ``harness.py`` dispatches it out-of-band with no timeout.
 
     Note: ``steward`` here is the *per-invocation* wall-clock limit for a
@@ -400,7 +396,6 @@ class TimeoutsConfig(BaseModel):
     reviewer: float = Field(default=600.0)
     merger: float = Field(default=600.0)
     steward: float = Field(default=1800.0)
-    triage: float = Field(default=300.0)
     module_tagger: float = Field(default=300.0)
     judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     # Dedicated per-role knob, deliberately decoupled from
@@ -454,7 +449,6 @@ class BackendsConfig(BaseModel):
     reviewer: str = Field(default='claude')
     merger: str = Field(default='claude')
     steward: str = Field(default='claude')
-    triage: str = Field(default='claude')
     module_tagger: str = Field(default='claude')
     deep_reviewer: str = Field(default='claude')
     judge: str = Field(default='claude', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
@@ -5253,9 +5247,6 @@ class OrchestratorConfig(BaseSettings):
     # orchestrator/src/orchestrator/steward.py::TaskSteward.
     steward_session_mode: Literal['fresh_per_l0', 'resume'] = Field(default='fresh_per_l0')
 
-    # Pre-triage threshold for review suggestions
-    suggestion_triage_threshold: int = Field(default=10)
-
     # ── Architect cost optimisations ────────────────────────────────────
     # Lever B — skip the revalidation architect call when the diff main has
     # gained since the prior plan was stamped does not overlap the plan's
@@ -6831,7 +6822,7 @@ class OrchestratorConfig(BaseSettings):
         this makes that silent no-op visible at config load/reload.
 
         CAVEAT: KNOWN_ROLE_NAMES is a superset that also includes collapsed
-        config-only keys ('reviewer', 'triage', 'module_tagger') which pass
+        config-only keys ('reviewer', 'module_tagger') which pass
         this check but are still inert here -- exactly as documented for
         metadata.model_overrides -- because _build_agent_env keys strictly on
         the full dispatch role.name (e.g. 'reviewer_comprehensive'), never the

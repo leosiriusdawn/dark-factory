@@ -2522,7 +2522,7 @@ class TestStdlibOnlySelfContainment:
         ``session_reaper``, ``session_hooks``, ``session_ownership_probes``,
         ``session_self_exit``;
     (b) layering / cycle avoidance — ``routing``, ``stop_instruction``,
-        ``fm_retry``, ``agents/triage``, ``fused_memory/config``/``schema``,
+        ``fm_retry``, ``fused_memory/config``/``schema``,
         where importing an intra-package sibling is perfectly fine;
     (c) dependency footprint — ``memory_eval_limits``, ``evals/report``
         ("no scipy/numpy"), which already import pydantic and
