@@ -2,8 +2,8 @@
 plans/adaptive-model-routing-prd.md).
 
 ``orchestrator.routing_dispatch.resolve_and_record_route`` centralizes, for
-the four out-of-band LLM dispatch sites (steward main + inner triage,
-deep_reviewer, unblock_auto), the same resolve → emit → mirror
+the three out-of-band LLM dispatch sites (steward main, deep_reviewer,
+unblock_auto), the same resolve → emit → mirror
 telemetry that ``TaskWorkflow._invoke``/``_record_routing_decision`` do inline
 (workflow.py, task ε/γ — out of this task's locked scope). It:
 

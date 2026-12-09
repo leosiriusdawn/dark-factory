@@ -15708,10 +15708,9 @@ class TaskWorkflow:
         # roles like simple_task), so role.name itself is the addressable
         # key; a split-derivation would silently miss those fields again
         # (as it did for simple_task -> 'simple', which matched nothing).
-        # This aligns _invoke with the two out-of-band dispatch sites that
-        # already resolved config by full role name: module_tagger
-        # (harness.py's self.config.models.module_tagger) and deep_reviewer
-        # (review_checkpoint.py's getattr(self.config.models, 'deep_reviewer', ...)).
+        # This aligns _invoke with deep_reviewer's out-of-band full-name
+        # lookup (review_checkpoint.py's getattr(self.config.models,
+        # 'deep_reviewer', ...)).
         # _config_key only collapses every reviewer* role to the shared
         # 'reviewer' slot.
         role_key = _config_key(role.name)

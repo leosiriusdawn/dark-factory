@@ -318,7 +318,6 @@ class ModelsConfig(BaseModel):
     reviewer: str = Field(default='sonnet')
     merger: str = Field(default='opus')
     steward: str = Field(default='opus')
-    module_tagger: str = Field(default='haiku')
     deep_reviewer: str = Field(default='opus')
     judge: str = Field(default='sonnet', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='sonnet')
@@ -333,7 +332,6 @@ class BudgetsConfig(BaseModel):
     reviewer: float = Field(default=2.0)
     merger: float = Field(default=5.0)
     steward: float = Field(default=5.0)
-    module_tagger: float = Field(default=2.0)
     deep_reviewer: float = Field(default=15.0)
     judge: float = Field(default=0.50, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: float = Field(default=2.50)
@@ -348,7 +346,6 @@ class TurnsConfig(BaseModel):
     reviewer: int = Field(default=30)
     merger: int = Field(default=50)
     steward: int = Field(default=100)
-    module_tagger: int = Field(default=30)
     deep_reviewer: int = Field(default=100)
     judge: int = Field(default=15, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: int = Field(default=50)
@@ -363,7 +360,6 @@ class EffortConfig(BaseModel):
     reviewer: str = Field(default='medium')
     merger: str = Field(default='high')
     steward: str = Field(default='high')
-    module_tagger: str = Field(default='medium')
     deep_reviewer: str = Field(default='xhigh')
     judge: str = Field(default='medium', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='high')
@@ -377,8 +373,7 @@ class TimeoutsConfig(BaseModel):
     turn; after that it is the floor of the no-new-turn idle window (see
     ``working_idle_secs``). An ``_invoke`` role routed to a non-claude
     backend, and ``steward`` (``steward.py::TaskSteward``), keep it as a flat
-    wall-clock limit. ``module_tagger`` is unread:
-    ``harness.py`` dispatches it out-of-band with no timeout.
+    wall-clock limit.
 
     Note: ``steward`` here is the *per-invocation* wall-clock limit for a
     single ``invoke_agent`` call.  It is intentionally decoupled from
@@ -396,7 +391,6 @@ class TimeoutsConfig(BaseModel):
     reviewer: float = Field(default=600.0)
     merger: float = Field(default=600.0)
     steward: float = Field(default=1800.0)
-    module_tagger: float = Field(default=300.0)
     judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     # Dedicated per-role knob, deliberately decoupled from
     # OrchestratorConfig.invocation_timeout.
@@ -449,7 +443,6 @@ class BackendsConfig(BaseModel):
     reviewer: str = Field(default='claude')
     merger: str = Field(default='claude')
     steward: str = Field(default='claude')
-    module_tagger: str = Field(default='claude')
     deep_reviewer: str = Field(default='claude')
     judge: str = Field(default='claude', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='claude')
@@ -6328,9 +6321,9 @@ class OrchestratorConfig(BaseSettings):
     # resettled_adjudicator) has one, so today this is a defensive
     # catch-all for a future role added without a submodel field, not a
     # live fallback, and _invoke logs a WARNING whenever it engages.
-    # module_tagger and deep_reviewer never reach this path at all — both
-    # are dispatched out-of-band (harness.py / review_checkpoint.py) via
-    # their own full-name config lookups, not through _invoke; (2) the
+    # deep_reviewer never reaches this path at all — it is dispatched
+    # out-of-band (review_checkpoint.py) via its own full-name config
+    # lookup, not through _invoke; (2) the
     # working-regime ABSOLUTE CAP — the outer bound on the post-turn-1
     # progress extension (see TimeoutsConfig.working_idle_secs), regardless
     # of how much the transcript keeps advancing. Default 7200.0 matches

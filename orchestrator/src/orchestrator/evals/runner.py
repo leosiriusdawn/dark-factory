@@ -308,7 +308,6 @@ def build_eval_orch_config(
         debugger=config.model,
         reviewer='opus',          # 1× opus comprehensive reviewer (production parity)
         merger='opus',
-        module_tagger='sonnet',
         judge=judge_model,        # ζ completion judge — read-only, small budget (ο: derivable)
     )
 
@@ -318,7 +317,6 @@ def build_eval_orch_config(
         debugger=config.max_budget_usd / 2,
         reviewer=5.0,             # opus reviewer needs more headroom than sonnet
         merger=5.0,
-        module_tagger=2.0,
         judge=0.50,
     )
 
@@ -328,7 +326,6 @@ def build_eval_orch_config(
         debugger=config.effort or 'high',
         reviewer='high',           # opus reviewer at high effort (matches defaults.yaml)
         merger='high',
-        module_tagger='medium',
         judge=judge_effort,
     )
 
@@ -338,7 +335,6 @@ def build_eval_orch_config(
         debugger=config.backend,
         reviewer='claude',        # reviewers always on Claude
         merger='claude',
-        module_tagger='claude',
         judge='claude',           # judge always on Claude (read-only quality call)
     )
 

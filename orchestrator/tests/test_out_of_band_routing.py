@@ -1,7 +1,7 @@
 """Per-site adoption + parity tests for the out-of-band routing helper (task η,
 plans/adaptive-model-routing-prd.md).
 
-Each of the five out-of-band LLM dispatch sites now resolves its route through
+Each of the three out-of-band LLM dispatch sites now resolves its route through
 ``orchestrator.routing_dispatch.resolve_and_record_route`` (which calls
 ``orchestrator.routing.resolve_route`` and emits a ``routing_decision`` event),
 instead of reading (model, effort, budget, max_turns) straight from config.
@@ -11,7 +11,6 @@ Backend stays each site's own ``config.backends.*`` / ``ua_cfg.backend`` read
 This file grows one section per site as task η's steps land:
 * steward main invoke (steps 3-4)
 * deep_reviewer (steps 5-6)
-* module_tagger (steps 7-8)
 * unblock_auto (steps 9-10)
 * PRD boundary test 9 + cross-site byte-equivalence (steps 11-12)
 """
@@ -678,7 +677,7 @@ class TestBoundaryTest9CombinedOverrides:
 
     async def test_deep_reviewer_override_honored_at_helper_level(self) -> None:
         # The reachable half of boundary test 9 for deep_reviewer: feed the
-        # override directly to the shared helper (the resolve path all five
+        # override directly to the shared helper (the resolve path all three
         # sites call). Mirrors test_routing_dispatch.py's helper-level override
         # test, retargeted to role_name='deep_reviewer' — proving that WHERE a
         # task IS in scope, deep_reviewer's override resolves to metadata_override.
@@ -701,8 +700,8 @@ class TestBoundaryTest9CombinedOverrides:
 
 
 def _full_role_config():
-    """Stock config carrying all three role-keyed out-of-band roles
-    (steward/deep_reviewer/module_tagger) on the config sub-models, so
+    """Stock config carrying both role-keyed out-of-band roles
+    (steward/deep_reviewer) on the config sub-models, so
     each resolves at ``resolve_route``'s layer-3 config (source_layer='config',
     byte-equivalent to pre-η). unblock_auto is NOT here — its settings live on
     the top-level ``config.unblock_auto`` block, not the role-keyed sub-models,
@@ -712,7 +711,6 @@ def _full_role_config():
     for role, model, budget, turns, effort in (
         ('steward', 'opus', 5.0, 100, 'high'),
         ('deep_reviewer', 'opus', 10.0, 50, 'max'),
-        ('module_tagger', 'haiku', 1.0, 15, 'medium'),
     ):
         setattr(cfg.models, role, model)
         setattr(cfg.budgets, role, budget)
@@ -738,10 +736,6 @@ _BYTE_EQUIV_CASES = [
         'config', 'opus', 'max', 10.0, 50, id='deep_reviewer',
     ),
     pytest.param(
-        'module_tagger', _full_role_config, RoleDefaults('haiku', 'low', 0.01, 1),
-        'config', 'haiku', 'medium', 1.0, 15, id='module_tagger',
-    ),
-    pytest.param(
         'unblock_auto', _unblock_config, RoleDefaults('sonnet', 'high', 5.0, 50),
         'role_default', 'sonnet', 'high', 5.0, 50, id='unblock_auto',
     ),
@@ -759,17 +753,16 @@ async def test_cross_site_byte_equivalence_at_stock_config(
     exp_budget, exp_turns,
 ) -> None:
     """Cross-site byte-equivalence guard (PRD invariant 3 / decision 8): at stock
-    config (empty overrides, no shipped rule matching any of the four roles),
+    config (empty overrides, no shipped rule matching any of the three roles),
     every out-of-band role resolves through the shared helper to EXACTLY its
     pre-η (model, effort, budget_usd, max_turns) — config layer for
-    steward/deep_reviewer/module_tagger, role_default for unblock_auto
+    steward/deep_reviewer, role_default for unblock_auto
     (no config.models.unblock_auto field) — and the emitted routing_decision
     faithfully carries that resolved tuple.
 
-    This is the resolver-contract table all four sites share; the per-site
+    This is the resolver-contract table all three sites share; the per-site
     tests above additionally assert how each site wires the decision into its
-    own ``invoke_with_cap_retry`` call (e.g. module_tagger deliberately does not
-    pass ``effort`` — the decision still records it here, for observability)."""
+    own ``invoke_with_cap_retry`` call."""
     rec = _RecordingEventStore()
     decision = await resolve_and_record_route(
         role_name=role_name,
