@@ -30,7 +30,7 @@ ABANDONED_TASK_STATUS_VALUES: frozenset[str] = frozenset(
 
 
 #: Every task status EXCEPT ``cancelled`` — the "filed and not cancelled"
-#: vocabulary ``flag_dedup.py::filter_already_tracked_systemic_patterns`` queries with,
+#: vocabulary ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns`` queries with,
 #: superseding task 2416's original ``statuses=['done']`` pin under Leo's
 #: 2026-08-17 ruling (task 4381 / esc-3841-1): a task that has merely been
 #: FILED already answers a finding whose complaint is that no task was filed,
@@ -76,7 +76,7 @@ NON_CANCELLED_TASK_STATUSES: list[str] = sorted(
 #: untracked_process_gap, git_working_tree_missing_operator_decision) and
 #: 'no task' (matches 'This flag has no task_id attached, so Stage 2
 #: cannot route it.'). See TestNeverTrackedLexiconWidening in
-#: test_flag_dedup.py for the reproduced counterexamples backing both
+#: tests/reconciliation/test_systemic_pattern.py for the reproduced counterexamples backing both
 #: exclusions.
 #:
 #: task-4711 REVIEW-AMENDMENT narrowing: the entries below are not the
@@ -186,7 +186,7 @@ def extract_tracked_task_terms(
     """Extract each task's key terms, per project, aligned with *project_ids*.
 
     The EXPENSIVE half of coverage matching, split out of
-    ``flag_dedup.py::_match_already_tracked_candidates`` so a caller matching MANY
+    ``flag_filters/systemic_pattern.py::_match_already_tracked_candidates`` so a caller matching MANY
     candidates against the SAME backlog pays for it once rather than once per
     candidate (task 4864 amendment).  Measured against the live dark_factory
     backlog, term extraction alone is ~0.6s of blocking CPU for ~4.2k tasks /
@@ -264,7 +264,7 @@ def match_extracted_tracked_tasks(
     ceiling and re-assert the finding — logging "the cited fix task is done yet
     the finding keeps recurring" — while an OPEN fix task for it sits in the
     same backlog.  Off by default, so
-    ``flag_dedup.py::filter_already_tracked_systemic_patterns``, which only asks whether
+    ``flag_filters/systemic_pattern.py::filter_already_tracked_systemic_patterns``, which only asks whether
     the idea is tracked AT ALL, keeps its pure highest-coverage semantics.
 
     Pure, sync, no I/O, no logging (the caller owns the drop log so it stays on
