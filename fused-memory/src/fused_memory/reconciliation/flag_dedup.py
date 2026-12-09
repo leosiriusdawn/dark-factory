@@ -376,7 +376,6 @@ from fused_memory.reconciliation.flag_identity import (
     extract_flag_uuids,
     is_content_fingerprint_task_id,
     is_valid_marker_task_id,
-    normalize_description,
     parse_flag_subject,
 )
 from fused_memory.reconciliation.flag_record_contract import (
@@ -392,11 +391,14 @@ from fused_memory.reconciliation.standing_decision_constants import (
     STATE_ACTIVE,
 )
 from fused_memory.reconciliation.task_corroboration import (
+    MAX_CITED_TASK_STR_CHARS,
     LookupVerdict,
     TaskLookup,
     confirm_task_present,
     corroborate_task_lookups,
     safe_get_task,
+    safe_get_task_or_none,
+    titles_corroborate,
 )
 from fused_memory.reconciliation.tracked_task_terms import (
     ABANDONED_TASK_STATUS_VALUES,
@@ -1224,33 +1226,6 @@ def _extract_deduped_against_uuids(flag: dict[str, Any]) -> list[str]:
 #: reads.
 _CITED_TASK_PAYLOAD_KEYS: tuple[str, ...] = ('project_id', 'task_id', 'title')
 
-#: Hard ceiling on the length of any STRING value in a sanitized
-#: ``cited_tasks`` entry (task 4381 amendment).  No longer bounds a persisted
-#: row (task 4712 retired that write); it now bounds only the in-memory
-#: value :func:`_resolve_live_cross_project_fix_task` compares on every
-#: cycle.  An LLM emitting a pathologically long ``title`` (a pasted stack
-#: trace, a whole task description) would otherwise hand
-#: :func:`_cited_task_corroborated` an unbounded string to normalise and
-#: compare.  200 characters comfortably exceeds every real task title in
-#: this factory (the longest are ~130), so truncation only ever fires on
-#: junk.
-#:
-#: **Truncation parity (task 4864).**  Truncation used to be a silent
-#: matching hazard: the citation was cut to this bound while the live record's
-#: ``title`` was compared at full length, so the gate's own sanitizer could
-#: mutate a perfectly good citation into one that could never corroborate the
-#: task it was copied from.  :func:`_titles_corroborate` now truncates BOTH
-#: sides to this bound before normalising, which makes the sanitizer's
-#: mutation provably lossless for MATCHING at any value of this constant —
-#: the invariant holds however the cap is later tuned, rather than depending
-#: on it exceeding every real title.  The documented consequence is that two
-#: titles differing ONLY past character 200 compare equal; that is the cap's
-#: intended semantics (it is a bound on how much title the gate reads at
-#: all), not a prefix match — a SHORT cited title is still compared in full
-#: against the truncated live title, so a long live title that merely begins
-#: with a short citation does NOT corroborate.
-_MAX_CITED_TASK_STR_CHARS: int = 200
-
 
 def _sanitize_cited_tasks(flag: dict[str, Any]) -> list[dict[str, Any]] | None:
     """Project *flag*'s ``cited_tasks`` down to a gate-safe list, or ``None``.
@@ -1260,16 +1235,16 @@ def _sanitize_cited_tasks(flag: dict[str, Any]) -> list[dict[str, Any]] | None:
     (``str``/``int``/``float``/``bool``) or ``None``.  Entries that are not
     dicts are skipped entirely, and an entry that projects down to nothing is
     dropped rather than kept as an empty dict.  Every ``str`` value is
-    additionally truncated to :data:`_MAX_CITED_TASK_STR_CHARS` characters
+    additionally truncated to :data:`MAX_CITED_TASK_STR_CHARS` characters
     (task 4381 amendment) — see that constant for why.
 
     Sanitizing is NOT decorative.  The result is handed to
     :func:`_resolve_live_cross_project_fix_task` (via ``dedup_flags``), which
     compares each entry's ``title`` against a live task record
-    (:func:`_titles_corroborate`); an unsanitized LLM-authored value (a
+    (:func:`titles_corroborate`); an unsanitized LLM-authored value (a
     nested object, a datetime, a mock) could make that comparison raise
     instead of failing open.  The truncation this applies is NOT lossy for
-    that comparison: :func:`_titles_corroborate` truncates the live title to
+    that comparison: :func:`titles_corroborate` truncates the live title to
     the same bound first (task 4864), so a citation this function shortened
     still corroborates the record it was copied from.  This is now the sanitizer's ONLY job — task
     4712 retired the marker-payload write it used to also protect (the
@@ -1299,13 +1274,13 @@ def _sanitize_cited_tasks(flag: dict[str, Any]) -> list[dict[str, Any]] | None:
             if key not in entry:
                 continue
             value = entry[key]
-            if isinstance(value, str) and len(value) > _MAX_CITED_TASK_STR_CHARS:
+            if isinstance(value, str) and len(value) > MAX_CITED_TASK_STR_CHARS:
                 logger.debug(
                     'flag_dedup: cited_tasks %r truncated from %d to %d chars'
                     ' for the cross-project fix-task gate',
-                    key, len(value), _MAX_CITED_TASK_STR_CHARS,
+                    key, len(value), MAX_CITED_TASK_STR_CHARS,
                 )
-                value = value[:_MAX_CITED_TASK_STR_CHARS]
+                value = value[:MAX_CITED_TASK_STR_CHARS]
             if value is None or isinstance(value, (str, int, float, bool)):
                 projected[key] = value
         if projected:
@@ -2566,7 +2541,7 @@ async def filter_terminal_metadata_flags(
     # this filter classifies a lookup by whether a task body came back.
     lookup_results: list[Any] = await asyncio.gather(
         *[
-            _safe_get_task_or_none(
+            safe_get_task_or_none(
                 taskmaster,
                 tid,
                 project_root,
@@ -2914,47 +2889,6 @@ def confirm_task_absent(get_task_result: object) -> bool:
     return error_type in {'TaskmasterError', 'TaskNotFoundError'} and _NOT_FOUND_PHRASE in error.lower()
 
 
-def _titles_corroborate(cited_title: object, live_title: object) -> bool:
-    """True iff a cited title and a live task title name the SAME task.
-
-    Both sides are truncated to :data:`_MAX_CITED_TASK_STR_CHARS` and then
-    normalised with :func:`normalize_description` (casefold +
-    whitespace-collapse) before comparison.
-
-    **Truncating BOTH sides is the point** (task 4864).  ``_sanitize_cited_tasks``
-    already cut the citation to that bound, but the live record read back from
-    the backend is not cut, so comparing them at different lengths let the
-    gate's own sanitizer mutate a good citation into one that could never
-    match.  Truncating symmetrically makes that mutation lossless for matching
-    at ANY cap value, so the invariant survives future tuning of the constant
-    instead of resting on "200 exceeds every real title".
-
-    This is a symmetric truncated-equality test, NOT a prefix match: a short
-    cited title is compared in full against the truncated live title, so a long
-    live title that merely BEGINS with a short citation does not corroborate.
-    The one documented consequence is that two titles differing only PAST the
-    cap compare equal — that is what a cap on how much title the gate reads
-    means, and it is bounded by the cap rather than open-ended.
-
-    Fails safe (``False``) on a missing, blank or non-``str`` value on either
-    side, matching this module's suppress-only-on-positive-confirmation
-    posture.
-
-    Pure, sync, no I/O — never raises.
-    """
-    if not isinstance(cited_title, str) or not isinstance(live_title, str):
-        return False
-    normalized_cited = normalize_description(
-        cited_title[:_MAX_CITED_TASK_STR_CHARS]
-    )
-    normalized_live = normalize_description(
-        live_title[:_MAX_CITED_TASK_STR_CHARS]
-    )
-    if not normalized_cited or not normalized_live:
-        return False
-    return normalized_cited == normalized_live
-
-
 def _cited_task_corroborated(cited: dict[str, Any], get_task_result: object) -> bool:
     """True iff *get_task_result* positively corroborates the *cited* candidate.
 
@@ -2968,8 +2902,8 @@ def _cited_task_corroborated(cited: dict[str, Any], get_task_result: object) -> 
     occupy the cited id (task-2525 amendment).
 
     This helper additionally requires the resolved record's ``title`` to
-    match the cited candidate's ``title`` via :func:`_titles_corroborate`
-    (symmetric truncation to :data:`_MAX_CITED_TASK_STR_CHARS`, then casefold
+    match the cited candidate's ``title`` via :func:`titles_corroborate`
+    (symmetric truncation to :data:`MAX_CITED_TASK_STR_CHARS`, then casefold
     + whitespace-collapse, so incidental case/spacing differences and the
     sanitizer's own truncation are both tolerated) before treating the lookup
     as positive corroboration of the SAME task the finding cited.
@@ -2992,43 +2926,10 @@ def _cited_task_corroborated(cited: dict[str, Any], get_task_result: object) -> 
     if not confirm_task_present(get_task_result):
         return False
     # confirm_task_present already proved get_task_result is a dict.
-    return _titles_corroborate(
+    return titles_corroborate(
         cited.get('title'),
         get_task_result.get('title'),  # type: ignore[union-attr]
     )
-
-
-async def _safe_get_task_or_none(
-    taskmaster: Any,
-    task_id: Any,
-    project_root: str,
-    *,
-    log_event: str,
-) -> Any:
-    """Fetch ONE task, failing SAFE to ``None`` and WARNing under *log_event*.
-
-    The sibling of :func:`safe_get_task` for the filters that classify a
-    lookup by PRESENCE of a task body rather than by an error dict: a caller
-    that cannot read a body cannot positively confirm anything, so it KEEPS the
-    flag.  ``None`` says exactly that, where an ``{'error', 'error_type'}``
-    dict would be one more shape each such caller has to recognise as "no
-    body".
-
-    *log_event* is the caller's own event name, so a WARNING still identifies
-    which filter degraded.  WARN, not debug: a swallowed lookup error is a real
-    degraded outcome and must be visible without raising the log level — a
-    broad handler returning an empty value with NO ``WARN+`` log is signature
-    (b) of ``tests/repo_guards/test_silent_fallthrough_gate.py``.
-
-    ``CancelledError`` / ``KeyboardInterrupt`` / ``SystemExit`` need no explicit
-    re-raise clause: all three are ``BaseException`` subclasses, which a bare
-    ``except Exception`` already lets propagate.
-    """
-    try:
-        return await taskmaster.get_task(task_id, project_root)
-    except Exception as exc:
-        logger.warning('%s task_id=%s error=%s', log_event, task_id, exc)
-        return None  # KEEP flag on error (fail-safe)
 
 
 def _cited_fix_task_live(cited: dict[str, Any], get_task_result: object) -> bool:
@@ -3060,7 +2961,7 @@ def _cited_fix_task_live(cited: dict[str, Any], get_task_result: object) -> bool
 
        Title agreement is still computed, as a STRENGTH signal rather than a
        gate: :func:`_resolve_live_cross_project_fix_task` records it on
-       :class:`_LiveFixTask` (via :func:`_titles_corroborate`) and ``dedup_flags``
+       :class:`_LiveFixTask` (via :func:`titles_corroborate`) and ``dedup_flags``
        — the only place that knows whether a suppression actually HAPPENED —
        logs the weak case at WARNING and counts it in ``stats``, so the weaker
        decision is distinguishable from the stronger one instead of being
@@ -3139,7 +3040,7 @@ class _LiveFixTask(NamedTuple):
     cited: dict[str, Any]
     status: str
     #: Whether the citation's ``title`` agreed with the live record's
-    #: (:func:`_titles_corroborate`).  A STRENGTH signal, never an admission
+    #: (:func:`titles_corroborate`).  A STRENGTH signal, never an admission
     #: test (task 4864).  The resolver notes the ``False`` case at INFO; this
     #: field is what carries it to the DECISION SITE, which is the only place
     #: that knows whether a suppression actually happened and therefore owns
@@ -3270,7 +3171,7 @@ async def _resolve_live_cross_project_fix_task(
         result = cache[key]
         if _cited_fix_task_live(cited, result):
             live_title = result.get('title')
-            title_corroborated = _titles_corroborate(cited.get('title'), live_title)
+            title_corroborated = titles_corroborate(cited.get('title'), live_title)
             if not title_corroborated:
                 # Titles are cosmetic for THIS gate (task 4864), so a missing,
                 # empty or stale title no longer vetoes the resolution — but a
@@ -3441,6 +3342,7 @@ async def filter_false_phantom_task_creation_flags(
 # --------------------------------------------------------------------------- #
 # Already-tracked systemic-pattern guard (task-2416)
 # --------------------------------------------------------------------------- #
+
 
 def _match_already_tracked_candidates(
     project_ids: list[str],
@@ -3857,7 +3759,7 @@ async def _discover_foreign_fix_task_citations(
     from the bulk listing, and a citation is only synthesised when that read
     positively confirms a titled record.  That is what makes a discovered
     citation corroborate BY CONSTRUCTION under
-    :func:`_titles_corroborate`, so the discovered path takes the gate's
+    :func:`titles_corroborate`, so the discovered path takes the gate's
     strongly-corroborated (INFO) branch and never its weakly-corroborated
     (WARNING) one — the WARNING stays a signal about genuinely stale
     LLM-authored citations.
@@ -4862,7 +4764,7 @@ async def _drop_flags_accounted_in_task_text(
     # a task whose text is unreadable can neither confirm a drop nor veto one.
     lookup_results: list[Any] = await asyncio.gather(
         *[
-            _safe_get_task_or_none(
+            safe_get_task_or_none(
                 taskmaster,
                 tid,
                 project_root,
