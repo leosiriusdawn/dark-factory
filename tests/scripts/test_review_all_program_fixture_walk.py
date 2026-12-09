@@ -14,12 +14,18 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from review_all_program_fixture import PROGRAM_DIR, REPO_ROOT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_own_time import ProcessTreeOwnTimeClock
+from shared.testing_timeout_markers import verify_cli_timeout
 
 from df_pytest_isolation import run_in_new_session_while_progressing
+
+if TYPE_CHECKING:
+    from orchestrator.config import ModuleConfig
 
 pytestmark = [
     pytest.mark.whole_tree_guard,
@@ -35,6 +41,7 @@ IMPORT_ANCHOR = 'from __future__ import annotations\n'
 SCENARIO_LINE = re.compile(r'^(B\d+) (ok|FAIL) ')
 SUMMARY_PREFIX = 'fixture walk: '
 WALK_OWN_TIME_BUDGET_SECS = 240
+WALK_RUNNING_LEGS = ('tests/scripts', 'scripts')
 
 
 def _walk_cwd_env(tmp_path: Path, scratch: Path | None = None) -> tuple[Path, dict[str, str]]:
@@ -234,3 +241,23 @@ def test_a_walk_that_never_exits_is_stopped_on_its_own_time(tmp_path: Path) -> N
         _walk(stand_in, tmp_path, own_time_budget=1)
 
     assert raised.value.timeout == 1
+
+
+def test_the_walks_wall_backstop_outlasts_the_verify_cap_and_fits_the_legs_ceiling(
+    discover_module_configs: Callable[[], dict[str, ModuleConfig]],
+) -> None:
+    configs = discover_module_configs()
+    for leg in WALK_RUNNING_LEGS:
+        cap = verify_cli_timeout(configs[leg].test_command)
+        assert cap is not None and cap < WALK_WALL_BACKSTOP_SECS, (
+            f'leg {leg!r} caps each test at {cap}s of wall clock, at or above the walk tests\' backstop of '
+            f'{WALK_WALL_BACKSTOP_SECS}s, so pytest-timeout\'s wall clock, not the walk\'s own-time budget, '
+            'decides their verdict'
+        )
+    assert WALK_WALL_BACKSTOP_SECS <= WHOLE_TREE_SCAN_TEST_TIMEOUT, (
+        f'the walk tests\' backstop of {WALK_WALL_BACKSTOP_SECS}s passes {WHOLE_TREE_SCAN_TEST_TIMEOUT}s, the '
+        'longest per-test ceiling the legs running this module already budget for (gated by '
+        'tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry); '
+        'a longer backstop could outlast the leg\'s verify budget, so a hang would surface as an unattributed '
+        'infra_timeout'
+    )
