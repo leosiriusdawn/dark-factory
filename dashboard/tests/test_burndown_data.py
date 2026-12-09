@@ -1798,7 +1798,7 @@ def _misbehave_for(bad_root, misbehaviour):
     return patch('dashboard.data.burndown.acquire_snapshot', new=acquire)
 
 
-def _finished_without_yielding(coro):
+def _result_without_yielding(coro):
     """*coro*'s result, provided it completes in one step without yielding to the loop."""
     try:
         coro.send(None)
@@ -1959,7 +1959,7 @@ class TestCollectSnapshotWritesGapRows:
                 assert (unit.census.state, unit.rows.state) == ('fresh', 'fresh'), (
                     'precondition: the healthy root is warmed with both halves fresh'
                 )
-                assert _finished_without_yielding(task_snapshot.acquire_snapshot(
+                assert _result_without_yielding(task_snapshot.acquire_snapshot(
                     dummy_client, config, config.project_root, now=now,
                 )) is unit
 
