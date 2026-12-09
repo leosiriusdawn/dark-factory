@@ -32,7 +32,11 @@ from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import CAP_PATIENCE_SPENT_OUTCOME, PROVIDER_LIMIT_OUTCOME
 from orchestrator.evals.shadow_invocation import run_shadow_eval
-from orchestrator.evals.snapshots import cleanup_eval_worktree, create_eval_worktree
+from orchestrator.evals.snapshots import (
+    cleanup_eval_worktree,
+    create_eval_worktree,
+    eval_worktree_root,
+)
 from orchestrator.shadow_eval import CellRequest, CellRunOutcome, RunEnd
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.tree_removal import remove_tree
@@ -49,6 +53,7 @@ SHADOW_CELL_CEILING_MINUTES = math.ceil(DEFAULT_CAP_WAIT_SANITY_SECS / 60)
 """A cell's wall-clock ceiling: never shorter than a cap wait the gate may legitimately sit out (task 11768 replaces it)."""
 
 _FIXTURE_NAME = 'fixture.json'
+_WORKTREE_GLOB = 'run-*'
 _PLAN_ITEM_KINDS = ('prerequisites', 'steps')
 _EXECUTION_RECORDS = ('deviations',)
 """Per-item records production appends while executing (``artifacts.py::TaskArtifacts.append_step_deviation``)."""
@@ -92,17 +97,22 @@ def _fixture_path(worktree: Path) -> Path:
     return worktree.parent / _FIXTURE_NAME
 
 
-async def _remove_cell(project_root: Path, worktree: Path) -> None:
-    """Remove the cell's worktree, then its directory, fixture included.
+def _worktrees_in(cell_directory: Path) -> list[Path]:
+    return [path for path in cell_directory.glob(_WORKTREE_GLOB) if path.is_dir()]
+
+
+async def _remove_cell(project_root: Path, cell_directory: Path) -> None:
+    """Remove the cell's worktree, if one was cut, then its directory, fixture included.
 
     When git refuses to let the worktree go, the directory is left whole, so
     the worktree, its registration and its fixture stay coherent for a later
     ``git worktree remove``.
     """
-    await cleanup_eval_worktree(project_root, worktree)
-    if worktree.exists():
+    for worktree in _worktrees_in(cell_directory):
+        await cleanup_eval_worktree(project_root, worktree)
+    if _worktrees_in(cell_directory):
         return
-    await remove_tree(worktree.parent, ignore_errors=True)
+    await remove_tree(cell_directory, ignore_errors=True)
 
 
 def _served_model(metrics: EvalMetrics) -> str | None:
@@ -141,11 +151,11 @@ class ImplementerShadowRunner:
     async def prepare(self, request: CellRequest) -> Path:
         fixture = self._fixture(request)
         project_root = self._base_config.project_root
-        worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], request.cell.base_sha)
         try:
+            worktree, _run_id = await create_eval_worktree(project_root, fixture['id'], request.cell.base_sha)
             _fixture_path(worktree).write_text(json.dumps(fixture, indent=2))
         except Exception:
-            await _remove_cell(project_root, worktree)
+            await _remove_cell(project_root, eval_worktree_root(project_root) / fixture['id'])
             raise
         return worktree
 
@@ -182,4 +192,4 @@ class ImplementerShadowRunner:
         return _run_outcome(result, self._results)
 
     async def release(self, request: CellRequest, worktree: Path) -> None:
-        await _remove_cell(self._base_config.project_root, worktree)
+        await _remove_cell(self._base_config.project_root, worktree.parent)

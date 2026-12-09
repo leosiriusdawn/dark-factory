@@ -35,7 +35,7 @@ from orchestrator.evals.shadow_runner import (
     ShapeNotWired,
     fresh_plan,
 )
-from orchestrator.evals.snapshots import eval_worktree_root
+from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_eval import CellRequest, RunEnd
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
@@ -47,7 +47,6 @@ _CANDIDATE = EvalConfig('probe', 'claude', 'sonnet', 'high')
 _OTHER_CANDIDATE = EvalConfig('other-probe', 'claude', 'haiku', 'high')
 _TASK = {'id': '4242', 'title': PLAN['title'], 'description': PLAN['analysis'], 'metadata': {}}
 _OPENED_AT = datetime(2026, 12, 8, tzinfo=UTC)
-_CELL_DIRECTORY_LEAK = 'followup:5388:esc-5388-2-shadow-runner'
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -207,7 +206,7 @@ async def test_an_architect_shape_is_not_wired(rig: _Rig) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.defect(_CELL_DIRECTORY_LEAK)
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
 async def test_release_removes_the_worktree_the_fixture_and_the_cell_directory(rig: _Rig) -> None:
     request = rig.request()
     shadow = rig.runner()
@@ -240,7 +239,7 @@ async def test_a_worktree_git_refuses_to_remove_keeps_its_cell_directory(rig: _R
 
 
 @pytest.mark.asyncio
-@pytest.mark.defect(_CELL_DIRECTORY_LEAK)
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
 async def test_a_prepare_that_cannot_write_its_fixture_leaves_no_cell_directory(rig: _Rig) -> None:
     request = rig.request()
     cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
@@ -254,7 +253,42 @@ async def test_a_prepare_that_cannot_write_its_fixture_leaves_no_cell_directory(
 
 
 @pytest.mark.asyncio
-@pytest.mark.defect(_CELL_DIRECTORY_LEAK)
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_a_prepare_whose_base_git_cannot_check_out_leaves_no_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    request = dataclasses.replace(request, cell=dataclasses.replace(request.cell, base_sha='0' * 40))
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+
+    with pytest.raises(RuntimeError, match='git worktree add'):
+        await rig.runner().prepare(request)
+
+    assert not cell_directory.exists()
+
+
+async def _cut_then_refuse(project_root: Path, fixture_id: str, base_sha: str) -> tuple[Path, str]:
+    """create_eval_worktree that registers the worktree, then raises as its HEAD check does."""
+    await create_eval_worktree(project_root, fixture_id, base_sha)
+    raise RuntimeError(f'create_eval_worktree: HEAD mismatch for {fixture_id}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_a_prepare_refused_after_its_worktree_was_cut_leaves_no_cell_directory(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.create_eval_worktree', _cut_then_refuse)
+    request = rig.request()
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+
+    with pytest.raises(RuntimeError, match='HEAD mismatch'):
+        await rig.runner().prepare(request)
+
+    assert str(cell_directory) not in rig.worktrees()
+    assert not cell_directory.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
 async def test_two_cells_of_one_task_are_prepared_and_released_apart(rig: _Rig) -> None:
     shadow = rig.runner()
     first, second = rig.request(), rig.request(candidate=_OTHER_CANDIDATE)
