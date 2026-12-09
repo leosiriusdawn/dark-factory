@@ -12,7 +12,13 @@ from _task_facts_store import TaskFactsStore
 from mcp.server.fastmcp import FastMCP
 from orchestrator.agents.memory_recall import render_entity_block
 
+from fused_memory.services.memory_service import SearchResults
 from server.task_facts_harness import served, task_facts_store_fixture
+from server.write_triage_harness import (
+    configure_pass_through_add_memory,
+    configure_triage_config,
+    search_candidate,
+)
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -137,3 +143,36 @@ class TestEntityReplyIntoTheBriefing:
             f'- {name} was reviewed. (2026-09-02)',
             f'- {name} was filed. (2026-08-30)',
         ]
+
+
+_BELOW_EVERY_BAND = 0.5
+
+
+class TestMachineReadersGetPlainResults:
+    @pytest.mark.parametrize(('triage_on', 'near_dup_on'), [
+        pytest.param(False, True, id='near_duplicate_guard'),
+        pytest.param(True, False, id='write_triage'),
+    ])
+    @pytest.mark.asyncio
+    async def test_b13_a_machine_readers_search_hits_are_never_joined_to_task_facts(
+        self, store: TaskFactsStore, triage_on: bool, near_dup_on: bool,
+    ):
+        task_id = await store.add('Keep readers plain', status='done')
+        service = AsyncMock()
+        configure_triage_config(service, enabled=triage_on, near_dup_guard_enabled=near_dup_on)
+        configure_pass_through_add_memory(service)
+        service.search.return_value = SearchResults([
+            search_candidate(content=f'Task {task_id} remains pending', score=_BELOW_EVERY_BAND),
+        ])
+        server, interceptor = served(store, service)
+
+        reply = await server._tool_manager.call_tool('add_memory', {
+            'content': 'Leo prefers small commits', 'category': 'procedural_knowledge',
+            'agent_id': 'claude-task-10088', 'project_id': PROJECT,
+        })
+
+        service.search.assert_awaited()
+        service.add_memory.assert_awaited_once()
+        assert 'error_type' not in reply, reply
+        assert 'task_facts' not in reply
+        interceptor.get_task_facts.assert_not_awaited()
