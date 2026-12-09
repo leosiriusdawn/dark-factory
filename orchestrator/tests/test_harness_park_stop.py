@@ -831,6 +831,8 @@ class TestHarnessIdleWhilePaused:
         assert harness._lifecycle is not None
         harness._lifecycle.start_all = AsyncMock()
         harness._lifecycle.stop_all = AsyncMock()
+        # Startup step 1c0a reads rejoin stamps through the Scheduler.
+        harness.scheduler._mcp_session = HermeticMcpSession()
 
         harness._dismiss_stale_escalations = AsyncMock()
         harness._rehydrate_merge_halt = AsyncMock()
@@ -922,6 +924,8 @@ class TestHarnessRunForever:
         assert harness._lifecycle is not None
         harness._lifecycle.start_all = AsyncMock()
         harness._lifecycle.stop_all = AsyncMock()
+        # Startup step 1c0a reads rejoin stamps through the Scheduler.
+        harness.scheduler._mcp_session = HermeticMcpSession()
 
         harness._dismiss_stale_escalations = AsyncMock()
         harness._rehydrate_merge_halt = AsyncMock()

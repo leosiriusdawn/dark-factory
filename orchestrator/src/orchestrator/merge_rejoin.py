@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import enum
-from typing import TYPE_CHECKING
+import logging
+from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING, Any
 
-from shared.merge_rejoin_record import RejoinStamp
+from pydantic import ValidationError
+from shared.merge_rejoin_record import MergeRejoinRecord, RejoinStamp
 
 from orchestrator.event_store import EventType
 
@@ -18,7 +21,10 @@ __all__ = [
     'RejoinStep',
     'RejoinWrite',
     'emit_task_rejoined_merge',
+    'pending_stamps',
 ]
+
+logger = logging.getLogger(__name__)
 
 
 class RejoinWrite(enum.StrEnum):
@@ -66,3 +72,20 @@ def emit_task_rejoined_merge(
             'cause': cause.value if cause is not None else None,
         },
     )
+
+
+def pending_stamps(matches: Iterable[Mapping[str, Any]]) -> list[tuple[str, RejoinStamp]]:
+    """Each task's unconsumed stamp, from ``find_tasks_by_metadata`` rows carrying the record as ``matched_value``.
+
+    A malformed record is logged and skipped: it restores no hold.
+    """
+    stamps: list[tuple[str, RejoinStamp]] = []
+    for row in matches:
+        try:
+            record = MergeRejoinRecord.model_validate(row.get('matched_value'))
+        except ValidationError:
+            logger.warning('Task %s: malformed merge_rejoin record skipped', row.get('task_id'), exc_info=True)
+            continue
+        if record.stamp is not None:
+            stamps.append((str(row['task_id']), record.stamp))
+    return stamps
