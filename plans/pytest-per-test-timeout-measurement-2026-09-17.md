@@ -1589,7 +1589,10 @@ Until now the recorded worst was 268.76 s (task 13083 addendum).
 
 The scan's rows at or above 260 s, read first-hand on 2026-12-09 from the 177
 `data/verify-logs/*/*.fused-memory.timings-*.json` files in main's archive,
-stamps taken from each filename. All laptop, all passed.
+stamps taken from each filename. Only remote runs write those files
+(`attempt-N.remote-laptop.…`, `attempt-N.remote-verify-trial.…`); local rows
+sit in the `*.junit-*.xml.gz` archive, worst 184.337 s (self-check reading
+below). All rows listed are laptop, all passed.
 
 | seconds | run | stamp |
 |---|---|---|
@@ -1601,8 +1604,8 @@ stamps taken from each filename. All laptop, all passed.
 
 - The next row down is 238.515 s, which failed (task 9208 attempt-1), then
   229.51 s and below.
-- 68 rows in all: 67 laptop, and one verify-trial row of 59.606 s (task 7976
-  attempt-1).
+- 68 remote rows of this test in all: 67 laptop, and one verify-trial row of
+  59.606 s (task 7976 attempt-1). Local rows are not in that count.
 
 ### Why no retirement
 
