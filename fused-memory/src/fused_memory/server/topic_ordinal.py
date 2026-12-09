@@ -15,6 +15,7 @@ per-process, which holds because the server is the only sanctioned writer, as
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -27,7 +28,10 @@ __all__ = [
     'TopicMemberReader',
     'TopicOrdinal',
     'TopicOrdinalAllocator',
+    'TopicOrdinalUnavailable',
 ]
+
+logger = logging.getLogger(__name__)
 
 #: Server-owned: ``add_memory`` discards any value a caller supplies.
 TOPIC_ORDINAL_METADATA_KEY = f'{EXPERIMENTAL_KEY_PREFIX}topic_ordinal'
@@ -59,6 +63,18 @@ class TopicOrdinal:
         return {**(metadata or {}), TOPIC_ORDINAL_METADATA_KEY: self.ordinal}
 
 
+@dataclass(frozen=True)
+class TopicOrdinalUnavailable:
+    topic: str
+    reason: str
+
+    def to_ack(self) -> dict[str, Any]:
+        return {'topic': self.topic, 'unavailable': self.reason}
+
+    def stamped(self, metadata: Mapping[str, Any] | None) -> dict[str, Any]:
+        return dict(metadata or {})
+
+
 def _stamped_ordinal(row: object) -> int:
     metadata = row.get('metadata') if isinstance(row, Mapping) else None
     value = metadata.get(TOPIC_ORDINAL_METADATA_KEY) if isinstance(metadata, Mapping) else None
@@ -68,17 +84,46 @@ def _stamped_ordinal(row: object) -> int:
 
 
 class TopicOrdinalAllocator:
-    """Issues ordinals for one server; its high-water is keyed per (project, topic)."""
+    """Issues ordinals for one server; its high-water is keyed per (project, topic).
+
+    Fails open: when the topic's membership cannot be read in full, no ordinal
+    can be shown unique, so it returns :class:`TopicOrdinalUnavailable`, never
+    raises, and the write it was asked for still lands.
+    """
 
     def __init__(self) -> None:
         self._issued: dict[tuple[str, str], int] = {}
 
     async def allocate(
         self, reader: TopicMemberReader, *, project_id: str, topic: str,
-    ) -> TopicOrdinal:
-        rows = await reader.get_memories_by_metadata(
-            project_id=project_id, filters={'topic': topic}, limit=_MEMBER_SCAN_LIMIT,
-        )
+    ) -> TopicOrdinal | TopicOrdinalUnavailable:
+        try:
+            rows = await reader.get_memories_by_metadata(
+                project_id=project_id, filters={'topic': topic}, limit=_MEMBER_SCAN_LIMIT,
+            )
+        except Exception:
+            logger.warning(
+                'topic_ordinal: membership read failed for project=%r topic=%r; '
+                'the write lands unnumbered',
+                project_id, topic, exc_info=True,
+            )
+            return TopicOrdinalUnavailable(topic=topic, reason='membership read failed')
+        if not isinstance(rows, list):
+            logger.warning(
+                'topic_ordinal: membership read for project=%r topic=%r returned %s, '
+                'not a list; the write lands unnumbered',
+                project_id, topic, type(rows).__name__,
+            )
+            return TopicOrdinalUnavailable(topic=topic, reason='membership read returned no list')
+        if len(rows) >= _MEMBER_SCAN_LIMIT:
+            logger.warning(
+                'topic_ordinal: project=%r topic=%r filled the %d-row membership window, '
+                'so an ordinal could collide; the write lands unnumbered',
+                project_id, topic, _MEMBER_SCAN_LIMIT,
+            )
+            return TopicOrdinalUnavailable(
+                topic=topic, reason=f'membership fills the {_MEMBER_SCAN_LIMIT}-row scan window',
+            )
         key = (project_id, topic)
         floor = max(
             len(rows),
