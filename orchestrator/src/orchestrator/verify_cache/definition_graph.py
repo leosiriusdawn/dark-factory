@@ -9,9 +9,10 @@ never on an event-loop thread (INV-8), and each tree's graph is built from that 
 from __future__ import annotations
 
 import asyncio
+import posixpath
 import tomllib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import Protocol
@@ -19,6 +20,7 @@ from typing import Protocol
 from orchestrator.verify_cache.graph_parts import PartStore
 from orchestrator.verify_cache.source_model import (
     RULE_VERSION,
+    ImportBinding,
     Place,
     SourceModel,
     fallback_places,
@@ -48,17 +50,102 @@ class GraphFile:
 
 
 @dataclass(frozen=True)
+class Target:
+    """Where an import leads: a name defined in a file, or the module file itself when `name` is None."""
+
+    path: str
+    name: str | None
+
+
+@dataclass(frozen=True)
 class DefinitionGraph:
     tree: str
     rule_version: int
     files: Mapping[str, GraphFile]
     import_roots: tuple[str, ...]
+    _directories: frozenset[str] = field(init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'files', MappingProxyType(dict(sorted(self.files.items()))))
+        directories = {parent for path in self.files for parent in _ancestors(path)}
+        object.__setattr__(self, '_directories', frozenset(directories))
 
     def fallback_places(self) -> tuple[Place, ...]:
         return tuple(sorted(place for f in self.files.values() for place in fallback_places(f.model, f.path)))
+
+    def resolve(self, path: str, binding: ImportBinding, rest: tuple[str, ...]) -> Target | None:
+        """Where *binding* in the file at *path*, read through attribute chain *rest*, leads; None outside the tree."""
+        base = self._base(path, binding)
+        if base is None:
+            return None
+        statement_module = _join(base, *_parts(binding.module))
+        if binding.imported is not None:
+            submodule = _join(statement_module, binding.imported)
+            if not self._is_module(submodule):
+                return self._target(statement_module, binding.imported)
+            location = submodule
+        elif binding.alias:
+            location = statement_module
+        else:
+            location = _join(base, binding.module.split('.')[0])
+        for component in rest:
+            if not self._is_module(_join(location, component)):
+                return self._target(location, component)
+            location = _join(location, component)
+        return self._target(location, None)
+
+    def _base(self, path: str, binding: ImportBinding) -> str | None:
+        """The directory the import's own module is found under, or None when it is no module of the tree."""
+        if binding.level:
+            package = posixpath.dirname(path)
+            for _ in range(binding.level - 1):
+                package = posixpath.dirname(package)
+            return package
+        parts = _parts(binding.module)
+        candidates = [*self._own_directories(path), '', *self.import_roots]
+        for found in (self._module_file, self._is_module):
+            for candidate in candidates:
+                if found(_join(candidate, *parts)):
+                    return candidate
+        return None
+
+    def _own_directories(self, path: str) -> list[str]:
+        """A file under no import root also imports from its own directory and each ancestor, nearest first."""
+        if any(path.startswith(f'{root}/') for root in self.import_roots):
+            return []
+        return [directory for directory in _ancestors(path) if directory]
+
+    def _module_file(self, location: str) -> str | None:
+        for candidate in (f'{location}.py', _join(location, '__init__.py')):
+            if candidate in self.files:
+                return candidate
+        return None
+
+    def _is_module(self, location: str) -> bool:
+        """A module file, or a directory of the tree (a namespace package)."""
+        return self._module_file(location) is not None or location in self._directories
+
+    def _target(self, location: str, name: str | None) -> Target | None:
+        module_file = self._module_file(location)
+        return None if module_file is None else Target(module_file, name)
+
+
+def _ancestors(path: str) -> list[str]:
+    """The directories enclosing *path*, nearest first, ending with the repository root ''."""
+    found = []
+    directory = posixpath.dirname(path)
+    while directory:
+        found.append(directory)
+        directory = posixpath.dirname(directory)
+    return [*found, '']
+
+
+def _parts(module: str) -> list[str]:
+    return [part for part in module.split('.') if part]
+
+
+def _join(*parts: str) -> str:
+    return '/'.join(part for part in parts if part)
 
 
 def build_graph(tree: str, reader: TreeReader, store: PartStore, *, now: datetime) -> DefinitionGraph:
