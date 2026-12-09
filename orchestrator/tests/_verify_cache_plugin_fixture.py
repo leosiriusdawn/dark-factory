@@ -11,6 +11,7 @@ from pathlib import Path
 
 import df_access_classes
 import df_pytest_interception
+import df_test_observer
 import df_verify_cache_plugin
 from _git_fixtures import RepoSeed, build_repo
 from _orch_helpers import git_env_with_ceiling
@@ -41,12 +42,14 @@ _OUTER_SESSION_PREFIXES = ('DF_VERIFY_', 'PYTEST_', 'COV_CORE_', 'COVERAGE_')
 
 def plugin_seed_files() -> dict[str, str]:
     """The files every plugin-armed fixture repository needs: copies of
-    df_verify_cache_plugin, the interception layer it listens to and the access
-    classification table, a root conftest arming it, and a pytest.ini."""
+    df_verify_cache_plugin, the interception layer it listens to, the access
+    classification table and the function tracer it arms, a root conftest arming
+    it, and a pytest.ini."""
     return {
         'df_verify_cache_plugin.py': Path(df_verify_cache_plugin.__file__).read_text(encoding='utf-8'),
         'df_pytest_interception.py': Path(df_pytest_interception.__file__).read_text(encoding='utf-8'),
         'df_access_classes.py': Path(df_access_classes.__file__).read_text(encoding='utf-8'),
+        'df_test_observer.py': Path(df_test_observer.__file__).read_text(encoding='utf-8'),
         'pytest.ini': '[pytest]\n',
         'conftest.py': _ROOT_CONFTEST,
     }
