@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from orchestrator.junit_executions import MESSAGE_MAX_CHARS, leg_executions
 
+from orchestrator.junit_executions import MESSAGE_MAX_CHARS, leg_executions
 from orchestrator.verify_outcome_store import NodeExecution, Outcome
 
 
