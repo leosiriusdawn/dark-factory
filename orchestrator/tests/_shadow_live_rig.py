@@ -333,18 +333,6 @@ class LiveScheduler(FakeScheduler):
         return TaskAbsent() if task is None else TaskFound(task)
 
 
-class TaskReads:
-    """The coordinator's view of the scheduler, recording the id of every task it reads."""
-
-    def __init__(self, scheduler: LiveScheduler) -> None:
-        self._scheduler = scheduler
-        self.reads: list[str] = []
-
-    async def read_task(self, task_id: str, /) -> TaskFound | TaskAbsent:
-        self.reads.append(task_id)
-        return await self._scheduler.read_task(task_id)
-
-
 @dataclass(frozen=True)
 class PlanRead:
     """One read of production's plan by the coordinator, and the plan it got."""
@@ -553,7 +541,6 @@ class WiredRun:
     production: Production
     coordinator: ShadowCoordinator
     store: RunStore
-    reads: TaskReads
     plan_reads: PlanReads
 
     def cells(self, **filters: Any) -> list[ShadowCell]:
@@ -650,7 +637,6 @@ class LiveShadow:
             self._monkeypatch.setattr(shadow_wiring, 'shadow_isolation_available', lambda _config: isolation)
         if host is not None:
             self._monkeypatch.setattr(shadow_wiring, 'read_psi_sample', lambda **_: host)
-        reads = TaskReads(production.scheduler)
         store = RunStore(self._tmp / 'wired' / 'runs.db')
         coordinator = shadow_wiring.build_shadow_coordinator(
             production.config,
@@ -658,15 +644,14 @@ class LiveShadow:
             event_store=production.events,
             cost_store=self._costs,
             escalation_queue=None,
-            scheduler=reads,
+            scheduler=production.scheduler,
             git_ops=production.git_ops,
             usage_gate=self.usage_gate,
             run_id=RUN_ID,
         )
         assert coordinator is not None
         wired = WiredRun(
-            production=production, coordinator=coordinator, store=store, reads=reads,
-            plan_reads=plan_reads,
+            production=production, coordinator=coordinator, store=store, plan_reads=plan_reads,
         )
         self._wired.append(wired)
         return wired

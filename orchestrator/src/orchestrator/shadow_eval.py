@@ -936,7 +936,7 @@ class ShadowCoordinator:
         phase: WorkflowState,
         entering: bool,
         *,
-        production_plan: dict | None = None,
+        production_plan: dict | None,
     ) -> list[str]:
         shapes = self._triggered_shapes(phase, entering)
         if not shapes:
@@ -964,7 +964,7 @@ class ShadowCoordinator:
         shape: ShadowShape,
         name: str,
         *,
-        production_plan: dict | None = None,
+        production_plan: dict | None,
     ) -> str | None:
         """One (shape, candidate) attempt; a failure here never stops the others."""
         plan = production_plan if _runs_production_plan(shape) else None

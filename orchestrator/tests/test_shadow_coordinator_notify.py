@@ -285,7 +285,11 @@ class TestTheImplementerCellFreezesTheEdgePlan:
         with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
             await _planning_done(rig)
 
-        assert any(_TASK in record.getMessage() for record in caplog.records)
+        [record] = [r for r in caplog.records if 'production plan' in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert _TASK in record.args
+        assert record.exc_info is not None
+        assert record.exc_info[1] is rig.plans.raises
         [request] = rig.runner.prepared
         assert request.plan is None
 
