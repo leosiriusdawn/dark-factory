@@ -91,16 +91,16 @@ class DefinitionGraph:
         base = self._base(path, binding.module, binding.level)
         if base is None:
             return None
-        statement_module = _join(base, *_parts(binding.module))
-        if binding.imported is not None:
+        if (bound_module := binding.bound_module) is not None:
+            location = _join(base, *_parts(bound_module))
+        elif binding.imported is not None:
+            statement_module = _join(base, *_parts(binding.module))
             submodule = _join(statement_module, binding.imported)
             if not self._is_module(submodule):
                 return self._located(statement_module, binding.imported, rest)
             location = submodule
-        elif binding.alias or not rest:
-            location = statement_module
         else:
-            location = _join(base, binding.module.split('.')[0])
+            return None
         for index, component in enumerate(rest):
             if not self._is_module(_join(location, component)):
                 return self._located(location, component, rest[index + 1 :])
@@ -403,6 +403,10 @@ class _Walk:
             self._pending.extend(_Follow(path, binding, rest) for binding in bindings)
 
     def _follow(self, path: str, binding: ImportBinding, rest: tuple[str, ...]) -> None:
+        if not rest and binding.imported is None and binding.bound_module != binding.module:
+            loaded = self._graph.module_file(path, binding.module, binding.level)
+            if loaded is not None and loaded != path:
+                self._pending.append(_KeyWhole(loaded))
         located = self._graph.locate(path, binding, rest)
         if located is None:
             return
