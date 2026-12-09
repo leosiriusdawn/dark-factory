@@ -269,10 +269,13 @@ class TestShouldSkipEvidenceArm:
         assert escalation_id is not None
         return sink, queue, escalation_id
 
-    def test_other_evidence_commit_is_not_held(self, tmp_path):
+    def test_other_evidence_query_at_a_moved_reopen_keeps_the_memo(self, tmp_path):
         sink, _queue, _id = self._sink(tmp_path)
 
-        assert sink.should_skip('42', evidence_commit='def') is False
+        assert sink.should_skip(
+            '42', evidence_commit='def', reopen_at='2026-08-01T00:00:00+00:00',
+        ) is False
+        assert sink.should_skip('42') is True
 
     def test_mismatched_evidence_query_keeps_the_memo(self, tmp_path):
         sink, _queue, _id = self._sink(tmp_path)
