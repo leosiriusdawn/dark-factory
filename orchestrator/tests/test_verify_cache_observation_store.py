@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -10,16 +11,23 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _git_checkouts import main_checkout_with_lane
+from shared.project_layout import orchestrator_data_dir
 
 from orchestrator.offline_lane_records import EndedBy
 from orchestrator.verify_cache.observation_store import (
     RECORD_FORMAT,
+    RETENTION,
+    STORE_DIRNAME,
     CpuTimes,
     MalformedPassRecord,
     ModulePass,
     ObservationStore,
     Observed,
     PassRecord,
+    Pruned,
+    StoreMissing,
+    store_of,
 )
 
 pytestmark = pytest.mark.medium
@@ -153,3 +161,53 @@ class TestCpuTimes:
         subprocess.run([sys.executable, '-c', 'pass'], check=True)
         spent = CpuTimes.of_reaped_children().since(before)
         assert spent.user + spent.system > 0
+
+
+class TestStoreLocation:
+    def test_a_lane_s_store_is_in_its_main_checkout_s_data_directory(self, tmp_path: Path) -> None:
+        checkout, lane = main_checkout_with_lane(tmp_path)
+        assert store_of(lane) == ObservationStore(orchestrator_data_dir(checkout.resolve()) / STORE_DIRNAME)
+
+    def test_a_tree_whose_git_file_is_garbage_has_no_store_and_says_which_file(self, tmp_path: Path) -> None:
+        tree = tmp_path / 'tree'
+        tree.mkdir()
+        (tree / '.git').write_text('not a pointer\n')
+        missing = store_of(tree)
+        assert isinstance(missing, StoreMissing)
+        assert str(tree.resolve() / '.git') in missing.reason
+
+
+def _aged(path: Path, now: datetime, age: timedelta) -> Path:
+    stamp = (now - age).timestamp()
+    os.utime(path, (stamp, stamp), follow_symlinks=False)
+    return path
+
+
+class TestPrune:
+    def test_only_a_real_directory_past_retention_is_removed(self, tmp_path: Path, store: ObservationStore) -> None:
+        store.root.mkdir()
+        old = store.root / 'old'
+        old.mkdir()
+        (old / 'alpha.log').write_text('log\n')
+        young = store.root / 'young'
+        young.mkdir()
+        plain_file = store.root / 'note.txt'
+        plain_file.write_text('kept\n')
+        outside = tmp_path / 'outside'
+        outside.mkdir()
+        link = store.root / 'link'
+        link.symlink_to(outside, target_is_directory=True)
+        _aged(old, _STARTED, RETENTION + timedelta(days=1))
+        _aged(young, _STARTED, RETENTION - timedelta(days=1))
+        for path in (plain_file, outside, link):
+            _aged(path, _STARTED, RETENTION + timedelta(days=1))
+
+        assert store.prune(_STARTED) == Pruned(removed=(old,), failed=())
+        assert not old.exists()
+        assert young.is_dir()
+        assert plain_file.is_file()
+        assert link.is_symlink()
+        assert outside.is_dir()
+
+    def test_an_absent_store_prunes_nothing(self, store: ObservationStore) -> None:
+        assert store.prune(_STARTED) == Pruned(removed=(), failed=())
