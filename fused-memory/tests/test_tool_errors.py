@@ -21,8 +21,10 @@ from _hermetic_task_stack import hermetic_task_stack
 
 from fused_memory.backends.graphiti_client import IdentityLockBusy
 from fused_memory.backends.task_backend_errors import TaskmasterError
+from fused_memory.server.read_deadline import ReadDeadline, ReadDeadlineExceeded
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.utils.stage_trace import mark_stage
 
 # ---------------------------------------------------------------------------
 # Core contract (step-1 / step-2)
@@ -167,6 +169,38 @@ async def test_identity_lock_busy_renders_as_a_structured_refusal(caplog):
     assert record.exc_info is None
     assert record.getMessage().startswith('h ')
     assert 'dark_factory' in record.getMessage()
+
+
+@pytest.mark.timing(reason='the read deadline expiring is what the decorator renders')
+@pytest.mark.asyncio
+async def test_read_deadline_exceeded_renders_as_its_structured_reply(caplog):
+    """A read deadline is expected traffic under load (task 5913): the reply is the
+    exception's own wire shape, logged as one WARNING line naming the stalled stage."""
+    raised: list[ReadDeadlineExceeded] = []
+
+    @mcp_tool_errors('get_task')
+    async def h():
+        try:
+            async with ReadDeadline(deadline_s=0.01, retry_after_s=1.0).scope('get_task'):
+                with mark_stage('task_store.read_row'):
+                    await asyncio.Event().wait()
+        except ReadDeadlineExceeded as exceeded:
+            raised.append(exceeded)
+            raise
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        result = await h()
+
+    assert result == raised[0].to_error_dict()
+    assert result['error_type'] == 'ReadDeadlineExceeded'
+    assert result['retry_safe'] is True
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert len(matched) == 1
+    record = matched[0]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert record.getMessage().startswith('get_task ')
+    assert 'task_store.read_row' in record.getMessage()
 
 
 @pytest.mark.asyncio
