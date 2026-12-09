@@ -248,6 +248,9 @@ def test_a_walk_that_never_exits_is_stopped_on_its_own_time(tmp_path: Path) -> N
         _walk(stand_in, tmp_path, own_time_budget=1)
 
     assert raised.value.timeout == 1
+    pid = _decode(raised.value.stdout).strip()
+    assert pid.isdigit(), raised.value
+    assert any(pid in note for note in raised.value.__notes__), raised.value.__notes__
 
 
 def test_the_walks_wall_backstop_outlasts_the_verify_cap_and_fits_the_legs_ceiling(
