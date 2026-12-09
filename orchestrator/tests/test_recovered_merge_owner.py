@@ -762,16 +762,12 @@ _CONFLICT = MergeOutcome(status='conflict', reason='rebase conflict in app.py')
 _SHUTDOWN_STATUS = 'blocked'
 
 
-def _every_outcome_kind() -> list[tuple[str, MergeBlockCategory]]:
-    statuses = get_args(get_type_hints(MergeOutcome)['status'])
-    return [(status, category) for status in statuses for category in MergeBlockCategory]
-
-
 class TestRejoinOnNamesTheFixableOutcomes:
     def test_rejoin_kind_is_rejoin_on_for_every_status_and_category(self) -> None:
-        for status, category in _every_outcome_kind():
-            outcome = MergeOutcome(status=status, reason='x', block_category=category)
-            assert rejoin_kind(outcome) == REJOIN_ON.get((status, category)), (status, category)
+        for status in get_args(get_type_hints(MergeOutcome)['status']):
+            for category in MergeBlockCategory:
+                outcome = MergeOutcome(status=status, reason='x', block_category=category)
+                assert rejoin_kind(outcome) == REJOIN_ON.get((status, category)), (status, category)
 
     def test_rejoin_on_is_a_content_conflict_or_a_red_verify(self) -> None:
         expected = {('conflict', category): RejoinKind.CONTENT_CONFLICT for category in MergeBlockCategory}

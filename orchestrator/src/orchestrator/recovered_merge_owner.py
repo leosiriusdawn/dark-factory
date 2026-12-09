@@ -11,11 +11,14 @@ import asyncio
 import enum
 import functools
 import logging
-from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
 from escalation.models import Escalation
+from shared.merge_rejoin_record import MAX_REJOINS_BETWEEN_LANDINGS, RejoinKind, RejoinStamp
 from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
@@ -26,7 +29,13 @@ from orchestrator.merge_halt_escalation import (
     build_merge_halt_escalation_text,
     submit_halt_owning_escalation,
 )
-from orchestrator.merge_lane import MergeOutcome, QueuedBranch, is_merge_worker_shutdown
+from orchestrator.merge_lane import (
+    MergeBlockCategory,
+    MergeOutcome,
+    QueuedBranch,
+    is_merge_worker_shutdown,
+)
+from orchestrator.merge_rejoin import RejoinStep, RejoinWrite, emit_task_rejoined_merge
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
     SUCCESS_TRANSIENT_MERGE_STATUSES,
@@ -36,7 +45,6 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 
     from orchestrator.event_store import EventStore
-    from orchestrator.recovered_merge_holds import RecoveredMergeHolds
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +54,13 @@ __all__ = [
     'EntryWaiters',
     'InFlightEntries',
     'OutcomeTasks',
+    'REJOIN_ON',
     'RecoveredMergeOwner',
     'RecoveredRequest',
+    'RestoredHolds',
     'ScheduleCoro',
     'Settled',
+    'rejoin_kind',
 ]
 
 AGENT_ROLE = 'harness-recovered-merge-owner'
@@ -64,6 +75,19 @@ _BLOCKABLE_STATUSES: frozenset[str] = frozenset({
     TaskStatus.IN_PROGRESS, TaskStatus.PENDING,
 })
 
+REJOIN_ON: Mapping[tuple[str, MergeBlockCategory], RejoinKind] = MappingProxyType({
+    **{('conflict', category): RejoinKind.CONTENT_CONFLICT for category in MergeBlockCategory},
+    ('blocked', MergeBlockCategory.MERGE_NEEDS_REBASE): RejoinKind.CONTENT_CONFLICT,
+    ('blocked', MergeBlockCategory.POST_MERGE_VERIFY): RejoinKind.RED_VERIFY,
+})
+"""The outcomes a workflow can fix, keyed by ``(MergeOutcome.status, MergeOutcome.block_category)``."""
+
+
+def rejoin_kind(outcome: MergeOutcome) -> RejoinKind | None:
+    if is_merge_worker_shutdown(outcome):
+        return None
+    return REJOIN_ON.get((outcome.status, outcome.block_category))
+
 
 class RecoveredRequest(Protocol):
     @property
@@ -74,6 +98,18 @@ class RecoveredRequest(Protocol):
     def branch(self) -> QueuedBranch: ...
     @property
     def result(self) -> asyncio.Future[MergeOutcome]: ...
+    @property
+    def task_files(self) -> list[str] | None: ...
+    @property
+    def snapshot_tip(self) -> str | None: ...
+
+
+class RestoredHolds(Protocol):
+    """The start-up file holds of recovered requests; ``recovered_merge_holds.py::RecoveredMergeHolds`` is one."""
+
+    def holds(self, task_id: str, request_id: str, /) -> bool: ...
+    def release(self, task_id: str, request_id: str, /) -> None: ...
+    def hand_to_stamp(self, task_id: str, request_id: str, stamp: RejoinStamp, /) -> None: ...
 
 
 class EntryWaiters(Protocol):
@@ -96,6 +132,7 @@ class OutcomeTasks(Protocol):
     def is_actively_held(self, tid: str, /) -> bool: ...
     async def get_status(self, tid: str, /) -> str | None: ...
     async def clear_claim_then_set_status(self, tid: str, status: str, /) -> None: ...
+    async def stamp_rejoin_then_pend(self, tid: str, stamp: RejoinStamp, /) -> RejoinWrite: ...
 
 
 class ScheduleCoro(Protocol):
@@ -117,6 +154,7 @@ class Settled(enum.StrEnum):
     WORKFLOW_HELD = 'workflow_held'
     STATUS_MOVED = 'status_moved'
     TRANSIENT = 'transient'
+    REJOINED = 'rejoined'
     RAISED = 'raised'
 
 
@@ -143,10 +181,14 @@ class RecoveredMergeOwner:
       then blocks the task, or reconciles the landing for ``done_wip_recovery``, unless
       a workflow holds the task, whose row is then left to it.
     - Transient (``superseded``): left to the stranded sweep.
+    - Fixable failure (:data:`REJOIN_ON`): stamps the task's ``merge_rejoin`` record,
+      then pends it, so its own workflow re-enters the merge phase. At the rejoin
+      bound, or when the stamp does not reach the store, it is a durable failure.
     - Durable or unclassified failure: blocks the task and files one L1 under its block category.
     - Restored hold: the file hold *holds* restored for the task at start-up
       (task 10093) ends after the outcome is routed, and on a cancelled future.
-      Only the worker's shutdown outcome while *stopping* says the process is
+      A rejoin hands it to the stamp instead, which owns it until the task is
+      dispatched. The worker's shutdown outcome while *stopping* says the process is
       stopping leaves it held, for the next start to restore; mid-run, that
       outcome comes from a merger loop that restarts without re-reading the
       journal, so the hold ends and the stranded sweep can re-pend the task.
@@ -161,8 +203,9 @@ class RecoveredMergeOwner:
     merge_halt: MergeHaltControl | None
     in_flight: InFlightEntries
     event_store: EventStore | None = None
-    holds: RecoveredMergeHolds | None = None
+    holds: RestoredHolds | None = None
     stopping: Callable[[], bool] = lambda: False
+    branch_tip: Callable[[RecoveredRequest], Awaitable[str | None]] | None = None
 
     def adopt(self, requests: Iterable[RecoveredRequest], *, schedule: ScheduleCoro) -> None:
         for request in requests:
@@ -217,9 +260,14 @@ class RecoveredMergeOwner:
                 'Recovered merge request %s for task %s finished %s: %s',
                 request.request_id, request.task_id, outcome.status, settled.value,
             )
-        if settled is not Settled.WORKER_SHUTDOWN or not self.stopping():
+        if not self._keeps_hold(settled):
             self._release_hold(request)
         return settled
+
+    def _keeps_hold(self, settled: Settled) -> bool:
+        if settled is Settled.REJOINED:
+            return True
+        return settled is Settled.WORKER_SHUTDOWN and self.stopping()
 
     def _release_hold(self, request: RecoveredRequest) -> None:
         if self.holds is None:
@@ -251,6 +299,9 @@ class RecoveredMergeOwner:
             return await self._reconcile_landing(tid)
         if outcome.status in SUCCESS_TRANSIENT_MERGE_STATUSES:
             return Settled.TRANSIENT
+        kind = rejoin_kind(outcome)
+        if kind is not None:
+            return await self._rejoin(request, outcome, kind)
         if outcome.status not in DURABLE_MERGE_FAILURE_STATUSES:
             logger.error(
                 'Recovered merge request %s: UNCLASSIFIED merge status %r for task '
@@ -259,13 +310,75 @@ class RecoveredMergeOwner:
             )
         return await self._block_and_escalate(request, outcome)
 
+    async def _rejoin(
+        self, request: RecoveredRequest, outcome: MergeOutcome, kind: RejoinKind,
+    ) -> Settled:
+        tid = request.task_id
+        if await self.tasks.get_status(tid) not in _BLOCKABLE_STATUSES:
+            return Settled.STATUS_MOVED
+        stamp = RejoinStamp(
+            request_id=request.request_id,
+            outcome_kind=kind,
+            reason=outcome.reason,
+            tip=await self._tip(request),
+            stamped_at=datetime.now(UTC).isoformat(),
+            files=tuple(request.task_files or ()),
+        )
+        try:
+            written = await self.tasks.stamp_rejoin_then_pend(tid, stamp)
+        except Exception:
+            logger.warning(
+                'Task %s: the rejoin stamp for recovered merge request %s did not '
+                'reach the store; blocking instead', tid, request.request_id, exc_info=True,
+            )
+            return await self._block_and_escalate(request, outcome, extra_lines=(
+                'The rejoin stamp did not reach the store, so the task did not '
+                'rejoin its workflow.',
+            ))
+        if written is RejoinWrite.BOUND_REACHED:
+            return await self._block_and_escalate(request, outcome, extra_lines=(
+                f'The task already rejoined its workflow {MAX_REJOINS_BETWEEN_LANDINGS} '
+                'times since it last landed, the rejoin bound, so it is blocked instead.',
+            ))
+        self._hand_hold_to_stamp(request, stamp)
+        emit_task_rejoined_merge(self.event_store, task_id=tid, stamp=stamp, step=RejoinStep.STAMPED)
+        return Settled.REJOINED
+
+    async def _tip(self, request: RecoveredRequest) -> str | None:
+        if request.snapshot_tip:
+            return request.snapshot_tip
+        if self.branch_tip is None:
+            return None
+        try:
+            return await self.branch_tip(request)
+        except Exception:
+            logger.warning(
+                'Task %s: reading the branch tip for the rejoin stamp of recovered '
+                'merge request %s raised; stamping no tip', request.task_id,
+                request.request_id, exc_info=True,
+            )
+            return None
+
+    def _hand_hold_to_stamp(self, request: RecoveredRequest, stamp: RejoinStamp) -> None:
+        if self.holds is None:
+            return
+        try:
+            self.holds.hand_to_stamp(request.task_id, request.request_id, stamp)
+        except Exception:
+            logger.warning(
+                'Task %s: handing the hold restored for recovered merge request %s '
+                'to its rejoin stamp raised', request.task_id, request.request_id,
+                exc_info=True,
+            )
+
     async def _block_and_escalate(
-        self, request: RecoveredRequest, outcome: MergeOutcome,
+        self, request: RecoveredRequest, outcome: MergeOutcome, *,
+        extra_lines: Iterable[str] = (),
     ) -> Settled:
         attempt = await self._block_task(request)
         if attempt is None:
             return Settled.STATUS_MOVED
-        self._file_l1(request, outcome, extra_lines=(attempt.describe(),))
+        self._file_l1(request, outcome, extra_lines=(*extra_lines, attempt.describe()))
         return Settled.BLOCKED if attempt.written else Settled.BLOCK_UNWRITTEN
 
     async def _block_task(self, request: RecoveredRequest) -> _BlockAttempt | None:

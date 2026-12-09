@@ -7,6 +7,7 @@ import logging
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Protocol
 
+from shared.merge_rejoin_record import RejoinStamp
 from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
@@ -81,6 +82,7 @@ class RecoveredMergeHolds:
         self._lock_depth = lock_depth
         self._event_store = event_store
         self._restored: dict[str, str] = {}
+        self._stamped: dict[str, RejoinStamp] = {}
 
     def holds(self, task_id: str, request_id: str) -> bool:
         """True while *task_id*'s locks are this request's restored hold, never again once it was dispatched."""
@@ -95,6 +97,13 @@ class RecoveredMergeHolds:
             return
         del self._restored[task_id]
         self._tasks.release_restored_hold(task_id)
+
+    def hand_to_stamp(self, task_id: str, request_id: str, stamp: RejoinStamp) -> None:
+        """Make *stamp* the owner of this request's restored hold, which it keeps until the task is dispatched."""
+        if self._restored.get(task_id) != request_id:
+            return
+        del self._restored[task_id]
+        self._stamped[task_id] = stamp
 
     async def restore(self, requests: Iterable[RestorableRequest]) -> None:
         """Re-take each in-progress task's journalled files for its unfinished request.
