@@ -15,6 +15,7 @@ from _verify_cache_source_fixtures import MemoryTree, dedent_source, git_blob_id
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.verify_cache.definition_graph import (
+    Closure,
     ClosureItem,
     DefinitionGraph,
     GraphBuildError,
@@ -386,3 +387,131 @@ class TestClosureRow40:
         after = self._items(store, self._edit(path, old, new))
         assert _shape(before ^ after) == {(ItemKind.DEFINITION, path, moved)}
         assert len(before ^ after) == 2
+
+
+_WHOLE_FILES: dict[str, bytes] = {
+    'tests/test_mod.py': dedent_source(
+        '''
+        import pkg.alpha
+        from pkg.beta import B
+        from typing import TYPE_CHECKING
+
+        if TYPE_CHECKING:
+            from pkg.typed import Typed
+
+        try:
+            from pkg.gamma import G
+        except ImportError:
+            G = None
+
+
+        def test_it():
+            from pkg.local import L
+            return pkg.alpha.A, B, G, L
+        '''
+    ),
+    'tests/conftest.py': b'from pkg.fixtures import fx\n',
+    'pkg/__init__.py': b'',
+    'pkg/alpha.py': b'A = 1\n',
+    'pkg/beta.py': b'B = 1\n',
+    'pkg/typed.py': b'Typed = 1\n',
+    'pkg/gamma.py': b'G = 1\n',
+    'pkg/local.py': b'L = 1\n',
+    'pkg/fixtures.py': b'fx = 1\n',
+    'pkg/mod.py': b'V = 1\n',
+    'pkg/other.py': b'W = 1\n',
+    'uses_missing.py': b'from pkg.beta import missing\n\ndef f():\n    return missing\n',
+    'lazy.py': b'def __getattr__(name):\n    raise AttributeError(name)\n',
+    'uses_lazy.py': b'from lazy import thing\n\ndef f():\n    return thing\n',
+    'half_lazy.py': b'X = 1\n\ndef __getattr__(name):\n    raise AttributeError(name)\n',
+    'uses_half_lazy.py': b'from half_lazy import X\n\ndef f():\n    return X\n',
+    'registers.py': b'import pkg.mod as m\n\ndef f():\n    register(m)\n',
+    'imports_unused.py': b'import pkg.other\n',
+    'selfref.py': b'import selfref as me\n\ndef f():\n    return me\n',
+    'broken.py': b'def f(:\n',
+    'uses_broken.py': b'from broken import X\n\ndef f():\n    return X\n',
+    'star_src.py': b'S = 1\n',
+    'stars.py': b'from star_src import *\n\ndef f():\n    return 1\n',
+}
+
+
+def _whole_closure(tmp_path: Path, start: StartSet) -> Closure:
+    result = closure(_build(MemoryTree(_WHOLE_FILES), _store(tmp_path)), start)
+    whole = {item.path for item in result.items if item.kind is ItemKind.WHOLE_FILE}
+    leftover = {item for item in result.items if item.path in whole and item.kind is not ItemKind.WHOLE_FILE}
+    assert leftover == set(), 'per-name items survive inside a file keyed whole'
+    return result
+
+
+def _whole_paths(result: Closure) -> set[str]:
+    return {item.path for item in result.items if item.kind is ItemKind.WHOLE_FILE}
+
+
+_GETATTR = FallbackReason.MODULE_GETATTR
+
+
+class TestClosureWholeFiles:
+    def test_start_files_are_keyed_whole_and_follow_their_runtime_imports(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(whole=frozenset({'tests/test_mod.py', 'tests/conftest.py'})))
+        whole_items = {item for item in result.items if item.kind is ItemKind.WHOLE_FILE}
+        assert whole_items == {
+            ClosureItem(ItemKind.WHOLE_FILE, path, '', git_blob_id(_WHOLE_FILES[path]))
+            for path in ('tests/test_mod.py', 'tests/conftest.py')
+        }
+        definitions = {(item.path, item.name) for item in result.items if item.kind is ItemKind.DEFINITION}
+        assert {('pkg/alpha.py', 'A'), ('pkg/beta.py', 'B'), ('pkg/gamma.py', 'G'), ('pkg/fixtures.py', 'fx')} <= definitions
+        paths = {item.path for item in result.items}
+        assert 'pkg/typed.py' not in paths
+        assert 'pkg/local.py' not in paths
+
+    def test_a_function_local_import_is_followed_from_an_executed_function(self, tmp_path: Path) -> None:
+        start = StartSet(executed={'tests/test_mod.py': frozenset({'test_it'})}, whole=frozenset({'tests/test_mod.py'}))
+        result = _whole_closure(tmp_path, start)
+        assert (ItemKind.DEFINITION, 'pkg/local.py', 'L') in _shape(result.items)
+
+    def test_a_target_that_does_not_bind_the_name_is_keyed_whole(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'uses_missing.py': frozenset({'f'})}))
+        assert 'pkg/beta.py' in _whole_paths(result)
+
+    def test_a_target_with_a_module_getattr_is_keyed_whole_and_its_place_recorded(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'uses_lazy.py': frozenset({'f'})}))
+        assert 'lazy.py' in _whole_paths(result)
+        assert Place('lazy.py', '__getattr__', _GETATTR) in result.places
+
+    def test_an_entered_file_with_a_module_getattr_records_its_place(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'uses_half_lazy.py': frozenset({'f'})}))
+        assert (ItemKind.DEFINITION, 'half_lazy.py', 'X') in _shape(result.items)
+        assert 'half_lazy.py' not in _whole_paths(result)
+        assert Place('half_lazy.py', '__getattr__', _GETATTR) in result.places
+
+    def test_a_module_used_as_an_object_is_keyed_whole(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'registers.py': frozenset({'f'})}))
+        assert 'pkg/mod.py' in _whole_paths(result)
+
+    def test_an_unused_import_of_a_whole_file_keys_the_module_whole(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(whole=frozenset({'imports_unused.py'})))
+        assert 'pkg/other.py' in _whole_paths(result)
+
+    def test_a_reference_to_the_file_itself_keys_nothing_extra(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'selfref.py': frozenset({'f'})}))
+        assert _whole_paths(result) == set()
+
+    def test_an_unparsed_target_is_keyed_whole(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'uses_broken.py': frozenset({'f'})}))
+        assert 'broken.py' in _whole_paths(result)
+
+    def test_a_star_import_target_of_an_entered_file_is_keyed_whole(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'stars.py': frozenset({'f'})}))
+        assert 'star_src.py' in _whole_paths(result)
+
+    def test_a_start_path_the_graph_lacks_is_an_absent_file(self, tmp_path: Path) -> None:
+        start = StartSet(executed={'gone.py': frozenset({'f'})}, whole=frozenset({'also_gone.py'}))
+        result = _whole_closure(tmp_path, start)
+        assert {item for item in result.items if item.kind is ItemKind.ABSENT_FILE} == {
+            ClosureItem(ItemKind.ABSENT_FILE, 'also_gone.py', '', ''),
+            ClosureItem(ItemKind.ABSENT_FILE, 'gone.py', '', ''),
+        }
+
+    def test_an_executed_qualname_the_file_lacks_keys_the_file_whole(self, tmp_path: Path) -> None:
+        result = _whole_closure(tmp_path, StartSet(executed={'pkg/beta.py': frozenset({'renamed'})}))
+        assert _whole_paths(result) == {'pkg/beta.py'}
