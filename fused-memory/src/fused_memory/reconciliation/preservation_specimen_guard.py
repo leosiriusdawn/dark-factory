@@ -64,9 +64,9 @@ evidence beside the reset request.
 
 LEAF CONTRACT.  This module imports only from
 ``standing_decision_constants`` (for the one genuinely shared fact, the
-``investigation_outcome`` mem0 kind), ``flag_identity`` (the shared flag
-task-id parser), ``flag_shape`` (the leaf ``contains_any_casefolded``
-matcher), ``services.store_records`` (for the canonical raw-payload content
+``investigation_outcome`` mem0 kind), ``flag_identity`` (the shared
+task-id parser and ``FlagTypeFamily``), ``flag_shape`` (the leaf
+``contains_any_casefolded`` matcher), ``services.store_records`` (for the canonical raw-payload content
 extractor), ``shared.task_statuses`` (the closed status vocabulary),
 type-only ``models.reconciliation`` (the journal run shape) and,
 optionally, ``escalation.dedupe.file_or_fold_l1``.  It reaches
@@ -75,9 +75,11 @@ nothing in ``stages/``, ``middleware/`` or ``prompts/``; the consolidator
 layer call in.  It performs detection only — it drops flags, never writes tasks or
 memories.
 
-WHAT "DISTINCTIVE" MEANS HERE, AND WHY IT IS CHECKED.  Both token families are
-matched as casefolded SUBSTRINGS, so their safety rests entirely on holding
-phrases that appear in no unrelated text — the same precondition
+WHAT "DISTINCTIVE" MEANS HERE, AND WHY IT IS CHECKED.  Both vocabularies are
+matched as casefolded SUBSTRINGS: the stranded flag_type vocabulary is a
+STEMS ``FlagTypeFamily``, and the preservation family stays a prose
+substring matcher.  So their safety rests entirely on holding phrases that
+appear in no unrelated text — the same precondition
 ``standing_decision_constants.GROUNDS_TOKEN_FAMILIES``' comment makes of its
 own stems, and for the same reason: a member that fires outside its class does
 not merely add noise, it silently DROPS that finding.  The bias is
@@ -99,7 +101,11 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 
 from shared.task_statuses import TaskStatus
 
-from fused_memory.reconciliation.flag_identity import parse_flag_subject
+from fused_memory.reconciliation.flag_identity import (
+    FamilyMatch,
+    FlagTypeFamily,
+    parse_flag_subject,
+)
 from fused_memory.reconciliation.flag_shape import contains_any_casefolded
 from fused_memory.reconciliation.standing_decision_constants import (
     MEM0_KIND_INVESTIGATION_OUTCOME,
@@ -134,7 +140,7 @@ __all__ = [
     'PRESERVED_SPECIMEN_COMPONENTS_KEY',
     'STRANDED_ACTION_TARGET_FAMILY',
     'STRANDED_ACTION_VERB_FAMILY',
-    'STRANDED_FLAG_TOKEN_FAMILY',
+    'STRANDED_FLAG_FAMILY',
     'UNRESOLVED_CORROBORATION_STREAK_THRESHOLD',
     'UNRESOLVED_CORROBORATION_SUBJECT',
     'UNRESOLVED_TASK_IDS_STAT',
@@ -184,14 +190,15 @@ PRESERVATION_TOKEN_FAMILY: tuple[str, ...] = (
     'hand-recovery evidence loss',
 )
 
-#: Stems identifying a flag_type as a member of the stranded/reset class.
-#:
-#: ONE stem, not an enumerated list of namings: ``'strand'`` is a substring of
-#: ``task_stranded_no_claimant``, ``task_stranded_no_claimant_heartbeat`` and
-#: ``stranded_merge_phase_liveness`` alike.  That is the whole point — the
-#: naming drifts every few cycles and the stem does not.  Checked against the
-#: live flag_type vocabulary: no unrelated flag_type contains it.
-STRANDED_FLAG_TOKEN_FAMILY: tuple[str, ...] = ('strand',)
+#: The flag_type stems of the stranded/reset class.  ONE stem, not a list of
+#: namings: ``'strand'`` is inside every observed naming, which drifts every few
+#: cycles while the stem does not.  No unrelated live flag_type contains it.
+STRANDED_FLAG_FAMILY = FlagTypeFamily(
+    name='stranded',
+    spellings=frozenset({'strand'}),
+    drift_tokens=frozenset({'claimant', 'stuck', 'liveness'}),
+    match=FamilyMatch.STEMS,
+)
 
 #: Second, orthogonal channel: what the finding ASKS FOR.  A flag_type nobody
 #: has seen yet still makes the stranded claim if its suggested action is to
@@ -357,9 +364,9 @@ def flag_asserts_stranded(flag: Any) -> bool:
 
     Two orthogonal channels, OR'd, because neither is sufficient alone:
 
-    1. **Vocabulary** — ``flag['flag_type']`` contains a
-       :data:`STRANDED_FLAG_TOKEN_FAMILY` stem.  Catches the namings already
-       observed, and any future one built on the same word.
+    1. **Vocabulary** — :data:`STRANDED_FLAG_FAMILY` matches
+       ``flag['flag_type']``.  Catches the namings already observed, and any
+       future one built on the same word.
     2. **Requested action** — the flag asks to move the task out of
        ``in-progress``: ONE of ``suggested_action``/``description`` holds both
        a :data:`STRANDED_ACTION_VERB_FAMILY` verb and a
@@ -391,7 +398,7 @@ def flag_asserts_stranded(flag: Any) -> bool:
     """
     if not isinstance(flag, dict):
         return False
-    if contains_any_casefolded(flag.get('flag_type'), STRANDED_FLAG_TOKEN_FAMILY):
+    if STRANDED_FLAG_FAMILY.matches(flag.get('flag_type')):
         return True
     return _requests_reset_out_of_in_progress(flag)
 
@@ -937,6 +944,9 @@ async def filter_preservation_specimen_flags(
         for flag in batch
     ]
     candidates = sorted({tid for _, task_ids in candidacy for tid in task_ids})
+    STRANDED_FLAG_FAMILY.log_drift(
+        batch, log_event='reconciliation.preservation_specimen_filter_possible_drift',
+    )
     if not candidates:
         return PreservationSuppressionResult(
             kept_flags=batch, suppressed_by_task={}, citations_by_task={},
