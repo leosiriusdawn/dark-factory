@@ -5699,6 +5699,9 @@ class VerifyResult:
     # Off-wire, since the paths are this host's; a runner ships their cut
     # tables as `case_timings` instead (orchestrator/src/orchestrator/leg_timings.py).
     junit_reports: tuple[JunitReportRef, ...] = remote_gate.off_wire_field(default=(), compare=False)
+    # Task 12332: the key of this run's rows in orchestrator/src/orchestrator/verify_outcome_store.py,
+    # None when the run recorded nothing; off-wire because a runner records no rows.
+    run_key: str | None = remote_gate.off_wire_field(default=None, compare=False)
     case_timings: tuple[LegCaseTimings, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None

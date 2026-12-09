@@ -1091,6 +1091,7 @@ class LocalRunner:
                 cache_record=scoped.cache_record,
                 cache_mode=scoped.cache_mode,
                 junit_reports=scoped.junit_reports,
+                run_key=scoped.run_key,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):

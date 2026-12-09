@@ -247,9 +247,12 @@ class EventType(StrEnum):
     #                _build_deep_chain, not by build_chain, so it covers the
     #                whole build: lane acquisition, the sequential merges, and
     #                the asyncio.timeout wrapper's overhead.
-    # PLUS three always-present, nullable keys (task 5651): plan_hash,
-    # cache_mode and units, defined by
+    # PLUS four always-present, nullable keys: plan_hash, cache_mode and units
+    # (task 5651) and run_key (task 12332), defined by
     # orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields.
+    # run_key names the run's rows in
+    # orchestrator/src/orchestrator/verify_outcome_store.py, None when the run
+    # recorded none.
     # PLUS two always-present, nullable keys (task 8523): runner_reason (why
     # the verify ran on that host) and base_relation (what the merge was built
     # on); vocabulary in orchestrator/src/orchestrator/merge_verify_facts.py,
@@ -304,7 +307,8 @@ class EventType(StrEnum):
     # merged onto CURRENT main.  task_id-keyed; data is defined by
     # orchestrator/src/orchestrator/verify_evidence.py::workflow_verify_event_data,
     # and VerifySite there names every emitting site and what each reader
-    # makes of its rows.  A 2752 checkpoint hit emits
+    # makes of its rows.  Its run_key (task 12332, via verify_event_fields)
+    # names the run's rows in orchestrator/src/orchestrator/verify_outcome_store.py.  A 2752 checkpoint hit emits
     # phase_skipped(verify, reason='durable_verified_green') INSTEAD of this
     # row.  A non-orchestrator path (/merge-queue, /unblock, /do) emits it only
     # through merge_request(verified_green=True); without that vouch it is
