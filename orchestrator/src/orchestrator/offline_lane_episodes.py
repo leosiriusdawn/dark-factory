@@ -593,7 +593,7 @@ class LaneEngine:
         by_head: dict[str, dict[str, DebtContext]] = {}
         for recovery in found:
             node, episode = recovery.node, recovery.episode
-            if debt_decision(node, observation.command, episode, covering) is DebtDecision.ELIGIBLE:
+            if debt_decision(node, observation.command, episode, covering, evidence=()) is DebtDecision.ELIGIBLE:
                 context = await self._debt_context(node, DebtTrigger.recovered, observation, episode, current=None)
                 by_head.setdefault(recovery.evidence_head, {})[node] = context
         for head, eligible in by_head.items():
@@ -646,7 +646,8 @@ class LaneEngine:
         undecided: list[str] = []
         for node in outcome.cleared:
             episode = before.episodes.get(node)
-            match debt_decision(node, observation.command, episode, covering):
+            evidence = (observation.detect, observation.confirm)
+            match debt_decision(node, observation.command, episode, covering, evidence=evidence):
                 case DebtDecision.ELIGIBLE:
                     eligible[node] = await self._debt_context(
                         node, DebtTrigger.cleared, observation, episode, current=observation,
@@ -661,6 +662,9 @@ class LaneEngine:
                         observation.command, node, episode.covering_task_id if episode else None, covering.error,
                     )
                     undecided.append(node)
+                case DebtDecision.STARVED:
+                    logger.info('offline-lane: %s: %s cleared after a starved harness timeout; owes no flake debt',
+                                observation.command, node)
                 case DebtDecision.NEVER:
                     pass
         return eligible, tuple(undecided)
