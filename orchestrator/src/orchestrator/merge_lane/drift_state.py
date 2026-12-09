@@ -42,7 +42,8 @@ class DriftSample:
     """The commit an owed check runs, the verdict that chose it, and each leg's result.
 
     A leg whose result is None is still owed a run. The remote leg runs on
-    *first_host*, the host whose verdict was sampled.
+    *remote_host*: *first_host*, the host whose verdict was sampled, unless the
+    leg was moved off a first host it could not claim.
     """
 
     merge_sha: str
@@ -51,10 +52,26 @@ class DriftSample:
     first_host: str
     local: VerifyResult | None = None
     remote: VerifyResult | None = None
+    remote_moved_to: str | None = None
 
     def __post_init__(self) -> None:
         _require(bool(self.merge_sha), 'a sample names its commit', merge_sha=self.merge_sha)
         _require(bool(self.first_host), 'a sample names its first host', first_host=self.first_host)
+        _require(
+            self.remote_moved_to != '', 'a moved remote leg names its host',
+            remote_moved_to=self.remote_moved_to,
+        )
+
+    @property
+    def remote_host(self) -> str:
+        return self.remote_moved_to or self.first_host
+
+    def remote_moved(self, host: str) -> DriftSample:
+        _require(
+            self.remote is None, 'only an owed remote leg moves host',
+            merge_sha=self.merge_sha, host=host,
+        )
+        return dataclasses.replace(self, remote_moved_to=host)
 
     @property
     def pending_legs(self) -> tuple[DriftLeg, ...]:
@@ -125,6 +142,11 @@ class DriftCheckState:
         assert self.sample is not None
         return dataclasses.replace(self, sample=self.sample.recorded(leg, result))
 
+    def with_remote_moved(self, host: str) -> DriftCheckState:
+        _require(self.sample is not None, 'a remote leg moves on a sample; there is no sample', host=host)
+        assert self.sample is not None
+        return dataclasses.replace(self, sample=self.sample.remote_moved(host))
+
     def concluded(self) -> DriftCheckState:
         """The owed check reached an outcome: nothing is owed until the next cadence multiple."""
         return dataclasses.replace(self, owed=False, sample=None, owed_landings=0)
@@ -161,7 +183,15 @@ def _sample_from_wire(raw: object) -> DriftSample | None:
         first_host=_typed(raw, 'first_host', str),
         local=_leg_from_wire(raw.get('local')),
         remote=_leg_from_wire(raw.get('remote')),
+        remote_moved_to=_moved_to_from_wire(raw),
     )
+
+
+def _moved_to_from_wire(raw: dict[str, Any]) -> str | None:
+    # Task 11001's format never moved a remote leg.
+    if raw.get('remote_moved_to') is None:
+        return None
+    return _typed(raw, 'remote_moved_to', str)
 
 
 def _owed_from_wire(data: dict[str, Any]) -> bool:
@@ -199,6 +229,7 @@ def _state_to_wire(state: DriftCheckState) -> dict[str, Any]:
             'first_host': sample.first_host,
             'local': _leg_to_wire(sample.local),
             'remote': _leg_to_wire(sample.remote),
+            'remote_moved_to': sample.remote_moved_to,
         },
     }
 
