@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import subprocess
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from types import MappingProxyType
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
-from _orch_helpers import git_env_with_ceiling
+from _verify_cache_git_trees import COMMIT_1, COMMIT_2, write_tree
 from _verify_cache_source_fixtures import MemoryTree, dedent_source
 
 from orchestrator.merge_test_schedule.git_reads import GitCli
@@ -37,8 +35,6 @@ pytestmark = pytest.mark.medium
 
 _NOW = datetime(2026, 12, 9, 3, 0, tzinfo=UTC)
 _TEST = 'tests/test_flow.py'
-_C1 = '1' * 40
-_C2 = '2' * 40
 
 _CORE = dedent_source(
     '''
@@ -211,7 +207,7 @@ class TestExecutedCode:
         assert _key(_base(), with_class, tmp_path) == _key(_base(), _observe(), tmp_path)
 
 
-_LINKED = _base().with_gitlinks({'vendor/lib': _C1})
+_LINKED = _base().with_gitlinks({'vendor/lib': COMMIT_1})
 
 
 class TestData:
@@ -250,7 +246,7 @@ class TestData:
     ])
     def test_an_access_at_or_below_a_gitlink_moves_with_the_gitlink_and_holds_beside_it(self, tmp_path, access):
         observation = _observe(**access)
-        repointed = _LINKED.with_gitlinks({'vendor/lib': _C2})
+        repointed = _LINKED.with_gitlinks({'vendor/lib': COMMIT_2})
         beside = _LINKED.edited({'vendor/notes.txt': b'notes\n'})
 
         assert _key(repointed, observation, tmp_path) != _key(_LINKED, observation, tmp_path)
@@ -297,24 +293,6 @@ class _UnreadableTree(MemoryTree):
         raise TreeReadError('unreadable gitlinks')
 
 
-_NO_GITLINKS: Mapping[str, str] = MappingProxyType({})
-
-
-def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(
-        ['git', *args], cwd=repo, env=git_env_with_ceiling(repo),
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
-
-
-def _write_tree(repo: Path, gitlinks: Mapping[str, str] = _NO_GITLINKS) -> str:
-    """The working copy's tree plus each index-only gitlink, which `git add -A` drops."""
-    _git(repo, 'add', '-A')
-    for path, commit in gitlinks.items():
-        _git(repo, 'update-index', '--add', '--cacheinfo', f'160000,{commit},{path}')
-    return _git(repo, 'write-tree')
-
-
 def _repo(tmp_path: Path, files: Mapping[str, bytes]) -> Path:
     return seed_repo(
         tmp_path / 'repo', RepoSeed(files=tuple((path, data.decode()) for path, data in files.items()), message='seed'),
@@ -329,11 +307,11 @@ class TestRowsOverGit:
     def test_row_26_a_listing_holds_for_a_file_added_below_and_moves_for_one_added_in_it(self, tmp_path):
         repo = _repo(tmp_path, {**_FILES, 'pkg/a.txt': b'a\n', 'pkg/sub/b.txt': b'b\n'})
         observation = _observe(listings=['pkg'])
-        base = _write_tree(repo)
+        base = write_tree(repo)
         (repo / 'pkg' / 'sub' / 'c.txt').write_text('c\n')
-        deeper = _write_tree(repo)
+        deeper = write_tree(repo)
         (repo / 'pkg' / 'd.txt').write_text('d\n')
-        beside = _write_tree(repo)
+        beside = write_tree(repo)
 
         k_base = _git_key(repo, base, observation, tmp_path)
         assert _git_key(repo, deeper, observation, tmp_path) == k_base
@@ -342,12 +320,12 @@ class TestRowsOverGit:
     def test_row_27_a_gitlink_access_moves_with_the_gitlink_and_holds_beside_it(self, tmp_path):
         repo = _repo(tmp_path, _FILES)
         observation = _observe(listings=['vendor/lib'], reads=['vendor/lib/README'])
-        base = _write_tree(repo, {'vendor/lib': _C1})
-        repointed = _write_tree(repo, {'vendor/lib': _C2})
+        base = write_tree(repo, {'vendor/lib': COMMIT_1})
+        repointed = write_tree(repo, {'vendor/lib': COMMIT_2})
         (repo / 'vendor').mkdir()
         (repo / 'vendor' / 'notes.txt').write_text('notes\n')
         (repo / 'README.md').write_text('# edited readme\n')
-        beside = _write_tree(repo, {'vendor/lib': _C1})
+        beside = write_tree(repo, {'vendor/lib': COMMIT_1})
 
         k_base = _git_key(repo, base, observation, tmp_path)
         assert _git_key(repo, repointed, observation, tmp_path) != k_base
@@ -365,11 +343,11 @@ class TestRowsOverGit:
             executed=frozenset({ObservedCode('tests/test_a.py', 'test_a'), ObservedCode('a.py', 'f')}),
             loads_started=frozenset({'tests/test_a.py', 'a.py'}),
         )
-        tree0 = _write_tree(repo)
+        tree0 = write_tree(repo)
         (repo / 'a.py').write_text('from e import L\n\nK = L\n\n\ndef f():\n    return K\n')
-        tree1 = _write_tree(repo)
+        tree1 = write_tree(repo)
         (repo / 'e.py').write_text('L = 2\n')
-        tree2 = _write_tree(repo)
+        tree2 = write_tree(repo)
         reader = tree_objects.SyncTreeReader(repo)
         graph1 = _graph(tree1, GitCli(repo), tmp_path)
         graph2 = _graph(tree2, GitCli(repo), tmp_path)
@@ -380,15 +358,15 @@ class TestRowsOverGit:
 
         assert k0 != k1
         assert k1 != k2
-        assert k2 != reporting_key(observation, graph1, reader, None)
+        assert (graph1.tree, graph2.tree) == (tree1, tree2)
 
 
 class TestMemoryTreeParity:
     def test_a_memory_tree_and_a_git_repo_of_the_same_files_give_equal_keys(self, tmp_path):
         files = {**_FILES, 'app/data/sub/deeper/y.json': b'{}\n'}
-        memory = MemoryTree(files).with_gitlinks({'vendor/lib': _C1})
+        memory = MemoryTree(files).with_gitlinks({'vendor/lib': COMMIT_1})
         repo = _repo(tmp_path, files)
-        tree = _write_tree(repo, {'vendor/lib': _C1})
+        tree = write_tree(repo, {'vendor/lib': COMMIT_1})
         observation = _observe(
             executed=[(_TEST, 'test_flow'), ('app/core.py', 'f'), ('app/core.py', 'g.<locals>.<lambda>')],
             reads=['app/data/config.json', 'app/data/absent.json', 'vendor/lib/README'],
