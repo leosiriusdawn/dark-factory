@@ -66,7 +66,7 @@ class _Wedge:
 
 class _ScopedWorkflow:
     """A workflow whose ``run()`` is a real CancellationScope over *body* with one
-    terminal-cleanup entry, ``stop_claimant_heartbeat``; a hard-cancel exit is
+    terminal-cleanup entry, ``terminal_cleanup``; a hard-cancel exit is
     surfaced as the slot's CancelledError."""
 
     def __init__(
@@ -80,7 +80,7 @@ class _ScopedWorkflow:
 
     async def run(self) -> None:
         scope = CancellationScope(
-            asyncio.Event(), [('stop_claimant_heartbeat', self._cleanup)],
+            asyncio.Event(), [('terminal_cleanup', self._cleanup)],
             cancel_grace_secs=CLEANUP_GRACE,
         )
         with contextlib.suppress(WorkflowCancelled):
@@ -252,7 +252,7 @@ async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(
             assert l1s[0].level == 1
             assert l1s[0].severity == 'blocking'
             culprit_line = l1s[0].detail.splitlines()[0]
-            assert culprit_line.startswith(f'Culprit: {SLOT}/stop_claimant_heartbeat at ')
+            assert culprit_line.startswith(f'Culprit: {SLOT}/terminal_cleanup at ')
             assert CANCEL_IMMUNE_FILE in culprit_line
             assert culprit_line.endswith(' in ignore_cancels_until')
             assert f'{SLOT}:\n' in l1s[0].detail, 'the slot task itself is listed too'

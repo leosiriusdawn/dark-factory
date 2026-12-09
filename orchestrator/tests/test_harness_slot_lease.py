@@ -108,7 +108,7 @@ class _WedgedWorkflow:
 
     async def run(self) -> None:
         scope = CancellationScope(
-            asyncio.Event(), [('stop_claimant_heartbeat', self._cleanup)], cancel_grace_secs=CLEANUP_GRACE,
+            asyncio.Event(), [('terminal_cleanup', self._cleanup)], cancel_grace_secs=CLEANUP_GRACE,
         )
         with contextlib.suppress(WorkflowCancelled):
             await scope.supervise(_ignore_cancels_until(self._release))

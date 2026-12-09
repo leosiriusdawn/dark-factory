@@ -4,10 +4,10 @@ Reify tasks 4289 and 6151 logged ``Task DONE``, ignored three soft cancels and
 the hard-cancel, and held a workflow slot and their module locks until the next
 restart: an entry of the terminal cleanup was stuck in an await that absorbed
 the single ``cancel()`` it was sent. This drives a real ``TaskWorkflow`` to DONE
-through ``Harness._run_slot`` with a claimant-heartbeat write that survives one
-cancel (the shape of an MCP call whose connection strands a cancel), so
-``stop_claimant_heartbeat`` wedges exactly that way, then hard-cancels it as the
-terminal-status watcher does.
+through ``Harness._run_slot`` with a steward whose ``stop()`` survives one cancel
+(the shape of an MCP call whose connection strands a cancel), so ``stop_steward``,
+the first terminal-cleanup entry, wedges exactly that way, then hard-cancels it
+as the terminal-status watcher does.
 """
 
 from __future__ import annotations
@@ -21,7 +21,6 @@ import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from _workflow_helpers import (
     AgentStub,
-    FakeScheduler,
     _build_harness,
     _build_workflow,
     _derive_meta_root_like_production,
@@ -44,32 +43,22 @@ TID = '42'
 GRACE = 0.5
 BARRIER = 45.0
 WEDGE_ALONE_OR_WITH_THE_GIT_CLEANUP = (
-    ['stop_claimant_heartbeat'],
-    ['stop_claimant_heartbeat', 'cleanup_done_worktree'],
+    ['stop_steward'],
+    ['stop_steward', 'cleanup_done_worktree'],
 )
 
 
-class _HeartbeatSurvivesOneCancel(FakeScheduler):
-    """A claimant-heartbeat refresh that never returns and absorbs the first cancel."""
+class _StewardStopSurvivesOneCancel:
+    """A steward whose ``stop()`` never returns and absorbs the first cancel."""
 
     def __init__(self) -> None:
-        super().__init__()
-        self.cancel_absorbed = asyncio.Event()
+        self.stop_entered = asyncio.Event()
 
-    async def set_task_claimant(
-        self,
-        task_id: str,
-        *,
-        claimant_run_id: str | None = None,
-        heartbeat_at: str | None = None,
-    ) -> None:
-        if claimant_run_id is not None or heartbeat_at is None:
-            await super().set_task_claimant(task_id, claimant_run_id=claimant_run_id, heartbeat_at=heartbeat_at)
-            return
+    async def stop(self) -> None:
+        self.stop_entered.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            self.cancel_absorbed.set()
             await asyncio.Event().wait()
 
 
@@ -83,7 +72,6 @@ def config(tmp_path: Path) -> OrchestratorConfig:
         max_concurrent_tasks=1,
         git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
         sandbox=SandboxConfig(enabled=False),
-        claimant_heartbeat_interval_secs=0.01,
         terminal_cleanup_cancel_grace_secs=GRACE,
     )
 
@@ -126,9 +114,9 @@ async def _hard_cancel_a_slot_wedged_after_done(
             passed=True, test_output='OK', lint_output='', type_output='', summary='All checks passed',
         )),
     )
-    workflow, fake_scheduler = _build_workflow(config, git_ops, assignment, stub)
-    wedging_scheduler = _HeartbeatSurvivesOneCancel()
-    monkeypatch.setattr(workflow, 'scheduler', wedging_scheduler)
+    workflow, _fake_scheduler = _build_workflow(config, git_ops, assignment, stub)
+    wedging_steward = _StewardStopSurvivesOneCancel()
+    monkeypatch.setattr(workflow, '_steward', wedging_steward)
 
     harness = _build_harness(config)
     scheduler = Scheduler(config)
@@ -143,11 +131,11 @@ async def _hard_cancel_a_slot_wedged_after_done(
     with patch('orchestrator.harness.build_workflow', return_value=workflow):
         slot = asyncio.create_task(harness._run_slot(assignment, SlotLease(assignment.task_id, harness.scheduler, sem)), name=f'workflow-{TID}')
         await wait_responsive(
-            wedging_scheduler.cancel_absorbed.wait(), timeout=BARRIER,
-            label='DONE-phase cleanup wedges on the heartbeat',
+            wedging_steward.stop_entered.wait(), timeout=BARRIER,
+            label='DONE-phase cleanup wedges on the steward stop',
         )
         assert workflow.state == WorkflowState.DONE
-        assert not slot.done(), 'terminal cleanup should be wedged on the heartbeat'
+        assert not slot.done(), 'terminal cleanup should be wedged on the steward stop'
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 3 * GRACE + 5.0
@@ -161,7 +149,7 @@ async def _hard_cancel_a_slot_wedged_after_done(
 def _assert_released_with_the_wedge_abandoned(unwound: _Unwound) -> list[str]:
     """The wedge is always abandoned; cleanup_done_worktree, the only later entry here that waits on real git, may legitimately overrun the test's short grace too.
 
-    The other entries are instant in this harness: no steward, no escalation queue, no warm-lane pool so release_lane returns at once, and a synchronous cleanup_config_dir.
+    The other entries are instant in this harness: no escalation queue, no warm-lane pool so release_lane returns at once, and a synchronous cleanup_config_dir.
     """
     assert unwound.slot.done(), 'the hard-cancelled slot never unwound'
     assert not unwound.slot.cancelled()
@@ -197,4 +185,4 @@ async def test_a_cleanup_entry_that_also_overruns_its_grace_is_abandoned_with_th
     unwound = await _hard_cancel_a_slot_wedged_after_done(
         config, monkeypatch, _WorktreeCleanupNeverReturns(config.git, config.project_root),
     )
-    assert _assert_released_with_the_wedge_abandoned(unwound) == ['stop_claimant_heartbeat', 'cleanup_done_worktree']
+    assert _assert_released_with_the_wedge_abandoned(unwound) == ['stop_steward', 'cleanup_done_worktree']

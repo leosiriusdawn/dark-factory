@@ -3052,30 +3052,19 @@ class TestSetupWiresLanePlanSymlink:
         wf.artifacts = None  # setup builds the real meta_root-backed instance
 
         # Non-terminal live status so the pre-empt guard passes; async stubs
-        # for the claimant/heartbeat writes setup performs.
+        # for the claimant stamp setup performs.
         wf.scheduler.get_status = AsyncMock(return_value='pending')
         wf.scheduler.set_task_status = AsyncMock()
         wf.scheduler.update_task = AsyncMock(return_value=True)
-        wf.scheduler.set_task_claimant = AsyncMock()
-        # Large heartbeat interval → the background loop sleeps (never fires
-        # its MagicMock-scheduler write) until we cancel it in teardown.
-        wf.config.claimant_heartbeat_interval_secs = 3600.0
 
-        try:
-            await wf._setup_worktree_and_artifacts('branch')
+        await wf._setup_worktree_and_artifacts('branch')
 
-            lane_plan = worktree / '.task' / 'plan.json'
-            assert lane_plan.is_symlink()
-            expected_meta = _meta_root_for_worktree(worktree)
-            assert lane_plan.resolve() == (expected_meta / 'plan.json').resolve()
-            # It resolves under the durable meta-root sibling, not the worktree.
-            assert str(expected_meta) in str(os.readlink(lane_plan))
-        finally:
-            hb = getattr(wf, '_claimant_heartbeat_task', None)
-            if hb is not None:
-                hb.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await hb
+        lane_plan = worktree / '.task' / 'plan.json'
+        assert lane_plan.is_symlink()
+        expected_meta = _meta_root_for_worktree(worktree)
+        assert lane_plan.resolve() == (expected_meta / 'plan.json').resolve()
+        # It resolves under the durable meta-root sibling, not the worktree.
+        assert str(expected_meta) in str(os.readlink(lane_plan))
 
 
 class TestUnionTrainScopeAlphaStrip:
