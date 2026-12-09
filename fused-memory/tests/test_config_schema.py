@@ -176,6 +176,42 @@ class TestServerConfigGracefulShutdownTimeoutBudgetValidation:
         assert config.graceful_shutdown_timeout == 14
 
 
+class TestServerConfigLogLevels:
+    """ServerConfig.log_levels: per-logger level overrides, validated at load."""
+
+    def test_default_is_empty(self):
+        assert ServerConfig().log_levels == {}
+
+    def test_valid_entries_round_trip(self):
+        levels = {'fused_memory.recon_state.event_journal': 'DEBUG', 'httpx': 'WARNING'}
+        assert ServerConfig(log_levels=levels).log_levels == levels
+
+    def test_unknown_level_name_is_rejected_informatively(self):
+        with pytest.raises(ValidationError) as excinfo:
+            ServerConfig(log_levels={'fused_memory.recon_state.event_journal': 'chatty'})  # type: ignore[dict-item]
+        message = str(excinfo.value)
+        assert 'log_levels' in message
+        assert 'chatty' in message
+
+    def test_lowercase_level_name_is_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            ServerConfig(log_levels={'fused_memory.recon_state.event_journal': 'debug'})  # type: ignore[dict-item]
+        message = str(excinfo.value)
+        assert 'log_levels' in message
+        assert 'debug' in message
+
+    def test_env_json_merges_with_yaml_server_block_and_keeps_name_case(self, tmp_path, monkeypatch):
+        config_file = tmp_path / 'config.yaml'
+        config_file.write_text(yaml.dump({'server': {'port': 9999}}))
+        monkeypatch.setenv('CONFIG_PATH', str(config_file))
+        monkeypatch.setenv(
+            'SERVER__LOG_LEVELS', '{"fused_memory.recon_state.Event_Journal": "DEBUG"}'
+        )
+        config = FusedMemoryConfig()
+        assert config.server.log_levels == {'fused_memory.recon_state.Event_Journal': 'DEBUG'}
+        assert config.server.port == 9999
+
+
 class TestLLMConfigProvider:
     """Tests for LLMConfig.provider Literal validation."""
 
