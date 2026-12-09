@@ -328,7 +328,9 @@ requirements, each from a first-hand finding:
    window already exist (`task_ground_truth.py:274`, `harness.py:248`,
    `dashboard/data/tasks.py:283`, `live_workflow_detector.py:270`, `artifacts.py:1339` as `600.0`),
    and this PRD's own authoring measurement used a sixth value (300 s). ζ imports α's exported
-   `DEFAULT_CLAIMANT_HEARTBEAT_TTL` (INV-5 `no-lockstep-duplication`).
+   `DEFAULT_CLAIMANT_HEARTBEAT_TTL` (INV-5 `no-lockstep-duplication`). Since task 10941 that
+   constant and the dispatch gate's TTL both derive from one rule,
+   `shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS`.
 3. **Structured output.** `--json` emits a machine-readable census
    (`{status, tier, task_id, claimant_run_id, heartbeat_at, measured_at}` per row plus totals)
    alongside the human print, per the house pattern at
@@ -480,6 +482,12 @@ past the TTL, the reconcile sweep classifies the row stranded, and dispatch can 
 worktree. That is precisely the hazard D2 exists to prevent, traded for cosmetic tidiness. (An
 earlier revision of this paragraph prescribed "ahead of the terminal write"; that prescription was
 wrong and is withdrawn.)
+
+*2026-12-09, task 10941:* the per-workflow loop is gone.
+`orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease` now refreshes every held task's
+heartbeat from one loop per orchestrator process. The lease refreshes `heartbeat_at` only, and skips
+a task it has dropped. A `(NULL, timestamp)` residue after a done write therefore lasts until the
+lease's next reconcile clears it, and C4-E1's claimant-only form is unaffected.
 
 It ships as an **executable predicate, not prose**: α exports
 `violates_terminal_claimant_invariant(task)` from `shared/src/shared/task_claimant.py`, and β's
