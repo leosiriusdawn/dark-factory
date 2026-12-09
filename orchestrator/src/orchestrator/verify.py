@@ -99,6 +99,7 @@ from orchestrator.narrow_gate_class import (
     classify_docs_change,
 )
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.open_file_limit import current_open_file_limit
 from orchestrator.pytest_temp_root import private_pytest_temp_root
 from orchestrator.pytest_timeout_plugin import pytest_timeout_ruled_out
 from orchestrator.relocated_scopes import relocated_scopes
@@ -3129,7 +3130,7 @@ def _require_launch_refusal_is_red(
 ) -> None:
     if cmd is None or rc == 0 or timed_out:
         raise ValueError(
-            f'leg {str(label)!r}: scope_launch_refused requires a red leg whose '
+            f'leg {str(label)!r}: launch_refused requires a red leg whose '
             'launch was attempted (cmd set, rc != 0, not timed out); '
             f'got cmd={cmd!r}, rc={rc}, timed_out={timed_out}'
         )
@@ -3138,18 +3139,18 @@ def _require_launch_refusal_is_red(
 def classify_leg(
     slot: LegSlot, rc: int, output: str, timed_out: bool, cmd: str | None, *,
     event_channel: VerifyEventChannel | None = None,
-    scope_launch_refused: bool = False,
+    launch_refused: bool = False,
 ) -> FailureCategory:
     """The ONE per-leg classifier. ``classify_failure`` answers what the tool's
     OUTPUT says (and the leg's *event_channel*, when present); this adds what
     only verify knows: the leg's slot, that verify interposed the shell, and
-    that verify's scope launcher refused to start the command
-    (*scope_launch_refused*, from ``ScopeLaunchRefused``). A refused leg is
-    ENV_TRANSIENT before any output is read: the output is the launcher's, not
-    the command's. Otherwise this rewrites only the UNKNOWN_TEST_FAILURE
-    fall-through, so every more specific diagnosis survives.
+    that the command never started (*launch_refused*, from ``LaunchRefused``).
+    A refused leg is ENV_TRANSIENT before any output is read: the output is the
+    launcher's or the spawn error's, not the command's. Otherwise this rewrites
+    only the UNKNOWN_TEST_FAILURE fall-through, so every more specific
+    diagnosis survives.
     """
-    if scope_launch_refused:
+    if launch_refused:
         _require_launch_refusal_is_red(slot, rc, timed_out, cmd)
         return FailureCategory.ENV_TRANSIENT
     tool = _tool_for_cmd(cmd)
@@ -3173,12 +3174,12 @@ def _classify_failing_legs(
     by_slot = {leg[0]: leg for leg in legs}
     _, test_rc, _, _, test_cmd, _, _ = by_slot[LegSlot.TEST]
     categories: dict[LegSlot, FailureCategory] = {}
-    for slot, rc, output, timed_out, cmd, event_channel, scope_launch_refused in by_slot.values():
+    for slot, rc, output, timed_out, cmd, event_channel, launch_refused in by_slot.values():
         if rc == 0:
             continue
         if (
             slot is LegSlot.TYPE
-            and not scope_launch_refused
+            and not launch_refused
             and _type_leg_read_partially_provisioned_venv(
                 rc, output, timed_out, cmd, test_rc=test_rc, test_cmd=test_cmd,
                 event_channel=event_channel,
@@ -3188,7 +3189,7 @@ def _classify_failing_legs(
         else:
             categories[slot] = classify_leg(
                 slot, rc, output, timed_out, cmd, event_channel=event_channel,
-                scope_launch_refused=scope_launch_refused,
+                launch_refused=launch_refused,
             )
     return categories
 
@@ -5373,9 +5374,9 @@ class CheckRun:
     # result, started_at and duration_secs are that attempt's first pass's
     # (the env-recovery retry, task 5624). LAST field, as above.
     carried_over: bool = False
-    # True when verify's scope launcher refused to start this leg's command
-    # (task 7339). LAST field, as above, and kept out of ``to_dict``.
-    scope_launch_refused: bool = False
+    # True when this leg's command never started: ``LaunchRefused`` (tasks
+    # 7339, 6329). LAST field, as above, and kept out of ``to_dict``.
+    launch_refused: bool = False
     # C4 (task 6355): shape and states at verify_command_resources.py::CommandResources.
     # None when no single command ran (skipped, or segmented: see segments[].resources).
     resources: 'CommandResources | None' = None
@@ -5386,7 +5387,7 @@ class CheckRun:
                 f'CheckRun {str(self.label)!r}: a check that never ran (cmd=None) '
                 'cannot be carried over'
             )
-        if self.scope_launch_refused:
+        if self.launch_refused:
             _require_launch_refusal_is_red(self.label, self.rc, self.timed_out, self.cmd)
 
     @classmethod
@@ -5553,7 +5554,7 @@ class VerifyAttempt:
         return _classify_failing_legs(
             (
                 slot, check.rc, check.output, check.timed_out, check.cmd,
-                check.event_channel, check.scope_launch_refused,
+                check.event_channel, check.launch_refused,
             )
             for slot, check in checks
         )
@@ -7175,10 +7176,12 @@ async def _discover_relocated_scopes(
     return relocated
 
 
-class ScopeLaunchRefused(NamedTuple):
-    """The triple ``_run_cmd`` returns when its systemd-run scope launcher exited
-    without exec'ing the command; *output* is the launcher's own. The leg never
-    started, so ``classify_leg`` makes it ENV_TRANSIENT."""
+class LaunchRefused(NamedTuple):
+    """The triple ``_run_cmd`` returns when the command never started: its
+    systemd-run scope launcher exited without exec'ing it, or the spawn raised
+    an infra-class OSError (``_INFRA_ERRNOS``, e.g. EMFILE) before any process
+    existed. *output* is the launcher's own or the spawn error's, so
+    ``classify_leg`` makes the leg ENV_TRANSIENT."""
 
     rc: int
     output: str
@@ -7189,8 +7192,19 @@ def _exited_outcome(
     rc: int, output: str, handshake: ScopeLaunchHandshake | None,
 ) -> tuple[int, str, bool]:
     if rc != 0 and handshake is not None and handshake.launcher_exited_before_exec():
-        return ScopeLaunchRefused(rc, output)
+        return LaunchRefused(rc, output)
     return rc, output, False
+
+
+def _failed_outcome(cmd: str, exc: Exception, *, spawned: bool) -> tuple[int, str, bool]:
+    output = f'Command failed: {exc}'
+    if spawned or not _is_infra_oserror(exc):
+        return 1, output, False
+    logger.warning(
+        'verify command %r never started: its spawn raised %s (open-file limit %s)',
+        cmd, exc, current_open_file_limit(),
+    )
+    return LaunchRefused(1, output)
 
 
 def _launch_scope_unit(use_cgroup_scope: bool, scope_tag: str | None) -> str | None:
@@ -7228,8 +7242,10 @@ async def _run_cmd(
 ) -> tuple[int, str, bool]:
     """Run a shell command, return (returncode, combined output, timed_out).
 
-    The triple is a ``ScopeLaunchRefused`` when the scope launcher exited
-    without ever starting the command (``scope_launch_handshake.py``).
+    The triple is a ``LaunchRefused`` when the command never started: its
+    scope launcher exited without exec'ing it (``scope_launch_handshake.py``),
+    or the spawn raised an infra-class OSError (``_INFRA_ERRNOS``) before any
+    process existed.
 
     A scoped command with a *capture* records its C4 resources
     (``orchestrator/src/orchestrator/verify_command_resources.py``).
@@ -7561,7 +7577,7 @@ async def _run_cmd(
         raise
     except Exception as e:
         await _reap_command_subtree(proc, pgid, scope_unit, capture)
-        return 1, f'Command failed: {e}', False
+        return _failed_outcome(cmd, e, spawned=proc is not None)
     finally:
         if handshake is not None:
             handshake.close()
@@ -7573,11 +7589,11 @@ async def _run_cmd(
 _CHAIN_BUDGET_EXHAUSTED = 'chain wall-clock budget exhausted before this segment started'
 
 
-def _segments_red_only_from_scope_launch_refusal(segments: list[dict]) -> bool:
-    """Whether a segmented leg's every red is a refused scope launch: at least
-    one segment refused, and every other segment passed."""
-    return any(seg['scope_launch_refused'] for seg in segments) and all(
-        seg['scope_launch_refused'] or seg['status'] == 'passed' for seg in segments
+def _segments_red_only_from_launch_refusal(segments: list[dict]) -> bool:
+    """Whether a segmented leg's every red is a refused launch: at least one
+    segment refused, and every other segment passed."""
+    return any(seg['launch_refused'] for seg in segments) and all(
+        seg['launch_refused'] or seg['status'] == 'passed' for seg in segments
     )
 
 
@@ -7620,8 +7636,8 @@ async def _run_segmented(
       the return statement.
     * ``segments`` is one flat JSON-native dict per segment
       (index/label/cwd/cmd/status/rc/timed_out/duration_secs/skip_reason/
-      scope_launch_refused, the last True when *run_one* returned a
-      ``ScopeLaunchRefused``; ``run_verification`` adds each segment's ``xdist`` at its call site),
+      launch_refused, the last True when *run_one* returned a
+      ``LaunchRefused``; ``run_verification`` adds each segment's ``xdist`` at its call site),
       which rides on ``CheckRun.segments`` into the persisted
       ``.task/verify/attempt-N[.<prefix>].summary.json`` (via ``to_dict`` ->
       ``_build_summary_payload``'s per-command entries) and into the aggregated
@@ -7668,7 +7684,7 @@ async def _run_segmented(
                 'timed_out': False,
                 'duration_secs': 0.0,
                 'skip_reason': _CHAIN_BUDGET_EXHAUSTED,
-                'scope_launch_refused': False,
+                'launch_refused': False,
             })
             blocks.append(_segment_output_block(results[-1], len(segments), ''))
             continue
@@ -7717,7 +7733,7 @@ async def _run_segmented(
             'timed_out': seg_timed_out,
             'duration_secs': duration,
             'skip_reason': None,
-            'scope_launch_refused': isinstance(result, ScopeLaunchRefused),
+            'launch_refused': isinstance(result, LaunchRefused),
         })
         blocks.append(_segment_output_block(results[-1], len(segments), out))
 
@@ -9067,7 +9083,7 @@ async def run_verification(
                     }
                     for seg in segment_dicts
                 ]
-                scope_launch_refused = _segments_red_only_from_scope_launch_refusal(
+                launch_refused = _segments_red_only_from_launch_refusal(
                     segment_dicts,
                 )
                 resources = None
@@ -9089,7 +9105,7 @@ async def run_verification(
                     capture, label=label, segment=None, started_at=started_at,
                 )
                 rc, out, timed_out_flag = outcome
-                scope_launch_refused = isinstance(outcome, ScopeLaunchRefused)
+                launch_refused = isinstance(outcome, LaunchRefused)
             # Both branches converge here, still INSIDE the slot and one
             # statement after the command returned. The clock and the load
             # window close at the SAME instant, so `duration_secs` and
@@ -9211,7 +9227,7 @@ async def run_verification(
                 grant, slot_taken=slot_taken, released=slot_released,
                 rc=rc, timed_out=timed_out_flag,
             ),
-            scope_launch_refused=scope_launch_refused,
+            launch_refused=launch_refused,
             resources=resources,
         )
 
@@ -13275,7 +13291,7 @@ async def _collect_only_rc(
     except Exception:
         logger.warning('node_id_collections: collecting %s in %s raised', target, tree, exc_info=True)
         return None
-    if isinstance(outcome, ScopeLaunchRefused) or outcome[2]:
+    if isinstance(outcome, LaunchRefused) or outcome[2]:
         return None
     return outcome[0]
 
