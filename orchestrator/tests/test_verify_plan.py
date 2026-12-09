@@ -622,9 +622,9 @@ class TestDeriveVerifyPlanTaskRoleFloor:
             test_command='uv run --directory orchestrator pytest tests/',
             lint_command='uv run --directory orchestrator ruff check src/',
         )
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
-            SOURCE_ONLY_DIFF, [mc], None, reader, role='task', list_pkg_tests=list_pkg_tests,
+            SOURCE_ONLY_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -682,10 +682,10 @@ class TestDeriveVerifyPlanTaskRoleFloor:
             SOURCE_ONLY_DIFF[0],
             'shared/src/shared/another_module.py',
         ]
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
             files, [mc_a, mc_b, mc_c], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
 
         run_a = _run_for(plan, 'orchestrator', 'pytest:')
@@ -716,9 +716,9 @@ class TestDeriveVerifyPlanTaskRoleFloor:
                 'uv run --project orchestrator --directory orchestrator pyright src/ tests/'
             ),
         )
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
-            STRUCTURAL_DIFF, [mc], None, reader, role='task', list_pkg_tests=list_pkg_tests,
+            STRUCTURAL_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
         )
 
         pytest_run = _run_for(plan, 'orchestrator', 'pytest:')
@@ -760,7 +760,7 @@ MIXED_STRUCTURAL_DIFF: list[str] = [
 
 # Task 7253 (gate-5702 ruling): the task-role arm narrows to the touched
 # collectable tests plus the owning module's whole-tree guard family, which
-# derive_verify_plan enumerates through a `list_pkg_tests` seam. These stand in
+# derive_verify_plan enumerates through its path-keyed `list_py_under` seam. These stand in
 # for verify.py's worktree lister and reader. Never build a lister here by
 # globbing a directory: the census guard (test_whole_tree_scan_timeout_guard.py)
 # would read this module as a whole-tree scanner and demand the WHOLE_TREE_SCAN_TEST_TIMEOUT mark.
@@ -785,12 +785,12 @@ _OLD_FLOOR_SOURCE_ONLY_REASON = (
 
 
 def _guard_family_seams(extra: dict[str, str] | None = None):
-    """``(worktree_reader, list_pkg_tests)`` over a fake orchestrator test tree.
+    """``(worktree_reader, list_py_under)`` over a fake test tree.
 
     The tree holds the two guard modules, one unmarked test, and *extra*; every
-    other path reads through :func:`fake_worktree_reader`. The lister answers
-    the sorted orchestrator test files for prefix ``'orchestrator'`` and ``[]``
-    for any other module.
+    other path reads through :func:`fake_worktree_reader`. The lister maps a
+    worktree-root-relative path to the sorted ``.py`` files of the tree at or
+    under it.
     """
     contents = {
         _GUARD_A: _GUARD_MARK_SOURCE,
@@ -804,14 +804,12 @@ def _guard_family_seams(extra: dict[str, str] | None = None):
             return contents[path]
         return fake_worktree_reader(path)
 
-    def list_pkg_tests(prefix: str) -> list[str]:
-        if prefix != 'orchestrator':
-            return []
+    def list_py_under(path: str) -> list[str]:
         return sorted(
-            p for p in contents if p.startswith('orchestrator/tests/') and p.endswith('.py')
+            p for p in contents if p.endswith('.py') and (p == path or p.startswith(f'{path}/'))
         )
 
-    return reader, list_pkg_tests
+    return reader, list_py_under
 
 
 class TestDeriveVerifyPlanTaskRoleFloorMixedDiff:
@@ -847,9 +845,9 @@ class TestDeriveVerifyPlanTaskRoleFloorMixedDiff:
             test_command='uv run --directory orchestrator pytest tests/',
             lint_command='uv run --directory orchestrator ruff check src/',
         )
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
-            MIXED_SOURCE_DIFF, [mc], None, reader, role='task', list_pkg_tests=list_pkg_tests,
+            MIXED_SOURCE_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -876,10 +874,10 @@ class TestDeriveVerifyPlanTaskRoleFloorMixedDiff:
                 'uv run --project orchestrator --directory orchestrator pyright src/ tests/'
             ),
         )
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
             MIXED_STRUCTURAL_DIFF, [mc], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
 
         pytest_run = _run_for(plan, 'orchestrator', 'pytest:')
@@ -906,9 +904,9 @@ class TestDeriveVerifyPlanTaskRoleFloorMixedDiff:
             test_command='uv run --directory orchestrator pytest tests/',
             lint_command='uv run --directory orchestrator ruff check src/',
         )
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
-            MIXED_SOURCE_DIFF, [mc], None, reader, role='merge', list_pkg_tests=list_pkg_tests,
+            MIXED_SOURCE_DIFF, [mc], None, reader, role='merge', list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -952,9 +950,9 @@ class TestDeriveVerifyPlanTaskRoleFloorMixedDiff:
             test_command='uv run --directory orchestrator pytest tests/',
             lint_command='uv run --directory orchestrator ruff check src/',
         )
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
-            MIXED_SOURCE_DIFF, [mc], None, reader, role='task', list_pkg_tests=list_pkg_tests,
+            MIXED_SOURCE_DIFF, [mc], None, reader, role='task', list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -996,11 +994,11 @@ class TestDeriveVerifyPlanTaskRoleFloorMixedDiff:
             test_command='uv run --directory escalation pytest tests/',
             lint_command='uv run --directory escalation ruff check src/',
         )
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
             [*MIXED_SOURCE_DIFF, 'shared/tests/test_sibling.py'],
             [mc_orch, mc_shared, mc_esc], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
 
         # The touched-production module takes the narrowed floor...
@@ -1041,10 +1039,10 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
         """THE RULING'S MERGE PIN: the workflow.py + new-test diff that the
         task role narrows is the module's full suite at the merge gate, which
         is what makes the narrowing safe."""
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
             MIXED_STRUCTURAL_DIFF, [self._MC], _FULL_BREADTH_CONFIG, reader, role='merge',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -1058,12 +1056,12 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
     )
     def test_a_new_scanner_joins_the_family_without_a_code_change(self, marks: str):
         new_scanner = 'orchestrator/tests/test_brand_new_scanner.py'
-        reader, list_pkg_tests = _guard_family_seams({
+        reader, list_py_under = _guard_family_seams({
             new_scanner: f'import pytest\npytestmark = {marks}\n',
         })
         plan = derive_verify_plan(
             SOURCE_ONLY_DIFF, [self._MC], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -1071,41 +1069,41 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
         assert run.scoped_targets == (new_scanner, *_GUARD_FAMILY)
 
     def test_a_marked_file_pytest_cannot_collect_is_not_in_the_family(self):
-        reader, list_pkg_tests = _guard_family_seams({
+        reader, list_py_under = _guard_family_seams({
             'orchestrator/tests/conftest.py': _GUARD_MARK_SOURCE,
             'orchestrator/tests/guard_data.py': _GUARD_MARK_SOURCE,
         })
         plan = derive_verify_plan(
             SOURCE_ONLY_DIFF, [self._MC], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
         assert run.scoped_targets == _GUARD_FAMILY
 
     def test_a_touched_guard_module_is_listed_once(self):
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = derive_verify_plan(
             [SOURCE_ONLY_DIFF[0], _GUARD_A], [self._MC], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
         assert run.scoped_targets == _GUARD_FAMILY
 
     @pytest.mark.parametrize(
-        'list_pkg_tests',
+        'list_py_under',
         [
             pytest.param(None, id='no-lister'),
             pytest.param(lambda prefix: [], id='empty-listing'),
             pytest.param(lambda prefix: [_PLAIN_TEST], id='no-marked-module'),
         ],
     )
-    def test_no_guard_family_falls_back_to_the_full_suite_floor(self, list_pkg_tests):
+    def test_no_guard_family_falls_back_to_the_full_suite_floor(self, list_py_under):
         reader, _ = _guard_family_seams()
         plan = derive_verify_plan(
             SOURCE_ONLY_DIFF, [self._MC], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -1127,7 +1125,7 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
     )
 
     def test_an_entirely_deselected_narrowed_selection_falls_back_to_the_full_suite(self):
-        reader, list_pkg_tests = _guard_family_seams({
+        reader, list_py_under = _guard_family_seams({
             'orchestrator/pyproject.toml': ORCH_SHAPED_PYPROJECT,
             _GUARD_A: self._DESELECTED_GUARD_SOURCE,
             _GUARD_B: self._DESELECTED_GUARD_SOURCE,
@@ -1135,7 +1133,7 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
         })
         plan = derive_verify_plan(
             MIXED_SOURCE_DIFF, [self._MC], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -1149,13 +1147,13 @@ class TestDeriveVerifyPlanTaskRoleGuardFamily:
     def test_a_partly_deselected_narrowed_selection_stays_narrowed(self):
         """Control: only the touched test is deselected, so the family still
         collects and the run stays FILE_SCOPED."""
-        reader, list_pkg_tests = _guard_family_seams({
+        reader, list_py_under = _guard_family_seams({
             'orchestrator/pyproject.toml': ORCH_SHAPED_PYPROJECT,
             _TOUCHED_TEST: self._DESELECTED_TEST_SOURCE,
         })
         plan = derive_verify_plan(
             MIXED_SOURCE_DIFF, [self._MC], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = _run_for(plan, 'orchestrator', 'pytest:')
         assert run is not None
@@ -2301,11 +2299,11 @@ class TestDeriveVerifyPlanBehaviouralArtifacts:
         role: Literal['merge', 'task'] = 'task',
         *,
         reader=fake_worktree_reader,
-        list_pkg_tests=None,
+        list_py_under=None,
     ) -> VerifyPlan:
         return derive_verify_plan(
             files, ARTIFACT_MODULES if modules is None else modules, None, reader,
-            role=role, list_pkg_tests=list_pkg_tests,
+            role=role, list_py_under=list_py_under,
         )
 
     @staticmethod
@@ -2369,9 +2367,9 @@ class TestDeriveVerifyPlanBehaviouralArtifacts:
         assert _is_trivial_plan(self._plan([UNBLOCK_SKILL], [moda]))
 
     def test_consumer_tests_join_the_task_role_floor_selection(self):
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         plan = self._plan(
-            [*SOURCE_ONLY_DIFF, UNBLOCK_SKILL], reader=reader, list_pkg_tests=list_pkg_tests,
+            [*SOURCE_ONLY_DIFF, UNBLOCK_SKILL], reader=reader, list_py_under=list_py_under,
         )
 
         run = _run_for(plan, 'orchestrator', 'pytest:')
@@ -2790,7 +2788,7 @@ def _assert_scoped_targets_invariant(plan, files: list[str], label: str) -> None
        SKIPPED/TRIVIAL never ran.
     2. **No invented paths** — the record is always a subset of the diff it
        was derived from, so it can never drift into naming a file the plan
-       never saw. (These sweeps pass no ``list_pkg_tests``; with one, the
+       never saw. (These sweeps pass no ``list_py_under``; with one, the
        task-role floor also records the guard-family modules it enumerated.)
     3. **D3 stays intact** — the key serialises JSON-natively and the whole
        plan dict survives a JSON round-trip unchanged, which is what actually
@@ -2917,10 +2915,10 @@ class TestPlanRecordScopedTargets:
 
         # -- role='task': pyright still narrows; pytest records the touched
         # test plus the guard family it narrowed to (task 7253). --
-        reader, list_pkg_tests = _guard_family_seams()
+        reader, list_py_under = _guard_family_seams()
         task_plan = derive_verify_plan(
             [source_file, test_file], [mc], None, reader, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
 
         task_pyright = _run_for(task_plan, 'orchestrator', 'pyright:')

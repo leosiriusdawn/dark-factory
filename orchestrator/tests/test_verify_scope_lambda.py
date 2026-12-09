@@ -574,7 +574,7 @@ class TestTaskRoleMixedDiffNarrowedExecution:
         """(c) The narrowed run is the owning module's OWN command scoped to the
         touched test plus the guard module, and every target is a FILE.
 
-        Pure — fake ``worktree_reader``/``list_pkg_tests`` seams, no tmp_path,
+        Pure — fake ``worktree_reader``/``list_py_under`` seams, no tmp_path,
         no subprocess, no mocking.
 
         Anti-tautology: before task 7253 this same diff took the task-3294
@@ -588,14 +588,14 @@ class TestTaskRoleMixedDiffNarrowedExecution:
             _TREE_GUARD_PATH: _TREE_GUARD_CONTENT,
         }
 
-        def list_pkg_tests(prefix: str) -> list[str]:
-            if prefix != 'orchestrator':
+        def list_py_under(path: str) -> list[str]:
+            if path != 'orchestrator/tests':
                 return []
             return [_TOUCHED_TEST_PATH, _TREE_GUARD_PATH, 'orchestrator/tests/test_bystander.py']
 
         plan = derive_verify_plan(
             _MIXED_3033_DIFF, [mc], None, contents.get, role='task',
-            list_pkg_tests=list_pkg_tests,
+            list_py_under=list_py_under,
         )
         run = next(
             (

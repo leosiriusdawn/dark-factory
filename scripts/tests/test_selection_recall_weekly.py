@@ -360,7 +360,7 @@ _E2E_MODULE = ModuleConfig(prefix='orchestrator', test_command='uv run --project
 def _task_verify_data() -> dict:
     plan = derive_verify_plan(
         [_E2E_SOURCE, _E2E_TOUCHED], [_E2E_MODULE], None, _E2E_TREE.get, role='task',
-        list_pkg_tests=lambda prefix: sorted(path for path in _E2E_TREE if path.startswith(f'{prefix}/tests/')),
+        list_py_under=lambda path: sorted(p for p in _E2E_TREE if p.startswith(f'{path}/')),
     )
     result = VerifyResult(
         passed=True, test_output='', lint_output='', type_output='', summary='', plan=plan.to_dict(), duration_secs=4.0,

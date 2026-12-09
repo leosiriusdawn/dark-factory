@@ -8,10 +8,10 @@ on synthetic inputs; only the real module configs over the real tree can show
 that neither fires for a given leg.
 
 The plan is derived through the public ``derive_verify_plan`` with the same
-two seams ``verify.py`` supplies in production.  The lister mirrors the contract
-of ``orchestrator/src/orchestrator/verify.py::_worktree_pkg_test_lister``: a
-module prefix maps to every ``.py`` file under ``<root>/<prefix>/tests``, as
-root-relative POSIX paths.
+two seams ``verify.py`` supplies in production.  The lister mirrors
+``orchestrator/src/orchestrator/verify.py::_worktree_py_lister``: a root-relative
+path maps to every ``.py`` file at or under ``<root>/<path>``, as root-relative
+POSIX paths.
 """
 
 from __future__ import annotations
@@ -50,11 +50,13 @@ def _read(path: str) -> str | None:
         return None
 
 
-def _list_pkg_tests(prefix: str) -> list[str]:
-    tests_dir = _REPO_ROOT / prefix / 'tests'
-    if not tests_dir.is_dir():
+def _list_py_under(path: str) -> list[str]:
+    target = _REPO_ROOT / path
+    if target.is_file() and target.suffix == '.py':
+        return [path]
+    if not target.is_dir():
         return []
-    return [path.relative_to(_REPO_ROOT).as_posix() for path in tests_dir.rglob('*.py')]
+    return [found.relative_to(_REPO_ROOT).as_posix() for found in target.rglob('*.py')]
 
 
 def _first_production_file(prefix: str) -> str:
@@ -71,7 +73,7 @@ def _first_production_file(prefix: str) -> str:
 
 
 def _task_role_pytest_run(mc: ModuleConfig, touched: str) -> PlannedRun:
-    plan = derive_verify_plan([touched], [mc], None, _read, role='task', list_pkg_tests=_list_pkg_tests)
+    plan = derive_verify_plan([touched], [mc], None, _read, role='task', list_py_under=_list_py_under)
     (run,) = [
         run for run in plan.runs
         if module_of(run) == mc.prefix and planned_run_leg(run) is Leg.TEST
