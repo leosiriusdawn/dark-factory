@@ -77,6 +77,8 @@ class NotObserving:
 def arm(config: pytest.Config, repo_root: str | os.PathLike[str]) -> FunctionTracer | NotObserving:
     """Start tracing first-party code under *repo_root* for *config*'s session, until its cleanup.
     When it cannot start, nothing stays taken or registered, and one stderr line says why."""
+    if config.pluginmanager.has_plugin(PLUGIN_NAME):
+        return _not_observing(f'this session already has a {PLUGIN_NAME} plugin, which keeps observing')
     monitoring: Any = getattr(sys, 'monitoring', None)
     if monitoring is None:
         return _not_observing('this interpreter has no sys.monitoring')
@@ -171,8 +173,10 @@ class FunctionTracer:
     def pytest_fixture_setup(
         self, fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest,
     ) -> Generator[None, object, object]:
-        """Being the outermost wrapper, the finalizer it adds is the setup's last, so
-        ``FixtureDef.finish``, which runs finalizers last first, enters the teardown first."""
+        """The finalizer this adds enters the teardown, and ``FixtureDef.finish`` runs finalizers
+        last first. tryfirst puts this wrapper outside every other but a tryfirst one registered
+        later (say by a conftest below the rootdir); a finalizer such a wrapper adds after its
+        yield runs before the teardown is entered, so its work goes to the window below."""
         open_item = self._item
         if open_item is None or fixturedef.scope == 'function':
             return (yield)
@@ -196,6 +200,8 @@ class FunctionTracer:
             self._switch(open_item.push(_work(fixturedef, Phase.TEARDOWN), teardown_of=fixturedef))
 
     def _switch(self, codes: _Codes) -> None:
+        """restart_events re-enables what every tool disabled, not only this one: a sys.monitoring
+        coverage tool in the process pays again for each line it sees after every switch."""
         self._current = codes
         self._monitoring.restart_events()
 
@@ -261,8 +267,8 @@ def _other_threads_code() -> _Codes:
 
 class _FirstParty:
     """Names a code object's function when its file is first-party: under the repository
-    root, outside the interpreter's install, and not this module. Lexical and cached per
-    filename, so naming makes no filesystem call."""
+    root, outside the interpreter's install, and not this module. Lexical, so naming makes
+    no filesystem call, and one FunctionId per function serves every item that ran it."""
 
     def __init__(self, repo_root: str | os.PathLike[str]) -> None:
         given = os.path.normpath(os.path.abspath(repo_root))
@@ -272,14 +278,14 @@ class _FirstParty:
             prefix for prefix in prefixes if not any(_within(root, prefix) for root in self._roots)
         )
         self._own = os.path.normpath(__file__)
-        self._paths: dict[str, str | None] = {}
+        self._functions: dict[tuple[str, str, int], FunctionId | None] = {}
 
     def function(self, code: CodeType) -> FunctionId | None:
-        filename = code.co_filename
-        if filename not in self._paths:
-            self._paths[filename] = self._repo_path(os.path.normpath(filename))
-        path = self._paths[filename]
-        return None if path is None else FunctionId(path, code.co_qualname, code.co_firstlineno)
+        key = (code.co_filename, code.co_qualname, code.co_firstlineno)
+        if key not in self._functions:
+            path = self._repo_path(os.path.normpath(code.co_filename))
+            self._functions[key] = None if path is None else FunctionId(path, code.co_qualname, code.co_firstlineno)
+        return self._functions[key]
 
     def _repo_path(self, filename: str) -> str | None:
         if filename == self._own or any(_within(filename, install) for install in self._installs):

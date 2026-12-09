@@ -3,15 +3,17 @@
 
 Every case drives an in-process inner pytest session (``pytester.runpytest_inprocess``),
 so the module stays on the gate. In-process, the observer is armed through its own public
-seam, ``df_test_observer.arm(config, repo_root)``, with the inner tree as the repository;
-row 51 arms the real plugin, as a test root does, where the repository does not matter.
+seam, ``df_test_observer.arm(config, repo_root)``, with the inner tree as the repository,
+or the checkout where the case is the observer's own file; row 51 arms the real plugin,
+as a test root does, where the repository does not matter.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import sys
-from collections.abc import Collection, Generator
+from collections.abc import Collection, Generator, Iterator
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -39,10 +41,15 @@ class _Collector:
         self.records: dict[str, ItemFunctions] = {}
         self.registered: object = None
         self.observer_calls: list[interception.Call] = []
+        self.tool_count_in_a_test: int | None = None
 
     def pytest_configure(self, config: pytest.Config) -> None:
         self.started = df_test_observer.arm(config, self.repo_root)
         config.add_cleanup(interception.listen(_GUARDED_KINDS, self._on_call))
+
+    def pytest_runtest_call(self, item: pytest.Item) -> None:
+        if isinstance(self.started, FunctionTracer):
+            self.tool_count_in_a_test = _tool_count(df_test_observer.TOOL_NAME)
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
         self.registered = session.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
@@ -55,6 +62,16 @@ class _Collector:
                 self.observer_calls.append(call)
                 return
             frame = frame.f_back
+
+
+class _ArmedTwice(_Collector):
+    def __init__(self, repo_root: Path) -> None:
+        super().__init__(repo_root)
+        self.second: FunctionTracer | df_test_observer.NotObserving | None = None
+
+    def pytest_configure(self, config: pytest.Config) -> None:
+        super().pytest_configure(config)
+        self.second = df_test_observer.arm(config, self.repo_root)
 
 
 def _names(functions: Collection[FunctionId]) -> set[tuple[str, str]]:
@@ -71,6 +88,22 @@ def _tool_names() -> list[str | None]:
 
 def _tool_count(name: str) -> int:
     return _tool_names().count(name)
+
+
+@contextlib.contextmanager
+def _every_tool_id_held() -> Iterator[dict[int, str | None]]:
+    """Takes each id of TOOL_IDS still free as 'held-by-test', and yields every id's holder."""
+    monitoring = _monitoring()
+    taken: list[int] = []
+    try:
+        for tool in df_test_observer.TOOL_IDS:
+            if monitoring.get_tool(tool) is None:
+                monitoring.use_tool_id(tool, 'held-by-test')
+                taken.append(tool)
+        yield {tool: monitoring.get_tool(tool) for tool in df_test_observer.TOOL_IDS}
+    finally:
+        for tool in taken:
+            monitoring.free_tool_id(tool)
 
 
 @pytest.fixture
@@ -149,11 +182,53 @@ class TestEachTestsOwnFunctions:
         recorded = [function for record in collector.records.values() for function in record.functions]
         assert recorded
         assert not [function for function in recorded if function.path.startswith(('/', '..'))]
-        assert not [function for function in recorded if function.path.endswith('df_test_observer.py')]
 
     def test_the_observer_opens_nothing_once_armed(self, run: tuple[_Collector, pytest.RunResult]) -> None:
         collector, _ = run
         assert collector.observer_calls == []
+
+
+_INSTALLED = '''\
+def installed():
+    return 5
+'''
+
+_CALLS_INSTALLED = '''\
+import installed
+from pkg import helpers
+
+
+def test_one():
+    installed.installed()
+    helpers.shared()
+'''
+
+
+class TestWhatIsNotFirstPartyUnderTheRoot:
+    """The repository root can hold the observer itself (the plugin arms with the checkout)
+    and the interpreter's install (a cold-verified worktree's .venv): neither is first-party."""
+
+    def test_the_observers_own_functions_are_not_recorded(self, inner: pytest.Pytester) -> None:
+        inner.makepyfile(**{'pkg/helpers': _HELPERS, 'test_inner': _TESTS})
+        collector = _Collector(Path(df_test_observer.__file__).parent)
+        inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=2)
+        recorded = [function for record in collector.records.values() for function in record.functions]
+        assert ('_Collector.pytest_runtest_call', Path(__file__).name) in {
+            (function.qualname, Path(function.path).name) for function in recorded
+        }
+        assert not [function for function in recorded if function.path == 'df_test_observer.py']
+
+    def test_the_interpreters_install_is_not_recorded(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+        prefix = inner.path / 'prefix'
+        inner.makepyfile(**{'prefix/lib/installed': _INSTALLED})
+        inner.syspathinsert(prefix / 'lib')
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, 'prefix', os.fspath(prefix))
+            patch.setattr(sys, 'exec_prefix', os.fspath(prefix))
+            collector = _observe(inner, 1, **{'pkg/helpers': _HELPERS, 'test_inner': _CALLS_INSTALLED})
+        functions = collector.records['test_inner.py::test_one'].functions
+        assert ('pkg/helpers.py', 'shared') in _names(functions)
+        assert not [function for function in functions if function.path.startswith('prefix/')]
 
 
 def test_the_tool_id_is_held_while_armed_and_released_at_cleanup(inner: pytest.Pytester) -> None:
@@ -162,6 +237,7 @@ def test_the_tool_id_is_held_while_armed_and_released_at_cleanup(inner: pytest.P
     collector = _Collector(inner.path)
     inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=2)
     assert isinstance(collector.started, FunctionTracer)
+    assert collector.tool_count_in_a_test == before + 1
     assert _tool_count(df_test_observer.TOOL_NAME) == before
 
 
@@ -417,21 +493,27 @@ class TestAFailedStartIsNotObservingAndSaysSo:
         return collector, inner.runpytest_inprocess(plugins=[collector])
 
     def test_every_tool_id_held_elsewhere(self, inner: pytest.Pytester) -> None:
-        monitoring = _monitoring()
-        held = [tool for tool in df_test_observer.TOOL_IDS if monitoring.get_tool(tool) is None]
-        try:
-            for tool in held:
-                monitoring.use_tool_id(tool, 'held-by-test')
+        with _every_tool_id_held() as holders:
             collector, result = self._run(inner)
-        finally:
-            for tool in held:
-                monitoring.free_tool_id(tool)
         result.assert_outcomes(passed=2)
         assert isinstance(collector.started, df_test_observer.NotObserving)
-        assert all(str(tool) in collector.started.reason for tool in df_test_observer.TOOL_IDS)
-        assert 'held-by-test' in collector.started.reason
+        for tool, holder in holders.items():
+            assert f'{tool} is held by {holder!r}' in collector.started.reason
         assert [line for line in result.errlines if line.startswith(self._SAID)] == [f'{self._SAID} {collector.started.reason}']
         assert collector.registered is None
+
+    def test_a_second_arm_on_one_session_takes_nothing_and_the_first_keeps_observing(self, inner: pytest.Pytester) -> None:
+        before = _tool_count(df_test_observer.TOOL_NAME)
+        collector = _ArmedTwice(inner.path)
+        inner.makepyfile(**{'pkg/helpers': _HELPERS, 'test_inner': _TESTS})
+        result = inner.runpytest_inprocess(plugins=[collector])
+        result.assert_outcomes(passed=2)
+        assert isinstance(collector.second, df_test_observer.NotObserving)
+        assert collector.tool_count_in_a_test == before + 1
+        assert collector.registered is collector.started
+        assert ('pkg/helpers.py', 'shared') in _names(collector.records['test_inner.py::test_two'].functions)
+        assert [line for line in result.errlines if line.startswith(self._SAID)] == [f'{self._SAID} {collector.second.reason}']
+        assert _tool_count(df_test_observer.TOOL_NAME) == before
 
     def test_no_monitoring_hook(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delattr(sys, 'monitoring')
@@ -526,3 +608,15 @@ class TestInertUnlessAsked:
         assert probe.observe_tests is False
         assert os.environ[df_verify_cache_plugin.OBSERVE_ENV] == '1'
         assert _tool_count(df_test_observer.TOOL_NAME) == before
+
+    def test_a_tracer_that_cannot_start_still_hides_the_variable(
+        self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_ENV, '1')
+        with _every_tool_id_held():
+            probe, result = self._run(inner)
+        result.assert_outcomes(passed=1)
+        assert probe.registered is None
+        assert not probe.variable_seen
+        assert probe.child_saw == 'None'
+        assert [line for line in result.errlines if line.startswith('df-test-observer: not observing:')]
