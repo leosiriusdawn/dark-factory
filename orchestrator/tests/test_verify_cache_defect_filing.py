@@ -355,3 +355,143 @@ class TestRefusedBeforeAnyCall:
             await _attempt(server.url, [_row(seconds=1.0), twin], _run(tmp_path, T0))
 
         assert fake.calls() == ()
+
+
+class TestTicketStatuses:
+    """One fileable row; the fake scripts what its ticket resolves to."""
+
+    @staticmethod
+    def _row() -> DefectRow:
+        return _numbered_rows(1)[0]
+
+    @staticmethod
+    async def _attempts(
+        fake: FakeTaskServer, tmp_path: Path, rows: Sequence[DefectRow], *hours: float,
+    ) -> list[Filed]:
+        with fake.serve() as server:
+            return [
+                await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=h), f'run-{n}'))
+                for n, h in enumerate(hours)
+            ]
+
+    @pytest.mark.parametrize('existing', [
+        ['fk-aaaaaaaaaaaa', 'fk-bbbbbbbbbbbb'], 'fk-cccccccccccc',
+    ], ids=['list', 'scalar'])
+    @pytest.mark.asyncio
+    async def test_a_combine_adds_the_key_to_the_target_task(
+        self, tmp_path: Path, existing: list[str] | str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        target = fake.seed('pending', {'x_finding_key': existing})
+        fake.script_next_ticket(_key(row), {'status': 'combined', 'task_id': target})
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
+
+        old = existing if isinstance(existing, list) else [existing]
+        assert fake.task(target)['metadata']['x_finding_key'] == [*old, _key(row)]
+        [filed] = first.of(FilingState.FILED)
+        assert filed.task_id == target
+        [keyed] = second.of(FilingState.ALREADY_KEYED)
+        assert keyed.task_id == target
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.parametrize(('status', 'reason'), [
+        ('refused', 'premise_cancelled'), ('cancelled', 'user_cancelled'),
+    ])
+    @pytest.mark.asyncio
+    async def test_a_refused_or_cancelled_ticket_drops_the_key_for_good(
+        self, tmp_path: Path, status: str, reason: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': status, 'reason': reason})
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
+
+        [dropped] = first.of(FilingState.DROPPED)
+        assert dropped.reason == reason
+        entry = read_run_record(tmp_path, Instrument.REPORT).dropped[_key(row)]
+        assert (entry.status, entry.reason, entry.ticket) == (status, reason, dropped.ticket)
+        assert entry.ticket is not None
+        assert second.counts()[FilingState.DROPPED] == 1
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_server_restart_is_resubmitted_once_and_then_files(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'server_restart'})
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
+
+        assert first.counts()[FilingState.NOT_YET_FILED] == 1
+        assert fake.submitted_keys() == (_key(row), _key(row))
+        assert second.counts()[FilingState.FILED] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_second_server_restart_drops_the_key(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        restart = {'status': 'failed', 'reason': 'server_restart'}
+
+        with fake.serve() as server:
+            fake.script_next_ticket(_key(row), restart)
+            await _attempt(server.url, [row], _run(tmp_path, T0))
+            fake.script_next_ticket(_key(row), restart)
+            second = await _attempt(server.url, [row], _run(tmp_path, T0 + timedelta(hours=25)))
+            await _attempt(server.url, [row], _run(tmp_path, T0 + timedelta(hours=50)))
+
+        assert second.counts()[FilingState.DROPPED] == 1
+        assert len(fake.calls('submit_task')) == 2
+
+    @pytest.mark.asyncio
+    async def test_any_other_failure_drops_the_key_at_once(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'failed', 'reason': 'worker_dead'})
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 25)
+
+        assert first.counts()[FilingState.DROPPED] == 1
+        assert second.counts()[FilingState.DROPPED] == 1
+        assert len(fake.calls('submit_task')) == 1
+
+    @pytest.mark.parametrize('open_status', ['pending', 'awaiting_curation'])
+    @pytest.mark.asyncio
+    async def test_an_open_ticket_is_resolved_again_never_resubmitted(
+        self, tmp_path: Path, open_status: str,
+    ) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(
+            _key(row), {'status': open_status, 'reason': 'wait_timeout'}, {'status': 'created'},
+        )
+
+        first, second = await self._attempts(fake, tmp_path, [row], 0, 1)
+
+        [awaiting] = first.of(FilingState.AWAITING_TICKET)
+        assert awaiting.ticket is not None
+        assert fake.calls('resolve_ticket')[-1]['ticket'] == awaiting.ticket
+        assert len(fake.calls('resolve_ticket')) == 2
+        assert len(fake.calls('submit_task')) == 1
+        [filed] = second.of(FilingState.FILED)
+        assert filed.task_id == fake.created_tasks()[0]['id']
+
+    @pytest.mark.asyncio
+    async def test_a_recorded_ticket_is_followed_after_its_row_is_gone(self, tmp_path: Path) -> None:
+        fake = FakeTaskServer()
+        row = self._row()
+        fake.script_next_ticket(_key(row), {'status': 'pending', 'reason': 'wait_timeout'}, {'status': 'created'})
+
+        with fake.serve() as server:
+            first = await _attempt(server.url, [row], _run(tmp_path, T0))
+            second = await _attempt(server.url, [], _run(tmp_path, T0 + timedelta(hours=1)))
+            third = await _attempt(server.url, [], _run(tmp_path, T0 + timedelta(hours=2)))
+
+        assert first.counts()[FilingState.AWAITING_TICKET] == 1
+        assert second.outcomes == () and third.outcomes == ()
+        assert [call['value'] for call in fake.calls('find_tasks_by_metadata')] == [_key(row)] * 3
+        assert len(fake.calls('resolve_ticket')) == 2
+        assert len(fake.created_tasks()) == 1
+        assert _key(row) not in read_run_record(tmp_path, Instrument.REPORT).tickets
