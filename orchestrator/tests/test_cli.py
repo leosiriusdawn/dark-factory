@@ -755,27 +755,34 @@ class TestRunAppliesProjectSliceWeight:
         )
 
 
+def _clean_report() -> MagicMock:
+    report = MagicMock()
+    report.blocked = 0
+    report.summary.return_value = 'ok'
+    return report
+
+
+def _wire_run_recording_harness_build(monkeypatch, events: list[str]) -> MagicMock:
+    """_wire_run_with_fake_harness with a clean report, appending 'harness' to
+    *events* when ``run`` builds the Harness."""
+    fake_harness = _wire_run_with_fake_harness(monkeypatch, _clean_report())
+
+    def _recording_harness(config, **_):
+        events.append('harness')
+        return fake_harness
+
+    monkeypatch.setattr('orchestrator.harness.Harness', _recording_harness)
+    return fake_harness
+
+
 class TestRunSweepsOrphanedSpawnTempFiles:
     """run() sweeps orphaned agent-spawn temp files once, before building the Harness,
     and a failing sweep never blocks startup."""
 
-    @staticmethod
-    def _report() -> MagicMock:
-        report = MagicMock()
-        report.blocked = 0
-        report.summary.return_value = 'ok'
-        return report
-
     def test_sweeps_once_before_the_harness_is_built(self, monkeypatch, spawn_temp_sweep):
-        fake_harness = _wire_run_with_fake_harness(monkeypatch, self._report())
         events: list[str] = []
+        _wire_run_recording_harness_build(monkeypatch, events)
         spawn_temp_sweep.side_effect = lambda *a, **k: events.append('sweep') or 0
-
-        def _recording_harness(config, **_):
-            events.append('harness')
-            return fake_harness
-
-        monkeypatch.setattr('orchestrator.harness.Harness', _recording_harness)
 
         result = CliRunner().invoke(main, ['run', '--config', '/dev/null'])
 
@@ -784,7 +791,7 @@ class TestRunSweepsOrphanedSpawnTempFiles:
         spawn_temp_sweep.assert_called_once()
 
     def test_a_failing_sweep_does_not_block_startup(self, monkeypatch, spawn_temp_sweep, caplog):
-        fake_harness = _wire_run_with_fake_harness(monkeypatch, self._report())
+        fake_harness = _wire_run_with_fake_harness(monkeypatch, _clean_report())
         spawn_temp_sweep.side_effect = RuntimeError('boom')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.cli'):
@@ -801,28 +808,15 @@ class TestRunSweepsOrphanedSpawnTempFiles:
 
 class TestRunRaisesOpenFileSoftLimit:
     """run() raises its open-file soft limit once, before anything else opens fds,
-    and a failing raise never blocks startup."""
-
-    @staticmethod
-    def _report() -> MagicMock:
-        report = MagicMock()
-        report.blocked = 0
-        report.summary.return_value = 'ok'
-        return report
+    and a failing raise blocks neither the sweep nor startup."""
 
     def test_raises_once_before_the_sweep_and_the_harness(
         self, monkeypatch, spawn_temp_sweep, open_file_limit_raise,
     ):
-        fake_harness = _wire_run_with_fake_harness(monkeypatch, self._report())
         events: list[str] = []
+        _wire_run_recording_harness_build(monkeypatch, events)
         open_file_limit_raise.side_effect = lambda *a, **k: events.append('limit')
         spawn_temp_sweep.side_effect = lambda *a, **k: events.append('sweep') or 0
-
-        def _recording_harness(config, **_):
-            events.append('harness')
-            return fake_harness
-
-        monkeypatch.setattr('orchestrator.harness.Harness', _recording_harness)
 
         result = CliRunner().invoke(main, ['run', '--config', '/dev/null'])
 
@@ -830,14 +824,17 @@ class TestRunRaisesOpenFileSoftLimit:
         open_file_limit_raise.assert_called_once()
         assert events.index('limit') < events.index('sweep') < events.index('harness'), events
 
-    def test_a_failing_raise_does_not_block_startup(self, monkeypatch, open_file_limit_raise, caplog):
-        fake_harness = _wire_run_with_fake_harness(monkeypatch, self._report())
+    def test_a_failing_raise_blocks_neither_the_sweep_nor_startup(
+        self, monkeypatch, spawn_temp_sweep, open_file_limit_raise, caplog,
+    ):
+        fake_harness = _wire_run_with_fake_harness(monkeypatch, _clean_report())
         open_file_limit_raise.side_effect = OSError(errno.EPERM, 'Operation not permitted')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.cli'):
             result = CliRunner().invoke(main, ['run', '--config', '/dev/null'])
 
         assert result.exit_code == 0, result.output
+        spawn_temp_sweep.assert_called_once()
         fake_harness.run.assert_awaited()
         warnings = [
             r.getMessage() for r in caplog.records
