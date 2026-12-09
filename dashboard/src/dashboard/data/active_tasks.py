@@ -628,7 +628,7 @@ def _resolve_deps(
 
 @dataclass(frozen=True, slots=True)
 class UnitRow:
-    """One active row's unit-derived wire fields, held by :class:`UnitRowMemo`.
+    """One active row's unit-derived row fields, held by :class:`UnitRowMemo`.
 
     Never handed to a consumer: every render copies it (:func:`_with_render_facts`).
     """
@@ -647,7 +647,7 @@ def _unit_rows(
     :func:`_with_render_facts` overlays a render's own.
     """
     tasks = snapshot.rows.value or []
-    # Lookup table for dep title/status resolution within the same project.
+    # Lookup table for dep status resolution within the same project.
     by_id: dict[int, dict] = {t['id']: t for t in tasks if isinstance(t.get('id'), int)}
     hold_reads = HoldReads(
         carrier_statuses=known_statuses_if_referenced_read(snapshot),
@@ -671,7 +671,9 @@ def _unit_rows(
 
 
 def _with_render_facts(unit_row: UnitRow, rt: dict) -> dict:
-    """A new wire row: *unit_row*'s fields under one render's runtime fields *rt*.
+    """A new in-process row: *unit_row*'s fields under one render's runtime fields *rt*.
+
+    It still carries ``meta_files``; :func:`wire_rows` makes it a wire row.
 
     Every key of *rt* is already on the row, so each keeps its wire position.
     Every container on the row is copied too, so a render owns its row as
