@@ -21,6 +21,7 @@ from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation import flag_dedup
 from fused_memory.reconciliation.flag_dedup import build_suppression_payload
+from fused_memory.reconciliation.flag_identity import FamilyMatch
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     RECORD_KIND_ENTITY_STANDING_DECISION,
@@ -2769,6 +2770,57 @@ class TestFilterFalseAbsenceFlags:
             "RED: confirm_task_absent does not yet accept error_type == "
             "'TaskNotFoundError', so the flag is dropped."
         )
+
+    def test_the_absence_vocabulary_is_an_exact_family(self):
+        from fused_memory.reconciliation.flag_dedup import TASK_ABSENCE_FAMILY
+
+        assert TASK_ABSENCE_FAMILY.match is FamilyMatch.EXACT
+        assert TASK_ABSENCE_FAMILY.spellings == {
+            'task_absent', 'phantom_task', 'orphaned_knowledge',
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respelled', ['Task_Absent', 'task-absent', 'absent_task', 'Orphaned Knowledge'],
+    )
+    async def test_a_respelled_absence_flag_is_kept_unchecked(self, respelled):
+        """EXACT: a respelling is not a member, so no lookup can drop it."""
+        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(return_value={'id': '3438', 'status': 'pending'})
+        flag = {'task_id': '3438', 'flag_type': respelled, 'description': 'looks absent'}
+
+        result = await filter_false_absence_flags(taskmaster, '/proj', [flag])
+
+        assert result == [flag]
+        taskmaster.get_task.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_only_the_outside_spelling(
+        self, caplog,
+    ):
+        from fused_memory.reconciliation.flag_dedup import filter_false_absence_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(return_value={'id': '3438', 'status': 'pending'})
+        flags = [
+            {'task_id': '3438', 'flag_type': 'task_absent_suspected'},
+            {'task_id': '3438', 'flag_type': 'task_absent'},
+        ]
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            await filter_false_absence_flags(taskmaster, '/proj', flags)
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'false_absence_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith('reconciliation.false_absence_filter_possible_drift ')
+        assert 'family=task_absence' in drift[0]
+        assert "unmatched_flag_types=['task_absent_suspected']" in drift[0]
 
 
 # ---------------------------------------------------------------------------
