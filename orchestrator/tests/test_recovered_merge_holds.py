@@ -10,8 +10,10 @@ module: it reads harness privates, which the merge-lane ratchet
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -480,9 +482,17 @@ def _holds(scene: _Scene) -> RecoveredMergeHolds:
     )
 
 
-async def _restored(scene: _Scene) -> tuple[RecoveredMergeHolds, SimpleNamespace]:
+@dataclass(frozen=True)
+class _Restorable:
+    result: asyncio.Future
+    task_id: str = _TID
+    request_id: str = 'mr-recovered'
+    task_files: list[str] | None = field(default_factory=lambda: list(_FILES))
+
+
+async def _restored(scene: _Scene) -> tuple[RecoveredMergeHolds, _Restorable]:
     holds = _holds(scene)
-    request = _request()
+    request = _Restorable(result=asyncio.get_running_loop().create_future())
     await holds.restore([request])
     assert holds.holds(_TID, request.request_id)
     return holds, request
