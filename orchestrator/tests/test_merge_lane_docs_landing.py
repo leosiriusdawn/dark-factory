@@ -717,6 +717,28 @@ class TestWithTheNarrowGateOffThereIsNoDocsLane:
         assert run.rows(EventType.merge_docs_lane_returned, req_d) == []
         assert run.rows(EventType.merge_gate_resolution, req_d) == []
 
+    async def test_a_docs_only_request_overflowing_to_the_remote_host_takes_the_normal_path(
+        self, scene: _Scene,
+    ) -> None:
+        release_a = asyncio.Event()
+        async with _running_lane(scene, enabled=False, held={'dl-a': release_a}) as run:
+            req_a = await run.submit('dl-a', _CODE_CHANGE)
+            await wait_responsive(run.entered['dl-a'].wait(), timeout=_SETTLE_SECS, label='A to verify on local')
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'normal'
+            await poll_responsive(
+                lambda: run.rows(EventType.merge_verify, req_d) != [],
+                timeout=_SETTLE_SECS, label='D verified on the remote while A holds local',
+            )
+            release_a.set()
+            outcomes = [await run.outcome(req_a), await run.outcome(req_d)]
+
+        assert [row['runner'] for row in run.rows(EventType.merge_verify, req_d)] == ['remote-docs-lane']
+        assert [outcome.status for outcome in outcomes] == ['done', 'done']
+        assert [row['lane'] for row in run.rows(EventType.merge_dequeued, req_d)] == ['normal']
+        assert run.rows(EventType.merge_docs_lane_returned, req_d) == []
+        assert run.rows(EventType.merge_gate_resolution, req_d) == []
+
 
 _RELEASES = ('dl-a', 'dl-b')
 #: Two speculation permits, so the merger still picks D while A verifies and B verifies stacked on it.
