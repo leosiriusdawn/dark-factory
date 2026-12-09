@@ -18701,23 +18701,14 @@ class TestHarnessReconcileStatusCorrection:
             'expected a provenance source marker in the corrected metadata'
         )
 
-        # (2) the corrected content must NOT match the count-snapshot regex —
-        # it must survive strip_snapshot_lines / filter_stale_count_snapshot_corrections
-        # when it re-enters a future Stage 1 payload.
-        from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
-        assert not is_count_snapshot(add_kwargs['content']), (
-            f"Corrected memory content must not match the count-snapshot regex; "
-            f"got {add_kwargs['content']!r}"
-        )
-
-        # (3) delete_memory awaited for the stale memory
+        # (2) delete_memory awaited for the stale memory
         harness.memory.delete_memory.assert_awaited_once_with(
             memory_id='af698512-stale-memory',
             store='mem0',
             project_id='test-project',
         )
 
-        # (4) return record carries old/new snapshots
+        # (3) return record carries old/new snapshots
         assert result['diverged'] is True
         assert result['superseded'] is True
         assert result['memory_id'] == 'af698512-stale-memory'

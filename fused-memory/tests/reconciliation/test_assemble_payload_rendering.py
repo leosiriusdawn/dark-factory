@@ -1,9 +1,9 @@
-"""Tests for count-snapshot stripping in memory_consolidator payload assembly (task 1547)."""
+"""Tests for what MemoryConsolidator renders into the Stage-1 payload: records verbatim, and notes for clips."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
 from _clip_assertions import assert_elided
@@ -11,37 +11,21 @@ from _clip_assertions import assert_elided
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ContextItem,
-    StageId,
-    StageReport,
     Watermark,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from reconciliation.consolidator_fixtures import make_consolidator
-from reconciliation.stage_builders import assemble, run_stage
+from reconciliation.stage_builders import assemble
 
 _SNAPSHOT_LINE = '1505 done / 148 cancelled / 1653 total'
 _BENIGN_LINE_A = 'Entity summary line A'
 _BENIGN_LINE_B = 'Entity summary line B'
 
 
-class TestAssemblePayloadSnapshotStripping:
-    """Snapshot lines are stripped from episodes, memories, and context items."""
+class TestAssemblePayloadKeepsCountSnapshots:
+    """Count-snapshot lines reach the Stage-1 payload verbatim: nothing strips them."""
 
     @pytest.mark.asyncio
-    async def test_time_windowed_strips_snapshot_from_episodes_and_memories(self):
-        """Time-windowed path: snapshot lines in episodes and mem0 memories are stripped.
-
-        Configures:
-        - get_episodes returns one episode whose content contains a snapshot line
-          sandwiched between two benign lines.
-        - list_memories returns one memory whose 'memory' field contains a benign
-          line followed by a snapshot line.
-
-        Asserts:
-        - The snapshot line text is absent from the assembled payload.
-        - Both benign lines are present.
-        - stage._entity_summary_snapshot_lines_stripped == 2 (one from each source).
-        """
+    async def test_time_windowed_keeps_snapshot_in_episodes_and_memories(self):
         stage = make_consolidator()
         stage.memory.get_episodes = AsyncMock(
             return_value=[
@@ -64,38 +48,19 @@ class TestAssemblePayloadSnapshotStripping:
             }
         )
 
-        watermark = Watermark(project_id='test_project')
-        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(
+            stage, events=[], watermark=Watermark(project_id='test_project'), prior_reports=[],
+        )
 
-        assert _SNAPSHOT_LINE not in result, (
-            f'Snapshot line must be stripped from assembled payload; got result:\n{result!r}'
-        )
-        assert _BENIGN_LINE_A in result, (
-            f'Benign line A must be preserved in assembled payload; got result:\n{result!r}'
-        )
-        assert _BENIGN_LINE_B in result, (
-            f'Benign line B must be preserved in assembled payload; got result:\n{result!r}'
-        )
+        assert result.count(_SNAPSHOT_LINE) == 2, result
+        assert _BENIGN_LINE_A in result
+        assert _BENIGN_LINE_B in result
         stage.memory.list_memories.assert_awaited_once_with(
             project_id=stage.project_id, limit=stage.memory_limit,
         )
-        assert stage._entity_summary_snapshot_lines_stripped == 2, (
-            f'Expected _entity_summary_snapshot_lines_stripped=2 (1 from episode + 1 from memory), '
-            f'got {stage._entity_summary_snapshot_lines_stripped}'
-        )
 
     @pytest.mark.asyncio
-    async def test_assembled_payload_strips_snapshot_from_context_items(self):
-        """Assembled-payload path: snapshot lines in context_items.formatted are stripped.
-
-        Sets stage.assembled_payload with a ContextItem whose .formatted contains
-        a snapshot line between benign lines.
-
-        Asserts:
-        - The snapshot line text is absent from the formatted payload.
-        - Benign surrounding lines are present.
-        - stage._entity_summary_snapshot_lines_stripped == 1.
-        """
+    async def test_assembled_payload_keeps_snapshot_in_context_items(self):
         stage = make_consolidator(
             assembled_payload=AssembledPayload(
                 events=[],
@@ -103,28 +68,17 @@ class TestAssemblePayloadSnapshotStripping:
                     'k': ContextItem(
                         id='k',
                         source='graphiti',
-                        formatted='Ctx head\n3355 done, 290 cancelled, 3358 total\nCtx tail',
+                        formatted=f'Ctx head\n{_SNAPSHOT_LINE}\nCtx tail',
                     )
                 },
             ),
         )
 
-        watermark = Watermark(project_id='test_project')
-        result = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
+        result = await assemble(
+            stage, events=[], watermark=Watermark(project_id='test_project'), prior_reports=[],
+        )
 
-        assert '3355 done' not in result, (
-            f'Snapshot line must be stripped from assembled context; got result:\n{result!r}'
-        )
-        assert 'Ctx head' in result, (
-            f'"Ctx head" must be preserved in assembled payload; got result:\n{result!r}'
-        )
-        assert 'Ctx tail' in result, (
-            f'"Ctx tail" must be preserved in assembled payload; got result:\n{result!r}'
-        )
-        assert stage._entity_summary_snapshot_lines_stripped == 1, (
-            f'Expected _entity_summary_snapshot_lines_stripped=1, '
-            f'got {stage._entity_summary_snapshot_lines_stripped}'
-        )
+        assert f'Ctx head\n{_SNAPSHOT_LINE}\nCtx tail' in result, result
 
 
 def _buffered_events_block(payload: str) -> str:
@@ -216,10 +170,10 @@ class TestTimeWindowedPayloadDisclosesClips:
         memory_body = 'm' * 10_000
         stage = make_consolidator()
         stage.memory.get_episodes = AsyncMock(
-            return_value=_episodes(f'{_SNAPSHOT_LINE}\n{episode_body}', 'short episode'),
+            return_value=_episodes(episode_body, 'short episode'),
         )
         stage.memory.list_memories = AsyncMock(
-            return_value=_memories(f'{memory_body}\n{_SNAPSHOT_LINE}', 'short memory'),
+            return_value=_memories(memory_body, 'short memory'),
         )
 
         result = await _time_windowed_payload(stage)
@@ -230,7 +184,6 @@ class TestTimeWindowedPayloadDisclosesClips:
         memories = _section(result, _MEMORIES_HEADER)
         assert_elided(_rendered_from(memories, memory_body), memory_body)
         assert _rendered_from(memories, 'short memory') == 'short memory'
-        assert stage._entity_summary_snapshot_lines_stripped == 2
 
     @pytest.mark.asyncio
     async def test_typical_long_records_render_whole(self):
@@ -304,38 +257,3 @@ class TestTimeWindowedPayloadDisclosesClips:
 
         assert '_NOTE:' not in _section(result, _EPISODES_HEADER)
         assert '_NOTE:' not in _section(result, _MEMORIES_HEADER)
-
-
-class TestRunSurfacesSnapshotStrippedStat:
-    """run() copies _entity_summary_snapshot_lines_stripped into report.stats."""
-
-    @pytest.mark.asyncio
-    async def test_run_copies_attr_into_stats(self):
-        """When _entity_summary_snapshot_lines_stripped is pre-set, run() must copy it to stats.
-
-        Mirrors the census-inconsistency pattern from TestMemoryConsolidatorRunWiring.
-        """
-        stage = make_consolidator(project_id='test_project')
-        stage._entity_summary_snapshot_lines_stripped = 3
-
-        base_report = StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[],
-            stats={},
-        )
-
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-delta-stats',
-            )
-
-        assert report.stats.get('entity_summary_snapshot_lines_stripped') == 3, (
-            f'Expected report.stats["entity_summary_snapshot_lines_stripped"]=3, '
-            f'got stats={report.stats!r}'
-        )

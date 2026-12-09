@@ -2280,12 +2280,7 @@ _INCORRECT_WORD_RE: re.Pattern[str] = re.compile(r'\bincorrect\b', re.IGNORECASE
 #: Count-group regex: matches ≥2 integers joined by separators that appear in
 #: task-count snapshot strings.  The separators allow optional status words
 #: (done|cancelled|pending|in-progress|blocked|deferred|review|total|merge-deferred)
-#: between the integers, mirroring the lexicon in recon_prose_grammar.COUNT_SNAPSHOT_RE.
-#:
-#: NOTE: this is a LOCAL copy of the snapshot-detection lexicon from
-#: recon_prose_grammar.COUNT_SNAPSHOT_RE to honour the no-import-inversion convention
-#: (reconciliation must not import from middleware).  If recon_prose_grammar's status-word
-#: list ever changes, update this regex accordingly.
+#: between the integers.
 #:
 #: The pattern requires at least 2 integers (arity≥2) so that stray single-digit
 #: numerals (e.g. the '1' in 'off by 1') are structurally excluded from being
@@ -2295,7 +2290,7 @@ _COUNT_GROUP_RE: re.Pattern[str] = re.compile(
     r'(?:'                                           # separator group (non-capturing)
     r'[\s,/]+'                                       # plain separator: space, comma, slash
     r'(?:'                                           # optional status-word interleave
-    # Status-word alternation kept aligned with recon_prose_grammar.COUNT_SNAPSHOT_RE:
+    # Status-word alternation:
     #   cancell?ed  — matches both 'canceled' (US) and 'cancelled' (UK)
     #   in[-_ ]?progress — matches 'in-progress', 'in_progress', 'in progress'
     #   merge[-_ ]?deferred — matches 'merge-deferred', 'merge_deferred', 'merge deferred'
@@ -2371,19 +2366,10 @@ def filter_stale_count_snapshot_corrections(
     large discrepancies, count DECREASES, arity mismatches, reversed-order phrasings,
     and flags without extractable snapshot pairs are never silently discarded.
 
-    This is the third (finding-side) layer of the snapshot-discipline defense:
-    - Layer 1 (input-side): ``strip_snapshot_lines`` / ``is_count_snapshot`` in
-      ``recon_prose_grammar.py`` strips count-snapshot lines from the pre-assembled payload.
-    - Layer 2 (write-side): ``ReconSnapshotWriteRejected`` server guard in
-      ``server/tools.py`` blocks ``recon-stage-*`` agents from writing
-      ``temporal_facts`` count-snapshot edges.
-    - Layer 3 (this function): post-processor over ``items_flagged`` that drops
-      findings whose text matches the stale-by-design oscillation signature.
-
-    The first two layers miss the finding because the Stage 1 LLM can discover stale
-    snapshot edges via its own live ``search``/``get_entity`` calls mid-run; this
-    filter catches those findings before they reach ``dedup_flags`` and write a
-    ``stage1_flag_marker`` or trigger a Stage 2 action.
+    It post-processes Stage 1's ``items_flagged``: the Stage 1 LLM finds stale
+    snapshot edges through its own live ``search``/``get_entity`` calls mid-run,
+    and this filter catches those findings before they reach ``dedup_flags`` and
+    write a ``stage1_flag_marker`` or trigger a Stage 2 action.
 
     Pure, sync, no I/O — safe to call from any context.
 
@@ -4403,75 +4389,12 @@ async def _discover_foreign_fix_task_citations(
 
 
 # --------------------------------------------------------------------------- #
-# Task-count snapshot finding filter for Stage 3
-# --------------------------------------------------------------------------- #
-
-#: Categories that are subject to snapshot suppression.  Only flags
-#: in these categories whose text matches the task-count-snapshot signature are
-#: dropped; all other categories pass through unchanged (fail-open).
-_SUPPRESSED_SNAPSHOT_CATEGORIES: frozenset[str] = frozenset({
-    'missing_knowledge',
-    'memory_stale',
-})
-
-#: Case-insensitive marker substrings that identify a finding as being about a
-#: task-count snapshot temporal_fact edge.  The list targets the absence-wording
-#: shape used by Stage-3 LLM findings (no raw numbers) — catching both
-#: 'task-count snapshot' phrasings and the temporal_fact category reference.
-#:
-#: The numeric-signal branch (is_count_snapshot) handles memory_stale findings
-#: that quote raw paired count strings; these markers handle the missing_knowledge
-#: 'absence' shape that carries no numbers.
-#:
-#: NOTE: bare 'count snapshot' / 'count-snapshot' are intentionally excluded —
-#: they are substrings of unrelated phrases such as 'account snapshot', which
-#: could cause legitimate findings to be silently suppressed.  The more specific
-#: 'task-count snapshot' and 'task count snapshot' already subsume all intended
-#: phrasings produced by the Stage-3 LLM.
-_TASK_COUNT_SNAPSHOT_MARKERS: tuple[str, ...] = (
-    'task-count snapshot',
-    'task count snapshot',
-    'snapshot temporal_fact',
-    'snapshot temporal fact',
-    'task-count temporal',
-)
-
-
-def _is_task_count_snapshot_finding(flag: dict[str, Any]) -> bool:
-    """Return True iff *flag* is about a task-count snapshot temporal_fact edge.
-
-    Combines two detection strategies:
-    1. Marker-phrase scan (catches missing_knowledge 'absence' findings that
-       carry no raw count numbers): the combined description + suggested_action
-       text contains any substring from :data:`_TASK_COUNT_SNAPSHOT_MARKERS`
-       (case-insensitive).
-    2. ``is_count_snapshot`` from recon_prose_grammar (catches memory_stale findings
-       that quote raw paired count strings like '607 done / 148 cancelled').
-
-    Pure, sync, no I/O.
-    """
-    from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
-
-    description = flag.get('description') or ''
-    suggested_action = flag.get('suggested_action') or ''
-    combined = f'{description} {suggested_action}'.lower()
-
-    # Branch 1: marker-phrase scan
-    if any(marker in combined for marker in _TASK_COUNT_SNAPSHOT_MARKERS):
-        return True
-
-    # Branch 2: raw count-string detection (handles numeric memory_stale shape)
-    return is_count_snapshot(f'{description} {suggested_action}')
-
-
-# --------------------------------------------------------------------------- #
 # Retired-contamination-ceiling finding filter for Stage 3 (task-2818/2826)
 # --------------------------------------------------------------------------- #
 
 #: Categories that are subject to contamination-ceiling suppression.  Only flags
 #: in these categories whose text matches the contamination-ceiling signature are
-#: dropped; all other categories pass through unchanged (fail-open).  Mirrors
-#: :data:`_SUPPRESSED_SNAPSHOT_CATEGORIES`.
+#: dropped; all other categories pass through unchanged (fail-open).
 _SUPPRESSED_CEILING_CATEGORIES: frozenset[str] = frozenset({
     'missing_knowledge',
     'memory_stale',
@@ -4493,8 +4416,7 @@ _SUPPRESSED_CEILING_CATEGORIES: frozenset[str] = frozenset({
 #: Stage-3 LLM actually produces ('contamination ceiling guardrail', 'task-ID
 #: ceiling guardrail', 'ID-magnitude ceiling guardrail') are already subsumed as
 #: substrings of these qualified markers, so no separate bare-'... guardrail'
-#: marker is needed to catch them.  This keeps the blast radius tight — exactly
-#: mirroring the bare-'count snapshot' exclusion in :data:`_TASK_COUNT_SNAPSHOT_MARKERS`.
+#: marker is needed to catch them.  This keeps the blast radius tight.
 _CONTAMINATION_CEILING_MARKERS: tuple[str, ...] = (
     'contamination ceiling',
     'contamination-ceiling',
@@ -4510,10 +4432,8 @@ def _is_contamination_ceiling_finding(flag: dict[str, Any]) -> bool:
     Case-insensitive substring scan of the combined ``description`` +
     ``suggested_action`` text against :data:`_CONTAMINATION_CEILING_MARKERS`.
 
-    Unlike :func:`_is_task_count_snapshot_finding`, there is NO numeric
-    (``is_count_snapshot``) branch — the retired ceiling was a hand-maintained
-    task-ID threshold, not a paired count string, so a marker-phrase scan is the
-    only applicable strategy.
+    The retired ceiling was a hand-maintained task-ID threshold, not a paired
+    count string, so a marker-phrase scan is the only applicable strategy.
 
     Pure, sync, no I/O.
     """
@@ -4709,33 +4629,6 @@ async def acknowledge_resolved_flags(
         else:
             total += result
     return total
-
-
-def filter_task_count_snapshot_findings(
-    flags: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Drop Stage-3 findings that a task-count snapshot is missing or stale.
-
-    No project writes a task-count snapshot (task 10081), so such a finding is
-    a false positive everywhere. A flag is dropped iff its ``category`` is in
-    :data:`_SUPPRESSED_SNAPSHOT_CATEGORIES` and
-    :func:`_is_task_count_snapshot_finding` matches it; every other flag passes
-    through, with a ``logger.debug`` line per drop.
-    """
-    kept: list[dict[str, Any]] = []
-    for flag in flags:
-        category = flag.get('category') or ''
-        if category in _SUPPRESSED_SNAPSHOT_CATEGORIES and _is_task_count_snapshot_finding(flag):
-            logger.debug(
-                'filter_task_count_snapshot_findings: dropping %s finding for task_id=%s '
-                '(no project keeps a task-count snapshot)',
-                category,
-                flag.get('task_id'),
-            )
-        else:
-            kept.append(flag)
-
-    return kept
 
 
 def filter_contamination_ceiling_findings(

@@ -25,8 +25,7 @@ avoids for shared helpers (see ``tests/_ast_guard.py``'s note on the
 ``sys.modules['conftest']`` collision under root-level multi-subproject
 collection).
 
-Follows the ``reconciliation/plural_enum_shapes.py`` precedent exactly: a plain
-non-test module inside this package, imported as ``from
+A plain non-test module inside this package, imported as ``from
 reconciliation.consolidator_fixtures import make_consolidator``. ``tests/``
 carries no ``__init__.py`` while ``tests/reconciliation/`` does, so pytest puts
 ``tests/`` on ``sys.path`` for modules in BOTH directories and the package

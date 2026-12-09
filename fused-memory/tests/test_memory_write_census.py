@@ -150,9 +150,6 @@ CENSUS: dict[CensusKey, CensusRow] = {
     ('services/memory_service.py', 'MemoryService._execute_graphiti_write', 'add_episode'): CensusRow(
         1, Disposition.STORE_LAYER, 'the Graphiti store write behind MemoryService',
     ),
-    ('reconciliation/stale_status_snapshot_edge_sweep.py', '_sweep_under_lock', 'add_memory'): CensusRow(
-        1, Disposition.RETIRING, 'interpolates a task status; deleted by task 10087 (κ), which removes this row',
-    ),
 }
 
 

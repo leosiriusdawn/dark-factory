@@ -58,7 +58,6 @@ _STAGE2_POST_RUN_HELPERS = (
 # one of them cannot silently turn these tests green by dropping the finding
 # under test instead of verifying its citations.
 _STAGE3_FINDING_FILTERS = (
-    'filter_task_count_snapshot_findings',
     'filter_contamination_ceiling_findings',
 )
 

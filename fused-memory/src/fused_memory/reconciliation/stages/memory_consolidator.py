@@ -92,11 +92,6 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
     sweep_stale_priority_override_edges,
 )
-from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
-    STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY,
-    STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
-    sweep_stale_status_snapshot_edges,
-)
 from fused_memory.reconciliation.standing_decision_constants import (
     SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
 )
@@ -161,17 +156,6 @@ _DEGENERATE_SWEEP_STATS: _StatMap = (
     ('degenerate_task_nodes_scanned', 'scanned'),
     ('degenerate_task_nodes_lock_busy_skipped', 'lock_busy_skipped'),
     ('degenerate_task_nodes_refused', 'refused'),
-)
-_STATUS_SNAPSHOT_SWEEP_STATS: _StatMap = (
-    ('stale_status_snapshot_edges_invalidated', 'invalidated'),
-    ('stale_status_snapshot_edges_scanned', 'scanned'),
-    ('stale_status_snapshot_edges_candidates', 'candidate_edges'),
-    ('stale_status_snapshot_edges_errors', 'errors'),
-    ('stale_blocked_edges_superseded', 'superseded'),
-    ('stale_blocked_edges_supersede_errors', 'supersede_errors'),
-    ('stale_blocked_edges_supersede_skipped', 'supersede_skipped'),
-    (STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY, 'enumeration_complete'),
-    (STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY, 'enumeration_incomplete_kind'),
 )
 _PRIORITY_OVERRIDE_SWEEP_STATS: _StatMap = (
     ('stale_priority_override_edges_invalidated', 'invalidated'),
@@ -297,9 +281,6 @@ class MemoryConsolidator(BaseStage):
     # None when the status map was unavailable or in remediation passes.
     status_correction_reconciliation: dict | None = None
 
-    # Count of snapshot lines stripped from the payload in the current cycle (task 1547)
-    _entity_summary_snapshot_lines_stripped: int = 0
-
     # Fetch degraded sources for the current run — reset at the top of assemble_payload
     # and _format_assembled_payload; copied to report.stats['stage1_fetch_degraded'] in run()
     # (task 1812). Empty list = genuine empty corpus; non-empty = fetch failure on that source.
@@ -404,7 +385,6 @@ class MemoryConsolidator(BaseStage):
         ``write_cycle_summary`` also attempts.
         """
         report.stats.update({
-            'entity_summary_snapshot_lines_stripped': self._entity_summary_snapshot_lines_stripped,
             'stage1_fetch_degraded': self._fetch_degraded_sources or [],
             'stage1_assembled_budget': (
                 self.assembled_payload.budget_report()
@@ -797,7 +777,7 @@ class MemoryConsolidator(BaseStage):
         report.stats['stage1_gate_backlog_escalated'] = len(gate_escalated)
 
     async def _run_graph_sweeps(self, report: StageReport, run_id: str) -> None:
-        """Run the three Graphiti sweeps: degenerate task nodes, stale status snapshots, stale priority overrides.
+        """Run the two Graphiti sweeps: degenerate task nodes and stale priority overrides.
 
         Each is best-effort, and a sweep that raised publishes none of its
         stats. Absent is honest there, where a False ``enumeration_complete``
@@ -815,14 +795,6 @@ class MemoryConsolidator(BaseStage):
             _publish_sweep_stats(report, _DEGENERATE_SWEEP_STATS, degenerate)
             if degenerate is not None:
                 self._account_lock_busy_streak(degenerate['lock_busy_skipped'], run_id)
-        _publish_sweep_stats(report, _STATUS_SNAPSHOT_SWEEP_STATS, await _await_best_effort(
-            lambda: sweep_stale_status_snapshot_edges(
-                self.memory, self.taskmaster, self.project_id, self.project_root, run_id=run_id,
-            ),
-            event='reconciliation.stale_status_snapshot_edge_sweep_failed',
-            project_id=self.project_id,
-            run_id=run_id,
-        ))
         _publish_sweep_stats(report, _PRIORITY_OVERRIDE_SWEEP_STATS, await _await_best_effort(
             lambda: sweep_stale_priority_override_edges(
                 self.memory, self.project_id, self.project_root, run_id=run_id,
@@ -1100,9 +1072,8 @@ class MemoryConsolidator(BaseStage):
         overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
 
         # 8. Format
-        episodes_str, ep_n = format_episodes(new_episodes)
-        memories_str, mem_n = format_memories(new_memories)
-        self._entity_summary_snapshot_lines_stripped = ep_n + mem_n
+        episodes_str = format_episodes(new_episodes)
+        memories_str = format_memories(new_memories)
         # Episodes arrive newest-first (undatable last), so one the watermark filter
         # dropped proves nothing newer lay past the cap. mem0's get_all scrolls in
         # point-id order, which proves nothing, so its note rests on the count alone.
@@ -1221,8 +1192,7 @@ Review the above data and perform memory consolidation:
         # Overreach shadow flags (design.md §6.1 O4, task 6137)
         overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
 
-        ctx_str, ctx_n = format_context_items(ap.context_items)
-        self._entity_summary_snapshot_lines_stripped = ctx_n
+        ctx_str = format_context_items(ap.context_items)
         ctx_str = append_note(ctx_str, format_context_fetch_failures(ap.context_fetch_failures))
 
         return f"""## Reconciliation Run — Stage 1: Memory Consolidation
@@ -1372,7 +1342,6 @@ Review the above data and perform memory consolidation:
 
     async def _assemble_remediation_payload(self) -> str:
         """Focused payload for remediation runs — findings only, no full data."""
-        self._entity_summary_snapshot_lines_stripped = 0
         findings = self.remediation_findings or []
         return f"""## Remediation Run — Stage 1: Targeted Memory Fixes
 ## Project: {self.project_id}

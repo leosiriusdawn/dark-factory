@@ -63,6 +63,35 @@ def _edge(uuid: str, fact: str, name: str = '') -> dict:
 
 
 # ===========================================================================
+# Tests: is_count_snapshot
+# ===========================================================================
+
+class TestIsCountSnapshot:
+    """The script's count-snapshot predicate: two `<number> <status>` tokens
+    on one line, separated by ',' or '/'."""
+
+    @pytest.mark.parametrize('text', [
+        'As of 2026-05-28, project reify has 2 pending / 2 in-progress / '
+        '0 blocked / 1 deferred / 1505 done / 148 cancelled tasks',
+        '...3355 done, 290 cancelled, 3358 total...',
+        '1505 DONE / 148 CANCELLED tasks',
+        '1505 done / 148 cancelled tasks',
+        '1505 Done / 148 Cancelled tasks',
+        '1 blocked ticket, please keep 2 pending items',
+    ])
+    def test_a_count_snapshot_matches(self, text):
+        assert _mod.is_count_snapshot(text) is True
+
+    @pytest.mark.parametrize('text', [
+        'Task 42 done via commit abc',
+        'Decision: mark the rollout done once QA signs off',
+        '2 review comments and 3 pending follow-ups',
+    ])
+    def test_prose_without_a_delimited_count_pair_does_not_match(self, text):
+        assert _mod.is_count_snapshot(text) is False
+
+
+# ===========================================================================
 # Tests: scan_entities_for_snapshots
 # ===========================================================================
 

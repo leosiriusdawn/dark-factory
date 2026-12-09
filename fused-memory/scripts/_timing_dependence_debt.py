@@ -292,7 +292,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/_stub_qdrant_server.py': 1,
     'fused-memory/tests/arm_harness/_fakes.py': 1,
     'fused-memory/tests/middleware/test_dead_letter_escalator.py': 1,
-    'fused-memory/tests/reconciliation/test_status_snapshot_extraction.py': 1,
     'fused-memory/tests/server/test_grouped_read.py': 1,
     'fused-memory/tests/server/test_write_triage_judged_attach.py': 1,
     'fused-memory/tests/test_async_httpx_leak_isolation.py': 1,

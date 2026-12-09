@@ -73,12 +73,6 @@ BEST_EFFORT_STEPS = [
         id='degenerate-task-node-sweep',
     ),
     pytest.param(
-        'sweep_stale_status_snapshot_edges',
-        ('stale_status_snapshot_edges_', 'stale_blocked_edges_'),
-        {},
-        id='status-snapshot-edge-sweep',
-    ),
-    pytest.param(
         'sweep_stale_priority_override_edges', ('stale_priority_override_edges_',), {},
         id='priority-override-edge-sweep',
     ),
