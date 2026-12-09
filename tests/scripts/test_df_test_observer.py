@@ -486,7 +486,7 @@ class _Probe:
         self.registered = item.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
         self.variable_seen = variable in os.environ
         self.child_saw = subprocess.run(
-            [sys.executable, '-c', f'import os; print(os.environ.get({variable!r}))'],
+            [sys.executable, '-c', 'import os, sys; print(os.environ.get(sys.argv[1]))', variable],
             capture_output=True, text=True, check=True,
         ).stdout.strip()
         self.observe_tests = df_verify_cache_plugin.modes_from_environ(os.environ).observe_tests
