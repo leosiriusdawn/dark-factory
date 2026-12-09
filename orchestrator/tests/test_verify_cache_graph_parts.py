@@ -12,14 +12,14 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import git_env_with_ceiling
 from _verify_cache_source_fixtures import dedent_source, git_blob_id
+from shared.project_layout import CheckoutRootError
+
 from orchestrator.verify_cache.graph_parts import (
     PART_RETENTION,
     PartStore,
     graph_parts_db_path,
     parts_store_for,
 )
-from shared.project_layout import CheckoutRootError
-
 from orchestrator.verify_cache.source_model import RULE_VERSION, SourceModel, model
 
 _T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)

@@ -18,7 +18,7 @@ from orchestrator.verify_cache.graph_parts import PartStore
 from orchestrator.verify_cache.source_model import RULE_VERSION, fallback_places, model, to_wire
 
 RULE_HISTORY: dict[int, str] = {
-    1: '',
+    1: 'f2a651d5dd5ae18eddb7a391777309adf44d6073b2d9b35f09d52e3080c105a3',
 }
 
 _CORPUS = dedent_source(
