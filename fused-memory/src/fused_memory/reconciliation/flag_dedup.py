@@ -807,10 +807,15 @@ async def _record_partial_hits(
 # filter_entity_standing_decisions (step-4/6) for the composition.
 # --------------------------------------------------------------------------- #
 
-#: Drift signal shared by every grounds family: each grounds classifies a
-#: complaint about one entity, so a flag_type naming an entity, topic or edge
-#: that holds no stem is probably meant for the family.
-_ENTITY_GROUNDS_DRIFT_TOKENS = frozenset({'entity', 'topic', 'edge'})
+#: Drift signal shared by every grounds family: a flag_type that complains of
+#: an entity's edge count or topic mix but holds no stem is probably meant for
+#: the family.  Each token is a multi-word phrase because a drift token is a
+#: substring test too: a bare ``'edge'`` sits inside ``knowledge`` and a bare
+#: ``'entity'`` or ``'topic'`` in every entity- or topic-class finding, so the
+#: line fired every cycle on vocabulary unrelated to size.
+_ENTITY_GROUNDS_DRIFT_TOKENS = frozenset({
+    'edge_count', 'many_edges', 'multi_topic', 'mixed_topic', 'too_big',
+})
 
 #: One STEMS family per grounds, derived from GROUNDS_TOKEN_FAMILIES, the stems'
 #: one home.  Stems rather than canonical tokens, so ``'conflat'`` matches

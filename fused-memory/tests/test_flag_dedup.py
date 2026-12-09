@@ -13361,6 +13361,52 @@ class TestFilterEntityStandingDecisionsFallback:
         assert self._drift_messages(caplog) == []
 
     @pytest.mark.asyncio
+    async def test_two_decisions_on_one_grounds_log_drift_once(
+        self, ledger_memory_service, caplog,
+    ):
+        for entity_uuid in (_ESD_U1, _ESD_U2):
+            await _seed_standing_decision(
+                ledger_memory_service.recon_ledger, self._PID, entity_uuid
+            )
+        _, drifted = self._respelled_and_drifted_flags()
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [drifted]
+            )
+
+        drift = self._drift_messages(caplog)
+        assert len(drift) == 1, drift
+
+    @pytest.mark.parametrize(
+        'flag_type',
+        [
+            'orphaned_knowledge',
+            'missing_knowledge',
+            'duplicate_procedural_knowledge',
+            'duplicate_procedural_knowledge_cluster_growth',
+            'duplicate_entity',
+            'member_different_topic',
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_unrelated_entity_and_knowledge_findings_log_no_drift(
+        self, ledger_memory_service, caplog, flag_type,
+    ):
+        await _seed_standing_decision(
+            ledger_memory_service.recon_ledger, self._PID, _ESD_U1
+        )
+        flag = {'flag_type': flag_type, 'description': f'about {_ESD_U1}'}
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await flag_dedup.filter_entity_standing_decisions(
+                ledger_memory_service, self._PID, [flag]
+            )
+
+        assert result.kept_flags == [flag]
+        assert self._drift_messages(caplog) == []
+
+    @pytest.mark.asyncio
     async def test_expired_row_does_not_suppress(self, ledger_memory_service):
         """(f) An expired standing row never suppresses (only active rows are read)."""
         await _seed_standing_decision(
