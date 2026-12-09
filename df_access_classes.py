@@ -190,6 +190,40 @@ class Row(enum.Enum):
 
 
 TOOL_CACHE_NAMES = frozenset({'__pycache__', '.pytest_cache', '.ruff_cache', '.hypothesis'})
+NAME_SERVICE_CACHE_SOCKETS = frozenset({PurePosixPath('/run/nscd/socket'), PurePosixPath('/var/run/nscd/socket')})
+PLATFORM_PATHS = tuple(
+    PurePosixPath(entry)
+    for entry in (
+        '/bin',
+        '/dev',
+        '/etc/gai.conf',
+        '/etc/gnutls',
+        '/etc/group',
+        '/etc/host.conf',
+        '/etc/hosts',
+        '/etc/ld.so.cache',
+        '/etc/ld.so.preload',
+        '/etc/localtime',
+        '/etc/mime.types',
+        '/etc/nsswitch.conf',
+        '/etc/os-release',
+        '/etc/passwd',
+        '/etc/resolv.conf',
+        '/etc/selinux',
+        '/etc/ssl',
+        '/etc/terminfo',
+        '/lib',
+        '/lib64',
+        '/proc',
+        '/sbin',
+        '/sys',
+        '/usr/bin',
+        '/usr/lib',
+        '/usr/sbin',
+        '/usr/share',
+    )
+)
+"""The platform's own files, each entry covering itself and everything beneath it; the toolchain covers them."""
 _GIT_ENTRY = PurePosixPath('.git')
 
 
@@ -206,7 +240,7 @@ def _classify_path(access: PathAccess, layout: Layout, process_tree: ProcessTree
         return Row.TOOLCHAIN
     if access.path.is_relative_to(layout.root):
         return _classify_in_checkout(access, access.path.relative_to(layout.root), layout.tree)
-    return Row.UNLISTED_OUTSIDE_PATH
+    return _classify_outside(access, layout, process_tree)
 
 
 def _classify_in_checkout(access: PathAccess, repo_path: PurePosixPath, tree: TrackedTree) -> Row:
@@ -224,3 +258,27 @@ def _classify_in_checkout(access: PathAccess, repo_path: PurePosixPath, tree: Tr
             return Row.TRACKED_DIRECTORY_LISTING if access.kind is PathAccessKind.LISTING else Row.TRACKED_DIRECTORY
         case TreeEntry.UNTRACKED:
             return Row.UNTRACKED_STATE if access.found else Row.ABSENT_IN_CHECKOUT
+
+
+def _classify_outside(access: PathAccess, layout: Layout, process_tree: ProcessTree) -> Row:
+    path = access.path
+    if path.is_relative_to(layout.test_temp) or path.is_relative_to(layout.system_temp):
+        return Row.SCRATCH
+    if path in NAME_SERVICE_CACHE_SOCKETS:
+        return Row.NAME_SERVICE_CACHE
+    if any(path.is_relative_to(entry) for entry in PLATFORM_PATHS):
+        return Row.PLATFORM
+    if not access.found:
+        return Row.NOTHING_FOUND_OUTSIDE
+    if access.kind is PathAccessKind.PROBE:
+        return _classify_found_probe_outside(path, layout, process_tree)
+    return Row.UNLISTED_OUTSIDE_PATH
+
+
+def _classify_found_probe_outside(path: PurePosixPath, layout: Layout, process_tree: ProcessTree) -> Row:
+    if path == process_tree.oldpwd:
+        return Row.OLDPWD_PROBE
+    anchors = (layout.root, *layout.toolchain_roots, layout.test_temp, layout.system_temp, *PLATFORM_PATHS)
+    if any(anchor != path and anchor.is_relative_to(path) for anchor in anchors):
+        return Row.PASSED_THROUGH
+    return Row.UNLISTED_OUTSIDE_PATH
