@@ -69,17 +69,11 @@ _QUOTE = '#   | '
 RUNNER_ONLY_ENV = ('PROJECT_ROOT',)
 
 
-class LegEnd(StrEnum):
-    EXIT = 'exit'
-    SIGNAL = 'signal'
-    TIMEOUT = 'timeout'
-
-
 @dataclass(frozen=True)
 class ModuleRun:
     module: str
     returncode: int
-    ended: LegEnd
+    ended: EndedBy
     failures: tuple[PytestFailure, ...]
     log_path: Path
     sections: Mapping[PytestFailure, str] = field(default_factory=dict)
@@ -88,7 +82,7 @@ class ModuleRun:
     @property
     def completed(self) -> bool:
         """Whether the module's pytest session reached a verdict: all passed, or named what failed."""
-        if self.ended is not LegEnd.EXIT:
+        if self.ended is not EndedBy.EXIT:
             return False
         return self.returncode == PYTEST_OK or (self.returncode == PYTEST_TESTS_FAILED and bool(self.failures))
 
@@ -105,13 +99,13 @@ class LegRun:
     module: str
     leg: Leg
     returncode: int
-    ended: LegEnd
+    ended: EndedBy
     log_path: Path
     output_tail: tuple[str, ...] = ()
 
     @property
     def completed(self) -> bool:
-        return self.ended is LegEnd.EXIT and self.returncode in (LEG_CLEAN, LEG_VIOLATIONS_FOUND)
+        return self.ended is EndedBy.EXIT and self.returncode in (LEG_CLEAN, LEG_VIOLATIONS_FOUND)
 
     @property
     def red(self) -> bool:
@@ -334,10 +328,8 @@ def _slug(prefix: str) -> str:
     return prefix.replace('/', '--')
 
 
-def _leg_end(returncode: int, timed_out: bool) -> LegEnd:
-    if timed_out:
-        return LegEnd.TIMEOUT
-    return LegEnd.SIGNAL if classify_exit(returncode) is EndedBy.SIGNAL else LegEnd.EXIT
+def _leg_end(returncode: int, timed_out: bool) -> EndedBy:
+    return EndedBy.TIMEOUT if timed_out else classify_exit(returncode)
 
 
 class _ParsedLog(NamedTuple):
