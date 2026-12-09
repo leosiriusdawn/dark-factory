@@ -4019,6 +4019,54 @@ compare arms with the readout, not the rollup.
 
 ---
 
+## 7a. Shadow eval
+
+Live paired shadow eval (added 2026-12-09, task 5395): a candidate model runs
+in the role under test against a sampled production task, in a throwaway
+worktree outside the merge lane, and is scored against what production landed.
+Off by default. **The PRD is the single home of every contract**:
+[plans/live-shadow-eval-prd.md](plans/live-shadow-eval-prd.md) (shapes, cell
+life, settle rules, storm policy, report). This section is the operator
+pointer; if it and the PRD disagree, the PRD wins.
+
+**Config.** The `shadow_eval:` block of `dark-factory-orchestrator.yaml`,
+schema `orchestrator/src/orchestrator/config.py::ShadowEvalConfig`; the leaves
+are green-tier hot-reloadable (see [§6](#6-config-reload-vs-restart)). Keys:
+`enabled` (master switch), `sample_rate`, `candidate_sample_rates`, `shapes`,
+`candidates`, `end_to_end_candidates`, `max_concurrent`, `daily_budget_usd`,
+`settle_deadline_hours`, `failure_streak_pause`, `cost_ratio_ceiling`,
+`n_min`, `seed`. Defaults and per-key meaning are in the model's field
+descriptions; confirm one with
+`uv run --project orchestrator orchestrator describe-config-key shadow_eval.<key>`.
+After an edit, read the `applied` / `restart_required` dispositions
+`reload_config` returns.
+
+**Report.** `orchestrator eval-shadow report [--shape ...] [--candidate NAME] [--json]`
+(`orchestrator/src/orchestrator/evals/cli.py::eval_shadow_report_cmd`; takes
+the usual `--config`). It reads one project's `runs.db` only and prints one
+paired line per candidate. It exits 1 when a settled cell's result is missing,
+so a short table never reads as a complete measurement.
+
+**Storm escape.** The coordinator pauses itself, and files one escalation,
+when the daily budget, the failure streak, the cost ratio or an unreadable
+production cost trips (`orchestrator/src/orchestrator/shadow_eval.py::evaluate_storm`;
+PRD decision 10). The pause is durable: it is the `shadow_storm` row in
+`runs.db`, so a restart does not lift it, and while it stands every trigger is
+skipped with `reason=paused`. Lifting it
+(`shadow_eval.py::ShadowCoordinator.resume`) restarts every storm window, so
+old failures cannot re-trip at once. To stop opening cells without that
+machinery, set `shadow_eval.enabled: false` and hot-reload.
+
+**Reading `UNDERPOWERED`.** A report line is tagged `UNDERPOWERED` when its
+`pairs` count is below `shadow_eval.n_min`
+(`orchestrator/src/orchestrator/evals/shadow_report.py::LineTag`). The line is
+printed, not hidden: its delta and CI are real but too few pairs back them to
+rule on. Do not read an UNDERPOWERED delta as a result; wait for more settled
+cells, or extend the campaign. `result_missing` is a different tag: a settled
+cell whose `EvalResult` JSON is gone, and it is why the command exits 1.
+
+---
+
 ## 8. Fleet redeploy & watchdog
 
 **Cadence: 72 hours (Leo, 2026-10-19).** The merge-landed coordinator's

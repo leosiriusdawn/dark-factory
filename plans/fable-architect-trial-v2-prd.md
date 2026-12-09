@@ -29,6 +29,12 @@ section as live.
 > **Delivered record:** `plans/fable-architect-trial-v2-decision-2026-08-30.md`.
 > Admission itself is untouched by that record and remains Leo-ratified at η (task
 > 3637).
+>
+> **Redesigned eval set — pointer, appended 2026-12-09 by task 5395 (λ).** The
+> redesigned eval set the decision record deferred to is
+> `plans/live-shadow-eval-prd.md` (the live paired shadow eval; Leo ruled
+> 2026-09-10 that it is that set). The gate that rules on its report is
+> **esc-3637-1**. This PRD's frozen-corpus design stays superseded.
 **Project:** dark_factory. **Approach:** bare **B** (G5 heuristic: instrument
 edits are small additive diffs inside one package whose seams the
 eval-framework-revival B+H contract already covers; the campaign itself is a
