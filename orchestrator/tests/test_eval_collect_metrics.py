@@ -19,7 +19,7 @@ from shared.vllm_bridge_route import BridgeSettings
 
 from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.config import ModelsConfig, PriceEntry
-from orchestrator.evals import runner
+from orchestrator.evals import metrics, runner
 from orchestrator.evals.cell_sandbox import CellSandbox
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest, compute_composite
@@ -347,6 +347,10 @@ def test_unrecorded_role_usage_reads_none() -> None:
 
     assert legacy.role_usage is None
     assert legacy.candidate_usage is None
+
+
+def test_unrecorded_candidate_refusals_read_none() -> None:
+    assert EvalMetrics.from_dict({}).candidate_refusals is None
 
 
 def _zero_work_workflow(variant: ImplementerBriefVariant, iterations: int) -> MagicMock:
@@ -696,7 +700,7 @@ async def _raising_collect(
 
 async def _failed_collection_cell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    *, bridge_settings: object = None, failed_invocations: object = (),
+    *, bridge_settings: object = None, failed_invocations: object = None,
     review_rounds: object = (), amendment_rounds: object = 0,
     invocations: tuple[tuple[DispatchedRoute, AgentResult], ...] = (),
 ) -> EvalResult:
@@ -710,7 +714,8 @@ async def _failed_collection_cell(
     workflow.config.models = ModelsConfig()
     workflow.metrics = _recorded_metrics(*invocations)
     workflow.metrics.bridge_settings = bridge_settings
-    workflow.metrics.failed_invocations = failed_invocations
+    if failed_invocations is not None:
+        workflow.metrics.failed_invocations = failed_invocations
     workflow.metrics.review_rounds = review_rounds
     workflow.metrics.amendment_rounds = amendment_rounds
     stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow, collect=_raising_collect)
@@ -725,26 +730,38 @@ async def _failed_collection_cell(
     return persisted
 
 
-_REFUSED_DEBUGGER = FailedInvocation(
+_Invocation = tuple[str, str, AgentResult]
+"""One returned invocation: the role, the backend it ran on, and what it returned."""
+
+_REFUSED_DEBUGGER: _Invocation = (
     'debugger', 'claude',
     AgentResult(success=False, output='API Error: Request rejected (429)', api_error_status=429),
 )
 _WORKFLOW_429 = {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'}
 
 
-def _refused_zcode_debugger() -> FailedInvocation:
+def _refused_zcode_debugger() -> _Invocation:
     run = SubprocessResult(
         stdout='', stderr=refused_stderr(429), returncode=1, duration_ms=1234, timed_out=False,
     )
-    return FailedInvocation(
-        'debugger', 'zcode', parse_zcode_output(run, cost_of=lambda uncached, output, cached: 0.0),
-    )
+    return 'debugger', 'zcode', parse_zcode_output(run, cost_of=lambda uncached, output, cached: 0.0)
 
 
-def _failing_workflow(*failures: FailedInvocation) -> MagicMock:
+def _route_of(role: str) -> DispatchedRoute:
+    return _dispatched(role, 'sonnet', 'config', None, 'claude-sonnet-5-5')
+
+
+def _failing_workflow(*invocations: _Invocation) -> MagicMock:
+    """A workflow whose metrics recorded *invocations* in order, as TaskWorkflow._invoke records them."""
     wf = _workflow()
-    wf.metrics.failed_invocations = failures
+    for role, backend, result in invocations:
+        wf.metrics.record_invocation(result, _route_of(role), backend=backend)
     return wf
+
+
+def _routed(invocation: _Invocation) -> tuple[DispatchedRoute, AgentResult]:
+    role, _backend, result = invocation
+    return _route_of(role), result
 
 
 def _changed_repo(tmp_path: Path) -> tuple[Path, str]:
@@ -777,9 +794,7 @@ class TestRefusalsTaintTheCell:
 
     async def test_an_ordinary_failure_leaves_the_cell_untainted(self, tmp_path: Path):
         repo, base = _changed_repo(tmp_path)
-        content_failure = FailedInvocation(
-            'debugger', 'claude', AgentResult(success=False, output='tests still failing'),
-        )
+        content_failure = ('debugger', 'claude', AgentResult(success=False, output='tests still failing'))
 
         m = await _collect(repo, base, workflow=_failing_workflow(content_failure))
 
@@ -838,7 +853,7 @@ class TestFailedCollectionKeepsItsTaint:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         persisted = await _failed_collection_cell(
-            tmp_path, monkeypatch, failed_invocations=(_REFUSED_DEBUGGER,),
+            tmp_path, monkeypatch, invocations=(_routed(_REFUSED_DEBUGGER),),
         )
 
         assert persisted.metrics['cap_tainted'] is True
@@ -853,3 +868,158 @@ class TestFailedCollectionKeepsItsTaint:
 
         assert 'cap_tainted' not in persisted.metrics
         assert 'invocation_errors' not in persisted.metrics
+
+
+_IMPLEMENTER_403_OUTPUT = 'API Error: 403 {"error":{"message":"plan suspended"}}'
+_REFUSED_IMPLEMENTER: _Invocation = (
+    'implementer', 'claude',
+    AgentResult(success=False, output=_IMPLEMENTER_403_OUTPUT, api_error_status=403),
+)
+
+
+def _failure(role: str, output: str, status: int | None = None) -> _Invocation:
+    return role, 'claude', AgentResult(success=False, output=output, api_error_status=status)
+
+
+def _success(role: str) -> _Invocation:
+    return role, 'claude', AgentResult(success=True, output='')
+
+
+@pytest.mark.asyncio
+class TestCandidateRefusalsAreCaptured:
+    """Every candidate-role refusal carrying an HTTP status is persisted with its body (task 7994)."""
+
+    async def test_only_the_candidate_roles_refusals_are_recorded_in_order(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        workflow = _failing_workflow(
+            _REFUSED_IMPLEMENTER,
+            _failure('reviewer_comprehensive', 'API Error: 500 upstream', 500),
+            _failure('debugger', 'tests still failing'),
+            _REFUSED_DEBUGGER,
+        )
+
+        m = await _collect(repo, base, workflow=workflow)
+
+        assert m.candidate_refusals == [
+            {
+                'role': 'implementer', 'status': 403, 'message': _IMPLEMENTER_403_OUTPUT,
+                'later_candidate_invocations': 2,
+            },
+            {
+                'role': 'debugger', 'status': 429, 'message': 'API Error: Request rejected (429)',
+                'later_candidate_invocations': 0,
+            },
+        ]
+
+    async def test_a_refusal_the_run_recovered_from_is_not_terminal(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        workflow = _failing_workflow(
+            _failure('implementer', 'API Error: 503 upstream', 503),
+            _success('implementer'),
+            _success('debugger'),
+        )
+
+        m = await _collect(repo, base, workflow=workflow)
+
+        assert m.candidate_refusals is not None
+        [record] = m.candidate_refusals
+        assert record['later_candidate_invocations'] == 2
+        assert metrics.terminal_refusal(m.candidate_refusals) is None
+
+    async def test_a_reviewer_after_the_last_candidate_refusal_leaves_it_terminal(
+        self, tmp_path: Path,
+    ):
+        repo, base = _changed_repo(tmp_path)
+        workflow = _failing_workflow(
+            _failure('implementer', 'API Error: 429 quota', 429),
+            _success('reviewer_comprehensive'),
+        )
+
+        m = await _collect(repo, base, workflow=workflow)
+
+        assert m.candidate_refusals is not None
+        [record] = m.candidate_refusals
+        assert record['later_candidate_invocations'] == 0
+        assert metrics.terminal_refusal(m.candidate_refusals) == record
+
+    async def test_a_long_body_keeps_its_head(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+        body = 'x' * (metrics.REFUSAL_MESSAGE_CHARS + 500)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_failure('implementer', body, 429)))
+
+        assert m.candidate_refusals is not None
+        assert m.candidate_refusals[0]['message'] == body[:metrics.REFUSAL_MESSAGE_CHARS]
+
+    async def test_a_cell_without_failures_records_no_refusals(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base)
+
+        assert m.candidate_refusals == []
+
+    async def test_the_refusals_survive_a_json_round_trip(self, tmp_path: Path):
+        repo, base = _changed_repo(tmp_path)
+
+        m = await _collect(repo, base, workflow=_failing_workflow(_REFUSED_IMPLEMENTER))
+        read_back = EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict())))
+
+        assert read_back.candidate_refusals == m.candidate_refusals
+
+
+@pytest.mark.asyncio
+class TestFailedCollectionKeepsItsRefusals:
+    """A refused cell whose metric collection raised still persists its candidate refusals."""
+
+    async def test_a_refused_implementer_is_still_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, invocations=(_routed(_REFUSED_IMPLEMENTER),),
+        )
+
+        assert persisted.metrics['candidate_refusals'] == [
+            {
+                'role': 'implementer', 'status': 403, 'message': _IMPLEMENTER_403_OUTPUT,
+                'later_candidate_invocations': 0,
+            },
+        ]
+
+    async def test_an_unreadable_failure_record_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, failed_invocations=object(),
+        )
+
+        assert 'candidate_refusals' not in persisted.metrics
+
+
+class TestEachRefusalPointsAtItsOwnInvocation:
+    """candidate_refusals refuses a failure whose index does not name a usage of its own role."""
+
+    def _usages(self) -> WorkflowMetrics:
+        return _recorded_metrics(
+            (_route_of('implementer'), AgentResult(success=True, output='')),
+            (_route_of('reviewer_comprehensive'), AgentResult(success=True, output='')),
+        )
+
+    def _refused(self, role: str, index: int) -> FailedInvocation:
+        result = AgentResult(success=False, output='API Error: 429', api_error_status=429)
+        return FailedInvocation(role, 'claude', result, invocation_index=index)
+
+    def test_an_index_past_the_usages_is_refused(self):
+        usages = self._usages().invocation_usages
+
+        with pytest.raises(ValueError, match=r'(?s)\b5\b.*implementer'):
+            metrics.candidate_refusals(
+                usages, (self._refused('implementer', 5),), RoleUnderTest.IMPLEMENTER,
+            )
+
+    def test_an_index_naming_another_roles_usage_is_refused(self):
+        usages = self._usages().invocation_usages
+
+        with pytest.raises(ValueError, match=r'(?s)\b1\b.*debugger.*reviewer_comprehensive'):
+            metrics.candidate_refusals(
+                usages, (self._refused('debugger', 1),), RoleUnderTest.IMPLEMENTER,
+            )

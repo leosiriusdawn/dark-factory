@@ -1331,11 +1331,13 @@ def evaluate_merge_thrash(
 @dataclass(frozen=True)
 class FailedInvocation:
     """An agent invocation that returned without success: the role, the backend it
-    ran on, and what it returned."""
+    ran on, what it returned, and the index of the same returned invocation in
+    :attr:`WorkflowMetrics.invocation_usages`."""
 
     role: str
     backend: str
     result: AgentResult
+    invocation_index: int
 
 
 @dataclass(frozen=True)
@@ -1414,7 +1416,9 @@ class WorkflowMetrics:
         self.total_cache_create_tokens += tokens.cache_create_tokens
         self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
         if not result.success:
-            self.failed_invocations += (FailedInvocation(route.role_name, backend, result),)
+            self.failed_invocations += (FailedInvocation(
+                route.role_name, backend, result, invocation_index=len(self.invocation_usages) - 1,
+            ),)
 
 
 class _PriorImplStatus(NamedTuple):
