@@ -19,6 +19,7 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
@@ -45,14 +46,22 @@ pytestmark = pytest.mark.medium
 
 
 def _finding_json(
-    path: str, summary: str, *, severity: str = 'High', pattern: str = 'PTodo', evidence: list | None = None,
+    subject_key: str, kind: str, detail: str, *, line: int | None = None, subject: Literal['path', 'task'] = 'path',
+    severity: str = 'High', pattern: str = 'PTodo', evidence: list | None = None,
 ) -> dict:
+    """One finding as reify crates/reify-audit/src/model.rs::FindingWire puts it on the wire."""
+    if evidence is None:
+        located = subject == 'path' and line is not None
+        evidence = [{'FileLine': {'path': subject_key, 'line': line, 'symbol': None}}] if located else []
     return {
         'pattern': pattern,
+        'kind': kind,
         'severity': severity,
-        'task_id': path,
-        'summary': summary,
-        'evidence': evidence if evidence is not None else [{'File': {'path': path}}],
+        'subject': {subject: subject_key},
+        'subject_key': subject_key,
+        'summary': f'{kind}: line {line}: {detail}' if line is not None else f'{kind}: {detail}',
+        'detail': detail,
+        'evidence': evidence,
     }
 
 
@@ -95,8 +104,8 @@ class TestParseAuditFindings:
     def test_breadcrumb_then_pretty_array(self):
         stderr = _stderr_with(
             [
-                _finding_json('src/a.rs', 'orphaned: line 1: #4242 status=done: // TODO(#4242): heal me'),
-                _finding_json('src/a.rs', 'unknown-id: line 3: #9999: // FIXME(#9999): x', severity='Medium'),
+                _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=1),
+                _finding_json('src/a.rs', 'unknown-id', '#9999: // FIXME(#9999): x', line=3, severity='Medium'),
             ],
             breadcrumb='reify-audit: jcodemunch seam unavailable; P1 skipped\n',
         )
@@ -122,12 +131,12 @@ class TestParseAuditFindings:
 
     def test_structural_kinds_and_other_patterns_are_dropped(self):
         stderr = _stderr_with([
-            _finding_json('src/a.rs', 'untracked: line 1: // TODO: wire this'),
-            _finding_json('src/a.rs', 'malformed-cite: line 2: // TODO(task-3445): x', severity='Medium'),
-            _finding_json('src/a.rs', 'phantom-tracking: line 3: // tracked separately', severity='Medium'),
-            _finding_json('src/a.rs', 'bare-ignore: line 4: #[ignore]'),
-            _finding_json('77', 'orphaned: line 5: #77 status=done: x', pattern='P5PhantomDone'),
-            _finding_json('src/a.rs', 'orphaned: line 6: #4242 status=done: // TODO(#4242): heal me'),
+            _finding_json('src/a.rs', 'untracked', '// TODO: wire this', line=1),
+            _finding_json('src/a.rs', 'malformed-cite', '// TODO(task-3445): x', line=2, severity='Medium'),
+            _finding_json('src/a.rs', 'phantom-tracking', '// tracked separately', line=3, severity='Medium'),
+            _finding_json('src/a.rs', 'bare-ignore', '#[ignore]', line=4),
+            _finding_json('77', 'orphaned', '#77 status=done: x', line=5, subject='task', pattern='P5PhantomDone'),
+            _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=6),
         ])
         parsed = parse_audit_findings(stderr)
         assert parsed is not None
@@ -136,18 +145,16 @@ class TestParseAuditFindings:
     def test_inverse_lane_finding_is_not_located_in_tree(self):
         stderr = _stderr_with([
             _finding_json(
-                '123',
-                "task-cites-deleted-path: task #123 cites deleted path 'a/b.rs' (last touched abc)",
-                severity='Medium',
+                '123', 'task-cites-deleted-path', "task #123 cites deleted path 'a/b.rs' (last touched abc)",
+                subject='task', severity='Medium',
                 evidence=[{'MetadataFiles': {'entries': ['a/b.rs']}}, {'Commit': {'sha': 'abc', 'subject': 's'}}],
             ),
             _finding_json(
-                '124',
-                "task-cites-renamed-path: task #124 cites renamed path 'c.rs' (renamed to 'd.rs' in abc)",
-                severity='Medium',
+                '124', 'task-cites-renamed-path', "task #124 cites renamed path 'c.rs' (renamed to 'd.rs' in abc)",
+                subject='task', severity='Medium',
                 evidence=[{'MetadataFiles': {'entries': ['c.rs']}}, {'File': {'path': 'd.rs'}}],
             ),
-            _finding_json('src/a.rs', 'unknown-id: line 3: #9999: // FIXME(#9999): x', severity='Medium'),
+            _finding_json('src/a.rs', 'unknown-id', '#9999: // FIXME(#9999): x', line=3, severity='Medium'),
         ])
         parsed = parse_audit_findings(stderr)
         assert parsed is not None
@@ -156,32 +163,44 @@ class TestParseAuditFindings:
     def test_empty_array(self):
         assert parse_audit_findings('[]\n') == ()
 
-    def test_evidence_without_a_file_path_is_not_located_in_tree(self):
-        stderr = _stderr_with([_finding_json('src/a.rs', 'orphaned: line 1: #1 status=done: x', evidence=[
-            {'File': None}, 'Unit', {'Commit': {'sha': 'abc'}},
-        ])])
-        parsed = parse_audit_findings(stderr)
+    def test_a_path_subject_cited_only_by_file_line_evidence_is_located_in_tree(self):
+        entry = _finding_json('src/a.rs', 'orphaned', '#1 status=done: x', line=1)
+        assert entry['evidence'] == [{'FileLine': {'path': 'src/a.rs', 'line': 1, 'symbol': None}}]
+
+        parsed = parse_audit_findings(_stderr_with([entry]))
+
         assert parsed is not None
-        assert [f.located_in_tree for f in parsed] == [False]
+        assert [f.located_in_tree for f in parsed] == [True]
+
+    def test_the_legacy_task_id_mirror_is_ignored(self):
+        typed = _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=1)
+        legacy = {**typed, 'task_id': typed['subject_key']}
+
+        parsed = parse_audit_findings(_stderr_with([legacy]))
+
+        assert parsed == (PtodoFinding(
+            path='src/a.rs', severity=Severity.HIGH, summary=typed['summary'], located_in_tree=True,
+        ),)
+        assert parsed == parse_audit_findings(_stderr_with([typed]))
 
     @pytest.mark.parametrize(
         'entry',
         [
             'not an object',
-            {'pattern': 'PTodo', 'severity': 'High', 'summary': 'orphaned: x', 'evidence': []},
-            {**_finding_json('src/a.rs', 'orphaned: x'), 'task_id': 7},
-            {**_finding_json('src/a.rs', 'orphaned: x'), 'summary': None},
-            _finding_json('src/a.rs', 'orphaned: x', severity='Critical'),
-            {**_finding_json('src/a.rs', 'orphaned: x'), 'evidence': {'File': {'path': 'src/a.rs'}}},
-            {**_finding_json('77', 'x'), 'pattern': None},
+            {key: value for key, value in _finding_json('src/a.rs', 'orphaned', 'x').items() if key != 'subject_key'},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject_key': 7},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'summary': None},
+            _finding_json('src/a.rs', 'orphaned', 'x', severity='Critical'),
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject': 'src/a.rs'},
+            {**_finding_json('77', 'orphaned', 'x', subject='task'), 'pattern': None},
         ],
         ids=[
-            'non-object', 'missing-task-id', 'int-task-id', 'null-summary', 'unknown-severity', 'evidence-not-a-list',
-            'null-pattern',
+            'non-object', 'missing-subject-key', 'int-subject-key', 'null-summary', 'unknown-severity',
+            'subject-not-an-object', 'null-pattern',
         ],
     )
     def test_an_entry_without_the_finding_shape_makes_the_array_unreadable(self, entry):
-        stderr = _stderr_with([_finding_json('src/b.rs', 'orphaned: line 1: #1 status=done: x'), entry])
+        stderr = _stderr_with([_finding_json('src/b.rs', 'orphaned', '#1 status=done: x', line=1), entry])
         assert parse_audit_findings(stderr) is None
 
     def test_setup_error_without_an_array_is_none(self):
@@ -435,22 +454,21 @@ def rig(tmp_path: Path) -> SweepRig:
     return built
 
 
-ORPHANED_A = _finding_json('src/a.rs', 'orphaned: line 1: #4242 status=done: // TODO(#4242): heal me')
+ORPHANED_A = _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=1)
 G_ALLOW_B = _finding_json(
-    'src/b.rs', 'g-allow-orphaned: line 3: #4243 status=done: // G-allow: consumer task #4243',
+    'src/b.rs', 'g-allow-orphaned', '#4243 status=done: // G-allow: consumer task #4243', line=3,
 )
 DELETED_PATH_123 = _finding_json(
-    '123',
-    "task-cites-deleted-path: task #123 cites deleted path 'a/b.rs' (last touched abc)",
-    severity='Medium',
+    '123', 'task-cites-deleted-path', "task #123 cites deleted path 'a/b.rs' (last touched abc)",
+    subject='task', severity='Medium',
     evidence=[{'MetadataFiles': {'entries': ['a/b.rs']}}, {'Commit': {'sha': 'abc', 'subject': 's'}}],
 )
-UNTRACKED_A = _finding_json('src/a.rs', 'untracked: line 9: // TODO: wire this')
-UNKNOWN_ID_C = _finding_json('src/c.rs', 'unknown-id: line 4: #9999: // FIXME(#9999): x', severity='Medium')
+UNTRACKED_A = _finding_json('src/a.rs', 'untracked', '// TODO: wire this', line=9)
+UNKNOWN_ID_C = _finding_json('src/c.rs', 'unknown-id', '#9999: // FIXME(#9999): x', line=4, severity='Medium')
 
 
 def _fingerprint_of(entry: dict) -> str:
-    return fingerprint(entry['task_id'], entry['summary'])
+    return fingerprint(entry['subject_key'], entry['summary'])
 
 
 @pytest.mark.asyncio
@@ -569,7 +587,7 @@ class TestCompletedRunFilesOneHealingTask:
 
     async def test_many_new_findings_are_filed_across_passes_in_carriers_one_row_can_return(self, rig: SweepRig):
         findings = [
-            _finding_json(f'src/m{n:02}.rs', f'orphaned: line 1: #{n} status=done: // TODO(#{n}): {"y" * 1000}')
+            _finding_json(f'src/m{n:02}.rs', 'orphaned', f'#{n} status=done: // TODO(#{n}): {"y" * 1000}', line=1)
             for n in range(60)
         ]
         rig.set_audit(_stderr_with(findings), 60)
@@ -699,7 +717,7 @@ class TestFailedRunsSurfaceOneEscalation:
         assert [amendment['agent_role'] for amendment in escalation.amendments] == [ESCALATION_ROLE, 'steward']
 
     async def test_a_malformed_findings_array_opens_one_infra_escalation(self, rig: SweepRig):
-        rig.set_audit(_stderr_with([ORPHANED_A, {**UNKNOWN_ID_C, 'task_id': None}]), 2)
+        rig.set_audit(_stderr_with([ORPHANED_A, {**UNKNOWN_ID_C, 'subject_key': None}]), 2)
 
         report = await rig.run_pass()
 
