@@ -4685,6 +4685,55 @@ committed template, whatever the block's general advice says. The contract's
 code home is
 `scripts/check_fused_memory_unit_parity.py::recognise_predone_hook_dropin`.
 
+### Raising one fused-memory logger's level (`server.log_levels`)
+
+`server.log_levels` maps a logger's dotted name to `DEBUG`, `INFO`,
+`WARNING`, `ERROR` or `CRITICAL`, spelt exactly so, in upper case. fused-memory
+applies it once at startup, after the code-owned pins in
+`fused-memory/src/fused_memory/server/main.py`, so an entry overrides them
+(`fused-memory/src/fused_memory/server/logger_levels.py::apply_logger_levels`).
+The root level stays INFO, so only the named logger gets louder. The key is
+restart-tier: `mcp__fused-memory__reload_config` lists a change to it under
+`restart_required`.
+
+A permanent setting goes in `fused-memory/config/config.yaml` under `server:`,
+through a normal commit. Never hand-edit `config.yaml` in the machine-operated
+main checkout for a temporary change.
+
+A temporary setting goes in a drop-in of its own, beside any predone-hook
+drop-ins: `fused-memory.service.d/log-levels.conf`. It sets the key from the
+environment as the JSON value of `SERVER__LOG_LEVELS`:
+
+```bash
+mkdir -p ~/.config/systemd/user/fused-memory.service.d
+cat > ~/.config/systemd/user/fused-memory.service.d/log-levels.conf <<'EOF'
+[Service]
+Environment='SERVER__LOG_LEVELS={"fused_memory.recon_state.event_journal": "DEBUG"}'
+EOF
+systemctl --user daemon-reload
+scripts/restart-fused-memory.sh
+```
+
+The single quotes around the whole assignment are required. Unquoted, systemd
+strips the JSON's inner double quotes.
+
+To confirm it took effect, look in `journalctl --user -u fused-memory` for the
+startup line `Logger level override: fused_memory.recon_state.event_journal=DEBUG`.
+For task 9749's post-deploy signal, then look for EventJournal lines ending
+`on thread event-journal-writer...`.
+
+To remove it, delete that one file, then run `systemctl --user daemon-reload`
+and `scripts/restart-fused-memory.sh`. Do not use
+`systemctl --user revert fused-memory`: it also deletes every
+`predone-hook-*.conf` drop-in.
+
+While the file exists, `scripts/check_fused_memory_unit_parity.py` reports it
+as an `[override]`. That is expected, and it is the reminder to remove the file.
+
+A misspelt level fails config validation at startup. The server does not come
+up, `scripts/restart-fused-memory.sh`'s `/health` check fails, and the journal
+error names `server.log_levels.<logger>`. Fix or delete the drop-in and restart.
+
 ### FalkorDB settings and the recreate gate
 
 FalkorDB's durable settings live in `fused-memory/docker/docker-compose.yml`
