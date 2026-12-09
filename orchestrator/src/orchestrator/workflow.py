@@ -10352,6 +10352,12 @@ class TaskWorkflow:
                     )
                 return WorkflowOutcome.BLOCKED
 
+            # Scoped to THIS iteration: the cap check above (which reads the
+            # status via the exhausted-EXECUTE block) has already run, so the
+            # previous iteration's status is not carried into one that exits
+            # before classifying its result (e.g. result.retry_aborted).
+            self._last_implementer_api_error_status = None
+
             # Inter-iteration rebase: keep the task branch close to main
             # so the eventual merge is less likely to conflict.  Skip on
             # the first iteration (nothing has changed yet).
