@@ -698,13 +698,31 @@ _LANE_SECS_PER_READING = 3600.0
 _MAX_LANE_BUDGET_POLLS = 1000
 
 
-def _dead_verify_clock() -> FakeClock:
+class _ProbeSuspendingClock(FakeClock):
+    """A ``FakeClock`` whose progress probes really suspend before answering.
+
+    ``ProductionClock`` hops each probe to a worker thread, so other
+    coroutines take turns while a probe is in flight. This fake does the
+    same through a real thread hop, then answers with ``FakeClock``'s
+    readings and counters.
+    """
+
+    async def newest_content_mtime(self, root: Path) -> float | None:
+        await asyncio.to_thread(lambda: None)
+        return await super().newest_content_mtime(root)
+
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
+        await asyncio.to_thread(lambda: None)
+        return await super().verify_cpu_ticks(root)
+
+
+def _dead_verify_clock(clock_type: type[FakeClock] = FakeClock) -> FakeClock:
     """Lane time for a merge worktree nothing is writing to.
 
     ``content_mtime`` of ``None`` is the no-progress evidence the budget
     exists to observe — a verify that has stopped writing, or never started.
     """
-    return FakeClock(tick=_LANE_SECS_PER_READING)
+    return clock_type(tick=_LANE_SECS_PER_READING)
 
 
 def _writing_verify_clock() -> FakeClock:
@@ -1495,17 +1513,18 @@ class TestDeadInflightVerifyAborts:
         `newest_content_mtime` is wrapped in a recorder that still delegates to the real
         implementation, reusing the same real static merge worktree and abort semantics as the
         negative twin. The stub records, at the very top of `run_merge_verify` (before the dispatch
-        flag even goes live), how many times the recorder had already been called —
-        `_run_inflight_verify` creates verify_task and runs the seed call entirely synchronously
-        before its first `await`, so `run_merge_verify` cannot get a turn on the event loop until
-        after the seed call has already happened, making "at least one recorded call at that point"
-        a direct pin of the unconditional seed.
+        flag even goes live), how many times the recorder had already been called. The seed is
+        awaited before the verify task exists, so `run_merge_verify` cannot get a turn on the event
+        loop until after the seed call has already happened, making "at least one recorded call at
+        that point" a direct pin of the unconditional seed. The clock's probes really suspend, as
+        `ProductionClock`'s thread hop does, so the pin holds in production and not only on a
+        fake that never yields.
         """
         from orchestrator.merge_lane.worker import InflightStatus
         from orchestrator.verify_runner import HostLease
 
         never_release = asyncio.Event()
-        clock = _dead_verify_clock()
+        clock = _dead_verify_clock(_ProbeSuspendingClock)
         seed_probes_at_dispatch_start: list[int] = []
 
         def _on_dispatch_start() -> None:
