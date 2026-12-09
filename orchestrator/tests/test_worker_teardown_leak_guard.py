@@ -73,7 +73,6 @@ _UNGUARDED_TEARDOWN_DEBT: frozenset[str] = frozenset({
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_basic_throughput',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_cas_failure_retries_until_advanced',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_cas_retry_limit_exhausted',
-    'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_chain_invalidation_propagates',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_conflict_n_plus_1',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_depth_cap',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_discard_on_failure',
