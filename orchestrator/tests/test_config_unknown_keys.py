@@ -183,40 +183,77 @@ _RETIRED_TRIAGE_KEYS = {
     'backends': {'triage': 'claude'},
 }
 
+_RETIRED_MODULE_TAGGER_KEYS = {
+    'models': {'module_tagger': 'haiku'},
+    'budgets': {'module_tagger': 2.0},
+    'max_turns': {'module_tagger': 30},
+    'effort': {'module_tagger': 'medium'},
+    'timeouts': {'module_tagger': 300},
+    'backends': {'module_tagger': 'claude'},
+}
 
-def _write_stale_triage_yaml(tmp_path: Path) -> Path:
+# Retired role -> (its stale YAML knobs, the census paths they must report).
+_RETIRED_ROLE_KNOBS = {
+    'triage': (
+        _RETIRED_TRIAGE_KEYS,
+        {
+            'suggestion_triage_threshold',
+            'models.triage',
+            'budgets.triage',
+            'max_turns.triage',
+            'effort.triage',
+            'timeouts.triage',
+            'backends.triage',
+        },
+    ),
+    'module_tagger': (
+        _RETIRED_MODULE_TAGGER_KEYS,
+        {
+            'models.module_tagger',
+            'budgets.module_tagger',
+            'max_turns.module_tagger',
+            'effort.module_tagger',
+            'timeouts.module_tagger',
+            'backends.module_tagger',
+        },
+    ),
+}
+_RETIRED_ROLES = list(_RETIRED_ROLE_KNOBS)
+_RETIRED_KEYS = [keys for keys, _ in _RETIRED_ROLE_KNOBS.values()]
+
+
+def _write_stale_yaml(tmp_path: Path, retired_keys: dict) -> Path:
     return _write_yaml(
         tmp_path,
-        {'project_root': str(tmp_path), **_RETIRED_TRIAGE_KEYS},
+        {'project_root': str(tmp_path), **retired_keys},
         name='config.yaml',
     )
 
 
-def test_retired_triage_knobs_are_unknown_keys(tmp_path):
-    p = _write_stale_triage_yaml(tmp_path)
-    assert {uk.path for uk in census_config_keys(p).unknown} == {
-        'suggestion_triage_threshold',
-        'models.triage',
-        'budgets.triage',
-        'max_turns.triage',
-        'effort.triage',
-        'timeouts.triage',
-        'backends.triage',
-    }
+@pytest.mark.parametrize(
+    ('retired_keys', 'expected_unknown_paths'),
+    list(_RETIRED_ROLE_KNOBS.values()),
+    ids=_RETIRED_ROLES,
+)
+def test_retired_role_knobs_are_unknown_keys(tmp_path, retired_keys, expected_unknown_paths):
+    p = _write_stale_yaml(tmp_path, retired_keys)
+    assert {uk.path for uk in census_config_keys(p).unknown} == expected_unknown_paths
 
 
-def test_a_stale_triage_knob_never_fails_a_load(tmp_path, monkeypatch):
-    p = _write_stale_triage_yaml(tmp_path)
+@pytest.mark.parametrize('retired_keys', _RETIRED_KEYS, ids=_RETIRED_ROLES)
+def test_a_stale_retired_role_knob_never_fails_a_load(tmp_path, monkeypatch, retired_keys):
+    p = _write_stale_yaml(tmp_path, retired_keys)
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(p))
     config = load_config(p)
     assert config.project_root == tmp_path
 
 
-def test_a_stale_triage_knob_never_fails_a_reload(tmp_path, monkeypatch):
+@pytest.mark.parametrize('retired_keys', _RETIRED_KEYS, ids=_RETIRED_ROLES)
+def test_a_stale_retired_role_knob_never_fails_a_reload(tmp_path, monkeypatch, retired_keys):
     clean = _write_yaml(tmp_path, {'project_root': str(tmp_path)}, name='clean.yaml')
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(clean))
     live = load_config(clean)
-    stale = _write_stale_triage_yaml(tmp_path)
+    stale = _write_stale_yaml(tmp_path, retired_keys)
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(stale))
     candidate = load_config(stale)
 
