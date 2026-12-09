@@ -237,10 +237,10 @@ class TestConnectionReuse:
         real_connect = aiosqlite.connect
         connect_call_count = 0
 
-        async def counting_connect(path):
+        async def counting_connect(path, **kwargs):
             nonlocal connect_call_count
             connect_call_count += 1
-            return await real_connect(path)
+            return await real_connect(path, **kwargs)
 
         with patch('shared.async_sqlite_base.aiosqlite.connect', side_effect=counting_connect):
             async with CostStore(db_path) as store:
@@ -441,9 +441,9 @@ class TestCostStoreOpenClose:
         real_connect = aiosqlite.connect
         close_called = False
 
-        async def fake_connect(path):
+        async def fake_connect(path, **kwargs):
             nonlocal close_called
-            conn = await real_connect(path)
+            conn = await real_connect(path, **kwargs)
             original_close = conn.close
 
             async def tracking_close():
@@ -482,10 +482,10 @@ class TestCostStoreOpenClose:
         real_connect = aiosqlite.connect
         connect_call_count = 0
 
-        async def counting_connect(path):
+        async def counting_connect(path, **kwargs):
             nonlocal connect_call_count
             connect_call_count += 1
-            return await real_connect(path)
+            return await real_connect(path, **kwargs)
 
         with patch('shared.async_sqlite_base.aiosqlite.connect', side_effect=counting_connect):
             results = await asyncio.gather(
