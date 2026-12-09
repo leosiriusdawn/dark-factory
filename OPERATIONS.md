@@ -605,8 +605,8 @@ task 13392.
 - **Leaks.** A cancelled leg does not leak: it ends only once its directory
   is gone. A directory leaks only when its process dies without unwinding: a
   SIGKILL from cancel-verify's tree kill, the stdin watchdog's `os._exit`, or
-  a host crash. The next leg to end normally on that host removes it once its
-  mtime is older than
+  a host crash. The next leg to end normally on that host starts its removal
+  once its mtime is older than
   `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
   on a host where no leg ends, the systemd-tmpfiles rule for `/tmp`
   (`D /tmp 1777 root root 30d`) still ages it out. Measure them with
@@ -616,12 +616,18 @@ task 13392.
 - **Roots from before task 12494** sit in `<tmp>/df-pytest-temproots-<uid>/`.
   Legs reap that directory by the same age rule and remove it once it is
   empty, so `du` it too until it has gone.
-- **Reaping.** Legs reap stale roots on exit (task 12088); there is no
-  periodic reaper. A leg first renames each stale root to `.reaping-<hex>`,
-  so exactly one leg removes it. A leftover `.reaping-*` entry is a reap
-  whose process died; it is reaped a day later like any other root. A
-  cancelled leg, or one that leaves by an exception, skips the reap, and a
-  cancel during the reap ends the leg without stopping the removal.
+- **Reaping.** Legs start a reap of stale roots when they end (task 12088),
+  on a daemon thread they do not wait for (task 13270):
+  `orchestrator/src/orchestrator/pytest_temp_root.py::reap_stale_roots`. So
+  no leg's latency includes removing another leg's leftovers, which for a
+  killed whole-suite leg can be hundreds of thousands of files. There is no
+  periodic reaper. A reap first renames each stale root to `.reaping-<hex>`,
+  so exactly one reap removes it. A leftover `.reaping-*` entry is a reap
+  whose process died or exited mid-reap; it is reaped a day later like any
+  other root. A cancelled leg, or one that leaves by an exception, starts no
+  reap. A leg that cannot start the thread, because the host or its cgroup is
+  out of threads, logs a WARNING naming the roots dir and leaves its stale
+  roots to a later leg's reap.
 - **Suspend caveat.** Age is wall-clock mtime age. A leg still running
   across a host suspend longer than `STALE_ROOT_AGE_SECS` looks stale on
   resume, because leg timeouts run on monotonic time, which stops during
