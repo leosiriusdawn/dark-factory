@@ -45,7 +45,13 @@ from shared.mcp_markup_middleware import (
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 
 from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts, _validate_verdict_role
-from orchestrator.mcp import markup_journal, markup_outbox, markup_sink
+from orchestrator.mcp import markup_journal, markup_sink
+from orchestrator.mcp.markup_outbox import (
+    MarkupOutbox,
+    OutboxDelivery,
+    deliver_outbox,
+    outbox_escalation_sink,
+)
 from orchestrator.review_issue_contract import (
     REQUIRED_ISSUE_FIELDS,
     REVIEW_ISSUE_OFF_CONTRACT_FACT,
@@ -354,9 +360,9 @@ def _markup_fact_journal(
     )
 
 
-def _markup_outbox(artifacts: TaskArtifacts) -> markup_outbox.MarkupOutbox:
+def _markup_outbox(artifacts: TaskArtifacts) -> MarkupOutbox:
     """verdict-tools' outbox under the task root, filed under this server's spec."""
-    return markup_outbox.MarkupOutbox(
+    return MarkupOutbox(
         root=artifacts.artifact_path(MARKUP_OUTBOX), spec=MARKUP_SINK_SPEC,
     )
 
@@ -366,7 +372,7 @@ def _markup_outbox_sink(
     loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
 ) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
     """Build verdict-tools' emitter for a launch that cannot write the queue: it spools."""
-    return markup_outbox.outbox_escalation_sink(
+    return outbox_escalation_sink(
         _markup_outbox(artifacts),
         worktree=artifacts.worktree,
         subject_task_id=lambda: _markup_subject_task_id(artifacts),
@@ -380,13 +386,13 @@ def deliver_markup_outbox(
     resolve_project_root: Callable[[Path], Path | None] = (
         markup_sink.resolve_project_root
     ),
-) -> markup_outbox.OutboxDelivery:
+) -> OutboxDelivery:
     """File what a sandboxed verdict-tools spooled for *artifacts* into the queue.
 
     Resolved through the same seams the direct sink files through, so a relayed
     record is the record the direct path would have filed.
     """
-    return markup_outbox.deliver_outbox(
+    return deliver_outbox(
         _markup_outbox(artifacts),
         worktree=artifacts.worktree,
         resolve_root=resolve_project_root,
