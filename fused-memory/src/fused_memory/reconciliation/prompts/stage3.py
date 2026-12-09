@@ -134,10 +134,6 @@ observation nor as a Graphiti `temporal_facts` edge. Its **absence or staleness*
 the **CORRECT STATE** — do NOT report it as `missing_knowledge` or `memory_stale`; \
 **skip the finding entirely**.
 
-A code-side gate (`filter_task_count_snapshot_findings` in `flag_dedup.py`) drops \
-these findings after the run as a backstop — but avoiding them at the source keeps \
-Stage 2 load clean.
-
 ## Contamination-Ceiling Retirement Exception (task 2818/2826)
 
 For projects whose Stage-1 task-ID "contamination ceiling" has been \

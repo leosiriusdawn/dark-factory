@@ -20,7 +20,6 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.reconciliation.child_memory_link import render_parent_link
 from fused_memory.reconciliation.dangling_citation import render_dangling_citation_line
-from fused_memory.reconciliation.recon_prose_grammar import strip_snapshot_lines
 from fused_memory.utils.clip_disclosure import elide_text
 
 logger = logging.getLogger(__name__)
@@ -104,52 +103,40 @@ def append_note(body: str, note: str) -> str:
     return f'{body}\n\n{note}' if note else body
 
 
-def format_episodes(episodes: list[dict]) -> tuple[str, int]:
+def format_episodes(episodes: list[dict]) -> str:
     if not episodes:
-        return 'No new episodes.', 0
+        return 'No new episodes.'
     lines = []
-    total_stripped = 0
     for ep in episodes:
-        raw = ep.get('content') or ''
-        cleaned, n = strip_snapshot_lines(raw)
-        total_stripped += n
-        content = elide_text(cleaned, _RECORD_BODY_CHARS, field='content').text
+        content = elide_text(ep.get('content') or '', _RECORD_BODY_CHARS, field='content').text
         lines.append(f'- [{ep.get("uuid", "?")}] {ep.get("created_at", "?")}: {content}')
-    return '\n'.join(lines), total_stripped
+    return '\n'.join(lines)
 
 
-def format_memories(memories: list[dict]) -> tuple[str, int]:
+def format_memories(memories: list[dict]) -> str:
     if not memories:
-        return 'No memories.', 0
+        return 'No memories.'
     lines = []
-    total_stripped = 0
     for m in memories:
-        raw = m.get('memory') or ''
-        cleaned, n = strip_snapshot_lines(raw)
-        total_stripped += n
-        content = elide_text(cleaned, _RECORD_BODY_CHARS, field='content').text
+        content = elide_text(m.get('memory') or '', _RECORD_BODY_CHARS, field='content').text
         meta = m.get('metadata', {}) or {}
         cat = meta.get('category', '?')
         lines.append(f'- [{m.get("id", "?")}]{render_parent_link(meta)} ({cat}): {content}')
-    return '\n'.join(lines), total_stripped
+    return '\n'.join(lines)
 
 
-def format_context_items(items: dict[str, ContextItem]) -> tuple[str, int]:
-    """Format context items grouped by source, stripping count-snapshot lines."""
+def format_context_items(items: dict[str, ContextItem]) -> str:
+    """Format context items grouped by source."""
     if not items:
-        return 'No related context.', 0
+        return 'No related context.'
     by_source: dict[str, list[ContextItem]] = {}
     for item in items.values():
         by_source.setdefault(item.source, []).append(item)
     sections = []
-    total_stripped = 0
     for source, source_items in sorted(by_source.items()):
         sections.append(f'**{source}** ({len(source_items)})')
-        for item in source_items:
-            cleaned, n = strip_snapshot_lines(item.formatted)
-            total_stripped += n
-            sections.append(cleaned)
-    return '\n'.join(sections), total_stripped
+        sections.extend(item.formatted for item in source_items)
+    return '\n'.join(sections)
 
 
 def format_context_fetch_failures(failures: Sequence[ContextFetchFailure]) -> str:

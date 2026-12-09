@@ -281,9 +281,6 @@ class MemoryConsolidator(BaseStage):
     # None when the status map was unavailable or in remediation passes.
     status_correction_reconciliation: dict | None = None
 
-    # Count of snapshot lines stripped from the payload in the current cycle (task 1547)
-    _entity_summary_snapshot_lines_stripped: int = 0
-
     # Fetch degraded sources for the current run — reset at the top of assemble_payload
     # and _format_assembled_payload; copied to report.stats['stage1_fetch_degraded'] in run()
     # (task 1812). Empty list = genuine empty corpus; non-empty = fetch failure on that source.
@@ -388,7 +385,6 @@ class MemoryConsolidator(BaseStage):
         ``write_cycle_summary`` also attempts.
         """
         report.stats.update({
-            'entity_summary_snapshot_lines_stripped': self._entity_summary_snapshot_lines_stripped,
             'stage1_fetch_degraded': self._fetch_degraded_sources or [],
             'stage1_assembled_budget': (
                 self.assembled_payload.budget_report()
@@ -1076,9 +1072,8 @@ class MemoryConsolidator(BaseStage):
         overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
 
         # 8. Format
-        episodes_str, ep_n = format_episodes(new_episodes)
-        memories_str, mem_n = format_memories(new_memories)
-        self._entity_summary_snapshot_lines_stripped = ep_n + mem_n
+        episodes_str = format_episodes(new_episodes)
+        memories_str = format_memories(new_memories)
         # Episodes arrive newest-first (undatable last), so one the watermark filter
         # dropped proves nothing newer lay past the cap. mem0's get_all scrolls in
         # point-id order, which proves nothing, so its note rests on the count alone.
@@ -1197,8 +1192,7 @@ Review the above data and perform memory consolidation:
         # Overreach shadow flags (design.md §6.1 O4, task 6137)
         overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
 
-        ctx_str, ctx_n = format_context_items(ap.context_items)
-        self._entity_summary_snapshot_lines_stripped = ctx_n
+        ctx_str = format_context_items(ap.context_items)
         ctx_str = append_note(ctx_str, format_context_fetch_failures(ap.context_fetch_failures))
 
         return f"""## Reconciliation Run — Stage 1: Memory Consolidation
@@ -1348,7 +1342,6 @@ Review the above data and perform memory consolidation:
 
     async def _assemble_remediation_payload(self) -> str:
         """Focused payload for remediation runs — findings only, no full data."""
-        self._entity_summary_snapshot_lines_stripped = 0
         findings = self.remediation_findings or []
         return f"""## Remediation Run — Stage 1: Targeted Memory Fixes
 ## Project: {self.project_id}

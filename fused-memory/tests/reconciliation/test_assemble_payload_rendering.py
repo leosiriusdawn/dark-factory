@@ -170,10 +170,10 @@ class TestTimeWindowedPayloadDisclosesClips:
         memory_body = 'm' * 10_000
         stage = make_consolidator()
         stage.memory.get_episodes = AsyncMock(
-            return_value=_episodes(f'{_SNAPSHOT_LINE}\n{episode_body}', 'short episode'),
+            return_value=_episodes(episode_body, 'short episode'),
         )
         stage.memory.list_memories = AsyncMock(
-            return_value=_memories(f'{memory_body}\n{_SNAPSHOT_LINE}', 'short memory'),
+            return_value=_memories(memory_body, 'short memory'),
         )
 
         result = await _time_windowed_payload(stage)
