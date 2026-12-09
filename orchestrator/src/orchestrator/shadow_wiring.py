@@ -6,7 +6,8 @@ coordinator's dependencies to the run it lives in:
 - the scheduler's live task read;
 - the harness's own usage gate, borrowed so a cell waits out a cap exactly as
   production does;
-- production's plan on disk, read without being touched;
+- production's plan on disk, read without being touched, by the coordinator
+  at the PLAN -> EXECUTE edge;
 - the isolation probe, the host pressure sample and the escalation queue.
 
 Imports point downward only; nothing here imports the harness.
@@ -156,7 +157,6 @@ def build_shadow_coordinator(
         runner=ImplementerShadowRunner(
             config,
             usage_gate=usage_gate,
-            production_plan=production_plan_reader(git_ops),
             results=ResultStore(Path(config.project_root) / SHADOW_RESULTS_DIR),
         ),
         escalate=storm_escalator(escalation_queue, project_id),
@@ -165,6 +165,7 @@ def build_shadow_coordinator(
         read_host_sample=functools.partial(read_psi_sample, project_id=project_id),
         psi_config=config.psi_admission,
         read_task=scheduler.read_task,
+        read_production_plan=production_plan_reader(git_ops),
     )
     try:
         return ShadowCoordinator(

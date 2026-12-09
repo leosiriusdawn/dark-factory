@@ -1,9 +1,14 @@
-"""The implementer shadow runner: production's plan run as a frozen-plan cell in its own detached worktree (task 5388)."""
+"""The implementer shadow runner: production's plan run as a frozen-plan cell in its own detached worktree (task 5388).
+
+The runner reads no plan: it freezes the one the request carries, production's
+plan as the coordinator read it at the PLAN -> EXECUTE edge (task 13285).
+"""
 
 from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
 import math
 import subprocess
@@ -30,7 +35,7 @@ from orchestrator.evals.shadow_runner import (
     ShapeNotWired,
     fresh_plan,
 )
-from orchestrator.evals.snapshots import eval_worktree_root
+from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
 from orchestrator.run_store import ShadowCell
 from orchestrator.shadow_eval import CellRequest, RunEnd
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
@@ -85,25 +90,28 @@ class _Rig:
         monkeypatch.setenv('ORCH_PROJECT_ROOT', str(self.repo))
         self.base: OrchestratorConfig = load_config(config_path)
         self.results = ResultStore(tmp_path / 'results')
-        self.plans: dict[str, dict | None] = {'4242': _production_plan()}
         self.gate: UsageGate | None = None
 
     def runner(self) -> ImplementerShadowRunner:
         return ImplementerShadowRunner(
             self.base,
             usage_gate=self.gate,
-            production_plan=self.plans.get,
             results=self.results,
             verify_commands=lambda _project: dict(_GATES),
         )
 
     def request(
-        self, *, shape: ShadowShape = ShadowShape.IMPLEMENTER, candidate: EvalConfig = _CANDIDATE,
+        self,
+        *,
+        shape: ShadowShape = ShadowShape.IMPLEMENTER,
+        candidate: EvalConfig = _CANDIDATE,
+        plan: dict | None = None,
     ) -> CellRequest:
         return CellRequest(
             cell=_cell(self.base_sha, shape=shape, candidate=candidate),
             task=dict(_TASK),
             candidate=candidate,
+            plan=plan if plan is not None else _production_plan(),
         )
 
     def worktrees(self) -> str:
@@ -133,7 +141,25 @@ async def test_prepare_cuts_a_detached_worktree_at_the_base_with_the_production_
     assert cell_id not in _git(rig.repo, 'for-each-ref').stdout
     fixture = runner.load_task(_fixture_of(worktree))
     assert fixture['id'] == f'shadow_4242_{cell_id}'
-    assert fixture['plan'] == {**_production_plan(), 'task_id': fixture['id']}
+    assert request.plan is not None
+    assert fixture['plan'] == {**fresh_plan(request.plan), 'task_id': fixture['id']}
+
+
+@pytest.mark.asyncio
+async def test_prepare_freezes_the_plan_the_request_carries(rig: _Rig) -> None:
+    carried = _production_plan()
+    carried['steps'][0] = {
+        **carried['steps'][0], 'status': 'done', 'commit': 'a' * 40,
+        'deviations': [{'kind': 'other', 'observed': 'production saw this'}],
+    }
+    carried['steps'].append({'id': 'step-3', 'type': 'impl', 'description': 'only in the carried plan'})
+    carried['prerequisites'] = [{'id': 'pre-1', 'status': 'done', 'commit': 'b' * 40}]
+    request = rig.request(plan=carried)
+
+    worktree = await rig.runner().prepare(request)
+
+    fixture = runner.load_task(_fixture_of(worktree))
+    assert fixture['plan'] == {**fresh_plan(carried), 'task_id': fixture['id']}
 
 
 def test_a_fresh_plan_reopens_every_item_without_touching_its_input() -> None:
@@ -165,10 +191,8 @@ def test_a_fresh_plan_carries_none_of_productions_deviation_records() -> None:
 
 @pytest.mark.asyncio
 async def test_a_missing_production_plan_is_refused_before_any_worktree_exists(rig: _Rig) -> None:
-    rig.plans['4242'] = None
-
     with pytest.raises(ProductionPlanMissing, match='4242'):
-        await rig.runner().prepare(rig.request())
+        await rig.runner().prepare(dataclasses.replace(rig.request(), plan=None))
 
     assert not eval_worktree_root(rig.repo).exists()
 
@@ -182,7 +206,8 @@ async def test_an_architect_shape_is_not_wired(rig: _Rig) -> None:
 
 
 @pytest.mark.asyncio
-async def test_release_removes_the_worktree_and_the_fixture(rig: _Rig) -> None:
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_release_removes_the_worktree_the_fixture_and_the_cell_directory(rig: _Rig) -> None:
     request = rig.request()
     shadow = rig.runner()
     worktree = await shadow.prepare(request)
@@ -192,9 +217,78 @@ async def test_release_removes_the_worktree_and_the_fixture(rig: _Rig) -> None:
     assert str(worktree) not in rig.worktrees()
     assert not worktree.exists()
     assert not _fixture_of(worktree).exists()
+    assert worktree.parent == eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+    assert not worktree.parent.exists()
 
 
 @pytest.mark.asyncio
+async def test_a_worktree_git_refuses_to_remove_keeps_its_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    shadow = rig.runner()
+    worktree = await shadow.prepare(request)
+    _git(rig.repo, 'worktree', 'lock', str(worktree))
+
+    try:
+        await shadow.release(request, worktree)
+
+        assert str(worktree) in rig.worktrees()
+        assert worktree.is_dir()
+        assert worktree.parent.is_dir()
+    finally:
+        _git(rig.repo, 'worktree', 'unlock', str(worktree))
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_a_prepare_that_cannot_write_its_fixture_leaves_no_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+    (cell_directory / 'fixture.json').mkdir(parents=True)
+
+    with pytest.raises(IsADirectoryError):
+        await rig.runner().prepare(request)
+
+    assert str(cell_directory) not in rig.worktrees()
+    assert not cell_directory.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_a_prepare_whose_base_git_cannot_check_out_leaves_no_cell_directory(rig: _Rig) -> None:
+    request = rig.request()
+    request = dataclasses.replace(request, cell=dataclasses.replace(request.cell, base_sha='0' * 40))
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+
+    with pytest.raises(RuntimeError, match='git worktree add'):
+        await rig.runner().prepare(request)
+
+    assert not cell_directory.exists()
+
+
+async def _cut_then_refuse(project_root: Path, fixture_id: str, base_sha: str) -> tuple[Path, str]:
+    """create_eval_worktree that registers the worktree, then raises as its HEAD check does."""
+    await create_eval_worktree(project_root, fixture_id, base_sha)
+    raise RuntimeError(f'create_eval_worktree: HEAD mismatch for {fixture_id}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
+async def test_a_prepare_refused_after_its_worktree_was_cut_leaves_no_cell_directory(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.create_eval_worktree', _cut_then_refuse)
+    request = rig.request()
+    cell_directory = eval_worktree_root(rig.repo) / f'shadow_4242_{request.cell.cell_id}'
+
+    with pytest.raises(RuntimeError, match='HEAD mismatch'):
+        await rig.runner().prepare(request)
+
+    assert str(cell_directory) not in rig.worktrees()
+    assert not cell_directory.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-shadow-runner')
 async def test_two_cells_of_one_task_are_prepared_and_released_apart(rig: _Rig) -> None:
     shadow = rig.runner()
     first, second = rig.request(), rig.request(candidate=_OTHER_CANDIDATE)
@@ -204,6 +298,8 @@ async def test_two_cells_of_one_task_are_prepared_and_released_apart(rig: _Rig) 
     assert first_wt.parent != second_wt.parent
     assert _fixture_of(first_wt) != _fixture_of(second_wt)
     await shadow.release(first, first_wt)
+    assert not first_wt.parent.exists()
+    assert second_wt.parent.is_dir()
     assert second_wt.is_dir()
     assert _fixture_of(second_wt).is_file()
     assert str(second_wt) in rig.worktrees()
