@@ -209,12 +209,37 @@ def _make_evrl_returner(returns: list[WorkflowOutcome]):
     return mock, state
 
 
-def _stub_resume_loop(workflow: TaskWorkflow, verify_review_loop: AsyncMock) -> AsyncMock:
-    """Drive *workflow*'s verify/review loop with *verify_review_loop*; return the succeeding invoke mock."""
-    workflow._execute_verify_review_loop = verify_review_loop  # type: ignore[method-assign]
-    invoke = AsyncMock(return_value=AgentResult(success=True, output=''))
-    workflow._invoke = invoke  # type: ignore[method-assign]
-    return invoke
+def _stub_resume_loop(workflow: TaskWorkflow, evrl_mock: AsyncMock) -> AsyncMock:
+    """Drive *workflow*'s verify/review loop with *evrl_mock*; return the succeeding invoke mock."""
+    workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
+    invoke_mock = AsyncMock(return_value=AgentResult(success=True, output=''))
+    workflow._invoke = invoke_mock  # type: ignore[method-assign]
+    return invoke_mock
+
+
+class _EntryScanSignallingQueue(EscalationQueue):
+    """An EscalationQueue that reports its next scan of resolved records, which a wait makes at entry."""
+
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self._resolved_scan_waiter: tuple[asyncio.AbstractEventLoop, asyncio.Event] | None = None
+
+    def next_resolved_scan(self) -> asyncio.Event:
+        scanned = asyncio.Event()
+        self._resolved_scan_waiter = (asyncio.get_running_loop(), scanned)
+        return scanned
+
+    def get_by_task(
+        self, task_id: str, status: str | None = None, level: int | None = None,
+        agent_role: str | None = None,
+    ) -> list[Escalation]:
+        found = super().get_by_task(task_id, status, level, agent_role)
+        waiter = self._resolved_scan_waiter
+        if status == 'resolved' and waiter is not None:
+            self._resolved_scan_waiter = None
+            loop, scanned = waiter
+            loop.call_soon_threadsafe(scanned.set)
+        return found
 
 
 def _make_granting_steward(
@@ -231,7 +256,7 @@ def _make_granting_steward(
     By default it resolves inside ``start()``, before the wait records which
     rulings are this round's. *during_the_wait* resolves once the wait's entry
     scan of resolved records has run, as a live steward does, so the grant
-    answers this round.
+    answers this round; it needs an ``_EntryScanSignallingQueue``.
     """
 
     class _FakeSteward:
@@ -248,26 +273,11 @@ def _make_granting_steward(
 
         async def start(self) -> None:
             if during_the_wait:
-                entry_scanned = self._signal_the_wait_entry_scan()
+                assert isinstance(queue, _EntryScanSignallingQueue), 'during_the_wait needs an _EntryScanSignallingQueue'
+                entry_scanned = queue.next_resolved_scan()
                 self._resolving = asyncio.create_task(self._resolve_after(entry_scanned))
             else:
                 self._resolve()
-
-        @staticmethod
-        def _signal_the_wait_entry_scan() -> asyncio.Event:
-            loop = asyncio.get_running_loop()
-            entry_scanned = asyncio.Event()
-            unwrapped = queue.get_by_task
-
-            def get_by_task(*args, **kwargs):
-                found = unwrapped(*args, **kwargs)
-                if kwargs.get('status') == 'resolved':
-                    vars(queue).pop('get_by_task', None)
-                    loop.call_soon_threadsafe(entry_scanned.set)
-                return found
-
-            queue.get_by_task = get_by_task  # type: ignore[method-assign]
-            return entry_scanned
 
         async def _resolve_after(self, entry_scanned: asyncio.Event) -> None:
             await entry_scanned.wait()
@@ -288,7 +298,8 @@ def _make_granting_steward(
                     ))
 
         async def stop(self) -> None:
-            pass
+            if self._resolving is not None:
+                self._resolving.cancel()
 
     return _FakeSteward
 
@@ -634,7 +645,7 @@ class TestStatusPreservationOnResume:
     ):
         """This round's ruling is newer than any drop on disk, so its re-grant of a dropped file lands (task 13175)."""
         wt = (await git_ops.create_worktree(task_assignment.task_id)).path
-        queue = EscalationQueue(tmp_path / 'queue')
+        queue = _EntryScanSignallingQueue(tmp_path / 'queue')
         _submit_l0(queue, task_assignment.task_id, category='scope_violation')
         resolved = asyncio.Event()
         queue.set_resolve_callback(lambda _esc: resolved.set())
