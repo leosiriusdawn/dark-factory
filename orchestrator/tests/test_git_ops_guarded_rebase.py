@@ -100,6 +100,22 @@ async def test_a_refused_rebase_returns_false_even_when_the_abort_fails(
 
     assert await ops.rebase_onto_main(wt) is False
     assert not _rebase_dir(wt).exists()
+    assert (tmp_path / 'bin' / 'matched').exists(), 'the guarded abort never ran'
+
+
+async def test_a_stale_cherry_pick_marker_beside_a_refused_rebase_is_not_a_wedge(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Only the rebase's own state makes a failed rebase abort a wedge."""
+    _, wt = _conflicting_task_worktree(tmp_path)
+    git(wt, 'update-ref', 'CHERRY_PICK_HEAD', 'HEAD')
+    (wt / 'f.txt').write_text('staged\n')
+    git(wt, 'add', 'f.txt')
+    ops = _make_git_ops(tmp_path / 'repo')
+    fail_git(monkeypatch, tmp_path / 'bin', '*rebase --abort*')
+
+    assert await ops.rebase_onto_main(wt) is False
+    assert not _rebase_dir(wt).exists()
 
 
 async def test_rebase_preserving_task_commits_propagates_the_wedge(

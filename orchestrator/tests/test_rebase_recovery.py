@@ -1647,6 +1647,33 @@ class TestGuardedAbortLogsOnlyAWedgedFailure:
         assert outcome.rc == 0, outcome.stderr
         assert outcome.wedged is False
 
+    async def test_another_operations_marker_does_not_wedge_a_rebase_abort(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+        _git_ok(repo, *rebase_recovery.RECOVERY_GIT[1:], 'rebase', '--abort')
+        _git_ok(repo, 'update-ref', 'CHERRY_PICK_HEAD', 'HEAD')
+        assert (repo / '.git' / 'CHERRY_PICK_HEAD').exists()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
+            outcome = await rebase_recovery.guarded_abort(
+                'rebase', repo, _failing_run(),
+            )
+
+        assert outcome.wedged is False
+        assert [r.getMessage() for r in caplog.records] == []
+
+    async def test_a_failed_merge_abort_over_a_live_merge_is_wedged(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+        _git_ok(repo, *rebase_recovery.RECOVERY_GIT[1:], 'rebase', '--abort')
+        _git_ok(repo, 'update-ref', 'MERGE_HEAD', 'HEAD')
+
+        outcome = await rebase_recovery.guarded_abort('merge', repo, _failing_run())
+
+        assert outcome.wedged is True
+
 
 def _wedged_outcome(worktree: Path) -> rebase_recovery.AbortOutcome:
     return rebase_recovery.AbortOutcome(

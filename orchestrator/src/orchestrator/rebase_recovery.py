@@ -977,10 +977,10 @@ def preflight_rebase_recovery(
     )
 
 
-#: The subprocess runner :func:`guarded_abort` delegates to.  Injected rather
-#: than imported because the only caller is
-#: ``orchestrator/src/orchestrator/git_ops.py``, which imports THIS module; a
-#: reciprocal import would be a cycle.
+#: The subprocess runner :func:`guarded_abort` and :func:`guarded_rebase`
+#: delegate to.  Injected rather than imported because each caller owns its
+#: runner, and ``orchestrator/src/orchestrator/git_ops.py`` imports THIS
+#: module, so importing its runner here would be a cycle.
 AbortRunner = Callable[..., Awaitable[tuple[int, str, str]]]
 
 
@@ -1107,12 +1107,13 @@ async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
     Only a WEDGED failure is logged, not every non-zero abort: git exits
     non-zero just as readily because there was nothing to abort, which is the
     ordinary outcome of a defensive abort and of a rebase that failed before
-    starting one.  :func:`operation_still_in_progress` separates the two, and
-    it runs only on the failure path.
+    starting one.  :func:`verb_still_in_progress` separates the two, and it
+    runs only on the failure path.  It looks only at *verb*'s own state: a
+    stale ``CHERRY_PICK_HEAD`` beside a refused rebase is not a wedged rebase.
     """
     await _preflight_then_report(f'git {verb} --abort', cwd)
     rc, out, err = await run([*RECOVERY_GIT, verb, '--abort'], cwd=cwd)
-    wedged = rc != 0 and await asyncio.to_thread(operation_still_in_progress, cwd)
+    wedged = rc != 0 and await asyncio.to_thread(verb_still_in_progress, cwd, verb)
     if wedged:
         logger.warning(
             'git %s --abort FAILED in %s (rc %d) and the interrupted operation '
@@ -1136,6 +1137,10 @@ async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
 #: occupant left behind.
 _REBASE_MARKERS = ('rebase-merge', 'rebase-apply')
 _IN_PROGRESS_MARKERS = (*_REBASE_MARKERS, 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD')
+
+#: The markers that mean the operation ``git <verb> --abort`` undoes is still
+#: on disk.  A verb not listed falls back to every marker.
+_VERB_MARKERS = {'rebase': _REBASE_MARKERS, 'merge': ('MERGE_HEAD',)}
 
 #: Written inside ``rebase-apply/`` by ``git am`` alone; the apply rebase
 #: backend writes ``rebasing`` there instead.
@@ -1176,11 +1181,27 @@ def operation_still_in_progress(worktree: Path) -> bool:
     an unknown one is reported rather than passed over in silence -- the same
     direction every other degraded answer in this module takes.
     """
+    return _any_marker_or_unknown(worktree, _IN_PROGRESS_MARKERS)
+
+
+def _any_marker_or_unknown(worktree: Path, markers: tuple[str, ...]) -> bool:
     dirs = resolve_git_dirs(worktree)
     if dirs is None:
         return True
     git_dir, _ = dirs
-    return bool(_present(git_dir, _IN_PROGRESS_MARKERS))
+    return bool(_present(git_dir, markers))
+
+
+def verb_still_in_progress(worktree: Path, verb: str) -> bool:
+    """Is the operation ``git <verb> --abort`` undoes still on disk in *worktree*?
+
+    :func:`operation_still_in_progress` narrowed to *verb*'s own markers, so a
+    leftover marker of a different operation cannot make a failed abort read
+    as wedged.  Unresolvable answers TRUE, for the same reason.
+    """
+    return _any_marker_or_unknown(
+        worktree, _VERB_MARKERS.get(verb, _IN_PROGRESS_MARKERS),
+    )
 
 
 @dataclass(frozen=True)

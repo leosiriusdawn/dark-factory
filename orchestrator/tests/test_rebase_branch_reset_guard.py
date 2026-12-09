@@ -594,6 +594,10 @@ class TestRequeueReuseSitesRouteThroughGuard:
         with pytest.raises(WedgedWorktreeError):
             await warm_git_ops.acquire_warm_lane('WLW', main_head)
 
+        assert await _commits_over_main(lane) == 1, (
+            'a wedged lane is retained for a human, not released or reset'
+        )
+
     async def _resumable_lane_with_one_commit(
         self, git_repo: Path, monkeypatch, *, rebinds_onto: str,
     ) -> tuple[GitOps, Path, str, str]:

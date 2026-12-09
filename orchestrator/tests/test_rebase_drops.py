@@ -547,7 +547,10 @@ class TestTheRebaseRunsWithRerereOff:
         assert rc != 0, 'fixture expected a conflict for rerere to record'
         (wt / 'f.txt').write_text('line1\nRESOLVED\nline3\n')
         await _git(wt, 'add', 'f.txt')
-        await _git(wt, '-c', 'core.editor=true', 'rebase', '--continue')
+        rc, _, err = await _run(
+            ['env', 'GIT_EDITOR=true', 'git', 'rebase', '--continue'], cwd=wt,
+        )
+        assert rc == 0, err
         await _git(wt, 'reset', '--hard', original_tip)
 
         result = await run_rebase_reporting_drops(_run, wt, onto='main')
