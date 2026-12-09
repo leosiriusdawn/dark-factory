@@ -9,16 +9,17 @@ from __future__ import annotations
 
 import json
 import resource
-import subprocess
 import sys
 
 import pytest
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.open_file_limit import OpenFileLimit, soft_limit_to_raise_to
 
 pytestmark = pytest.mark.medium
 
 _UNLIMITED = resource.RLIM_INFINITY
+_CHILD_OWN_TIME_BUDGET_SECS = 60.0
 
 
 @pytest.mark.parametrize(
@@ -53,9 +54,9 @@ print(json.dumps({
 
 
 def _raise_in_child(soft: int, hard: int, target: int) -> tuple[OpenFileLimit, OpenFileLimit]:
-    child = subprocess.run(
+    child = run_on_own_time(
         [sys.executable, '-c', _CHILD, str(soft), str(hard), str(target)],
-        capture_output=True, text=True, timeout=60, check=False,
+        budget=_CHILD_OWN_TIME_BUDGET_SECS,
     )
     assert child.returncode == 0, child.stderr
     report = json.loads(child.stdout)

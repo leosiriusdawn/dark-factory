@@ -19,12 +19,12 @@ import asyncio
 import errno
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from _fake_systemd_run import fake_systemd_run as fake_systemd_run
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import _run_cmd, run_verification
@@ -34,6 +34,7 @@ pytestmark = pytest.mark.medium
 
 # A tag of the shape shared.verify_scope_tag builds; _run_cmd refuses any other.
 _SCOPE_TAG = 't6329-00006329'
+_CHILD_OWN_TIME_BUDGET_SECS = 60.0
 
 
 @pytest.fixture(params=[pytest.param(False, id='unscoped'), pytest.param(True, id='scoped')])
@@ -87,9 +88,9 @@ asyncio.run(main())
 
 
 def _spawn_at_the_fd_limit(cwd: Path, spawn_kwargs: dict[str, object]) -> dict:
-    child = subprocess.run(
+    child = run_on_own_time(
         [sys.executable, '-c', _CHILD, str(cwd), json.dumps(spawn_kwargs)],
-        capture_output=True, text=True, timeout=60, check=False,
+        budget=_CHILD_OWN_TIME_BUDGET_SECS,
     )
     assert child.returncode == 0, child.stderr
     return json.loads(child.stdout)
