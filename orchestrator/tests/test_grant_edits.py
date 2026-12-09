@@ -12,11 +12,12 @@ from orchestrator.grant_edits import (
     CLOSE_UNCHANGED_TOOL,
     GrantClosure,
     GrantClosureRefused,
+    ScopeGrants,
     UnmadeGrantEdit,
     append_grant_steps,
     grant_closure,
     granted_files,
-    grants_to_fold,
+    scope_grants,
     unmade_grant_edits,
 )
 
@@ -312,19 +313,49 @@ class TestGrantClosure:
         assert 'grant step' in message
 
 
-class TestGrantsToFold:
-    def test_folds_granted_paths_neither_declared_nor_dropped(self) -> None:
-        plan = {'files': ['a.py'], 'dropped_files': [{'path': 'b.py', 'reason': 'no change'}]}
+class TestScopeGrants:
+    def test_granted_is_the_ordered_union_over_resolved_records_only(self) -> None:
+        records = [
+            _record(1, granted=['b.py', 'a.py']),
+            _record(2, granted=['p.py'], status='pending', resolution=None, resolved_at=None),
+            _record(3, granted=['a.py', 'c.py']),
+        ]
 
-        assert grants_to_fold(['a.py', 'b.py', 'c.py', 'd.py', 'c.py'], plan) == ['c.py', 'd.py']
+        grants = scope_grants(records, resolving=frozenset())
+
+        assert grants.granted == ('b.py', 'a.py', 'c.py')
+        assert grants.regranted == ()
+
+    def test_regranted_is_the_union_over_the_resolving_records(self) -> None:
+        records = [_record(1, granted=['b.py']), _record(2, granted=['c.py', 'd.py']), _record(3, granted=['d.py'])]
+
+        assert scope_grants(records, resolving={'esc-42-2', 'esc-42-3'}).regranted == ('c.py', 'd.py')
+
+    def test_a_pending_resolving_record_regrants_nothing(self) -> None:
+        records = [_record(1, granted=['b.py'], status='pending', resolution=None, resolved_at=None)]
+
+        assert scope_grants(records, resolving={'esc-42-1'}) == ScopeGrants(granted=(), regranted=())
+
+    def test_to_fold_skips_declared_and_historically_dropped_paths_but_folds_a_regrant(self) -> None:
+        plan = {
+            'files': ['a.py'],
+            'dropped_files': [{'path': 'b.py', 'reason': 'no change'}, {'path': 'd.py', 'reason': 'no change'}],
+        }
+        records = [_record(1, granted=['a.py', 'b.py', 'c.py']), _record(2, granted=['d.py'])]
+
+        assert scope_grants(records, resolving={'esc-42-2'}).to_fold(plan) == ['c.py', 'd.py']
 
     def test_a_plan_without_drops_folds_every_undeclared_grant(self) -> None:
-        assert grants_to_fold(['b.py', 'a.py'], {'files': ['a.py']}) == ['b.py']
+        grants = ScopeGrants(granted=('b.py', 'a.py'), regranted=())
+
+        assert grants.to_fold({'files': ['a.py']}) == ['b.py']
 
     def test_malformed_drop_records_are_ignored(self) -> None:
         plan = {'files': [], 'dropped_files': ['b.py', {'reason': 'pathless'}, {'path': 7}, {'path': 'c.py'}]}
 
-        assert grants_to_fold(['b.py', 'c.py'], plan) == ['b.py']
+        assert ScopeGrants(granted=('b.py', 'c.py'), regranted=()).to_fold(plan) == ['b.py']
 
     def test_a_non_list_dropped_files_is_ignored(self) -> None:
-        assert grants_to_fold(['b.py'], {'files': [], 'dropped_files': 'b.py'}) == ['b.py']
+        grants = ScopeGrants(granted=('b.py',), regranted=())
+
+        assert grants.to_fold({'files': [], 'dropped_files': 'b.py'}) == ['b.py']

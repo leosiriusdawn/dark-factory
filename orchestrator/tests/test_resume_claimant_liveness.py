@@ -1014,12 +1014,16 @@ class TestGrantedFilesFoldOnRepend:
         _status_writes(harness).assert_awaited_once_with('3438', _resume_target(esc))
 
     async def test_a_dropped_grant_is_not_folded_back(self, harness: Harness, tmp_path: Path):
-        """A recorded drop wins over every historical grant: only an architect re-declaration undoes it (task 13175)."""
-        esc = _esc(
-            task_id='3438', category='scope_violation',
-            granted_files=['pkg/b.py', 'pkg/c.py'], resolved_by='steward',
+        """A recorded drop wins over a HISTORICAL grant, one an older resolved record made (task 13175)."""
+        older = _esc(
+            task_id='3438', esc_id='esc-3438-1', category='scope_violation',
+            granted_files=['pkg/b.py'], resolved_by='steward',
         )
-        _wire_queue(harness, tmp_path, esc)
+        esc = _esc(
+            task_id='3438', esc_id='esc-3438-2', category='scope_violation',
+            granted_files=['pkg/c.py'], resolved_by='steward',
+        )
+        _wire_queue(harness, tmp_path, older, esc)
         drop = {'path': 'pkg/b.py', 'reason': 'needed no change'}
         plan_path = _seed_plan(harness, files=['pkg/a.py'], dropped=[drop])
         _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
@@ -1033,6 +1037,31 @@ class TestGrantedFilesFoldOnRepend:
         writes = _files_updates(harness)
         assert len(writes) == 1, f'Expected exactly one files write; got {writes}'
         assert writes[0].args[1] == {'files': ['pkg/a.py', 'pkg/c.py']}
+
+    async def test_a_resolving_regrant_of_a_dropped_file_lands(self, harness: Harness, tmp_path: Path):
+        """The resolving ruling is newer than any drop on disk, so its re-grant of a dropped file lands (task 13175)."""
+        esc = _esc(
+            task_id='3438', category='scope_violation',
+            granted_files=['pkg/b.py'], resolved_by='steward',
+        )
+        queue = _wire_queue(harness, tmp_path, esc)
+        plan_path = _seed_plan(
+            harness, files=['pkg/a.py'], dropped=[{'path': 'pkg/b.py', 'reason': 'needed no change'}],
+        )
+        _wire(harness, _row('in-progress', claimant=None, heartbeat=None))
+        harness._escalation_events.pop('3438', None)
+
+        await _drive(harness, esc)
+
+        plan = json.loads(plan_path.read_text())
+        assert plan['files'] == ['pkg/a.py', 'pkg/b.py']
+        assert plan['dropped_files'] == []
+        writes = _files_updates(harness)
+        assert len(writes) == 1, f'Expected exactly one files write; got {writes}'
+        assert writes[0].args[1] == {'files': ['pkg/a.py', 'pkg/b.py']}
+        stored = queue.get(esc.id)
+        assert stored is not None, f'fixture premise: {esc.id} is still in the queue'
+        assert GRANT_NOT_DELIVERED_MARKER not in (stored.resolution or '')
 
     async def test_a_directory_grant_is_stripped_from_the_metadata_half(
         self, harness: Harness, tmp_path: Path

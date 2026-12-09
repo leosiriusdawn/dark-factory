@@ -568,15 +568,15 @@ class TestStatusPreservationOnResume:
     async def test_scope_violation_resume_does_not_fold_back_a_dropped_grant(
         self, config, git_ops, task_assignment, tmp_path,
     ):
-        """A grant whose file the plan has since dropped stays dropped (task 13175)."""
+        """A file an OLDER resolved record granted and the plan has since dropped stays dropped (task 13175)."""
         wt = (await git_ops.create_worktree(task_assignment.task_id)).path
         queue = EscalationQueue(tmp_path / 'queue')
+        older = _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        queue.resolve(older, 'Granted', resolved_by='steward', granted_files=['gone.py'])
         _submit_l0(queue, task_assignment.task_id, category='scope_violation')
         workflow, scheduler = _build_workflow(
             config, git_ops, task_assignment, queue, wt,
-            steward_factory=_make_granting_steward(
-                queue, task_assignment.task_id, ['new.py', 'gone.py'],
-            ),
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['new.py']),
         )
         workflow.initial_plan = {
             **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],
@@ -592,6 +592,31 @@ class TestStatusPreservationOnResume:
             'gone.py' in (persist_files or [])
             for _current, _needed, persist_files in scheduler.blast_radius_calls
         ), scheduler.blast_radius_calls
+
+    async def test_scope_violation_resume_regrant_of_a_dropped_file_lands(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        """This round's ruling is newer than any drop on disk, so its re-grant of a dropped file lands (task 13175)."""
+        wt = (await git_ops.create_worktree(task_assignment.task_id)).path
+        queue = EscalationQueue(tmp_path / 'queue')
+        _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        workflow, _scheduler = _build_workflow(
+            config, git_ops, task_assignment, queue, wt,
+            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['gone.py']),
+        )
+        workflow.initial_plan = {
+            **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],
+        }
+        evrl_mock, _state = _make_evrl_returner([WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE])
+        _stub_resume_loop(workflow, evrl_mock)
+
+        assert (await workflow.run()).outcome == WorkflowOutcome.DONE
+
+        assert 'gone.py' in workflow.plan['files']
+        assert workflow.artifacts is not None
+        on_disk = workflow.artifacts.read_plan()
+        assert 'gone.py' in on_disk['files']
+        assert 'gone.py' not in [entry.get('path') for entry in on_disk.get('dropped_files') or []]
 
     async def test_scope_violation_resume_does_not_write_back_a_stale_in_memory_file(
         self, config, git_ops, task_assignment, tmp_path,
