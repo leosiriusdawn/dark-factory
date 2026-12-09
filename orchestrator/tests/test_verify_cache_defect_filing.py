@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,6 +18,7 @@ from orchestrator.verify_cache.defect_filing import (
     DefectRow,
     DefectTable,
     Filed,
+    FilingInProgress,
     FilingRun,
     FilingState,
     Instrument,
@@ -371,6 +373,31 @@ class TestRow45:
         assert record.last_attempt.server_answered is True
         assert record.last_attempt.submitted == CAP
         assert record.last_attempt.lookup_calls == 40
+
+
+class TestOneAttemptAtATime:
+    @pytest.mark.asyncio
+    async def test_an_attempt_begun_while_another_runs_is_refused_and_files_nothing(
+        self, tmp_path: Path,
+    ) -> None:
+        fake = FakeTaskServer()
+        rows = _numbered_rows(2 * CAP)
+
+        with fake.serve() as server:
+            running, overlapping = await asyncio.gather(
+                _attempt(server.url, rows, _run(tmp_path, T0, 'run-a')),
+                _attempt(server.url, rows, _run(tmp_path, T0, 'run-b')),
+                return_exceptions=True,
+            )
+            later = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=1), 'run-c'))
+
+        assert isinstance(running, Filed)
+        assert running.counts()[FilingState.FILED] == CAP
+        assert isinstance(overlapping, FilingInProgress)
+        assert later.server_answered is True
+        assert len(fake.calls('submit_task')) == CAP
+        record = read_run_record(tmp_path, Instrument.REPORT)
+        assert record.last_attempt is not None and record.last_attempt.run_id == 'run-c'
 
 
 class TestRefusedBeforeAnyCall:

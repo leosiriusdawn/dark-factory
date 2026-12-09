@@ -7,8 +7,10 @@ docs/quality-findings-contract.md §13.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -339,6 +341,14 @@ class RunRecordUnreadable(Exception):
         super().__init__(f'the defect filing run record {path} cannot be read: {why}')
 
 
+class FilingInProgress(Exception):
+    """Another attempt by the same instrument holds its run record; this attempt filed nothing."""
+
+    def __init__(self, lock_path: Path) -> None:
+        self.lock_path = lock_path
+        super().__init__(f'another defect filing attempt holds {lock_path}; this attempt filed nothing')
+
+
 def read_run_record(project_root: Path, instrument: Instrument) -> RunRecord:
     path = run_record_path(project_root, instrument)
     absent = object()
@@ -495,20 +505,40 @@ async def file_rows(
 
     An attempt whose key lookup the task server did not answer files and
     resolves nothing. Either way the run record says whether it answered.
+    An attempt begun while another by the same instrument runs raises
+    FilingInProgress before any call.
     """
     keyed = _keyed_rows(rows, run)
     _check_limits(cap, since_last_filing_hours)
-    record = read_run_record(run.project_root, run.instrument)
-    window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
-    async with open_mcp_client() as client:
-        server = _TaskServer.for_run(client, base_url, run)
-        lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
-        if lookup.failure is None:
-            filed, record = await _file(server, keyed, record, lookup.found, window, run)
-        else:
-            filed = _unanswered(keyed, record, lookup.failure)
-    _write_record(run, replace(record, last_attempt=_attempt_record(run, filed, lookup.calls, window)))
+    with _sole_attempt(run):
+        record = read_run_record(run.project_root, run.instrument)
+        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
+        async with open_mcp_client() as client:
+            server = _TaskServer.for_run(client, base_url, run)
+            lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
+            if lookup.failure is None:
+                filed, record = await _file(server, keyed, record, lookup.found, window, run)
+            else:
+                filed = _unanswered(keyed, record, lookup.failure)
+        _write_record(run, replace(record, last_attempt=_attempt_record(run, filed, lookup.calls, window)))
     return filed
+
+
+@contextmanager
+def _sole_attempt(run: FilingRun) -> Iterator[None]:
+    """Hold the instrument's run-record lock for one attempt, or raise FilingInProgress at once."""
+    record_path = run_record_path(run.project_root, run.instrument)
+    lock_path = record_path.with_name(f'{record_path.name}.lock')
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, 'ab') as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise FilingInProgress(lock_path) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 async def _file(

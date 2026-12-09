@@ -438,3 +438,9 @@ included, and of every ticket in its run record. It calls the task server
 even when it has nothing to file. An attempt whose lookup was not answered
 in full files and resolves nothing, and records that it was not answered
 and how many of its lookups were.
+
+**One attempt at a time.** An attempt holds an exclusive lock on its run
+record's `.lock` sibling from reading the record to writing it. An attempt
+by the same lane command that begins meanwhile, say a hand-run report
+during the lane's own pass, raises `FilingInProgress` before any call and
+files nothing, so two attempts cannot both find the window open.
