@@ -113,10 +113,11 @@ class TestSchedulerSetTaskClaimant:
         scheduler.dispatch_tool = AsyncMock(return_value={})
         tid = 'task-9'
 
-        await scheduler.set_task_claimant(
+        landed = await scheduler.set_task_claimant(
             tid, claimant_run_id='run-x/session-y/pid=1', heartbeat_at='2026-07-08T00:00:00+00:00',
         )
 
+        assert landed is True
         scheduler.dispatch_tool.assert_called_once()
         name = scheduler.dispatch_tool.call_args.args[0]
         assert name == 'set_task_claimant'
@@ -164,14 +165,15 @@ class TestSchedulerSetTaskClaimant:
         assert 'heartbeat_at' not in arguments
 
     @pytest.mark.asyncio
-    async def test_best_effort_swallows_dispatch_tool_exception(self, scheduler: Scheduler):
-        """A raised dispatch_tool error must NOT propagate — heartbeat/clear is best-effort."""
-        scheduler.dispatch_tool = AsyncMock(side_effect=RuntimeError('mcp down'))
+    @pytest.mark.parametrize('error', [RuntimeError('mcp down'), TimeoutError()], ids=['runtime', 'timeout'])
+    async def test_best_effort_swallows_dispatch_tool_exception(self, scheduler: Scheduler, error: Exception):
+        """A raised dispatch_tool error must NOT propagate; the call reports that the write did not land."""
+        scheduler.dispatch_tool = AsyncMock(side_effect=error)
         tid = 'task-13'
 
-        # Must not raise.
-        await scheduler.set_task_claimant(tid, claimant_run_id=None, heartbeat_at=None)
+        landed = await scheduler.set_task_claimant(tid, claimant_run_id=None, heartbeat_at=None)
 
+        assert landed is False
         scheduler.dispatch_tool.assert_called_once()
 
     @pytest.mark.asyncio
