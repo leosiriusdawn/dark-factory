@@ -201,9 +201,11 @@ from orchestrator.main_health_fix_owner import (
     ensure_main_fix_owner,
     verify_failure_key,
 )
-from orchestrator.mcp.plan_tools import deliver_markup_outbox
+from orchestrator.mcp.plan_tools import (
+    deliver_markup_outbox as deliver_plan_tools_markup_outbox,
+)
 from orchestrator.mcp.verdict_tools import (
-    deliver_markup_outbox as deliver_verdict_markup_outbox,
+    deliver_markup_outbox as deliver_verdict_tools_markup_outbox,
 )
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
 from orchestrator.merge_halt_escalation import (
@@ -16204,32 +16206,7 @@ class TaskWorkflow:
             raise
         finally:
             sidecar.close(cancelled=cancelled)
-            # A sandboxed plan-tools or verdict-tools spools the markup
-            # escalation records it cannot file (tasks 7927, 3262). Delivered
-            # after EVERY invocation, so a leftover from an earlier failed
-            # delivery goes out too, and synchronously, so a shutdown
-            # cancellation cannot skip it. That blocks the loop only while
-            # entries wait: one git rev-parse and the queue's fsync'd writes
-            # (orchestrator/src/orchestrator/mcp/markup_sink.py::queue_delivery).
-            # Each server's outbox has its own guard, so one failed delivery
-            # cannot skip the other.
-            if self.artifacts is not None:
-                try:
-                    deliver_markup_outbox(self.artifacts)
-                except Exception:
-                    logger.warning(
-                        'Task %s: delivering the plan-tools markup outbox failed; '
-                        'its entries stay for the next invocation',
-                        self.task_id, exc_info=True,
-                    )
-                try:
-                    deliver_verdict_markup_outbox(self.artifacts)
-                except Exception:
-                    logger.warning(
-                        'Task %s: delivering the verdict-tools markup outbox failed; '
-                        'its entries stay for the next invocation',
-                        self.task_id, exc_info=True,
-                    )
+            self._deliver_markup_outboxes()
             # Producer hook (task 2742, agent-transcript-archival-prd α): archive
             # this just-finished session's transcripts to a durable archive root
             # OUTSIDE the worktree (project_root / config.root), so they survive
@@ -18102,6 +18079,34 @@ class TaskWorkflow:
             role=role_name,
             data=data,
         )
+
+    def _deliver_markup_outboxes(self) -> None:
+        """File what each sandboxed per-invocation server spooled; never raises.
+
+        A sandboxed plan-tools or verdict-tools spools the markup escalation
+        records it cannot file (tasks 7927, 3262). ``_invoke`` delivers after
+        EVERY invocation, so a leftover from an earlier failed delivery goes
+        out too, and synchronously, so a shutdown cancellation cannot skip it.
+        That blocks the loop only while entries wait: one git rev-parse and the
+        queue's fsync'd writes
+        (orchestrator/src/orchestrator/mcp/markup_sink.py::queue_delivery).
+        Each server's outbox has its own guard, so one failed delivery cannot
+        skip the other.
+        """
+        if self.artifacts is None:
+            return
+        for server, deliver in (
+            ('plan-tools', deliver_plan_tools_markup_outbox),
+            ('verdict-tools', deliver_verdict_tools_markup_outbox),
+        ):
+            try:
+                deliver(self.artifacts)
+            except Exception:
+                logger.warning(
+                    'Task %s: delivering the %s markup outbox failed; '
+                    'its entries stay for the next invocation',
+                    self.task_id, server, exc_info=True,
+                )
 
     def _ensure_sandbox_dirs(self, write_set: WriteSet) -> None:
         """Pre-create the carve-outs ``orchestrator.agents.write_set.ensure_sandbox_dirs``

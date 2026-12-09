@@ -128,7 +128,7 @@ class TestTheInvocationDeliversItsOutbox:
         workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
 
         with patch(
-            'orchestrator.workflow.deliver_markup_outbox',
+            'orchestrator.workflow.deliver_plan_tools_markup_outbox',
             side_effect=RuntimeError('outbox boom'),
         ), patch(
             'orchestrator.workflow.invoke_with_cap_retry',
@@ -145,6 +145,7 @@ class TestTheInvocationDeliversItsOutbox:
         ]
         assert warning.levelno == logging.WARNING
         assert TASK_ID in warning.getMessage()
+        assert 'plan-tools' in warning.getMessage()
         assert isinstance(warning.exc_info[1], RuntimeError)
 
     async def test_an_invocation_that_spooled_nothing_touches_no_queue(
@@ -188,7 +189,7 @@ class TestTheInvocationDeliversItsOutbox:
         spec = verdict_tools.MARKUP_SINK_SPEC
 
         with patch(
-            'orchestrator.workflow.deliver_markup_outbox',
+            'orchestrator.workflow.deliver_plan_tools_markup_outbox',
             side_effect=RuntimeError('plan-tools outbox boom'),
         ), patch(
             'orchestrator.workflow.invoke_with_cap_retry',
@@ -200,6 +201,28 @@ class TestTheInvocationDeliversItsOutbox:
             await invoke_simple_task(workflow, cwd)
 
         assert len(queued_residue(git_repo, spec)) == 1
+
+    async def test_a_failed_verdict_tools_delivery_is_logged_as_verdict_tools(
+        self, git_repo, git_ops, task_assignment, caplog,
+    ):
+        workflow, cwd = await workflow_with_artifacts(git_repo, git_ops, task_assignment)
+
+        with patch(
+            'orchestrator.workflow.deliver_verdict_tools_markup_outbox',
+            side_effect=RuntimeError('verdict-tools outbox boom'),
+        ), patch(
+            'orchestrator.workflow.invoke_with_cap_retry',
+            new_callable=AsyncMock,
+            return_value=AgentResult(success=True, output=''),
+        ), caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            await invoke_simple_task(workflow, cwd)
+
+        (warning,) = [
+            r for r in caplog.records
+            if r.name == 'orchestrator.workflow' and 'markup outbox' in r.getMessage()
+        ]
+        assert 'verdict-tools' in warning.getMessage()
+        assert isinstance(warning.exc_info[1], RuntimeError)
 
 
 class TestASandboxedReviewerSpoolsItsMarkupRecords:
