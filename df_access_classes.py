@@ -148,3 +148,79 @@ class ProcessTree:
             _require_port('bound_ports', port)
         if self.oldpwd is not None:
             _require_plain_path('oldpwd', self.oldpwd)
+
+
+class Row(enum.Enum):
+    """The table: each row is one kind of access and the class it is given."""
+
+    access_class: AccessClass
+    covers: str
+
+    def __init__(self, access_class: AccessClass, covers: str) -> None:
+        self.access_class = access_class
+        self.covers = covers
+
+    TRACKED_DIRECTORY_LISTING = (
+        AccessClass.KEYABLE_BY_NAMES,
+        'a listing of a tracked directory, the top directory included',
+    )
+    SUBMODULE = (AccessClass.KEYABLE_BY_GITLINK, 'a listing, read or probe at or below a submodule')
+    TRACKED_FILE = (AccessClass.KEYABLE_BY_CONTENT, 'a read or probe of a tracked file')
+    TRACKED_DIRECTORY = (AccessClass.KEYABLE_BY_PRESENCE, 'a read or probe of a tracked directory')
+    ABSENT_IN_CHECKOUT = (AccessClass.KEYABLE_BY_PRESENCE, 'an access that found nothing at an untracked repo path')
+    TOOL_CACHE = (AccessClass.IGNORED, 'an access in a tool cache inside the checkout')
+    GIT_ENTRY_PROBE = (AccessClass.IGNORED, "a probe of the checkout's .git entry")
+    UNTRACKED_STATE = (AccessClass.DEFECT, 'untracked state in the checkout')
+    GIT_STORE = (AccessClass.DEFECT, "git's object store, refs or HEAD")
+    TOOLCHAIN = (AccessClass.IGNORED, 'an access at or below a toolchain root, inside the checkout or not')
+    SCRATCH = (AccessClass.NOT_AN_INPUT, "an access under the test's temp or the system temp")
+    PLATFORM = (AccessClass.IGNORED, 'a platform file from the closed list')
+    NAME_SERVICE_CACHE = (AccessClass.IGNORED, "the name-service cache's socket")
+    NOTHING_FOUND_OUTSIDE = (AccessClass.IGNORED, 'an access that found nothing outside the checkout')
+    OLDPWD_PROBE = (AccessClass.IGNORED, 'a probe of the directory OLDPWD names')
+    PASSED_THROUGH = (AccessClass.IGNORED, 'a probe of a directory only passed through on the way to a known place')
+    UNLISTED_OUTSIDE_PATH = (
+        AccessClass.DEFECT,
+        "an existing path outside the checkout on no list: a file of the user or of another checkout, the systemd "
+        "runtime directory, the host's package database",
+    )
+    OWN_LOOPBACK_PORT = (AccessClass.NOT_AN_INPUT, "a connection to a loopback port the test's own process tree bound")
+    OWN_UNIX_SOCKET = (AccessClass.NOT_AN_INPUT, "a connection to a unix socket under the test's temp")
+    OTHER_CONNECTION = (AccessClass.DEFECT, 'any other connection')
+
+
+TOOL_CACHE_NAMES = frozenset({'__pycache__', '.pytest_cache', '.ruff_cache', '.hypothesis'})
+_GIT_ENTRY = PurePosixPath('.git')
+
+
+def classify(access: Access, layout: Layout, process_tree: ProcessTree) -> Row:
+    match access:
+        case PathAccess():
+            return _classify_path(access, layout, process_tree)
+        case Connection() | UnixSocket():
+            return Row.OTHER_CONNECTION
+
+
+def _classify_path(access: PathAccess, layout: Layout, process_tree: ProcessTree) -> Row:
+    if any(access.path.is_relative_to(root) for root in layout.toolchain_roots):
+        return Row.TOOLCHAIN
+    if access.path.is_relative_to(layout.root):
+        return _classify_in_checkout(access, access.path.relative_to(layout.root), layout.tree)
+    return Row.UNLISTED_OUTSIDE_PATH
+
+
+def _classify_in_checkout(access: PathAccess, repo_path: PurePosixPath, tree: TrackedTree) -> Row:
+    if repo_path.is_relative_to(_GIT_ENTRY):
+        is_entry_probe = repo_path == _GIT_ENTRY and access.kind is PathAccessKind.PROBE
+        return Row.GIT_ENTRY_PROBE if is_entry_probe else Row.GIT_STORE
+    if not TOOL_CACHE_NAMES.isdisjoint(repo_path.parts):
+        return Row.TOOL_CACHE
+    match tree.entry(repo_path):
+        case TreeEntry.SUBMODULE:
+            return Row.SUBMODULE
+        case TreeEntry.FILE:
+            return Row.TRACKED_FILE
+        case TreeEntry.DIRECTORY:
+            return Row.TRACKED_DIRECTORY_LISTING if access.kind is PathAccessKind.LISTING else Row.TRACKED_DIRECTORY
+        case TreeEntry.UNTRACKED:
+            return Row.UNTRACKED_STATE if access.found else Row.ABSENT_IN_CHECKOUT
