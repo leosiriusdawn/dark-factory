@@ -20,6 +20,7 @@ from typing import Protocol
 
 from orchestrator.verify_cache.graph_parts import PartStore
 from orchestrator.verify_cache.source_model import (
+    MODULE_QUALNAME,
     RULE_VERSION,
     FallbackReason,
     ImportBinding,
@@ -273,6 +274,7 @@ class StartSet:
 
 def closure(graph: DefinitionGraph, start: StartSet) -> Closure:
     """The least fixed point of PRD A7.5's closure rule from *start* on *graph*."""
+    _refuse_on_loop_thread('closure')
     return _Walk(graph, start).run()
 
 
@@ -330,6 +332,8 @@ class _Walk:
         for path, qualnames in self._start.executed.items():
             self._pending.extend(_KeyFunction(path, qualname) for qualname in sorted(qualnames))
         self._pending.extend(_KeyWhole(path) for path in sorted(self._start.whole))
+        for path in sorted(self._start.loads_started):
+            self._load_started(path)
         while self._pending:
             task = self._pending.pop()
             if task not in self._done:
@@ -385,6 +389,8 @@ class _Walk:
         digest = digest_of_values(*(binder.digest for binder in binders))
         self._items.add(ClosureItem(ItemKind.DEFINITION, path, name, digest))
         self._pending.append(_Enter(path))
+        ran_at_load = self._start.ran_at_load.get(path, frozenset())
+        self._pending.extend(_KeyFunction(path, q) for q in sorted(ran_at_load) if q.split('.')[0] == name)
         for binder in binders:
             if isinstance(binder, Statement):
                 for reference in binder.references:
@@ -429,6 +435,20 @@ class _Walk:
             star_file = self._graph.module_file(path, star.module, star.level)
             if star_file is not None and star_file != path:
                 self._pending.append(_KeyWhole(star_file))
+
+    def _load_started(self, path: str) -> None:
+        """Every top-level statement of a module whose loading started: each name reached, runtime imports followed."""
+        graph_file = self._graph.files.get(path)
+        if graph_file is None:
+            self._items.add(ClosureItem(ItemKind.ABSENT_FILE, path, '', ''))
+            return
+        source = graph_file.model
+        names = {name for statement in source.statements for name in statement.binds}
+        self._pending.extend(_Define(path, name) for name in sorted(names))
+        self._pending.append(_Enter(path))
+        self._follow_runtime_imports(path, source)
+        load_scopes = {MODULE_QUALNAME, *source.classes}
+        self._places.update(Place(path, q, reason) for q, reason in source.places if q in load_scopes)
 
     def _key_whole(self, path: str) -> None:
         """Key the file by blob id and follow its runtime imports, each with every chain the file reads off it."""
