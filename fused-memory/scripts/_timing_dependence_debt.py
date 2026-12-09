@@ -421,7 +421,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/_payload_fleet.py': 1,
     'dashboard/tests/_prd_lanes_tree.py': 1,
     'dashboard/tests/test_boundary_js.py': 1,
-    'dashboard/tests/test_burndown_data.py': 1,
     'dashboard/tests/test_cache_buster_freshness.py': 1,
     'dashboard/tests/test_charts_axis_labels.py': 1,
     'dashboard/tests/test_datum_access_paths.py': 1,
