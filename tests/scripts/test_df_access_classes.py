@@ -460,7 +460,7 @@ def test_a_linked_worktree_reaches_the_git_store_in_its_main_checkout(access: Ac
 
 def test_classify_refuses_a_value_that_is_no_access_naming_it() -> None:
     with pytest.raises(TypeError, match="'/etc/passwd'"):
-        access_classes.classify('/etc/passwd', LAYOUT, PROCESS_TREE)
+        access_classes.classify('/etc/passwd', LAYOUT, PROCESS_TREE)  # pyright: ignore[reportArgumentType]
 
 
 PLATFORM_PATHS_LIST = governed_exceptions(
