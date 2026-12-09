@@ -12,7 +12,6 @@ import asyncio
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -44,16 +43,21 @@ _ENDPOINT = EvalConfig(
 
 
 class _ImplementerFails(AgentStub):
-    """Every role answers as AgentStub does, except the implementer, which *fail* answers."""
+    """Every role answers as AgentStub does, except the implementer.
 
-    def __init__(self, fail: Any) -> None:
+    Each implementer call gets the next of *answers*, the last one repeating:
+    an ``AgentResult`` is returned, a ``BaseException`` is raised.
+    """
+
+    def __init__(self, *answers: AgentResult | BaseException) -> None:
         super().__init__()
-        self._fail = fail
+        self._answers = list(answers)
 
     async def _implementer(self, cwd: Path) -> AgentResult:
-        if isinstance(self._fail, BaseException):
-            raise self._fail
-        return self._fail
+        answer = self._answers.pop(0) if len(self._answers) > 1 else self._answers[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
 
 class _HangingImplementer(AgentStub):
@@ -155,6 +159,22 @@ async def test_an_endpoint_refusing_on_its_limit_is_a_provider_limit(
 
     assert outcome == runner.PROVIDER_LIMIT_OUTCOME
     assert cell.report.cap_patience_spent is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('followup:5388:esc-5388-2-stale-api-error-status')
+async def test_a_429_superseded_by_a_retry_aborted_iteration_is_not_a_provider_limit(
+    cell: _Cell,
+) -> None:
+    cell.agents(_ImplementerFails(
+        AgentResult(success=False, output='', api_error_status=429),
+        AgentResult(success=False, output='', retry_aborted=True),
+    ))
+
+    outcome = await cell.run(_ENDPOINT)
+
+    assert outcome == 'blocked'
+    assert cell.report.api_error_status is None
 
 
 @pytest.mark.asyncio
