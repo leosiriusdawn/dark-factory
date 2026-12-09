@@ -112,6 +112,7 @@ from fused_memory.middleware.candidate_key_escalation import (
     emit_residual_candidate_key_escalation,
 )
 from fused_memory.models.scope import resolve_project_id
+from fused_memory.utils.stage_trace import mark_stage
 
 logger = logging.getLogger(__name__)
 
@@ -2244,15 +2245,18 @@ class SqliteTaskBackend:
         Raises:
             TaskNotFoundError: No task with ``task_id`` exists in ``tag``.
         """
-        await self.ensure_connected()
+        with mark_stage('task_store.connect'):
+            await self.ensure_connected()
         tag = tag or DEFAULT_TAG
         tid = _parse_task_id(task_id)
 
-        access = await self._get_read_access(project_root)
-        row = await access.read_one(
-            'SELECT * FROM tasks WHERE tag = ? AND id = ?',
-            (tag, tid),
-        )
+        with mark_stage('task_store.read_connection'):
+            access = await self._get_read_access(project_root)
+        with mark_stage('task_store.read_row'):
+            row = await access.read_one(
+                'SELECT * FROM tasks WHERE tag = ? AND id = ?',
+                (tag, tid),
+            )
         if row is None:
             # Definitive zero-row absence: the query executed successfully
             # and found nothing, under this specific (project, tag) scope —
@@ -2261,7 +2265,8 @@ class SqliteTaskBackend:
             # RC2). TaskNotFoundError keeps this call's code/message
             # byte-identical; only its type is more specific.
             raise TaskNotFoundError(task_id, tag=tag)
-        deps = await _fetch_task_dependencies(access.read_all, tag, tid)
+        with mark_stage('task_store.read_dependencies'):
+            deps = await _fetch_task_dependencies(access.read_all, tag, tid)
 
         out = _row_to_task(row, deps, project_root=project_root)
         # get_task surfaces a single task — Taskmaster returns int id here
