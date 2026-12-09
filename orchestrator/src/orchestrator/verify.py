@@ -184,6 +184,7 @@ from orchestrator.verify_command_resources import (
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
+from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
 
 logger = logging.getLogger(__name__)
 
@@ -5822,6 +5823,11 @@ class VerifyResult:
         return verify_evidence.plan_hash(self.plan)
 
     @property
+    def task_selection(self) -> TaskSelectionRecord | None:
+        """What this verdict's plan selected per test file (verify_plan.py::task_selection_record)."""
+        return verify_plan.task_selection_record(self.plan, self.units, FLOOR_SELECTOR)
+
+    @property
     def slot_wait_secs(self) -> float | None:
         """The admission queueing ``duration_secs`` excludes: each gated leg's turn wait plus flock wait."""
         if self.admission_legs is None:
@@ -10266,9 +10272,9 @@ def _executed_fallback_plan(
     ``verify_plan.widen_fallback_for_marker_deselection`` proves the decision's
     file-scoped pytest run would collect zero items, the call site drops the
     file targets from the ModuleConfig that is about to EXECUTE; passing that
-    function's reason here rebuilds the pytest slot as
-    ``FULL_SUITE``/``scoped_targets=()`` (``PlannedRun``'s invariant) so the
-    record matches. Without it the plan would still read FILE_SCOPED to files
+    function's reason here rebuilds the pytest slot through
+    ``PlannedRun.widened_to_full_suite``, so both of ``PlannedRun``'s
+    invariants hold and the record matches. Without it the plan would still read FILE_SCOPED to files
     the executed command no longer names — the very intent-vs-execution gap
     this reconciliation exists to close.
 
@@ -10306,12 +10312,7 @@ def _executed_fallback_plan(
         )
         if pytest_reason is not None and attr == 'test_command':
             executed_runs.append(replace(
-                run,
-                module_prefix=fallback.prefix,
-                cmd=cmd,
-                scope_kind=verify_plan.ScopeKind.FULL_SUITE,
-                reason=pytest_reason,
-                scoped_targets=(),
+                run.widened_to_full_suite(pytest_reason), module_prefix=fallback.prefix, cmd=cmd,
             ))
             continue
         executed_runs.append(replace(run, module_prefix=fallback.prefix, cmd=cmd))

@@ -15,9 +15,11 @@ from typing import Any, Protocol
 from orchestrator.config import ModuleConfig
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_categories import FailureCategory
+from orchestrator.verify_selection import TaskSelectionRecord
 from orchestrator.verify_spec_shared import canonical_json
 
-_PROSE_RUN_KEYS = frozenset({'reason'})
+#: Run keys that record why a run was planned, never what it executes.
+_PROVENANCE_RUN_KEYS = frozenset({'reason', 'kept_by'})
 
 #: The unit module of a run that had no ModuleConfig (the global commands).
 GLOBAL_MODULE = '__global__'
@@ -308,7 +310,7 @@ def units_from_wire(units: Iterable[VerifyUnit | Mapping[str, Any]]) -> tuple[Ve
 
 
 def plan_hash(plan: Mapping[str, Any] | None) -> str | None:
-    """sha256 of the plan's rendered runs minus their prose; None when no plan ran.
+    """sha256 of the plan's rendered runs minus their provenance; None when no plan ran.
 
     Keys are denied rather than allowed, so a new execution-relevant run field
     can only make two hashes more distinct, never collide them.
@@ -320,12 +322,12 @@ def plan_hash(plan: Mapping[str, Any] | None) -> str | None:
 
 
 def run_spec_hash(run: Mapping[str, Any]) -> str:
-    """sha256 of one rendered run minus its prose, by the same deny-list as :func:`plan_hash`."""
+    """sha256 of one rendered run minus its provenance, by the same deny-list as :func:`plan_hash`."""
     return hashlib.sha256(canonical_json(_execution_spec(run)).encode()).hexdigest()
 
 
 def _execution_spec(run: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in run.items() if key not in _PROSE_RUN_KEYS}
+    return {key: value for key, value in run.items() if key not in _PROVENANCE_RUN_KEYS}
 
 
 class VerifyEvidence(Protocol):
@@ -352,12 +354,15 @@ def verify_event_fields(result: VerifyEvidence | None) -> dict[str, Any]:
 
 
 class TimedVerifyEvidence(VerifyEvidence, Protocol):
-    """VerifyEvidence plus the run's own wall time and admission wait, which a workflow_verify row records."""
+    """VerifyEvidence plus what only a workflow_verify row records: the run's own
+    wall time and admission wait, and what it selected per test file."""
 
     @property
     def duration_secs(self) -> float: ...
     @property
     def slot_wait_secs(self) -> float | None: ...
+    @property
+    def task_selection(self) -> TaskSelectionRecord | None: ...
 
 
 def workflow_verify_event_data(
@@ -377,6 +382,7 @@ def workflow_verify_event_data(
             'a workflow_verify tip_sha is a commit sha or a TipUnresolved reason, never '
             f'empty: got tip_sha={tip_sha!r} for branch={branch!r} site={site}',
         )
+    selection = None if result is None else result.task_selection
     return {
         'passed': passed,
         'tip_sha': None if unresolved else tip_sha,
@@ -388,5 +394,6 @@ def workflow_verify_event_data(
         'slot_wait_secs': None if result is None else result.slot_wait_secs,
         'site': str(site),
         'runner': runner,
+        'selection': None if selection is None else selection.to_dict(),
         **verify_event_fields(result),
     }

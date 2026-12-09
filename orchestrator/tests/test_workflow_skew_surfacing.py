@@ -100,6 +100,7 @@ class TestWorkflowVerifyProducerEmit:
             'runner': 'local',
             'duration_ms': None,
             'slot_wait_secs': None,
+            'selection': None,
             'plan_hash': None,
             'cache_mode': None,
             'units': None,

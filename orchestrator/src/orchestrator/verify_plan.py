@@ -47,10 +47,18 @@ from orchestrator.verify_cmd import (
     split_chain_tail,
     strip_cwd,
 )
-from orchestrator.verify_evidence import Leg, module_leg_name
+from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 from orchestrator.verify_fallback_floor import (
     fallback_test_floor_reason,
     has_configured_suite,
+)
+from orchestrator.verify_selection import (
+    LegDisposition,
+    LegSelection,
+    SelectedFile,
+    SelectionReason,
+    SelectorContext,
+    TaskSelectionRecord,
 )
 
 logger = logging.getLogger(__name__)
@@ -265,6 +273,14 @@ class PlannedRun:
     untouched through ``verify._executed_fallback_plan``'s
     ``dataclasses.replace``-based reconciliation, which a ``VerifyCmd``-hosted
     field would not.
+
+    ``kept_by`` names, in ``scoped_targets`` order, the targets a selection
+    exception kept and which exception kept each; a target it omits was
+    selected by the base rule. **Invariant: every key is a scoped target**,
+    pinned by tests for the reason above. It is provenance, so
+    ``verify_evidence.plan_hash`` ignores it like ``reason``.
+    ``widened_to_full_suite`` is the one way to unscope a run, and it clears
+    both ``scoped_targets`` and ``kept_by``.
     """
 
     module_prefix: str
@@ -272,6 +288,7 @@ class PlannedRun:
     scope_kind: ScopeKind
     reason: str
     scoped_targets: tuple[str, ...] = ()
+    kept_by: tuple[tuple[str, SelectionReason], ...] = ()
 
     def to_dict(self) -> dict:
         """Render as a plain JSON-native dict (D3) — see ``_verify_cmd_to_dict``."""
@@ -281,7 +298,12 @@ class PlannedRun:
             'scope_kind': str(self.scope_kind),
             'reason': self.reason,
             'scoped_targets': list(self.scoped_targets),
+            'kept_by': [[target, str(reason)] for target, reason in self.kept_by],
         }
+
+    def widened_to_full_suite(self, reason: str) -> PlannedRun:
+        """This run unscoped to its full suite, so it names and keeps no targets."""
+        return replace(self, scope_kind=ScopeKind.FULL_SUITE, reason=reason, scoped_targets=(), kept_by=())
 
 
 @dataclass(frozen=True)
@@ -1007,6 +1029,7 @@ def _derive_module_runs(
                     mc.prefix, test_cmd, ScopeKind.FILE_SCOPED,
                     'pytest: file-scoped to touched test file(s)',
                     scoped_targets=tuple(collectable_tests),
+                    kept_by=_kept_as(collectable_tests, SelectionReason.TOUCHED_KEPT),
                 ))
         else:
             runs.append(PlannedRun(
@@ -1076,7 +1099,18 @@ def _task_role_production_pytest_run(
         'whole-tree guard family instead of the owning-module full suite (task-3294 floor '
         'narrowed by gate 5702); the full suite runs at the merge gate',
         scoped_targets=targets,
+        kept_by=(
+            *_kept_as(collectable_tests, SelectionReason.TOUCHED_KEPT),
+            *_kept_as(
+                [member for member in guard_family if member not in collectable_tests],
+                SelectionReason.REPO_WIDE_KEPT,
+            ),
+        ),
     )
+
+
+def _kept_as(targets: Sequence[str], reason: SelectionReason) -> tuple[tuple[str, SelectionReason], ...]:
+    return tuple((target, reason) for target in dict.fromkeys(targets))
 
 
 def _task_3294_floor_run(
@@ -1530,6 +1564,7 @@ def _fallback_pytest_decision(kinds: dict[str, FileKind], test_command: str) -> 
             ScopeKind.FILE_SCOPED,
             'pytest: file-scoped to touched test file(s)',
             scoped_targets=tuple(collectable_tests),
+            kept_by=_kept_as(collectable_tests, SelectionReason.TOUCHED_KEPT),
         )
     return PlannedRun(
         FALLBACK_PREFIX, None, ScopeKind.SKIPPED,
@@ -1667,14 +1702,21 @@ def _file_scoped_slot_run(
     prior: PlannedRun | None,
     targets: tuple[str, ...],
     extra: str,
+    kept: SelectionReason | None,
 ) -> PlannedRun:
-    """The FILE_SCOPED pytest run of *targets*, its reason *prior*'s plus *extra*, which names the added tests."""
+    """The FILE_SCOPED pytest run of *targets*, its reason *prior*'s plus *extra*, which names the added tests.
+
+    The added tests are kept by *kept*, or by the base rule when it is None.
+    """
+    prior_targets = prior.scoped_targets if prior else ()
+    added = [target for target in targets if target not in prior_targets]
     return PlannedRun(
         prefix,
         scope_prefix_to_keyword(test_command, 'pytest', list(targets)),
         ScopeKind.FILE_SCOPED,
         f'{prior.reason}; plus {extra}' if prior else f'pytest: {extra}',
         scoped_targets=targets,
+        kept_by=(*(prior.kept_by if prior else ()), *(() if kept is None else _kept_as(added, kept))),
     )
 
 
@@ -1707,7 +1749,7 @@ def _consumer_pytest_run(
             'run too and are NOT executed by it',
         )
     return _file_scoped_slot_run(
-        prefix, test_command, prior, targets, f'consumer test(s) of behavioural artifact(s) {artifacts}',
+        prefix, test_command, prior, targets, f'consumer test(s) of behavioural artifact(s) {artifacts}', None,
     )
 
 
@@ -2007,7 +2049,9 @@ def _with_screen_tests(
     checks = f'merge screen check(s) {", ".join(check_ids)}'
     return _merge_into_pytest_slot(
         runs, mc, _SCREEN_ONLY_SKIP_REASON,
-        lambda prior: _file_scoped_slot_run(mc.prefix, test_command, prior, _slot_targets(prior, node_ids), checks),
+        lambda prior: _file_scoped_slot_run(
+            mc.prefix, test_command, prior, _slot_targets(prior, node_ids), checks, SelectionReason.REPO_WIDE_KEPT,
+        ),
     )
 
 
@@ -2225,6 +2269,65 @@ def full_suite_type_check_modules(plan: Mapping[str, Any] | None) -> frozenset[s
         and run['cmd'] is not None
         and _leg_of_reason(run['reason']) is Leg.TYPE
         and not _is_sentinel_prefix(run['module_prefix'])
+    )
+
+
+def task_selection_record(
+    plan: Mapping[str, Any] | None,
+    units: Sequence[VerifyUnit] | None,
+    selector: SelectorContext,
+) -> TaskSelectionRecord | None:
+    """What the verify that ran *plan* selected per test file, read from
+    :meth:`VerifyPlan.to_dict`'s shape (``VerifyResult.plan``); a test leg
+    whose *units* replayed it whole, or that ran under a replayed whole tree,
+    is cached."""
+    if plan is None:
+        return None
+    runs = plan['runs']
+    if len(runs) == 1 and runs[0]['scope_kind'] == ScopeKind.TRIVIAL:
+        return TaskSelectionRecord(selector, ())
+    hits = [unit for unit in units or () if unit.outcome is UnitOutcome.CACHE_HIT]
+    tree_replayed = any(unit.tier is UnitTier.TREE for unit in hits)
+    replayed = {unit.unit for unit in hits}
+    runs_by_prefix: dict[str, list[Mapping[str, Any]]] = {}
+    for run in runs:
+        runs_by_prefix.setdefault(run['module_prefix'], []).append(run)
+    return TaskSelectionRecord(selector, tuple(
+        _leg_selection(prefix, prefix_runs, tree_replayed or module_leg_name(prefix, Leg.TEST) in replayed)
+        for prefix, prefix_runs in runs_by_prefix.items()
+    ))
+
+
+def _leg_selection(prefix: str, runs: Sequence[Mapping[str, Any]], replayed: bool) -> LegSelection:
+    module = '' if _is_sentinel_prefix(prefix) else prefix
+    test_run = next((run for run in runs if _leg_of_reason(run['reason']) is Leg.TEST), None)
+    if test_run is None or test_run['cmd'] is None or test_run['scope_kind'] not in _RAN_SCOPES:
+        return LegSelection(module, LegDisposition.NOT_RUN)
+    if replayed:
+        return LegSelection(module, LegDisposition.CACHED)
+    if test_run['scope_kind'] == ScopeKind.FILE_SCOPED and test_run['scoped_targets']:
+        return LegSelection(module, LegDisposition.RAN_NARROWED, _selected_files(test_run))
+    return LegSelection(module, LegDisposition.RAN_FULL)
+
+
+_RAN_SCOPES = frozenset({ScopeKind.FULL_SUITE, ScopeKind.FILE_SCOPED})
+
+
+def _selected_files(run: Mapping[str, Any]) -> tuple[SelectedFile, ...]:
+    """*run*'s targets grouped by file, each file kept by its first target's ``kept_by`` reason."""
+    kept_by = {target: SelectionReason(reason) for target, reason in run.get('kept_by', ())}
+    reasons: dict[str, SelectionReason | None] = {}
+    node_ids: dict[str, tuple[str, ...]] = {}
+    whole: set[str] = set()
+    for target in run['scoped_targets']:
+        path = _node_id_path(target)
+        reasons.setdefault(path, kept_by.get(target))
+        if target == path:
+            whole.add(path)
+        else:
+            node_ids[path] = (*node_ids.get(path, ()), target)
+    return tuple(
+        SelectedFile(path, reason, () if path in whole else node_ids[path]) for path, reason in reasons.items()
     )
 
 

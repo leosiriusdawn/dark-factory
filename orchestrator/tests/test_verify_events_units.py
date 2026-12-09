@@ -35,7 +35,12 @@ from orchestrator.verify_evidence import (
     VerifyUnit,
     module_leg_unit,
 )
-from orchestrator.verify_plan import ScopeKind, VerifyPlan, derive_verify_plan
+from orchestrator.verify_plan import (
+    ScopeKind,
+    VerifyPlan,
+    derive_verify_plan,
+    task_selection_record,
+)
 from orchestrator.verify_runner import (
     UNSCOPED_TYPECHECK_FAILED_CATEGORY,
     LocalRunner,
@@ -43,6 +48,13 @@ from orchestrator.verify_runner import (
     build_merge_verify_spec,
     result_from_dict,
     result_to_dict,
+)
+from orchestrator.verify_selection import (
+    FLOOR_SELECTOR,
+    FileSelection,
+    SelectionReason,
+    TaskSelectionRecord,
+    selection_of,
 )
 from orchestrator.workflow import WorkflowOutcome
 
@@ -711,6 +723,12 @@ def _admission_leg(*, waited_secs: float, flock_wait_secs: float) -> AdmissionLe
     )
 
 
+def _selection_dict(result: VerifyResult) -> dict[str, Any]:
+    selection = result.task_selection
+    assert selection is not None
+    return selection.to_dict()
+
+
 def _workflow_verify_rows(store: EventStore) -> list[dict[str, Any]]:
     return [row['data'] for row in store.fetch_events_by_type(EventType.workflow_verify)]
 
@@ -753,6 +771,7 @@ class TestImplementSiteWorkflowVerify:
             'slot_wait_secs': 4.5,
             'site': 'implement',
             'runner': 'local',
+            'selection': _selection_dict(passing),
             'plan_hash': verify_evidence.plan_hash(plan),
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in passing.units or ()],
@@ -795,6 +814,7 @@ class TestPreMergeSiteWorkflowVerify:
             'slot_wait_secs': None,
             'site': 'pre_merge',
             'runner': 'local',
+            'selection': _selection_dict(verdict),
             'plan_hash': verify_evidence.plan_hash(plan),
             'cache_mode': 'off',
             'units': [unit.to_dict() for unit in verdict.units or ()],
@@ -818,3 +838,82 @@ class TestPreMergeSiteWorkflowVerify:
 
         verify.assert_not_awaited()
         assert _workflow_verify_rows(store) == []
+
+
+_NARROWED = ModuleConfig(prefix='alpha', test_command='uv run --project alpha pytest alpha/tests')
+_SIBLING = ModuleConfig(prefix='beta', test_command='uv run --project beta pytest beta/tests')
+_REPLAYED = ModuleConfig(prefix='gamma', test_command='uv run --project gamma pytest gamma/tests')
+_TOUCHED_TEST = 'alpha/tests/test_core.py'
+_GUARD_MEMBER = 'alpha/tests/test_guard.py'
+_NARROWED_OUT = 'alpha/tests/test_other.py'
+_SELECTION_TREE = {
+    _GUARD_MEMBER: 'import pytest\npytestmark = pytest.mark.whole_tree_guard\n\n\ndef test_tree():\n    pass\n',
+    _NARROWED_OUT: 'def test_other():\n    pass\n',
+    _TOUCHED_TEST: 'def test_core():\n    pass\n',
+}
+
+
+def _selection_result(**overrides: Any) -> VerifyResult:
+    plan = derive_verify_plan(
+        [_ALPHA_SOURCE, _TOUCHED_TEST, 'gamma/tests/test_g.py'], [_NARROWED, _SIBLING, _REPLAYED], None,
+        _SELECTION_TREE.get, role='task',
+        list_pkg_tests=lambda prefix: sorted(_SELECTION_TREE) if prefix == 'alpha' else [],
+    )
+    units = (
+        module_leg_unit('alpha', 'test', 0),
+        VerifyUnit(
+            unit=verify_evidence.module_leg_name('gamma', 'test'), tier=UnitTier.MODULE, key='k',
+            outcome=UnitOutcome.CACHE_HIT, evidence_event_id=41,
+        ),
+    )
+    return _result(**{'plan': plan.to_dict(), 'units': units, 'duration_secs': 3.0, **overrides})
+
+
+def _row(result: VerifyResult | None, site: verify_evidence.VerifySite) -> dict[str, Any]:
+    return verify_evidence.workflow_verify_event_data(
+        True, tip_sha='cafef00d', base_sha='deadbeef', branch='task/8403', result=result, site=site, runner='local',
+    )
+
+
+class TestWorkflowVerifySelection:
+    @pytest.mark.parametrize('site', [verify_evidence.VerifySite.IMPLEMENT, verify_evidence.VerifySite.PRE_MERGE])
+    def test_the_row_carries_the_task_selection_record(self, site):
+        result = _selection_result()
+
+        data = _row(result, site)
+
+        expected = task_selection_record(result.plan, result.units, FLOOR_SELECTOR)
+        assert expected is not None
+        assert data['selection'] == expected.to_dict()
+
+    @pytest.mark.parametrize(('path', 'expected'), [
+        (_TOUCHED_TEST, FileSelection(True, SelectionReason.TOUCHED_KEPT, None)),
+        (_GUARD_MEMBER, FileSelection(True, SelectionReason.REPO_WIDE_KEPT, None)),
+        (_NARROWED_OUT, FileSelection(False, SelectionReason.NARROWED_OUT, None)),
+        ('beta/tests/test_b.py', FileSelection(False, SelectionReason.POLICY_LEG_NOT_RUN, None)),
+        ('gamma/tests/test_g.py', FileSelection(False, SelectionReason.CACHED, None)),
+    ])
+    def test_the_row_decodes_per_file(self, path, expected):
+        data = _row(_selection_result(), verify_evidence.VerifySite.IMPLEMENT)
+
+        assert selection_of(TaskSelectionRecord.from_dict(data['selection']), path) == expected
+
+    def test_a_vouch_without_a_verdict_carries_a_null_selection(self):
+        data = _row(None, verify_evidence.VerifySite.MCP_MERGE_REQUEST)
+
+        assert 'selection' in data
+        assert data['selection'] is None
+
+    def test_a_verdict_without_a_plan_carries_a_null_selection(self):
+        data = _row(_selection_result(plan=None), verify_evidence.VerifySite.IMPLEMENT)
+
+        assert 'selection' in data
+        assert data['selection'] is None
+
+    def test_the_row_is_json_native(self):
+        data = _row(_selection_result(), verify_evidence.VerifySite.IMPLEMENT)
+
+        assert json.loads(json.dumps(data)) == data
+
+    def test_the_slice_shared_with_merge_verify_carries_no_selection(self):
+        assert 'selection' not in verify_evidence.verify_event_fields(_selection_result())
