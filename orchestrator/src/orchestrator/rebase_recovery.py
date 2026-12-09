@@ -21,6 +21,8 @@ DIFFERENT jobs — neither is redundant dead weight:
 
 * ``RECOVERY_GIT`` disables rerere for the abort, so git never opens MERGE_RR
   at all.  That neutralises the crash and the stale-lock rc 128 in one stroke.
+  Every rebase spawn carries it too (:func:`guarded_rebase`, task 5697), so a
+  rebase neither dies on a stale lock nor auto-stages a stale resolution.
 * The quarantine preserves MERGE_RR, which a SUCCESSFUL abort would otherwise
   delete (measured), and emits the WARNING that makes the repair observable.
 
@@ -54,9 +56,10 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-#: Command prefix for every abort issued on a recovery path.  Disabling rerere
-#: means git never opens MERGE_RR, which is what makes the abort survive both
-#: a dangling rr-cache ref and a stale ``MERGE_RR.lock``.
+#: Command prefix for every rebase spawn and every abort issued on a recovery
+#: path.  Disabling rerere means git never opens MERGE_RR, which is what makes
+#: the abort survive both a dangling rr-cache ref and a stale ``MERGE_RR.lock``,
+#: and keeps a rebase from dying on that lock or auto-staging a stale resolution.
 RECOVERY_GIT = ('git', '-c', 'rerere.enabled=false')
 
 #: Wall-clock bound on the one subprocess this module spawns.  The probe runs
@@ -1030,6 +1033,32 @@ class WedgedWorktreeError(RuntimeError):
         self.outcome = outcome
 
 
+async def _preflight_then_report(command: str, cwd: Path) -> None:
+    """Run the preflight off-thread and log what it left un-repaired before *command* runs."""
+    result = await asyncio.to_thread(preflight_rebase_recovery, cwd)
+    if result.verdict == VERDICT_BLOCKED:
+        logger.warning(
+            'Proceeding with %s in %s despite findings this run did not repair: %s',
+            command, cwd, '; '.join(result.unrepaired),
+        )
+
+
+async def guarded_rebase(
+    run: AbortRunner, worktree: Path, *args: str,
+) -> tuple[int, str, str]:
+    """Run ``git rebase *args`` in *worktree* behind the same guard as an abort.
+
+    The preflight runs first, so an abandoned ``index.lock`` cannot turn a
+    clean rebase into a spurious failure (measured on git 2.43: rc 1 before
+    any rebase state exists).  The rebase carries :data:`RECOVERY_GIT`, so a
+    stale ``MERGE_RR.lock`` cannot kill it before it writes its stop state,
+    and ``rerere.autoupdate`` cannot silently stage a stale recorded
+    resolution.  Returns *run*'s ``(rc, stdout, stderr)``.
+    """
+    await _preflight_then_report('git rebase', worktree)
+    return await run([*RECOVERY_GIT, 'rebase', *args], cwd=worktree)
+
+
 async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
     """Run ``git <verb> --abort`` in *cwd* behind the recovery guard.
 
@@ -1081,13 +1110,7 @@ async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
     starting one.  :func:`operation_still_in_progress` separates the two, and
     it runs only on the failure path.
     """
-    result = await asyncio.to_thread(preflight_rebase_recovery, cwd)
-    if result.verdict == VERDICT_BLOCKED:
-        logger.warning(
-            'Proceeding with git %s --abort in %s despite findings this run '
-            'did not repair: %s',
-            verb, cwd, '; '.join(result.unrepaired),
-        )
+    await _preflight_then_report(f'git {verb} --abort', cwd)
     rc, out, err = await run([*RECOVERY_GIT, verb, '--abort'], cwd=cwd)
     wedged = rc != 0 and await asyncio.to_thread(operation_still_in_progress, cwd)
     if wedged:

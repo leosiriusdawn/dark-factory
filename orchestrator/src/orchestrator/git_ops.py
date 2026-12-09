@@ -11884,9 +11884,8 @@ class GitOps:
             return None
 
         # Rebase the temporary branch's commits (predecessor_ref..HEAD) onto main.
-        rc, _, err = await _run(
-            ['git', 'rebase', '--onto', self.config.main_branch, predecessor_ref],
-            cwd=solo_wt,
+        rc, _, err = await rebase_recovery.guarded_rebase(
+            _run, solo_wt, '--onto', self.config.main_branch, predecessor_ref,
         )
         if rc != 0:
             await rebase_recovery.guarded_abort('rebase', solo_wt, _run)
@@ -15890,9 +15889,8 @@ class GitOps:
             )
 
             # Try rebasing the merge commit onto current main
-            rebase_rc, _, rebase_err = await _run(
-                ['git', 'rebase', self.config.main_branch],
-                cwd=merge_worktree,
+            rebase_rc, _, rebase_err = await rebase_recovery.guarded_rebase(
+                _run, merge_worktree, self.config.main_branch,
             )
             if rebase_rc == 0:
                 _, new_sha, _ = await _run(

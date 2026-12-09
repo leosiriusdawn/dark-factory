@@ -32,6 +32,7 @@ from orchestrator.branch_stack import (
 )
 from orchestrator.rebase_drops import run_rebase_reporting_drops
 from orchestrator.rebase_recovery import (
+    RECOVERY_GIT,
     abort_recovery_hint,
     guarded_abort,
     operation_still_in_progress,
@@ -157,7 +158,7 @@ async def _range_to_replay(
 
 #: GIT_EDITOR outranks ``core.editor``, so only the environment keeps an
 #: editor the orchestrator inherited from opening on the replayed message.
-_CONTINUE_KEEPING_THE_MESSAGE = ('env', 'GIT_EDITOR=true', 'git', 'rebase', '--continue')
+_CONTINUE_KEEPING_THE_MESSAGE = ('env', 'GIT_EDITOR=true', *RECOVERY_GIT, 'rebase', '--continue')
 
 
 async def continue_own_work_replay(
