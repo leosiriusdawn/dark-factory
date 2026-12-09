@@ -80,12 +80,12 @@ class TestRowKey:
     ) -> None:
         (tmp_path / 'review').mkdir()
         (tmp_path / 'review' / 'briefing.yaml').write_text('subprojects:\n  orchestrator: {}\n  shared: {}\n')
-        area_map = load_area_map(tmp_path)
-
-        FilingRun(
-            project_root=tmp_path, instrument=Instrument.REPORT, run_id='run-1', at=T0, area_rule=area_map,
+        run = FilingRun(
+            project_root=tmp_path, instrument=Instrument.REPORT, run_id='run-1', at=T0,
+            area_rule=load_area_map(tmp_path),
         )
-        assert row_key(_row(CodeSite('orchestrator/tests/test_x.py::test_y')), area_map) == finding_key(
+
+        assert row_key(_row(CodeSite('orchestrator/tests/test_x.py::test_y')), run.area_rule) == finding_key(
             'orchestrator',
             'orchestrator/tests/test_x.py::test_y',
             'kind:depends-on-what-it-should-not',
