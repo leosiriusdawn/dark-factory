@@ -25,6 +25,7 @@ from orchestrator.evals import runner
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.metrics import EndpointKind
+from orchestrator.evals.outcome import EvalOutcome
 from orchestrator.evals.results import ResultStore
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import TerminalReport, WorkflowState
@@ -144,7 +145,7 @@ async def test_spent_cap_patience_is_its_own_outcome(cell: _Cell) -> None:
 
     outcome = await cell.run(_NATIVE)
 
-    assert outcome == runner.CAP_PATIENCE_SPENT_OUTCOME
+    assert outcome is EvalOutcome.CAP_PATIENCE_SPENT
     assert cell.report.cap_patience_spent is True
 
 
@@ -159,7 +160,7 @@ async def test_an_endpoint_refusing_on_its_limit_is_a_provider_limit(
 
     outcome = await cell.run(_ENDPOINT)
 
-    assert outcome == runner.PROVIDER_LIMIT_OUTCOME
+    assert outcome is EvalOutcome.PROVIDER_LIMIT
     assert cell.report.cap_patience_spent is False
 
 
@@ -175,7 +176,7 @@ async def test_a_429_superseded_by_a_retry_aborted_iteration_is_not_a_provider_l
 
     outcome = await cell.run(_ENDPOINT)
 
-    assert outcome == 'blocked'
+    assert outcome is EvalOutcome.BLOCKED
     assert cell.report.blocked_from_phase is WorkflowState.EXECUTE
     assert cell.report.api_error_status is None
 
@@ -186,7 +187,7 @@ async def test_a_plain_implementer_failure_stays_blocked(cell: _Cell) -> None:
 
     outcome = await cell.run(_NATIVE)
 
-    assert outcome == 'blocked'
+    assert outcome is EvalOutcome.BLOCKED
     assert cell.report.cap_patience_spent is False
 
 
@@ -196,7 +197,7 @@ async def test_a_clean_run_is_done(cell: _Cell) -> None:
 
     outcome = await cell.run(_NATIVE)
 
-    assert outcome == 'done'
+    assert outcome is EvalOutcome.DONE
     assert cell.report.cap_patience_spent is False
 
 
@@ -207,5 +208,5 @@ async def test_a_fired_ceiling_is_a_timeout(cell: _Cell) -> None:
 
     outcome = await cell.run(_NATIVE)
 
-    assert outcome == 'timeout'
+    assert outcome is EvalOutcome.TIMEOUT
     assert all(report.cap_patience_spent is False for report in cell.reports)

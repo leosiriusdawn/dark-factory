@@ -31,6 +31,7 @@ from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.evals import runner
 from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.outcome import EXCLUDED_OUTCOMES, EvalOutcome
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.shadow_runner import (
     ImplementerShadowRunner,
@@ -361,11 +362,12 @@ async def test_run_forwards_the_borrowed_gate_and_the_cap_wait_ceiling(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('outcome', 'end'), [
-    (runner.CAP_PATIENCE_SPENT_OUTCOME, RunEnd.USAGE_CAP),
-    (runner.PROVIDER_LIMIT_OUTCOME, RunEnd.PROVIDER_LIMIT),
-    ('done', RunEnd.COMPLETED),
-    ('blocked', RunEnd.COMPLETED),
-    ('timeout', RunEnd.COMPLETED),
+    (EvalOutcome.CAP_PATIENCE_SPENT, RunEnd.USAGE_CAP),
+    (EvalOutcome.PROVIDER_LIMIT, RunEnd.PROVIDER_LIMIT),
+    (EvalOutcome.DONE, RunEnd.COMPLETED),
+    (EvalOutcome.BLOCKED, RunEnd.COMPLETED),
+    (EvalOutcome.TIMEOUT, RunEnd.COMPLETED),
+    ('provider_limit', RunEnd.PROVIDER_LIMIT),
 ])
 async def test_the_eval_outcome_maps_to_the_run_end(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch, outcome: str, end: RunEnd,
@@ -395,6 +397,18 @@ async def test_the_eval_outcome_maps_to_the_run_end(
     assert run.result_path.parent == rig.results.directory
     assert run.cost_usd == 1.25
     assert run.served_model == 'claude-sonnet-served'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', sorted(EXCLUDED_OUTCOMES))
+async def test_no_excluded_outcome_ends_as_a_completed_run(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, outcome: EvalOutcome,
+) -> None:
+    monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval(outcome))
+
+    run = await _run(rig.runner(), rig.request())
+
+    assert run.end is not RunEnd.COMPLETED
 
 
 @pytest.mark.asyncio
@@ -531,17 +545,17 @@ _ABSENT = object()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('candidate', 'cost_basis', 'outcome', 'refusals', 'end'), [
-    (_MIMO, CostBasis.SUBSCRIPTION, 'blocked', [_refusal(403)], RunEnd.CREDITS_EXHAUSTED),
-    (_MIMO, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429)], RunEnd.CREDITS_EXHAUSTED),
-    (_MIMO, CostBasis.SUBSCRIPTION, 'timeout', [_refusal(503)], RunEnd.CREDITS_EXHAUSTED),
-    (_MIMO, CostBasis.SUBSCRIPTION, 'done', [_refusal(429)], RunEnd.COMPLETED),
-    (_MIMO, CostBasis.SUBSCRIPTION, runner.CAP_PATIENCE_SPENT_OUTCOME, [_refusal(429)], RunEnd.USAGE_CAP),
-    (_MIMO, CostBasis.SUBSCRIPTION, 'blocked', [], RunEnd.COMPLETED),
-    (_MIMO, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, _ABSENT, RunEnd.PROVIDER_LIMIT),
-    (_MIMO, CostBasis.SUBSCRIPTION, 'blocked', [_refusal(503, later=2)], RunEnd.COMPLETED),
-    (_MIMO, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429, later=1)], RunEnd.PROVIDER_LIMIT),
-    (_GLM, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
-    (_CANDIDATE, CostBasis.METERED, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.BLOCKED, [_refusal(403)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.PROVIDER_LIMIT, [_refusal(429)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.TIMEOUT, [_refusal(503)], RunEnd.CREDITS_EXHAUSTED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.DONE, [_refusal(429)], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.CAP_PATIENCE_SPENT, [_refusal(429)], RunEnd.USAGE_CAP),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.BLOCKED, [], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.PROVIDER_LIMIT, _ABSENT, RunEnd.PROVIDER_LIMIT),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.BLOCKED, [_refusal(503, later=2)], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, EvalOutcome.PROVIDER_LIMIT, [_refusal(429, later=1)], RunEnd.PROVIDER_LIMIT),
+    (_GLM, CostBasis.SUBSCRIPTION, EvalOutcome.PROVIDER_LIMIT, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
+    (_CANDIDATE, CostBasis.METERED, EvalOutcome.PROVIDER_LIMIT, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
 ])
 async def test_a_refused_subscription_run_ends_by_its_plans_classifier(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch,
