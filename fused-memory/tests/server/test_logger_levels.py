@@ -1,8 +1,11 @@
 """apply_logger_levels: the operator's server.log_levels overrides, applied to real stdlib loggers."""
 
+import ast
 import logging
 
 import pytest
+from _ast_guard import calls_named
+from _run_server_ast import run_server_ast
 
 from fused_memory.server.logger_levels import apply_logger_levels
 
@@ -70,3 +73,33 @@ def test_empty_mapping_changes_nothing_and_logs_nothing(restore_levels, caplog):
 
     assert untouched.level == before
     assert _records_from(caplog, _MODULE_LOGGER) == []
+
+
+def test_run_server_applies_the_configured_levels_before_any_collaborator_starts():
+    run_server = run_server_ast()
+
+    calls = calls_named(run_server, 'apply_logger_levels')
+    assert len(calls) == 1, 'run_server must call apply_logger_levels exactly once'
+    (call,) = calls
+
+    assert not call.keywords and len(call.args) == 1, (
+        'run_server must pass apply_logger_levels one positional argument, config.server.log_levels'
+    )
+    arg = call.args[0]
+    assert (
+        isinstance(arg, ast.Attribute) and arg.attr == 'log_levels'
+        and isinstance(arg.value, ast.Attribute) and arg.value.attr == 'server'
+        and isinstance(arg.value.value, ast.Name) and arg.value.value.id == 'config'
+    ), 'run_server must pass config.server.log_levels to apply_logger_levels'
+
+    config_builds = calls_named(run_server, 'FusedMemoryConfig')
+    assert config_builds, 'run_server is expected to build FusedMemoryConfig()'
+    assert call.lineno > config_builds[0].lineno, (
+        'run_server must apply the log levels after it builds FusedMemoryConfig()'
+    )
+
+    first_await = min(node.lineno for node in ast.walk(run_server) if isinstance(node, ast.Await))
+    assert call.lineno < first_await, (
+        'run_server must apply the log levels before its first await, '
+        'so the overrides are in force before any collaborator opens'
+    )
