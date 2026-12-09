@@ -17,6 +17,7 @@ import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 import yaml
@@ -390,6 +391,24 @@ _SUMMARY_SECONDS_RE = re.compile(r' in \d+\.\ds ==$', re.MULTILINE)
 def _placeheld(text: str, run_dir: Path) -> str:
     """*text* with *run_dir* and the summary's seconds replaced, so two runs' reports compare equal."""
     return _SUMMARY_SECONDS_RE.sub(' in <s>s ==', text.replace(str(run_dir), '<run>'))
+
+
+class _Outcome(NamedTuple):
+    """One run_audit's exit status, stdout and stderr, its run directory placeheld so two runs compare equal."""
+
+    rc: int
+    out: str
+    err: str
+
+
+async def _audited(
+    lane_tree: _LaneTree, store: ObservationStore, capsys: pytest.CaptureFixture[str],
+) -> tuple[_Outcome, Path]:
+    """One run_audit of *lane_tree* into *store*: its outcome, and the run directory its report names."""
+    rc = await audit_run.run_audit(lane_tree.root, lane_tree.config(), store)
+    captured = capsys.readouterr()
+    run_dir = _logged(captured.out, 'alpha').parent
+    return _Outcome(rc, _placeheld(captured.out, run_dir), _placeheld(captured.err, run_dir)), run_dir
 
 
 @pytest.mark.asyncio
@@ -925,6 +944,14 @@ class TestPassRecord:
         assert not old.exists()
         assert young.is_dir()
 
+    async def test_a_detect_whose_provision_fails_records_nothing(self, lane_tree, capsys):
+        store = lane_tree.store()
+
+        rc = await audit_run.run_audit(lane_tree.root, lane_tree.provisioning_config(1), store)
+
+        assert rc == 1, capsys.readouterr().out
+        assert store.records() == ()
+
     async def test_an_unwritable_store_leaves_the_exit_status_and_the_report_alone(
         self, lane_tree, capsys, tmp_path, monkeypatch,
     ):
@@ -936,19 +963,29 @@ class TestPassRecord:
         blocked = tmp_path / 'blocked'
         blocked.write_text('a file where the store root should be\n')
 
-        working_rc = await audit_run.run_audit(lane_tree.root, lane_tree.config(), working)
-        working_out = capsys.readouterr()
-        blocked_rc = await audit_run.run_audit(lane_tree.root, lane_tree.config(), ObservationStore(blocked))
-        blocked_out = capsys.readouterr()
+        recorded, _ = await _audited(lane_tree, working, capsys)
+        fallen_back, fallback_dir = await _audited(lane_tree, ObservationStore(blocked), capsys)
 
-        assert working_rc == blocked_rc
-        working_dir, fallback_dir = _logged(working_out.out, 'alpha').parent, _logged(blocked_out.out, 'alpha').parent
-        assert _placeheld(working_out.out, working_dir) == _placeheld(blocked_out.out, fallback_dir)
-        assert _placeheld(working_out.err, working_dir) == _placeheld(blocked_out.err, fallback_dir)
+        assert recorded == fallen_back
         assert fallback_dir.parent == system_temp
         assert str(blocked) in (fallback_dir / 'store.log').read_text()
         assert len(working.records()) == 1
         assert list(fallback_dir.glob('*.json')) == []
+
+    async def test_a_record_that_cannot_be_written_leaves_the_exit_status_and_the_report_alone(
+        self, lane_tree, capsys,
+    ):
+        lane_tree.module('alpha', output=_ALPHA_RED, rc=1)
+        store = lane_tree.store()
+
+        recorded, _ = await _audited(lane_tree, store, capsys)
+        (lane_tree.root / '.git').write_text('not a pointer\n')
+        unrecorded, unrecorded_dir = await _audited(lane_tree, store, capsys)
+
+        assert recorded == unrecorded
+        assert unrecorded_dir.parent == store.root
+        assert 'no pass record written' in (unrecorded_dir / 'store.log').read_text()
+        assert len(store.records()) == 1
 
 
 class TestQualifiedTestId:
