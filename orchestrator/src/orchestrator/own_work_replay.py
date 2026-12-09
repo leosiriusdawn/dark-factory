@@ -28,11 +28,14 @@ from orchestrator.branch_stack import (
     StackBaseLedger,
     StackBaseRead,
     StackRecordState,
-    abort_recovery_hint,
     conflicted_paths,
 )
 from orchestrator.rebase_drops import run_rebase_reporting_drops
-from orchestrator.rebase_recovery import guarded_abort, operation_still_in_progress
+from orchestrator.rebase_recovery import (
+    abort_recovery_hint,
+    guarded_abort,
+    operation_still_in_progress,
+)
 from orchestrator.ref_ledger import GitReadError, GitRunner, git_out
 
 
@@ -173,14 +176,15 @@ async def abort_own_work_replay(run: GitRunner, paused: OwnWorkReplay) -> OwnWor
     """Abort a PAUSED replay.  The record is written only at completion, so it
     is left as it was; ABORTED means the branch is back on its old tip."""
     replay = _paused_range(paused, 'abort')
-    rc, _, err = await guarded_abort('rebase', replay.worktree, run)
+    aborted = await guarded_abort('rebase', replay.worktree, run)
     problem = await _left_after_abort(run, replay)
     if problem is None:
         return replay.result(ReplayOutcome.ABORTED)
     return replay.result(
         ReplayOutcome.ABORT_FAILED,
         detail=(
-            f'{problem} (git rebase --abort exited {rc}: {err.strip() or "no output"}). '
+            f'{problem} (git rebase --abort exited {aborted.rc}: '
+            f'{aborted.stderr.strip() or "no output"}). '
             f'{abort_recovery_hint(replay.worktree)}'
         ),
     )

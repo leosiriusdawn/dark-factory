@@ -981,9 +981,56 @@ def preflight_rebase_recovery(
 AbortRunner = Callable[..., Awaitable[tuple[int, str, str]]]
 
 
-async def guarded_abort(
-    verb: str, cwd: Path, run: AbortRunner,
-) -> tuple[int, str, str]:
+@dataclass(frozen=True)
+class AbortOutcome:
+    """What one guarded ``git <verb> --abort`` in *worktree* left behind.
+
+    ``wedged`` means the abort failed AND the interrupted operation is still
+    on disk, so the worktree is half-applied rather than clean.
+    """
+
+    verb: str
+    worktree: Path
+    rc: int
+    stdout: str
+    stderr: str
+    wedged: bool
+
+    def __post_init__(self) -> None:
+        if self.wedged and self.rc == 0:
+            raise ValueError(
+                f'an abort that exited rc 0 in {self.worktree} cannot leave it wedged',
+            )
+
+
+def abort_recovery_hint(worktree: Path, verb: str = 'rebase') -> str:
+    """How an operator recovers *worktree* when a guarded abort left it mid-operation."""
+    return (
+        'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
+        f'{worktree}, then git -C {worktree} {" ".join(RECOVERY_GIT[1:])} '
+        f'{verb} --abort'
+    )
+
+
+class WedgedWorktreeError(RuntimeError):
+    """A guarded abort failed and left its interrupted operation in progress."""
+
+    def __init__(self, outcome: AbortOutcome) -> None:
+        if not outcome.wedged:
+            raise ValueError(
+                f'the git {outcome.verb} --abort in {outcome.worktree} did not wedge it',
+            )
+        failure = (outcome.stderr or outcome.stdout).strip() or 'no output'
+        super().__init__(
+            f'The abort of git {outcome.verb} failed in {outcome.worktree} '
+            f'(rc {outcome.rc}: {failure}); the interrupted {outcome.verb} is '
+            'still in progress and the worktree is not clean. '
+            f'{abort_recovery_hint(outcome.worktree, outcome.verb)}',
+        )
+        self.outcome = outcome
+
+
+async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
     """Run ``git <verb> --abort`` in *cwd* behind the recovery guard.
 
     THE single abort path for the orchestrator.  Every ``rebase --abort`` and
@@ -1018,8 +1065,9 @@ async def guarded_abort(
     process seems to be running", whose remedy is exactly the holder pid this
     line carries.
 
-    Returns *run*'s ``(rc, stdout, stderr)`` unchanged, so no call site's
-    control flow or return value has to change.  A FAILED abort is logged
+    Returns an :class:`AbortOutcome` carrying *run*'s rc and output, plus
+    ``wedged``, the one computation of "the abort failed and the operation is
+    still there", so no caller re-derives it.  A FAILED abort is logged
     here, at the one point that sees every abort's exit code, rather than at
     each of the four call sites: a caller that discards the rc would otherwise
     report "aborted" for an abort that did not happen, and the worktree it
@@ -1041,14 +1089,17 @@ async def guarded_abort(
             verb, cwd, '; '.join(result.unrepaired),
         )
     rc, out, err = await run([*RECOVERY_GIT, verb, '--abort'], cwd=cwd)
-    if rc != 0 and await asyncio.to_thread(operation_still_in_progress, cwd):
+    wedged = rc != 0 and await asyncio.to_thread(operation_still_in_progress, cwd)
+    if wedged:
         logger.warning(
             'git %s --abort FAILED in %s (rc %d) and the interrupted operation '
             'is STILL THERE: %s. The worktree is not clean, so any step that '
             'runs next sees a half-applied tree.',
             verb, cwd, rc, (err or out or '').strip() or '(no output)',
         )
-    return rc, out, err
+    return AbortOutcome(
+        verb=verb, worktree=Path(cwd), rc=rc, stdout=out, stderr=err, wedged=wedged,
+    )
 
 
 # ---------------------------------------------------------------------------
