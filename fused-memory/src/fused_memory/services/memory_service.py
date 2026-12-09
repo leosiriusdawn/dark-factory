@@ -633,6 +633,9 @@ class MemoryService:
         self.planned_episode_registry = planned_registry
         # Public: recon's O4 handoff reads flags through it (task 6137).
         self.overreach_shadow: OverreachShadow | None = None
+        # Constructor-only for merge invalidation: GraphMutations takes this
+        # same ledger below, so reassigning it later never reaches
+        # merge_entities' standing-decision expiry.
         self.recon_ledger = recon_ledger
         # Read-only runs-table source for get_cycle_summary_presence; the
         # harness owns every journal write.
