@@ -104,7 +104,7 @@ def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bo
     )
 
 
-@dataclass(frozen=True)
+@dataclass
 class _UnleasedSlot:
     """The slot an invocation that spends no pool account runs in.
 
@@ -113,13 +113,16 @@ class _UnleasedSlot:
     account's cap. Its account name is empty, as on the ungated path: no pool
     account was spent, and the invocation's backend says whose credential was.
     Its spend is still the run's, so entering checks the gate's session budget
-    and ``confirm`` adds its cost to the gate's tally.
+    and ``confirm`` adds its cost to the gate's tally. Like ``InvokeSlot`` it
+    carries one verdict: once ``confirm`` or ``report`` has run, a later
+    ``confirm`` adds nothing, so a completion arm may confirm unconditionally.
     """
 
     gate: UsageGate = field(repr=False)
     account_name: str = ''
     token: None = None
     lease: None = None
+    _settled: bool = field(default=False, init=False, repr=False)
 
     @classmethod
     def within_session_budget(cls, gate: UsageGate) -> contextlib.nullcontext[_UnleasedSlot]:
@@ -127,10 +130,13 @@ class _UnleasedSlot:
         return contextlib.nullcontext(cls(gate))
 
     def confirm(self, cost_usd: float = 0.0) -> None:
+        if self._settled:
+            return
+        self._settled = True
         self.gate.on_agent_complete(cost_usd)
 
     def report(self, outcome: InvocationOutcome) -> None:
-        pass
+        self._settled = True
 
     def detect_cap_hit(self, stderr: str, output: str, backend: str = 'claude') -> bool:
         return False

@@ -32,6 +32,7 @@ from shared.cli_invoke import (
     PROGRESS_TIMEOUT_RESUME_PROMPT,
     AgentResult,
     AllAccountsCappedException,
+    _UnleasedSlot,
     invoke_with_cap_retry,
 )
 from shared.config_dir import TaskConfigDir
@@ -3511,6 +3512,7 @@ class TestNonPoolSpendCountsTowardTheSessionBudget:
         )
         with (
             patch(_SLEEP_PATCH, new_callable=AsyncMock),
+            _lease_tripwire(gate) as lease,
             pytest.raises(SessionBudgetExhausted),
         ):
             await invoke_with_cap_retry(
@@ -3518,6 +3520,23 @@ class TestNonPoolSpendCountsTowardTheSessionBudget:
             )
 
         assert len(cli.calls) == 1
+        lease.assert_not_called()
+
+    async def test_a_second_confirm_adds_no_cost(self):
+        gate = make_gate(['a'], session_budget_usd=10.0, wait_for_reset=False)
+        with _UnleasedSlot.within_session_budget(gate) as slot:
+            slot.confirm(0.5)
+            slot.confirm(0.5)
+
+        assert gate.cumulative_cost == pytest.approx(0.5)
+
+    async def test_a_confirm_after_report_adds_no_cost(self):
+        gate = make_gate(['a'], session_budget_usd=10.0, wait_for_reset=False)
+        with _UnleasedSlot.within_session_budget(gate) as slot:
+            slot.report(MagicMock())
+            slot.confirm(0.5)
+
+        assert gate.cumulative_cost == pytest.approx(0.0)
 
 
 # ===================================================================
