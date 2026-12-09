@@ -16,6 +16,7 @@ from shared.cli_invoke import AgentResult
 from shared.config_models import UsageCapConfig
 
 from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.config import SandboxConfig
 from orchestrator.evals import eval_gate, runner
 from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.judge import PlanQualityVerdict
@@ -259,10 +260,13 @@ async def run_architect_eval_hermetic(
     # NOT named *_config/*_cfg on purpose: this is the anonymous stand-in for
     # build_eval_orch_config's RETURN value, and a bare MagicMock() bound to a
     # config-named local is rejected by check_bare_magicmock_config.py. Only
-    # ``.usage_cap`` is pinned to a real model — every other attribute stays a
-    # permissive Mock, exactly as before.
+    # ``.usage_cap`` and ``.sandbox`` are pinned to real models — every other
+    # attribute stays a permissive Mock, exactly as before. The sandbox is off
+    # because the worktree is the fake ``/fake/wt``, which compute_write_set
+    # cannot parse; these cells are not about the sandbox.
     orch_stub = MagicMock()
     orch_stub.usage_cap = UsageCapConfig(enabled=False)
+    orch_stub.sandbox = SandboxConfig(enabled=False)
     orch_stub.prices = orch_prices if orch_prices is not None else {}
 
     # Bound to a local (rather than inlined into the patch below) so a test can

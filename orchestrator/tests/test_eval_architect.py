@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import logging
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from _architect_eval_harness import (
@@ -26,8 +27,26 @@ from _architect_eval_harness import (
 )
 from _architect_plan_shapes import create_plan_stub, stub_with_steps, well_formed_plan
 from _eval_refusal import REFUSAL_TEXT, refused_agent_result
-from shared.cli_invoke import AllAccountsCappedException
+from _git_checkouts import main_checkout_with_lane
+from _markup_helpers import closer
+from _markup_records import residue_record
+from _markup_sink_rig import LossRecorder
+from escalation.queue import EscalationQueue
+from shared.cli_invoke import AgentResult, AllAccountsCappedException
+from shared.project_layout import escalation_queue_dir
 
+from orchestrator.agents.write_set import compute_write_set, sandbox_tool_env
+from orchestrator.artifacts import MARKUP_OUTBOX
+from orchestrator.config import OrchestratorConfig, SandboxConfig
+from orchestrator.evals.architect_eval import (
+    ArchitectAttempt,
+    ArchitectEvalDeps,
+    architect_invocation,
+    invoke_architect,
+    open_eval_artifacts,
+)
+from orchestrator.evals.configs import EvalConfig
+from orchestrator.evals.eval_gate import GATE_UNSET
 from orchestrator.evals.judge import PlanQualityVerdict
 from orchestrator.evals.measurement import (
     MeasurementStage,
@@ -37,6 +56,8 @@ from orchestrator.evals.measurement import (
 )
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.evals.results import ResultStore
+from orchestrator.mcp import markup_outbox, plan_tools
+from orchestrator.workflow import _meta_root_for_worktree
 
 # ---------------------------------------------------------------------------
 # EvalMetrics.plan_quality / role_under_test fields (step-1/2)
@@ -1450,3 +1471,157 @@ class TestPersistedScoringFieldsAreStable:
             field: cell.metrics[field] for field in _SCORING_FIELDS
         }
         assert observed == pytest.approx(expected)
+
+
+# ---------------------------------------------------------------------------
+# The eval architect runs under the cell's sandbox (task 3262)
+#
+# ARCHITECT is a sandboxed role, so an eval architect dispatched unconfined is
+# what the shadow isolation probe refuses as SANDBOX_OFF. architect_invocation
+# derives the cell's sandbox exactly as TaskWorkflow._invoke does for a
+# workflow cell: invocation_scope's gate, compute_write_set's full contract
+# set, the sandbox_tool_env redirect under the candidate's env, and plan-tools
+# launched with its markup outbox.
+# ---------------------------------------------------------------------------
+
+
+def _sandboxed_orch(project_root: Path, *, backend: str = 'landlock') -> OrchestratorConfig:
+    return OrchestratorConfig(
+        project_root=project_root, sandbox=SandboxConfig(enabled=True, backend=backend),
+    )
+
+
+def _unsandboxed_orch(project_root: Path) -> OrchestratorConfig:
+    return OrchestratorConfig(project_root=project_root, sandbox=SandboxConfig(enabled=False))
+
+
+def _sandbox_task(project_root: Path) -> dict:
+    return {
+        'id': 'df_task_3262',
+        'project_root': str(project_root),
+        'pre_task_commit': 'HEAD',
+        'task_definition': {'title': 'Widget', 'description': 'implement the widget'},
+    }
+
+
+def _plan_tools_args(kwargs: dict) -> list[str]:
+    return kwargs['mcp_config']['mcpServers']['plan-tools']['args']
+
+
+class TestArchitectInvocationSandbox:
+    def test_a_sandboxed_cell_carries_the_full_contract_write_set(self, tmp_path: Path):
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        task = _sandbox_task(checkout)
+        candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
+
+        kwargs = architect_invocation(
+            task, candidate, 'P', worktree, _sandboxed_orch(checkout),
+        )
+
+        write_set = compute_write_set(
+            worktree, task_id=task['id'], task_root=_meta_root_for_worktree(worktree),
+        )
+        assert kwargs['sandbox_modules'] == []
+        assert kwargs['sandbox_extras'] == [str(p) for p in write_set.writable_paths()]
+        assert sandbox_tool_env(write_set).items() <= kwargs['env_overrides'].items()
+        assert _plan_tools_args(kwargs).count('--markup-outbox') == 1
+
+    def test_the_candidates_env_wins_over_the_tool_cache_redirect(self, tmp_path: Path):
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        candidate = EvalConfig(
+            'probe', 'claude', 'sonnet', 'high',
+            env_overrides={'npm_config_cache': '/candidate/npm', 'EXTRA': '1'},
+        )
+
+        kwargs = architect_invocation(
+            _sandbox_task(checkout), candidate, 'P', worktree, _sandboxed_orch(checkout),
+        )
+
+        assert kwargs['env_overrides']['npm_config_cache'] == '/candidate/npm'
+        assert kwargs['env_overrides']['EXTRA'] == '1'
+
+    def test_a_sandbox_disabled_cell_is_unconfined_and_files_directly(self, tmp_path: Path):
+        candidate = EvalConfig('probe', 'claude', 'sonnet', 'high')
+
+        kwargs = architect_invocation(
+            _sandbox_task(tmp_path), candidate, 'P', Path('/fake/wt'), _unsandboxed_orch(tmp_path),
+        )
+
+        assert kwargs.get('sandbox_modules') is None
+        assert kwargs.get('sandbox_extras') is None
+        assert kwargs['env_overrides'] is None
+        assert '--markup-outbox' not in _plan_tools_args(kwargs)
+
+
+def _sandbox_cell_deps(tmp_path: Path, worktree: Path, invoke: AsyncMock) -> ArchitectEvalDeps:
+    return ArchitectEvalDeps(
+        store=ResultStore(tmp_path / 'results'),
+        create_worktree=AsyncMock(return_value=(worktree, 'run-abc')),
+        cleanup_worktree=AsyncMock(),
+        build_prompt=AsyncMock(return_value='ARCH PROMPT'),
+        invoke=invoke,
+        gate_factory=AsyncMock(return_value=None),
+    )
+
+
+async def _run_sandbox_cell(
+    tmp_path: Path, task: dict, worktree: Path, orch: OrchestratorConfig, invoke: AsyncMock,
+) -> ArchitectAttempt:
+    return await invoke_architect(
+        task, EvalConfig('probe', 'claude', 'sonnet', 'high'),
+        _sandbox_cell_deps(tmp_path, worktree, invoke),
+        build_orch_config=lambda: orch,
+        usage_gate=GATE_UNSET,
+        timeout_minutes=60,
+    )
+
+
+@pytest.mark.asyncio
+class TestArchitectCellRunsUnderItsSandbox:
+    async def test_an_unavailable_backend_refuses_the_cell_before_any_invoke(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setattr('shared.sandbox.landlock.is_landlock_available', lambda: False)
+        invoke = AsyncMock(return_value=AgentResult(success=True, output=''))
+
+        attempt = await _run_sandbox_cell(
+            tmp_path, _sandbox_task(tmp_path), tmp_path / 'wt',
+            _sandboxed_orch(tmp_path, backend='landlock'), invoke,
+        )
+
+        invoke.assert_not_called()
+        assert attempt.outcome == 'blocked'
+        assert attempt.unmeasured is not None
+        assert attempt.unmeasured.stage is MeasurementStage.ARCHITECT
+        assert attempt.unmeasured.cause is UnmeasuredCause.HARNESS_ERROR
+        assert 'SandboxUnavailable' in attempt.unmeasured.reason
+
+    async def test_a_sandboxed_cell_delivers_the_plan_tools_outbox(
+        self, tmp_path: Path, monkeypatch,
+    ):
+        monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+        checkout, worktree = main_checkout_with_lane(tmp_path)
+        outbox = markup_outbox.MarkupOutbox(
+            open_eval_artifacts(worktree).artifact_path(MARKUP_OUTBOX),
+            plan_tools.MARKUP_SINK_SPEC,
+        )
+
+        async def spool_then_answer(**_kwargs) -> AgentResult:
+            sink = markup_outbox.outbox_escalation_sink(
+                outbox, worktree=worktree, subject_task_id=lambda: '3262',
+                loss_sink=LossRecorder(),
+            )
+            assert await sink(residue_record('leaked ' + closer('decision'))) is not None
+            return AgentResult(success=True, output='')
+
+        await _run_sandbox_cell(
+            tmp_path, _sandbox_task(checkout), worktree,
+            _sandboxed_orch(checkout, backend='none'), AsyncMock(side_effect=spool_then_answer),
+        )
+
+        queue = EscalationQueue(escalation_queue_dir(checkout.resolve()))
+        residue = queue.get_by_task(
+            plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id, status='pending',
+        )
+        assert len(residue) == 1
+        assert sorted(outbox.records_dir.glob('*.json')) == []

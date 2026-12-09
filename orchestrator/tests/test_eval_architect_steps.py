@@ -33,7 +33,7 @@ from shared.config_models import AccountConfig
 from shared.testing import make_gate_mock
 
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.evals import eval_gate, runner, snapshots
 from orchestrator.evals.architect_eval import (
     ArchitectAttempt,
@@ -580,9 +580,12 @@ class _Cell:
         return _arch_task(project_root=str(self.project_root))
 
     def orch_config(self) -> OrchestratorConfig:
-        return runner.build_eval_orch_config(
-            _CFG, self.task, eval_base_config(self.project_root),
+        # The worktree is a bare tmp dir, not a linked worktree, so the sandbox
+        # write set cannot be derived; these cells are not about the sandbox.
+        base = eval_base_config(self.project_root).model_copy(
+            update={'sandbox': SandboxConfig(enabled=False)},
         )
+        return runner.build_eval_orch_config(_CFG, self.task, base)
 
 
 def _cell(
