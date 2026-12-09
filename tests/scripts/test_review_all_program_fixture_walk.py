@@ -17,8 +17,9 @@ from pathlib import Path
 
 import pytest
 from review_all_program_fixture import PROGRAM_DIR, REPO_ROOT
+from shared.testing_own_time import ProcessTreeOwnTimeClock
 
-from df_pytest_isolation import run_in_new_session
+from df_pytest_isolation import run_in_new_session_while_progressing
 
 pytestmark = [
     pytest.mark.whole_tree_guard,
@@ -33,7 +34,7 @@ MIRRORED_PROGRAM_DIR = PROGRAM_DIR.relative_to(REPO_ROOT)
 IMPORT_ANCHOR = 'from __future__ import annotations\n'
 SCENARIO_LINE = re.compile(r'^(B\d+) (ok|FAIL) ')
 SUMMARY_PREFIX = 'fixture walk: '
-WALK_TIMEOUT_SECS = 240
+WALK_OWN_TIME_BUDGET_SECS = 240
 
 
 def _walk_cwd_env(tmp_path: Path, scratch: Path | None = None) -> tuple[Path, dict[str, str]]:
@@ -45,11 +46,30 @@ def _walk_cwd_env(tmp_path: Path, scratch: Path | None = None) -> tuple[Path, di
     return cwd, {'PATH': os.environ['PATH'], 'HOME': str(cwd), 'TMPDIR': str(scratch)}
 
 
-def _walk(walk: Path, tmp_path: Path, scratch: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _walk(
+    walk: Path, tmp_path: Path, scratch: Path | None = None, *,
+    own_time_budget: float = WALK_OWN_TIME_BUDGET_SECS,
+    stall_clock: Callable[[int], Callable[[], float]] = ProcessTreeOwnTimeClock,
+) -> subprocess.CompletedProcess[str]:
+    """Run *walk* in its own process group, stopped once the own time *stall_clock* reads for it
+    passes *own_time_budget* seconds; time its processes spend queued for a CPU is not counted."""
     cwd, env = _walk_cwd_env(tmp_path, scratch)
-    return run_in_new_session(
-        [sys.executable, '-I', '-S', str(walk)], env=env, cwd=cwd, timeout=WALK_TIMEOUT_SECS,
-    )
+    try:
+        return run_in_new_session_while_progressing(
+            [sys.executable, '-I', '-S', str(walk)], progress=lambda: None,
+            stall_timeout=own_time_budget, stall_clock=stall_clock, env=env, cwd=cwd,
+        )
+    except subprocess.TimeoutExpired as exc:
+        exc.add_note(f'the walk outlasted its own-time budget of {own_time_budget}s')
+        exc.add_note(f'stdout={_decode(exc.stdout)!r}')
+        exc.add_note(f'stderr={_decode(exc.stderr)!r}')
+        raise
+
+
+def _decode(output: str | bytes | None) -> str:
+    if isinstance(output, bytes):
+        return output.decode(errors='replace')
+    return output or ''
 
 
 def _verdicts(stdout: str) -> dict[str, list[str]]:
