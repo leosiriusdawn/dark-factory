@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+from _park_test_helpers import make_task
 from _task_store_session import AppliedWritesTaskStoreSession
 from shared.merge_rejoin_record import (
     MERGE_REJOIN_METADATA_KEY,
@@ -14,8 +15,11 @@ from shared.merge_rejoin_record import (
     RejoinStamp,
 )
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
+from orchestrator.event_store import EventStore
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
+from orchestrator.module_charter import derive_modules
+from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler, SetTaskStatusRejected
 
 _TID = '77'
@@ -192,3 +196,97 @@ class TestMarkDoneClearsTheRecord:
             MERGE_REJOIN_METADATA_KEY in rec.getMessage() and rec.levelname == 'WARNING'
             for rec in caplog.records
         )
+
+
+_REJOINER = '80'
+_PINNED = '81'
+_RESTORED_FILES = ['a.py']
+_TASK_FILES = ['a.py', 'b.py']
+
+
+def _dispatch_rig(
+    tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (),
+) -> tuple[Scheduler, AppliedWritesTaskStoreSession, EventStore]:
+    config = OrchestratorConfig(project_root=tmp_path, max_per_module=1, lock_depth=2)
+    config.psi_admission = PsiAdmissionConfig(enabled=False)
+    overrides = OverrideStore(tmp_path / 'overrides.db')
+    for tid in pinned:
+        overrides.set_override(str(config.project_root), tid, pinned=True)
+    session = AppliedWritesTaskStoreSession(rows)
+    store = EventStore(tmp_path / 'runs.db', 'run-rejoin')
+    scheduler = Scheduler(
+        config, event_store=store, override_store=overrides, mcp_session=session,
+    )
+    return scheduler, session, store
+
+
+def _restore(scheduler: Scheduler) -> frozenset[str]:
+    keys = derive_modules(_RESTORED_FILES, scheduler.config.lock_depth, task_id=_REJOINER)
+    acquisition = scheduler.restore_hold(_REJOINER, keys, reason='rejoin_stamp')
+    assert acquisition.contested == ()
+    return frozenset(acquisition.acquired)
+
+
+def _task_keys(scheduler: Scheduler) -> frozenset[str]:
+    return frozenset(derive_modules(_TASK_FILES, scheduler.config.lock_depth, task_id=_REJOINER))
+
+
+def _lock_events(store: EventStore, name: str, task_id: str) -> list[dict]:
+    return [event['data'] for event in store.fetch_events_by_type(name) if event['task_id'] == task_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_dispatch_row_refresh
+class TestADispatchOverARestoredHoldIsAUnion:
+    async def test_the_claim_adds_the_tasks_keys_and_releases_none(self, tmp_path: Path) -> None:
+        scheduler, _session, store = _dispatch_rig(
+            tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)],
+        )
+        restored = _restore(scheduler)
+        scheduler.finish_startup()
+
+        assignment = await scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == _REJOINER
+        assert scheduler.lock_table.held_modules(_REJOINER) == restored | _task_keys(scheduler)
+        assert _lock_events(store, 'lock_released', _REJOINER) == []
+        assert not scheduler.holds_restored(_REJOINER)
+
+    async def test_a_claim_refused_at_confirmation_leaves_the_restored_hold_as_it_was(
+        self, tmp_path: Path,
+    ) -> None:
+        scheduler, session, _store = _dispatch_rig(
+            tmp_path, [make_task(_REJOINER, 'medium', _TASK_FILES)],
+        )
+        restored = _restore(scheduler)
+        scheduler.finish_startup()
+        session.failing = {'get_task'}
+
+        assert await scheduler.acquire_next() is None
+
+        assert scheduler.lock_table.held_modules(_REJOINER) == restored
+        assert scheduler.holds_restored(_REJOINER)
+
+    async def test_a_pin_parked_behind_the_restored_hold_does_not_stop_the_rejoiner(
+        self, tmp_path: Path,
+    ) -> None:
+        scheduler, _session, _store = _dispatch_rig(
+            tmp_path,
+            [make_task(_REJOINER, 'medium', _TASK_FILES), make_task(_PINNED, 'high', ['a.py'])],
+            pinned=(_PINNED,),
+        )
+        restored = _restore(scheduler)
+        scheduler.finish_startup()
+        assert scheduler.lock_table.try_acquire(_PINNED, ['a.py']) is False
+
+        assignment = await scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == _REJOINER
+        assert scheduler.lock_table.held_modules(_REJOINER) >= restored
+        assert _PINNED in scheduler.get_state_snapshot().pin_reservations
+
+        scheduler.release(_REJOINER)
+        later = await scheduler.acquire_next()
+
+        assert later is not None and later.task_id == _PINNED
+        assert restored <= scheduler.lock_table.held_modules(_PINNED)
