@@ -222,6 +222,42 @@ async def test_scenario_26_a_first_clear_owes_debt_and_the_drain_files_its_owner
     assert lane.due() == []
 
 
+TIMED_OUT_A = Run(failed={A: 'Failed: Timeout (>10.0s) from pytest-timeout.'})
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+async def test_a_starved_harness_timeout_the_confirm_clears_is_recorded_and_owes_no_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, pressure=[57.1, 0.0])
+
+    cleared = await lane.advance(TIMED_OUT_A, GREEN_A)
+
+    assert cleared.detect is not None and cleared.detect.pressure is not None
+    assert cleared.detect.pressure.cpu_some_percent == 57.1
+    assert cleared.outcome == {
+        'arm': 'confirmed', 'mode': 'narrowed', 'reproduced': [], 'cleared': [A], 'inconclusive': [],
+    }
+    assert [(row.verdict, row.call_site) for row in lane.rows(A)] == [('passes_in_isolation', 'offline_lane')]
+    assert lane.due() == []
+    assert effect_of(cleared)['debts_starved'] == [A]
+    assert offered(cleared) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=1))
+async def test_an_unstarved_harness_timeout_the_confirm_clears_owes_cleared_debt(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, pressure=[12.0, 0.0])
+
+    cleared = await lane.advance(TIMED_OUT_A, GREEN_A)
+
+    assert cleared.detect is not None and cleared.detect.pressure is not None
+    assert cleared.detect.pressure.cpu_some_percent == 12.0
+    [item] = lane.due()
+    assert (item.test_id, trigger_of(item)) == (A, DebtTrigger.cleared)
+    assert effect_of(cleared)['debts_starved'] == []
+    assert offered(cleared) == [(A, 'cleared')]
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(lane_test_timeout(drives=1))
 async def test_scenario_29_nine_clears_in_one_pass_call_no_store_and_drain_to_nine_owners(tmp_path, monkeypatch):
