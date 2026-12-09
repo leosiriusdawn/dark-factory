@@ -92,11 +92,6 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
     sweep_stale_priority_override_edges,
 )
-from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
-    STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY,
-    STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
-    sweep_stale_status_snapshot_edges,
-)
 from fused_memory.reconciliation.standing_decision_constants import (
     SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
 )
@@ -161,17 +156,6 @@ _DEGENERATE_SWEEP_STATS: _StatMap = (
     ('degenerate_task_nodes_scanned', 'scanned'),
     ('degenerate_task_nodes_lock_busy_skipped', 'lock_busy_skipped'),
     ('degenerate_task_nodes_refused', 'refused'),
-)
-_STATUS_SNAPSHOT_SWEEP_STATS: _StatMap = (
-    ('stale_status_snapshot_edges_invalidated', 'invalidated'),
-    ('stale_status_snapshot_edges_scanned', 'scanned'),
-    ('stale_status_snapshot_edges_candidates', 'candidate_edges'),
-    ('stale_status_snapshot_edges_errors', 'errors'),
-    ('stale_blocked_edges_superseded', 'superseded'),
-    ('stale_blocked_edges_supersede_errors', 'supersede_errors'),
-    ('stale_blocked_edges_supersede_skipped', 'supersede_skipped'),
-    (STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY, 'enumeration_complete'),
-    (STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY, 'enumeration_incomplete_kind'),
 )
 _PRIORITY_OVERRIDE_SWEEP_STATS: _StatMap = (
     ('stale_priority_override_edges_invalidated', 'invalidated'),
@@ -797,7 +781,7 @@ class MemoryConsolidator(BaseStage):
         report.stats['stage1_gate_backlog_escalated'] = len(gate_escalated)
 
     async def _run_graph_sweeps(self, report: StageReport, run_id: str) -> None:
-        """Run the three Graphiti sweeps: degenerate task nodes, stale status snapshots, stale priority overrides.
+        """Run the two Graphiti sweeps: degenerate task nodes and stale priority overrides.
 
         Each is best-effort, and a sweep that raised publishes none of its
         stats. Absent is honest there, where a False ``enumeration_complete``
@@ -815,14 +799,6 @@ class MemoryConsolidator(BaseStage):
             _publish_sweep_stats(report, _DEGENERATE_SWEEP_STATS, degenerate)
             if degenerate is not None:
                 self._account_lock_busy_streak(degenerate['lock_busy_skipped'], run_id)
-        _publish_sweep_stats(report, _STATUS_SNAPSHOT_SWEEP_STATS, await _await_best_effort(
-            lambda: sweep_stale_status_snapshot_edges(
-                self.memory, self.taskmaster, self.project_id, self.project_root, run_id=run_id,
-            ),
-            event='reconciliation.stale_status_snapshot_edge_sweep_failed',
-            project_id=self.project_id,
-            run_id=run_id,
-        ))
         _publish_sweep_stats(report, _PRIORITY_OVERRIDE_SWEEP_STATS, await _await_best_effort(
             lambda: sweep_stale_priority_override_edges(
                 self.memory, self.project_id, self.project_root, run_id=run_id,
