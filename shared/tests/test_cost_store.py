@@ -1848,12 +1848,23 @@ class TestCostByTaskInWindow:
             await store.cost_by_task_in_window(BillingMode.API, _WINDOW_START, _WINDOW_END)
 
 
+async def _drain_worker_queue(store: CostStore) -> None:
+    """Return once aiosqlite's FIFO worker has run every call queued before this read, cancelled ones included."""
+    await store.account_events_in_window(
+        '2000-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00'
+    )
+
+
 @pytest.mark.asyncio
 class TestNoWriteTransactionOutlivesItsStatement:
     async def test_a_write_whose_coroutine_never_resumes_leaves_the_file_writable(
         self, tmp_path: Path
     ) -> None:
-        """Reproduces the runs.db 'database is locked' self-deadlock (esc-7976-3, the test_startup_crash_loop_breaker.py flake)."""
+        """Reproduces the runs.db 'database is locked' self-deadlock (esc-7976-3, the test_startup_crash_loop_breaker.py flake).
+
+        Cancelling after one loop step leaves the coroutine stuck past its INSERT,
+        as a loop blocked by a synchronous runs.db writer would.
+        """
         db = tmp_path / 'runs.db'
         async with CostStore(db) as store:
             write = asyncio.create_task(
@@ -1870,9 +1881,7 @@ class TestNoWriteTransactionOutlivesItsStatement:
             write.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await write
-            await store.account_events_in_window(
-                '2000-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00'
-            )
+            await _drain_worker_queue(store)
             with contextlib.closing(sqlite3.connect(db, timeout=0)) as other:
                 other.execute(
                     'INSERT INTO account_events (account_name, event_type, created_at) '
