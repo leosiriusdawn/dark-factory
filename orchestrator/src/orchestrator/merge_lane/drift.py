@@ -143,6 +143,27 @@ def _sample_for(
     )
 
 
+def _host_line(host: dict) -> str:
+    quarantined = ', quarantined' if host['quarantined'] else ''
+    return f"{host['name']} {host['slot_state']}{quarantined}"
+
+
+def _hosts_line(allocator: HostAllocator) -> str:
+    """Each host's slot state and quarantine, as one log fragment."""
+    return '; '.join(_host_line(host) for host in allocator.host_states())
+
+
+def _starved_waits_on(sample: DriftSample | None, allocator: HostAllocator) -> str:
+    """What a starved check waits on: a sample to settle it, or its pending legs' hosts."""
+    if sample is None:
+        return "it is unsampled: no landing has rested on a remote host's verdict on main since it fell owed"
+    legs = [str(leg) for leg in sample.pending_legs]
+    return (
+        f'commit {sample.merge_sha} still owes legs {legs}, its remote leg on {sample.first_host} '
+        f'(hosts: {_hosts_line(allocator)})'
+    )
+
+
 def _same_sample(left: DriftSample, right: DriftSample) -> bool:
     return (left.merge_sha, left.request_id) == (right.merge_sha, right.request_id)
 
@@ -285,6 +306,8 @@ class DriftCheck:
     ) -> DriftCheckState:
         ticked = state.after_land(config.verify_drift_check_every_n_lands)
         self._store.save(ticked)
+        if ticked.starved(config.verify_drift_check_every_n_lands):
+            self._report_starvation(config, ticked)
         if ticked.owed and not state.owed:
             self._emit(EventType.drift_check_owed, task_id, {
                 'merge_sha': None if verdict is None else verdict.merge_sha,
@@ -292,6 +315,14 @@ class DriftCheck:
             })
             self._probe_envs(config, task_id)
         return ticked
+
+    def _report_starvation(self, config: OrchestratorConfig, state: DriftCheckState) -> None:
+        logger.warning(
+            'Drift check starved: owed for %d counted landings past the one that owed it '
+            '(cadence %d); %s',
+            state.owed_landings, config.verify_drift_check_every_n_lands,
+            _starved_waits_on(state.sample, self._ports.allocator(config)),
+        )
 
     def _probe_envs(self, config: OrchestratorConfig, task_id: str) -> None:
         """Compare the hosts' environments in the background, leasing no slot."""
