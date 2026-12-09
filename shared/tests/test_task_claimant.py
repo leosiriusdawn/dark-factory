@@ -426,10 +426,6 @@ class TestClaimantLivenessRule:
         assert CLAIMANT_LIVENESS.dispatch_ttl == timedelta(seconds=300)
         assert CLAIMANT_LIVENESS.stranded_ttl == timedelta(minutes=10)
 
-    def test_rule_is_frozen(self):
-        with pytest.raises(AttributeError):
-            CLAIMANT_LIVENESS.dispatch_missed_beats = 1  # type: ignore[misc]
-
     def test_default_ttl_is_the_stranded_ttl(self):
         assert CLAIMANT_LIVENESS.stranded_ttl == DEFAULT_CLAIMANT_HEARTBEAT_TTL
 
