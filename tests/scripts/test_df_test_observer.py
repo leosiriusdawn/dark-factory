@@ -1,0 +1,150 @@
+"""The function tracer (``df_test_observer``): which first-party functions each test ran
+(plans/verify-result-cache-prd-a7-per-test.md, leaf O2).
+
+Every case drives an in-process inner pytest session (``pytester.runpytest_inprocess``),
+so the module stays on the gate. In-process, the observer is armed through its own public
+seam, ``df_test_observer.arm(config, repo_root)``, with the inner tree as the repository.
+"""
+from __future__ import annotations
+
+import sys
+from collections.abc import Collection
+from pathlib import Path
+from types import FrameType
+
+import pytest
+
+import df_pytest_interception as interception
+import df_test_observer
+from df_test_observer import FunctionId, FunctionTracer, ItemFunctions
+
+pytestmark = pytest.mark.medium
+
+_INI = '[pytest]\nasyncio_default_fixture_loop_scope = function\n'
+_GUARDED_KINDS = (interception.Read, interception.Probe, interception.Stat, interception.Listing, interception.Spawn)
+
+
+class _Collector:
+    """Arms the observer in the inner session, keeps what it delivered, and records every
+    file or process call a frame of the observer made after it was armed (I14)."""
+
+    def __init__(self, repo_root: Path) -> None:
+        self.repo_root = repo_root
+        self.started: FunctionTracer | df_test_observer.NotObserving | None = None
+        self.records: dict[str, ItemFunctions] = {}
+        self.observer_calls: list[interception.Call] = []
+
+    def pytest_configure(self, config: pytest.Config) -> None:
+        self.started = df_test_observer.arm(config, self.repo_root)
+        config.add_cleanup(interception.listen(_GUARDED_KINDS, self._on_call))
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        if isinstance(self.started, FunctionTracer):
+            self.records = {record.nodeid: record for record in self.started.take()}
+
+    def _on_call(self, call: interception.Call, frame: FrameType | None) -> None:
+        while frame is not None:
+            if frame.f_code.co_filename == df_test_observer.__file__:
+                self.observer_calls.append(call)
+                return
+            frame = frame.f_back
+
+
+def _names(functions: Collection[FunctionId]) -> set[tuple[str, str]]:
+    return {(function.path, function.qualname) for function in functions}
+
+
+def _tool_count(name: str) -> int:
+    return sum(sys.monitoring.get_tool(tool) == name for tool in range(6))
+
+
+@pytest.fixture
+def inner(pytester: pytest.Pytester) -> pytest.Pytester:
+    pytester.makeini(_INI)
+    pytester.syspathinsert()
+    pytester.mkpydir('pkg')
+    return pytester
+
+
+_HELPERS = '''\
+def only_first():
+    return 1
+
+
+def shared():
+    return 2
+
+
+def at_import():
+    return 3
+
+
+class Helper:
+    def method(self):
+        return 4
+'''
+
+_TESTS = '''\
+from pkg import helpers
+
+helpers.at_import()
+
+
+def test_one():
+    helpers.only_first()
+    helpers.shared()
+    helpers.Helper().method()
+
+
+def test_two():
+    helpers.shared()
+'''
+
+
+class TestEachTestsOwnFunctions:
+    @pytest.fixture
+    def run(self, inner: pytest.Pytester) -> tuple[_Collector, pytest.RunResult]:
+        inner.makepyfile(**{'pkg/helpers': _HELPERS, 'test_inner': _TESTS})
+        collector = _Collector(inner.path)
+        result = inner.runpytest_inprocess(plugins=[collector])
+        result.assert_outcomes(passed=2)
+        return collector, result
+
+    def test_a_test_holds_the_helpers_it_ran_and_each_test_is_rearmed(self, run: tuple[_Collector, pytest.RunResult]) -> None:
+        collector, _ = run
+        one = _names(collector.records['test_inner.py::test_one'].functions)
+        two = _names(collector.records['test_inner.py::test_two'].functions)
+        assert ('pkg/helpers.py', 'only_first') in one
+        assert ('pkg/helpers.py', 'only_first') not in two
+        assert ('pkg/helpers.py', 'shared') in one
+        assert ('pkg/helpers.py', 'shared') in two
+
+    def test_a_helper_run_only_at_collection_is_in_no_test(self, run: tuple[_Collector, pytest.RunResult]) -> None:
+        collector, _ = run
+        assert all(('pkg/helpers.py', 'at_import') not in _names(record.functions) for record in collector.records.values())
+
+    def test_a_method_is_named_by_its_repo_path_qualname_and_def_line(self, run: tuple[_Collector, pytest.RunResult]) -> None:
+        collector, _ = run
+        def_line = _HELPERS.splitlines().index('    def method(self):') + 1
+        method = FunctionId('pkg/helpers.py', 'Helper.method', def_line)
+        assert method in collector.records['test_inner.py::test_one'].functions
+
+    def test_nothing_outside_the_repository_is_recorded(self, run: tuple[_Collector, pytest.RunResult]) -> None:
+        collector, _ = run
+        recorded = [function for record in collector.records.values() for function in record.functions]
+        assert recorded
+        assert not [function for function in recorded if function.path.startswith(('/', '..'))]
+        assert not [function for function in recorded if function.path.endswith('df_test_observer.py')]
+
+    def test_the_observer_opens_nothing_once_armed(self, run: tuple[_Collector, pytest.RunResult]) -> None:
+        collector, _ = run
+        assert collector.observer_calls == []
+
+
+def test_the_tool_id_is_held_while_armed_and_released_at_cleanup(inner: pytest.Pytester) -> None:
+    inner.makepyfile(**{'pkg/helpers': _HELPERS, 'test_inner': _TESTS})
+    before = _tool_count(df_test_observer.TOOL_NAME)
+    collector = _Collector(inner.path)
+    inner.runpytest_inprocess(plugins=[collector]).assert_outcomes(passed=2)
+    assert isinstance(collector.started, FunctionTracer)
+    assert _tool_count(df_test_observer.TOOL_NAME) == before
