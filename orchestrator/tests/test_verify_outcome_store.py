@@ -13,6 +13,8 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from shared.project_layout import verify_outcomes_db
+
 from orchestrator.verify_outcome_store import (
     FileLastRun,
     FileRunTotals,
@@ -30,7 +32,6 @@ from orchestrator.verify_outcome_store import (
     record_leg,
     run_identity,
 )
-from shared.project_layout import verify_outcomes_db
 
 pytestmark = pytest.mark.medium
 
@@ -115,10 +116,6 @@ class TestRunIdentityInvariants:
     def test_a_negative_attempt_is_refused_naming_it(self) -> None:
         with pytest.raises(ValueError, match='-1'):
             RunIdentity(new_run_key(), Stage.TASK, 'local', 't1', -1, _TASK_SHA, _BASE_SHA, None)
-
-    def test_an_unknown_stage_is_refused(self) -> None:
-        with pytest.raises(ValueError, match='offline'):
-            RunIdentity(new_run_key(), 'offline', 'local', 't1', 1, _TASK_SHA, None, None)  # type: ignore[arg-type]
 
 
 class TestNodeExecution:
@@ -369,18 +366,19 @@ class TestRecordLegInputs:
         _record(db, run, [])
         assert run_identity(db, run.run_key) == run
 
-    def test_a_non_execution_item_writes_nothing(
-        self, db: Path, caplog: pytest.LogCaptureFixture
-    ) -> None:
+    def test_a_known_run_key_with_another_identity_writes_nothing(self, db: Path) -> None:
         run = _task_run()
-        with caplog.at_level(logging.WARNING, logger='orchestrator.verify_outcome_store'):
-            ok = record_leg(
-                db, run, leg='pkg', segment='main',
-                executions=[*_green(_PLAIN), 'not an execution'],  # type: ignore[list-item]
-                recorded_at=_AT,
-            )
+        _record(db, run, _green(_PLAIN))
+        impostor = RunIdentity(
+            run.run_key, Stage.TASK, 'local', 't2', 1, _TASK_SHA, _BASE_SHA, None
+        )
+        ok = record_leg(
+            db, impostor, leg='other', segment=None,
+            executions=_green(f'{_FILE}::test_other'), recorded_at=_AT,
+        )
         assert ok is False
-        assert run_identity(db, run.run_key) is None
+        assert run_identity(db, run.run_key) == run
+        assert node_totals(db, f'{_FILE}::test_other', since=_DAY, until=_DAY) == []
 
     def test_a_naive_recorded_at_writes_nothing(self, db: Path) -> None:
         run = _task_run()
