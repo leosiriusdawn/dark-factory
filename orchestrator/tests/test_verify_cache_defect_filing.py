@@ -310,10 +310,11 @@ class TestRow45:
         rows = self._seeded(fake)
 
         with fake.serve() as server:
-            for n in range(6):
-                await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=4 * n)))
+            await _attempt(server.url, rows, _run(tmp_path, T0))
+            last_in_window = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=20)))
             seventh = await _attempt(server.url, rows, _run(tmp_path, T0 + timedelta(hours=24)))
 
+        assert last_in_window.counts()[FilingState.FILED] == 0
         largest = _largest(self._fileable(rows), 2 * CAP)
         assert {o.key for o in seventh.of(FilingState.FILED)} == {_key(row) for row in largest[CAP:]}
         assert seventh.counts()[FilingState.NOT_YET_FILED] == 12

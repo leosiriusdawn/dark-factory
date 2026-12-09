@@ -32,6 +32,10 @@ RESOLVE_WAIT_SECS = 5.0
 _CALL_TIMEOUT_SECS = 10.0
 FORMAT = 1
 KEY_FIELD = 'x_finding_key'
+#: skills/_shared/ticket-failure-handling.md: these failures are resubmitted, at most MAX_SUBMITS in all.
+RETRYABLE_FAILURES = frozenset({'server_restart', 'unknown_ticket'})
+MAX_SUBMITS = 2
+_NO_TASK_TERMINAL = frozenset({'refused', 'cancelled'})
 _LISTED_TESTS = 20
 _NO_REPLY = 'no tool reply; see the shared.mcp_post / shared.mcp_envelope warning'
 
@@ -478,6 +482,7 @@ async def file_rows(
             tickets={key: entry for key, entry in record.tickets.items() if key not in lookup.found},
             dropped=dict(record.dropped),
         )
+        await _resolve(server, ledger.open_tickets(), ledger, run)
         standing = {key: _standing(key, row, lookup.found, ledger) for key, row in keyed.items()}
         fileable = [key for key, outcome in standing.items() if outcome is None]
         window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
@@ -485,7 +490,7 @@ async def file_rows(
         submitted = await _submit(server, [(key, keyed[key]) for key in selected], ledger, run)
         last_filing_at = run.at if submitted.tickets else record.last_filing_at
         _write_record(run, ledger.record(last_filing_at, record.last_attempt))
-        await _resolve_new(server, submitted.tickets, ledger, run)
+        await _resolve(server, submitted.tickets, ledger, run)
     outcomes = tuple(
         standing[key] or _after_selection(key, row, submitted, ledger, window)
         for key, row in keyed.items()
@@ -610,6 +615,10 @@ class _Settlement:
     reason: str | None = None
     dropped: DroppedEntry | None = None
 
+    @classmethod
+    def awaiting(cls, ticket: str, entry: TicketEntry, reason: str | None) -> _Settlement:
+        return cls(FilingState.AWAITING_TICKET, entry, ticket=ticket, reason=reason)
+
     def outcome(self, row: DefectRow, key: str) -> RowOutcome:
         return RowOutcome(row, key, self.state, task_id=self.task_id, ticket=self.ticket, reason=self.reason)
 
@@ -630,6 +639,9 @@ class _Ledger:
             self.tickets[key] = settlement.entry
         if settlement.dropped is not None:
             self.dropped[key] = settlement.dropped
+
+    def open_tickets(self) -> dict[str, str]:
+        return {key: entry.ticket for key, entry in self.tickets.items() if entry.ticket is not None}
 
     def record(self, last_filing_at: datetime | None, last_attempt: AttemptRecord | None) -> RunRecord:
         return RunRecord(last_filing_at, last_attempt, dict(self.tickets), dict(self.dropped))
@@ -710,22 +722,71 @@ async def _submit(
     return _Submitted(tickets, failures)
 
 
-async def _resolve_new(server: _TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun) -> None:
+async def _resolve(server: _TaskServer, tickets: Mapping[str, str], ledger: _Ledger, run: FilingRun) -> None:
     for key, ticket in tickets.items():
-        ledger.apply(key, await _settle(server, ticket, ledger.tickets[key], run))
+        ledger.apply(key, await _settle(server, key, ticket, ledger.tickets[key], run.at))
 
 
-async def _settle(server: _TaskServer, ticket: str, entry: TicketEntry, run: FilingRun) -> _Settlement:
+async def _settle(
+    server: _TaskServer, key: str, ticket: str, entry: TicketEntry, at: datetime,
+) -> _Settlement:
     """Resolve *ticket* once and map the answer to the next state of its key's *entry*."""
     answer = await server.call(
         'resolve_ticket', {'ticket': ticket, 'timeout_seconds': RESOLVE_WAIT_SECS},
         timeout=RESOLVE_WAIT_SECS + _CALL_TIMEOUT_SECS,
     )
-    reply = answer.reply
-    if reply is not None and reply.get('status') == 'created' and reply.get('task_id') is not None:
-        return _Settlement(FilingState.FILED, entry, task_id=str(reply['task_id']), ticket=ticket)
-    reason = answer.failure if reply is None else f'{reply.get("status")}: {reply.get("reason")}'
-    return _Settlement(FilingState.AWAITING_TICKET, entry, ticket=ticket, reason=reason)
+    if answer.reply is None:
+        return _Settlement.awaiting(ticket, entry, answer.failure)
+    status = answer.reply.get('status')
+    reason = answer.reply.get('reason')
+    task_id = answer.reply.get('task_id')
+    if status == 'combined' and task_id is not None:
+        return await _combine(server, key, ticket, entry, str(task_id))
+    return _decided(str(status), None if reason is None else str(reason), task_id, ticket, entry, at)
+
+
+def _decided(
+    status: str, reason: str | None, task_id: object, ticket: str, entry: TicketEntry, at: datetime,
+) -> _Settlement:
+    if status == 'created' and task_id is not None:
+        return _Settlement(FilingState.FILED, entry, task_id=str(task_id), ticket=ticket)
+    if status == 'failed' and reason in RETRYABLE_FAILURES and entry.submits < MAX_SUBMITS:
+        return _Settlement(FilingState.NOT_YET_FILED, TicketEntry(None, entry.submits), reason=f'failed: {reason}')
+    if status in _NO_TASK_TERMINAL or status == 'failed':
+        return _Settlement(
+            FilingState.DROPPED, None, ticket=ticket, reason=reason,
+            dropped=DroppedEntry(status, reason, ticket, at),
+        )
+    return _Settlement.awaiting(ticket, entry, f'{status}: {reason}')
+
+
+async def _combine(server: _TaskServer, key: str, ticket: str, entry: TicketEntry, task_id: str) -> _Settlement:
+    """Add *key* to the finding keys of the task the curator folded the row into."""
+    read = await server.call('get_task', {'id': task_id})
+    if read.reply is None:
+        return _Settlement.awaiting(ticket, entry, f'combined into task {task_id}, unreadable: {read.failure}')
+    metadata = read.reply.get('metadata')
+    keys = _with_key(metadata.get(KEY_FIELD) if isinstance(metadata, dict) else None, key)
+    written = await server.call(
+        'update_task', {'id': task_id, 'metadata': {KEY_FIELD: keys}, 'metadata_mode': 'merge'},
+    )
+    if written.reply is None:
+        return _Settlement.awaiting(
+            ticket, entry, f'combined into task {task_id}, key not written: {written.failure}',
+        )
+    return _Settlement(FilingState.FILED, entry, task_id=task_id, ticket=ticket)
+
+
+def _with_key(existing: object, key: str) -> list[Any]:
+    """*existing* finding keys (absent, one scalar, or a list) as a list that holds *key*."""
+    match existing:
+        case list():
+            keys = list(existing)
+        case None:
+            keys = []
+        case _:
+            keys = [existing]
+    return keys if key in keys else [*keys, key]
 
 
 def _after_selection(
