@@ -438,7 +438,7 @@ def _infra_transient_unavailability(host: str, result: VerifyResult) -> RunnerUn
 
 
 async def _reap_remote(remote: asyncio.Future[VerifyResult]) -> None:
-    """Cancel a remote verify, which normally ends in RunnerUnavailable, and await its end."""
+    """Cancel a remote verify, which normally ends cancelled (VerifyCancelledByDispatcher), and await its end."""
     remote.cancel()
     await asyncio.wait({remote})
     if not remote.cancelled() and (exc := remote.exception()) is not None:

@@ -320,6 +320,7 @@ from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import (
     run_scoped_verification,
 )
+from orchestrator.verify_cancel import elide_middle
 from orchestrator.verify_runner import (
     HostAllocator,
     HostLease,
@@ -14539,6 +14540,38 @@ class SpeculativeMergeWorker:
             self._note_merge_landing(req.request_id)
             self._intake.note_main_sha(main_sha)
 
+    async def _own_verify_result(self, entry: InflightEntry) -> InflightVerifyResult | None:
+        """*entry*'s own verify result, or None when its PASS is established
+        without one (tasks 3186, 10995, 13291).
+
+        None with no verify task (the pre-established compat reading), and
+        for an entry that lands on a vouch when its own verify ended without a
+        verdict: cancelled by the adoption, or RUNNER_UNAVAILABLE from a host
+        lost while the adoption tore it down.  The adopting verdict is then
+        this entry's verdict, and it lands from ``entry.merge_wt``.  ``vouch``
+        is set before the adoption's cancel and by nothing else, so a
+        cancellation of an un-vouched entry is external and propagates.
+        DROPPED and REQUEUED are returned as they are: the verify has already
+        retired or re-queued the request.
+        """
+        if entry.verify_task is None:
+            return None
+        try:
+            vr = await entry.verify_task
+        except asyncio.CancelledError:
+            if not entry.lands_on_vouch:
+                raise
+            return None
+        vouch = entry.vouch
+        if vouch is None or vr.status != InflightStatus.RUNNER_UNAVAILABLE:
+            return vr
+        logger.info(
+            'Task %s: its own verify ended runner-unavailable (%s), but verify %s '
+            'passed and contains it; it lands on that verdict',
+            entry.item.request.task_id, elide_middle(str(vr.reason)), vouch.verdict.request_id,
+        )
+        return None
+
     async def _finalize_inflight(self, entry: InflightEntry) -> bool:
         """Run the CAS advance_main + post-advance work for one in-flight item.
 
@@ -14610,8 +14643,8 @@ class SpeculativeMergeWorker:
         site still owns and which is pinned by the on_requeued/_note_requeue
         pairing tests in test_merge_queue_lifecycle_registry.py. A vacated
         entry is skipped: its VERIFYING is a re-dispatch's (task 4582).
-          PASS          — vr.outcome is None (or verify_task=None for compat shim):
-                          CAS advance_main loop.
+          PASS          — vr.outcome is None, or no vr at all (see
+                          :meth:`_own_verify_result`): CAS advance_main loop.
 
         A lease still held at finalize (the head's own verdict, a verdict kept
         on the persistent merge lane, or a pre-verdict exit) and the
@@ -14725,33 +14758,7 @@ class SpeculativeMergeWorker:
                 self._retire_item(req.request_id)
                 return entry.passthrough_outcome.status in ('done', 'already_merged')
 
-            # ── Await verify task (if any) ───────────────────────────────────
-            # verify_task=None means PASS was pre-established (compat shim /
-            # step-12 tests where entry is constructed with a known-pass worktree).
-            vr: InflightVerifyResult | None = None
-            if entry.verify_task is not None:
-                try:
-                    vr = await entry.verify_task
-                except asyncio.CancelledError:
-                    # ── tasks 3186, 10995: AN ADOPTED ENTRY'S TORN-DOWN VERIFY ──
-                    # When a containing verify goes green
-                    # `_adopt_contained_entries` cancels this very task; if the
-                    # loop popped the entry after that cancel but before
-                    # adoption nulled verify_task, or the shutdown-sentinel
-                    # drain popped it, the cancellation surfaces at this await.
-                    # `vouch` is set before that cancel and by nothing else —
-                    # so it is exactly the discriminator between "a containing
-                    # verify landed this entry on its verdict" and a genuine
-                    # external cancellation, which still propagates untouched.
-                    #
-                    # `vr = None` puts the entry on the same footing as the
-                    # verify_task=None compat shim documented above: PASS
-                    # pre-established, `merge_wt` taken from the entry.  That
-                    # is the correct reading, not a fallback — the adopting
-                    # verdict IS this item's verdict now.
-                    if not entry.lands_on_vouch:
-                        raise
-                    vr = None
+            vr = await self._own_verify_result(entry)
 
             # ── (c) DROPPED / REQUEUED sentinels ────────────────────────────
             # See this method's docstring, SENTINEL DISPOSITION (task 3082):

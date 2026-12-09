@@ -135,6 +135,7 @@ from orchestrator.verify_cancel import (
     SSH_SERVER_ALIVE_INTERVAL,
     WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     check_watchdog_heartbeat_timeout,
+    elide_middle,
     start_stdin_heartbeat,
 )
 from orchestrator.verify_categories import (
@@ -178,6 +179,7 @@ __all__ = [
     "RunnerUnavailable",
     "RunnerUnavailableKind",
     "ConcurrentDispatchError",
+    "VerifyCancelledByDispatcher",
     "VerifyRunnerPool",
     "RunnerUnavailableSink",
     "REMOTE_TOOL_PATH_PRELUDE",
@@ -845,6 +847,29 @@ class ConcurrentDispatchError(RuntimeError):
     is a broken invariant — a bug, never a fallback signal, and deliberately
     not a RunnerUnavailable, which callers read as a host outage.
     """
+
+
+class VerifyCancelledByDispatcher(asyncio.CancelledError):
+    """The end of a remote verify that this dispatcher's own ``cancel_verify`` signalled.
+
+    The cancel kills the remote verify, so its exit says nothing about the host
+    (task 13291). Like ConcurrentDispatchError, it is deliberately not a
+    RunnerUnavailable, so no caller benches the host or re-runs the verify on
+    another one; it propagates as the cancellation it is.
+
+    ``request_id`` names the cancelled dispatch and ``host`` the runner it ran
+    on, as the lane's ``merge_verify_cancelled`` row names it.  ``exit_code``
+    is the verify ssh's exit: None when the verify never started, 0 when it
+    answered a no-verdict summary.
+    """
+
+    def __init__(
+        self, *args: object, request_id: str, host: str, exit_code: int | None,
+    ) -> None:
+        super().__init__(*args)
+        self.request_id = request_id
+        self.host = host
+        self.exit_code = exit_code
 
 
 # ---------------------------------------------------------------------------
@@ -2277,17 +2302,21 @@ class RemoteRunner:
         the live claim untouched.  :meth:`ensure_gate` runs on every call, so
         every verify runs the deployed sha's gate, and :meth:`_mirror_tags`
         then gives the remote the project's tag set.  After a successful push the
-        ref is deleted best-effort on every exit.  A :meth:`cancel_verify`
-        before the verify ssh starts makes it raise RunnerUnavailable
-        ('transport') instead of starting the verify.
+        ref is deleted best-effort on every exit.
+
+        A request :meth:`cancel_verify` signalled raises
+        VerifyCancelledByDispatcher on every exit that carries no usable
+        verdict: before its verify ssh starts, on a failed verify ssh, and on a
+        no-verdict summary.  A verdict that still arrives is returned.
 
         Every parsed verdict, of any colour, first archives its test legs'
         timings tables to *archive* (when given), before the callers stamp
         their pass-summary or no-verdict record.
 
-        Raises RunnerUnavailable, whose ``kind`` says why, whenever the host
-        produced no usable verdict — a parseable no-verdict result included,
-        whose output is first archived best-effort to *archive* (when given).
+        Otherwise raises RunnerUnavailable, whose ``kind`` says why, whenever
+        the host produced no usable verdict — a parseable no-verdict result
+        included, whose output is first archived best-effort to *archive* (when
+        given).
         """
         if self._inflight_request_id is not None:
             raise ConcurrentDispatchError(
@@ -2305,6 +2334,12 @@ class RemoteRunner:
                 if archive is not None:
                     self._archive_case_timings(archive, outcome.result)
                 if verify.is_no_verdict_summary(outcome.result.summary):
+                    if self._cancelled_by_this_dispatcher(request_id):
+                        raise VerifyCancelledByDispatcher(
+                            f'{self.name!r} returned no verdict after this dispatcher '
+                            f'cancelled request {request_id!r}: {outcome.result.summary}',
+                            request_id=request_id, host=self.name, exit_code=0,
+                        )
                     raise self._no_verdict_unavailable(outcome, sha, archive)
                 return outcome
             finally:
@@ -2319,11 +2354,11 @@ class RemoteRunner:
         self, sha: str, subcommand: RemoteVerifySubcommand, spec_json: str, request_id: str,
     ) -> _DispatchOutcome:
         remote_cmd = self._verify_command(subcommand, sha, request_id, spec_json)
-        if request_id == self._cancelled_request_id:
-            raise RunnerUnavailable(
+        if self._cancelled_by_this_dispatcher(request_id):
+            raise VerifyCancelledByDispatcher(
                 f'request {request_id!r} was cancelled before its verify ssh to '
                 f'{self._ssh_host!r} started',
-                kind='transport',
+                request_id=request_id, host=self.name, exit_code=None,
             )
         self._verify_started_request_id = request_id
         ssh_t0 = time.monotonic()
@@ -2337,29 +2372,32 @@ class RemoteRunner:
             ) from exc
         duration_ms = round((time.monotonic() - ssh_t0) * 1000)
         if ssh_rc != 0:
-            raise self._verify_exit_unavailable(ssh_rc, ssh_stderr, request_id)
+            raise self._failed_verify_exit(ssh_rc, ssh_stderr, request_id)
         return _DispatchOutcome(
             result=self._parse_wire_result(ssh_stdout),
             ssh_stderr=ssh_stderr,
             duration_ms=duration_ms,
         )
 
-    def _verify_exit_unavailable(
+    def _cancelled_by_this_dispatcher(self, request_id: str) -> bool:
+        """Whether :meth:`cancel_verify` signalled *request_id*, so its verify dies by this dispatcher's hand."""
+        return request_id == self._cancelled_request_id
+
+    def _failed_verify_exit(
         self, rc: int, stderr: str, request_id: str,
-    ) -> RunnerUnavailable:
-        """The RunnerUnavailable for a verify ssh that exited *rc*.
+    ) -> VerifyCancelledByDispatcher | RunnerUnavailable:
+        """What a verify ssh that exited *rc* raises.
 
         A verify this dispatcher cancelled dies by its hand (the host shim
         reports the SIGKILL as 137), which says nothing about the host or its
-        gate, so it is 'transport' — benched and re-admitted on reachability,
-        never counted toward a sticky skew bench.  Any other exit is classed by
-        ``classify_remote_exit``.
+        gate, so it is VerifyCancelledByDispatcher.  Any other exit is a
+        RunnerUnavailable classed by ``classify_remote_exit``.
         """
-        if request_id == self._cancelled_request_id:
-            return RunnerUnavailable(
+        if self._cancelled_by_this_dispatcher(request_id):
+            return VerifyCancelledByDispatcher(
                 f'ssh {self._ssh_host} exited {rc} after this dispatcher cancelled '
-                f'request {request_id!r}: {stderr}',
-                kind='transport',
+                f'request {request_id!r}: {elide_middle(stderr)}',
+                request_id=request_id, host=self.name, exit_code=rc,
             )
         return RunnerUnavailable(
             f'ssh {self._ssh_host} exited {rc}: {stderr}', kind=classify_remote_exit(rc),
@@ -2608,6 +2646,9 @@ class RemoteRunner:
         verify still starting up can outlive it, and the caller must still
         cancel its local dispatch.  An OSError (host unreachable) returns a
         non-zero sentinel so the caller treats it as a cancel failure.
+
+        Either way, the cancelled dispatch then ends as :meth:`_dispatch` says
+        for a request this method signalled.
         """
         request_id = self._inflight_request_id
         if request_id is None:
