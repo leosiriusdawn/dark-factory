@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
+import warnings
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -358,6 +360,31 @@ class TestGitlinks:
     @pytest.mark.asyncio
     async def test_keyed_ids_alone_reads_a_gitlink_as_absent(self, linked, linked_tree):
         assert await tree_objects.keyed_ids(linked, linked_tree, ['vendor/lib']) == {'vendor/lib': None}
+
+
+_SYNC_PATHS = ('pkg', 'pkg/a.txt', 'vendor', 'vendor/lib', 'vendor/lib/x', 'nope', '')
+
+
+class TestSyncTreeReader:
+    @pytest.mark.parametrize('read', ['keyed_ids', 'directory_entries', 'gitlinks'])
+    def test_each_read_answers_what_the_async_reader_answers(self, linked, linked_tree, read):
+        expected = asyncio.run(getattr(tree_objects, read)(linked, linked_tree, _SYNC_PATHS))
+
+        answered = getattr(tree_objects.SyncTreeReader(linked), read)(linked_tree, _SYNC_PATHS)
+
+        assert answered == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('read', ['keyed_ids', 'directory_entries', 'gitlinks'])
+    async def test_a_read_on_an_event_loop_thread_is_refused_before_any_coroutine_exists(
+        self, linked, linked_tree, read,
+    ):
+        reader = tree_objects.SyncTreeReader(linked)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            with pytest.raises(tree_objects.TreeReadError, match='INV-8.*event-loop thread'):
+                getattr(reader, read)(linked_tree, _SYNC_PATHS)
 
 
 def _member(name: str, dependencies: tuple[str, ...] = (), groups: str = '') -> str:
