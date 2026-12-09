@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
@@ -466,38 +466,52 @@ async def file_rows(
     since_last_filing_hours: float,
     run: FilingRun,
 ) -> Filed:
-    """File the largest fileable rows, at most *cap* per *since_last_filing_hours* window; never a keyed site."""
+    """File the largest fileable rows, at most *cap* per *since_last_filing_hours* window; never a keyed site.
+
+    An attempt whose key lookup the task server did not answer files and
+    resolves nothing. Either way the run record says whether it answered.
+    """
     keyed = _keyed_rows(rows, run)
     _check_limits(cap, since_last_filing_hours)
     record = read_run_record(run.project_root, run.instrument)
+    window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
     async with open_mcp_client() as client:
-        server = _TaskServer(
-            client, base_url, str(run.project_root), f'{run.instrument} defect filing, run {run.run_id}',
-            asyncio.get_running_loop().time() + SERVER_DEADLINE_SECS,
-        )
+        server = _TaskServer.for_run(client, base_url, run)
         lookup = await _look_up(server, [*keyed, *(key for key in record.tickets if key not in keyed)])
-        if lookup.failure is not None:
-            return _unanswered(keyed, lookup.failure)
-        ledger = _Ledger(
-            tickets={key: entry for key, entry in record.tickets.items() if key not in lookup.found},
-            dropped=dict(record.dropped),
-        )
-        await _resolve(server, ledger.open_tickets(), ledger, run)
-        standing = {key: _standing(key, row, lookup.found, ledger) for key, row in keyed.items()}
-        fileable = [key for key, outcome in standing.items() if outcome is None]
-        window = _Window(record.last_filing_at, run.at, since_last_filing_hours, cap)
-        selected = window.select(fileable, keyed)
-        submitted = await _submit(server, [(key, keyed[key]) for key in selected], ledger, run)
-        last_filing_at = run.at if submitted.tickets else record.last_filing_at
-        _write_record(run, ledger.record(last_filing_at, record.last_attempt))
-        await _resolve(server, submitted.tickets, ledger, run)
+        if lookup.failure is None:
+            filed, record = await _file(server, keyed, record, lookup.found, window, run)
+        else:
+            filed = _unanswered(keyed, record, lookup.failure)
+    _write_record(run, replace(record, last_attempt=_attempt_record(run, filed, lookup.calls, window)))
+    return filed
+
+
+async def _file(
+    server: _TaskServer,
+    keyed: Mapping[str, DefectRow],
+    record: RunRecord,
+    found: Mapping[str, str],
+    window: _Window,
+    run: FilingRun,
+) -> tuple[Filed, RunRecord]:
+    """Settle recorded tickets, submit under the cap, resolve the new tickets; the record carries the old attempt."""
+    ledger = _Ledger(
+        tickets={key: entry for key, entry in record.tickets.items() if key not in found},
+        dropped=dict(record.dropped),
+    )
+    await _resolve(server, ledger.open_tickets(), ledger, run)
+    standing = {key: _standing(key, row, found, ledger) for key, row in keyed.items()}
+    selected = window.select([key for key, outcome in standing.items() if outcome is None], keyed)
+    submitted = await _submit(server, [(key, keyed[key]) for key in selected], ledger, run)
+    last_filing_at = run.at if submitted.tickets else record.last_filing_at
+    _write_record(run, ledger.record(last_filing_at, record.last_attempt))
+    await _resolve(server, submitted.tickets, ledger, run)
     outcomes = tuple(
         standing[key] or _after_selection(key, row, submitted, ledger, window)
         for key, row in keyed.items()
     )
     filed = Filed(outcomes, server_answered=True, lookup_failure=None, submitted=len(selected))
-    _write_record(run, ledger.record(last_filing_at, _attempt_record(run, filed, lookup.calls, cap, since_last_filing_hours)))
-    return filed
+    return filed, ledger.record(last_filing_at, record.last_attempt)
 
 
 def _keyed_rows(rows: Sequence[DefectRow], run: FilingRun) -> dict[str, DefectRow]:
@@ -537,6 +551,13 @@ class _TaskServer:
     project_root: str
     context: str
     deadline: float
+
+    @classmethod
+    def for_run(cls, client: Any, base_url: str, run: FilingRun) -> _TaskServer:
+        return cls(
+            client, base_url, str(run.project_root), f'{run.instrument} defect filing, run {run.run_id}',
+            asyncio.get_running_loop().time() + SERVER_DEADLINE_SECS,
+        )
 
     async def call(self, tool: str, arguments: Mapping[str, Any], *, timeout: float = _CALL_TIMEOUT_SECS) -> _Answer:
         """The tool's reply, or why there is none; never raises."""
@@ -595,10 +616,11 @@ def _found_task_ids(answer: _Answer) -> tuple[list[str], str | None]:
     return [str(result['task_id']) for result in results], None
 
 
-def _unanswered(keyed: Mapping[str, DefectRow], failure: str) -> Filed:
+def _unanswered(keyed: Mapping[str, DefectRow], record: RunRecord, failure: str) -> Filed:
+    """What the record alone says of each row, when the task server did not answer the lookup."""
+    ledger = _Ledger(dict(record.tickets), dict(record.dropped))
     outcomes = tuple(
-        RowOutcome(row, key, FilingState.HELD, reason=row.hold) if row.hold
-        else RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
+        _standing(key, row, {}, ledger) or RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=failure)
         for key, row in keyed.items()
     )
     return Filed(outcomes, server_answered=False, lookup_failure=failure, submitted=0)
@@ -799,9 +821,7 @@ def _after_selection(
     return RowOutcome(row, key, FilingState.NOT_YET_FILED, reason=reason)
 
 
-def _attempt_record(
-    run: FilingRun, filed: Filed, lookup_calls: int, cap: int, since_last_filing_hours: float,
-) -> AttemptRecord:
+def _attempt_record(run: FilingRun, filed: Filed, lookup_calls: int, window: _Window) -> AttemptRecord:
     return AttemptRecord(
         at=run.at,
         run_id=run.run_id,
@@ -809,8 +829,8 @@ def _attempt_record(
         server_answered=filed.server_answered,
         failure=filed.lookup_failure,
         submitted=filed.submitted,
-        cap=cap,
-        since_last_filing_hours=since_last_filing_hours,
+        cap=window.cap,
+        since_last_filing_hours=window.since_last_filing_hours,
         counts=filed.counts(),
     )
 
