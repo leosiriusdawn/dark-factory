@@ -160,7 +160,22 @@ def _dropped_paths(plan: Mapping[str, Any]) -> frozenset[str]:
     )
 
 
-def grants_to_fold(granted: Iterable[str], plan: Mapping[str, Any]) -> list[str]:
-    """The granted paths a fold adds to *plan*'s files: neither declared nor recorded as dropped."""
-    excluded = set(plan.get('files') or []) | _dropped_paths(plan)
-    return [path for path in dict.fromkeys(granted) if path not in excluded]
+@dataclass(frozen=True)
+class ScopeGrants:
+    granted: tuple[str, ...]
+    regranted: tuple[str, ...]
+
+    def to_fold(self, plan: Mapping[str, Any]) -> list[str]:
+        """The granted paths a fold adds to *plan*'s files: not declared, and not recorded as dropped
+        unless a resolving ruling re-grants them (that ruling is newer than any drop on disk)."""
+        excluded = set(plan.get('files') or []) | (_dropped_paths(plan) - set(self.regranted))
+        return [path for path in self.granted if path not in excluded]
+
+
+def scope_grants(records: Iterable[Escalation], *, resolving: Collection[str]) -> ScopeGrants:
+    """Every resolved grant on *records*, and the ones the records in *resolving* make."""
+    records = list(records)
+    return ScopeGrants(
+        granted=tuple(granted_files(records)),
+        regranted=tuple(granted_files(esc for esc in records if esc.id in resolving)),
+    )

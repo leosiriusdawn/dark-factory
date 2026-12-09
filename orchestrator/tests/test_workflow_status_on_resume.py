@@ -13,6 +13,7 @@ before the orchestrator burns another iteration's worth of budget.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -148,6 +149,7 @@ def _build_workflow(
     *,
     scheduler: FakeScheduler | None = None,
     steward_factory: type | None = None,
+    escalation_event: asyncio.Event | None = None,
 ) -> tuple[TaskWorkflow, FakeScheduler]:
     """Wire a TaskWorkflow with all fakes for these tests.
 
@@ -165,6 +167,7 @@ def _build_workflow(
         escalation_queue=queue,
         initial_plan=dict(PLAN),
         steward_factory=steward_factory,
+        escalation_event=escalation_event,
     )
     # Pre-set worktree so run() goes through the eval-mode external path.
     # _worktree_external is then set to True inside run() — MERGE block is
@@ -215,7 +218,7 @@ def _stub_resume_loop(workflow: TaskWorkflow, verify_review_loop: AsyncMock) -> 
 
 
 def _make_granting_steward(
-    queue: EscalationQueue, task_id: str, granted_files: list[str],
+    queue: EscalationQueue, task_id: str, granted_files: list[str], *, during_the_wait: bool = False,
 ) -> type:
     """Return a steward class that resolves pending L0s with a structured
     ``granted_files`` scope-expansion grant (task 2505).
@@ -224,12 +227,17 @@ def _make_granting_steward(
     grant through ``queue.resolve(..., granted_files=granted_files)`` so the
     resume loop's ``_collect_granted_files``/``_set_task_scope`` consumption
     can be exercised end-to-end via ``workflow.run()``.
+
+    By default it resolves inside ``start()``, before the wait records which
+    rulings are this round's. *during_the_wait* resolves after a short delay
+    instead, as a live steward does, so the grant answers this round.
     """
 
     class _FakeSteward:
         def __init__(self, wt_path, cfg_dir):
             self._outcome_channel = None
             self._wip_probe = None
+            self._resolving: asyncio.Task | None = None
 
         def set_outcome_channel(self, channel) -> None:
             self._outcome_channel = channel
@@ -238,6 +246,16 @@ def _make_granting_steward(
             self._wip_probe = probe
 
         async def start(self) -> None:
+            if during_the_wait:
+                self._resolving = asyncio.create_task(self._resolve_after_a_delay())
+            else:
+                self._resolve()
+
+        async def _resolve_after_a_delay(self) -> None:
+            await asyncio.sleep(0.05)
+            self._resolve()
+
+        def _resolve(self) -> None:
             pending = queue.get_by_task(task_id, status='pending', level=0)
             assert pending, 'expected at least one pending L0 escalation to resolve'
             for esc in pending:
@@ -600,9 +618,14 @@ class TestStatusPreservationOnResume:
         wt = (await git_ops.create_worktree(task_assignment.task_id)).path
         queue = EscalationQueue(tmp_path / 'queue')
         _submit_l0(queue, task_assignment.task_id, category='scope_violation')
+        resolved = asyncio.Event()
+        queue.set_resolve_callback(lambda _esc: resolved.set())
         workflow, _scheduler = _build_workflow(
             config, git_ops, task_assignment, queue, wt,
-            steward_factory=_make_granting_steward(queue, task_assignment.task_id, ['gone.py']),
+            steward_factory=_make_granting_steward(
+                queue, task_assignment.task_id, ['gone.py'], during_the_wait=True,
+            ),
+            escalation_event=resolved,
         )
         workflow.initial_plan = {
             **dict(PLAN), 'dropped_files': [{'path': 'gone.py', 'reason': 'needed no change'}],

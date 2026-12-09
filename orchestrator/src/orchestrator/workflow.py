@@ -14,7 +14,7 @@ import string
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
@@ -189,9 +189,10 @@ from orchestrator.git_ops import (
     is_wip_safety_commit,
 )
 from orchestrator.grant_edits import (
+    ScopeGrants,
     append_grant_steps,
     granted_files,
-    grants_to_fold,
+    scope_grants,
     unmade_grant_edits,
 )
 from orchestrator.implementer_brief_variant import execute_iteration_cap
@@ -3700,11 +3701,13 @@ class TaskWorkflow:
                     # implementer's briefing/_task_files never reflect the
                     # expanded scope. granted_files is read from resolved
                     # escalation records, not from the prose in `carried`.
-                    granted = await self._collect_granted_files()
-                    if granted:
+                    grants = await self._collect_granted_files(
+                        answering={item.escalation_id for item in carried if item.answered_this_round},
+                    )
+                    if grants.granted:
                         plan = self._live_plan_with_files()
                         current_files = plan.get('files', [])
-                        new_files = current_files + grants_to_fold(granted, plan)
+                        new_files = current_files + grants.to_fold(plan)
                         # Fire whenever the grant actually WIDENS the file
                         # set — not only on a module-set change. A
                         # same-package sibling grant leaves the module set
@@ -7831,7 +7834,7 @@ class TaskWorkflow:
 
         return None
 
-    async def _collect_granted_files(self) -> list[str]:
+    async def _collect_granted_files(self, *, answering: Collection[str]) -> ScopeGrants:
         """Union ``granted_files`` across every resolved escalation for this
         task (task 2505) — the steward's structured scope-expansion grant
         stamped via ``resolve_issue(..., granted_files=[...])`` when
@@ -7840,16 +7843,17 @@ class TaskWorkflow:
         Order-preserving de-duplication across ALL resolved records (not
         just the most recently resolved one), so a grant from an earlier
         resolution in this task's history is never dropped on a later
-        resume-loop re-entry. Returns ``[]`` when no ``escalation_queue`` is
-        wired (eval mode) — the caller's union with ``plan.files`` is then a
-        no-op.
+        resume-loop re-entry. The grants on records in *answering* are this
+        round's, newer than any drop on disk (task 13175). Returns no grants
+        when no ``escalation_queue`` is wired (eval mode) — the caller's union
+        with ``plan.files`` is then a no-op.
         """
         if not self.escalation_queue:
-            return []
+            return ScopeGrants((), ())
         records = await asyncio.to_thread(
             self.escalation_queue.get_by_task, self.task_id,
         )
-        return granted_files(records)
+        return scope_grants(records, resolving=answering)
 
     async def _pending_steps_after_grant_check(self) -> list[dict]:
         """The pending steps; when none remain, first plan any unmade granted edit (task 10298)."""
