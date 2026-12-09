@@ -1486,9 +1486,8 @@ class _HostBenchScene:
 
     The worker publishes neither its lazy allocator build nor a single reprobe
     sweep, so ``build`` and ``sweep`` are the only places those two private
-    names are touched; ``place`` puts an allocator double in the worker, for
-    the tests that pin its fallbacks for non-HostAllocator doubles.  Same shape
-    as test_verify_host_skew_bench.py::_Scene.
+    names are touched; ``place`` puts a HostAllocator the test built in the
+    worker instead.  Same shape as test_verify_host_skew_bench.py::_Scene.
     """
 
     def __init__(
@@ -1530,16 +1529,15 @@ class _HostBenchScene:
             remote_runners=list(self.runners.values()),
         )
         self.quarantine = self.worker._host_quarantine
-        self._installed: object | None = None
+        self._installed: HostAllocator | None = None
         if build:
             self.build()
 
     @property
     def allocator(self) -> HostAllocator:
         """The HostAllocator the scene built or placed in the worker."""
-        assert isinstance(self._installed, HostAllocator), (
-            f'the scene put no HostAllocator in the worker (it holds {self._installed!r}): '
-            'call build(), or place() a real one'
+        assert self._installed is not None, (
+            'the scene put no HostAllocator in the worker: call build() or place()'
         )
         return self._installed
 
@@ -1553,11 +1551,11 @@ class _HostBenchScene:
         self._installed = allocator
         return allocator
 
-    def place(self, alloc: object) -> None:
-        """Put allocator *alloc*, real or a double, in the worker instead of its own."""
+    def place(self, alloc: HostAllocator) -> None:
+        """Put HostAllocator *alloc* in the worker instead of its own."""
         assert self._installed is None, f'the worker already holds {self._installed!r}'
         worker = self.worker
-        worker._host_allocator = alloc  # type: ignore[assignment]
+        worker._host_allocator = alloc
         self._installed = alloc
 
     def bench(
@@ -2636,77 +2634,6 @@ class TestClearVerifyHostSkewAgreesOnLevel:
 # ---------------------------------------------------------------------------
 
 
-class _FakeAllocatorForReprobe:
-    """Allocator double for the sweep's fallbacks for non-HostAllocator allocators.
-
-    The sweep resolves its runners, its recovery and its PARK check through
-    ``getattr`` so that a lightweight allocator keeps working.  A real
-    HostAllocator never reaches those arms: it always has ``remote_runner``,
-    ``readmit`` and ``is_parked``, and it PARKs only through
-    ``cancel_and_release``, which calls ``probe_clean``.  So the tests that pin
-    them put this double in the worker (``_scene_on_double``), and every other
-    reprobe test runs on the worker's own allocator.  A bench writes the
-    WORKER's quarantine set, not this double's: ``quarantined`` and
-    ``unquarantined`` only declare which runners it hands out.
-    """
-
-    def __init__(
-        self,
-        quarantined: dict,
-        *,
-        unquarantined: dict | None = None,
-        parked: set[str] | None = None,
-    ):
-        """quarantined: {name: runner_mock} for all quarantined remotes.
-
-        unquarantined: {name: runner_mock} for declared remotes that are NOT in
-        the quarantine set — the strand shape (PARKED-but-unquarantined, or
-        recorded by a path that never reached the allocator).
-        parked: names whose slot is PARKED (held, non-acquirable).
-        """
-        self._quarantined = dict(quarantined)
-        self._remotes = {**dict(quarantined), **dict(unquarantined or {})}
-        self._parked = set(parked or ())
-        self.cleared: list[str] = []
-        self.readmitted: list[str] = []
-
-    def quarantined_remote_runners(self):
-        return list(self._quarantined.items())
-
-    def clear_quarantine(self, name: str) -> None:
-        self.cleared.append(name)
-        self._quarantined.pop(name, None)
-
-    # ── task 3043: tracker-driven reprobe API ───────────────────────────────
-
-    def remote_runner(self, name: str):
-        """Resolve a runner for ANY declared remote — quarantined or not."""
-        return self._remotes.get(name)
-
-    def readmit(self, name: str, *, expect_epoch: int | None = None) -> bool:
-        """Un-quarantine AND un-PARK, mirroring ``HostAllocator.readmit`` (no park epochs here).
-
-        Delegates to :meth:`clear_quarantine`, and additionally frees a PARKED
-        slot — the part ``clear_quarantine`` alone cannot do.
-        """
-        self.readmitted.append(name)
-        self._parked.discard(name)
-        self.clear_quarantine(name)
-        return True
-
-    def is_parked(self, name: str) -> bool:
-        return name in self._parked
-
-
-def _scene_on_double(tmp_path: Path, alloc: object, *benched: str) -> _HostBenchScene:
-    """A scene whose worker runs on allocator double *alloc*, with *benched* benched."""
-    scene = _HostBenchScene(tmp_path, build=False)
-    scene.place(alloc)
-    for name in benched:
-        scene.bench(name)
-    return scene
-
-
 @pytest.mark.asyncio
 class TestReprobeQuarantinedHosts:
     """One reprobe sweep over the RU-benched hosts (task 1795 step-13)."""
@@ -3410,43 +3337,9 @@ class TestReprobeObservability:
 
 
 # ---------------------------------------------------------------------------
-# 3043 AMEND: the reprobe sweep's ERROR and COMPAT paths (reviewer
-# test-coverage finding) — plus the two fail-loud records added in the same
-# amendment.
+# 3043 AMEND: the reprobe sweep's ERROR paths (reviewer test-coverage
+# finding) — plus the rate-limited record added in the same amendment.
 # ---------------------------------------------------------------------------
-
-
-class _LegacyAllocatorForReprobe(_FakeAllocatorForReprobe):
-    """A pre-`remote_runner` allocator double: only the task-1795 surface.
-
-    The sweep resolves its runners, its recovery and its PARK check through
-    ``getattr`` fallbacks precisely so doubles like this keep working.  Those
-    three fallbacks were unexercised — the modern double implements all three
-    methods — so nothing proved they work.  Subclassing and DELETING the
-    attribute (rather than hand-rolling a fourth double) keeps the fallback
-    tests honest: they exercise the same object the passing tests use, minus
-    exactly one method.
-    """
-
-    #: names of the task-3043 methods to hide from `getattr`
-    OMIT: tuple[str, ...] = ()
-
-    def __getattribute__(self, name):
-        if name != 'OMIT' and name in type(self).OMIT:
-            raise AttributeError(name)
-        return super().__getattribute__(name)
-
-
-class _AllocatorWithoutRemoteRunner(_LegacyAllocatorForReprobe):
-    OMIT = ('remote_runner',)
-
-
-class _AllocatorWithoutReadmit(_LegacyAllocatorForReprobe):
-    OMIT = ('readmit',)
-
-
-class _AllocatorWithoutIsParked(_LegacyAllocatorForReprobe):
-    OMIT = ('is_parked',)
 
 
 async def _sweep_record_levels(scene: _HostBenchScene, caplog, host: str) -> list[int]:
@@ -3457,114 +3350,17 @@ async def _sweep_record_levels(scene: _HostBenchScene, caplog, host: str) -> lis
 
 
 @pytest.mark.asyncio
-class TestReprobeCompatAndErrorPaths:
-    """The `getattr` compat fallbacks, the probe error path, and the loud records.
+class TestReprobeErrorPaths:
+    """The probe error paths, and the rate-limited still-unreachable record.
 
-    Task 3043 amend.  Every branch here was reachable but unpinned: the three
-    ``getattr`` fallbacks exist for pre-existing allocator doubles yet the test
-    double implemented all three methods; ``probe_clean()`` *raising* (as opposed
-    to returning False) fell to the outer ``except Exception`` untested; and the
-    ``except Exception`` branch's own ``logger.exception`` record was never
-    asserted despite the observability class claiming "no host is silently
-    skipped".
+    Task 3043 amend.  Every branch here was reachable but unpinned:
+    ``probe_clean()`` *raising* (as opposed to returning False) fell to the
+    outer ``except Exception`` untested; and the ``except Exception`` branch's
+    own ``logger.exception`` record was never asserted despite the
+    observability class claiming "no host is silently skipped".
     """
 
-    def _healthy_runner(self):
-        runner = MagicMock()
-        runner.health = AsyncMock(return_value=True)
-        runner.probe_clean = AsyncMock(return_value=True)
-        return runner
-
-    # -- (a) compat fallback: no remote_runner ---------------------------------
-
-    async def test_recovers_via_quarantined_remote_runners_fallback(self, tmp_path, caplog):
-        """`remote_runner` absent → resolve through quarantined_remote_runners()."""
-        runner = self._healthy_runner()
-        alloc = _AllocatorWithoutRemoteRunner({'legacy-host': runner})
-        assert not hasattr(alloc, 'remote_runner'), 'fixture precondition'
-        scene = _scene_on_double(tmp_path, alloc, 'legacy-host')
-
-        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
-            await scene.sweep(advance=60.0)
-            next_sweep_levels = await _sweep_record_levels(scene, caplog, 'legacy-host')
-
-        assert runner.health.await_count == 1, 'the fallback never resolved a runner'
-        assert alloc.readmitted == ['legacy-host']
-        assert next_sweep_levels == [], (
-            'a recovered host must leave the tracker: the next sweep, which can no '
-            'longer resolve its runner, must not WARN about it'
-        )
-
-    async def test_fallback_map_is_built_at_most_once_per_sweep(self, tmp_path, caplog):
-        """The hoisted map is loop-INVARIANT — not rebuilt per tracked host."""
-        runners = {f'legacy-{i}': self._healthy_runner() for i in range(4)}
-        alloc = _AllocatorWithoutRemoteRunner(runners)
-
-        calls: list[int] = []
-        _orig = alloc.quarantined_remote_runners
-
-        def _counting():
-            calls.append(1)
-            return _orig()
-
-        alloc.quarantined_remote_runners = _counting  # type: ignore[method-assign]
-        scene = _scene_on_double(tmp_path, alloc, *runners)
-
-        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
-            await scene.sweep(advance=60.0)
-            first_sweep_builds = len(calls)
-            caplog.clear()
-            await scene.sweep(advance=120.0)
-
-        assert first_sweep_builds == 1, (
-            f'quarantined_remote_runners() was rebuilt {first_sweep_builds}x for 4 tracked '
-            'hosts — the fallback map must be hoisted out of the per-host loop'
-        )
-        assert alloc.readmitted == list(runners)
-        assert [r for r in caplog.records if r.name == 'orchestrator.merge_lane'] == [], (
-            'every recovered host must leave the tracker, so the next sweep is silent'
-        )
-
-    # -- (b) compat fallback: no readmit --------------------------------------
-
-    async def test_recovery_falls_back_to_clear_quarantine(self, tmp_path):
-        """`readmit` absent → recovery still un-quarantines via clear_quarantine."""
-        runner = self._healthy_runner()
-        alloc = _AllocatorWithoutReadmit({'legacy-host': runner})
-        assert not hasattr(alloc, 'readmit'), 'fixture precondition'
-        scene = _scene_on_double(tmp_path, alloc, 'legacy-host')
-
-        await scene.sweep(advance=60.0)
-        await scene.sweep(advance=60.0)
-
-        assert alloc.cleared == ['legacy-host'], 'the clear_quarantine fallback did not run'
-        assert runner.health.await_count == 1, 'a recovered host must leave the tracker'
-
-    # -- (c) compat fallback: no is_parked ------------------------------------
-
-    async def test_missing_is_parked_treats_the_host_as_unparked(self, tmp_path):
-        """`is_parked` absent → no PARK gate, so recovery is not blocked by it."""
-        runner = MagicMock()
-        runner.health = AsyncMock(return_value=True)
-        # Would VETO recovery if the PARK gate were reached.
-        runner.probe_clean = AsyncMock(return_value=False)
-        alloc = _AllocatorWithoutIsParked(
-            {'legacy-host': runner}, parked={'legacy-host'},
-        )
-        assert not hasattr(alloc, 'is_parked'), 'fixture precondition'
-        scene = _scene_on_double(tmp_path, alloc, 'legacy-host')
-
-        await scene.sweep(advance=60.0)
-        await scene.sweep(advance=60.0)
-
-        assert runner.probe_clean.await_count == 0, (
-            'without is_parked the sweep cannot know the slot is parked, so it '
-            'must not consult the cleanliness probe at all'
-        )
-        assert alloc.readmitted == ['legacy-host']
-        assert runner.health.await_count == 1, 'a recovered host must leave the tracker'
-
-    # -- (d) probe_clean RAISES (vs returning False) ---------------------------
+    # -- (a) probe_clean RAISES (vs returning False) ---------------------------
 
     async def test_probe_clean_raising_leaves_the_host_tracked(self, tmp_path, caplog):
         """A raising probe falls to `except Exception`: host stays tracked + parked."""
@@ -3595,7 +3391,7 @@ class TestReprobeCompatAndErrorPaths:
         assert scene.tracked('good-host') is False
         assert scene.tracked('bad-host') is True
 
-    # -- (e) the except-Exception branch is a DECISION too ---------------------
+    # -- (b) the except-Exception branch is a DECISION too ---------------------
 
     async def test_unexpected_error_emits_one_record_naming_the_host(self, tmp_path, caplog):
         """"No host is silently skipped" must hold for the error branch as well."""
@@ -3614,7 +3410,7 @@ class TestReprobeCompatAndErrorPaths:
         assert recs[0].levelno >= logging.ERROR
         assert recs[0].exc_info is not None, 'logger.exception must attach the traceback'
 
-    # -- (g) the still-unreachable record is RATE-LIMITED (amend of #10) -------
+    # -- (c) the still-unreachable record is RATE-LIMITED (amend of #10) -------
 
     async def test_still_unreachable_is_rate_limited_after_the_first_sweeps(self, tmp_path, caplog):
         """A permanently-gone host must not emit an INFO line every 120s forever."""
