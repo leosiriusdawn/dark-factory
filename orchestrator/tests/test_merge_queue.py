@@ -19885,13 +19885,10 @@ class TestSoftCancelMidVerify:
             # Simulate sole-waiter detach: cancels req.result.
             registry.detach(req.branch.bare_id, req.request_id)
 
-            # Sleep > 2 poll cycles (0.05 s >> 2 × 0.01 s).
-            await asyncio.sleep(0.05)
-
-            # Unblock the mock — on the post-impl path the task is already done
-            # (aborted); on the pre-impl path this lets the verify complete.
-            release_event.set()
-            result = await asyncio.wait_for(task, timeout=5)
+            # The mock verify is never released: the drive returns only if the
+            # abort poll cancels it, and one that never notices the detach
+            # fails at the bound instead of hanging.
+            result = await wait_responsive(task, label='the abandoned verify is aborted')
 
         # (a) result must be False — no advance.
         assert result is False, (
@@ -20838,13 +20835,9 @@ class TestOperatorHalt:
             # Operator halt while the verify is in flight.
             worker.operator_halt('operator halt test')
 
-            # Sleep > 2 poll cycles so the abort-poll loop fires.
-            await asyncio.sleep(0.05)
-
-            # Unblock the mock — on the implemented path the task is already done
-            # (aborted); this just guarantees the mock cannot hang the test.
-            release_event.set()
-            result = await asyncio.wait_for(task, timeout=5)
+            # The mock verify is never released: the drive returns only if the
+            # abort poll cancels it on the halt.
+            result = await wait_responsive(task, label='the halted verify is aborted')
 
         # (a) no advance.
         assert result is False, f'Expected False after operator-halt abort; got {result!r}'

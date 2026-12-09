@@ -359,11 +359,12 @@ class InflightVerifyRun:
         )
         verify_base = await self._publish_verify_base()
         clock = self._lane.clock
+        started_at = clock.monotonic()
+        self._verify_task = asyncio.ensure_future(self._launch(verify_base))
         watch = VerifyProgressWatch.start(
-            clock.monotonic(), cpu_ticks=await clock.verify_cpu_ticks(self._merge_wt),
+            started_at, cpu_ticks=await clock.verify_cpu_ticks(self._merge_wt),
             content_mtime=await clock.newest_content_mtime(self._merge_wt),
         )
-        self._verify_task = asyncio.ensure_future(self._launch(verify_base))
         return await self._await_verdict(self._verify_task, watch)
 
     async def _build_planned_chain(self) -> None:
@@ -516,8 +517,9 @@ class InflightVerifyRun:
         abort trigger: abandon before halt before no progress, so a waiter
         that gave up wins over a simultaneous halt.
 
-        The caller seeds *watch* before the verify task is created, on both
-        lease kinds, so a coasting remote lease gets no free budget window;
+        The caller seeds *watch* after launching the verify and before the
+        first poll, on both lease kinds, so a coasting remote lease gets no
+        free budget window;
         what counts as progress lives once, at
         orchestrator/src/orchestrator/merge_lane/liveness.py::VerifyProgressWatch.
         """
