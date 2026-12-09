@@ -416,7 +416,9 @@ summed test time first, and rows over the cap are counted "not yet filed".
 Rows the caller holds are not filed: the report holds rows under the user's
 home until the home switch (H2) has landed.
 
-**Tickets**, by `skills/_shared/ticket-failure-handling.md`:
+**Tickets**, by `skills/_shared/ticket-failure-handling.md`, with two
+departures, marked below, because a lane command runs again and again with
+no reader to hand a ticket to:
 
 - `created`: filed.
 - `combined`: the key is added to the target task's `x_finding_key`. The
@@ -425,9 +427,12 @@ home until the home switch (H2) has landed.
 - `refused` or `cancelled`: dropped in the run record and never submitted
   again.
 - `failed`: `server_restart` or `unknown_ticket` is resubmitted once, so a
-  key is submitted at most twice. Any other reason is dropped.
+  key is submitted at most twice. Any other reason is dropped. Departure:
+  `unknown_ticket` is resubmitted at any resolve, not only when a second
+  resolve of an open ticket returns it.
 - `pending` or `awaiting_curation`: resolved again at the next attempt,
-  never resubmitted.
+  never resubmitted. Departure: an open ticket is resolved at every attempt
+  until it is decided, not at most twice.
 
 A submitted key stays in the run record until a lookup finds it on a task.
 A key waiting to be resubmitted holds no ticket, so it also leaves once its
