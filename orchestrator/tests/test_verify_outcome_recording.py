@@ -15,8 +15,10 @@ import logging
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
@@ -28,6 +30,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_evidence import VerifySite
 from orchestrator.verify_outcome_store import Outcome, Stage
+from orchestrator.verify_runner import LocalRunner, MergeVerifySpec, UnscopedTypecheckSpec
 
 pytestmark = pytest.mark.medium
 
@@ -289,3 +292,55 @@ def test_a_task_verify_refuses_a_merge_chain(tmp_path):
             tmp_path, _make_config(tmp_path), [], None,
             role='task', task_id='t1', chain_task_ids=('t1', 't2'),
         ))
+
+
+class _ScopedCalls:
+    """A scoped verify that records the options it was handed and passes."""
+
+    def __init__(self) -> None:
+        self.options: list[dict[str, Any]] = []
+
+    async def __call__(self, *_args: Any, **options: Any) -> VerifyResult:
+        self.options.append(options)
+        return VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
+
+
+@dataclass(frozen=True)
+class _CleanGate:
+    """What LocalRunner reads of an unscoped type-check gate that found nothing broken."""
+
+    broken: bool = False
+    checked_tree: str | None = None
+
+
+async def _clean_gate(*_args: Any, **_options: Any) -> _CleanGate:
+    return _CleanGate()
+
+
+def _merge_verify(tmp_path: Path, scoped: _ScopedCalls, **chain: Any) -> VerifyResult:
+    runner = LocalRunner(
+        tmp_path, _make_config(tmp_path), [], None,
+        run_scoped=scoped, run_unscoped=_clean_gate, **chain,
+    )
+    spec = MergeVerifySpec(
+        verify_commands=(), unscoped_typecheck=UnscopedTypecheckSpec(commands=()),
+        task_files=None, verify_env={}, cold_timeout_secs=60.0,
+    )
+    return asyncio.run(runner.run_merge_verify('abc123', spec))
+
+
+class TestLocalRunnerHandsRunScopedTheChain:
+    def test_the_chain_reaches_run_scoped(self, tmp_path):
+        scoped = _ScopedCalls()
+
+        result = _merge_verify(tmp_path, scoped, chain_task_ids=('7', '8'))
+
+        assert result.passed
+        assert [options['chain_task_ids'] for options in scoped.options] == [('7', '8')]
+
+    def test_without_a_chain_run_scoped_gets_no_chain_keyword(self, tmp_path):
+        scoped = _ScopedCalls()
+
+        _merge_verify(tmp_path, scoped)
+
+        assert scoped.options and all('chain_task_ids' not in options for options in scoped.options)
