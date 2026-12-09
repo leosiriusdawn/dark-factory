@@ -37,6 +37,7 @@ from _seed_script_stubs import seed_default_warm_base
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import BranchResetError, GitOps, WorktreeInfo, _run
+from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -488,30 +489,11 @@ class TestRequeueReuseSitesRouteThroughGuard:
             'branch commit must survive the live-requeue (warm-lane) reuse rebase'
         )
 
-    async def test_acquire_warm_lane_propagates_branch_reset(
-        self, git_repo: Path, monkeypatch,
-    ):
-        """BranchResetError must PROPAGATE out of the production entry point
-        ``acquire_warm_lane`` — not be flattened into
-        ``WarmLaneUnavailable.FAULT`` by ``_acquire_warm_lane_impl``'s broad
-        ``except Exception`` (git_ops.py:4073).
-
-        ``test_reuse_warm_lane_raises_on_wipe`` above calls
-        ``_reuse_warm_lane`` directly, bypassing that broad handler, so it
-        cannot by itself prove the wipe reaches the branch_reset escalation
-        end-to-end. This test drives the wipe through the disk-backstop
-        reuse route (route 2) — the same route proven by
-        test_git_ops.py's ``TestAcquireDiskBackstopReuseDetachedRebind``
-        (test_git_ops.py:8523) — so ``_reuse_warm_lane``'s BranchResetError
-        must escape ``_acquire_warm_lane_impl``'s try/except rather than
-        being swallowed into a FAULT enum.
-
-        RED (step-7): the broad ``except Exception`` at git_ops.py:4073
-        still catches BranchResetError, so ``acquire_warm_lane`` returns
-        ``WarmLaneUnavailable.FAULT`` instead of raising, and
-        ``pytest.raises`` fails. GREEN after step-8 adds a targeted
-        ``except BranchResetError: raise`` clause before the broad handler.
-        """
+    async def _released_lane_with_one_commit(
+        self, git_repo: Path,
+    ) -> tuple[GitOps, Path, str]:
+        """A released 'WLW' lane one commit over main whose re-acquire takes
+        the disk-backstop reuse route; returns (git_ops, lane, main head)."""
         import json as _json
 
         seed_default_warm_base(git_repo)
@@ -552,6 +534,35 @@ class TestRequeueReuseSitesRouteThroughGuard:
 
         # release_warm_lane: detach + retain task/WLW (WIP > 0) + FREE.
         await warm_git_ops.release_warm_lane(lane, 'WLW')
+        return warm_git_ops, lane, main_head
+
+    async def test_acquire_warm_lane_propagates_branch_reset(
+        self, git_repo: Path, monkeypatch,
+    ):
+        """BranchResetError must PROPAGATE out of the production entry point
+        ``acquire_warm_lane`` — not be flattened into
+        ``WarmLaneUnavailable.FAULT`` by ``_acquire_warm_lane_impl``'s broad
+        ``except Exception`` (git_ops.py:4073).
+
+        ``test_reuse_warm_lane_raises_on_wipe`` above calls
+        ``_reuse_warm_lane`` directly, bypassing that broad handler, so it
+        cannot by itself prove the wipe reaches the branch_reset escalation
+        end-to-end. This test drives the wipe through the disk-backstop
+        reuse route (route 2) — the same route proven by
+        test_git_ops.py's ``TestAcquireDiskBackstopReuseDetachedRebind``
+        (test_git_ops.py:8523) — so ``_reuse_warm_lane``'s BranchResetError
+        must escape ``_acquire_warm_lane_impl``'s try/except rather than
+        being swallowed into a FAULT enum.
+
+        RED (step-7): the broad ``except Exception`` at git_ops.py:4073
+        still catches BranchResetError, so ``acquire_warm_lane`` returns
+        ``WarmLaneUnavailable.FAULT`` instead of raising, and
+        ``pytest.raises`` fails. GREEN after step-8 adds a targeted
+        ``except BranchResetError: raise`` clause before the broad handler.
+        """
+        warm_git_ops, lane, main_head = await self._released_lane_with_one_commit(
+            git_repo,
+        )
 
         monkeypatch.setattr(warm_git_ops, 'rebase_onto_main', _wipe_via_reset)
 
@@ -562,6 +573,26 @@ class TestRequeueReuseSitesRouteThroughGuard:
             "the guard's restore must preserve the committed work even when "
             'routed through the production acquire_warm_lane entry'
         )
+
+    async def test_acquire_warm_lane_propagates_a_wedged_rebase(
+        self, git_repo: Path, monkeypatch,
+    ):
+        """A resume rebase whose abort wedged must reach TaskWorkflow.run(),
+        not be flattened into WarmLaneUnavailable.FAULT (task 5697)."""
+        warm_git_ops, lane, main_head = await self._released_lane_with_one_commit(
+            git_repo,
+        )
+
+        async def _wedged_rebase(worktree: Path, onto: str | None = None) -> bool:
+            raise WedgedWorktreeError(AbortOutcome(
+                verb='rebase', worktree=lane, rc=128, stdout='',
+                stderr='fatal: injected', wedged=True,
+            ))
+
+        monkeypatch.setattr(warm_git_ops, 'rebase_onto_main', _wedged_rebase)
+
+        with pytest.raises(WedgedWorktreeError):
+            await warm_git_ops.acquire_warm_lane('WLW', main_head)
 
     async def _resumable_lane_with_one_commit(
         self, git_repo: Path, monkeypatch, *, rebinds_onto: str,
