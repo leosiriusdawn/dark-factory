@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import enum
 import ipaddress
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import PurePosixPath
-from typing import TypeAlias
+from typing import NoReturn, TypeAlias
 
 _PORT_RANGE = range(0, 65536)
 
@@ -35,15 +36,25 @@ class PathAccessKind(enum.StrEnum):
     """Its existence or metadata asked, without its content."""
 
 
+def _refuse(field: str, requirement: str, value: object) -> NoReturn:
+    raise ValueError(f'{field} must {requirement}, got {value!r}')
+
+
 def _require_plain_path(field: str, path: PurePosixPath, *, absolute: bool = True) -> None:
     if path.is_absolute() != absolute or '..' in path.parts:
         shape = 'an absolute' if absolute else 'a repo-relative'
-        raise ValueError(f"{field} must be {shape} path without '..', got {str(path)!r}")
+        _refuse(field, f"be {shape} path without '..'", str(path))
+
+
+def _require_covering_none(field: str, path: PurePosixPath, places: Iterable[PurePosixPath]) -> None:
+    covered = sorted(str(place) for place in places if place.is_relative_to(path))
+    if covered:
+        _refuse(field, f'not lie at or above {covered}', str(path))
 
 
 def _require_port(field: str, port: int) -> None:
     if port not in _PORT_RANGE:
-        raise ValueError(f'{field} must lie in 0..65535, got {port}')
+        _refuse(field, 'lie in 0..65535', port)
 
 
 @dataclass(frozen=True)
@@ -63,7 +74,7 @@ class Connection:
 
     def __post_init__(self) -> None:
         if not self.host:
-            raise ValueError('host must not be empty')
+            _refuse('host', 'not be empty', self.host)
         _require_port('port', self.port)
 
 
@@ -100,7 +111,7 @@ class TrackedTree:
                 _require_plain_path(field, path, absolute=False)
         both = sorted(self.files & self.gitlinks)
         if both:
-            raise ValueError(f'gitlinks must not also be files, got {[str(path) for path in both]}')
+            _refuse('gitlinks', 'not also be files', [str(path) for path in both])
 
     @cached_property
     def _directories(self) -> frozenset[PurePosixPath]:
@@ -154,11 +165,19 @@ PLATFORM_PATHS = tuple(
     )
 )
 """The platform's own files, each entry covering itself and everything beneath it; the toolchain covers them."""
+OFF_PLATFORM_PATHS = tuple(PurePosixPath(entry) for entry in ('/etc/gitattributes', '/etc/gitconfig', '/usr/local'))
+"""Ruled off the platform list: tools installed by hand, and git's system configuration, which is masked rather
+than ignored. One that exists is on no list."""
 
 
 @dataclass(frozen=True)
 class Layout:
-    """Where things are, constant for a whole session."""
+    """Where things are, constant for a whole session.
+
+    No two rows claim one place: no toolchain root lies at or above the checkout root, a platform entry or a
+    path ruled off the platform list, and the test temp lies outside the checkout. The checkout may lie under
+    either temp, as a fixture repository does.
+    """
 
     root: PurePosixPath
     tree: TrackedTree
@@ -170,7 +189,11 @@ class Layout:
         _require_plain_path('root', self.root)
         for toolchain_root in self.toolchain_roots:
             _require_plain_path('toolchain_roots', toolchain_root)
+            hidden = (self.root, *PLATFORM_PATHS, *OFF_PLATFORM_PATHS)
+            _require_covering_none('toolchain_roots', toolchain_root, hidden)
         _require_plain_path('test_temp', self.test_temp)
+        if self.test_temp.is_relative_to(self.root):
+            _refuse('test_temp', f'lie outside the checkout root {str(self.root)!r}', str(self.test_temp))
         _require_plain_path('system_temp', self.system_temp)
 
     @cached_property

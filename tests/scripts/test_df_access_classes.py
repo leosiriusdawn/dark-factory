@@ -88,6 +88,42 @@ def test_a_layout_of_absolute_plain_places_is_built() -> None:
     assert layout.tree is TREE
 
 
+@pytest.mark.parametrize(
+    'toolchain_root',
+    [
+        pytest.param(ROOT, id='at-the-checkout-root'),
+        pytest.param(P('/home/u/src'), id='above-the-checkout-root'),
+        pytest.param(P('/'), id='the-filesystem-root'),
+        pytest.param(P('/usr'), id='above-platform-entries-as-a-system-interpreter-prefix-is'),
+        pytest.param(P('/usr/lib'), id='at-a-platform-entry'),
+        pytest.param(P('/usr/local'), id='at-usr-local-ruled-off-the-platform-list'),
+        pytest.param(P('/etc/gitconfig'), id='at-git-system-configuration-ruled-off-the-platform-list'),
+    ],
+)
+def test_a_layout_refuses_a_toolchain_root_that_would_hide_a_place_of_another_row(toolchain_root: PurePosixPath) -> None:
+    with pytest.raises(ValueError) as excinfo:
+        Layout(**{**LAYOUT_FIELDS, 'toolchain_roots': (ROOT / '.venv', toolchain_root)})
+    _refusal_names(excinfo, 'toolchain_roots', toolchain_root)
+
+
+@pytest.mark.parametrize(
+    'toolchain_root',
+    [
+        pytest.param(P('/usr/lib/python3.13'), id='below-a-platform-entry'),
+        pytest.param(P('/usr/local/lib/python3.12'), id='below-usr-local'),
+    ],
+)
+def test_a_layout_accepts_a_toolchain_root_below_a_listed_place(toolchain_root: PurePosixPath) -> None:
+    assert Layout(**{**LAYOUT_FIELDS, 'toolchain_roots': (toolchain_root,)}).toolchain_roots == (toolchain_root,)
+
+
+@pytest.mark.parametrize('test_temp', [ROOT, ROOT / '.pytest-tmp'], ids=['at-the-checkout-root', 'inside-the-checkout'])
+def test_a_layout_refuses_a_test_temp_at_or_below_the_checkout_root(test_temp: PurePosixPath) -> None:
+    with pytest.raises(ValueError) as excinfo:
+        Layout(**{**LAYOUT_FIELDS, 'test_temp': test_temp})
+    _refusal_names(excinfo, 'test_temp', test_temp)
+
+
 @pytest.mark.parametrize('bad', BAD_PATHS)
 def test_a_unix_socket_refuses_a_path_that_is_not_absolute_and_plain(bad: PurePosixPath) -> None:
     with pytest.raises(ValueError) as excinfo:
@@ -366,6 +402,21 @@ def test_every_row_has_a_case() -> None:
     covered = {row for _, _, row, _ in CASES}
 
     assert covered == set(Row), sorted(row.name for row in set(Row) - covered)
+
+
+@pytest.mark.parametrize(
+    'root',
+    [
+        pytest.param(P('/tmp/pytest-of-u/pytest-7/test_x0/repo'), id='under-the-system-temp'),
+        pytest.param(P('/tmp/pytest-of-u/basetemp/test_x0/repo'), id='under-the-test-temp'),
+    ],
+)
+def test_a_fixture_checkout_under_a_temp_keeps_its_rows(root: PurePosixPath) -> None:
+    layout = Layout(**{**LAYOUT_FIELDS, 'root': root, 'toolchain_roots': (root / '.venv',)})
+
+    assert access_classes.classify(_read(f'{root}/pkg/a.py'), layout, PROCESS_TREE) is Row.TRACKED_FILE
+    assert access_classes.classify(_read(f'{root}/data/x.json'), layout, PROCESS_TREE) is Row.UNTRACKED_STATE
+    assert access_classes.classify(_read(f'{root.parent}/f'), layout, PROCESS_TREE) is Row.SCRATCH
 
 
 def test_classify_refuses_a_value_that_is_no_access_naming_it() -> None:
