@@ -19,8 +19,10 @@ _BODIES = {
 }
 
 
-def _refusal(status: int) -> ProviderRefusalRecord:
-    return ProviderRefusalRecord(role='implementer', status=status, message=_BODIES[status])
+def _refusal(status: int, later: int = 0) -> ProviderRefusalRecord:
+    return ProviderRefusalRecord(
+        role='implementer', status=status, message=_BODIES[status], later_candidate_invocations=later,
+    )
 
 
 @pytest.mark.parametrize('model', ['mimo-v2.6-pro', 'mimo-v2.6-flash'])
@@ -31,6 +33,14 @@ def test_mimo_fails_safe_on_an_uncaptured_refusal(model: str, status: int) -> No
 
 def test_no_refusal_is_no_exhaustion() -> None:
     assert plan_exhausted('mimo-v2.6-pro', []) is False
+
+
+def test_a_refusal_the_run_recovered_from_is_no_exhaustion() -> None:
+    assert plan_exhausted('mimo-v2.6-pro', [_refusal(503, later=1)]) is False
+
+
+def test_the_refusal_of_the_last_candidate_invocation_is_judged() -> None:
+    assert plan_exhausted('mimo-v2.6-pro', [_refusal(503, later=3), _refusal(403, later=0)]) is True
 
 
 @pytest.mark.parametrize('model', ['glm-5.3', 'glm-5.3-flash'])

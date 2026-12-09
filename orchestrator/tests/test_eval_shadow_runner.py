@@ -24,7 +24,7 @@ import pytest
 from _briefing_helpers import MEMORY_TRANSPORT
 from _git_fixtures import seed_repo
 from _workflow_helpers import PLAN, AgentStub
-from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AgentResult
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.token_pricing import TokenUsage
@@ -437,8 +437,12 @@ def _candidate_usage(usage: TokenUsage) -> dict[str, Any]:
     }
 
 
-def _refusal(status: int) -> dict[str, Any]:
-    return {'role': 'implementer', 'status': status, 'message': f'API Error: {status} {{"error":{{"message":"uncaptured"}}}}'}
+def _refusal(status: int, later: int = 0) -> dict[str, Any]:
+    return {
+        'role': 'implementer', 'status': status,
+        'message': f'API Error: {status} {{"error":{{"message":"uncaptured"}}}}',
+        'later_candidate_invocations': later,
+    }
 
 
 def _clock(*instants: datetime) -> Callable[[], datetime]:
@@ -480,6 +484,35 @@ async def test_a_real_mimo_cell_is_charged_for_its_implementer_and_debugger_toke
 
 
 @pytest.mark.asyncio
+async def test_a_mimo_refusal_the_run_recovered_from_is_scored_not_braked(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents = AgentStub()
+    refused = AgentResult(success=False, output='API Error: 503 upstream', api_error_status=503)
+
+    async def first_implementer_refused(*args: Any, **kwargs: Any):
+        result = await agents.invoke_agent(*args, **kwargs)
+        first_implementer = agents.calls[-1] == 'implementer' and agents.calls.count('implementer') == 1
+        return refused if first_implementer else result
+
+    monkeypatch.setattr('orchestrator.workflow.invoke_agent', first_implementer_refused)
+    monkeypatch.setattr(
+        MEMORY_TRANSPORT, AsyncMock(side_effect=ConnectionRefusedError(111, 'Connection refused')),
+    )
+
+    run = await _run(rig.runner(verify_commands={**_GATES, 'test': 'false'}), _subscription(rig, _MIMO))
+
+    assert 'debugger' in agents.calls
+    assert run.result_path is not None
+    persisted = json.loads(run.result_path.read_text())
+    assert persisted['outcome'] != 'done'
+    assert run.end is RunEnd.COMPLETED
+    [record] = persisted['metrics']['candidate_refusals']
+    assert (record['role'], record['status']) == ('implementer', 503)
+    assert record['later_candidate_invocations'] >= 1
+
+
+@pytest.mark.asyncio
 async def test_a_metered_cell_is_charged_no_credits(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> None:
     metrics = {'candidate_usage': _candidate_usage(TokenUsage(**_IMPLEMENTER_TOKENS))}
     monkeypatch.setattr('orchestrator.evals.shadow_runner.run_shadow_eval', _RecordingEval('done', metrics))
@@ -501,6 +534,8 @@ _ABSENT = object()
     (_MIMO, CostBasis.SUBSCRIPTION, runner.CAP_PATIENCE_SPENT_OUTCOME, [_refusal(429)], RunEnd.USAGE_CAP),
     (_MIMO, CostBasis.SUBSCRIPTION, 'blocked', [], RunEnd.COMPLETED),
     (_MIMO, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, _ABSENT, RunEnd.PROVIDER_LIMIT),
+    (_MIMO, CostBasis.SUBSCRIPTION, 'blocked', [_refusal(503, later=2)], RunEnd.COMPLETED),
+    (_MIMO, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429, later=1)], RunEnd.PROVIDER_LIMIT),
     (_GLM, CostBasis.SUBSCRIPTION, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
     (_CANDIDATE, CostBasis.METERED, runner.PROVIDER_LIMIT_OUTCOME, [_refusal(429)], RunEnd.PROVIDER_LIMIT),
 ])
