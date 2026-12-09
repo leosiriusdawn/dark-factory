@@ -13,7 +13,8 @@ It also holds the shared Bash-capable carrier set and predicate
 (``BASH_CAPABLE_UNPINNED_ROLES``, ``bash_capable_unpinned``) that every block
 spliced through harness_guidance.py::BASH_CAPABLE_ROLE_PREAMBLE derives from, the
 derived literal-prompt sets (``UNPINNED_ROLES``, ``READ_ONLY_UNPINNED_ROLES``) for
-blocks spliced into every literal-prompt role, and the
+blocks spliced into every literal-prompt role, the sandboxed-writer predicate
+(``is_sandboxed_writer``) that the sandbox-recovery splices derive from, and the
 preamble-tail contract (``PreambleTailBlock`` + ``PreambleTailContractTests``),
 which a new tail block adopts with one subclass instead of cloning its tests.
 
@@ -93,6 +94,17 @@ BASH_CAPABLE_UNPINNED_ROLES = frozenset({
 def bash_capable_unpinned(role: AgentRole) -> bool:
     """The capability BASH_CAPABLE_UNPINNED_ROLES derives from; `Bash(git:*)` does not qualify."""
     return role.prompt_spec is None and 'Bash' in role.allowed_tools
+
+
+def is_sandboxed_writer(role: AgentRole) -> bool:
+    """A role that runs inside the OS sandbox AND may edit files.
+
+    Guidance about recovering from the sandbox's write limits (scope boundary,
+    undeletable pick markers) is for the roles that write; the sandboxed
+    read-only roles (architect, reviewer, judge) disallow Edit and are told
+    they are read-only, so that guidance would be dead weight in their prompts.
+    """
+    return role.sandboxed and 'Edit' not in role.disallowed_tools
 
 
 #: Every role whose system_prompt is literal text a splice reliably reaches (not PromptSpec-backed), derived from ROLES.

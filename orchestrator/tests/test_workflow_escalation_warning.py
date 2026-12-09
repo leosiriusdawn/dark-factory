@@ -17,7 +17,7 @@ from _workflow_helpers import fixed_prompt
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, ROLES
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, SandboxConfig
 from orchestrator.workflow import _ESCALATION_CAPABLE_ROLES, TaskWorkflow
 
 
@@ -40,6 +40,9 @@ def _make_workflow(*, escalation_queue=None) -> TaskWorkflow:
     cfg.max_amendment_rounds = 1
     cfg.lock_depth = 2
     cfg.steward_completion_timeout = 300.0
+    # _invoke runs over a fake cwd with no linked-worktree gitdir file, which
+    # compute_write_set cannot parse; these tests are not about the sandbox.
+    cfg.sandbox = SandboxConfig(enabled=False)
 
     return TaskWorkflow(
         assignment=assignment,
