@@ -17,6 +17,7 @@ the fail-safe wiring. NOT Hook A re-read (γ/η) nor the TTL gc flip (α).
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -42,6 +43,8 @@ _SURVIVING_UUID = 'ssssssss-2222-2222-2222-222222222222'
 _UNRELATED_UUID = 'uuuuuuuu-3333-3333-3333-333333333333'
 _DECIDED_AT = '2026-07-01T00:00:00+00:00'
 _EXPIRES_AT = '2026-09-29T00:00:00+00:00'
+_GRAPH_MUTATIONS_LOGGER = 'fused_memory.services.graph_mutations'
+_HOOK_FAILED_LOG = 'standing-decision invalidation hook failed'
 
 
 async def _seed_active_decision(ledger, *, entity_uuid, edge_count=5):
@@ -170,13 +173,19 @@ class TestExpireStandingDecisionsForMerge:
         assert await _expired_row(ledger, _UNRELATED_UUID) is None
 
     @pytest.mark.asyncio
-    async def test_an_unwired_ledger_leaves_the_merge_whole(self, mock_config):
-        """(d) recon_ledger unwired ⇒ the hook does not run and the merge still returns its result."""
+    async def test_an_unwired_ledger_leaves_the_merge_whole(self, mock_config, caplog):
+        """(d) recon_ledger unwired ⇒ the hook is a no-op, not a swallowed failure,
+        and the merge still returns its result."""
         mutations = build_graph_mutations(mock_config, _merging_graph(), recon_ledger=None)
 
-        result = await _merge(mutations)
+        with caplog.at_level(logging.WARNING, logger=_GRAPH_MUTATIONS_LOGGER):
+            result = await _merge(mutations)
 
         assert result == _MERGE_RESULT
+        assert not [
+            record for record in caplog.records
+            if _HOOK_FAILED_LOG in record.getMessage()
+        ]
 
     @pytest.mark.asyncio
     async def test_both_merged_uuids_expire_and_the_unrelated_row_stays(
