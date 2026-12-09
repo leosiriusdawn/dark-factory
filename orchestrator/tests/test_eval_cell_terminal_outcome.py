@@ -27,7 +27,7 @@ from orchestrator.evals.live_fixture import build_live_fixture
 from orchestrator.evals.metrics import EndpointKind
 from orchestrator.evals.results import ResultStore
 from orchestrator.workflow import TaskWorkflow
-from orchestrator.workflow_types import TerminalReport
+from orchestrator.workflow_types import TerminalReport, WorkflowState
 
 pytestmark = pytest.mark.medium
 
@@ -50,6 +50,8 @@ class _ImplementerFails(AgentStub):
     """
 
     def __init__(self, *answers: AgentResult | BaseException) -> None:
+        if not answers:
+            raise ValueError('_ImplementerFails needs at least one answer')
         super().__init__()
         self._answers = list(answers)
 
@@ -174,6 +176,7 @@ async def test_a_429_superseded_by_a_retry_aborted_iteration_is_not_a_provider_l
     outcome = await cell.run(_ENDPOINT)
 
     assert outcome == 'blocked'
+    assert cell.report.blocked_from_phase is WorkflowState.EXECUTE
     assert cell.report.api_error_status is None
 
 
