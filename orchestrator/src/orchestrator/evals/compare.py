@@ -27,6 +27,7 @@ from .measurement import (
     measured_call,
     require_answer_iff_measured,
 )
+from .outcome import EvalOutcome, is_excluded_outcome
 from .results import EvalResult
 from .scoring import quality_from_reviews
 from .snapshots import get_diff
@@ -36,7 +37,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-OUTCOME_PRIORITY = {'done': 3, 'blocked': 2, 'timeout': 1}
+OUTCOME_PRIORITY: Mapping[str, int] = {EvalOutcome.DONE: 3, EvalOutcome.BLOCKED: 2, EvalOutcome.TIMEOUT: 1}
 
 
 # ---------------------------------------------------------------------------
@@ -142,8 +143,12 @@ def pick_best_result(results: list[EvalResult]) -> EvalResult | None:
     Priority: results with actual code changes first (gives the assessor
     something to compare), then composite_score, then outcome priority,
     then lines_changed (more work = more informative diff).
+
+    An excluded cell says nothing of its candidate, so it is never picked,
+    and a group holding only excluded cells is no contest.
     """
-    if not results:
+    measured = [r for r in results if not is_excluded_outcome(r.outcome)]
+    if not measured:
         return None
 
     def key(r: EvalResult) -> tuple[int, float, int, int]:
@@ -155,7 +160,7 @@ def pick_best_result(results: list[EvalResult]) -> EvalResult | None:
             r.metrics.get('lines_changed', 0),
         )
 
-    return max(results, key=key)
+    return max(measured, key=key)
 
 
 # ---------------------------------------------------------------------------
@@ -717,7 +722,7 @@ async def compare_models(
             no_contest += 1
             missing = group_b_name if best_b is None else group_a_name
             logger.info(
-                'Skipping %s: %s has no results (no contest)', task_id, missing,
+                'Skipping %s: %s has no candidate-measuring results (no contest)', task_id, missing,
             )
             continue
 
