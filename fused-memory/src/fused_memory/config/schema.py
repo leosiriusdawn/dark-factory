@@ -193,6 +193,9 @@ _MIRROR_FORCE_EXIT_BUDGET = 75.0
 _MIRROR_SYSTEMD_TIMEOUT_STOP_SECS = 90.0
 
 
+LoggerLevelName = Literal['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
+
+
 class ServerConfig(BaseModel):
     """Server configuration."""
 
@@ -239,6 +242,16 @@ class ServerConfig(BaseModel):
     recon_report_port: int = Field(
         default=8003,
         description='Second uvicorn port for the recon_report MCP namespace (PRD §12 OQ1)',
+    )
+    log_levels: dict[str, LoggerLevelName] = Field(
+        default_factory=dict,
+        description=(
+            "Maps a logger's dotted name to a level. Applied once at startup, after the "
+            'code-owned pins in server/main.py, so an entry overrides them. Restart-tier: '
+            'reload_config reports a change under restart_required. Also settable from the '
+            'environment as the JSON value of SERVER__LOG_LEVELS. Recipe: OPERATIONS.md '
+            "§\"Raising one fused-memory logger's level\"."
+        ),
     )
 
     @model_validator(mode='after')
