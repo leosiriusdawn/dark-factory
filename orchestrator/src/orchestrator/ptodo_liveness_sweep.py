@@ -73,7 +73,7 @@ def _fold_whitespace(text: str) -> str:
 
 
 def fingerprint(path: str, summary: str) -> str:
-    """A copy of reify crates/reify-audit/src/ptodo.rs::fingerprint, the rule's home."""
+    """A copy of reify crates/reify-audit/src/model.rs::Finding::fingerprint, the rule's home."""
     kind, separator, after_kind = summary.partition(':')
     if not separator:
         return f'{path} :: {summary} :: '
@@ -95,7 +95,7 @@ class Severity(StrEnum):
 
 @dataclass(frozen=True)
 class PtodoFinding:
-    """One task-DB-dependent PTodo finding; ``path`` is reify's ``task_id`` (a file, or a task id)."""
+    """One task-DB-dependent PTodo finding; ``path`` is reify's ``subject_key`` (a file, or a task id)."""
 
     path: str
     severity: Severity
@@ -126,27 +126,20 @@ def _first_json_array(stderr: str) -> list | None:
     return None
 
 
-def _is_located_in_tree(path: str, evidence: list) -> bool:
-    return any(
-        isinstance(item, dict) and isinstance(item.get('File'), dict) and item['File'].get('path') == path
-        for item in evidence
-    )
-
-
 def _read_entry(entry: object) -> tuple[str, PtodoFinding] | None:
-    """One findings-array entry as (pattern, finding), or None when it lacks reify's ``model.rs::Finding`` shape."""
+    """One findings-array entry as (pattern, finding), or None when it lacks reify's ``model.rs::FindingWire`` shape."""
     if not isinstance(entry, dict):
         return None
-    pattern, path, severity, summary = (entry.get(key) for key in ('pattern', 'task_id', 'severity', 'summary'))
-    evidence = entry.get('evidence', [])
+    pattern, subject, path, severity, summary = (
+        entry.get(key) for key in ('pattern', 'subject', 'subject_key', 'severity', 'summary')
+    )
     if not (
-        isinstance(pattern, str) and isinstance(path, str) and isinstance(summary, str)
-        and isinstance(severity, str) and severity in Severity and isinstance(evidence, list)
+        isinstance(pattern, str) and isinstance(subject, dict) and isinstance(path, str)
+        and isinstance(summary, str) and isinstance(severity, str) and severity in Severity
     ):
         return None
     return pattern, PtodoFinding(
-        path=path, severity=Severity(severity), summary=summary,
-        located_in_tree=_is_located_in_tree(path, evidence),
+        path=path, severity=Severity(severity), summary=summary, located_in_tree=subject == {'path': path},
     )
 
 
