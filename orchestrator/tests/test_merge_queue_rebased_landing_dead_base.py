@@ -767,11 +767,11 @@ class TestDispatchedRebasedHeadGateAttempts:
     async def test_a_main_moving_inside_every_verify_exhausts_the_cap_and_cascades_the_successor(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
-        scene = _LockstepMainMoveScene(git_repo, 'cap-a', remote_name='remote-cap')
+        scene = _LockstepMainMoveScene(git_repo, 'cap-a', successor='cap-b', remote_name='remote-cap')
         remote = scene.remote
         store = _LateArrivalFakeEventStore()
 
-        async with _running_lane(git_ops, verifier=scene, event_store=store) as (lane, queue):
+        async with _running_lane_with_run(git_ops, verifier=scene, event_store=store) as (lane, queue, run):
             try:
                 _inject_two_host_allocator(lane, remote)
                 cap = lane.MAX_CAS_RETRIES
@@ -780,9 +780,10 @@ class TestDispatchedRebasedHeadGateAttempts:
                 await queue.put(req_a)
                 await queue.put(req_b)
 
-                outcome_a = await wait_responsive(req_a.result, label='cap-a outcome')
+                await scene.step_rounds(run, lane, rounds=cap + 1, unresolved=(req_a, req_b))
+                outcome_a = await run.outcome(req_a, timeout=None)
                 scene.end_lockstep()
-                outcome_b = await wait_responsive(req_b.result, label='cap-b outcome')
+                outcome_b = await run.outcome(req_b, timeout=None)
             finally:
                 scene.end_lockstep()
 
