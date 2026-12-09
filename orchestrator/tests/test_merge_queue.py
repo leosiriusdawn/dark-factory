@@ -19815,7 +19815,7 @@ class TestSoftCancelMidVerify:
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
     ):
-        """Scenario A (step-3 RED): mid-verify cancel aborts the wasted verify.
+        """Scenario A: a mid-verify cancel aborts the wasted verify.
 
         With VERIFY_ABANDON_POLL_SECS=0.01, after detach() fires while
         run_scoped_verification is blocked, _verify_and_advance must:
@@ -19823,8 +19823,8 @@ class TestSoftCancelMidVerify:
           - clean up merge_wt,
           - return False without advancing main.
 
-        RED today (pre-impl): no abort poll — the verify runs to completion
-        (completed becomes True, main advances) so assertions (a)/(b)/(d) fail.
+        The blocked verify is never released, so a drive whose abort poll
+        misses the detach fails at the wait bound instead of hanging.
         """
         wt = await _make_branch_with_file(
             git_ops, 'sc-a', 'sc_a.py', 'y = 2\n',
@@ -19857,14 +19857,17 @@ class TestSoftCancelMidVerify:
         )
 
         verify_started = asyncio.Event()
-        release_event = asyncio.Event()
-        completed = False
+        never_released = asyncio.Event()
+        verify_cancelled = False
 
         async def _blocking_verify(_merge_wt, _cfg, _module_configs, **_kwargs):
-            nonlocal completed
+            nonlocal verify_cancelled
             verify_started.set()
-            await release_event.wait()
-            completed = True
+            try:
+                await never_released.wait()
+            except asyncio.CancelledError:
+                verify_cancelled = True
+                raise
             return _real_pass(summary='')
 
         with (
@@ -19883,21 +19886,18 @@ class TestSoftCancelMidVerify:
             # Simulate sole-waiter detach: cancels req.result.
             registry.detach(req.branch.bare_id, req.request_id)
 
-            # Sleep > 2 poll cycles (0.05 s >> 2 × 0.01 s).
-            await asyncio.sleep(0.05)
-
-            # Unblock the mock — on the post-impl path the task is already done
-            # (aborted); on the pre-impl path this lets the verify complete.
-            release_event.set()
-            result = await asyncio.wait_for(task, timeout=5)
+            # The mock verify is never released: the drive returns only if the
+            # abort poll cancels it, and one that never notices the detach
+            # fails at the bound instead of hanging.
+            result = await wait_responsive(task, label='the abandoned verify is aborted')
 
         # (a) result must be False — no advance.
         assert result is False, (
             f'Expected False (no advance after abort); got {result!r}'
         )
-        # (b) verify must NOT have completed — wasted compute was aborted.
-        assert not completed, (
-            'Verify must be aborted before completion; completed flag must remain False'
+        # (b) the wasted compute was aborted: the blocked verify was cancelled.
+        assert verify_cancelled, (
+            'the in-flight verify must be cancelled, not left pending'
         )
         # (c) abandoned log must appear.
         assert 'abandoned by waiter' in caplog.text, (
@@ -20811,14 +20811,17 @@ class TestOperatorHalt:
         )
 
         verify_started = asyncio.Event()
-        release_event = asyncio.Event()
-        completed = False
+        never_released = asyncio.Event()
+        verify_cancelled = False
 
         async def _blocking_verify(_merge_wt, _cfg, _module_configs, **_kwargs):
-            nonlocal completed
+            nonlocal verify_cancelled
             verify_started.set()
-            await release_event.wait()
-            completed = True
+            try:
+                await never_released.wait()
+            except asyncio.CancelledError:
+                verify_cancelled = True
+                raise
             return _real_pass(summary='')
 
         with (
@@ -20836,18 +20839,14 @@ class TestOperatorHalt:
             # Operator halt while the verify is in flight.
             worker.operator_halt('operator halt test')
 
-            # Sleep > 2 poll cycles so the abort-poll loop fires.
-            await asyncio.sleep(0.05)
-
-            # Unblock the mock — on the implemented path the task is already done
-            # (aborted); this just guarantees the mock cannot hang the test.
-            release_event.set()
-            result = await asyncio.wait_for(task, timeout=5)
+            # The mock verify is never released: the drive returns only if the
+            # abort poll cancels it on the halt.
+            result = await wait_responsive(task, label='the halted verify is aborted')
 
         # (a) no advance.
         assert result is False, f'Expected False after operator-halt abort; got {result!r}'
-        # (b) verify must NOT have completed — wasted compute aborted.
-        assert not completed, 'Verify must be aborted before completion'
+        # (b) the wasted compute was aborted: the blocked verify was cancelled.
+        assert verify_cancelled, 'the in-flight verify must be cancelled, not left pending'
         # (c) operator-halt log emitted.
         assert 'operator halt' in caplog.text.lower(), (
             f'Expected operator-halt log; got: {caplog.text!r}'
