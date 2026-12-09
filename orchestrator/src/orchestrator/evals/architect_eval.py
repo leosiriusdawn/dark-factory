@@ -18,13 +18,23 @@ from typing import Any
 from shared.account_reserve import WorkClass, WorkKind
 from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_with_cap_retry
 
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import ARCHITECT
+from orchestrator.agents.sandbox_dispatch import SandboxUnavailable
 from orchestrator.agents.token_pricing import TokenUsage
+from orchestrator.agents.write_set import (
+    WriteSet,
+    compute_write_set,
+    ensure_sandbox_dirs,
+    sandbox_tool_env,
+)
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
+from orchestrator.mcp.plan_tools import deliver_markup_outbox
 from orchestrator.workflow import _inject_plan_tools_mcp, _meta_root_for_worktree
 
+from .cell_sandbox import bind_cell_sandbox_backend
 from .configs import EvalConfig
 from .eval_gate import (
     GateFactory,
@@ -80,7 +90,7 @@ CANDIDATE_ATTRIBUTABLE_CAUSES = frozenset({UnmeasuredCause.TIMEOUT})
 """Architect causes that still asked the candidate, so they never taint a cell."""
 
 
-def architect_eval_mcp_scope(worktree: Path) -> dict[str, Any]:
+def architect_eval_mcp_scope(worktree: Path, *, markup_outbox: bool = False) -> dict[str, Any]:
     """The ONLY MCP an eval architect may reach: plan-tools, strictly scoped.
 
     The PAIR is the invariant (task 4757). A plan-tools config without the
@@ -89,11 +99,14 @@ def architect_eval_mcp_scope(worktree: Path) -> dict[str, Any]:
 
     The meta root is also the task root, matching ``open_eval_artifacts``:
     parallel trials of one task id must not share ``.task-meta/task-<id>``.
+
+    *markup_outbox* launches plan-tools with its outbox, which a sandboxed
+    architect needs (task 7927).
     """
     meta_root = _meta_root_for_worktree(worktree)
     return {
         'mcp_config': _inject_plan_tools_mcp(
-            None, worktree, ARCHITECT, task_root=meta_root, markup_outbox=False,
+            None, worktree, ARCHITECT, task_root=meta_root, markup_outbox=markup_outbox,
         ),
         'strict_mcp_config': True,
     }
@@ -288,6 +301,13 @@ class _ArchitectCall:
     async def _ask(self, progress: _Progress) -> tuple[AgentResult, TaskArtifacts]:
         orch_config = self.build_orch_config()
         progress.prices = orch_config.prices
+        if bind_cell_sandbox_backend(orch_config) == 'refused':
+            raise SandboxUnavailable(
+                f'architect eval {self.label}: the sandbox is enabled but backend='
+                f'{orch_config.sandbox.backend!r} resolved to no available OS sandbox; '
+                'refusing to run the architect unconfined',
+                should_escalate=False, backend_state=orch_config.sandbox.backend,
+            )
         artifacts = progress.artifacts = self.deps.open_artifacts(self.worktree)
         pre = self.task['pre_task_commit']
         task_def = self.task.get('task_definition', {})
@@ -305,25 +325,60 @@ class _ArchitectCall:
             progress.spent_usd += coerce_cost_usd(result.cost_usd)
             return result
 
-        async with owned_usage_gate(
-            self.usage_gate, orch_config, factory=self.deps.gate_factory, label=self.label,
-        ) as gate:
-            result = await self.deps.cap_retry(
-                gate,
-                f'Architect eval {self.label}',
-                invoke_fn=timed_attempt,
-                backend=self.config.backend,
-                work_class=_RESERVE_CLASS,
-                **architect_invocation(self.task, self.config, prompt, self.worktree),
-            )
+        invocation = architect_invocation(
+            self.task, self.config, prompt, self.worktree, orch_config,
+        )
+        sandboxed = invocation['sandbox_modules'] is not None
+        if sandboxed:
+            ensure_sandbox_dirs(_eval_write_set(self.task, self.worktree))
+        try:
+            async with owned_usage_gate(
+                self.usage_gate, orch_config, factory=self.deps.gate_factory, label=self.label,
+            ) as gate:
+                result = await self.deps.cap_retry(
+                    gate,
+                    f'Architect eval {self.label}',
+                    invoke_fn=timed_attempt,
+                    backend=self.config.backend,
+                    work_class=_RESERVE_CLASS,
+                    **invocation,
+                )
+        finally:
+            if sandboxed:
+                _deliver_plan_tools_outbox(artifacts, self.label)
         return result, artifacts
+
+
+def _deliver_plan_tools_outbox(artifacts: TaskArtifacts, label: str) -> None:
+    """File what the sandboxed architect's plan-tools spooled; never masks the cell's outcome."""
+    try:
+        deliver_markup_outbox(artifacts)
+    except Exception:
+        logger.warning(
+            f'Architect eval {label}: delivering the plan-tools markup outbox failed',
+            exc_info=True,
+        )
+
+
+def _eval_write_set(task: dict, worktree: Path) -> WriteSet:
+    """The eval architect's write set: its worktree, with the meta root as its task root."""
+    return compute_write_set(
+        worktree, task_id=str(task['id']), task_root=_meta_root_for_worktree(worktree),
+    )
 
 
 def architect_invocation(
     task: dict, config: EvalConfig, prompt: str, worktree: Path,
+    orch_config: OrchestratorConfig,
 ) -> dict[str, Any]:
-    """This candidate's architect invocation, scoped to plan-tools alone."""
-    return {
+    """This candidate's architect invocation, scoped to plan-tools alone, under the cell's sandbox.
+
+    The sandbox is derived as ``workflow.py::TaskWorkflow._invoke`` derives a
+    workflow cell's: *orch_config*'s gate, the full contract write set and the
+    tool-cache redirect layered under the candidate's own env.
+    """
+    scope = invocation_scope(orch_config, ARCHITECT)
+    invocation: dict[str, Any] = {
         'prompt': prompt,
         'system_prompt': ARCHITECT.system_prompt,
         'cwd': worktree,
@@ -334,8 +389,14 @@ def architect_invocation(
         'disallowed_tools': ARCHITECT.disallowed_tools or None,
         'effort': config.effort or 'high',
         'env_overrides': config.env_overrides or None,
-        **architect_eval_mcp_scope(worktree),
+        'sandbox_modules': scope.sandbox_modules,
+        **architect_eval_mcp_scope(worktree, markup_outbox=scope.sandboxed),
     }
+    if scope.sandboxed:
+        write_set = _eval_write_set(task, worktree)
+        invocation['sandbox_extras'] = [str(p) for p in write_set.writable_paths()]
+        invocation['env_overrides'] = {**sandbox_tool_env(write_set), **(config.env_overrides or {})}
+    return invocation
 
 
 def _read_the_answer(

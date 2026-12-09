@@ -378,8 +378,9 @@ class EvalMetrics:
     replay_frame: str | None = None
 
     # What this cell's sandboxed agents ran under (evals/cell_sandbox.py::CellSandbox).
-    # None means an architect cell, whose agents are all unsandboxed roles, or a
-    # cell recorded before task 9849. Since that task an architect cell of a
+    # None means an architect cell, which does not record this field (its
+    # architect runs under the cell's sandbox since task 3262), or a cell
+    # recorded before task 9849. Since that task an architect cell of a
     # fixture from another project does run with that project's agent env
     # (evals/fixture_agent_env.py).
     sandbox_backend: CellSandbox | None = None

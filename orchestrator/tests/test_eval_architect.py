@@ -1509,6 +1509,7 @@ def _plan_tools_args(kwargs: dict) -> list[str]:
 
 
 class TestArchitectInvocationSandbox:
+    @pytest.mark.medium
     def test_a_sandboxed_cell_carries_the_full_contract_write_set(self, tmp_path: Path):
         checkout, worktree = main_checkout_with_lane(tmp_path)
         task = _sandbox_task(checkout)
@@ -1526,6 +1527,7 @@ class TestArchitectInvocationSandbox:
         assert sandbox_tool_env(write_set).items() <= kwargs['env_overrides'].items()
         assert _plan_tools_args(kwargs).count('--markup-outbox') == 1
 
+    @pytest.mark.medium
     def test_the_candidates_env_wins_over_the_tool_cache_redirect(self, tmp_path: Path):
         checkout, worktree = main_checkout_with_lane(tmp_path)
         candidate = EvalConfig(
@@ -1596,6 +1598,7 @@ class TestArchitectCellRunsUnderItsSandbox:
         assert attempt.unmeasured.cause is UnmeasuredCause.HARNESS_ERROR
         assert 'SandboxUnavailable' in attempt.unmeasured.reason
 
+    @pytest.mark.medium
     async def test_a_sandboxed_cell_delivers_the_plan_tools_outbox(
         self, tmp_path: Path, monkeypatch,
     ):
