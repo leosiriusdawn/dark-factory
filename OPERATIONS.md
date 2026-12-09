@@ -2711,13 +2711,32 @@ remote verdict is accepted as that host's leg; otherwise that leg runs too.
 Each leg that runs takes its host's next free slot, ahead of queued merges. It
 honours the operator halt and the restart drain, and while it holds the slot
 it shows in `merge_heartbeat` `occupancy.leases` with activity `drift_check`.
-A leg held by a halt, by a remote quarantined when the leg claims it, or by a
-warm lane that cannot be seeded runs nothing, logs why at INFO, and stays owed
-until a later landing re-arms it.
+A remote leg whose host is quarantined or no longer a verify host moves to an
+eligible remote (logged at INFO) and stays there across a restart (task 7316).
+A leg held by a halt, by a remote it cannot claim when no other remote is
+eligible, or by a warm lane that cannot be seeded runs nothing, logs why at
+INFO, and stays owed until a later landing re-arms it.
 The owed check, its sample and each recorded leg persist in
 `data/orchestrator/drift_check_state.json`, so a restart resumes a killed leg
 on the same commit. The env probes run once, at the tick that makes a check
 owed, and hold no slot. `drift_check_deferred` is no longer emitted.
+
+Two WARNINGs on the `orchestrator.merge_lane` logger report a starved check
+(task 7316); neither is an event or an escalation. `Drift check starved` comes
+each time an owed check has stayed owed for another
+`verify_drift_check_every_n_lands` counted landings, so with every_n 20 the
+first comes 20 counted landings after the check fell owed, and the count
+survives a restart. It says either that the check is unsampled (no landing has
+rested on a remote host's verdict on main since it fell owed: every remote
+quarantined, or the lane verifying locally), or which commit and legs it waits
+on, the remote leg's host, and every host's slot state and quarantine. A leg
+whose slot claim outlasts one merge verify's per-command budget logs one
+WARNING naming the commit, the leg, its host and that host's slot state. The
+budget is the longest command timeout a merge verify can be granted, the same
+figure the restart drain uses for in-flight deadlines
+(`orchestrator/src/orchestrator/verify.py::merge_verify_command_budget_secs`),
+so a wait that long means the slot's holder is past its own timeout or the
+host is parked or quarantined.
 
 **Drift-check outcomes** (task 11000). The drift check runs one landed
 commit's full gate on the dispatching host and on a remote. It benches no host
