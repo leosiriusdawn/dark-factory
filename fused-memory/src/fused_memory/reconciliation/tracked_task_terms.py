@@ -53,7 +53,7 @@ NON_CANCELLED_TASK_STATUSES: list[str] = sorted(
 #: Fixed lexicon of phrases that assert an idea/pattern was never converted
 #: into a tracked task.  Case-insensitive substring match
 #: (:func:`asserts_never_tracked`), mirroring
-#: ``flag_dedup.py::_CORRECTION_LANGUAGE_SUBSTRINGS``' fixed-lexicon approach.
+#: ``flag_filters/count_snapshot.py::_CORRECTION_LANGUAGE_SUBSTRINGS``' fixed-lexicon approach.
 #:
 #: **Every entry MUST retain a negation token** ('no ', 'never', or 'not ').
 #: Because matching is plain case-insensitive substring containment, an
@@ -313,7 +313,7 @@ def asserts_never_tracked(text: str) -> bool:
     """Return True iff *text* asserts that an idea/pattern was never tracked as a task.
 
     Case-insensitive substring match against the fixed lexicon
-    :data:`_NEVER_TRACKED_PHRASES`, mirroring ``flag_dedup.py::_has_correction_language``'s
+    :data:`_NEVER_TRACKED_PHRASES`, mirroring ``flag_filters/count_snapshot.py::_has_correction_language``'s
     fixed-lexicon substring approach.
 
     Pure, sync, no I/O.
