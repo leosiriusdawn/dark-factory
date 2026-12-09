@@ -4,6 +4,8 @@ Every Nth counted landing makes one drift check owed, never more than one. A
 later landing resting on a remote host's verdict supplies the commit the check
 samples, and each leg's verdict is recorded as soon as it is known, so a
 restart resumes the check on the same commit with the legs it still owes.
+The state also counts the landings a check has stayed owed, so a starved check
+is reported across restarts (task 7316).
 """
 
 from __future__ import annotations
@@ -29,6 +31,10 @@ def _require(holds: bool, invariant: str, **values: object) -> None:
     if not holds:
         shown = ', '.join(f'{name}={value!r}' for name, value in values.items())
         raise ValueError(f'drift check invariant violated: {invariant} ({shown})')
+
+
+def _require_cadence(every_n: int) -> None:
+    _require(every_n >= 1, 'the cadence every_n is at least 1', every_n=every_n)
 
 
 @dataclass(frozen=True)
@@ -74,6 +80,7 @@ class DriftCheckState:
     land_count: int = 0
     owed: bool = False
     sample: DriftSample | None = None
+    owed_landings: int = 0
 
     def __post_init__(self) -> None:
         _require(self.land_count >= 0, 'the landing count is never negative', land_count=self.land_count)
@@ -81,14 +88,30 @@ class DriftCheckState:
             self.sample is None or self.owed, 'only an owed check holds a sample',
             owed=self.owed, merge_sha=self.sample and self.sample.merge_sha,
         )
+        _require(
+            self.owed_landings >= 0, 'the owed-landing count is never negative',
+            owed_landings=self.owed_landings,
+        )
+        _require(
+            self.owed or self.owed_landings == 0, 'only an owed check counts owed landings',
+            owed=self.owed, owed_landings=self.owed_landings,
+        )
 
     def after_land(self, every_n: int) -> DriftCheckState:
         """This landing counted; a cadence multiple makes the check owed, never twice."""
-        _require(every_n >= 1, 'the cadence every_n is at least 1', every_n=every_n)
+        _require_cadence(every_n)
         land_count = self.land_count + 1
         return dataclasses.replace(
-            self, land_count=land_count, owed=self.owed or land_count % every_n == 0,
+            self,
+            land_count=land_count,
+            owed=self.owed or land_count % every_n == 0,
+            owed_landings=self.owed_landings + 1 if self.owed else 0,
         )
+
+    def starved(self, every_n: int) -> bool:
+        """The check has stayed owed for another whole cadence."""
+        _require_cadence(every_n)
+        return self.owed_landings > 0 and self.owed_landings % every_n == 0
 
     def with_sample(self, sample: DriftSample) -> DriftCheckState:
         _require(
@@ -104,7 +127,7 @@ class DriftCheckState:
 
     def concluded(self) -> DriftCheckState:
         """The owed check reached an outcome: nothing is owed until the next cadence multiple."""
-        return dataclasses.replace(self, owed=False, sample=None)
+        return dataclasses.replace(self, owed=False, sample=None, owed_landings=0)
 
     def resampled(self) -> DriftCheckState:
         """The sample yielded no result: the check stays owed and samples afresh."""
@@ -155,6 +178,7 @@ def _state_from_wire(data: object) -> DriftCheckState:
         land_count=_typed(data, 'land_count', int),
         owed=_owed_from_wire(data),
         sample=_sample_from_wire(data.get('sample')),
+        owed_landings=_typed(data, 'owed_landings', int) if 'owed_landings' in data else 0,
     )
 
 
@@ -167,6 +191,7 @@ def _state_to_wire(state: DriftCheckState) -> dict[str, Any]:
     return {
         'land_count': state.land_count,
         'owed': state.owed,
+        'owed_landings': state.owed_landings,
         'sample': None if sample is None else {
             'merge_sha': sample.merge_sha,
             'task_id': sample.task_id,
