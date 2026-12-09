@@ -1,7 +1,8 @@
 """The access classification table (``df_access_classes``): A7.3 of plans/verify-result-cache-prd-a7-per-test.md.
 
-Pure values throughout: the layout below is a fake checkout that exists on no
-filesystem, and the classifier never looks at one.
+The classification cases use pure values: a fake checkout that exists on no
+filesystem, which the classifier never looks at. The platform list's governance
+tests read the live ratification table and this module's own source.
 """
 from __future__ import annotations
 
@@ -235,6 +236,12 @@ CHECKOUT_CASES: list[tuple[str, Access, Row, AccessClass]] = [
         AccessClass.IGNORED,
     ),
     (
+        'read-beside-the-checkout-venv-sharing-its-name-prefix',
+        _read(f'{REPO}/.venv-old/x.py'),
+        Row.UNTRACKED_STATE,
+        AccessClass.DEFECT,
+    ),
+    (
         'read-in-uv-managed-interpreters',
         _read('/home/u/.local/share/uv/python/cpython-3.13.9-linux-x86_64-gnu/lib/python3.13/os.py'),
         Row.TOOLCHAIN,
@@ -285,6 +292,26 @@ OUTSIDE_CASES: list[tuple[str, Access, Row, AccessClass]] = [
     ('read-in-another-checkout', _read('/home/u/src/other/README.md'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
     ('read-of-the-systemd-runtime-directory', _read('/run/systemd/system'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
     ('read-of-the-package-database', _read('/var/lib/dpkg/status'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    (
+        'read-beside-the-checkout-sharing-its-name-prefix',
+        _read('/home/u/src/repository/x'),
+        Row.UNLISTED_OUTSIDE_PATH,
+        AccessClass.DEFECT,
+    ),
+    (
+        'read-beside-a-platform-entry-sharing-its-name-prefix',
+        _read('/usr/libexec/x'),
+        Row.UNLISTED_OUTSIDE_PATH,
+        AccessClass.DEFECT,
+    ),
+    ('read-beside-lib-sharing-its-name-prefix', _read('/lib32/x'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    ('read-beside-the-system-temp-sharing-its-name-prefix', _read('/tmpx/f'), Row.UNLISTED_OUTSIDE_PATH, AccessClass.DEFECT),
+    (
+        'probe-of-a-name-prefix-of-the-checkout-that-is-no-ancestor',
+        _probe('/home/u/sr'),
+        Row.UNLISTED_OUTSIDE_PATH,
+        AccessClass.DEFECT,
+    ),
 ]
 CONNECTION_CASES: list[tuple[str, Access, Row, AccessClass]] = [
     ('ipv4-loopback-to-a-bound-port', Connection('127.0.0.1', 8123), Row.OWN_LOOPBACK_PORT, AccessClass.NOT_AN_INPUT),
@@ -312,6 +339,12 @@ CONNECTION_CASES: list[tuple[str, Access, Row, AccessClass]] = [
         UnixSocket(P('/tmp/pytest-of-u/basetemp/test_x0/s.sock')),
         Row.OWN_UNIX_SOCKET,
         AccessClass.NOT_AN_INPUT,
+    ),
+    (
+        'a-unix-socket-beside-the-test-temp-sharing-its-name-prefix',
+        UnixSocket(P('/tmp/pytest-of-u/basetemp-other/s.sock')),
+        Row.OTHER_CONNECTION,
+        AccessClass.DEFECT,
     ),
     ('the-x11-display-socket', UnixSocket(P('/tmp/.X11-unix/X0')), Row.OTHER_CONNECTION, AccessClass.DEFECT),
     ('the-system-bus', UnixSocket(P('/run/dbus/system_bus_socket')), Row.OTHER_CONNECTION, AccessClass.DEFECT),
