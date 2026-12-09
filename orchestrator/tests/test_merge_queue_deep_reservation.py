@@ -40,6 +40,7 @@ from _merge_lane_fakes import (
     make_lane,
     passes,
     raises,
+    real_paced_verify_clock,
     running_lane,
 )
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, MERGE_RESULT_TIMEOUT, wait_responsive
@@ -1182,17 +1183,18 @@ class TestCAnItemBehindTheChainStacksOnTheChainTip:
         verifier = FakeVerifier()
         async with _running(
             scene, verifier=verifier, remotes=remotes, speculation_depth=3,
+            clock=real_paced_verify_clock(),
         ) as run:
             run.put(reqs['H'])
-            await wait_responsive(head_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='H verify under way on head-host')
+            await run.lane_run.reaches(head_entered, label='H verify under way on head-host', unresolved=(reqs['H'],))
             run.put(reqs['S'], reqs['F1'], reqs['F2'])
-            await wait_responsive(s_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label="S's tip verify under way on s-host")
+            await run.lane_run.reaches(s_entered, label="S's tip verify under way on s-host", unresolved=tuple(reqs[n] for n in ('H', 'S', 'F1', 'F2')))
             (row,) = _reservations(run.lane)
             assert (row['owner_task_id'], row['link_task_ids']) == ('S', ['F1', 'F2'])
             assert s_host.calls == [row['tip']]
 
             run.put(reqs['X'])
-            await wait_responsive(x_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label="X's verify under way on spare")
+            await run.lane_run.reaches(x_entered, label="X's verify under way on spare", unresolved=tuple(reqs[n] for n in ('H', 'S', 'F1', 'F2', 'X')))
             assert not release_s.is_set()
             assert await _first_parent(scene, spare.calls[0]) == row['tip']
             assert run.lane.check_frozen_prefix_invariant(await _main_sha(scene)) == []
