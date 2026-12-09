@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple, Protocol, TypeVar
 
 from shared.finding_key import finding_key, normalise_anchor
 from shared.mcp_envelope import write_failure_reason
@@ -38,6 +38,8 @@ MAX_SUBMITS = 2
 _NO_TASK_TERMINAL = frozenset({'refused', 'cancelled'})
 _LISTED_TESTS = 20
 _NO_REPLY = 'no tool reply; see the shared.mcp_post / shared.mcp_envelope warning'
+
+_T = TypeVar('_T')
 
 _CHILD_PREFIX = 'child:'
 _RESERVED_PREFIXES = ('slug:', _CHILD_PREFIX)
@@ -401,9 +403,7 @@ def _parse_attempt(attempt: dict) -> AttemptRecord:
         failure=_optional_str(attempt['failure'], 'last_attempt.failure'),
         submitted=_count(attempt['submitted'], 'last_attempt.submitted'),
         cap=_count(attempt['cap'], 'last_attempt.cap'),
-        since_last_filing_hours=float(
-            _typed(attempt['since_last_filing_hours'], int | float, 'last_attempt.since_last_filing_hours'),
-        ),
+        since_last_filing_hours=_number(attempt['since_last_filing_hours'], 'last_attempt.since_last_filing_hours'),
         counts={
             FilingState(state): _count(count, f'last_attempt.counts.{state}')
             for state, count in _typed(attempt['counts'], dict, 'last_attempt.counts').items()
@@ -427,33 +427,38 @@ def _parse_dropped(entry: dict) -> DroppedEntry:
     )
 
 
-def _typed(value: Any, kind: Any, what: str) -> Any:
-    if isinstance(value, bool) and kind is not bool:
-        raise TypeError(f'{what} must not be a boolean: {value!r}')
-    if not isinstance(value, kind):
-        raise TypeError(f'{what} has the wrong type: {value!r}')
+def _typed(value: object, kind: type[_T], what: str) -> _T:
+    """*value* when it is exactly a *kind*, so a JSON boolean is never read as a number."""
+    if type(value) is not kind:
+        raise TypeError(f'{what} must be a {kind.__name__}: {value!r}')
     return value
 
 
-def _count(value: Any, what: str) -> int:
+def _number(value: object, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f'{what} must be a number: {value!r}')
+    return float(value)
+
+
+def _count(value: object, what: str) -> int:
     count = _typed(value, int, what)
     if count < 0:
         raise ValueError(f'{what} must not be negative: {count!r}')
     return count
 
 
-def _optional_str(value: Any, what: str) -> str | None:
+def _optional_str(value: object, what: str) -> str | None:
     return None if value is None else _typed(value, str, what)
 
 
-def _time(value: Any, what: str) -> datetime:
+def _time(value: object, what: str) -> datetime:
     moment = datetime.fromisoformat(_typed(value, str, what))
     if moment.tzinfo is None:
         raise ValueError(f'{what} must carry a UTC offset: {value!r}')
     return moment
 
 
-def _optional_time(value: Any, what: str) -> datetime | None:
+def _optional_time(value: object, what: str) -> datetime | None:
     return None if value is None else _time(value, what)
 
 
