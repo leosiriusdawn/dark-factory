@@ -3208,6 +3208,72 @@ class TestFilterFalsePhantomTaskCreationFlags:
 
         assert kept == [benign, uncorroborated]
 
+    def test_the_phantom_creation_vocabulary_is_a_canonical_family(self):
+        from fused_memory.reconciliation.flag_dedup import PHANTOM_TASK_CREATION_FAMILY
+
+        assert PHANTOM_TASK_CREATION_FAMILY.match is FamilyMatch.CANONICAL
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'respelled', ['Phantom-Tasks-Created', 'created_tasks_phantom', 'TASKS CREATED PHANTOM'],
+    )
+    async def test_a_respelled_phantom_finding_is_a_member(self, respelled):
+        """CANONICAL: a respelling is checked, and dropped when corroborated."""
+        from fused_memory.reconciliation.flag_dedup import filter_false_phantom_task_creation_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(
+            return_value={'id': '42', 'title': 'Foreign task', 'status': 'pending'},
+        )
+        flag = self._make_flag(
+            flag_type=respelled,
+            cited_tasks=[{'project_id': 'other', 'task_id': '42', 'title': 'Foreign task'}],
+        )
+
+        result = await filter_false_phantom_task_creation_flags(
+            taskmaster, {'origin': '/origin', 'other': '/other'}, [flag],
+        )
+
+        assert result == []
+        taskmaster.get_task.assert_awaited_once_with('42', '/other')
+
+    @pytest.mark.asyncio
+    async def test_possible_drift_log_names_the_family_and_only_the_outside_spelling(
+        self, caplog,
+    ):
+        from fused_memory.reconciliation.flag_dedup import filter_false_phantom_task_creation_flags
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(
+            return_value={'id': '42', 'title': 'Foreign task', 'status': 'pending'},
+        )
+        outside = self._make_flag(
+            flag_type='phantom_task_creation_suspected',
+            cited_tasks=[{'project_id': 'other', 'task_id': '7', 'title': 'Foreign task'}],
+        )
+        member = self._make_flag(
+            cited_tasks=[{'project_id': 'other', 'task_id': '42', 'title': 'Foreign task'}],
+        )
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.flag_identity'):
+            result = await filter_false_phantom_task_creation_flags(
+                taskmaster, {'origin': '/origin', 'other': '/other'}, [outside, member],
+            )
+
+        drift = [
+            r.getMessage()
+            for r in caplog.records
+            if 'false_phantom_task_creation_filter_possible_drift' in r.getMessage()
+        ]
+        assert len(drift) == 1, drift
+        assert drift[0].startswith(
+            'reconciliation.false_phantom_task_creation_filter_possible_drift ',
+        )
+        assert 'family=phantom_task_creation' in drift[0]
+        assert "unmatched_flag_types=['phantom_task_creation_suspected']" in drift[0]
+        assert result == [outside]
+        taskmaster.get_task.assert_awaited_once_with('42', '/other')
+
 
 # ---------------------------------------------------------------------------
 # ---- task 4381 step-3 ----
