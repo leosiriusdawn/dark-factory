@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import git_env_with_ceiling
 
 from orchestrator.verify_cache import tree_objects, workspace
+from orchestrator.verify_cache.tree_objects import DirectoryEntry, EntryType
 
 pytestmark = pytest.mark.medium
 
@@ -204,6 +207,106 @@ class TestTreeObjects:
         assert keyed['tools/check.py'] == f'100755 {check_oid}'
         assert await tree_objects.root_blobs(inside, edited) == await tree_objects.root_blobs(repo, edited)
         assert await tree_objects.directories(inside, edited) == await tree_objects.directories(repo, edited)
+
+
+_LINKED_SEED = RepoSeed(
+    files=(
+        ('README.md', '# top\n'),
+        ('pkg/a.txt', 'a\n'),
+        ('pkg/sub/b.txt', 'b\n'),
+    ),
+    message='listing and gitlink fixture',
+)
+_C1 = '1' * 40
+_C2 = '2' * 40
+
+
+def _tree_with_gitlinks(repo: Path, gitlinks: Mapping[str, str]) -> str:
+    """The working copy's tree plus each index-only gitlink, which `git add -A` drops."""
+    _git(repo, 'add', '-A')
+    for path, commit in gitlinks.items():
+        _git(repo, 'update-index', '--add', '--cacheinfo', f'160000,{commit},{path}')
+    return _git(repo, 'write-tree')
+
+
+@pytest.fixture
+def linked(tmp_path: Path) -> Path:
+    repo = seed_repo(tmp_path / 'linked', _LINKED_SEED)
+    os.symlink('a.txt', repo / 'pkg' / 'link')
+    return repo
+
+
+@pytest.fixture
+def linked_tree(linked: Path) -> str:
+    return _tree_with_gitlinks(linked, {'vendor/lib': _C1})
+
+
+class TestDirectoryEntries:
+    @pytest.mark.asyncio
+    async def test_a_directory_lists_its_direct_entries_typed_and_sorted_by_name(self, linked, linked_tree):
+        entries = await tree_objects.directory_entries(linked, linked_tree, ['pkg'])
+
+        assert entries == {'pkg': (
+            DirectoryEntry('a.txt', EntryType.FILE),
+            DirectoryEntry('link', EntryType.SYMLINK),
+            DirectoryEntry('sub', EntryType.DIRECTORY),
+        )}
+
+    @pytest.mark.asyncio
+    async def test_the_empty_path_lists_the_top_directory_only(self, linked, linked_tree):
+        entries = await tree_objects.directory_entries(linked, linked_tree, [''])
+
+        assert entries == {'': (
+            DirectoryEntry('README.md', EntryType.FILE),
+            DirectoryEntry('pkg', EntryType.DIRECTORY),
+            DirectoryEntry('vendor', EntryType.DIRECTORY),
+        )}
+
+    @pytest.mark.asyncio
+    async def test_a_gitlink_is_listed_as_a_submodule(self, linked, linked_tree):
+        entries = await tree_objects.directory_entries(linked, linked_tree, ['vendor'])
+
+        assert entries == {'vendor': (DirectoryEntry('lib', EntryType.SUBMODULE),)}
+
+    @pytest.mark.asyncio
+    async def test_a_file_an_absence_a_gitlink_and_a_path_below_it_are_no_directory(self, linked, linked_tree):
+        paths = ['pkg/a.txt', 'nope', 'vendor/lib', 'vendor/lib/x']
+
+        entries = await tree_objects.directory_entries(linked, linked_tree, paths)
+
+        assert entries == dict.fromkeys(paths)
+
+    @pytest.mark.asyncio
+    async def test_a_listing_moves_for_a_name_added_in_it_and_not_for_one_added_below_it(self, linked, linked_tree):
+        before = (await tree_objects.directory_entries(linked, linked_tree, ['pkg']))['pkg']
+        (linked / 'pkg' / 'sub' / 'c.txt').write_text('c\n')
+        deeper = _tree_with_gitlinks(linked, {'vendor/lib': _C1})
+        (linked / 'pkg' / 'd.txt').write_text('d\n')
+        beside = _tree_with_gitlinks(linked, {'vendor/lib': _C1})
+
+        assert (await tree_objects.directory_entries(linked, deeper, ['pkg']))['pkg'] == before
+        assert (await tree_objects.directory_entries(linked, beside, ['pkg']))['pkg'] == (
+            *before[:1], DirectoryEntry('d.txt', EntryType.FILE), *before[1:],
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_exec_bit_change_leaves_a_listing_equal(self, linked, linked_tree):
+        before = await tree_objects.directory_entries(linked, linked_tree, ['pkg'])
+        (linked / 'pkg' / 'a.txt').chmod(0o755)
+        executable = _tree_with_gitlinks(linked, {'vendor/lib': _C1})
+
+        assert executable != linked_tree
+        assert await tree_objects.directory_entries(linked, executable, ['pkg']) == before
+
+    @pytest.mark.asyncio
+    async def test_several_paths_are_answered_in_one_call_keyed_as_asked(self, linked, linked_tree):
+        entries = await tree_objects.directory_entries(linked, linked_tree, ['pkg/sub', 'vendor', 'nope', 'pkg/sub'])
+
+        assert entries == {
+            'pkg/sub': (DirectoryEntry('b.txt', EntryType.FILE),),
+            'vendor': (DirectoryEntry('lib', EntryType.SUBMODULE),),
+            'nope': None,
+        }
 
 
 def _member(name: str, dependencies: tuple[str, ...] = (), groups: str = '') -> str:
