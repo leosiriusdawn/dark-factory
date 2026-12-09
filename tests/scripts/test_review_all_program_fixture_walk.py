@@ -41,6 +41,9 @@ IMPORT_ANCHOR = 'from __future__ import annotations\n'
 SCENARIO_LINE = re.compile(r'^(B\d+) (ok|FAIL) ')
 SUMMARY_PREFIX = 'fixture walk: '
 WALK_OWN_TIME_BUDGET_SECS = 240
+# pytest-timeout's wall cap on the walk tests is only a backstop; the own-time budget decides their verdict.
+WALK_WALL_BACKSTOP_IN_OWN_TIME_BUDGETS = 9
+WALK_WALL_BACKSTOP_SECS = WALK_WALL_BACKSTOP_IN_OWN_TIME_BUDGETS * WALK_OWN_TIME_BUDGET_SECS
 WALK_RUNNING_LEGS = ('tests/scripts', 'scripts')
 
 
@@ -92,6 +95,7 @@ def _output(proc: subprocess.CompletedProcess[str]) -> str:
     return f'stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}'
 
 
+@pytest.mark.timeout(WALK_WALL_BACKSTOP_SECS)
 def test_the_walk_holds_every_expected_scenario(tmp_path: Path) -> None:
     proc = _walk(WALK, tmp_path)
     assert proc.returncode == 0, _output(proc)
@@ -151,6 +155,7 @@ def _lines_of(stdout: str, scenario: str) -> list[str]:
     return [line for line in stdout.splitlines() if line.startswith(f'{scenario} ')]
 
 
+@pytest.mark.timeout(WALK_WALL_BACKSTOP_SECS)
 def test_a_third_party_import_fails_the_walk_at_b14(tmp_path: Path) -> None:
     walk = _mirror_checkout(tmp_path / 'mirror')
     _plant_third_party_import(tmp_path / 'mirror')
@@ -170,6 +175,7 @@ def _assert_cannot_run(proc: subprocess.CompletedProcess[str], reason: str) -> N
     assert proc.stderr.startswith('cannot run: ') and reason in proc.stderr, _output(proc)
 
 
+@pytest.mark.timeout(WALK_WALL_BACKSTOP_SECS)
 def test_a_scratch_root_inside_the_checkout_cannot_run(tmp_path: Path) -> None:
     mirror = tmp_path / 'mirror'
     walk = _mirror_checkout(mirror)
@@ -179,6 +185,7 @@ def test_a_scratch_root_inside_the_checkout_cannot_run(tmp_path: Path) -> None:
     _assert_cannot_run(proc, f'is inside the checkout {mirror.resolve()}')
 
 
+@pytest.mark.timeout(WALK_WALL_BACKSTOP_SECS)
 def test_a_malformed_fixture_program_cannot_run_but_still_helps(tmp_path: Path) -> None:
     mirror = tmp_path / 'mirror'
     walk = _mirror_checkout(mirror)
@@ -248,7 +255,9 @@ def test_the_walks_wall_backstop_outlasts_the_verify_cap_and_fits_the_legs_ceili
 ) -> None:
     configs = discover_module_configs()
     for leg in WALK_RUNNING_LEGS:
-        cap = verify_cli_timeout(configs[leg].test_command)
+        test_command = configs[leg].test_command
+        assert test_command is not None, f'leg {leg!r} declares no test_command'
+        cap = verify_cli_timeout(test_command)
         assert cap is not None and cap < WALK_WALL_BACKSTOP_SECS, (
             f'leg {leg!r} caps each test at {cap}s of wall clock, at or above the walk tests\' backstop of '
             f'{WALK_WALL_BACKSTOP_SECS}s, so pytest-timeout\'s wall clock, not the walk\'s own-time budget, '
