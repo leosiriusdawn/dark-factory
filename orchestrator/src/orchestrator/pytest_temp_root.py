@@ -47,6 +47,7 @@ KEEP_EVERY_SESSION_ADDOPTS = ('-o', 'tmp_path_retention_count=1000000')
 _NO_ENV: Mapping[str, str] = MappingProxyType({})
 
 STALE_ROOT_AGE_SECS = 24 * 3600.0
+STALE_ROOT_REAP_THREAD_NAME = 'pytest-temp-root-reap'
 
 _LEG_DIR_NAME_BYTES = 2
 _LEG_DIR_NAME_ATTEMPTS = 100
@@ -219,9 +220,10 @@ def _reap_logging_any_failure(roots_dir: Path) -> None:
         logger.exception('reaping stale private pytest temp roots in %s failed', roots_dir)
 
 
-def _start_reaping(roots_dir: Path) -> None:
+def start_stale_root_reap(roots_dir: Path) -> None:
+    """Run :func:`reap_stale_roots` on *roots_dir* in a daemon thread nobody waits for."""
     threading.Thread(
-        target=_reap_logging_any_failure, args=(roots_dir,), name='pytest-temp-root-reap', daemon=True,
+        target=_reap_logging_any_failure, args=(roots_dir,), name=STALE_ROOT_REAP_THREAD_NAME, daemon=True,
     ).start()
 
 
@@ -254,4 +256,4 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
         if allocation.done() and (path := allocation.result()) is not None:
             await _remove_through_cancels(loop, path)
     if root.path is not None:
-        _start_reaping(root.path.parent)
+        start_stale_root_reap(root.path.parent)

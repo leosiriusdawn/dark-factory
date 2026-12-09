@@ -21,6 +21,7 @@ from _orch_helpers import wait_responsive
 
 from orchestrator.pytest_temp_root import (
     STALE_ROOT_AGE_SECS,
+    STALE_ROOT_REAP_THREAD_NAME,
     PytestTempRoot,
     private_pytest_temp_root,
     private_roots_dir,
@@ -357,7 +358,7 @@ async def test_a_leg_in_an_unmarked_test_starts_no_stale_root_reap(temp_dir: Pat
             own_roots.append(root.path)
         started = [
             thread for thread in set(threading.enumerate()) - threads_before
-            if thread.name == 'pytest-temp-root-reap'
+            if thread.name == STALE_ROOT_REAP_THREAD_NAME
         ]
 
     assert started == []

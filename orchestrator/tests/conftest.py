@@ -1029,7 +1029,7 @@ def _no_stale_root_reap_on_leg_exit(monkeypatch, request):
     """
     _patch_unless_marked(
         monkeypatch, request, 'real_stale_root_reap',
-        'orchestrator.pytest_temp_root._start_reaping', lambda roots_dir: None,
+        'orchestrator.pytest_temp_root.start_stale_root_reap', lambda roots_dir: None,
     )
 
 
