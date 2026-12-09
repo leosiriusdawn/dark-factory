@@ -2278,7 +2278,6 @@ class TestProjectIdValidation(BaseStageValidationTest):
         assert result.completed_at is not None
         assert result.items_flagged == []
         assert result.stats == {
-            'entity_summary_snapshot_lines_stripped': 0,
             'stage1_fetch_degraded': [],
             # Always present (task-2312), set before the remediation early-return.
             'stage1_completion_markers_self_deleted': 0,
@@ -2490,7 +2489,6 @@ class TestProjectIdValidation(BaseStageValidationTest):
         assert result.completed_at is not None
         assert result.items_flagged == []
         assert result.stats == {
-            'entity_summary_snapshot_lines_stripped': 0,
             'stage1_fetch_degraded': [],
             # Always present (task-2312), set before the remediation early-return.
             'stage1_completion_markers_self_deleted': 0,
@@ -15276,10 +15274,9 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
         )
 
 
-class TestIntegrityCheckTaskCountSnapshotWiring:
-    """IntegrityCheck.run() drops task-count snapshot findings for every
-    project and surfaces report.stats['task_count_snapshot_findings_dropped'].
-    'reify' is used because it once kept a snapshot (task 10081)."""
+class TestIntegrityCheckKeepsTaskCountFindings:
+    """IntegrityCheck.run() keeps a finding that quotes task counts: no
+    count-snapshot filter runs in Stage 3, and report.stats names none."""
 
     @pytest.fixture
     def mock_deps(self):
@@ -15307,55 +15304,31 @@ class TestIntegrityCheckTaskCountSnapshotWiring:
                 events=[],
                 watermark=Watermark(project_id='reify'),
                 prior_reports=[],
-                run_id='run-task-count-snapshot',
+                run_id='run-task-count-finding',
             )
 
     @pytest.mark.asyncio
-    async def test_snapshot_finding_is_dropped_and_counted(self, mock_deps):
-        snapshot_flag = {
+    async def test_a_finding_quoting_task_counts_survives(self, mock_deps):
+        count_flag = {
             'task_id': None,
-            'flag_type': 'missing_knowledge',
-            'category': 'missing_knowledge',
-            'description': 'reify has no task-count snapshot temporal_fact edge',
-            'suggested_action': 'Add a count snapshot temporal_fact for reify',
+            'flag_type': 'memory_stale',
+            'category': 'memory_stale',
+            'description': 'memory says 607 done / 148 cancelled; the store has moved on',
+            'suggested_action': 'Review the memory that quotes 607 done / 148 cancelled',
             'actionable': False,
         }
-        benign_flag = {
-            'task_id': '42',
-            'flag_type': 'missing_deliverable',
-            'category': 'missing_deliverable',
-            'description': 'task 42 has no design doc',
-            'suggested_action': 'Add a design doc',
-            'actionable': True,
-        }
 
-        report = await self._run(mock_deps, [snapshot_flag, benign_flag])
+        report = await self._run(mock_deps, [count_flag])
 
-        assert [f['category'] for f in report.items_flagged] == ['missing_deliverable']
-        assert report.stats['task_count_snapshot_findings_dropped'] == 1
-
-    @pytest.mark.asyncio
-    async def test_stat_is_zero_with_no_snapshot_finding(self, mock_deps):
-        benign_flag = {
-            'task_id': '42',
-            'flag_type': 'missing_deliverable',
-            'category': 'missing_deliverable',
-            'description': 'task 42 has no design doc',
-            'suggested_action': 'Add a design doc',
-            'actionable': True,
-        }
-
-        report = await self._run(mock_deps, [benign_flag])
-
-        assert report.items_flagged == [benign_flag]
-        assert report.stats['task_count_snapshot_findings_dropped'] == 0
+        assert report.items_flagged == [count_flag]
+        assert 'task_count_snapshot_findings_dropped' not in report.stats
 
 
 class TestIntegrityCheckContaminationCeilingWiring:
     """IntegrityCheck.run() must apply filter_contamination_ceiling_findings and
     surface report.stats['contamination_ceiling_findings_dropped'] (task 2826).
 
-    Mirrors TestIntegrityCheckTaskCountSnapshotWiring's mock_deps fixture and the
+    Mirrors TestIntegrityCheckKeepsTaskCountFindings's mock_deps fixture and the
     patch.object(BaseStage, 'run', ...) pattern — the new gate is wired into the
     same IntegrityCheck.run() override.
 
@@ -15505,10 +15478,9 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
     and surface report.stats['phantom_task_creation_findings_dropped'] (task-2525
     step-5).
 
-    Mirrors TestIntegrityCheckTaskCountSnapshotWiring's mock_deps fixture and
+    Mirrors TestIntegrityCheckKeepsTaskCountFindings's mock_deps fixture and
     patch.object(BaseStage, 'run', ...) pattern — the new gate is wired into
-    the same IntegrityCheck.run() override, immediately after the existing
-    filter_task_count_snapshot_findings block.
+    the same IntegrityCheck.run() override.
 
     RED until step-6 wires filter_false_phantom_task_creation_flags into
     run() and sets the stat.

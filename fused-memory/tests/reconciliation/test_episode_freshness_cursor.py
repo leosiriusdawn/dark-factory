@@ -46,7 +46,7 @@ def _scope(project_id: str, project_root: str) -> ProjectScope:
 
 
 def _make_consolidator(project_root: str = '/tmp/test', **inputs: Any) -> MemoryConsolidator:
-    """Build a MemoryConsolidator with mocked deps — mirrors test_assemble_payload_snapshot_filter.py."""
+    """Build a MemoryConsolidator with mocked deps."""
     config = ReconciliationConfig()
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
@@ -415,9 +415,7 @@ class TestUndatableFreshnessRecords:
 
     @pytest.mark.asyncio
     async def test_run_copies_undatable_freshness_records_into_stats(self):
-        """Mirrors TestRunSurfacesSnapshotStrippedStat in
-        test_assemble_payload_snapshot_filter.py: run() must copy the
-        pre-set instance attr into report.stats."""
+        """run() must copy the pre-set instance attr into report.stats."""
         stage = _make_consolidator()
         stage._undatable_freshness_records = 4
 
