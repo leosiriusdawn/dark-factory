@@ -105,6 +105,7 @@ class TestCodeSiteRefusals:
         'orchestrator/src/orchestrator/config.py:12',
         ' orchestrator/src/orchestrator/config.py',
         'orchestrator/src/orchestrator/config.py ',
+        'orchestrator/tests/test_x.py::TestA::test_b',
         '',
     ])
     def test_an_anchor_outside_the_code_site_form_is_refused(self, anchor: str) -> None:
@@ -112,6 +113,11 @@ class TestCodeSiteRefusals:
             CodeSite(anchor)
 
         assert repr(anchor) in str(refusal.value)
+
+    def test_the_one_double_colon_frame_form_is_not_refused(self) -> None:
+        site = CodeSite('orchestrator/tests/test_x.py::TestA.test_b')
+
+        assert site.anchor == 'orchestrator/tests/test_x.py::TestA.test_b'
 
 
 class TestChildReadSiteRefusals:
@@ -122,6 +128,7 @@ class TestChildReadSiteRefusals:
         ('git', '', "''"),
         ('git', '42', "'child:git:42'"),
         ('git', '~/.gitconfig ', "'child:git:~/.gitconfig '"),
+        ('git', 'a::b::c', "'child:git:a::b::c'"),
     ])
     def test_a_site_whose_anchor_is_not_reproducible_is_refused(
         self, program: str, path: str, named: str,
