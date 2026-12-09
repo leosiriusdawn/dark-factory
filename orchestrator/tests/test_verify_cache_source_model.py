@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import types
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 from _verify_cache_source_fixtures import dedent_source
@@ -20,7 +22,9 @@ from orchestrator.verify_cache.source_model import (
     Statement,
     StatementKind,
     fallback_places,
+    from_wire,
     model,
+    to_wire,
 )
 
 
@@ -502,3 +506,103 @@ def f():
 
     def test_every_place_carries_the_path_given(self) -> None:
         assert {place.path for place in _places('X = globals()\nY = eval(s)\n', 'other/path.py')} == {'other/path.py'}
+
+
+_WIRE_CORPUS = '''\
+"""Corpus."""
+import os.path as osp
+from . import sibling
+from .pkg import *
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from heavy import Thing
+
+X: int = osp.join('a', 'b')
+counter = 0
+counter += 1
+
+
+class C(sibling.Base):
+    field: Thing = None
+
+    def method(self, name):
+        import json
+        return getattr(self, name), json.dumps(self.__dict__)
+
+
+def __getattr__(name):
+    return globals()[name]
+
+
+square = lambda n: n * n
+'''
+
+
+def _plain(value: object) -> bool:
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _plain(item) for key, item in value.items())
+    if isinstance(value, list):
+        return all(_plain(item) for item in value)
+    return value is None or isinstance(value, str | int | bool)
+
+
+class TestWireForm:
+    @pytest.mark.parametrize('source', [dedent_source(_WIRE_CORPUS), b'def f(:\n'], ids=['corpus', 'unparsed'])
+    def test_round_trip(self, source: bytes) -> None:
+        original = model(source)
+        wire = to_wire(original)
+        assert _plain(wire)
+        assert json.loads(json.dumps(wire)) == wire
+        assert from_wire(wire) == original
+
+    def test_queries_answer_the_same_on_the_decoded_model(self) -> None:
+        original = model(dedent_source(_WIRE_CORPUS))
+        decoded = from_wire(json.loads(json.dumps(to_wire(original))))
+        for qualname in ('<module>', 'C', 'C.method', 'C.method.<locals>.<genexpr>', '<lambda>', 'nowhere'):
+            assert decoded.scope_of(qualname) == original.scope_of(qualname)
+        for name in ('osp', 'sibling', 'Thing', 'X', 'counter', 'C', '__getattr__', 'square', 'absent'):
+            assert decoded.binders(name) == original.binders(name)
+        assert fallback_places(decoded, 'p.py') == fallback_places(original, 'p.py')
+        assert len(fallback_places(original, 'p.py')) == 4
+
+    def _wire(self) -> dict[str, Any]:
+        wire = to_wire(model(dedent_source(_WIRE_CORPUS)))
+        assert isinstance(wire, dict)
+        return json.loads(json.dumps(wire))
+
+    def test_a_missing_key_is_named(self) -> None:
+        wire = self._wire()
+        del wire['statements']
+        with pytest.raises(TypeError, match='statements'):
+            from_wire(wire)
+
+    def test_an_extra_key_is_named(self) -> None:
+        wire = self._wire()
+        wire['bogus'] = 1
+        with pytest.raises(TypeError, match='bogus'):
+            from_wire(wire)
+
+    def test_a_wrong_type_is_named(self) -> None:
+        wire = self._wire()
+        wire['syntax_error'] = 5
+        with pytest.raises(TypeError, match='syntax_error'):
+            from_wire(wire)
+
+    def test_a_nested_wrong_type_is_named(self) -> None:
+        wire = self._wire()
+        wire['statements'][0]['digest'] = ['not', 'a', 'string']
+        with pytest.raises(TypeError, match='digest'):
+            from_wire(wire)
+
+    def test_an_unknown_statement_kind_is_named(self) -> None:
+        wire = self._wire()
+        wire['statements'][0]['kind'] = 'nonsense'
+        with pytest.raises(TypeError, match='kind'):
+            from_wire(wire)
+
+    def test_an_unknown_fallback_reason_is_named(self) -> None:
+        wire = self._wire()
+        wire['places'][0]['reason'] = 'nonsense'
+        with pytest.raises(TypeError, match='reason'):
+            from_wire(wire)
