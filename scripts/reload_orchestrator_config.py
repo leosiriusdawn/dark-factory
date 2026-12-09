@@ -4,12 +4,15 @@
 A deterministic task's step after a config edit has landed on main. Run it from
 the main checkout:
 
-  .venv/bin/python scripts/reload_orchestrator_config.py --expect KEY=VALUE [--expect ...]
+  .venv/bin/python scripts/reload_orchestrator_config.py --expect KEY=VALUE --expect-absent KEY
 
-It runs three steps, and each one refuses before the next can run:
+Give at least one --expect or --expect-absent; each may be repeated, and the
+output follows the command line's order. It runs three steps, and each one
+refuses before the next can run:
 
 1. Read --config (default: this checkout's dark-factory-orchestrator.yaml) and
-   confirm every KEY already holds VALUE on disk. Until the edit has landed,
+   confirm every --expect KEY already holds VALUE on disk, and every
+   --expect-absent KEY resolves to nothing there. Until the edit has landed,
    nothing is reloaded.
 2. Call reload_config on the orchestrator whose escalation MCP listens on that
    file's `escalation.port`. The call goes through scripts/_config_reload_gate.py,
@@ -31,7 +34,9 @@ whole.
 KEY ends at the first `=` outside brackets. VALUE is everything after it, read
 as JSON when it parses as JSON and as the literal string otherwise: `mode=on`
 is the string "on" and `chain_cap=6` is the int 6. A bool matches only a bool,
-so `flag=1` never matches `true`. Each KEY may be expected once.
+so `flag=1` never matches `true`. An --expect-absent KEY is a key alone, with
+no `=VALUE`, and its disposition is read like any key's. Each KEY may be named
+once across both flags.
 
 Exit 0 when every key passes, 1 otherwise, 2 on a usage error. All output goes
 to stdout: one PASS, FAIL or SKIP line per key (SKIP: on disk, but not
@@ -145,6 +150,19 @@ class Expectation:
         except json.JSONDecodeError:
             value = raw_value
         return cls(path, value)
+
+    @classmethod
+    def parse_absent(cls, text: str) -> Expectation:
+        leading = _leading_key(text)
+        if leading is None or leading[1]:
+            raise argparse.ArgumentTypeError(
+                f'{text!r} is not a {_KEY_GRAMMAR}: it must be a key alone, with no "=VALUE", '
+                f'whose dot-separated segments are all well-formed')
+        return cls(leading[0], ABSENT)
+
+    @property
+    def stated(self) -> str:
+        return f'{self.key} absent' if self.value is ABSENT else f'{self.key}={self.value!r}'
 
 
 @dataclass(frozen=True)
@@ -296,7 +314,7 @@ def reload_port(config: Path, doc: dict, expectations: list[Expectation]) -> int
 
 
 def committed_as(expectations: list[Expectation]) -> str:
-    return ', '.join(f'{e.key}={e.value!r}' for e in expectations)
+    return ', '.join(e.stated for e in expectations)
 
 
 def _changes(matched: dict[str, dict]) -> str:
@@ -429,21 +447,25 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument('--expect', action='append', required=True, type=Expectation.parse,
-                        metavar='DOTTED.KEY=VALUE')
+    parser.add_argument('--expect', action='append', dest='expectations', default=[],
+                        type=Expectation.parse, metavar='DOTTED.KEY=VALUE')
+    parser.add_argument('--expect-absent', action='append', dest='expectations', default=[],
+                        type=Expectation.parse_absent, metavar='DOTTED.KEY')
     args = parser.parse_args(argv)
-    counts = Counter(e.path for e in args.expect)
-    repeated = list(dict.fromkeys(e.key for e in args.expect if counts[e.path] > 1))
+    if not args.expectations:
+        parser.error('give at least one --expect or --expect-absent')
+    counts = Counter(e.path for e in args.expectations)
+    repeated = list(dict.fromkeys(e.key for e in args.expectations if counts[e.path] > 1))
     if repeated:
-        parser.error(f'--expect names {", ".join(repeated)} more than once; '
-                     f'give each key one expected value')
+        parser.error(f'--expect and --expect-absent name {", ".join(repeated)} more than once; '
+                     f'give each key one expectation')
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        return emit(check(args.config, args.expect))
+        return emit(check(args.config, args.expectations))
     except Refused as refusal:
         return emit(refusal.outcomes, refusal.note)
 
