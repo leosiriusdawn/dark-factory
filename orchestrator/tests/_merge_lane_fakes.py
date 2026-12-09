@@ -713,6 +713,8 @@ class FakeClock:
     ``content_probes``, the way ``sleeps`` keeps every requested sleep.
     ``verify_cpu_ticks`` mirrors it for the verify process tree's CPU time:
     ``cpu_ticks`` advanced by ``cpu_tick`` per probe, roots in ``cpu_probes``.
+    Both are awaitable like the port's, but answer in-loop and never yield,
+    so a scene's counters move deterministically.
 
     A ``deadline`` moves only when told to, like the rest of the fake: it is
     never scheduled, every requested duration lands in ``deadlines``, and
@@ -755,14 +757,14 @@ class FakeClock:
         self.mono += self.tick
         return reading
 
-    def newest_content_mtime(self, root: Path) -> float | None:
+    async def newest_content_mtime(self, root: Path) -> float | None:
         self.content_probes.append(root)
         reading = self.content_mtime
         if reading is not None:
             self.content_mtime = reading + self.content_tick
         return reading
 
-    def verify_cpu_ticks(self, root: Path) -> int | None:
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
         self.cpu_probes.append(root)
         reading = self.cpu_ticks
         if reading is not None:

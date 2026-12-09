@@ -483,8 +483,8 @@ class TestRealPacedVerifyClock:
     @pytest.mark.asyncio
     async def test_it_keeps_an_in_flight_verify_healthy(self, tmp_path: Path) -> None:
         clock = real_paced_verify_clock()
-        first = clock.newest_content_mtime(tmp_path)
-        second = clock.newest_content_mtime(tmp_path)
+        first = await clock.newest_content_mtime(tmp_path)
+        second = await clock.newest_content_mtime(tmp_path)
         assert first is not None and second is not None
         assert second > first
 
