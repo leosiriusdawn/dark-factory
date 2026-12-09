@@ -1767,6 +1767,7 @@ class OutcomeKind(StrEnum):
     done = 'done'
     already_merged = 'already_merged'
     unknown_branch = 'unknown_branch'
+    degenerate_branch = 'degenerate_branch'
     conflict = 'conflict'
     merge_failed = 'merge_failed'
     verify_failed = 'verify_failed'

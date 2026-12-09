@@ -157,7 +157,7 @@
     "orchestrator/src/orchestrator/merge_lane/tip_relation.py": {"cognitive": 24, "function_local_imports": 0, "lines": 335, "prose_lines": 212, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/train_selection.py": {"cognitive": 22, "function_local_imports": 0, "lines": 75, "prose_lines": 32, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py": {"cognitive": 7, "function_local_imports": 0, "lines": 100, "prose_lines": 52, "reexport_names": 0},
-    "orchestrator/src/orchestrator/merge_lane/types.py": {"cognitive": 120, "function_local_imports": 0, "lines": 2803, "prose_lines": 1270, "reexport_names": 0},
+    "orchestrator/src/orchestrator/merge_lane/types.py": {"cognitive": 120, "function_local_imports": 0, "lines": 2804, "prose_lines": 1270, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/unmeasured_delivery.py": {"cognitive": 54, "function_local_imports": 0, "lines": 388, "prose_lines": 17, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/verify_base_detector.py": {"cognitive": 10, "function_local_imports": 0, "lines": 157, "prose_lines": 26, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/verify_cancellation.py": {"cognitive": 14, "function_local_imports": 0, "lines": 131, "prose_lines": 31, "reexport_names": 0},
