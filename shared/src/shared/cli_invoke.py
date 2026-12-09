@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard
@@ -112,14 +112,22 @@ class _UnleasedSlot:
     from it: no verdict settles a pool account, and no failure is a pool
     account's cap. Its account name is empty, as on the ungated path: no pool
     account was spent, and the invocation's backend says whose credential was.
+    Its spend is still the run's, so entering checks the gate's session budget
+    and ``confirm`` adds its cost to the gate's tally.
     """
 
+    gate: UsageGate = field(repr=False)
     account_name: str = ''
     token: None = None
     lease: None = None
 
+    @classmethod
+    def within_session_budget(cls, gate: UsageGate) -> contextlib.nullcontext[_UnleasedSlot]:
+        gate.check_session_budget()
+        return contextlib.nullcontext(cls(gate))
+
     def confirm(self, cost_usd: float = 0.0) -> None:
-        pass
+        self.gate.on_agent_complete(cost_usd)
 
     def report(self, outcome: InvocationOutcome) -> None:
         pass
@@ -2626,7 +2634,10 @@ async def invoke_with_cap_retry(
     An invocation that spends no pool account (``_spends_leased_account``)
     takes no pool slot: it never parks on, leases from or waits behind the
     pool, and is dispatched with ``oauth_token=None``. Its own backend's cap
-    window is still waited out within *cap_wait_sanity_secs*.
+    window is still waited out within *cap_wait_sanity_secs*. It still counts
+    toward and is stopped by ``usage_cap.session_budget_usd``: the gate's
+    budget check runs before each of its dispatches, and its confirmed cost
+    joins the gate's tally.
 
     *work_class* is the caller's class for the allowance reserve
     (plans/allowance-reserve-by-account-prd.md §6.1): a ``WorkClass`` or a
@@ -2994,7 +3005,7 @@ async def invoke_with_cap_retry(
                                 **slot_kwargs,
                             )
                             if spends_leased_account
-                            else contextlib.nullcontext(_UnleasedSlot()),
+                            else _UnleasedSlot.within_session_budget(usage_gate),
                         )
                     except PoolFrozen as frozen:
                         if not park_on_frozen_pool:
