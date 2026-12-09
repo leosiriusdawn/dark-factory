@@ -21,6 +21,11 @@ class FakeClaimantRows:
     with only the columns the call named; ``rows`` holds the columns as applied.
     A hook, when set, is awaited before the call answers, so a test can hold or
     strand one task's call.
+
+    ``fail_writes`` fails writes the way ``Scheduler.set_task_claimant`` does:
+    while a task's count is positive, a write for it decrements the count, is
+    still recorded in ``writes`` as an attempt, is not applied to ``rows``, and
+    returns False rather than raising.
     """
 
     def __init__(self, statuses: dict[str, str] | None = None) -> None:
@@ -30,6 +35,7 @@ class FakeClaimantRows:
         self.status_reads: list[str] = []
         self.status_hook: RowHook | None = None
         self.write_hook: RowHook | None = None
+        self.fail_writes: dict[str, int] = {}
 
     async def get_status(self, task_id: str) -> str | None:
         self.status_reads.append(task_id)
@@ -52,6 +58,9 @@ class FakeClaimantRows:
         if heartbeat_at is not _Absent.ABSENT:
             fields['heartbeat_at'] = heartbeat_at
         self.writes.append((task_id, fields))
+        if self.fail_writes.get(task_id, 0) > 0:
+            self.fail_writes[task_id] -= 1
+            return False
         self.rows.setdefault(task_id, {}).update(fields)
         return True
 

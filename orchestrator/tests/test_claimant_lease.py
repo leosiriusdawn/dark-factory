@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from datetime import UTC, datetime
 import pytest
 from _cancel_immune import ignore_cancels_until
 from _claimant_lease_doubles import FakeClaimantRows
+from _orch_helpers import HermeticMcpSession
 from shared.task_claimant import CLAIMANT_LIVENESS, compose_claimant_run_id
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -21,6 +23,7 @@ from orchestrator.claimant_lease import (
     lease_claimant_run_id,
 )
 from orchestrator.config import OrchestratorConfig
+from orchestrator.scheduler import Scheduler
 
 _NOW = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
 _BEAT = _NOW.isoformat()
@@ -62,6 +65,23 @@ def _lease(
         call_timeout_secs=call_timeout_secs,
         now=lambda: _NOW,
     )
+
+
+class _StampTimesOutOnce(HermeticMcpSession):
+    """A fused-memory session whose rows are in progress and whose first claimant write times out."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.claimant_writes: list[dict] = []
+
+    async def call_tool(self, name: str, arguments: dict, timeout: float = 30) -> dict:
+        if name == 'get_task':
+            return self._envelope(json.dumps({'id': arguments['id'], 'status': 'in-progress'}))
+        if name == 'set_task_claimant':
+            self.claimant_writes.append(dict(arguments))
+            if len(self.claimant_writes) == 1:
+                raise TimeoutError
+        return await super().call_tool(name, arguments, timeout)
 
 
 async def _yield_until(predicate, *, turns: int = 200) -> None:
@@ -201,6 +221,66 @@ class TestReconcile:
 
         assert finished == ['first', 'second']
         assert rows.writes == [('t', _STAMP)]
+
+
+class TestAStampThatDidNotLand:
+    @pytest.mark.asyncio
+    async def test_a_stamp_that_did_not_land_is_retried_by_the_next_reconcile(self):
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned)
+        rows.fail_writes = {'t': 1}
+        owned.set(held={'t'})
+
+        await lease.reconcile()
+        assert rows.writes == [('t', _STAMP)]
+        assert 't' not in rows.rows
+
+        await lease.refresh()
+        assert rows.writes == [('t', _STAMP)]
+
+        await lease.reconcile()
+        assert rows.writes == [('t', _STAMP), ('t', _STAMP)]
+        assert rows.rows['t'] == _STAMP
+
+        await lease.reconcile()
+        assert rows.writes == [('t', _STAMP), ('t', _STAMP)]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_restamp_of_a_task_its_workflow_left_is_retried(self):
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned)
+        owned.set(held={'t'}, by_workflow={'t'})
+        await lease.reconcile()
+
+        rows.fail_writes = {'t': 1}
+        owned.set(held={'t'})
+        await lease.reconcile()
+        await lease.refresh()
+        await lease.reconcile()
+
+        assert rows.writes == [('t', _STAMP), ('t', _HEARTBEAT), ('t', _STAMP)]
+        assert rows.rows['t'] == _STAMP
+
+    @pytest.mark.asyncio
+    async def test_a_real_scheduler_whose_stamp_times_out_is_restamped(self, tmp_path):
+        session, owned = _StampTimesOutOnce(), _Owned()
+        lease = ClaimantLease(
+            rows=Scheduler(OrchestratorConfig(project_root=tmp_path), mcp_session=session),
+            ownership=lambda: owned.current,
+            identity=lambda: _IDENTITY,
+            interval_secs=60.0,
+            now=lambda: _NOW,
+        )
+        owned.set(held={'42'})
+
+        await lease.reconcile()
+        assert [write.get('claimant_run_id') for write in session.claimant_writes] == [_IDENTITY]
+
+        await lease.refresh()
+        assert len(session.claimant_writes) == 1
+
+        await lease.reconcile()
+        assert [write.get('claimant_run_id') for write in session.claimant_writes] == [_IDENTITY, _IDENTITY]
 
 
 class TestRefresh:
