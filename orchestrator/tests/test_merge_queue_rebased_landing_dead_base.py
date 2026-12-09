@@ -57,6 +57,7 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
+    LaneRun,
     VerifyScript,
     delegates_to,
     fails,
@@ -256,17 +257,25 @@ async def _submitted(
 
 
 @contextlib.asynccontextmanager
-async def _running_lane(git_ops: GitOps, **ports: Any):
+async def _running_lane_with_run(
+    git_ops: GitOps, **ports: Any,
+) -> AsyncIterator[tuple[MergeLane, asyncio.Queue[MergeRequest], LaneRun]]:
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
     lane = MergeLane(git_ops, queue, **ports)
-    lane_task = asyncio.ensure_future(lane.run())
+    run = LaneRun(asyncio.ensure_future(lane.run()))
     try:
-        yield lane, queue
+        yield lane, queue, run
     finally:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(lane.stop(), timeout=_STOP_TIMEOUT)
-        lane_task.cancel()
-        await asyncio.gather(lane_task, return_exceptions=True)
+        run.task.cancel()
+        await asyncio.gather(run.task, return_exceptions=True)
+
+
+@contextlib.asynccontextmanager
+async def _running_lane(git_ops: GitOps, **ports: Any):
+    async with _running_lane_with_run(git_ops, **ports) as (lane, queue, _run):
+        yield lane, queue
 
 
 async def _until(predicate, *, what: str, timeout: float = _SETTLE_TIMEOUT) -> None:
