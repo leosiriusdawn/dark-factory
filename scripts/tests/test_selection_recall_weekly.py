@@ -44,7 +44,7 @@ from selection_recall_weekly import (
 from shared.project_layout import runs_db
 from suite_census_fixtures import git_tree, junit_xml, write_gz
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _AT = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
 _TOUCHED = 'orchestrator/tests/test_touched.py'
