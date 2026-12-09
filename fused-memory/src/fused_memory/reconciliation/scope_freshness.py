@@ -85,7 +85,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from fused_memory.reconciliation.flag_identity import content_fingerprint
+from fused_memory.reconciliation.flag_identity import FlagTypeFamily, content_fingerprint
 
 if TYPE_CHECKING:
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
@@ -119,12 +119,22 @@ than relying on this default.
 """
 
 
+#: The ``flag_type`` spellings of a cross-project finding.  A member is only
+#: routed through the freshness pre-check, never dropped, so respellings are
+#: admitted.
+CROSS_PROJECT_SCOPE_FAMILY = FlagTypeFamily(
+    name='cross_project',
+    spellings=frozenset({'cross_project'}),
+    drift_tokens=frozenset({'cross'}),
+)
+
+
 def is_cross_project_scope_correction(finding: dict[str, Any] | None, project_id: str) -> bool:
     """Return True iff *finding* is a cross-project scope-correction thread.
 
     True iff BOTH:
-      - ``finding.get('flag_type') == 'cross_project'`` OR
-        ``finding.get('category') == 'cross_project_routing'``, AND
+      - :data:`CROSS_PROJECT_SCOPE_FAMILY` matches ``finding.get('flag_type')``
+        OR ``finding.get('category') == 'cross_project_routing'``, AND
       - at least one ``cited_tasks`` entry is a dict with a truthy
         ``'project_id'`` that differs from the running *project_id*.
 
@@ -135,9 +145,10 @@ def is_cross_project_scope_correction(finding: dict[str, Any] | None, project_id
     if not isinstance(finding, dict):
         return False
 
-    flag_type = finding.get('flag_type')
-    category = finding.get('category')
-    if flag_type != 'cross_project' and category != 'cross_project_routing':
+    if (
+        not CROSS_PROJECT_SCOPE_FAMILY.matches(finding.get('flag_type'))
+        and finding.get('category') != 'cross_project_routing'
+    ):
         return False
 
     cited_tasks = finding.get('cited_tasks')
@@ -457,6 +468,9 @@ async def precheck_scope_correction_freshness(
     }
 
     try:
+        CROSS_PROJECT_SCOPE_FAMILY.log_drift(
+            safe_findings, log_event='reconciliation.scope_freshness_filter_possible_drift',
+        )
         for finding in safe_findings:
             if not is_cross_project_scope_correction(finding, project_id):
                 to_reinvestigate.append(finding)
