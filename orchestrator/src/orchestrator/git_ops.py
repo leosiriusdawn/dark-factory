@@ -177,7 +177,10 @@ from orchestrator.warm_base_promote import (
 )
 from orchestrator.warm_lane_gc_summary import log_reclaim_outcome
 from orchestrator.warm_lane_pool import WarmLanePool, WarmLanePoolCensus, WarmLanePoolShrink
-from orchestrator.worktree_admin_entries import unlock_dangling_locked_entries
+from orchestrator.worktree_admin_entries import (
+    deregister_vanished_worktree,
+    unlock_dangling_locked_entries,
+)
 from orchestrator.worktree_hooks_arm import arm_worktree_hooks
 from orchestrator.worktree_identity import identities_match, read_worktree_title
 
@@ -3651,12 +3654,14 @@ class GitOps:
         to completion via teardown.py::complete_despite_cancellation, which
         re-raises the cancellation afterwards: scoped ``git worktree remove
         --force <path>`` (a failure is a WARNING), then ``remove_tree(path,
-        ignore_errors=True)``.  This method NEVER issues ``git worktree prune``
-        (DD5 — the comment-only invariant that failed in the 2026-07-04
-        warm-lane broad-prune registration-wipe incident, df 2097-2100): a
-        broad prune would deregister ANY concurrently-active sibling
-        probe/merge worktree, not just this one.  Scoped ``remove --force``
-        deregisters ONLY the path minted here.
+        ignore_errors=True)``, then *path*'s own admin entry if git's remove
+        left it (worktree_admin_entries.py::deregister_vanished_worktree).
+        This method NEVER issues ``git worktree prune`` (DD5 — the
+        comment-only invariant that failed in the 2026-07-04 warm-lane
+        broad-prune registration-wipe incident, df 2097-2100): a broad prune
+        would deregister ANY concurrently-active sibling probe/merge
+        worktree, not just this one.  Scoped ``remove --force``, and the
+        admin-entry drop after it, deregister ONLY the path minted here.
 
         Args:
             kind: Selects the minted directory's prefix band (also its
@@ -3890,7 +3895,7 @@ class GitOps:
             yield path
 
     async def _remove_ephemeral_worktree(self, path: Path, kind: WorktreeKind) -> None:
-        """Scoped ``git worktree remove --force``, never a prune (DD5), then ``remove_tree``; failures are WARNINGs."""
+        """Scoped ``git worktree remove --force``, never a prune (DD5), then ``remove_tree``, then drop *path*'s own admin entry if git's remove left it; failures are WARNINGs."""
         try:
             rc, _out, err = await _run(
                 ['git', 'worktree', 'remove', '--force', str(path)],
@@ -3909,6 +3914,9 @@ class GitOps:
                 )
         finally:
             await remove_tree(path, ignore_errors=True)
+            deregister_vanished_worktree(
+                self.project_root / '.git', path, f'ephemeral_worktree({kind.name})',
+            )
 
     async def reclaim_leaked(self, kind: WorktreeKind) -> tuple[Path, ...]:
         """Remove every *kind* worktree under worktree_base that no live process owns.
