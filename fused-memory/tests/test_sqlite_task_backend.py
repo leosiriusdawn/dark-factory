@@ -51,6 +51,7 @@ from fused_memory.backends.task_backend_errors import (
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.stage_trace import StageTrace, stage_trace
 
 
 @pytest_asyncio.fixture
@@ -581,6 +582,22 @@ async def test_get_task_backend_unavailable_is_not_task_not_found_error(
     with pytest.raises(TaskmasterError) as exc:
         await backend.get_task('1', project_root=project_root)
     assert not isinstance(exc.value, TaskNotFoundError)
+
+
+@pytest.mark.asyncio
+async def test_get_task_marks_each_store_stage_into_the_active_trace(backend, project_root):
+    """Each await of a get_task is a named stage, so a read deadline can name where it stalled."""
+    dto = await backend.add_task(project_root=project_root, title='traced')
+    trace = StageTrace()
+    with stage_trace(trace):
+        await backend.get_task(dto['id'], project_root=project_root)
+    assert [name for name, _ in trace.completed()] == [
+        'task_store.connect',
+        'task_store.read_connection',
+        'task_store.read_row',
+        'task_store.read_dependencies',
+    ]
+    assert all(seconds >= 0 for _, seconds in trace.completed())
 
 
 @pytest.mark.asyncio
