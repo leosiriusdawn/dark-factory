@@ -368,8 +368,14 @@ class _DriftScene:
 
 
 async def _finished(legs: asyncio.Task[None] | None) -> None:
+    """Wait for the drift legs to conclude, reading no clock (task 13411).
+
+    A leg's progress can be child git work, which a starved host stretches
+    without bound; a leg that raises surfaces at once, and a real hang is the
+    per-test timeout's to report.
+    """
     assert legs is not None, 'expected the landing to start the drift legs'
-    await asyncio.wait_for(legs, _WAIT_SECS)
+    await legs
 
 
 @virtual_clock_test
