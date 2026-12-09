@@ -2,7 +2,7 @@
 
 The INV-4 storm escape for the ``ensure_entity_node`` MCP tool (task 4932).
 This is the FIRE half of the alarm; the counter half is
-``MemoryService._entity_mint_storm_counters``, an
+``services/graph_mutations.py::GraphMutations._entity_mint_storm_counters``, an
 :class:`fused_memory.services.agent_project_storm_counters.AgentProjectStormCounters`:
 one :class:`shared.storm_counter.StormCounter` per ``(agent_id, project_id)``,
 recording one event per MINT.
@@ -108,7 +108,7 @@ def emit_entity_mint_storm_escalation(
 ) -> str | None:
     """File (or fold into) an ``entity_mint_storm`` escalation for *agent_id*.
 
-    Called from ``MemoryService._record_entity_mint`` through
+    Called from ``services/graph_mutations.py::GraphMutations._record_entity_mint`` through
     ``asyncio.to_thread`` — ``EscalationQueue.submit`` is a synchronous
     atomic-rename filesystem write, and doing it on the event loop would stall
     every other in-flight MCP request.

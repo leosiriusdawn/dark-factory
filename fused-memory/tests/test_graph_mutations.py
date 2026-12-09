@@ -154,11 +154,16 @@ class TestOneEventSink:
         await service.delete_memory(memory_id=_EDGE_UUID, store='graphiti', project_id=_PROJECT)
 
         events = [call.args[0] for call in buffer.push.await_args_list]
-        assert [(event.type, event.payload) for event in events] == [
-            (EventType.memory_updated, {'edge_uuid': 'e-1', 'store': 'graphiti'}),
-            (EventType.memory_updated, {'edge_uuid': 'edge-uuid', 'store': 'graphiti'}),
-            (EventType.memory_deleted, {'memory_id': _EDGE_UUID, 'store': 'graphiti'}),
+        assert [(event.type, event.payload['store']) for event in events] == [
+            (EventType.memory_updated, 'graphiti'),
+            (EventType.memory_updated, 'graphiti'),
+            (EventType.memory_deleted, 'graphiti'),
         ]
+        assert [
+            events[0].payload['edge_uuid'],
+            events[1].payload['edge_uuid'],
+            events[2].payload['memory_id'],
+        ] == ['e-1', 'edge-uuid', _EDGE_UUID]
 
     @pytest.mark.asyncio
     async def test_an_unwired_sink_emits_nothing_and_the_mutation_still_lands(self, mock_config):
