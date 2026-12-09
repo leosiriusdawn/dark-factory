@@ -3702,7 +3702,7 @@ class TaskWorkflow:
                     # escalation records, not from the prose in `carried`.
                     granted = await self._collect_granted_files()
                     if granted:
-                        plan = self._plan_for_grant_fold()
+                        plan = self._live_plan_with_files()
                         current_files = plan.get('files', [])
                         new_files = current_files + grants_to_fold(granted, plan)
                         # Fire whenever the grant actually WIDENS the file
@@ -11327,13 +11327,18 @@ class TaskWorkflow:
         )
         self.escalation_queue.submit(esc)
 
-    def _plan_for_grant_fold(self) -> dict:
-        """plan.json on disk, so a grant fold never writes back a file a stale in-memory copy still lists (task 13175).
+    def _live_plan_with_files(self) -> dict:
+        """plan.json on disk when it declares files, else ``self.plan`` (task 13175).
 
-        Falls back to ``self.plan`` when there is no plan on disk with files.
+        A reader that writes ``files`` back or gates on them uses this, so a
+        stale in-memory copy never outvotes a drop or ruling already on disk.
         """
         live = self._live_plan() if self.artifacts is not None else {}
         return live if live.get('files') else self.plan
+
+    def _adopt_live_plan_for_gate(self) -> None:
+        """The gate, the narrowing pass's ``before`` set and the MergeRequest's task_files read the plan.json generation on disk at submission (task 13175)."""
+        self.plan = self._live_plan_with_files()
 
     def _live_plan(self) -> dict:
         """plan.json as it is on disk NOW — what every prompt builder renders.
@@ -13405,6 +13410,7 @@ class TaskWorkflow:
         assert self.worktree is not None
         assert self.merge_queue is not None
 
+        self._adopt_live_plan_for_gate()
         # Decision-1 pre-merge subset check: refuse to merge a branch that
         # never touched the architect's declared plan files.  Before
         # escalating, give the architect ONE bounded chance to narrow the
