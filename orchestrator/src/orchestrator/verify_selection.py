@@ -3,7 +3,8 @@
 A record is leg-level: each module's test leg ran in full, ran narrowed to a
 listed set of files, was replayed from the verify cache, or did not run. Only a
 narrowed leg lists files, each with the reason it was kept, so every other
-file's selection follows from its leg. :func:`selection_of` is the one decoder.
+file's selection follows from its leg. :func:`selection_of` is the one decoder
+of a file, and :func:`node_selection_of` of one test.
 """
 
 from __future__ import annotations
@@ -187,27 +188,53 @@ class TaskSelectionRecord:
 
 @dataclass(frozen=True)
 class FileSelection:
-    """How one verify treated one test file; would_skip is None when the selector was off."""
+    """How one verify treated one test file; would_skip is None when the selector was off.
+
+    A partial file was selected, but only the tests its leg listed ran:
+    whether any other test of it ran is :func:`node_selection_of`'s question.
+    """
 
     selected: bool
     reason: SelectionReason | None
     would_skip: bool | None
+    partial: bool = False
+
+    def __post_init__(self) -> None:
+        _require(self.selected or not self.partial, 'only a selected file is partial', reason=self.reason)
 
 
 def selection_of(record: TaskSelectionRecord, path: str) -> FileSelection:
     """How *record*'s verify treated the test file at repo-relative *path*."""
+    return _decoded(record, path)[0]
+
+
+def node_selection_of(record: TaskSelectionRecord, node_id: str) -> FileSelection:
+    """How *record*'s verify treated the test at repo-relative *node_id*: as its
+    file, unless its file ran only partly and none of the listed tests is it or
+    contains it. A bare file path is the module itself, collected whenever any of
+    its tests ran."""
+    path = node_id.partition('::')[0]
+    selection, listed = _decoded(record, path)
+    if listed is None or not selection.partial or node_id == path:
+        return selection
+    if any(node_id == ran or node_id.startswith((f'{ran}::', f'{ran}[')) for ran in listed.node_ids):
+        return selection
+    return FileSelection(False, SelectionReason.NARROWED_OUT, selection.would_skip)
+
+
+def _decoded(record: TaskSelectionRecord, path: str) -> tuple[FileSelection, SelectedFile | None]:
     would_skip = None if record.selector.would_skip is None else path in record.selector.would_skip
     leg = _owning_leg(record.legs, path)
     if leg is None or leg.disposition is LegDisposition.NOT_RUN:
-        return FileSelection(False, SelectionReason.POLICY_LEG_NOT_RUN, would_skip)
+        return FileSelection(False, SelectionReason.POLICY_LEG_NOT_RUN, would_skip), None
     if leg.disposition is LegDisposition.CACHED:
-        return FileSelection(False, SelectionReason.CACHED, would_skip)
+        return FileSelection(False, SelectionReason.CACHED, would_skip), None
     if leg.disposition is LegDisposition.RAN_FULL:
-        return FileSelection(True, None, would_skip)
+        return FileSelection(True, None, would_skip), None
     listed = next((file for file in leg.files if file.path == path), None)
     if listed is None:
-        return FileSelection(False, SelectionReason.NARROWED_OUT, would_skip)
-    return FileSelection(True, listed.reason, would_skip)
+        return FileSelection(False, SelectionReason.NARROWED_OUT, would_skip), None
+    return FileSelection(True, listed.reason, would_skip, partial=bool(listed.node_ids)), listed
 
 
 def _owning_leg(legs: Iterable[LegSelection], path: str) -> LegSelection | None:

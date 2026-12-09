@@ -17,22 +17,26 @@ The metrics, over the window:
   seconds of every priced file, over every (verify, priced file) pair. A file's
   seconds are the sum of its test functions' median junit seconds in the
   retained verify archive, the pricing of scripts/cost_class_baseline.py.
-  CPU saved is the numerator. The skipped seconds split by skip reason.
+  CPU saved is the numerator. The skipped seconds split by skip reason. A
+  file a verify ran only partly (its leg listed some of its tests) prices as
+  run, so this share understates what a partial narrowing skipped.
 - diff cause of a red node: runner when a verify_host_skew row names its runner
   within RUNNER_FAULT_WINDOW; else main_side when a merge_attempt
   main_health_red row on its task falls within [-MAIN_SIDE_BEFORE,
   +MAIN_SIDE_AFTER] of it; else det for fails_in_isolation and flaky for
   passes_in_isolation. An unconfirmable red has no cause and enters no metric
   but its own excluded count (R1 §3.4: unlabelled, never a label).
-- escape: a red node whose file the task-role verify before it skipped,
-  counted per diff cause and per 100 landings (merge_attempt outcome 'done').
+- escape: a red node whose test the task-role verify before it did not run:
+  its file was skipped, or ran only partly without that test
+  (orchestrator/src/orchestrator/verify_selection.py::node_selection_of).
+  Counted per diff cause and per 100 landings (merge_attempt outcome 'done').
   A red with no prior task verify, or whose file is unresolved, is
   unattributable and counts only as such.
 - extra lane verifies: the distinct merges with a det escape, each a merge
   verify the task role could have spared.
 - change recall: (task-role red verifies + det-red merge verifies with no
-  skipped det file) / (task-role red verifies + every det-red merge verify).
-  A det red whose file the task role ran was not catchable earlier, since the
+  det escape) / (task-role red verifies + every det-red merge verify).
+  A det red whose test the task role ran was not catchable earlier, since the
   task tree lacked the defect, so it counts as caught on time. A task-role red
   verify is a distinct task-stage run with a failing or erroring execution in
   the per-test outcome store

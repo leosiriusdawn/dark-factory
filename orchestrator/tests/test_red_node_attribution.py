@@ -38,6 +38,7 @@ pytestmark = pytest.mark.medium
 
 _TOUCHED = 'orchestrator/tests/test_touched.py'
 _NARROWED_OUT = 'orchestrator/tests/test_other.py'
+_PARTLY_RUN = 'orchestrator/tests/test_screened.py'
 _OBSERVED_AT = '2026-12-01T10:00:00+00:00'
 
 
@@ -120,6 +121,33 @@ class TestAttributeRedNode:
         assert attribution.skipped_at_prev_role is False
         assert attribution.skip_reason_at_prev_role is SelectionReason.TOUCHED_KEPT
         assert attribution.diff_caused is DiffCause.MAIN_SIDE
+
+    def _partly_run_prev(self) -> PrevRoleSelection:
+        return PrevRoleSelection(77, TaskSelectionRecord(FLOOR_SELECTOR, (
+            LegSelection('orchestrator', LegDisposition.RAN_NARROWED, (
+                SelectedFile(_PARTLY_RUN, SelectionReason.REPO_WIDE_KEPT, (f'{_PARTLY_RUN}::test_pinned',)),
+            )),
+        )))
+
+    def test_a_test_a_partly_run_file_did_not_run_was_skipped(self, db):
+        occurrence = _occurrence(db, FlakeVerdict.fails_in_isolation, 'tests/test_screened.py::test_other[1]')
+
+        attribution = attribute_red_node(
+            occurrence, test_file=_PARTLY_RUN, prev=self._partly_run_prev(), main_side=False, runner_fault=False,
+        )
+
+        assert attribution.skipped_at_prev_role is True
+        assert attribution.skip_reason_at_prev_role is SelectionReason.NARROWED_OUT
+
+    def test_a_test_a_partly_run_file_ran_was_selected(self, db):
+        occurrence = _occurrence(db, FlakeVerdict.fails_in_isolation, 'tests/test_screened.py::test_pinned[1]')
+
+        attribution = attribute_red_node(
+            occurrence, test_file=_PARTLY_RUN, prev=self._partly_run_prev(), main_side=False, runner_fault=False,
+        )
+
+        assert attribution.skipped_at_prev_role is False
+        assert attribution.skip_reason_at_prev_role is SelectionReason.REPO_WIDE_KEPT
 
     def test_no_prior_task_verify_is_unknown_not_selected(self, db):
         occurrence = _occurrence(db, FlakeVerdict.passes_in_isolation)

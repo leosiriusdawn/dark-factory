@@ -23,7 +23,7 @@ from pathlib import Path
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict
-from orchestrator.verify_selection import SelectionReason, TaskSelectionRecord, selection_of
+from orchestrator.verify_selection import SelectionReason, TaskSelectionRecord, node_selection_of
 
 logger = logging.getLogger(__name__)
 
@@ -108,8 +108,11 @@ def attribute_red_node(
     main_side: bool,
     runner_fault: bool,
 ) -> RedNodeAttribution:
-    """*occurrence* attributed to how *prev* treated *test_file*, its repo-relative test file."""
-    selection = None if prev is None or test_file is None else selection_of(prev.record, test_file)
+    """*occurrence* attributed to how *prev* treated its test, found in *test_file*,
+    its repo-relative test file: a red test a partly-run file did not run was skipped."""
+    selection = None if prev is None or test_file is None else node_selection_of(
+        prev.record, _repo_node_id(occurrence.test_id, test_file),
+    )
     return RedNodeAttribution(
         occurrence_id=occurrence.id,
         task_id=occurrence.task_id,
@@ -121,6 +124,12 @@ def attribute_red_node(
         skip_reason_at_prev_role=None if selection is None else selection.reason,
         diff_caused=diff_cause(occurrence.verdict, main_side=main_side, runner_fault=runner_fault),
     )
+
+
+def _repo_node_id(test_id: str, test_file: str) -> str:
+    """*test_id*, module-relative, renamed onto its resolved repo-relative *test_file*."""
+    _, separator, name = test_id.partition('::')
+    return f'{test_file}{separator}{name}'
 
 
 def record_attributions(db_path: Path, rows: Iterable[RedNodeAttribution]) -> int | None:

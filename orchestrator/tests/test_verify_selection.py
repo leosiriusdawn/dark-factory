@@ -16,6 +16,7 @@ from orchestrator.verify_selection import (
     SelectorContext,
     SelectorMode,
     TaskSelectionRecord,
+    node_selection_of,
     selection_of,
 )
 
@@ -190,6 +191,18 @@ class TestSelectionOf:
         assert selection_of(_every_disposition_record(), path).selected is True
         assert selection_of(_every_disposition_record(), path).reason == reason
 
+    def test_a_file_listed_by_node_ids_ran_only_partly(self):
+        assert selection_of(_every_disposition_record(), _GUARD) == FileSelection(
+            True, SelectionReason.REPO_WIDE_KEPT, False, partial=True,
+        )
+
+    def test_a_file_listed_whole_ran_whole(self):
+        assert selection_of(_every_disposition_record(), _TOUCHED).partial is False
+
+    def test_a_skipped_file_cannot_be_partial(self):
+        with pytest.raises(ValueError, match='partial'):
+            FileSelection(False, SelectionReason.NARROWED_OUT, None, partial=True)
+
     def test_unlisted_file_of_a_narrowed_leg_is_narrowed_out(self):
         assert selection_of(_every_disposition_record(), _UNTOUCHED) == FileSelection(
             False, SelectionReason.NARROWED_OUT, True,
@@ -201,6 +214,46 @@ class TestSelectionOf:
         assert selection_of(record, 'reify/tests/test_x.py') == FileSelection(
             False, SelectionReason.POLICY_LEG_NOT_RUN, None,
         )
+
+
+class TestNodeSelectionOf:
+    def _record(self) -> TaskSelectionRecord:
+        return _record(
+            _narrowed(
+                'orchestrator',
+                SelectedFile(_TOUCHED, SelectionReason.TOUCHED_KEPT),
+                SelectedFile(_GUARD, SelectionReason.REPO_WIDE_KEPT, (
+                    f'{_GUARD}::test_one', f'{_GUARD}::TestGroup',
+                )),
+            ),
+            LegSelection('shared', LegDisposition.RAN_FULL),
+        )
+
+    @pytest.mark.parametrize('node_id', [
+        f'{_GUARD}::test_one',
+        f'{_GUARD}::test_one[param]',
+        f'{_GUARD}::TestGroup::test_member',
+        _GUARD,
+    ])
+    def test_a_test_the_partly_run_file_ran_was_selected(self, node_id):
+        assert node_selection_of(self._record(), node_id) == FileSelection(
+            True, SelectionReason.REPO_WIDE_KEPT, None, partial=True,
+        )
+
+    @pytest.mark.parametrize('node_id', [f'{_GUARD}::test_two', f'{_GUARD}::test_one_more'])
+    def test_a_test_the_partly_run_file_did_not_run_was_narrowed_out(self, node_id):
+        assert node_selection_of(self._record(), node_id) == FileSelection(
+            False, SelectionReason.NARROWED_OUT, None,
+        )
+
+    @pytest.mark.parametrize(('node_id', 'expected'), [
+        (f'{_TOUCHED}::test_any', FileSelection(True, SelectionReason.TOUCHED_KEPT, None)),
+        (f'{_UNTOUCHED}::test_any', FileSelection(False, SelectionReason.NARROWED_OUT, None)),
+        ('shared/tests/test_x.py::test_any', FileSelection(True, None, None)),
+        ('reify/tests/test_x.py::test_any', FileSelection(False, SelectionReason.POLICY_LEG_NOT_RUN, None)),
+    ])
+    def test_any_other_test_takes_its_file_selection(self, node_id, expected):
+        assert node_selection_of(self._record(), node_id) == expected
 
 
 class TestOwningLeg:
