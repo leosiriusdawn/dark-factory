@@ -44,7 +44,7 @@ import json
 import logging
 import re
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -468,8 +468,12 @@ def _create_plan(
     # descope record (`plan_descope.DESCOPE_PLAN_KEYS`), whose prose already
     # passed the inbound guard on `record_descoped_step`, and the quarantine
     # back-pointer (`quarantine_provenance.QUARANTINED_FROM_KEY`), which the
-    # orchestrator writes and which carries no agent prose. Do not "simplify"
-    # it onto `_read_plan_repaired`.
+    # orchestrator writes and which carries no agent prose, and the
+    # `dropped_files` records the new files list does not re-declare (task
+    # 13175), whose reasons already passed the inbound guard on
+    # `drop_plan_file` / `close_grant_step_unchanged` and which the next
+    # `_read_plan_repaired` repairs under its ('dropped_files', 'reason') row.
+    # Do not "simplify" it onto `_read_plan_repaired`.
     files = _coerce_files(files)
     carried: dict[str, Any] = {}
     replaced = Plan.from_json({})
@@ -515,6 +519,8 @@ def _create_plan(
         if isinstance(existing, dict):
             carried.update(plan_descope.descope_record_of(existing))
             carried.update(quarantine_provenance.quarantined_from_of(existing))
+            if drops := _drops_still_dropped(existing.get('dropped_files'), files):
+                carried['dropped_files'] = drops
             replaced = Plan.from_json(existing)
     except Exception:
         # BOOKKEEPING CAN NEVER FAIL A create_plan. The counter is a legibility
@@ -1104,11 +1110,14 @@ def _forget_redeclared_drops(plan: dict) -> None:
     drops = plan.get('dropped_files')
     if not isinstance(drops, list):
         return
-    declared = set(plan['files'])
-    plan['dropped_files'] = [
-        entry for entry in drops
-        if not (isinstance(entry, dict) and entry.get('path') in declared)
-    ]
+    plan['dropped_files'] = _drops_still_dropped(drops, set(plan['files']))
+
+
+def _drops_still_dropped(drops: object, declared: Collection[str]) -> list:
+    """The entries of *drops* whose path *declared* does not re-declare; a non-list holds none."""
+    if not isinstance(drops, list):
+        return []
+    return [entry for entry in drops if not (isinstance(entry, dict) and entry.get('path') in declared)]
 
 
 @_plan_mutation
