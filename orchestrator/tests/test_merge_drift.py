@@ -47,6 +47,7 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 from _verify_artifact_fixtures import registry_config
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator import verify
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
@@ -369,6 +370,24 @@ class _DriftScene:
 async def _finished(legs: asyncio.Task[None] | None) -> None:
     assert legs is not None, 'expected the landing to start the drift legs'
     await asyncio.wait_for(legs, _WAIT_SECS)
+
+
+@virtual_clock_test
+async def test_the_legs_wait_outlasts_any_wall_clock_bound_and_never_cancels_the_leg() -> None:
+    """A correct leg still running past _WAIT_SECS of loop time is awaited to its end (task 13411)."""
+    released = asyncio.Event()
+
+    async def leg() -> None:
+        await released.wait()
+
+    legs = asyncio.create_task(leg())
+    waiting = asyncio.create_task(_finished(legs))
+    await asyncio.sleep(_WAIT_SECS * 2)
+    assert not waiting.done(), 'the wait gave up on a drift leg that was still running'
+    assert not legs.done()
+    released.set()
+    await waiting
+    assert legs.done() and not legs.cancelled()
 
 
 def _outcomes(scene: _DriftScene) -> list[EventType]:
