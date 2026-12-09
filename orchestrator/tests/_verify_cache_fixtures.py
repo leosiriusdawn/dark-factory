@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -108,11 +109,16 @@ def use_real_legs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markers: Path
     monkeypatch.setenv(MARKERS_ENV, str(markers))
 
 
+def marker_counts(markers: Path) -> Counter[str]:
+    """How many times each ``<module>:<name>`` marker was left since *markers* was last cleared."""
+    if not markers.exists():
+        return Counter()
+    return Counter(line.split()[0] for line in markers.read_text().splitlines() if line.strip())
+
+
 def ran_legs(markers: Path) -> set[str]:
     """The ``<module>:<leg>`` of every leg that executed since *markers* was last cleared."""
-    if not markers.exists():
-        return set()
-    return {line.split()[0] for line in markers.read_text().splitlines() if line.strip()}
+    return set(marker_counts(markers))
 
 
 def clear_markers(markers: Path) -> None:
