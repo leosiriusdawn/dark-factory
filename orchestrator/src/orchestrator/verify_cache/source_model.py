@@ -20,7 +20,7 @@ from typing import TypeVar
 
 from orchestrator.verify_cache.wire import optional_field, typed_field, wire_fields
 
-RULE_VERSION = 1
+RULE_VERSION = 2
 
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
 _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)

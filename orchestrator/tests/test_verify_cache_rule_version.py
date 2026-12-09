@@ -28,6 +28,7 @@ from orchestrator.verify_cache.source_model import RULE_VERSION, fallback_places
 
 RULE_HISTORY: dict[int, str] = {
     1: 'f4510ae0a531c5e0e500e735060a2b81dac7a799f2cbbcc39e2641b42b465fbc',
+    2: 'c69c4d1a9d385f938e3885d5c9ffdd2ec59a4c057edd30aba92d7fa9985e405c',
 }
 
 _CORPUS = dedent_source(
