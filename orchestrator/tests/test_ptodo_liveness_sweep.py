@@ -36,6 +36,7 @@ from orchestrator.ptodo_liveness_sweep import (
     FINGERPRINTS_KEY,
     SPAWN_CONTEXT,
     PtodoFinding,
+    PtodoUnexamined,
     Severity,
     fingerprint,
     parse_audit_findings,
@@ -67,6 +68,34 @@ def _finding_json(
 
 def _stderr_with(findings: list[dict], *, breadcrumb: str = '') -> str:
     return breadcrumb + json.dumps(findings, indent=2) + '\n'
+
+
+_UNEXAMINED_DETAIL = (
+    'PTODO examined nothing this run: git ls-files failed: fatal: not a git repository (or any of the parent '
+    'directories): .git; zero PTODO findings are not a clean result — run it inside a git worktree whose '
+    '`git ls-files` lists the tree'
+)
+#: reify-audit's run-level PTodo finding (subject Subject::Run) on a tree `git ls-files` cannot list, verbatim.
+PTODO_UNEXAMINED_RUN = {
+    'pattern': 'PTodo',
+    'kind': 'unexamined',
+    'severity': 'High',
+    'subject': 'run',
+    'subject_key': '',
+    'summary': f'unexamined: {_UNEXAMINED_DETAIL}',
+    'detail': _UNEXAMINED_DETAIL,
+    'evidence': [],
+}
+#: reify-audit's whole stderr for that run, which exits 1.
+PTODO_UNEXAMINED_STDERR = _stderr_with(
+    [PTODO_UNEXAMINED_RUN],
+    breadcrumb=(
+        'reify-audit: git ls-files failed in /x: fatal: not a git repository (or any of the parent directories): '
+        '.git\n'
+        'reify-audit: PTODO: its status lanes did not run although task statuses were available; its findings are '
+        'NOT a clean bill of health\n'
+    ),
+)
 
 
 class TestFingerprint:
@@ -110,7 +139,7 @@ class TestParseAuditFindings:
             breadcrumb='reify-audit: jcodemunch seam unavailable; P1 skipped\n',
         )
         parsed = parse_audit_findings(stderr)
-        assert parsed is not None
+        assert isinstance(parsed, tuple)
         assert parsed == (
             PtodoFinding(
                 path='src/a.rs',
@@ -139,7 +168,7 @@ class TestParseAuditFindings:
             _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=6),
         ])
         parsed = parse_audit_findings(stderr)
-        assert parsed is not None
+        assert isinstance(parsed, tuple)
         assert [f.kind for f in parsed] == ['orphaned']
 
     def test_inverse_lane_finding_is_not_located_in_tree(self):
@@ -157,7 +186,7 @@ class TestParseAuditFindings:
             _finding_json('src/a.rs', 'unknown-id', '#9999: // FIXME(#9999): x', line=3, severity='Medium'),
         ])
         parsed = parse_audit_findings(stderr)
-        assert parsed is not None
+        assert isinstance(parsed, tuple)
         assert [(f.path, f.located_in_tree) for f in parsed] == [('123', False), ('124', False), ('src/a.rs', True)]
 
     def test_empty_array(self):
@@ -169,12 +198,12 @@ class TestParseAuditFindings:
 
         parsed = parse_audit_findings(_stderr_with([entry]))
 
-        assert parsed is not None
+        assert isinstance(parsed, tuple)
         assert [f.located_in_tree for f in parsed] == [True]
 
     def test_the_legacy_task_id_mirror_is_ignored(self):
         typed = _finding_json('src/a.rs', 'orphaned', '#4242 status=done: // TODO(#4242): heal me', line=1)
-        legacy = {**typed, 'task_id': typed['subject_key']}
+        legacy = {**typed, 'task_id': '9999'}
 
         parsed = parse_audit_findings(_stderr_with([legacy]))
 
@@ -191,17 +220,39 @@ class TestParseAuditFindings:
             {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject_key': 7},
             {**_finding_json('src/a.rs', 'orphaned', 'x'), 'summary': None},
             _finding_json('src/a.rs', 'orphaned', 'x', severity='Critical'),
-            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject': 'src/a.rs'},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject': ['path', 'src/a.rs']},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject': {'line': 'src/a.rs'}},
+            {**_finding_json('src/a.rs', 'orphaned', 'x'), 'subject': {'path': 'src/b.rs'}},
+            {**PTODO_UNEXAMINED_RUN, 'subject_key': 'src/a.rs'},
             {**_finding_json('77', 'orphaned', 'x', subject='task'), 'pattern': None},
         ],
         ids=[
             'non-object', 'missing-subject-key', 'int-subject-key', 'null-summary', 'unknown-severity',
-            'subject-not-an-object', 'null-pattern',
+            'subject-a-list', 'subject-of-no-reify-form', 'subject-disagrees-with-its-key', 'run-subject-with-a-key',
+            'null-pattern',
         ],
     )
     def test_an_entry_without_the_finding_shape_makes_the_array_unreadable(self, entry):
         stderr = _stderr_with([_finding_json('src/b.rs', 'orphaned', '#1 status=done: x', line=1), entry])
         assert parse_audit_findings(stderr) is None
+
+    def test_a_run_ptodo_left_unexamined_reads_as_its_run_level_finding(self):
+        parsed = parse_audit_findings(PTODO_UNEXAMINED_STDERR)
+
+        assert parsed == PtodoUnexamined(summary=PTODO_UNEXAMINED_RUN['summary'])
+
+    def test_ptodo_left_unexamined_outweighs_any_other_finding(self):
+        stderr = _stderr_with([ORPHANED_A, PTODO_UNEXAMINED_RUN, DELETED_PATH_123])
+
+        assert parse_audit_findings(stderr) == PtodoUnexamined(summary=PTODO_UNEXAMINED_RUN['summary'])
+
+    def test_another_pattern_s_run_level_finding_is_dropped(self):
+        stderr = _stderr_with([{**PTODO_UNEXAMINED_RUN, 'pattern': 'PDsSentinel'}, ORPHANED_A])
+
+        parsed = parse_audit_findings(stderr)
+
+        assert isinstance(parsed, tuple)
+        assert [f.path for f in parsed] == ['src/a.rs']
 
     def test_setup_error_without_an_array_is_none(self):
         stderr = (
@@ -251,7 +302,8 @@ def _seed_reify_shaped_repo(repo: Path) -> _ReifyFixtures:
 
     tasks_file = repo / 'tasks-fixture.json'
     tasks_file.write_text(json.dumps([{
-        'task_id': '5151', 'status': 'pending', 'files': [], 'done_provenance': None, 'title': 'fixture',
+        'task_id': '5151', 'status': _FIXTURE_STATUSES_REPLY['statuses']['5151'], 'files': [],
+        'done_provenance': None, 'title': 'fixture',
         'prd': None, 'consumer_ref': None, 'audit_foundation': None, 'done_at': None,
     }]), encoding='utf-8')
     statuses_file = repo / 'statuses-fixture.json'
@@ -272,8 +324,8 @@ class TestFingerprintMatchesReifyBaselineGen:
             usage = run_on_own_time([str(binary), '--help'], budget=_REIFY_BINARY_OWN_TIME_BUDGET_SECS)
             if flag not in usage.stdout + usage.stderr:
                 pytest.skip(
-                    f'{binary} predates reify task 8811: its --help names no {flag}. '
-                    f'Rebuild it with `cargo build --release -p reify-audit` in {_REIFY_ROOT}'
+                    f'{binary}: its --help names no {flag} (added by reify task 8811; an older build, or a '
+                    f'renamed flag). Rebuild it with `cargo build --release -p reify-audit` in {_REIFY_ROOT}'
                 )
 
     def test_parsed_fingerprints_equal_baseline_gen_output(self, tmp_path):
@@ -296,7 +348,9 @@ class TestFingerprintMatchesReifyBaselineGen:
         baseline.check_returncode()
 
         parsed = parse_audit_findings(audit.stderr)
-        assert parsed, f'reify-audit exited {audit.returncode} with no DB-dependent findings:\n{audit.stderr}'
+        assert isinstance(parsed, tuple) and parsed, (
+            f'reify-audit exited {audit.returncode} with no DB-dependent findings:\n{audit.stderr}'
+        )
         assert {f.fingerprint for f in parsed} == set(baseline.stdout.splitlines()), (
             f'get_statuses calls: {fused_memory.tool_call_arguments("get_statuses")}\n'
             f'ptodo-baseline-gen stderr:\n{baseline.stderr}'
@@ -738,6 +792,20 @@ class TestFailedRunsSurfaceOneEscalation:
         assert 'unreadable findings array' in escalation.summary
         assert rig.store.submitted == []
         assert report.exit_code == 2
+        assert report.total_findings is None
+
+    async def test_a_run_ptodo_left_unexamined_opens_one_infra_escalation_naming_it(self, rig: SweepRig):
+        rig.set_audit(PTODO_UNEXAMINED_STDERR, 1)
+
+        report = await rig.run_pass()
+
+        [escalation] = rig.pending_escalations()
+        assert escalation.category == 'infra_issue'
+        assert 'exit 1: PTODO examined nothing this run' in escalation.summary
+        assert 'unreadable' not in escalation.summary
+        assert 'git ls-files failed' in escalation.summary
+        assert rig.store.submitted == []
+        assert report.exit_code == 1
         assert report.total_findings is None
 
     async def test_the_next_completed_run_resolves_the_pending_record(self, rig: SweepRig):
