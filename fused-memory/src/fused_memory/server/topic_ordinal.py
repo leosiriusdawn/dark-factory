@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from fused_memory.memory_metadata import EXPERIMENTAL_KEY_PREFIX
+from fused_memory.models.enums import MemoryCategory, routes_to_mem0
+from fused_memory.topic_slug import is_valid_topic_slug
 
 __all__ = [
     'TOPIC_ORDINAL_ACK_KEY',
@@ -29,6 +31,7 @@ __all__ = [
     'TopicOrdinal',
     'TopicOrdinalAllocator',
     'TopicOrdinalUnavailable',
+    'ordinal_topic',
 ]
 
 logger = logging.getLogger(__name__)
@@ -38,6 +41,25 @@ TOPIC_ORDINAL_METADATA_KEY = f'{EXPERIMENTAL_KEY_PREFIX}topic_ordinal'
 TOPIC_ORDINAL_ACK_KEY = 'topic_ordinal'
 
 _MEMBER_SCAN_LIMIT = 1000
+
+
+def ordinal_topic(
+    metadata: Mapping[str, Any] | None, *, category: str | None, dual_write: bool,
+) -> str | None:
+    """The topic slug a write is numbered within, or ``None`` when it is not numbered.
+
+    Only an explicit category is eligible, because a ``category=None`` write is
+    classified below this seam; and only a write that reaches Mem0, because the
+    membership an ordinal is allocated from is read from Mem0 alone.
+    """
+    if not isinstance(metadata, Mapping) or category is None:
+        return None
+    topic = metadata.get('topic')
+    if not is_valid_topic_slug(topic):
+        return None
+    if not routes_to_mem0(MemoryCategory(category), dual_write=dual_write):
+        return None
+    return topic
 
 
 class TopicMemberReader(Protocol):
