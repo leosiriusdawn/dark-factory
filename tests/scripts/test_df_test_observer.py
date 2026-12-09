@@ -3,12 +3,15 @@
 
 Every case drives an in-process inner pytest session (``pytester.runpytest_inprocess``),
 so the module stays on the gate. In-process, the observer is armed through its own public
-seam, ``df_test_observer.arm(config, repo_root)``, with the inner tree as the repository.
+seam, ``df_test_observer.arm(config, repo_root)``, with the inner tree as the repository;
+row 51 arms the real plugin, as a test root does, where the repository does not matter.
 """
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
-from collections.abc import Collection
+from collections.abc import Collection, Generator
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -17,6 +20,7 @@ import pytest
 
 import df_pytest_interception as interception
 import df_test_observer
+import df_verify_cache_plugin
 from df_test_observer import FunctionId, FunctionTracer, ItemFunctions
 
 pytestmark = pytest.mark.medium
@@ -61,8 +65,12 @@ def _monitoring() -> Any:
     return getattr(sys, 'monitoring', None)
 
 
+def _tool_names() -> list[str | None]:
+    return [_monitoring().get_tool(tool) for tool in range(6)]
+
+
 def _tool_count(name: str) -> int:
-    return sum(_monitoring().get_tool(tool) == name for tool in range(6))
+    return _tool_names().count(name)
 
 
 @pytest.fixture
@@ -449,4 +457,72 @@ class TestAFailedStartIsNotObservingAndSaysSo:
         assert isinstance(collector.started, df_test_observer.NotObserving)
         assert 'refused by the test' in collector.started.reason
         assert collector.registered is None
+        assert _tool_count(df_test_observer.TOOL_NAME) == before
+
+
+_PLUGIN_ARMING_CONFTEST = (
+    'from df_verify_cache_plugin import arm_verify_cache_plugin\n'
+    '\n'
+    '\n'
+    'def pytest_configure(config):\n'
+    '    arm_verify_cache_plugin(config)\n'
+)
+
+
+class _Probe:
+    """Records, from inside the inner test, what the plugin's arming took and what it hid."""
+
+    def __init__(self) -> None:
+        self.tool_names: list[str | None] = []
+        self.registered: object = None
+        self.variable_seen = True
+        self.child_saw = ''
+        self.observe_tests = True
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_call(self, item: pytest.Item) -> Generator[None, object, object]:
+        variable = df_verify_cache_plugin.OBSERVE_ENV
+        self.tool_names = _tool_names()
+        self.registered = item.config.pluginmanager.get_plugin(df_test_observer.PLUGIN_NAME)
+        self.variable_seen = variable in os.environ
+        self.child_saw = subprocess.run(
+            [sys.executable, '-c', f'import os; print(os.environ.get({variable!r}))'],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        self.observe_tests = df_verify_cache_plugin.modes_from_environ(os.environ).observe_tests
+        return (yield)
+
+
+class TestInertUnlessAsked:
+    """Row 51 and I21: the plugin takes nothing for the tracer unless the observation variable
+    asks; an observed session hides the variable from its tests, so a nested session does not observe."""
+
+    @staticmethod
+    def _run(inner: pytest.Pytester) -> tuple[_Probe, pytest.RunResult]:
+        inner.makeconftest(_PLUGIN_ARMING_CONFTEST)
+        inner.makepyfile(test_inner='def test_one():\n    pass\n')
+        probe = _Probe()
+        return probe, inner.runpytest_inprocess(plugins=[probe])
+
+    def test_unset_takes_no_tool_id_and_registers_no_tracer(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(df_verify_cache_plugin.OBSERVE_ENV, raising=False)
+        before = _tool_names()
+        probe, result = self._run(inner)
+        result.assert_outcomes(passed=1)
+        assert probe.tool_names == before
+        assert probe.registered is None
+
+    def test_set_traces_and_hides_the_variable_from_the_test_and_its_children(
+        self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(df_verify_cache_plugin.OBSERVE_ENV, '1')
+        before = _tool_count(df_test_observer.TOOL_NAME)
+        probe, result = self._run(inner)
+        result.assert_outcomes(passed=1)
+        assert isinstance(probe.registered, FunctionTracer)
+        assert probe.tool_names.count(df_test_observer.TOOL_NAME) == before + 1
+        assert not probe.variable_seen
+        assert probe.child_saw == 'None'
+        assert probe.observe_tests is False
+        assert os.environ[df_verify_cache_plugin.OBSERVE_ENV] == '1'
         assert _tool_count(df_test_observer.TOOL_NAME) == before

@@ -263,7 +263,13 @@ class TestModesFromEnviron:
 
         assert modes.enforce is enforced
 
-    @pytest.mark.parametrize('variable', [plugin.RECORD_ENV, plugin.ENFORCE_ENV])
+    def test_observe_traces_tests_and_arms_no_access_observer(self):
+        modes = plugin.modes_from_environ({plugin.OBSERVE_ENV: '1'})
+
+        assert modes.observe_tests
+        assert not modes.observes
+
+    @pytest.mark.parametrize('variable', [plugin.RECORD_ENV, plugin.ENFORCE_ENV, plugin.OBSERVE_ENV])
     @pytest.mark.parametrize('value', ['yes', '2', 'true'])
     def test_a_switch_other_than_zero_or_one_is_a_usage_error_naming_it(self, variable, value):
         with pytest.raises(pytest.UsageError, match=variable):
