@@ -1074,8 +1074,10 @@ def _run_remote_verify(
             watchdog_fired.set()
             # The kill below reaches only /proc descendants and ends in
             # os._exit, which skips the scope-run close: stop the scopes first.
-            scopes.stop_all(StopCause.WATCHDOG)
-            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
+            try:
+                scopes.stop_all(StopCause.WATCHDOG)
+            finally:
+                fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
 
         watchdog_thread = start_stdin_watchdog(
             pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire

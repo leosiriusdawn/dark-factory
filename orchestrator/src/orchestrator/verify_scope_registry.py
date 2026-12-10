@@ -39,7 +39,35 @@ REGISTRY_DIR_NAME = '.verify_scope_runs'
 _SYSTEMCTL_TIMEOUT_SECS = 10.0
 _LOCK_RETRY_SECS = 0.1
 _OPEN_ATTEMPTS = 3
-_LIVE_SCOPE_STATES = frozenset({'active', 'activating', 'deactivating'})
+
+
+class ScopeLiveness(StrEnum):
+    GONE = 'gone'
+    ACTIVE = 'active'
+    UNKNOWN = 'unknown'
+
+
+_SCOPE_GONE_STATES = frozenset({'inactive', 'failed'})
+_SCOPE_ACTIVE_STATES = frozenset({
+    'active', 'activating', 'deactivating', 'reloading', 'refreshing', 'maintenance',
+})
+
+
+def classify_is_active(stdout: str) -> ScopeLiveness:
+    """Classify ``systemctl --user is-active`` output by the state it printed.
+
+    The token decides, not the rc: is-active exits 3 for an inactive unit and
+    4 for a GC'd or unknown one, printing ``inactive`` either way. Output with
+    no known state (a failed call, or a state systemd added later) cannot
+    confirm anything and is UNKNOWN.
+    """
+    lines = stdout.splitlines()
+    state = lines[0].strip() if lines else ''
+    if state in _SCOPE_GONE_STATES:
+        return ScopeLiveness.GONE
+    if state in _SCOPE_ACTIVE_STATES:
+        return ScopeLiveness.ACTIVE
+    return ScopeLiveness.UNKNOWN
 
 
 def registry_dir(worktree_base: Path) -> Path:
@@ -73,17 +101,16 @@ class _RecordedScope:
 def _systemctl(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ['systemctl', '--user', *args],
-        capture_output=True, text=True, timeout=_SYSTEMCTL_TIMEOUT_SECS, check=False,
+        capture_output=True, text=True, errors='replace',
+        timeout=_SYSTEMCTL_TIMEOUT_SECS, check=False,
     )
 
 
-def _scope_active(unit: str) -> bool | None:
-    """Whether *unit* is still running; None when systemctl cannot answer."""
+def _scope_liveness(unit: str) -> ScopeLiveness:
     try:
-        state = _systemctl('is-active', unit).stdout.strip()
+        return classify_is_active(_systemctl('is-active', unit).stdout)
     except (OSError, subprocess.SubprocessError):
-        return None
-    return state in _LIVE_SCOPE_STATES
+        return ScopeLiveness.UNKNOWN
 
 
 def _stop_scope(unit: str) -> bool:
@@ -91,7 +118,7 @@ def _stop_scope(unit: str) -> bool:
     for action in SCOPE_KILL_ACTIONS:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             _systemctl(*action, unit)
-    return _scope_active(unit) is False
+    return _scope_liveness(unit) is ScopeLiveness.GONE
 
 
 def _stop_recorded(
@@ -101,7 +128,7 @@ def _stop_recorded(
     stopped: list[ScopeStop] = []
     survivors: list[str] = []
     for scope in scopes:
-        if _scope_active(scope.unit) is False:
+        if _scope_liveness(scope.unit) is ScopeLiveness.GONE:
             continue
         if not _stop_scope(scope.unit):
             survivors.append(scope.unit)

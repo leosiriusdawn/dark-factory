@@ -185,7 +185,12 @@ from orchestrator.verify_command_resources import (
 )
 from orchestrator.verify_event_channel import VerifyEventChannel, allocate_verify_event_log_off_loop
 from orchestrator.verify_preprovision_coalescer import PreprovisionCoalescer
-from orchestrator.verify_scope_registry import SCOPE_KILL_ACTIONS, record_scope
+from orchestrator.verify_scope_registry import (
+    SCOPE_KILL_ACTIONS,
+    ScopeLiveness,
+    classify_is_active,
+    record_scope,
+)
 from orchestrator.verify_selection import FLOOR_SELECTOR, TaskSelectionRecord
 
 logger = logging.getLogger(__name__)
@@ -6097,35 +6102,11 @@ def _scope_origin(
     return ScopeOrigin.CURRENT
 
 
-class ScopeLiveness(StrEnum):
-    GONE = 'gone'
-    ACTIVE = 'active'
-    UNKNOWN = 'unknown'
-
-
-_SCOPE_GONE_STATES = frozenset({'inactive', 'failed'})
-_SCOPE_ACTIVE_STATES = frozenset({
-    'active', 'activating', 'deactivating', 'reloading', 'refreshing', 'maintenance',
-})
-
-
 def _scope_liveness(probe: SystemctlOutcome) -> ScopeLiveness:
-    """Classify a ``systemctl --user is-active`` *probe* by the state it printed.
-
-    The token decides, not the rc: is-active exits 3 for an inactive unit and
-    4 for a GC'd or unknown one, printing ``inactive`` either way.  A probe
-    that printed no known state (it failed, or systemd grew a new state)
-    cannot confirm anything and is UNKNOWN.
-    """
+    """Classify a ``systemctl --user is-active`` *probe*; a failed probe is UNKNOWN."""
     if probe.error is not None:
         return ScopeLiveness.UNKNOWN
-    lines = probe.stdout.splitlines()
-    state = lines[0].strip() if lines else ''
-    if state in _SCOPE_GONE_STATES:
-        return ScopeLiveness.GONE
-    if state in _SCOPE_ACTIVE_STATES:
-        return ScopeLiveness.ACTIVE
-    return ScopeLiveness.UNKNOWN
+    return classify_is_active(probe.stdout)
 
 
 def _tagged_scope_units(listing: str, tag: str) -> tuple[str, ...]:
