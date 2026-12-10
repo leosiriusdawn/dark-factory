@@ -44,7 +44,7 @@ from orchestrator.evals.shadow_runner import (
 )
 from orchestrator.evals.snapshots import create_eval_worktree, eval_worktree_root
 from orchestrator.run_store import ShadowCell
-from orchestrator.shadow_eval import CellRequest, RunEnd
+from orchestrator.shadow_eval import CellRequest, RunEnd, ShadowRunner
 from orchestrator.shadow_types import CostBasis, ShadowCellState, ShadowShape
 
 pytestmark = pytest.mark.medium
@@ -478,7 +478,7 @@ def _subscription(rig: _Rig, candidate: EvalConfig) -> CellRequest:
     return rig.request(candidate=candidate, cost_basis=CostBasis.SUBSCRIPTION)
 
 
-async def _run(shadow: ImplementerShadowRunner, request: CellRequest):
+async def _run(shadow: ShadowRunner, request: CellRequest):
     worktree = await shadow.prepare(request)
     return await shadow.run(request, worktree)
 
