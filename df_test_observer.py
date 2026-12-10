@@ -16,8 +16,8 @@ its return or unwind, and what that thread runs or accesses meanwhile is the loa
 item's; ``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values. Naming a loaded
 file's content there is the only file the observer reads, and it is read between tests. The
 first-party modules already loaded at the start are ``Observer.loaded_before``. An item's trace
-also names the loads that started during it and what ``importlib.import_module`` and an explicit
-``__import__`` call returned to it.
+also names the loads that started during it and the modules it imported by name through
+``importlib.import_module`` or an explicit ``__import__`` call.
 """
 from __future__ import annotations
 
@@ -80,7 +80,8 @@ class FixtureWork:
 
 @dataclass(frozen=True)
 class DynamicImport:
-    """A module asked for by name during an item, with its repository path when it is first-party."""
+    """A module a test imported by name, by the name the module itself carries (``os.path``
+    gives ``posixpath``), with its repository path when it is first-party."""
 
     name: str
     path: str | None
@@ -309,7 +310,7 @@ class Observer:
 
     def _on_return(self, code: CodeType, offset: int, value: object) -> None:
         if code is self._import_module:
-            self._note_dynamic_import(_namespace(value).get('__name__'), value)
+            self._note_dynamic_import(value)
         else:
             self._end_load(code)
 
@@ -318,15 +319,20 @@ class Observer:
         which would silence that C_RETURN too."""
 
     def _on_c_return(self, code: CodeType, offset: int, callable: object, arg0: object) -> None:
-        """A C call returns no value to the hook, so the module is looked up by the name asked for."""
+        """A C call returns no value to the hook, so the module is the one the name asked for is
+        bound to; the hook does not see a relative call's level, so its bare name finds none."""
         if callable is self._dunder_import and isinstance(arg0, str):
-            self._note_dynamic_import(arg0, sys.modules.get(arg0))
+            self._note_dynamic_import(sys.modules.get(arg0))
 
-    def _note_dynamic_import(self, name: object, module: object) -> None:
+    def _note_dynamic_import(self, module: object) -> None:
         """Only a test's own: an import made by a module's body while it loads is load work."""
         item = self._item
-        if item is not None and isinstance(name, str) and self._loads.innermost() is None:
-            item.dynamic_imports.append((name, _namespace(module).get('__file__')))
+        if item is None or self._loads.innermost() is not None:
+            return
+        namespace = _namespace(module)
+        name = namespace.get('__name__')
+        if isinstance(name, str):
+            item.dynamic_imports.append((name, namespace.get('__file__')))
 
     def _on_unwind(self, code: CodeType, offset: int, exception: BaseException) -> None:
         """Never returns DISABLE, as PY_UNWIND cannot be disabled either (see ``_on_throw``)."""

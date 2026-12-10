@@ -807,6 +807,22 @@ def test_lazy():
 
 def test_plain():
     import pkg.dyn
+
+
+def test_by_another_modules_name():
+    importlib.import_module('os.path')
+    __import__('os.path')
+
+
+def test_relative():
+    from pkg import relative
+
+    relative.imports_relatively()
+'''
+
+_RELATIVE = '''\
+def imports_relatively():
+    return __import__('dyn', globals(), None, (), 1)
 '''
 
 
@@ -814,9 +830,9 @@ class TestWhatATestLoadedAndImportedDynamically:
     @pytest.fixture
     def items(self, inner: pytest.Pytester, tmp_path_factory: pytest.TempPathFactory) -> dict[str, ItemTrace]:
         _site(tmp_path_factory, inner, **{'extlazy2/__init__.py': _MODULE})
-        collector = observe(inner, 3, **{
+        collector = observe(inner, 5, **{
             **{f'pkg/{name}': _MODULE for name in ('dyn', 'other', 'lazy2', 'at_collection')},
-            'test_inner': _IMPORTING_TESTS,
+            'pkg/relative': _RELATIVE, 'test_inner': _IMPORTING_TESTS,
         })
         return {nodeid.removeprefix('test_inner.py::'): item for nodeid, item in collector.items.items()}
 
@@ -824,6 +840,13 @@ class TestWhatATestLoadedAndImportedDynamically:
         assert {
             DynamicImport('pkg.dyn', 'pkg/dyn.py'), DynamicImport('pkg.other', 'pkg/other.py'), DynamicImport('json', None),
         } <= set(items['test_dynamic'].dynamic_imports)
+
+    def test_each_route_names_the_module_the_name_resolved_to(self, items: dict[str, ItemTrace]) -> None:
+        resolved = DynamicImport(os.path.__name__, None)
+        assert items['test_by_another_modules_name'].dynamic_imports == (resolved, resolved)
+
+    def test_a_relative_dunder_import_is_not_named_by_its_bare_name(self, items: dict[str, ItemTrace]) -> None:
+        assert 'dyn' not in {imported.name for imported in items['test_relative'].dynamic_imports}
 
     def test_an_import_statement_is_not_dynamic(self, items: dict[str, ItemTrace]) -> None:
         assert items['test_plain'].dynamic_imports == ()
