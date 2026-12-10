@@ -351,6 +351,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         WorktreeMissing,
     )
     from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere
+    from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.recut_ruling import RecutRulingUnreadable, RecutRulingViolation
     from orchestrator.verify import VerifyInfraError
 
@@ -638,6 +639,19 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
             reason_prefix='Branch reset: rebase wiped committed task work',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        # WedgedWorktreeError (task 5697): a rebase whose guarded abort failed
+        # and left it in progress.  The workflow sites (_rebase_before_enqueue,
+        # _handle_blocking_dep_report, _inter_iteration_rebase,
+        # _resolve_and_resubmit and the resume paths) have no local handler,
+        # so run()'s generic fallback routes the error through this row.
+        WedgedWorktreeError: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Wedged worktree: rebase abort failed and left the rebase in progress',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # Re-cut rulings (task 3154): a human ruled "re-cut fresh off main",
@@ -1364,9 +1378,8 @@ class CancellationScope:
         this method and mask the in-flight ``WorkflowCancelled`` that
         ``supervise``'s ``finally`` is already unwinding (which would
         otherwise surface to ``run()`` as an arbitrary exception and have
-        the harness report BLOCKED instead of CANCELLED). This generalizes
-        ``_stop_claimant_heartbeat``'s own bespoke catch-and-log into one
-        uniform per-entry policy, keyed on the entry name — a genuine
+        the harness report BLOCKED instead of CANCELLED). It is one uniform
+        per-entry catch-and-log policy, keyed on the entry name — a genuine
         ``CancelledError`` raised by an entry itself is deliberately NOT
         caught: it stops the remaining entries and propagates.
         """

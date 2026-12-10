@@ -102,7 +102,7 @@ def make_service(
     *update_errors* and *update_raises* are the two halves of
     `update_memory`'s split contract: it REPORTS MemoryNotFound and its
     authorization refusals by RETURNING `{'error_type': ...}`, while every
-    other failure goes through `_journaled_backend_call`, which logs and
+    other failure goes through `services/journaled_ops.py::journaled_backend_call`, which logs and
     RE-RAISES. Both must collapse to the same per-id verdict.
 
     *minted_ids* is what the canonical write reports back; `()` models a

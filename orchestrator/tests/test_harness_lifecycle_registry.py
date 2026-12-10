@@ -83,12 +83,15 @@ pytestmark = pytest.mark.medium
 # 12181); task-meta-gc follows it on its own timer (task 3159), and
 # progress-age, whose kill switch is read per pass, follows (task 3171).
 # shadow-eval precedes merge-worker, which is built with its coordinator as
-# the finalized sink, and shadow-settle comes last (task 5388).
+# the finalized sink, and shadow-settle comes last (task 5388). claimant-lease
+# follows merge-worker, so it stops before it and freezes the claims of the
+# merge requests still queued at shutdown (task 10941).
 _CANONICAL_ORDER = [
     'loop-stall-monitor',
     'escalation-server',
     'shadow-eval',
     'merge-worker',
+    'claimant-lease',
     'offline-lane',
     'orphan-l0-reaper',
     'terminal-status-watcher',
@@ -285,7 +288,6 @@ def _make_run_wired_harness(tmp_path: Path) -> tuple[Harness, MagicMock]:
     h.git_ops.worktree_base = tmp_path / '.worktrees'
 
     h._dismiss_stale_escalations = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()

@@ -1,8 +1,7 @@
 """Unit tests for the completion-claim verification gate (task 3142, PRD leaf pi).
 
-The gate is the code-level enforcement of the "Terminal-State Pre-Check
-Discipline" that until now existed only as prompt text (reconciliation/prompts/
-stage1.py). It extracts completion claims that NAME something concrete (a task
+The gate checks completion claims in code at write time, rather than relying
+on prompt text an agent can simply not follow. It extracts completion claims that NAME something concrete (a task
 id, a commit sha, a tkt_ id), checks each against its live authority, and — on
 mismatch OR unresolvable — has the episode ingested TAGGED rather than
 rejected.
@@ -644,9 +643,8 @@ def _verify(claims, *, ticket=None, commit=None):
 class TestVerifyClaims:
     """Tri-state probes -> {verified, mismatch, unverifiable}.
 
-    The fail direction is INVERTED relative to _premature_completion_block and
-    make_source_and_history_probe: those REJECT or DROP, so an unresolvable
-    authority must fail OPEN there. This gate only LABELS, so an unresolvable
+    The fail direction is INVERTED relative to make_source_and_history_probe:
+    that one DROPS, so an unresolvable authority must fail OPEN there. This gate only LABELS, so an unresolvable
     authority must land on 'unverifiable' and get TAGGED.
     """
 

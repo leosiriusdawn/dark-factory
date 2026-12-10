@@ -1440,3 +1440,26 @@ class TestRequeueClauseCauses:
         assert RequeueCause.PROVIDER_SERVER_ERROR == 'provider_server_error'
         assert RequeueCause.REVIEWER_TRANSIENT == 'reviewer_transient'
         assert RequeueCause.RESTACK_CONFLICT == 'restack_conflict'
+
+
+class TestWedgedWorktreeRow:
+    """A rebase whose guarded abort wedged reaches run()'s generic fallback
+    from every workflow site, which must block it to a human (task 5697)."""
+
+    def test_a_wedged_rebase_blocks_to_a_human(self, tmp_path: Path):
+        from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
+        from orchestrator.unblock_types import BlockClass
+        from orchestrator.workflow_types import RequeueKind, classify_failure
+
+        disp = classify_failure(WedgedWorktreeError(AbortOutcome(
+            verb='rebase', worktree=tmp_path, rc=128, stdout='',
+            stderr='fatal: injected', wedged=True,
+        )))
+
+        assert disp.requeue_kind is RequeueKind.BLOCK
+        assert disp.escalate_to_human is True
+        assert disp.counts_against_requeue_cap is True
+        assert disp.block_class is BlockClass.AGENT_FAILURE
+        assert disp.category is FailureCategory.NONE
+        assert 'wedged' in disp.reason_prefix.lower()
+        assert 'rebase' in disp.reason_prefix

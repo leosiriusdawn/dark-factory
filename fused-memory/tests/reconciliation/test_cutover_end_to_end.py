@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _edge_detail_builder import edge_detail
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, Watermark
@@ -86,10 +87,9 @@ def _build_state_with_service_mocks() -> ReconReportState:
             {'uuid': 'ent-uuid-1111-1111-111111111111', 'name': 'TaskEntity'},
         ]
     })
-    # cite_edge: returns a fact dict
-    memory_service.get_edge = AsyncMock(return_value={
-        'fact': 'task was completed on 2026-01-01',
-    })
+    memory_service.get_edge = AsyncMock(
+        return_value=edge_detail(fact='task was completed on 2026-01-01'),
+    )
     # cite_memory: returns a metadata fingerprint string
     memory_service.get_memory = AsyncMock(return_value='fingerprint-abc123')
 

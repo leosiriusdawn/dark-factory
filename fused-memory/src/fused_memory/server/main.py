@@ -61,9 +61,11 @@ from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 1
 from fused_memory.server.boundary_guards import (  # noqa: E402  # debt: task 10130
     install_boundary_guards,
 )
+from fused_memory.server.logger_levels import apply_logger_levels  # noqa: E402  # debt: task 10130
 from fused_memory.server.markup_residue_spool import (  # noqa: E402  # debt: task 10130
     MarkupResidueSpool,
 )
+from fused_memory.server.read_deadline import ReadDeadline  # noqa: E402  # debt: task 10130
 from fused_memory.server.tools import (  # noqa: E402
     create_mcp_server,
     per_use_prefix_resolver,
@@ -553,6 +555,7 @@ async def run_server():
         config.server.stateless_http = True
     if args.json_response is True:
         config.server.json_response = True
+    apply_logger_levels(config.server.log_levels)
 
     logger.info('Fused Memory MCP Server starting')
     logger.info(f'  LLM: {config.llm.provider}/{config.llm.model}')
@@ -998,6 +1001,7 @@ async def run_server():
         recon_journal=recon_journal,
         markup_residue_spool=markup_residue_spool,
         embedder_probe=embedder_probe,
+        read_deadline=ReadDeadline.from_config(config.server),
     )
 
     # The ToolManager.call_tool wrappers, in the ONE order that works. The

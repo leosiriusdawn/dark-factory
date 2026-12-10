@@ -486,7 +486,7 @@ def _alternate_writer_changed_the_cell(
     for name in inspect.signature(impl).parameters:
         if name == 'artifacts':
             continue
-        if name in ('step_id', 'prereq_id'):
+        if name in ('step_id', 'prereq_id', 'confirmed_by_step'):
             kwargs[name] = seeded_id
         elif name == 'step_type':
             kwargs[name] = 'test'

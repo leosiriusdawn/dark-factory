@@ -26,6 +26,7 @@ from _merge_lane_fakes import (
     fails,
     hangs_until,
     lane_scene_config,
+    lane_state,
     main_health_probe_spawned,
     make_lane,
     merge_through_lane,
@@ -3066,44 +3067,40 @@ class TestSpeculativeMergeWorker:
             side_effect=_verify_chain,
         ):
             worker_task = asyncio.create_task(worker.run())
-            outcome_n = await wait_responsive(
-                req_n.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='chain-n: MergeOutcome',
-            )
-            outcome_n1 = await wait_responsive(
-                req_n1.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='chain-n1: MergeOutcome',
-            )
-            outcome_n2 = await wait_responsive(
-                req_n2.result, timeout=RESPONSIVE_WAIT_WALL_CAP, label='chain-n2: MergeOutcome',
-            )
+            try:
+                run = LaneRun(worker_task)
+                outcome_n = await run.outcome(req_n, timeout=None)
+                outcome_n1 = await run.outcome(req_n1, timeout=None)
+                outcome_n2 = await run.outcome(req_n2, timeout=None)
 
-        assert outcome_n.status == 'blocked', (
-            f'N: expected blocked, got {outcome_n}'
-        )
-        assert outcome_n1.status == 'done', (
-            f'N+1: expected done after re-merge against actual main, got {outcome_n1}'
-        )
-        assert outcome_n2.status == 'done', (
-            f'N+2: expected done after chain-invalidation re-merge, got {outcome_n2}. '
-            f'Without fix, N+2 is blocked because it was speculatively built on '
-            f"N+1's stale commit (which contains file_chain_n.py from N)."
-        )
+                assert outcome_n.status == 'blocked', (
+                    f'N: expected blocked, got {outcome_n}'
+                )
+                assert outcome_n1.status == 'done', (
+                    f'N+1: expected done after re-merge against actual main, got {outcome_n1}'
+                )
+                assert outcome_n2.status == 'done', (
+                    f'N+2: expected done after chain-invalidation re-merge, got {outcome_n2}. '
+                    f'Without fix, N+2 is blocked because it was speculatively built on '
+                    f"N+1's stale commit (which contains file_chain_n.py from N)."
+                )
 
-        # Verify git state: N's tainted file must not be on main; N+1 and N+2 must be.
-        _, ls_files, _ = await _run(
-            ['git', 'ls-tree', '--name-only', 'main'], cwd=git_ops.project_root,
-        )
-        assert 'file_chain_n.py' not in ls_files, (
-            'N (tainted) must not appear on main'
-        )
-        assert 'file_chain_n1.py' in ls_files, (
-            'N+1 must appear on main after re-merge'
-        )
-        assert 'file_chain_n2.py' in ls_files, (
-            'N+2 must appear on main after re-merge'
-        )
-
-        await worker.stop()
-        await worker_task
+                # Verify git state: N's tainted file must not be on main; N+1 and N+2 must be.
+                _, ls_files, _ = await _run(
+                    ['git', 'ls-tree', '--name-only', 'main'], cwd=git_ops.project_root,
+                )
+                assert 'file_chain_n.py' not in ls_files, (
+                    'N (tainted) must not appear on main'
+                )
+                assert 'file_chain_n1.py' in ls_files, (
+                    'N+1 must appear on main after re-merge'
+                )
+                assert 'file_chain_n2.py' in ls_files, (
+                    'N+2 must appear on main after re-merge'
+                )
+            finally:
+                await worker.stop()
+                await worker_task
 
     async def test_speculative_cas_failure_retries_until_advanced(
         self, git_ops: GitOps, config: OrchestratorConfig,
@@ -4509,16 +4506,13 @@ class TestSpeculativeMergeWorker:
             # Phase 2: submit N+1 on the non-speculative path.
             await queue.put(req_n1)
 
-            # Wait for N+1 to land in the verifier queue, which proves the merger
-            # has tried (and missed) N+2 in N+1's speculative look-ahead — so N+2
-            # will also take the blocking-get (non-speculative) path.
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 1:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail('N+1 never appeared in the verifier queue within 15 s')
+            # Wait, with no deadline, until N+1 is on the verifier queue: its
+            # progress is a git merge, which a starved host slows without bound.
+            await LaneRun(worker_task).until(
+                lambda: lane_state(worker, req_n1.request_id) == 'awaiting_verify',
+                label='cap-n1 awaiting verify behind gated cap-n',
+                unresolved=(req_n, req_n1),
+            )
 
             # Phase 3: submit N+2 on the non-speculative path, then let the merger
             # settle.  With the cap the merger blocks at _merge_ahead_cap.acquire()
@@ -5319,28 +5313,27 @@ class TestSpeculativeMergeWorker:
     async def test_chain_invalidation_with_cap_no_leak(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
-        """Guard (step-7): cap is balanced when N fails verify and counted N+1
-        verifies normally afterward.
+        """Guard (step-7): cap is balanced when N fails verify and the speculative
+        N+1 it carried is chain-invalidated, re-merged and verified afterward.
 
-        N+1 is non-speculative (item.speculative=False), so the chain-invalidation
-        branch ('previous_failed'/'chain_invalidated') never fires for it.  N's
-        failure does NOT advance main, so N+1.base_sha == current_main and
-        Mechanism 2 ('main_advanced') also does not fire.  N+1 passes through the
-        normal verify path.
+        N+1 arrives while N is mid-verify, so it attaches speculatively to N's
+        merge commit (late-arrival attach, task 1862): it holds the speculation
+        permit and no cap permit.  N's failure chain-invalidates N+1, which is
+        re-merged onto main, then verifies and lands.
 
-        The test confirms the ON-DRAIN cap release fires before any branching, so
-        the cap is balanced regardless.  M completing is the primary non-deadlock
-        proof; the _cap_is_full check is an independent early signal.
+        The test confirms the ON-DRAIN release of N's counted cap permit, so the
+        cap is balanced.  M completing is the primary non-deadlock proof; the
+        _cap_is_full check is an independent early signal.
 
         Scenario:
           N   — non-speculative, counted (cap_permit acquired)
                 — verify gated then FAILS → n_failed=True, main NOT advanced
-          N+1 — non-speculative, counted (submitted after N's spec window closed)
-                — verifies NORMALLY (no chain-invalidation, no main_advanced)
+          N+1 — speculative on N's merge commit, no cap permit
+                — chain-invalidated by N's failure, re-merged onto main, verifies
           M   — submitted after N+1 → primary proof cap is balanced (no deadlock)
 
         Assertions:
-          (1) N resolves 'blocked' (verify failure); N+1 resolves 'done' (normal verify).
+          (1) N resolves 'blocked' (verify failure); N+1 resolves 'done' (re-merged).
           (2) M resolves 'done' (cap balanced — merger not stuck at acquire).
         """
         from orchestrator.merge_lane.worker import _MERGE_AHEAD_BOUND
@@ -5374,17 +5367,16 @@ class TestSpeculativeMergeWorker:
             await queue.put(req_n)
             await wait_responsive(n_verify_entered.wait(), label='n_verify_entered')
 
-            # Submit N+1 on the non-speculative blocking-get path (spec window closed)
+            # Submit N+1 while N is mid-verify: it attaches speculatively to N's commit
             await queue.put(req_n1)
 
-            # Wait for N+1 to land in the verifier queue before releasing the gate
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                if worker._verifier_queue.qsize() >= 1:
-                    break
-                await asyncio.sleep(0.05)
-            else:
-                pytest.fail('N+1 never appeared in verifier queue within 15 s')
+            # Wait, with no deadline, until N+1 is on the verifier queue: its
+            # progress is a git merge, which a starved host slows without bound.
+            await LaneRun(worker_task).until(
+                lambda: lane_state(worker, req_n1.request_id) == 'awaiting_verify',
+                label='ci-n1 awaiting verify behind gated ci-n',
+                unresolved=(req_n, req_n1),
+            )
 
             # Release N's gate — N fails verify → n_failed=True → N+1 is chain-invalidated
             gate_open.set()
@@ -5393,7 +5385,7 @@ class TestSpeculativeMergeWorker:
 
         assert outcome_n.status == 'blocked', f'N must be blocked (verify fail): {outcome_n}'
         assert outcome_n1.status == 'done', (
-            f'N+1 must be done (normal verify after N failed): {outcome_n1}'
+            f'N+1 must be done (chain-invalidated, re-merged onto main, verified): {outcome_n1}'
         )
 
         # Early cap check via the public locked() API
@@ -19821,7 +19813,7 @@ class TestSoftCancelMidVerify:
         config: OrchestratorConfig,
         caplog: pytest.LogCaptureFixture,
     ):
-        """Scenario A (step-3 RED): mid-verify cancel aborts the wasted verify.
+        """Scenario A: a mid-verify cancel aborts the wasted verify.
 
         With VERIFY_ABANDON_POLL_SECS=0.01, after detach() fires while
         run_scoped_verification is blocked, _verify_and_advance must:
@@ -19829,8 +19821,8 @@ class TestSoftCancelMidVerify:
           - clean up merge_wt,
           - return False without advancing main.
 
-        RED today (pre-impl): no abort poll — the verify runs to completion
-        (completed becomes True, main advances) so assertions (a)/(b)/(d) fail.
+        The blocked verify is never released, so a drive whose abort poll
+        misses the detach fails at the wait bound instead of hanging.
         """
         wt = await _make_branch_with_file(
             git_ops, 'sc-a', 'sc_a.py', 'y = 2\n',
@@ -19863,14 +19855,17 @@ class TestSoftCancelMidVerify:
         )
 
         verify_started = asyncio.Event()
-        release_event = asyncio.Event()
-        completed = False
+        never_released = asyncio.Event()
+        verify_cancelled = False
 
         async def _blocking_verify(_merge_wt, _cfg, _module_configs, **_kwargs):
-            nonlocal completed
+            nonlocal verify_cancelled
             verify_started.set()
-            await release_event.wait()
-            completed = True
+            try:
+                await never_released.wait()
+            except asyncio.CancelledError:
+                verify_cancelled = True
+                raise
             return _real_pass(summary='')
 
         with (
@@ -19889,21 +19884,18 @@ class TestSoftCancelMidVerify:
             # Simulate sole-waiter detach: cancels req.result.
             registry.detach(req.branch.bare_id, req.request_id)
 
-            # Sleep > 2 poll cycles (0.05 s >> 2 × 0.01 s).
-            await asyncio.sleep(0.05)
-
-            # Unblock the mock — on the post-impl path the task is already done
-            # (aborted); on the pre-impl path this lets the verify complete.
-            release_event.set()
-            result = await asyncio.wait_for(task, timeout=5)
+            # The mock verify is never released: the drive returns only if the
+            # abort poll cancels it, and one that never notices the detach
+            # fails at the bound instead of hanging.
+            result = await wait_responsive(task, label='the abandoned verify is aborted')
 
         # (a) result must be False — no advance.
         assert result is False, (
             f'Expected False (no advance after abort); got {result!r}'
         )
-        # (b) verify must NOT have completed — wasted compute was aborted.
-        assert not completed, (
-            'Verify must be aborted before completion; completed flag must remain False'
+        # (b) the wasted compute was aborted: the blocked verify was cancelled.
+        assert verify_cancelled, (
+            'the in-flight verify must be cancelled, not left pending'
         )
         # (c) abandoned log must appear.
         assert 'abandoned by waiter' in caplog.text, (
@@ -20817,14 +20809,17 @@ class TestOperatorHalt:
         )
 
         verify_started = asyncio.Event()
-        release_event = asyncio.Event()
-        completed = False
+        never_released = asyncio.Event()
+        verify_cancelled = False
 
         async def _blocking_verify(_merge_wt, _cfg, _module_configs, **_kwargs):
-            nonlocal completed
+            nonlocal verify_cancelled
             verify_started.set()
-            await release_event.wait()
-            completed = True
+            try:
+                await never_released.wait()
+            except asyncio.CancelledError:
+                verify_cancelled = True
+                raise
             return _real_pass(summary='')
 
         with (
@@ -20842,18 +20837,14 @@ class TestOperatorHalt:
             # Operator halt while the verify is in flight.
             worker.operator_halt('operator halt test')
 
-            # Sleep > 2 poll cycles so the abort-poll loop fires.
-            await asyncio.sleep(0.05)
-
-            # Unblock the mock — on the implemented path the task is already done
-            # (aborted); this just guarantees the mock cannot hang the test.
-            release_event.set()
-            result = await asyncio.wait_for(task, timeout=5)
+            # The mock verify is never released: the drive returns only if the
+            # abort poll cancels it on the halt.
+            result = await wait_responsive(task, label='the halted verify is aborted')
 
         # (a) no advance.
         assert result is False, f'Expected False after operator-halt abort; got {result!r}'
-        # (b) verify must NOT have completed — wasted compute aborted.
-        assert not completed, 'Verify must be aborted before completion'
+        # (b) the wasted compute was aborted: the blocked verify was cancelled.
+        assert verify_cancelled, 'the in-flight verify must be cancelled, not left pending'
         # (c) operator-halt log emitted.
         assert 'operator halt' in caplog.text.lower(), (
             f'Expected operator-halt log; got: {caplog.text!r}'

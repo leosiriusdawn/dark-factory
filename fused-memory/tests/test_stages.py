@@ -2196,13 +2196,13 @@ class TestProjectIdValidation(BaseStageValidationTest):
 
         Overridden only for this class, whose success-path tests assert a WHOLE
         ``result.stats`` dict and so are the only ones here that observe what the
-        two stale-edge sweeps contribute.
+        stale-edge sweep contributes.
 
         ``_mock_stage_deps`` hands back a bare ``AsyncMock`` memory_service, so
         ``enumerate_valid_edges`` would otherwise be an AUTO-CREATED
         child whose return value unpacks as ``grouped, paged = <AsyncMock>`` and
-        raises ValueError.  Both sweeps catch that INSIDE their own try and
-        return normally with ``errors=1``, so the stage would report a *failed*
+        raises ValueError.  The sweep catches that INSIDE its own try and
+        returns normally with ``errors=1``, so the stage would report a *failed*
         corpus read as if this test had asked for one.  Stubbing an empty,
         proven-complete read instead makes the outcome deterministic rather than
         leaving it to auto-mock semantics — the same closure applied to
@@ -2278,7 +2278,6 @@ class TestProjectIdValidation(BaseStageValidationTest):
         assert result.completed_at is not None
         assert result.items_flagged == []
         assert result.stats == {
-            'entity_summary_snapshot_lines_stripped': 0,
             'stage1_fetch_degraded': [],
             # Always present (task-2312), set before the remediation early-return.
             'stage1_completion_markers_self_deleted': 0,
@@ -2389,30 +2388,14 @@ class TestProjectIdValidation(BaseStageValidationTest):
             **auto_consolidation_initial_stats(),
             'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
-            # THIRTEEN keys from the two stale-edge sweeps, not the four this
-            # task added (task 4386).  The count is what needs explaining: the
-            # consolidator's per-sweep `else:` branch copies out the WHOLE key
-            # set — 9 for the status-snapshot sweep, 4 for the priority-override
-            # sweep — and before this task these tests never reached that branch
-            # at all, so none of the 7 pre-existing keys appeared here either.
-            # They did not reach it because this class's memory_service is a bare
-            # AsyncMock: under the old `get_all_valid_edges` shim the auto-mocked
-            # read blew up OUTSIDE the sweep's try, escaped the sweep, and was
-            # swallowed by the consolidator's `except:` — which sets no stat at
-            # all.  The mock_deps override above now stubs an empty,
-            # proven-complete read, so both sweeps complete honestly over an
-            # empty corpus and report it.  Hence every count 0, and
+            # Four keys from the one remaining stale-edge sweep, the
+            # priority-override sweep. The consolidator's `else:` branch copies
+            # out its WHOLE key set. This class's memory_service is a bare
+            # AsyncMock, so the mock_deps override above stubs an empty,
+            # proven-complete edge read: the sweep completes honestly over an
+            # empty corpus and reports it. Hence every count 0, and
             # `enumeration_complete` True (a corpus WAS observed, and it was
             # whole) with no incompleteness kind.
-            'stale_status_snapshot_edges_invalidated': 0,
-            'stale_status_snapshot_edges_scanned': 0,
-            'stale_status_snapshot_edges_candidates': 0,
-            'stale_status_snapshot_edges_errors': 0,
-            'stale_blocked_edges_superseded': 0,
-            'stale_blocked_edges_supersede_errors': 0,
-            'stale_blocked_edges_supersede_skipped': 0,
-            'stale_status_snapshot_edges_enumeration_complete': True,
-            'stale_status_snapshot_edges_enumeration_incomplete_kind': None,
             'stale_priority_override_edges_invalidated': 0,
             'stale_priority_override_edges_scanned': 0,
             'stale_priority_override_edges_enumeration_complete': True,
@@ -2506,7 +2489,6 @@ class TestProjectIdValidation(BaseStageValidationTest):
         assert result.completed_at is not None
         assert result.items_flagged == []
         assert result.stats == {
-            'entity_summary_snapshot_lines_stripped': 0,
             'stage1_fetch_degraded': [],
             # Always present (task-2312), set before the remediation early-return.
             'stage1_completion_markers_self_deleted': 0,
@@ -2617,30 +2599,14 @@ class TestProjectIdValidation(BaseStageValidationTest):
             **auto_consolidation_initial_stats(),
             'auto_consolidation_mode': AutoMode.unstaged.value,
             'auto_consolidations_skipped_project': 1,
-            # THIRTEEN keys from the two stale-edge sweeps, not the four this
-            # task added (task 4386).  The count is what needs explaining: the
-            # consolidator's per-sweep `else:` branch copies out the WHOLE key
-            # set — 9 for the status-snapshot sweep, 4 for the priority-override
-            # sweep — and before this task these tests never reached that branch
-            # at all, so none of the 7 pre-existing keys appeared here either.
-            # They did not reach it because this class's memory_service is a bare
-            # AsyncMock: under the old `get_all_valid_edges` shim the auto-mocked
-            # read blew up OUTSIDE the sweep's try, escaped the sweep, and was
-            # swallowed by the consolidator's `except:` — which sets no stat at
-            # all.  The mock_deps override above now stubs an empty,
-            # proven-complete read, so both sweeps complete honestly over an
-            # empty corpus and report it.  Hence every count 0, and
+            # Four keys from the one remaining stale-edge sweep, the
+            # priority-override sweep. The consolidator's `else:` branch copies
+            # out its WHOLE key set. This class's memory_service is a bare
+            # AsyncMock, so the mock_deps override above stubs an empty,
+            # proven-complete edge read: the sweep completes honestly over an
+            # empty corpus and reports it. Hence every count 0, and
             # `enumeration_complete` True (a corpus WAS observed, and it was
             # whole) with no incompleteness kind.
-            'stale_status_snapshot_edges_invalidated': 0,
-            'stale_status_snapshot_edges_scanned': 0,
-            'stale_status_snapshot_edges_candidates': 0,
-            'stale_status_snapshot_edges_errors': 0,
-            'stale_blocked_edges_superseded': 0,
-            'stale_blocked_edges_supersede_errors': 0,
-            'stale_blocked_edges_supersede_skipped': 0,
-            'stale_status_snapshot_edges_enumeration_complete': True,
-            'stale_status_snapshot_edges_enumeration_incomplete_kind': None,
             'stale_priority_override_edges_invalidated': 0,
             'stale_priority_override_edges_scanned': 0,
             'stale_priority_override_edges_enumeration_complete': True,
@@ -15308,10 +15274,9 @@ class TestMemoryConsolidatorMem0ResultsKeyWarns:
         )
 
 
-class TestIntegrityCheckTaskCountSnapshotWiring:
-    """IntegrityCheck.run() drops task-count snapshot findings for every
-    project and surfaces report.stats['task_count_snapshot_findings_dropped'].
-    'reify' is used because it once kept a snapshot (task 10081)."""
+class TestIntegrityCheckKeepsTaskCountFindings:
+    """IntegrityCheck.run() keeps a finding that quotes task counts: no
+    count-snapshot filter runs in Stage 3, and report.stats names none."""
 
     @pytest.fixture
     def mock_deps(self):
@@ -15339,55 +15304,31 @@ class TestIntegrityCheckTaskCountSnapshotWiring:
                 events=[],
                 watermark=Watermark(project_id='reify'),
                 prior_reports=[],
-                run_id='run-task-count-snapshot',
+                run_id='run-task-count-finding',
             )
 
     @pytest.mark.asyncio
-    async def test_snapshot_finding_is_dropped_and_counted(self, mock_deps):
-        snapshot_flag = {
+    async def test_a_finding_quoting_task_counts_survives(self, mock_deps):
+        count_flag = {
             'task_id': None,
-            'flag_type': 'missing_knowledge',
-            'category': 'missing_knowledge',
-            'description': 'reify has no task-count snapshot temporal_fact edge',
-            'suggested_action': 'Add a count snapshot temporal_fact for reify',
+            'flag_type': 'memory_stale',
+            'category': 'memory_stale',
+            'description': 'memory says 607 done / 148 cancelled; the store has moved on',
+            'suggested_action': 'Review the memory that quotes 607 done / 148 cancelled',
             'actionable': False,
         }
-        benign_flag = {
-            'task_id': '42',
-            'flag_type': 'missing_deliverable',
-            'category': 'missing_deliverable',
-            'description': 'task 42 has no design doc',
-            'suggested_action': 'Add a design doc',
-            'actionable': True,
-        }
 
-        report = await self._run(mock_deps, [snapshot_flag, benign_flag])
+        report = await self._run(mock_deps, [count_flag])
 
-        assert [f['category'] for f in report.items_flagged] == ['missing_deliverable']
-        assert report.stats['task_count_snapshot_findings_dropped'] == 1
-
-    @pytest.mark.asyncio
-    async def test_stat_is_zero_with_no_snapshot_finding(self, mock_deps):
-        benign_flag = {
-            'task_id': '42',
-            'flag_type': 'missing_deliverable',
-            'category': 'missing_deliverable',
-            'description': 'task 42 has no design doc',
-            'suggested_action': 'Add a design doc',
-            'actionable': True,
-        }
-
-        report = await self._run(mock_deps, [benign_flag])
-
-        assert report.items_flagged == [benign_flag]
-        assert report.stats['task_count_snapshot_findings_dropped'] == 0
+        assert report.items_flagged == [count_flag]
+        assert 'task_count_snapshot_findings_dropped' not in report.stats
 
 
 class TestIntegrityCheckContaminationCeilingWiring:
     """IntegrityCheck.run() must apply filter_contamination_ceiling_findings and
     surface report.stats['contamination_ceiling_findings_dropped'] (task 2826).
 
-    Mirrors TestIntegrityCheckTaskCountSnapshotWiring's mock_deps fixture and the
+    Mirrors TestIntegrityCheckKeepsTaskCountFindings's mock_deps fixture and the
     patch.object(BaseStage, 'run', ...) pattern — the new gate is wired into the
     same IntegrityCheck.run() override.
 
@@ -15537,10 +15478,9 @@ class TestIntegrityCheckPhantomTaskCreationWiring:
     and surface report.stats['phantom_task_creation_findings_dropped'] (task-2525
     step-5).
 
-    Mirrors TestIntegrityCheckTaskCountSnapshotWiring's mock_deps fixture and
+    Mirrors TestIntegrityCheckKeepsTaskCountFindings's mock_deps fixture and
     patch.object(BaseStage, 'run', ...) pattern — the new gate is wired into
-    the same IntegrityCheck.run() override, immediately after the existing
-    filter_task_count_snapshot_findings block.
+    the same IntegrityCheck.run() override.
 
     RED until step-6 wires filter_false_phantom_task_creation_flags into
     run() and sets the stat.

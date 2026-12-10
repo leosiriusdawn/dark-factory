@@ -556,8 +556,9 @@ class CellRequest:
     """Everything a runner needs for one cell.
 
     ``task`` is the production task record the cell shadows. ``plan`` is the
-    candidate plan a consequence leg 2 executes and ``None`` for every other
-    shape; an implementer cell's runner reads production's own plan.
+    plan the cell executes: production's plan as it stood at the PLAN ->
+    EXECUTE edge for an implementer cell, the candidate's plan for a
+    consequence leg 2, and ``None`` otherwise.
     """
 
     cell: ShadowCell
@@ -707,6 +708,10 @@ _PLAN_SOURCE_BY_SHAPE: Mapping[ShadowShape, PlanSource] = MappingProxyType({
 })
 
 
+def _runs_production_plan(shape: ShadowShape) -> bool:
+    return _PLAN_SOURCE_BY_SHAPE.get(shape) is PlanSource.PRODUCTION
+
+
 def metered_spend(cells: Sequence[ShadowCell]) -> float:
     """Real dollars only: a subscription arm's imputed ``cost_usd`` is not spend."""
     return sum(cell.cost_usd for cell in cells if cell.cost_basis is CostBasis.METERED)
@@ -740,7 +745,9 @@ class ShadowCoordinatorDeps:
     ``isolation`` has no default: until the isolation probe lands, a default
     would claim an isolation nobody checked. Nor has ``read_task``, the live
     task record a transition opens cells from and a settle reads a
-    cancellation from.
+    cancellation from. Nor has ``read_production_plan``, production's plan
+    read at the edge an implementer cell opens on: a default would claim a
+    plan source nobody wired.
     """
 
     store: RunStore
@@ -753,6 +760,7 @@ class ShadowCoordinatorDeps:
     read_host_sample: Callable[[], PsiSample]
     psi_config: PsiAdmissionConfig
     read_task: Callable[[str], Awaitable[TaskRead]]
+    read_production_plan: Callable[[str], dict | None]
     resolve_candidate: Callable[[str], EvalConfig | None] = get_config_by_name
 
 
@@ -792,10 +800,39 @@ class ShadowCoordinator:
     # -- notify: the synchronous callers' doors ------------------------------
 
     def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None:
-        """The workflow's hook for every raw machine move. Returns at once; never raises."""
+        """The workflow's hook for every raw machine move. Returns at once; never raises.
+
+        Production's plan is read here, inside the workflow's own call, so a
+        cell that runs it gets the plan as the edge left it, before production
+        writes to it again.
+        """
+        if self._closing:
+            return
+        edges = phase_edges(prev, new)
+        production_plan = self._production_plan_at(task_id, edges)
         self._spawn_trigger(
-            f'shadow-transition-{task_id}', lambda: self._on_transition(task_id, prev, new),
+            f'shadow-transition-{task_id}',
+            lambda: self._on_transition(task_id, edges, production_plan),
         )
+
+    def _production_plan_at(
+        self, task_id: str, edges: Sequence[tuple[WorkflowState, bool]],
+    ) -> dict | None:
+        """Production's plan now, if *edges* open a shape that runs it. Never raises."""
+        if not any(
+            _runs_production_plan(shape)
+            for phase, entering in edges
+            for shape in self._triggered_shapes(phase, entering)
+        ):
+            return None
+        try:
+            return self._deps.read_production_plan(task_id)
+        except Exception:
+            logger.warning(
+                'shadow coordinator: reading production plan for task %s failed',
+                task_id, exc_info=True,
+            )
+            return None
 
     def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
         """The merge lane's hook for every settled request. Returns at once; never raises."""
@@ -820,9 +857,13 @@ class ShadowCoordinator:
         except Exception:
             logger.exception('shadow coordinator: the %s trigger failed', name)
 
-    async def _on_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None:
+    async def _on_transition(
+        self,
+        task_id: str,
+        edges: Sequence[tuple[WorkflowState, bool]],
+        production_plan: dict | None,
+    ) -> None:
         """Open what the move's edges trigger, from the task's live record."""
-        edges = phase_edges(prev, new)
         if not any(self._triggered_shapes(phase, entering) for phase, entering in edges):
             return
         read = await self._read_live_task(task_id)
@@ -831,7 +872,7 @@ class ShadowCoordinator:
         if not isinstance(read, TaskFound):
             return
         for phase, entering in edges:
-            await self.on_phase(read.task, phase, entering)
+            await self.on_phase(read.task, phase, entering, production_plan=production_plan)
 
     def _triggered_shapes(self, phase: WorkflowState, entering: bool) -> list[ShadowShape]:
         """The enabled shapes an edge opens, in ShadowShape order; none while shadow eval is off."""
@@ -869,16 +910,33 @@ class ShadowCoordinator:
         """Whether a cell for this triple would open now; writes nothing."""
         return decide_open(await asyncio.to_thread(self._open_inputs, task, shape, candidate))
 
-    async def on_phase(self, task: dict, phase: WorkflowState, entering: bool) -> list[str]:
-        """The harness hook for every phase enter/exit: the cell ids it opened. Never raises."""
+    async def on_phase(
+        self,
+        task: dict,
+        phase: WorkflowState,
+        entering: bool,
+        *,
+        production_plan: dict | None = None,
+    ) -> list[str]:
+        """The harness hook for every phase enter/exit: the cell ids it opened. Never raises.
+
+        *production_plan* is handed to the cells that run production's plan.
+        """
         try:
-            return await self._open_triggered(task, phase, entering)
+            return await self._open_triggered(
+                task, phase, entering, production_plan=production_plan,
+            )
         except Exception:
             logger.exception('shadow coordinator: on_phase failed for task %r', task.get('id'))
             return []
 
     async def _open_triggered(
-        self, task: dict, phase: WorkflowState, entering: bool,
+        self,
+        task: dict,
+        phase: WorkflowState,
+        entering: bool,
+        *,
+        production_plan: dict | None,
     ) -> list[str]:
         shapes = self._triggered_shapes(phase, entering)
         if not shapes:
@@ -887,7 +945,9 @@ class ShadowCoordinator:
         opened: list[str] = []
         for shape in shapes:
             for name in self._candidates_for(shape):
-                cell_id = await self._try_open(task, task_id, shape, name)
+                cell_id = await self._try_open(
+                    task, task_id, shape, name, production_plan=production_plan,
+                )
                 if cell_id is not None:
                     opened.append(cell_id)
         return opened
@@ -898,14 +958,21 @@ class ShadowCoordinator:
         return list(self._config.candidates)
 
     async def _try_open(
-        self, task: dict, task_id: str, shape: ShadowShape, name: str,
+        self,
+        task: dict,
+        task_id: str,
+        shape: ShadowShape,
+        name: str,
+        *,
+        production_plan: dict | None,
     ) -> str | None:
         """One (shape, candidate) attempt; a failure here never stops the others."""
+        plan = production_plan if _runs_production_plan(shape) else None
         try:
             candidate = await self._resolve(task_id, shape, name)
             if candidate is None:
                 return None
-            return await self._open_cell(task, shape, candidate)
+            return await self._open_cell(task, shape, candidate, plan=plan)
         except Exception:
             logger.exception(
                 'shadow coordinator: opening %s/%s for task %s failed', shape.value, name, task_id,
@@ -1496,9 +1563,12 @@ class ShadowCoordinator:
     # -- lifetime -----------------------------------------------------------
 
     async def join(self) -> None:
-        """Wait for every live trigger and drive, including any one of them spawned."""
-        while self._triggers or self._drives:
-            await asyncio.gather(*self._triggers, *self._drives, return_exceptions=True)
+        """Wait for every trigger and drive still running, including any one of them spawned.
+
+        A finished task can still sit in its set until its done-callback runs on a later loop turn.
+        """
+        while running := [task for task in (*self._triggers, *self._drives) if not task.done()]:
+            await asyncio.gather(*running, return_exceptions=True)
 
     async def aclose(self) -> None:
         """Cancel every drive, then fail whatever cell this run still holds (INV-6).

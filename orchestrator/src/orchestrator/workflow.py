@@ -14,7 +14,7 @@ import string
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
@@ -188,7 +188,13 @@ from orchestrator.git_ops import (
     _run,
     is_wip_safety_commit,
 )
-from orchestrator.grant_edits import append_grant_steps, granted_files, unmade_grant_edits
+from orchestrator.grant_edits import (
+    ScopeGrants,
+    append_grant_steps,
+    granted_files,
+    scope_grants,
+    unmade_grant_edits,
+)
 from orchestrator.implementer_brief_variant import execute_iteration_cap
 from orchestrator.invocation_sidecar import InvocationSidecar
 from orchestrator.l0_promotion import promote_l0_to_l1
@@ -201,7 +207,12 @@ from orchestrator.main_health_fix_owner import (
     ensure_main_fix_owner,
     verify_failure_key,
 )
-from orchestrator.mcp.plan_tools import deliver_markup_outbox
+from orchestrator.mcp.plan_tools import (
+    deliver_markup_outbox as deliver_plan_tools_markup_outbox,
+)
+from orchestrator.mcp.verdict_tools import (
+    deliver_markup_outbox as deliver_verdict_tools_markup_outbox,
+)
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verdict_tools_mcp_server
 from orchestrator.merge_halt_escalation import (
     MergeHaltEscalationText,
@@ -492,6 +503,7 @@ def _inject_plan_tools_mcp(
 
 def _inject_verdict_tools_mcp(
     mcp_config: dict | None, cwd: Path, role: AgentRole, *, task_root: Path,
+    markup_outbox: bool,
 ) -> dict:
     """Inject the verdict-tools stdio MCP server entry into *mcp_config*.
 
@@ -524,12 +536,17 @@ def _inject_verdict_tools_mcp(
     spawn site — see that function's docstring (task 2482 design_decisions
     #4) for why this is an intentional v1 scope boundary rather than an
     oversight.
+
+    *markup_outbox* is required, as it is for ``_inject_plan_tools_mcp``: it
+    launches the server with ``--markup-outbox``, which a sandboxed reviewer
+    or judge needs (task 3262).
     """
     if not mcp_config:
         mcp_config = {'mcpServers': {}}
     mcp_config.setdefault('mcpServers', {})[VERDICT_TOOLS_MCP_SERVER] = verdict_tools_mcp_server(
         _ORCH_PROJECT_DIR, cwd, role.name, python_executable=sys.executable,
         meta_root=_meta_root_for_worktree(cwd), task_root=task_root,
+        markup_outbox=markup_outbox,
     )
     return mcp_config
 
@@ -567,9 +584,10 @@ def compose_invocation_mcp_config(
     truthy ``--mcp-config``, so a strict role whose families composed no
     servers gets the zero-server config, not the worktree's ambient one.
 
-    A *sandboxed* invocation's plan-tools cannot write the main checkout's
-    escalation queue, so it spools its markup escalation records to the
-    task-root outbox, which ``TaskWorkflow._invoke`` delivers (task 7927).
+    A *sandboxed* invocation's plan-tools and verdict-tools cannot write the
+    main checkout's escalation queue, so each spools its markup escalation
+    records to the task-root outbox, which ``TaskWorkflow._invoke`` delivers
+    (tasks 7927, 3262).
     """
     mcp_config = None
     if 'orchestrator' in role.mcp_families and mcp is not None:
@@ -579,7 +597,9 @@ def compose_invocation_mcp_config(
             mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
         )
     if 'verdict_tools' in role.mcp_families and cwd:
-        mcp_config = _inject_verdict_tools_mcp(mcp_config, cwd, role, task_root=task_root)
+        mcp_config = _inject_verdict_tools_mcp(
+            mcp_config, cwd, role, task_root=task_root, markup_outbox=sandboxed,
+        )
     if strict_mcp_config and not mcp_config:
         mcp_config = no_mcp_servers_config()
     return mcp_config
@@ -1317,11 +1337,13 @@ def evaluate_merge_thrash(
 @dataclass(frozen=True)
 class FailedInvocation:
     """An agent invocation that returned without success: the role, the backend it
-    ran on, and what it returned."""
+    ran on, what it returned, and the index of the same returned invocation in
+    :attr:`WorkflowMetrics.invocation_usages`."""
 
     role: str
     backend: str
     result: AgentResult
+    invocation_index: int
 
 
 @dataclass(frozen=True)
@@ -1400,7 +1422,9 @@ class WorkflowMetrics:
         self.total_cache_create_tokens += tokens.cache_create_tokens
         self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
         if not result.success:
-            self.failed_invocations += (FailedInvocation(route.role_name, backend, result),)
+            self.failed_invocations += (FailedInvocation(
+                route.role_name, backend, result, invocation_index=len(self.invocation_usages) - 1,
+            ),)
 
 
 class _PriorImplStatus(NamedTuple):
@@ -2001,9 +2025,6 @@ class TaskWorkflow:
         # workflow is constructed without a harness (e.g. some tests/evals);
         # compose_claimant_run_id callers treat that as an empty component.
         self._process_run_id: str | None = run_id
-        # Background asyncio.Task running _claimant_heartbeat_loop, started
-        # right after the dispatch stamp and cancelled in run()'s finally.
-        self._claimant_heartbeat_task: asyncio.Task | None = None
 
     @property
     def _filing_claimant_run_id(self) -> str:
@@ -3204,13 +3225,11 @@ class TaskWorkflow:
         # compares the two WHOLE, so they must not be able to drift; the
         # property's docstring also carries the `or ''` KNOWN HAZARD note that
         # used to live here.
+        # orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease refreshes the heartbeat from here on (task 10941).
         await self.scheduler.set_task_status(
             self.task_id, 'in-progress',
             claimant_run_id=self._filing_claimant_run_id,
             heartbeat_at=datetime.now(UTC).isoformat(),
-        )
-        self._claimant_heartbeat_task = asyncio.create_task(
-            self._claimant_heartbeat_loop(),
         )
 
         # Create worktree (captures base commit for stable diffs).
@@ -3350,100 +3369,6 @@ class TaskWorkflow:
                 ['git', 'rm', '-r', '--cached', '--', '.task/'],
                 cwd=self.worktree,
             )
-
-    async def _claimant_heartbeat_loop(self) -> None:
-        """Background loop refreshing heartbeat_at on a bounded cadence.
-
-        PRD task-status-authority C4/D4 (task 2188, omega1): guarantees the
-        claimant's heartbeat stays fresh even across one long phase (e.g. a
-        30-minute execute-agent call), which a phase-transition hook alone
-        would miss. Deliberately uses ``scheduler.set_task_claimant`` — never
-        ``set_task_status`` — so this refresh never re-triggers the
-        status-FSM/reconciliation. ``claimant_run_id`` is intentionally NOT
-        passed on each tick: this is a refresh of liveness, not a re-stamp of
-        identity. Runs until cancelled by :meth:`_stop_claimant_heartbeat`, or
-        returns at its first tick after the workflow enters DONE. Every path
-        reaches DONE only once the done row is confirmed, eval mode (which
-        writes no row) aside. Task 4667; why the stop sits after, never
-        before, that write: ``docs/prds/claimant-invariant-enforcement.md``
-        §"Contract (B+H)".
-        ``scheduler.set_task_claimant`` is itself best-effort, so a transient
-        failure here just means the next tick tries again.
-        """
-        # Defensive interval guard (task 2780): read the cadence once and bail
-        # loudly if it is not a positive real number. The only real-world
-        # trigger is a fully-mocked OrchestratorConfig in tests — production
-        # config is pydantic-schema-validated, so this branch is unreachable in
-        # prod and there is zero prod behaviour change. Without it, a bare
-        # MagicMock interval reaches ``asyncio.sleep(<MagicMock>)``, whose
-        # ``if delay <= 0`` raises ``TypeError: '<=' not supported between
-        # instances of MagicMock and int`` (MagicMock's comparison dunders
-        # default to NotImplemented) onto the (often shared, xdist) event loop,
-        # polluting a later innocent test. The ``isinstance`` check is FIRST so
-        # a MagicMock short-circuits (via ``or``) before the ``<= 0`` comparison
-        # that would itself raise that guarded TypeError. The heartbeat refresh
-        # is already documented as best-effort, so not running it under an
-        # invalid interval is safe; the WARNING keeps the exit loud
-        # (no-silent-fail-soft). Note: the cadence is read ONCE here rather than
-        # per iteration, so a mid-loop hot-reload of
-        # ``claimant_heartbeat_interval_secs`` does not take effect until the
-        # loop is next (re)started. This is intentional and harmless — the loop
-        # is per-task and short-lived, the interval is not a documented
-        # hot-reload knob, and reading once keeps the guard and the sleep using
-        # a single consistent value.
-        interval = self.config.claimant_heartbeat_interval_secs
-        if not isinstance(interval, (int, float)) or interval <= 0:
-            logger.warning(
-                'Task %s: claimant_heartbeat_interval_secs is not a positive '
-                'number (%r) — heartbeat loop exiting without running',
-                self.task_id,
-                interval,
-            )
-            return
-        while True:
-            await asyncio.sleep(interval)
-            if self.state is WorkflowState.DONE:
-                return
-            await self.scheduler.set_task_claimant(
-                self.task_id, heartbeat_at=datetime.now(UTC).isoformat(),
-            )
-
-    async def _stop_claimant_heartbeat(self) -> None:
-        """Cancel and await the heartbeat loop task, if one was started.
-
-        Called first from :meth:`_on_terminal_cleanups` (before the harness
-        clears the claimant at slot release) so the loop can never race that
-        slot-release clear with a re-stamp. The earlier terminal-write clear
-        has no such guarantee: the loop's DONE exit stops only ticks started
-        after DONE, and a tick already in flight at the done write can still
-        re-stamp ``heartbeat_at`` after it, which is why C4-E1 stays narrowed
-        to ``claimant_run_id`` (``docs/prds/claimant-invariant-enforcement.md``
-        §"Contract (B+H)"). A no-op when the loop was never started (e.g.
-        dispatch raised before reaching that point).
-
-        W9-θ: this now runs as the first entry of the ordered ``on_terminal``
-        list (moved out of ``_drive()``'s own ``finally``), so an unexpected
-        failure inside the loop itself (vs. the expected ``CancelledError``
-        from the ``.cancel()`` above) would otherwise propagate out of
-        ``CancellationScope.supervise`` and abort every LATER cleanup entry —
-        including lane release.  The loop's own refresh call is already
-        documented as best-effort; catching-and-logging here extends that
-        same guarantee to the loop's teardown, so one bad heartbeat tick can
-        never take down the rest of terminal cleanup.
-        """
-        if self._claimant_heartbeat_task is None:
-            return
-        self._claimant_heartbeat_task.cancel()
-        try:
-            await self._claimant_heartbeat_task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            logger.exception(
-                f'Task {self.task_id}: claimant heartbeat loop failed '
-                f'(non-fatal — continuing terminal cleanup)'
-            )
-        self._claimant_heartbeat_task = None
 
     async def _drive(  # pyright: ignore[reportGeneralTypeIssues]
         self,
@@ -3597,6 +3522,9 @@ class TaskWorkflow:
                     return refused
                 outcome = await self._execute_verify_review_loop()
                 if outcome == WorkflowOutcome.ESCALATED:
+                    # Read before the steward can act: a record pending when the
+                    # round ended answers it, however early it is resolved.
+                    ended_round = {e.id for e in self._check_escalations() if _is_gating_escalation(e)}
                     self._enter_phase(WorkflowState.ESCALATED)
                     await self._ensure_steward_started()
                     logger.info(f'Task {self.task_id}: waiting for escalation resolution')
@@ -3677,12 +3605,13 @@ class TaskWorkflow:
                     # implementer's briefing/_task_files never reflect the
                     # expanded scope. granted_files is read from resolved
                     # escalation records, not from the prose in `carried`.
-                    granted = await self._collect_granted_files()
-                    if granted:
-                        current_files = self.plan.get('files', [])
-                        new_files = current_files + [
-                            f for f in granted if f not in current_files
-                        ]
+                    grants = await self._collect_granted_files(
+                        answering=ended_round | {item.escalation_id for item in carried if item.answered_this_round},
+                    )
+                    if grants.granted:
+                        plan = self._adopt_live_plan()
+                        current_files = plan.get('files', [])
+                        new_files = current_files + grants.to_fold(plan)
                         # Fire whenever the grant actually WIDENS the file
                         # set — not only on a module-set change. A
                         # same-package sibling grant leaves the module set
@@ -4071,13 +4000,10 @@ class TaskWorkflow:
         has stopped (:meth:`_disposition_info_l0s`); *drive_outcomes* is the
         cell ``run()`` fills with ``_drive()``'s outcome, read at exit time.
 
-        Replaces ``_drive()``'s old ``finally`` block (W9-θ): the same five
-        cleanups, in the same order (``stop_claimant_heartbeat`` first —
-        task 2188, PRD task-status-authority C4/D4 — so the heartbeat loop
-        can never race the harness's post-release claimant clear with a
-        stray refresh), relocated here so any long ``await`` anywhere inside
-        the scope is cancellable by construction, without needing its own
-        opt-in.
+        Replaces ``_drive()``'s old ``finally`` block (W9-θ): the same
+        cleanups, in the same order, relocated here so any long ``await``
+        anywhere inside the scope is cancellable by construction, without
+        needing its own opt-in.
 
         The ``release_lane`` entry is the kind-aware 1:1 replacement for the
         deleted ``sys.exc_info()`` ``_hard_cancel`` sniff (which used to
@@ -4097,9 +4023,6 @@ class TaskWorkflow:
         ``release_lane_for_terminal_task`` is a true no-op (no disk scan, no
         redundant ``cleanup_worktree``/``git branch -D`` retry).
         """
-        async def _stop_heartbeat(_kind: Literal['hard', 'soft'] | None) -> None:
-            await self._stop_claimant_heartbeat()
-
         async def _stop_steward(_kind: Literal['hard', 'soft'] | None) -> None:
             if self._steward:
                 await self._steward.stop()
@@ -4133,7 +4056,6 @@ class TaskWorkflow:
             self._cleanup_config_dir()
 
         return [
-            ('stop_claimant_heartbeat', _stop_heartbeat),
             ('stop_steward', _stop_steward),
             ('disposition_info_l0s', _disposition),
             ('cleanup_done_worktree', _cleanup_worktree),
@@ -7809,7 +7731,7 @@ class TaskWorkflow:
 
         return None
 
-    async def _collect_granted_files(self) -> list[str]:
+    async def _collect_granted_files(self, *, answering: Collection[str]) -> ScopeGrants:
         """Union ``granted_files`` across every resolved escalation for this
         task (task 2505) — the steward's structured scope-expansion grant
         stamped via ``resolve_issue(..., granted_files=[...])`` when
@@ -7818,16 +7740,17 @@ class TaskWorkflow:
         Order-preserving de-duplication across ALL resolved records (not
         just the most recently resolved one), so a grant from an earlier
         resolution in this task's history is never dropped on a later
-        resume-loop re-entry. Returns ``[]`` when no ``escalation_queue`` is
-        wired (eval mode) — the caller's union with ``plan.files`` is then a
-        no-op.
+        resume-loop re-entry. The grants on records in *answering* are this
+        round's, newer than any drop on disk (task 13175). Returns no grants
+        when no ``escalation_queue`` is wired (eval mode) — the caller's union
+        with ``plan.files`` is then a no-op.
         """
         if not self.escalation_queue:
-            return []
+            return ScopeGrants((), ())
         records = await asyncio.to_thread(
             self.escalation_queue.get_by_task, self.task_id,
         )
-        return granted_files(records)
+        return scope_grants(records, resolving=answering)
 
     async def _pending_steps_after_grant_check(self) -> list[dict]:
         """The pending steps; when none remain, first plan any unmade granted edit (task 10298)."""
@@ -10338,6 +10261,10 @@ class TaskWorkflow:
                     )
                 return WorkflowOutcome.BLOCKED
 
+            # Reset after the cap check: its BLOCKED return is classified by
+            # _execute_verify_review_loop from the previous iteration's status.
+            self._last_implementer_api_error_status = None
+
             # Inter-iteration rebase: keep the task branch close to main
             # so the eventual merge is less likely to conflict.  Skip on
             # the first iteration (nothing has changed yet).
@@ -11300,6 +11227,18 @@ class TaskWorkflow:
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
         self.escalation_queue.submit(esc)
+
+    def _adopt_live_plan(self) -> dict:
+        """Make ``self.plan`` plan.json on disk when it declares files, and return it (task 13175).
+
+        A reader that writes ``files`` back or gates on them adopts first, so a
+        stale in-memory copy never outvotes a drop or ruling already on disk,
+        and every later reader of ``self.plan`` sees the same generation.
+        """
+        live = self._live_plan() if self.artifacts is not None else {}
+        if live.get('files'):
+            self.plan = live
+        return self.plan
 
     def _live_plan(self) -> dict:
         """plan.json as it is on disk NOW — what every prompt builder renders.
@@ -13371,6 +13310,7 @@ class TaskWorkflow:
         assert self.worktree is not None
         assert self.merge_queue is not None
 
+        self._adopt_live_plan()
         # Decision-1 pre-merge subset check: refuse to merge a branch that
         # never touched the architect's declared plan files.  Before
         # escalating, give the architect ONE bounded chance to narrow the
@@ -15708,10 +15648,9 @@ class TaskWorkflow:
         # roles like simple_task), so role.name itself is the addressable
         # key; a split-derivation would silently miss those fields again
         # (as it did for simple_task -> 'simple', which matched nothing).
-        # This aligns _invoke with the two out-of-band dispatch sites that
-        # already resolved config by full role name: module_tagger
-        # (harness.py's self.config.models.module_tagger) and deep_reviewer
-        # (review_checkpoint.py's getattr(self.config.models, 'deep_reviewer', ...)).
+        # This aligns _invoke with deep_reviewer's out-of-band full-name
+        # lookup (review_checkpoint.py's getattr(self.config.models,
+        # 'deep_reviewer', ...)).
         # _config_key only collapses every reviewer* role to the shared
         # 'reviewer' slot.
         role_key = _config_key(role.name)
@@ -15777,14 +15716,19 @@ class TaskWorkflow:
         # on a malformed worktree (fail-loud; the fail-closed
         # backend-unavailable posture is a separate concern, not folded in here).
         # A docs-only declared scope also grants the main checkout's .git and
-        # those paths: write_set.py::compute_write_set owns that gate.
+        # those paths: write_set.py::compute_write_set owns that gate. Only a
+        # role that edits files is handed the scope; the read-only roles never
+        # commit to main (task 3262).
         sandbox_modules = scope.sandbox_modules
         sandbox_extras = None
         tool_env: dict[str, str] = {}
         if sandbox_modules is not None:
             write_set = compute_write_set(
                 cwd, task_id=self.task_id, task_root=self._artifact_roots(cwd)[1],
-                declared_files=self._task_files or task_metadata.get('files'),
+                declared_files=(
+                    (self._task_files or task_metadata.get('files')) if role.edits_files
+                    else None
+                ),
             )
             tool_env = sandbox_tool_env(write_set)
             if write_set.docs_main_paths:
@@ -16193,22 +16137,7 @@ class TaskWorkflow:
             raise
         finally:
             sidecar.close(cancelled=cancelled)
-            # A sandboxed plan-tools spools the markup escalation records it
-            # cannot file (task 7927). Delivered after EVERY invocation, so a
-            # leftover from an earlier failed delivery goes out too, and
-            # synchronously, so a shutdown cancellation cannot skip it. That
-            # blocks the loop only while entries wait: one git rev-parse and
-            # the queue's fsync'd writes
-            # (orchestrator/src/orchestrator/mcp/markup_sink.py::queue_delivery).
-            if self.artifacts is not None:
-                try:
-                    deliver_markup_outbox(self.artifacts)
-                except Exception:
-                    logger.warning(
-                        'Task %s: delivering the plan-tools markup outbox failed; '
-                        'its entries stay for the next invocation',
-                        self.task_id, exc_info=True,
-                    )
+            self._deliver_markup_outboxes()
             # Producer hook (task 2742, agent-transcript-archival-prd α): archive
             # this just-finished session's transcripts to a durable archive root
             # OUTSIDE the worktree (project_root / config.root), so they survive
@@ -18081,6 +18010,34 @@ class TaskWorkflow:
             role=role_name,
             data=data,
         )
+
+    def _deliver_markup_outboxes(self) -> None:
+        """File what each sandboxed per-invocation server spooled; never raises.
+
+        A sandboxed plan-tools or verdict-tools spools the markup escalation
+        records it cannot file (tasks 7927, 3262). ``_invoke`` delivers after
+        EVERY invocation, so a leftover from an earlier failed delivery goes
+        out too, and synchronously, so a shutdown cancellation cannot skip it.
+        That blocks the loop only while entries wait: one git rev-parse and the
+        queue's fsync'd writes
+        (orchestrator/src/orchestrator/mcp/markup_sink.py::queue_delivery).
+        Each server's outbox has its own guard, so one failed delivery cannot
+        skip the other.
+        """
+        if self.artifacts is None:
+            return
+        for server, deliver in (
+            ('plan-tools', deliver_plan_tools_markup_outbox),
+            ('verdict-tools', deliver_verdict_tools_markup_outbox),
+        ):
+            try:
+                deliver(self.artifacts)
+            except Exception:
+                logger.warning(
+                    'Task %s: delivering the %s markup outbox failed; '
+                    'its entries stay for the next invocation',
+                    self.task_id, server, exc_info=True,
+                )
 
     def _ensure_sandbox_dirs(self, write_set: WriteSet) -> None:
         """Pre-create the carve-outs ``orchestrator.agents.write_set.ensure_sandbox_dirs``

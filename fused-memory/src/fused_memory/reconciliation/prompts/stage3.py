@@ -10,6 +10,7 @@ from fused_memory.reconciliation.graphiti_degradation_probe import (
 from fused_memory.reconciliation.policies import CONTAMINATION_CEILING_RETIRED_PROJECTS
 from fused_memory.reconciliation.prompts import (
     DUPLICATE_FINDING_SALVAGE_GUIDANCE,
+    EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE,
     PROJECT_ID_GUIDELINE,
     get_recon_report_tool_guidance,
     render_escalation_boundary_note,
@@ -109,6 +110,8 @@ You do NOT have write or mutation tools.
 
 {render_escalation_boundary_note(can_escalate=False)}
 
+{EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE}
+
 ## Your Verification Tasks
 1. **Spot-check tasks vs memory**: Do recently modified tasks align with current memory state? \
 Look for tasks that reference outdated information.
@@ -133,10 +136,6 @@ Reconciliation writes no task-count snapshot for any project, neither as a Mem0 
 observation nor as a Graphiti `temporal_facts` edge. Its **absence or staleness** is \
 the **CORRECT STATE** — do NOT report it as `missing_knowledge` or `memory_stale`; \
 **skip the finding entirely**.
-
-A code-side gate (`filter_task_count_snapshot_findings` in `flag_dedup.py`) drops \
-these findings after the run as a backstop — but avoiding them at the source keeps \
-Stage 2 load clean.
 
 ## Contamination-Ceiling Retirement Exception (task 2818/2826)
 

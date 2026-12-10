@@ -21,6 +21,8 @@ DIFFERENT jobs — neither is redundant dead weight:
 
 * ``RECOVERY_GIT`` disables rerere for the abort, so git never opens MERGE_RR
   at all.  That neutralises the crash and the stale-lock rc 128 in one stroke.
+  Every rebase spawn carries it too (:func:`guarded_rebase`, task 5697), so a
+  rebase neither dies on a stale lock nor auto-stages a stale resolution.
 * The quarantine preserves MERGE_RR, which a SUCCESSFUL abort would otherwise
   delete (measured), and emits the WARNING that makes the repair observable.
 
@@ -54,9 +56,10 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-#: Command prefix for every abort issued on a recovery path.  Disabling rerere
-#: means git never opens MERGE_RR, which is what makes the abort survive both
-#: a dangling rr-cache ref and a stale ``MERGE_RR.lock``.
+#: Command prefix for every rebase spawn and every abort issued on a recovery
+#: path.  Disabling rerere means git never opens MERGE_RR, which is what makes
+#: the abort survive both a dangling rr-cache ref and a stale ``MERGE_RR.lock``,
+#: and keeps a rebase from dying on that lock or auto-staging a stale resolution.
 RECOVERY_GIT = ('git', '-c', 'rerere.enabled=false')
 
 #: Wall-clock bound on the one subprocess this module spawns.  The probe runs
@@ -974,16 +977,89 @@ def preflight_rebase_recovery(
     )
 
 
-#: The subprocess runner :func:`guarded_abort` delegates to.  Injected rather
-#: than imported because the only caller is
-#: ``orchestrator/src/orchestrator/git_ops.py``, which imports THIS module; a
-#: reciprocal import would be a cycle.
+#: The subprocess runner :func:`guarded_abort` and :func:`guarded_rebase`
+#: delegate to.  Injected rather than imported because each caller owns its
+#: runner, and ``orchestrator/src/orchestrator/git_ops.py`` imports THIS
+#: module, so importing its runner here would be a cycle.
 AbortRunner = Callable[..., Awaitable[tuple[int, str, str]]]
 
 
-async def guarded_abort(
-    verb: str, cwd: Path, run: AbortRunner,
+@dataclass(frozen=True)
+class AbortOutcome:
+    """What one guarded ``git <verb> --abort`` in *worktree* left behind.
+
+    ``wedged`` means the abort failed AND the interrupted operation is still
+    on disk, or the worktree could not be inspected to rule that out.
+    """
+
+    verb: str
+    worktree: Path
+    rc: int
+    stdout: str
+    stderr: str
+    wedged: bool
+
+    def __post_init__(self) -> None:
+        if self.wedged and self.rc == 0:
+            raise ValueError(
+                f'an abort that exited rc 0 in {self.worktree} cannot leave it wedged',
+            )
+
+
+def abort_recovery_hint(worktree: Path, verb: str = 'rebase') -> str:
+    """How an operator recovers *worktree* when a guarded abort left it mid-operation."""
+    return (
+        'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
+        f'{worktree}, then git -C {worktree} {" ".join(RECOVERY_GIT[1:])} '
+        f'{verb} --abort'
+    )
+
+
+class WedgedWorktreeError(RuntimeError):
+    """A guarded abort failed and left its interrupted operation in progress."""
+
+    def __init__(self, outcome: AbortOutcome) -> None:
+        if not outcome.wedged:
+            raise ValueError(
+                f'the git {outcome.verb} --abort in {outcome.worktree} did not wedge it',
+            )
+        failure = (outcome.stderr or outcome.stdout).strip() or 'no output'
+        super().__init__(
+            f'The abort of git {outcome.verb} failed in {outcome.worktree} '
+            f'(rc {outcome.rc}: {failure}); the interrupted {outcome.verb} is still '
+            'in progress, or the worktree could not be inspected to rule it out. '
+            f'{abort_recovery_hint(outcome.worktree, outcome.verb)}',
+        )
+        self.outcome = outcome
+
+
+async def _preflight_then_report(command: str, cwd: Path) -> None:
+    """Run the preflight off-thread and log what it left un-repaired before *command* runs."""
+    result = await asyncio.to_thread(preflight_rebase_recovery, cwd)
+    if result.verdict == VERDICT_BLOCKED:
+        logger.warning(
+            'Proceeding with %s in %s despite findings this run did not repair: %s',
+            command, cwd, '; '.join(result.unrepaired),
+        )
+
+
+async def guarded_rebase(
+    run: AbortRunner, worktree: Path, *args: str,
 ) -> tuple[int, str, str]:
+    """Run ``git rebase *args`` in *worktree* behind the same guard as an abort.
+
+    The preflight runs first, so an abandoned ``index.lock`` cannot turn a
+    clean rebase into a spurious failure (measured on git 2.43: rc 1 before
+    any rebase state exists).  The rebase carries :data:`RECOVERY_GIT`, so a
+    stale ``MERGE_RR.lock`` cannot kill it before it writes its stop state,
+    and ``rerere.autoupdate`` cannot silently stage a stale recorded
+    resolution.  Returns *run*'s ``(rc, stdout, stderr)``.
+    """
+    await _preflight_then_report('git rebase', worktree)
+    return await run([*RECOVERY_GIT, 'rebase', *args], cwd=worktree)
+
+
+async def guarded_abort(verb: str, cwd: Path, run: AbortRunner) -> AbortOutcome:
     """Run ``git <verb> --abort`` in *cwd* behind the recovery guard.
 
     THE single abort path for the orchestrator.  Every ``rebase --abort`` and
@@ -1018,8 +1094,9 @@ async def guarded_abort(
     process seems to be running", whose remedy is exactly the holder pid this
     line carries.
 
-    Returns *run*'s ``(rc, stdout, stderr)`` unchanged, so no call site's
-    control flow or return value has to change.  A FAILED abort is logged
+    Returns an :class:`AbortOutcome` carrying *run*'s rc and output, plus
+    ``wedged``, the one computation of "the abort failed and the operation is
+    still there", so no caller re-derives it.  A FAILED abort is logged
     here, at the one point that sees every abort's exit code, rather than at
     each of the four call sites: a caller that discards the rc would otherwise
     report "aborted" for an abort that did not happen, and the worktree it
@@ -1030,25 +1107,23 @@ async def guarded_abort(
     Only a WEDGED failure is logged, not every non-zero abort: git exits
     non-zero just as readily because there was nothing to abort, which is the
     ordinary outcome of a defensive abort and of a rebase that failed before
-    starting one.  :func:`operation_still_in_progress` separates the two, and
-    it runs only on the failure path.
+    starting one.  :func:`verb_still_in_progress` separates the two, and it
+    runs only on the failure path.  It looks only at *verb*'s own state: a
+    stale ``CHERRY_PICK_HEAD`` beside a refused rebase is not a wedged rebase.
     """
-    result = await asyncio.to_thread(preflight_rebase_recovery, cwd)
-    if result.verdict == VERDICT_BLOCKED:
-        logger.warning(
-            'Proceeding with git %s --abort in %s despite findings this run '
-            'did not repair: %s',
-            verb, cwd, '; '.join(result.unrepaired),
-        )
+    await _preflight_then_report(f'git {verb} --abort', cwd)
     rc, out, err = await run([*RECOVERY_GIT, verb, '--abort'], cwd=cwd)
-    if rc != 0 and await asyncio.to_thread(operation_still_in_progress, cwd):
+    wedged = rc != 0 and await asyncio.to_thread(verb_still_in_progress, cwd, verb)
+    if wedged:
         logger.warning(
             'git %s --abort FAILED in %s (rc %d) and the interrupted operation '
             'is STILL THERE: %s. The worktree is not clean, so any step that '
             'runs next sees a half-applied tree.',
             verb, cwd, rc, (err or out or '').strip() or '(no output)',
         )
-    return rc, out, err
+    return AbortOutcome(
+        verb=verb, worktree=Path(cwd), rc=rc, stdout=out, stderr=err, wedged=wedged,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1062,6 +1137,10 @@ async def guarded_abort(
 #: occupant left behind.
 _REBASE_MARKERS = ('rebase-merge', 'rebase-apply')
 _IN_PROGRESS_MARKERS = (*_REBASE_MARKERS, 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD')
+
+#: The markers that mean the operation ``git <verb> --abort`` undoes is still
+#: on disk.  A verb not listed falls back to every marker.
+_VERB_MARKERS = {'rebase': _REBASE_MARKERS, 'merge': ('MERGE_HEAD',)}
 
 #: Written inside ``rebase-apply/`` by ``git am`` alone; the apply rebase
 #: backend writes ``rebasing`` there instead.
@@ -1090,23 +1169,39 @@ def _present(git_dir: Path, names: Iterable[str]) -> tuple[str, ...]:
 def operation_still_in_progress(worktree: Path) -> bool:
     """Does *worktree* still carry an interrupted git operation?
 
-    Answers the question a failed abort cannot: ``git rebase --abort`` exits
-    non-zero BOTH when it could not undo an interrupted rebase AND when there
-    was no rebase to undo ("fatal: No rebase in progress?").  Only the first is
-    a wedged worktree; the second is the ordinary outcome of aborting
-    defensively, or of a rebase that failed BEFORE it started one (an unstaged
-    change, a bad revision).  Warning about the second would cry wolf on a
-    routine path and, worse, assert a half-applied tree that does not exist.
+    Any operation counts, whatever started it: this is the predicate for
+    refusing to start or settle a replay.  Whether a failed abort left the
+    worktree wedged is :func:`verb_still_in_progress`'s question, answered
+    once inside :func:`guarded_abort` as :attr:`AbortOutcome.wedged`, because
+    ``git rebase --abort`` also exits non-zero when there was no rebase to
+    undo, and a leftover marker of another operation is not the abort's.
+    Read that field after an abort rather than re-deriving it with this.
 
     Unresolvable answers TRUE: a worktree this cannot inspect is unknown, and
     an unknown one is reported rather than passed over in silence -- the same
     direction every other degraded answer in this module takes.
     """
+    return _any_marker_or_unknown(worktree, _IN_PROGRESS_MARKERS)
+
+
+def _any_marker_or_unknown(worktree: Path, markers: tuple[str, ...]) -> bool:
     dirs = resolve_git_dirs(worktree)
     if dirs is None:
         return True
     git_dir, _ = dirs
-    return bool(_present(git_dir, _IN_PROGRESS_MARKERS))
+    return bool(_present(git_dir, markers))
+
+
+def verb_still_in_progress(worktree: Path, verb: str) -> bool:
+    """Is the operation ``git <verb> --abort`` undoes still on disk in *worktree*?
+
+    :func:`operation_still_in_progress` narrowed to *verb*'s own markers, so a
+    leftover marker of a different operation cannot make a failed abort read
+    as wedged.  Unresolvable answers TRUE, for the same reason.
+    """
+    return _any_marker_or_unknown(
+        worktree, _VERB_MARKERS.get(verb, _IN_PROGRESS_MARKERS),
+    )
 
 
 @dataclass(frozen=True)
@@ -1163,7 +1258,7 @@ def _interrupted_operation(worktree: Path) -> InterruptedOperation | None:
     """What *worktree* has left half-done, or ``None`` for nothing or unknown.
 
     Unresolvable answers ``None`` here, unlike
-    :func:`_operation_still_in_progress`: every caller of this reader is about
+    :func:`operation_still_in_progress`: every caller of this reader is about
     to MOVE something, and a worktree that cannot be identified is not one to
     move anything out of.  One probe, then pure filesystem reads.  A path that
     is not a directory -- a lane not created yet -- is answered without the

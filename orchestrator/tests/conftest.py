@@ -92,7 +92,6 @@ from _orch_helpers import (  # noqa: E402
     idle_psi_sample,
     pydantic_spec,
     reap_leaked_aiosqlite_connections,
-    reap_leaked_claimant_heartbeats,
     stamp_stock_routing_config,
     unchanged_dispatch_row,
 )
@@ -238,35 +237,6 @@ async def _reap_leaked_aiosqlite_connections():
     """
     yield
     await reap_leaked_aiosqlite_connections()
-
-
-@pytest_asyncio.fixture(autouse=True)
-async def _reap_leaked_claimant_heartbeats():
-    """Cancel any leaked TaskWorkflow._claimant_heartbeat_loop before the loop closes.
-
-    Task 2780 — fix for the orchestrator merge-queue/workflow xdist load-flake.
-    ``TaskWorkflow._setup_worktree_and_artifacts`` starts a background
-    ``_claimant_heartbeat_loop`` task; production ``run()``'s finally stops it
-    via ``_stop_claimant_heartbeat``. A co-scheduled TaskWorkflow test that
-    raises before its own inline ``_stop_claimant_heartbeat`` (or never starts
-    one) orphans that loop onto the shared per-worker event loop, where it is
-    destroyed-while-pending at teardown — or, under a fully-mocked config with
-    a ``MagicMock`` ``claimant_heartbeat_interval_secs``, raises an
-    un-retrieved ``TypeError`` from ``asyncio.sleep(<MagicMock>)`` — and
-    pytest attributes the fallout to a later, innocent test (observed victim:
-    ``TestB7SingleHostNewPath``'s serial-order assertion).
-
-    Reaping here — in the test's own loop, before it is closed — cancels and
-    bounded-drains any live heartbeat loop so it can never later touch a
-    closed loop or pollute the shared worker. Best-effort and bounded (see
-    ``reap_leaked_claimant_heartbeats`` in ``_orch_helpers.py``): it never
-    fails a test and is a cheap no-op for the (vast majority of) tests that
-    leak no loop. Mirrors the sibling autouse reapers ``_reap_leaked_merge_workers``
-    (task 1907) and ``_reap_leaked_aiosqlite_connections`` (task 2413), and the
-    fused-memory ``_reap_leaked_ticket_workers`` (task 2737).
-    """
-    yield
-    await reap_leaked_claimant_heartbeats()
 
 
 @pytest.fixture(scope="session")
@@ -1016,6 +986,24 @@ def _neutralize_verify_admission(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
+def _no_stale_root_reap_on_leg_exit(monkeypatch, request):
+    """Stop every in-process verify leg from starting its stale-root reap, except in tests marked ``real_stale_root_reap``.
+
+    Since task 13270, a leg that ends starts its reap on a daemon thread that it
+    does not wait for. In a test, that thread reaps the host's shared
+    ``/tmp/dfpt-<uid>``, which can hold roots of several hundred thousand files,
+    and it keeps running into later tests on the same worker. Any of those tests
+    that patches ``os.rmdir`` breaks ``shutil.rmtree``'s identity check in that
+    thread, and the thread's failure lands in that test's ``caplog``.
+    Guard: ``test_pytest_temp_root.py::test_a_leg_in_an_unmarked_test_starts_no_stale_root_reap``.
+    """
+    _patch_unless_marked(
+        monkeypatch, request, 'real_stale_root_reap',
+        'orchestrator.pytest_temp_root.start_stale_root_reap', lambda roots_dir: None,
+    )
+
+
+@pytest.fixture(autouse=True)
 def _drain_async_mock_coroutines():
     """Fail this test if it called an AsyncMock without awaiting it, closing the orphan first.
 
@@ -1310,11 +1298,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.escalation = MagicMock(spec_set=pydantic_spec(EscalationConfig))
     # Real numeric defaults for fields read by harness lifecycle loops —
     # MagicMock values would crash ``asyncio.sleep(<MagicMock>)``.
-    # claimant_heartbeat_interval_secs mirrors the identical guard in
-    # test_workflow_already_done.py:54 -- without it, a spec'd-MagicMock
-    # config can leak into asyncio.sleep(MagicMock) in
-    # _claimant_heartbeat_loop (workflow.py:2113) under load-exposed
-    # teardown ordering, raising TypeError.
+    # claimant_heartbeat_interval_secs is the cadence of
+    # orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease's loop.
     config.claimant_heartbeat_interval_secs = 60.0
     # Harness.run builds RunSlots from this; a spec'd MagicMock raises TypeError in asyncio.Semaphore.
     config.main_health_fix_reserved_slots = 1

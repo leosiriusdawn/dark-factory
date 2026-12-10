@@ -32,6 +32,7 @@ from shared.cli_invoke import (
     PROGRESS_TIMEOUT_RESUME_PROMPT,
     AgentResult,
     AllAccountsCappedException,
+    _UnleasedSlot,
     invoke_with_cap_retry,
 )
 from shared.config_dir import TaskConfigDir
@@ -3457,6 +3458,85 @@ class TestNonPoolInvocationNeverWaitsOnTheClaudePool:
         frozen = exc_info.value.pool_frozen
         assert frozen is not None
         assert frozen.capped_account_names == ('a', 'b')
+
+
+@pytest.mark.asyncio
+class TestNonPoolSpendCountsTowardTheSessionBudget:
+    """A non-pool invocation leases no pool account, but its spend is the
+    run's: it is checked against and counted toward
+    ``usage_cap.session_budget_usd`` as a pool slot's is (esc-5388-2).
+    """
+
+    @pytest.mark.parametrize(('backend', 'route'), _NON_POOL_ROUTES)
+    async def test_confirmed_cost_accrues_to_the_session_tally(self, backend, route):
+        gate = make_gate(['a'], session_budget_usd=10.0, wait_for_reset=False)
+        cli = scripted_invoke(make_result(output='complete', cost_usd=0.5))
+        with _lease_tripwire(gate) as lease:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend=backend, prompt='hi', **route,
+            )
+
+        assert got.success
+        assert gate.cumulative_cost == pytest.approx(0.5)
+        lease.assert_not_called()
+
+    @pytest.mark.parametrize(('backend', 'route'), _NON_POOL_ROUTES)
+    async def test_spent_budget_refuses_dispatch_without_a_lease(self, backend, route):
+        gate = make_gate(['a'], session_budget_usd=1.0, wait_for_reset=False)
+        gate.on_agent_complete(1.0)
+        cli = scripted_invoke(make_result(output='complete'))
+        with (
+            _lease_tripwire(gate) as lease,
+            pytest.raises(SessionBudgetExhausted) as exc_info,
+        ):
+            await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend=backend, prompt='hi', **route,
+            )
+
+        assert cli.calls == []
+        lease.assert_not_called()
+        assert exc_info.value.cumulative_cost == pytest.approx(1.0)
+
+    async def test_budget_is_rechecked_before_a_backend_window_retry(self):
+        gate = make_gate(['a'], session_budget_usd=0.5, wait_for_reset=False)
+        now_local = datetime.now().astimezone()
+        reset_at = (now_local + timedelta(minutes=2)).replace(second=0, microsecond=0)
+        cli = scripted_invoke(
+            make_result(
+                success=False,
+                output=_codex_usage_window_text(reset_at),
+                cost_usd=0.5,
+                duration_ms=900,
+            ),
+            make_result(output='complete'),
+        )
+        with (
+            patch(_SLEEP_PATCH, new_callable=AsyncMock),
+            _lease_tripwire(gate) as lease,
+            pytest.raises(SessionBudgetExhausted),
+        ):
+            await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='codex', prompt='hi',
+            )
+
+        assert len(cli.calls) == 1
+        lease.assert_not_called()
+
+    async def test_a_second_confirm_adds_no_cost(self):
+        gate = make_gate(['a'], session_budget_usd=10.0, wait_for_reset=False)
+        with _UnleasedSlot.within_session_budget(gate) as slot:
+            slot.confirm(0.5)
+            slot.confirm(0.5)
+
+        assert gate.cumulative_cost == pytest.approx(0.5)
+
+    async def test_a_confirm_after_report_adds_no_cost(self):
+        gate = make_gate(['a'], session_budget_usd=10.0, wait_for_reset=False)
+        with _UnleasedSlot.within_session_budget(gate) as slot:
+            slot.report(MagicMock())
+            slot.confirm(0.5)
+
+        assert gate.cumulative_cost == pytest.approx(0.0)
 
 
 # ===================================================================

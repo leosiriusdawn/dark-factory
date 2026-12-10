@@ -47,6 +47,7 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 from _verify_artifact_fixtures import registry_config
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator import verify
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
@@ -367,8 +368,39 @@ class _DriftScene:
 
 
 async def _finished(legs: asyncio.Task[None] | None) -> None:
+    """Wait for the drift legs to conclude, reading no clock (task 13411).
+
+    A leg's progress can be child git work, which a starved host stretches
+    without bound; a leg that raises surfaces at once, and a real hang is the
+    per-test timeout's to report.
+    """
     assert legs is not None, 'expected the landing to start the drift legs'
-    await asyncio.wait_for(legs, _WAIT_SECS)
+    await legs
+
+
+_FAR_PAST_ANY_TEST_DEADLINE = 24 * 3600.0
+
+
+@virtual_clock_test
+async def test_the_legs_wait_outlasts_any_wall_clock_bound_and_never_cancels_the_leg() -> None:
+    """A correct leg still running a virtual day later is awaited to its end (task 13411).
+
+    A day of loop time is past any deadline a test would set, so no bound in
+    _finished survives this, and the virtual clock makes it cost no wall time.
+    """
+    released = asyncio.Event()
+
+    async def leg() -> None:
+        await released.wait()
+
+    legs = asyncio.create_task(leg())
+    waiting = asyncio.create_task(_finished(legs))
+    await asyncio.sleep(_FAR_PAST_ANY_TEST_DEADLINE)
+    assert not waiting.done(), 'the wait gave up on a drift leg that was still running'
+    assert not legs.done()
+    released.set()
+    await waiting
+    assert legs.done() and not legs.cancelled()
 
 
 def _outcomes(scene: _DriftScene) -> list[EventType]:

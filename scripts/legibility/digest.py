@@ -107,10 +107,7 @@ def load_transcript(path: Any) -> list[dict[str, Any]]:
 
 def _summarize_input(tool_input: Any, *, limit: int = 200) -> str:
     """Canonical, size-capped string summary of a tool_use ``input`` dict."""
-    try:
-        summary = json.dumps(tool_input, sort_keys=True)
-    except TypeError:
-        summary = str(tool_input)
+    summary = _canonical_signature(tool_input)
     if len(summary) > limit:
         summary = summary[:limit] + '...'
     return summary
@@ -331,10 +328,39 @@ def _input_signature(tool_input: Any) -> str:
     could collapse two distinct long inputs onto the same prefix and
     produce a false-positive retry-loop group.
     """
+    return _canonical_signature(tool_input)
+
+
+def _canonical_signature(value: Any) -> str:
+    """Canonical, untruncated string form of any JSON-ish value: sorted-key
+    JSON, falling back to ``str`` for a value JSON cannot encode."""
     try:
-        return json.dumps(tool_input, sort_keys=True)
+        return json.dumps(value, sort_keys=True)
     except TypeError:
-        return str(tool_input)
+        return str(value)
+
+
+def _result_signatures_by_tool_use_id(
+    records: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Map each tool_result's ``tool_use_id`` to the canonical signature of
+    its content. A result with no id is skipped, so an id-less result can
+    never join an id-less attempt."""
+    signatures = {}
+    for record in records:
+        if record.get('type') != 'user':
+            continue
+        content = message_content(record)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') != 'tool_result':
+                continue
+            tool_use_id = block.get('tool_use_id')
+            if tool_use_id is None:
+                continue
+            signatures[tool_use_id] = _canonical_signature(block.get('content'))
+    return signatures
 
 
 def find_retry_loops(
@@ -369,7 +395,9 @@ def find_retry_loops(
     annotated line rather than a hidden failure (PRD Sec 7.2.1's
     fail-toward-genuine principle). A group with no designed results
     reports ``designed_outcome_count`` 0 and an empty ``designed_outcomes``,
-    and renders byte-identically to the pre-4751 format.
+    and, when it also has fewer than two distinct results, renders
+    byte-identically to the pre-4751 format (:func:`_render_retry_loops`
+    owns the rendering contract).
 
     ``designed_outcomes`` holds the DISTINCT ``(exit_code, label)`` pairs
     in first-appearance order -- deterministic by construction over the
@@ -381,6 +409,17 @@ def find_retry_loops(
     holds -- the same contract and the same resolver
     (:func:`_neighborhoods_to_partition`) as :func:`iter_genuine_errors`
     and :func:`iter_designed_outcomes`.
+
+    ``distinct_result_count`` is the number of DISTINCT canonical
+    tool_result contents among the group's calls, joined on the same
+    ``tool_use_id`` (a call with no id or no result contributes nothing).
+    It separates a re-read that observed change -- e.g. a verify-after-write
+    read-back -- from an unchanged retry, which task 5968 traced as the
+    source of a false "repeated the same query" census sighting. Any byte
+    difference counts, including volatile output such as timings, pids or
+    timestamps, so the count means "the results differed", not "the state
+    changed". Like the designed-outcome count it annotates, never
+    suppresses.
     """
     # `str | None` in the key, not `str`: _iter_tool_use_blocks selects on
     # `type == 'tool_use'` only, so a malformed block with no 'name' yields a
@@ -410,10 +449,17 @@ def find_retry_loops(
         if n['designed_outcome'] is not None and n['tool_use_id'] is not None
     }
 
+    results_by_id = _result_signatures_by_tool_use_id(records)
+
     loops = []
     for (name, signature), members in groups.items():
         if len(members) < RETRY_MIN:
             continue
+        distinct_results = {
+            results_by_id[tool_use_id]
+            for _index, tool_use_id in members
+            if tool_use_id in results_by_id
+        }
         designed_count = 0
         pairs: list[tuple[int | None, str]] = []
         seen: set[tuple[int | None, str]] = set()
@@ -433,6 +479,7 @@ def find_retry_loops(
             'indices': [index for index, _id in members],
             'designed_outcome_count': designed_count,
             'designed_outcomes': pairs,
+            'distinct_result_count': len(distinct_results),
         })
     return loops
 
@@ -815,24 +862,27 @@ def _render_self_corrections(items: list[dict[str, Any]]) -> list[str]:
 
 def _render_retry_loops(items: list[dict[str, Any]]) -> list[str]:
     """Render each retry group, annotating it with how many of its calls
-    ended in a DESIGNED outcome (census 2026-08-26 R1, task 4751).
+    ended in a DESIGNED outcome (census 2026-08-26 R1, task 4751) and, when
+    the repeated calls got different answers, how many distinct results
+    they returned (task 5968) -- the fact that tells a re-read that
+    observed change from an unchanged retry.
 
     Two contracts this locks:
 
-    * A group with ZERO designed results takes an explicit early branch
-      (``if not designed: ... continue``) that emits the pre-4751 f-string
-      verbatim -- byte-identity is a contract, not an accident of an
+    * A group with ZERO designed results and fewer than two distinct
+      results takes an explicit early branch that emits the pre-4751
+      f-string verbatim -- byte-identity is a contract, not an accident of an
       annotation that happens to render empty, and spelling it as its own
       branch is what makes "genuine retry storms are untouched" a testable
       literal-f-string assertion rather than a claim about interpolation.
-    * The annotation sits to the LEFT of the stable ``": {signature}"``
+    * Both annotations sit to the LEFT of the stable ``": {signature}"``
       terminator, so :func:`_cap_item` byte-truncates the signature first
       and leaves the annotation legible -- exactly the reason
       :func:`_exit_marker` promotes an exit code out of raw prose. The
       groups that most need explaining are the ones with the longest
       commands, i.e. precisely those the cap would otherwise eat.
 
-    The count is always rendered ALONGSIDE the group's full ``count``,
+    Each count is always rendered ALONGSIDE the group's full ``count``,
     never in place of it: the annotation explains churn, it never hides
     how much churn there was. Each distinct ``(exit_code, label)`` pair is
     then named with the SAME ``[exit N] [label]`` spelling
@@ -843,18 +893,20 @@ def _render_retry_loops(items: list[dict[str, Any]]) -> list[str]:
     lines = []
     for item in items:
         designed = item['designed_outcome_count']
-        if not designed:
+        distinct = item['distinct_result_count']
+        if not designed and distinct < 2:
             lines.append(f"- {item['tool']} x{item['count']}: {item['signature']}")
             continue
-        rules = ', '.join(
-            f'{_exit_marker(code)}[{label}]'
-            for code, label in item['designed_outcomes']
-        )
-        lines.append(
-            f"- {item['tool']} x{item['count']}"
-            f' ({designed} designed-outcome results: {rules})'
-            f": {item['signature']}"
-        )
+        line = f"- {item['tool']} x{item['count']}"
+        if designed:
+            rules = ', '.join(
+                f'{_exit_marker(code)}[{label}]'
+                for code, label in item['designed_outcomes']
+            )
+            line += f' ({designed} designed-outcome results: {rules})'
+        if distinct >= 2:
+            line += f' ({distinct} distinct results)'
+        lines.append(f"{line}: {item['signature']}")
     return lines
 
 

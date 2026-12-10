@@ -820,7 +820,7 @@ points with an injected registry path.
 | # | Scenario | Preconditions | Postconditions |
 |---|---|---|---|
 | 1 | first gate records | empty registry, mode `on`, green tree | all units `ran_green`; registry holds one entry per unit; event lists units |
-| 2 | disjoint change replays | entry for `alpha`; change only `beta/` | `alpha` legs `cache_hit` with evidence id; `beta` `ran_green`; wall < run 1 |
+| 2 | disjoint change replays | entry for `alpha`; change only `beta/` | `alpha` legs `cache_hit` with evidence id; `beta` `ran_green`; run 2's leg executions are a strict sub-multiset of run 1's: no `alpha` leg runs and none re-runs (amended task 13396: measured as leg executions, not time) |
 | 3 | dep change misses | change `alpha/src` | `beta` misses (closure), `alpha` misses |
 | 4 | root input change misses all | edit `uv.lock` | every unit misses |
 | 5 | toolchain change misses all | pyright version bump in lockfile | every unit misses |

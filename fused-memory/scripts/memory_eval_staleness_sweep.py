@@ -935,8 +935,8 @@ def referenced_task_ids(record: dict) -> set[str]:
 
     ``TASK_REF_RE`` (``task N`` / ``df N`` / ``#N``, never a bare number) is
     the reconciliation filter's own definition of a task reference, imported
-    rather than restated: a second spelling here would drift from the one the
-    recon stages enforce, and the two would disagree about the same sentence.
+    rather than restated: a second spelling here would drift from the one
+    reconciliation reads, and the two would disagree about the same sentence.
 
     The metadata half matters at corpus scale — the census measures 18,850
     live records carrying ``task_id`` — and is normalised to ``str`` because

@@ -1,0 +1,36 @@
+{
+  "task_id": "5697",
+  "reason": "Net-additive guard work: rebase_onto_main raises WedgedWorktreeError on a failed abort, and _stack_member, _do_train_merge and _route_acquired_lane map it to their eject/derail/re-raise dispositions",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1604,
+      "current": 1607
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::_stack_member",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::rebase_onto_main",
+      "baseline": 3,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1527,
+      "current": 1529
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6062,
+      "current": 6067
+    }
+  ]
+}

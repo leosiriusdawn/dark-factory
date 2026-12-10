@@ -102,8 +102,10 @@ User-observable:
 3. **Role scope: implementer + debugger + SIMPLE_TASK.** SIMPLE_TASK is an
    implementer with a smaller pipeline (`roles.py:1412`, same
    Edit/Write/Bash surface + per-step commit contract) — inclusion is
-   `sandboxed=True` on the role. MERGER/STEWARD/architect-Bash: out of scope
-   (§Out of scope).
+   `sandboxed=True` on the role. MERGER/STEWARD: out of scope
+   (§Out of scope). Task 3262 extends the role scope to the read-mostly
+   architect, reviewer_comprehensive and judge, whose Bash was otherwise
+   unconfined under bypassPermissions (it closes their raw `tasks.db` write).
 4. **Fail posture: fail-closed.** `enabled` + `role.sandboxed` + resolved
    backend unavailable → **refuse the invocation** and escalate (mirror
    `RemediationSandboxUnavailable`). `backend: none` remains an explicit
@@ -176,7 +178,9 @@ admin name (`.git` file → `gitdir`), main-repo common `.git` dir, task id,
 The two conditional rows exist only when
 `orchestrator/src/orchestrator/agents/docs_scope.py::docs_only_paths(declared_files)`
 is non-empty, where the declared files are the plan's `files`, else the
-task's `metadata.files`. `project_root` itself is never granted as a docs
+task's `metadata.files`, and only for a role that edits files
+(`AgentRole.edits_files`): the read-only sandboxed roles never commit to
+main, so they never get them (task 3262). `project_root` itself is never granted as a docs
 path, and neither is any path that lies in or contains `.git`,
 `.taskmaster`, the lane base (the worktree's parent, from
 `git.worktree_dir`) or the `.task-meta` base, so rows 2 and 2b stay the
@@ -411,8 +415,9 @@ table being machine-pinned by α4's matrix. No waivers needed.
 
 ## Out of scope (explicit)
 
-- **MERGER / STEWARD / architect-Bash sandboxing** — merger's rebase `.git`
-  surface needs its own trace; steward has full authority by design.
+- **MERGER / STEWARD sandboxing** — merger's rebase `.git` surface needs its
+  own trace; steward has full authority by design. (Architect-Bash left this
+  list when task 3262 sandboxed architect, reviewer_comprehensive and judge.)
 - **Module/plan-granular tightening** — δ1 books the analysis; not designed
   here.
 - **Read containment / secret scoping** — whole FS stays readable (incl.

@@ -24,7 +24,7 @@ from _stacked_repo import (
     rev_parse,
 )
 
-from orchestrator.branch_stack import StackBaseLedger, StackRecordState, abort_recovery_hint
+from orchestrator.branch_stack import StackBaseLedger, StackRecordState
 from orchestrator.git_ops import _run
 from orchestrator.own_work_replay import (
     OwnWorkReplay,
@@ -33,7 +33,7 @@ from orchestrator.own_work_replay import (
     continue_own_work_replay,
     replay_own_work_onto_main,
 )
-from orchestrator.rebase_recovery import operation_still_in_progress
+from orchestrator.rebase_recovery import abort_recovery_hint, operation_still_in_progress
 
 pytestmark = pytest.mark.medium
 

@@ -12,12 +12,16 @@ import itertools
 import json
 import os
 import re
+import subprocess
 import sys
-from datetime import UTC, datetime
+import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 import yaml
+from _git_checkouts import main_checkout_with_lane
 from _poll_responsive import poll_responsive
 from _xdist_crash_fixtures import (
     NESTED_CRASH_QUOTING_NODEID,
@@ -35,11 +39,18 @@ from orchestrator.offline_lane_confirm import (
     confirm_mode,
     reproduce_line,
 )
-from orchestrator.offline_lane_records import Leg, Phase, RunRecord, RunRecordStore
+from orchestrator.offline_lane_records import EndedBy, Leg, Phase, RunRecord, RunRecordStore
 from orchestrator.offline_lane_runs import OutputFormat, launch
 from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
 from orchestrator.verify_cache import audit_run
 from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
+from orchestrator.verify_cache.observation_store import (
+    RETENTION,
+    CpuTimes,
+    ObservationStore,
+    Observed,
+    store_of,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -178,6 +189,33 @@ def tree(tmp_path: Path) -> _Tree:
     return _Tree(tmp_path)
 
 
+class _LaneTree(_Tree):
+    """A ``_Tree`` in a linked worktree of the committed main checkout *checkout*, as the lane's tree is,
+    so its head is readable and its observation store is the checkout's, inside ``tmp_path``."""
+
+    def __init__(self, checkout: Path, lane: Path) -> None:
+        super().__init__(lane)
+        self.checkout = checkout
+
+    def head(self) -> str:
+        return subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=self.root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+
+    def store(self) -> ObservationStore:
+        store = store_of(self.root)
+        assert isinstance(store, ObservationStore), store
+        return store
+
+
+@pytest.fixture
+def lane_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _LaneTree:
+    """conftest pins ORCH_PROJECT_ROOT, which outranks the yaml, to ``tmp_path``; the lane is the tree audited."""
+    checkout, lane = main_checkout_with_lane(tmp_path)
+    monkeypatch.setenv('ORCH_PROJECT_ROOT', str(lane))
+    return _LaneTree(checkout, lane)
+
+
 _PYTEST_MODULE_TESTS = """\
 def test_one():
     assert False, 'one'
@@ -229,11 +267,16 @@ class _PytestTree:
         (self.root / prefix / 'orchestrator.yaml').write_text(yaml.safe_dump({'test_command': test_command}))
 
     async def audit(self, capsys: pytest.CaptureFixture[str], *nodes: str) -> tuple[int, str]:
-        rc = await audit_run.run_audit(self.root, load_config(self.config_path), self.root / 'logs', nodes=nodes)
+        rc = await audit_run.run_audit(
+            self.root, load_config(self.config_path), ObservationStore(self.root / 'logs'), nodes=nodes,
+        )
         return rc, capsys.readouterr().out
 
     def logged_modules(self) -> list[str]:
-        return sorted(path.name for run_dir in (self.root / 'logs').iterdir() for path in run_dir.iterdir())
+        return sorted(
+            path.name for run_dir in (self.root / 'logs').iterdir()
+            for path in run_dir.glob('*.log') if path.name != 'store.log'
+        )
 
 
 @pytest.fixture
@@ -242,7 +285,7 @@ def pytest_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _PytestTree:
 
 
 async def _audit(tree: _Tree, capsys: pytest.CaptureFixture[str]) -> tuple[int, str]:
-    rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs')
+    rc = await audit_run.run_audit(tree.root, tree.config(), ObservationStore(tree.root / 'logs'))
     return rc, capsys.readouterr().out
 
 
@@ -259,21 +302,23 @@ async def _lane_record(tmp_path: Path, report: str) -> RunRecord:
     return launched.record
 
 
-def _run(module: str, rc: int, ended: audit_run.LegEnd, *failures: PytestFailure) -> audit_run.ModuleRun:
-    return audit_run.ModuleRun(module, rc, ended, failures, Path(f'/logs/{module}.log'))
+def _run(module: str, rc: int, ended: EndedBy, *failures: PytestFailure) -> audit_run.ModuleRun:
+    return audit_run.ModuleRun(module, rc, ended, failures, Path(f'/logs/{module}.log'), cpu=CpuTimes(0.0, 0.0))
 
 
 _FAILED_ONE = PytestFailure('tests/test_a.py::test_one', FailureKind.FAILED, 'AssertionError: one')
 
 
 def _leg_run(
-    module: str, leg: verify_evidence.Leg, rc: int, ended: audit_run.LegEnd, *tail: str,
+    module: str, leg: verify_evidence.Leg, rc: int, ended: EndedBy, *tail: str,
 ) -> audit_run.LegRun:
     return audit_run.LegRun(module, leg, rc, ended, Path(f'/logs/{module}.{leg}.log'), tail)
 
 
 def _with_section(run: audit_run.ModuleRun, section: str) -> audit_run.ModuleRun:
-    return audit_run.ModuleRun(run.module, run.returncode, run.ended, run.failures, run.log_path, {_FAILED_ONE: section})
+    return audit_run.ModuleRun(
+        run.module, run.returncode, run.ended, run.failures, run.log_path, {_FAILED_ONE: section}, cpu=CpuTimes(0.0, 0.0),
+    )
 
 
 def _has_summary(lines: list[str]) -> bool:
@@ -328,6 +373,42 @@ def _logged(report: str, module: str) -> Path:
     """The log path *report*'s end line for *module* names."""
     line = next(line for line in report.splitlines() if line.startswith(f'# {module}:'))
     return Path(line.partition('log=')[2])
+
+
+def _every_logged(report: str) -> list[Path]:
+    """Every log path *report*'s end lines name, test legs then lint and type legs."""
+    return [Path(line.partition(' log=')[2]) for line in report.splitlines() if line.startswith('# ') and ' log=' in line]
+
+
+def _aged(path: Path, age: timedelta) -> None:
+    stamp = (datetime.now(UTC) - age).timestamp()
+    os.utime(path, (stamp, stamp))
+
+
+_SUMMARY_SECONDS_RE = re.compile(r' in \d+\.\ds ==$', re.MULTILINE)
+
+
+def _placeheld(text: str, run_dir: Path) -> str:
+    """*text* with *run_dir* and the summary's seconds replaced, so two runs' reports compare equal."""
+    return _SUMMARY_SECONDS_RE.sub(' in <s>s ==', text.replace(str(run_dir), '<run>'))
+
+
+class _Outcome(NamedTuple):
+    """One run_audit's exit status, stdout and stderr, its run directory placeheld so two runs compare equal."""
+
+    rc: int
+    out: str
+    err: str
+
+
+async def _audited(
+    lane_tree: _LaneTree, store: ObservationStore, capsys: pytest.CaptureFixture[str],
+) -> tuple[_Outcome, Path]:
+    """One run_audit of *lane_tree* into *store*: its outcome, and the run directory its report names."""
+    rc = await audit_run.run_audit(lane_tree.root, lane_tree.config(), store)
+    captured = capsys.readouterr()
+    run_dir = _logged(captured.out, 'alpha').parent
+    return _Outcome(rc, _placeheld(captured.out, run_dir), _placeheld(captured.err, run_dir)), run_dir
 
 
 @pytest.mark.asyncio
@@ -466,7 +547,7 @@ class TestRunAudit:
         monkeypatch.setenv('ORCH_AUDIT_PROBE', 'leak')
         tree.module('beta', output=_GREEN, rc=0, verify_env={'AUDIT_OVERRIDE': 'module'})
 
-        await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs')
+        await audit_run.run_audit(tree.root, tree.config(), ObservationStore(tree.root / 'logs'))
 
         env = tree.env_of('beta')
         assert env['DF_VERIFY_CACHE'] == 'off'
@@ -487,7 +568,7 @@ class TestRunAudit:
             str(lane_venv / 'bin'), str(main_venv / 'bin'), str(tools), '/usr/bin', '/bin',
         ]))
 
-        await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs')
+        await audit_run.run_audit(tree.root, tree.config(), ObservationStore(tree.root / 'logs'))
 
         assert tree.env_of('alpha')['PATH'].split(os.pathsep) == [str(tools), '/usr/bin', '/bin']
 
@@ -513,7 +594,7 @@ class TestRunAudit:
         (tmp_path / 'commandless').mkdir()
         (tmp_path / 'commandless' / 'orchestrator.yaml').write_text(yaml.safe_dump({'verify_command_timeout_secs': 5}))
 
-        rc = await audit_run.run_audit(tmp_path, load_config(config_path), tmp_path / 'logs')
+        rc = await audit_run.run_audit(tmp_path, load_config(config_path), ObservationStore(tmp_path / 'logs'))
         report = capsys.readouterr().out
 
         assert rc == 1
@@ -524,7 +605,7 @@ class TestRunAudit:
         assert record.failures == ()
 
     async def test_the_tree_is_provisioned_before_the_first_module_runs(self, tree, capsys):
-        rc = await audit_run.run_audit(tree.root, tree.provisioning_config(0), tree.root / 'logs')
+        rc = await audit_run.run_audit(tree.root, tree.provisioning_config(0), ObservationStore(tree.root / 'logs'))
         report = capsys.readouterr().out
 
         assert rc == 0
@@ -533,7 +614,7 @@ class TestRunAudit:
         assert _has_summary(report.splitlines()), report
 
     async def test_a_failed_provision_runs_no_module_and_reports_no_test(self, tree, capsys, tmp_path):
-        rc = await audit_run.run_audit(tree.root, tree.provisioning_config(1), tree.root / 'logs')
+        rc = await audit_run.run_audit(tree.root, tree.provisioning_config(1), ObservationStore(tree.root / 'logs'))
         report = capsys.readouterr().out
 
         assert rc != 0
@@ -663,7 +744,7 @@ class TestAuditLegs:
         tree.leg('beta', _TYPE, output='0 errors\n', rc=0)
         tree.module('beta', output=_GREEN, rc=0, verify_env={'AUDIT_OVERRIDE': 'module'})
 
-        await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs')
+        await audit_run.run_audit(tree.root, tree.config(), ObservationStore(tree.root / 'logs'))
 
         env = tree.env_of('beta/type')
         assert env['DF_VERIFY_CACHE'] == 'off'
@@ -735,7 +816,7 @@ class TestNarrowedAudit:
         tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
         tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
 
-        rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_LINT])
+        rc = await audit_run.run_audit(tree.root, tree.config(), ObservationStore(tree.root / 'logs'), nodes=[_ALPHA_LINT])
         report = capsys.readouterr().out
 
         assert rc == 1, report
@@ -746,7 +827,7 @@ class TestNarrowedAudit:
     async def test_a_named_leg_that_passes_is_green_with_a_summary(self, tree, capsys):
         tree.leg('alpha', _LINT, output='All checks passed!\n', rc=0)
 
-        rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_LINT])
+        rc = await audit_run.run_audit(tree.root, tree.config(), ObservationStore(tree.root / 'logs'), nodes=[_ALPHA_LINT])
         report = capsys.readouterr().out
 
         assert rc == 0, report
@@ -757,7 +838,7 @@ class TestNarrowedAudit:
         (tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
         tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
 
-        await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[_ALPHA_ONE, _ALPHA_LINT])
+        await audit_run.run_audit(tree.root, tree.config(), ObservationStore(tree.root / 'logs'), nodes=[_ALPHA_ONE, _ALPHA_LINT])
 
         assert tree.order() == ['alpha', 'alpha/lint']
 
@@ -769,7 +850,7 @@ class TestNarrowedAudit:
         (_ALPHA_TYPE, 'no_such_leg'),
     ])
     async def test_an_id_the_audit_cannot_run_is_named_and_withholds_the_summary(self, tree, capsys, node, reason):
-        rc = await audit_run.run_audit(tree.root, tree.config(), tree.root / 'logs', nodes=[node])
+        rc = await audit_run.run_audit(tree.root, tree.config(), ObservationStore(tree.root / 'logs'), nodes=[node])
         report = capsys.readouterr().out
 
         assert rc == 1, report
@@ -779,7 +860,7 @@ class TestNarrowedAudit:
 
     async def test_a_request_naming_no_runnable_id_never_provisions_the_tree(self, tree, capsys):
         rc = await audit_run.run_audit(
-            tree.root, tree.provisioning_config(0), tree.root / 'logs', nodes=['gamma::tests/x.py::t'],
+            tree.root, tree.provisioning_config(0), ObservationStore(tree.root / 'logs'), nodes=['gamma::tests/x.py::t'],
         )
         report = capsys.readouterr().out
 
@@ -793,7 +874,7 @@ class TestNarrowedAudit:
         (tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
 
         rc = await audit_run.run_audit(
-            tree.root, tree.config(), tree.root / 'logs', nodes=['gamma::tests/x.py::t', _ALPHA_ONE],
+            tree.root, tree.config(), ObservationStore(tree.root / 'logs'), nodes=['gamma::tests/x.py::t', _ALPHA_ONE],
         )
         report = capsys.readouterr().out
 
@@ -801,6 +882,110 @@ class TestNarrowedAudit:
         assert tree.order() == ['alpha'], report
         assert _unrunnable_line('gamma::tests/x.py::t', 'no_such_module') in report.splitlines(), report
         assert not _has_summary(report.splitlines()), report
+
+
+@pytest.mark.asyncio
+class TestPassRecord:
+    """A detect leaves its pass record, and every run its logs, in the main checkout's observation store."""
+
+    async def test_a_detect_records_the_head_and_each_test_legs_cpu_and_end(self, lane_tree, capsys):
+        lane_tree.module('alpha', output=_ALPHA_RED, rc=1)
+        (lane_tree.module('beta', output=_GREEN, rc=0) / 'signal').touch()
+        lane_tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+        store = lane_tree.store()
+
+        await audit_run.run_audit(lane_tree.root, lane_tree.config(), store)
+
+        [record] = store.records()
+        assert record.head == lane_tree.head()
+        assert record.observed is Observed.NO
+        assert [(module.module, module.ended, module.completed) for module in record.modules] == [
+            ('alpha', EndedBy.EXIT, True), ('beta', EndedBy.SIGNAL, False), ('tests/scripts', EndedBy.EXIT, True),
+        ], record
+        assert all(module.cpu.user >= 0 and module.cpu.system >= 0 for module in record.modules), record
+        alpha_cpu = record.modules[0].cpu
+        assert alpha_cpu.user + alpha_cpu.system > 0, record
+
+    async def test_every_log_the_report_names_is_in_the_store_and_none_in_the_tree(self, lane_tree, capsys):
+        lane_tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+        store = lane_tree.store()
+
+        await audit_run.run_audit(lane_tree.root, lane_tree.config(), store)
+        report = capsys.readouterr().out
+
+        logged = _every_logged(report)
+        assert len(logged) == 4, report
+        assert all(path.is_relative_to(store.root) for path in logged), report
+        assert not [path for path in logged if path.resolve().is_relative_to(lane_tree.root.resolve())], report
+
+    async def test_a_narrowed_confirm_records_nothing_and_still_logs_in_the_store(self, lane_tree, capsys):
+        lane_tree.module('alpha', output=_ALPHA_RED, rc=1)
+        (lane_tree.root / 'alpha' / 'tests').mkdir()
+        (lane_tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
+        store = lane_tree.store()
+
+        await audit_run.run_audit(lane_tree.root, lane_tree.config(), store, nodes=[_ALPHA_ONE])
+        report = capsys.readouterr().out
+
+        assert store.records() == ()
+        [logged] = _every_logged(report)
+        assert logged.is_relative_to(store.root), report
+
+    async def test_a_run_prunes_the_run_directories_past_retention(self, lane_tree, capsys):
+        store = lane_tree.store()
+        old, young = store.root / 'old', store.root / 'young'
+        for directory in (old, young):
+            directory.mkdir(parents=True)
+        _aged(old, RETENTION + timedelta(days=1))
+        _aged(young, RETENTION - timedelta(days=1))
+
+        await audit_run.run_audit(lane_tree.root, lane_tree.config(), store)
+
+        assert not old.exists()
+        assert young.is_dir()
+
+    async def test_a_detect_whose_provision_fails_records_nothing(self, lane_tree, capsys):
+        store = lane_tree.store()
+
+        rc = await audit_run.run_audit(lane_tree.root, lane_tree.provisioning_config(1), store)
+
+        assert rc == 1, capsys.readouterr().out
+        assert store.records() == ()
+
+    async def test_an_unwritable_store_leaves_the_exit_status_and_the_report_alone(
+        self, lane_tree, capsys, tmp_path, monkeypatch,
+    ):
+        system_temp = tmp_path / 'system-temp'
+        system_temp.mkdir()
+        monkeypatch.setattr(tempfile, 'tempdir', str(system_temp))
+        lane_tree.module('alpha', output=_ALPHA_RED, rc=1)
+        working = ObservationStore(tmp_path / 'store')
+        blocked = tmp_path / 'blocked'
+        blocked.write_text('a file where the store root should be\n')
+
+        recorded, _ = await _audited(lane_tree, working, capsys)
+        fallen_back, fallback_dir = await _audited(lane_tree, ObservationStore(blocked), capsys)
+
+        assert recorded == fallen_back
+        assert fallback_dir.parent == system_temp
+        assert str(blocked) in (fallback_dir / 'store.log').read_text()
+        assert len(working.records()) == 1
+        assert list(fallback_dir.glob('*.json')) == []
+
+    async def test_a_record_that_cannot_be_written_leaves_the_exit_status_and_the_report_alone(
+        self, lane_tree, capsys,
+    ):
+        lane_tree.module('alpha', output=_ALPHA_RED, rc=1)
+        store = lane_tree.store()
+
+        recorded, _ = await _audited(lane_tree, store, capsys)
+        (lane_tree.root / '.git').write_text('not a pointer\n')
+        unrecorded, unrecorded_dir = await _audited(lane_tree, store, capsys)
+
+        assert recorded == unrecorded
+        assert unrecorded_dir.parent == store.root
+        assert 'no pass record written' in (unrecorded_dir / 'store.log').read_text()
+        assert len(store.records()) == 1
 
 
 class TestQualifiedTestId:
@@ -828,27 +1013,27 @@ class TestQualifiedTestId:
 class TestRenderReport:
     def test_red_modules_that_named_their_failures_completed(self):
         lines = audit_run.render_report([
-            _run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE), _run('beta', 0, audit_run.LegEnd.EXIT),
+            _run('alpha', 1, EndedBy.EXIT, _FAILED_ONE), _run('beta', 0, EndedBy.EXIT),
         ], 2.0)
 
         assert lines[-1] == '== 1 failed, 0 errors in 2.0s ==', lines
 
     @pytest.mark.parametrize('run', [
-        _run('alpha', 1, audit_run.LegEnd.EXIT),
-        _run('alpha', 2, audit_run.LegEnd.EXIT),
-        _run('alpha', 2, audit_run.LegEnd.EXIT, _FAILED_ONE),
-        _run('alpha', -9, audit_run.LegEnd.TIMEOUT),
-        _run('alpha', 137, audit_run.LegEnd.SIGNAL, _FAILED_ONE),
+        _run('alpha', 1, EndedBy.EXIT),
+        _run('alpha', 2, EndedBy.EXIT),
+        _run('alpha', 2, EndedBy.EXIT, _FAILED_ONE),
+        _run('alpha', -9, EndedBy.TIMEOUT),
+        _run('alpha', 137, EndedBy.SIGNAL, _FAILED_ONE),
     ])
     def test_no_summary_unless_every_module_completed(self, run):
-        lines = audit_run.render_report([run, _run('beta', 0, audit_run.LegEnd.EXIT)], 2.0)
+        lines = audit_run.render_report([run, _run('beta', 0, EndedBy.EXIT)], 2.0)
 
         assert not _has_summary(lines), lines
 
     def test_a_reason_carries_no_node_id_a_parser_could_lift(self):
         crash = PytestFailure('tests/test_a.py::t', FailureKind.FAILED, "crashed while running 'tests/t.py::x'")
 
-        lines = audit_run.render_report([_run('alpha', 1, audit_run.LegEnd.EXIT, crash)], 1.0)
+        lines = audit_run.render_report([_run('alpha', 1, EndedBy.EXIT, crash)], 1.0)
 
         assert [f.node_id for f in parse_pytest_failures('\n'.join(lines))] == ['alpha::tests/test_a.py::t']
 
@@ -858,7 +1043,7 @@ class TestRenderReport:
             'FAILED tests/t.py::y - echoed by the test\n'
             'ERROR tests/t.py\n'
         )
-        run = _run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE)
+        run = _run('alpha', 1, EndedBy.EXIT, _FAILED_ONE)
 
         lines = audit_run.render_report([_with_section(run, section)], 1.0)
 
@@ -867,7 +1052,7 @@ class TestRenderReport:
 
     @pytest.mark.asyncio
     async def test_a_quoted_summary_line_never_completes_the_session(self, tmp_path):
-        run = _with_section(_run('alpha', -9, audit_run.LegEnd.TIMEOUT, _FAILED_ONE), '== 1 failed in 1.0s ==\n')
+        run = _with_section(_run('alpha', -9, EndedBy.TIMEOUT, _FAILED_ONE), '== 1 failed in 1.0s ==\n')
 
         report = '\n'.join(audit_run.render_report([run], 1.0)) + '\n'
 
@@ -876,7 +1061,8 @@ class TestRenderReport:
     @pytest.mark.parametrize(('rc', 'failures'), [(0, ()), (1, (_FAILED_ONE,))])
     def test_a_completed_runs_tail_is_never_quoted(self, rc, failures):
         run = audit_run.ModuleRun(
-            'alpha', rc, audit_run.LegEnd.EXIT, failures, Path('/logs/alpha.log'), {}, ('== 3 passed in 1.0s ==',),
+            'alpha', rc, EndedBy.EXIT, failures, Path('/logs/alpha.log'), {}, ('== 3 passed in 1.0s ==',),
+            cpu=CpuTimes(0.0, 0.0),
         )
 
         lines = audit_run.render_report([run], 1.0)
@@ -885,24 +1071,24 @@ class TestRenderReport:
         assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
     def test_a_no_verdict_run_with_no_tail_renders_no_tail_header(self):
-        lines = audit_run.render_report([_run('alpha', 1, audit_run.LegEnd.TIMEOUT)], 1.0)
+        lines = audit_run.render_report([_run('alpha', 1, EndedBy.TIMEOUT)], 1.0)
 
         assert _no_verdict_header('alpha') not in lines, lines
         assert not [line for line in lines if line.startswith(_QUOTED)], lines
 
     def test_a_red_completed_leg_counts_in_the_summarys_failed_count(self):
         lines = audit_run.render_report(
-            [_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0,
-            leg_runs=[_leg_run('alpha', _LINT, 1, audit_run.LegEnd.EXIT, 'Found 1 error.')],
+            [_run('beta', 0, EndedBy.EXIT)], 2.0,
+            leg_runs=[_leg_run('alpha', _LINT, 1, EndedBy.EXIT, 'Found 1 error.')],
         )
 
         assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in lines, lines
         assert lines[-1] == '== 1 failed, 0 errors in 2.0s ==', lines
 
-    @pytest.mark.parametrize(('rc', 'ended'), [(-9, audit_run.LegEnd.TIMEOUT), (137, audit_run.LegEnd.SIGNAL)])
+    @pytest.mark.parametrize(('rc', 'ended'), [(-9, EndedBy.TIMEOUT), (137, EndedBy.SIGNAL)])
     def test_a_leg_ended_by_signal_or_timeout_withholds_the_summary(self, rc, ended):
         lines = audit_run.render_report(
-            [_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0, leg_runs=[_leg_run('alpha', _TYPE, rc, ended)],
+            [_run('beta', 0, EndedBy.EXIT)], 2.0, leg_runs=[_leg_run('alpha', _TYPE, rc, ended)],
         )
 
         assert not _has_summary(lines), lines
@@ -910,9 +1096,9 @@ class TestRenderReport:
 
     @pytest.mark.parametrize('rc', [2, 3, 4, 126, 127])
     def test_a_leg_exit_other_than_violations_found_is_no_verdict(self, rc):
-        run = _leg_run('alpha', _TYPE, rc, audit_run.LegEnd.EXIT, 'pyright: configuration error')
+        run = _leg_run('alpha', _TYPE, rc, EndedBy.EXIT, 'pyright: configuration error')
 
-        lines = audit_run.render_report([_run('beta', 0, audit_run.LegEnd.EXIT)], 2.0, leg_runs=[run])
+        lines = audit_run.render_report([_run('beta', 0, EndedBy.EXIT)], 2.0, leg_runs=[run])
 
         assert not run.completed
         assert not run.red
@@ -923,7 +1109,7 @@ class TestRenderReport:
     def test_a_long_section_is_cut_and_points_at_the_log(self):
         section = ''.join(f'line {n}\n' for n in range(audit_run.SECTION_MAX_LINES + 5))
 
-        lines = audit_run.render_report([_with_section(_run('alpha', 1, audit_run.LegEnd.EXIT, _FAILED_ONE), section)], 1.0)
+        lines = audit_run.render_report([_with_section(_run('alpha', 1, EndedBy.EXIT, _FAILED_ONE), section)], 1.0)
 
         quoted = [line for line in lines if line.startswith('#   | ')]
         assert len(quoted) == audit_run.SECTION_MAX_LINES + 1
@@ -931,61 +1117,66 @@ class TestRenderReport:
 
 
 class TestAuditRunCli:
+    """On a lane tree, so the store's lookup of the main checkout never walks out of ``tmp_path``."""
+
     def _invoke(self, tree: _Tree, *nodes: str):
         return CliRunner().invoke(main, ['verify-cache', 'audit-run', '--config', str(tree.config_path), *nodes])
 
-    def test_a_node_argument_narrows_the_run_to_its_module(self, tree):
-        tree.module('alpha', output=_ALPHA_RED, rc=1)
-        (tree.root / 'alpha' / 'tests').mkdir()
-        (tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
+    def test_a_node_argument_narrows_the_run_to_its_module(self, lane_tree):
+        lane_tree.module('alpha', output=_ALPHA_RED, rc=1)
+        (lane_tree.root / 'alpha' / 'tests').mkdir()
+        (lane_tree.root / 'alpha' / 'tests' / 'test_a.py').touch()
 
-        result = self._invoke(tree, _ALPHA_ONE)
+        result = self._invoke(lane_tree, _ALPHA_ONE)
 
         assert result.exit_code == 1, result.output
-        assert tree.order() == ['alpha'], result.output
+        assert lane_tree.order() == ['alpha'], result.output
         assert f'FAILED {_ALPHA_ONE} - AssertionError: one' in result.output.splitlines(), result.output
 
-    def test_a_leg_node_argument_runs_only_that_leg(self, tree):
-        tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
-        tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
+    def test_a_leg_node_argument_runs_only_that_leg(self, lane_tree):
+        lane_tree.leg('alpha', _LINT, output=_RUFF_RED, rc=1)
+        lane_tree.leg('alpha', _TYPE, output='0 errors\n', rc=0)
 
-        result = self._invoke(tree, _ALPHA_LINT)
+        result = self._invoke(lane_tree, _ALPHA_LINT)
 
         assert result.exit_code == 1, result.output
-        assert tree.order() == ['alpha/lint'], result.output
+        assert lane_tree.order() == ['alpha/lint'], result.output
         assert f'FAILED {_ALPHA_LINT} - lint_command exited 1: Found 1 error.' in result.output.splitlines(), result.output
 
-    def test_an_unknown_module_node_exits_one_and_names_it(self, tree):
-        result = self._invoke(tree, 'gamma::tests/x.py::t')
+    def test_an_unknown_module_node_exits_one_and_names_it(self, lane_tree):
+        result = self._invoke(lane_tree, 'gamma::tests/x.py::t')
 
         assert result.exit_code == 1, result.output
         assert _unrunnable_line('gamma::tests/x.py::t', 'no_such_module') in result.output.splitlines(), result.output
 
-    def test_a_red_module_prints_qualified_failures_and_exits_one(self, tree):
-        tree.module('alpha', output=_ALPHA_RED, rc=1)
+    def test_a_red_module_prints_qualified_failures_and_exits_one(self, lane_tree):
+        lane_tree.module('alpha', output=_ALPHA_RED, rc=1)
 
-        result = self._invoke(tree)
+        result = self._invoke(lane_tree)
 
         assert result.exit_code == 1, result.output
         assert f'FAILED {_ALPHA_ONE} - AssertionError: one' in result.output.splitlines(), result.output
 
-    def test_all_green_exits_zero_and_logs_under_the_default_dir(self, tree):
-        result = self._invoke(tree)
+    def test_all_green_logs_and_records_in_the_main_checkouts_store_never_in_the_tree(self, lane_tree):
+        result = self._invoke(lane_tree)
 
         assert result.exit_code == 0, result.output
         assert 'FAILED' not in result.output, result.output
-        [run_dir] = (tree.root / audit_run.DEFAULT_LOG_DIR).iterdir()
-        assert sorted(path.name for path in run_dir.iterdir()) == ['alpha.log', 'beta.log', 'tests--scripts.log']
+        [run_dir] = (lane_tree.checkout / 'data' / 'orchestrator' / 'verify-cache-observations').iterdir()
+        assert sorted(path.name for path in run_dir.glob('*.log')) == ['alpha.log', 'beta.log', 'tests--scripts.log']
+        assert [record.head for record in lane_tree.store().records()] == [lane_tree.head()]
+        assert not (lane_tree.root / '.df-verify-cache-audit').exists()
+        assert not (lane_tree.root / 'data').exists()
 
-    def test_the_lane_commands_project_root_never_reaches_a_child(self, tree, monkeypatch):
-        monkeypatch.setenv('PROJECT_ROOT', str(tree.root))
-        tree.module('beta', output=_GREEN, rc=0, verify_env={'PROJECT_ROOT': '/from/verify_env'})
+    def test_the_lane_commands_project_root_never_reaches_a_child(self, lane_tree, monkeypatch):
+        monkeypatch.setenv('PROJECT_ROOT', str(lane_tree.root))
+        lane_tree.module('beta', output=_GREEN, rc=0, verify_env={'PROJECT_ROOT': '/from/verify_env'})
 
-        result = self._invoke(tree)
+        result = self._invoke(lane_tree)
 
         assert result.exit_code == 0, result.output
-        assert 'PROJECT_ROOT' not in tree.env_of('alpha')
-        assert tree.env_of('beta')['PROJECT_ROOT'] == '/from/verify_env'
+        assert 'PROJECT_ROOT' not in lane_tree.env_of('alpha')
+        assert lane_tree.env_of('beta')['PROJECT_ROOT'] == '/from/verify_env'
 
 
 def _committed_config(monkeypatch: pytest.MonkeyPatch) -> OrchestratorConfig:

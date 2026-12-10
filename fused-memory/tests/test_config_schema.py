@@ -32,6 +32,7 @@ from fused_memory.config.schema import (
     GraphitiBackendConfig,
     IdentityLockConfig,
     LLMConfig,
+    LoggerLevelName,
     Mem0UpdateConfig,
     PathScopeAdjudicatorConfig,
     ProceduralTopicCluster,
@@ -120,6 +121,21 @@ class TestServerConfigThreadWarnThreshold:
             ServerConfig(thread_warn_threshold='not-an-int')  # type: ignore[arg-type]
 
 
+class TestServerConfigReadDeadline:
+    """ServerConfig.read_deadline_seconds / read_retry_after_seconds feed server/read_deadline.py."""
+
+    def test_defaults_sit_below_the_claude_code_client_floor(self):
+        config = ServerConfig()
+        assert config.read_deadline_seconds == 45.0
+        assert config.read_retry_after_seconds == 5.0
+
+    @pytest.mark.parametrize('field', ['read_deadline_seconds', 'read_retry_after_seconds'])
+    @pytest.mark.parametrize('value', [0, -1.0])
+    def test_non_positive_value_is_rejected(self, field, value):
+        with pytest.raises(ValidationError):
+            ServerConfig.model_validate({field: value})
+
+
 class TestServerConfigGracefulShutdownTimeout:
     """Tests for ServerConfig.graceful_shutdown_timeout field (survey finding D1).
 
@@ -174,6 +190,41 @@ class TestServerConfigGracefulShutdownTimeoutBudgetValidation:
         # 14 + 75 = 89 < 90: the largest value that still satisfies the invariant.
         config = ServerConfig(graceful_shutdown_timeout=14)
         assert config.graceful_shutdown_timeout == 14
+
+
+class TestServerConfigLogLevels:
+    """ServerConfig.log_levels: per-logger level overrides, validated at load."""
+
+    def test_default_is_empty(self):
+        assert ServerConfig().log_levels == {}
+
+    def test_valid_entries_round_trip(self):
+        levels: dict[str, LoggerLevelName] = {
+            'fused_memory.recon_state.event_journal': 'DEBUG',
+            'httpx': 'WARNING',
+        }
+        assert ServerConfig(log_levels=levels).log_levels == levels
+
+    @pytest.mark.parametrize('bad', ['chatty', 'debug'])
+    def test_level_name_outside_the_exact_stdlib_names_is_rejected_informatively(self, bad):
+        with pytest.raises(ValidationError) as excinfo:
+            ServerConfig.model_validate(
+                {'log_levels': {'fused_memory.recon_state.event_journal': bad}}
+            )
+        message = str(excinfo.value)
+        assert 'log_levels' in message
+        assert bad in message
+
+    def test_env_json_merges_with_yaml_server_block_and_keeps_name_case(self, tmp_path, monkeypatch):
+        config_file = tmp_path / 'config.yaml'
+        config_file.write_text(yaml.dump({'server': {'port': 9999}}))
+        monkeypatch.setenv('CONFIG_PATH', str(config_file))
+        monkeypatch.setenv(
+            'SERVER__LOG_LEVELS', '{"fused_memory.recon_state.Event_Journal": "DEBUG"}'
+        )
+        config = FusedMemoryConfig()
+        assert config.server.log_levels == {'fused_memory.recon_state.Event_Journal': 'DEBUG'}
+        assert config.server.port == 9999
 
 
 class TestLLMConfigProvider:

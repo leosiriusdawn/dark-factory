@@ -157,8 +157,8 @@ EVERY_FIELD_GROUP_WIRE = {
     'prd': None,
     'started': 13,
     'deps': [
-        {'id': 'alpha/T-2', 'title': 'task 2', 'done': False},
-        {'id': 'alpha/T-3', 'title': '', 'done': True},
+        {'id': 'alpha/T-2', 'done': False},
+        {'id': 'alpha/T-3', 'done': True},
     ],
 }
 

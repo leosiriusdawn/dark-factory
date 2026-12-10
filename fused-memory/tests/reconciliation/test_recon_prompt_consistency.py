@@ -19,10 +19,7 @@ import pytest
 from fused_memory.models.reconciliation import AssembledPayload, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.recon_prose_grammar import (
-    is_count_snapshot,
-    is_mixed_temporal_framing,
-)
+from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
@@ -150,5 +147,4 @@ def test_stage1_update_edge_example_fact_passes_the_add_memory_write_guard():
 
     assert examples
     for example in examples:
-        assert is_count_snapshot(example) is False, example
         assert is_mixed_temporal_framing(example) is False, example

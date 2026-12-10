@@ -149,7 +149,7 @@ from orchestrator.merge_lane.intake_buffers import (
     resolved_with_shutdown,
 )
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
-from orchestrator.merge_lane.landing_evidence import patch_content_contained
+from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
 from orchestrator.merge_lane.liveness import (
     _HEARTBEAT_POLL_S,
@@ -179,8 +179,10 @@ from orchestrator.merge_lane.ports import (
     MergeFinalizedSink,
     ProductionClock,
     ProductionVerifier,
+    TaskMetadataPort,
     VerifyPort,
     escalation_port,
+    task_metadata_port,
 )
 from orchestrator.merge_lane.post_merge_verify import (
     placeholder_local_runner,
@@ -313,6 +315,8 @@ from orchestrator.merge_verify_facts import (
 )
 from orchestrator.narrow_gate_class import GateMiss
 from orchestrator.narrow_gate_delta import train_exclusions
+from orchestrator.provenance_conflict import evidence_proven_stale
+from orchestrator.rebase_recovery import WedgedWorktreeError
 from orchestrator.scheduler import StaleEvidenceRejection
 from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.task_status import WORKFLOW_PRESERVE_STATUSES
@@ -680,29 +684,6 @@ def _item_commit(item: SpeculativeItem) -> str | None:
     return item.merge_result.merge_commit if isinstance(item, RealMergeItem) else None
 
 
-async def _resolve_commit_tree(git_ops: GitOps, commit: str) -> str | None:
-    """Return the tree SHA for *commit* (``git rev-parse <commit>^{tree}``).
-
-    Returns the tree SHA string on success, or None on any git error.
-    Callers that use this to gate a skip-verify decision must treat None as
-    fail-closed (i.e., verify rather than skip).
-    """
-    if not commit:
-        return None
-    rc, out, err = await _run(
-        ['git', 'rev-parse', f'{commit}^{{tree}}'],
-        cwd=git_ops.project_root,
-    )
-    if rc != 0:
-        logger.warning(
-            '_resolve_commit_tree: git rev-parse %s^{tree} failed '
-            '(rc=%d, stderr=%s); failing closed',
-            commit[:8], rc, err.strip(),
-        )
-        return None
-    return out.strip() or None
-
-
 ABANDONED_REASON_PREFIX = 'Post-merge verify timed out'
 """Prefix of the ``MergeOutcome.reason`` string emitted by the merge-queue
 loop-breaker.  Downstream classifiers (task steward, dashboard) use this to
@@ -717,6 +698,18 @@ has been removed out-of-band (typically by a human marking the task ``done``
 and cleaning up).  ``TaskWorkflow._submit_to_merge_queue`` recognises this
 prefix and re-checks task status: if terminal, it short-circuits to
 ``WorkflowOutcome.DONE`` instead of cascading into ``_mark_blocked``."""
+
+
+def degenerate_branch_outcome(branch: str, tip: str) -> MergeOutcome:
+    """The terminal answer for *branch*, parked at *tip*, its recorded ``branch_base_sha`` (task 4324)."""
+    return MergeOutcome(
+        'blocked',
+        reason=(
+            f'{branch} has no commits beyond its recorded branch_base_sha {tip[:12]}, '
+            'so there is nothing to merge; whether earlier work landed was not '
+            'checked (search main for its merge marker)'
+        ),
+    )
 
 
 async def _classify_branch_presence(
@@ -1347,6 +1340,7 @@ class _TrainMergeHost(Protocol):
     # ── Git / event / verify / clock dependencies ─────────────────────────
     _git_ops: GitOps
     _event_store: EventStore | None
+    _task_metadata: TaskMetadataPort
     _verifier: VerifyPort
     _clock: ClockPort
     _host_quarantine: HostQuarantine
@@ -1591,6 +1585,44 @@ async def _already_merged_is_genuine(
     return citation is not None
 
 
+async def _degenerate_branch_decision(
+    worker: _TrainMergeHost,
+    req: MergeRequest,
+    *,
+    tip: str | None,
+    main_sha: str,
+    started_monotonic: float | None,
+) -> Decided | None:
+    """The blocked decision for a branch whose *tip* never left its recorded base; else None (task 4324).
+
+    A degenerate branch's live *tip* is its recorded ``branch_base_sha``, an
+    old main commit, so every ancestry or patch-id check finds it on main.
+    Its tip is always an ancestor of main, so a tip that is not costs no
+    task-store read. Unreadable metadata reads as non-degenerate.
+
+    Callers ask before anything that can fall through to a merge: merging a
+    zero-commit branch no-ops and reports an unrelated main commit as its
+    landing. Degeneracy is decisive, as in GUARD 1 of
+    ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::branch_work_landed``;
+    no landing evidence is sought, and the blocked reason says so.
+    """
+    git_ops = worker._git_ops
+    if tip is None or not await git_ops.is_ancestor(tip, main_sha):
+        return None
+    metadata = await worker._task_metadata.read(req.branch.bare_id)
+    if not await branch_is_degenerate(git_ops, req.branch.full_name, metadata, branch_tip_sha=tip):
+        return None
+    logger.warning(
+        'Task %s: %s never advanced past its recorded base %s -- nothing to merge',
+        req.task_id, req.branch.full_name, tip[:12],
+    )
+    _emit_merge_attempt(
+        worker._event_store, req.task_id, OutcomeKind.degenerate_branch,
+        duration_ms=_elapsed_ms(started_monotonic),
+    )
+    return Decided(degenerate_branch_outcome(req.branch.full_name, tip))
+
+
 async def _unstack_before_merge(git_ops: GitOps, req: MergeRequest) -> Decided | None:
     """Strip a never-landed stack base from *req*'s branch (task 5618).
 
@@ -1674,8 +1706,9 @@ async def classify_and_merge(
     The shared core used by both callers,
     ``SpeculativeMergeWorker._merger_loop`` and
     ``SpeculativeMergeWorker._remerge``: branch-presence guard →
-    un-stack from an unlanded base (task 5618) → already-merged detection →
-    merge → conflict / non-conflict-failure → drop-guard.  Returns :class:`MergedOk` on success or :class:`Decided`
+    un-stack from an unlanded base (task 5618) → degenerate-branch (task 4324)
+    / already-merged detection → merge → conflict / non-conflict-failure →
+    drop-guard.  Returns :class:`MergedOk` on success or :class:`Decided`
     wrapping the terminal :class:`MergeOutcome` otherwise.
 
     Divergences between the three call sites are preserved via parameters
@@ -1748,6 +1781,12 @@ async def classify_and_merge(
     actual_main = await git_ops.get_main_sha()
     effective_tip = req.snapshot_tip or branch_head
     if await git_ops.is_ancestor(effective_tip, actual_main):
+        degenerate = await _degenerate_branch_decision(
+            worker, req, tip=await git_ops.resolve_branch_sha(req.branch.full_name),
+            main_sha=actual_main, started_monotonic=started_monotonic,
+        )
+        if degenerate is not None:
+            return degenerate
         if await git_ops.has_uncommitted_work(req.worktree):
             # Guard: an agent may have started work since snapshotting —
             # don't skip the merge just because the tip already landed.
@@ -1818,6 +1857,12 @@ async def classify_and_merge(
         branch_sha = await git_ops.resolve_branch_sha(req.branch.full_name)
         candidate_tip = branch_sha or branch_head
         if await content_contained(candidate_tip, actual_main, git_ops):
+            degenerate = await _degenerate_branch_decision(
+                worker, req, tip=branch_sha,
+                main_sha=actual_main, started_monotonic=started_monotonic,
+            )
+            if degenerate is not None:
+                return degenerate
             logger.info(
                 'Task %s: branch content already on main via a rebased/'
                 'cherry-picked landing (patch-id contained) — skipping merge',
@@ -2005,8 +2050,9 @@ async def build_chain(
     dispatched item's verify task (``InflightVerifyRun._build_planned_chain``,
     task 7824) for a chain :meth:`SpeculativeMergeWorker._deep_chain_placement`
     planned, is the only thing that calls this, and it bounds the call the way
-    the caller-cost note below requires: one ``asyncio.timeout``
-    (``MergeDeepConfig.chain_build_timeout_secs``) wrapped around the whole invocation,
+    the caller-cost note below requires: one deadline on the worker's clock
+    (``ClockPort.deadline``, an ``asyncio.timeout`` in production;
+    ``MergeDeepConfig.chain_build_timeout_secs``) wrapped around the whole invocation,
     with a timeout, an unexpected exception, an unavailable lane and a
     zero-link result all mapped to "no chain this round" (today's adjacent
     verify) rather than to a failure.  The gate ALSO hoists α's kill switch
@@ -2407,41 +2453,36 @@ async def reconcile_landed_row(
       transient MCP failure): fail-safe, leave the row unconsumed for the
       next startup to retry rather than guessing done-or-not (no
       phantom-done, no premature prune).
-    * ``'stale_conflict'`` (task 2677) — the found_on_main provenance-
-      integrity gate refused the RC-2 done-write: ``scheduler.mark_done``
-      raised ``StaleEvidenceRejection`` because ``row.advanced_sha`` predates
-      the task's most recent ``reopen_at``. The row is left unconsumed (like
-      ``'skipped'``) — the task is NOT done, so pruning it would lose the
-      only record of the crash-window intent — and the rejection is routed
-      to *provenance_conflict_sink* (a dedupe-guarded, born-at-L2
-      escalation) instead of propagating to :func:`reconcile_landed_outbox`'s
-      generic ``'errors'`` tally. When *provenance_conflict_sink* is
-      ``None`` (bare callers/tests), the exception is RE-RAISED — preserving
-      the pre-task-2677 propagate-and-tally-as-``'errors'`` behavior. A
-      ``should_skip`` pre-check guards the ``mark_done`` attempt itself so a
-      repeat pass at an unchanged ``reopen_at`` short-circuits straight to
-      ``'stale_conflict'`` without re-attempting the already-rejected write.
-      Unlike the harness's dispatch-gate and stranded-sweep call sites, this
-      pre-check does NOT pass ``reopen_at`` (see the inline comment above the
-      call) — a ``LandedRow`` carries no task metadata, so this site cannot
-      self-heal via ``should_skip``'s reopen_at-change invalidation arm; it
-      relies solely on the escalation-resolved arm (an operator resolving the
-      ``provenance_conflict`` escalation). Known limitation, not a bug: a
-      task genuinely re-landed against a newer ``reopen_at`` stays gated
-      here until that manual step, trading a rare extra scheduler round
-      trip (fetching the task just to read ``reopen_at``) for this one-time
-      operator action (reviewer_comprehensive amendment, task 2677,
-      robustness_self_heal_gap).
+    * ``'pruned_stale_evidence'`` (task 13178) — the found_on_main
+      provenance-integrity gate refused the RC-2 done-write
+      (``StaleEvidenceRejection``) and the rejection's own dates PROVE
+      ``row.advanced_sha`` predates the task's ``reopen_at``
+      (:func:`~orchestrator.provenance_conflict.evidence_proven_stale`). That
+      refusal is permanent: the evidence commit is fixed and ``reopen_at``
+      only moves forward. So once *provenance_conflict_sink* has durably
+      filed its born-at-L2 ``provenance_conflict``, the row is consumed and
+      the write is never retried, so :func:`reconcile_landed_task` no
+      longer withholds the task. The harness's already-landed dispatch gate
+      still holds a non-deterministic task under its own arbitration hold
+      while that L2 is pending.
+    * ``'stale_conflict'`` (task 2677) — the same refusal when it proves
+      nothing (the gate failed closed on an unresolvable evidence date), or
+      when no escalation queue is bound yet so the L2 is not durable. The
+      row is left unconsumed and the task gated. With
+      *provenance_conflict_sink* ``None`` (bare callers/tests) the exception
+      is RE-RAISED instead, preserving the pre-task-2677
+      propagate-and-tally-as-``'errors'`` behavior. A ``should_skip``
+      pre-check keyed on ``row.advanced_sha`` short-circuits a repeat pass
+      here while the memo'd L2 is pending.
 
-      Operator runbook: once the flagged evidence is confirmed current (or
-      superseded by a fresh, valid landing), resolve the pending
-      ``provenance_conflict`` L2 escalation (e.g. via ``resolve_issue``) —
-      ``should_skip``'s escalation-resolved arm then makes the very next
-      reconcile pass retry the write automatically. No task-status re-pend
-      is required for this gate: unlike the delivered-checks dependency
-      gate's re-pend recipe, ``resolve_issue`` alone is sufficient here
-      because ``should_skip`` reads the escalation's own status, not the
-      task's.
+      Operator runbook: a proven-stale row was disposed of when its L2 was
+      filed, so resolving that L2 retries nothing. If the reopen was wrong
+      and the landing should complete the task, the arbitrating session
+      issues the done-write itself with
+      ``done_provenance.stale_evidence_override`` (PRD
+      ``plans/found-on-main-provenance-integrity-prd.md`` R5). Only a row
+      held on an unproven verdict is retried, on the first pass after its L2
+      is resolved (e.g. via ``resolve_issue``).
     * ``'delivered_checks_withheld'`` (task 3057) — the delivered-capability
       guard refused the RC-2 done-write: git ancestry proves the branch tip
       reached ``main_sha``, but the task's declared
@@ -2478,22 +2519,14 @@ async def reconcile_landed_row(
     if status in WORKFLOW_PRESERVE_STATUSES:
         outbox.consume(row.task_id)
         return 'already_done_pruned'
-    # task 2677 amendment (reviewer_comprehensive #2): intentionally omits
-    # reopen_at here, unlike the harness's dispatch-gate and stranded-sweep
-    # should_skip call sites — a LandedRow (task_id/branch_tip_sha/
-    # advanced_sha/landed_at) carries no task metadata. Amended by task 3057:
-    # this function DOES now make a scheduler round-trip for metadata, but
-    # only on the delivered-checks path below — i.e. only when the guard is
-    # ARMED *and* the row already reached RC-2, which is once per
-    # crash-recovered landing, never on the hot dispatch path (the
-    # overwhelmingly common no-row case returns at the caller's lookup with
-    # zero I/O). Widening it to also feed should_skip's reopen_at arm was NOT
-    # in 3057's scope, so this site still cannot self-heal on a fresh
-    # reopen_at; it only re-attempts once the provenance_conflict escalation
-    # is resolved. See the docstring above for the full rationale.
+    # A LandedRow carries no task metadata, so no reopen_at is passed. Keying
+    # on the evidence commit keeps a stale sibling's memo from holding a
+    # re-landing at fresh evidence.
     if (
         provenance_conflict_sink is not None
-        and provenance_conflict_sink.should_skip(row.task_id)
+        and provenance_conflict_sink.should_skip(
+            row.task_id, evidence_commit=row.advanced_sha,
+        )
     ):
         return 'stale_conflict'
     # task 3057 — delivered-capability guard on the RC-2 done-write. Ancestry
@@ -2546,19 +2579,10 @@ async def reconcile_landed_row(
     try:
         await scheduler.mark_done(row.task_id, kind='merged', sha=row.advanced_sha)
     except StaleEvidenceRejection as exc:
-        if provenance_conflict_sink is None:
-            raise
-        provenance_conflict_sink.record_from_rejection(
-            exc, gate_source='landed-reconcile-rc2',
+        return _settle_stale_rejection(
+            row, exc, outbox=outbox,
+            provenance_conflict_sink=provenance_conflict_sink,
         )
-        logger.warning(
-            'reconcile_landed_row: task %s done_evidence_stale — evidence %s '
-            '(%s) predates reopen_at %s; filed provenance_conflict escalation '
-            'instead of marking done',
-            row.task_id, exc.evidence_commit, exc.evidence_committed_at,
-            exc.reopen_at,
-        )
-        return 'stale_conflict'
     try:
         outbox.consume(row.task_id)
     except Exception:
@@ -2584,6 +2608,40 @@ async def reconcile_landed_row(
             row.task_id, exc_info=True,
         )
     return 'marked_done'
+
+
+def _settle_stale_rejection(
+    row: LandedRow,
+    exc: StaleEvidenceRejection,
+    *,
+    outbox: LandedOutbox,
+    provenance_conflict_sink: Any,
+) -> str:
+    """Dispose of an RC-2 ``done_evidence_stale`` refusal; see :func:`reconcile_landed_row`."""
+    if provenance_conflict_sink is None:
+        raise exc
+    escalation_id = provenance_conflict_sink.record_from_rejection(
+        exc, gate_source='landed-reconcile-rc2',
+    )
+    if escalation_id is not None and evidence_proven_stale(exc):
+        outbox.consume(row.task_id)
+        logger.warning(
+            'reconcile_landed_row: task %s done_evidence_stale — evidence %s '
+            '(%s) predates reopen_at %s; filed provenance_conflict %s and '
+            'pruned the landed row, so the write will not be retried',
+            row.task_id, exc.evidence_commit, exc.evidence_committed_at,
+            exc.reopen_at, escalation_id,
+        )
+        return 'pruned_stale_evidence'
+    logger.warning(
+        'reconcile_landed_row: task %s done_evidence_stale — evidence %s '
+        '(%s), reopen_at %s; staleness unproven or the provenance_conflict '
+        'is not durable (escalation %s), so the landed row is retained and '
+        'the write retried once that escalation resolves or a queue binds',
+        row.task_id, exc.evidence_commit, exc.evidence_committed_at,
+        exc.reopen_at, escalation_id,
+    )
+    return 'stale_conflict'
 
 
 async def reconcile_landed_task(
@@ -2618,16 +2676,19 @@ async def reconcile_landed_task(
     startup reconciler converge through one done-write path and can never
     diverge.
 
-    Returns ``True`` ⟺ ``row.advanced_sha`` is an ancestor of ``main`` ⟺ the
-    task must NOT be dispatched — the disposition (drive to done via
-    ``'marked_done'``, preserve via ``'already_done_pruned'``, fail-safe wait
-    via ``'skipped'``, or gate via ``'stale_conflict'`` — task 2677: a
-    contested task under provenance-conflict arbitration must never
-    dispatch) has already happened inline via ``reconcile_landed_row``.
+    Returns ``True`` ⟺ ``row.advanced_sha`` is an ancestor of ``main`` and
+    the landing still settles the task ⟺ the task must NOT be dispatched —
+    the disposition (drive to done via ``'marked_done'``, preserve via
+    ``'already_done_pruned'``, fail-safe wait via ``'skipped'``, or gate via
+    ``'stale_conflict'`` — task 2677: a contested task under
+    provenance-conflict arbitration must never dispatch) has already
+    happened inline via ``reconcile_landed_row``.
     Returns ``False`` when there is no row, when the row's disposition is
     ``'pruned_not_landed'`` — the task never actually landed (crash before
     the CAS advance), so it stays normally dispatchable and its stale row
-    has already been pruned — or when it is ``'delivered_checks_withheld'``
+    has already been pruned — when it is ``'pruned_stale_evidence'``
+    (task 13178): the landing predates a deliberate reopen, so the task
+    must run again — or when it is ``'delivered_checks_withheld'``
     (task 3057): the RC-2 done-write was refused because the task's declared
     ``metadata.delivered_checks`` are not verifiably on main, and the correct
     recovery is precisely to DISPATCH so an agent delivers them. Gating there
@@ -2648,7 +2709,9 @@ async def reconcile_landed_task(
         check_timeout_secs=check_timeout_secs,
         delivered_checks_enabled=delivered_checks_enabled,
     )
-    return disposition not in ('pruned_not_landed', 'delivered_checks_withheld')
+    return disposition not in (
+        'pruned_not_landed', 'pruned_stale_evidence', 'delivered_checks_withheld',
+    )
 
 
 async def reconcile_landed_outbox(
@@ -2670,8 +2733,9 @@ async def reconcile_landed_outbox(
     tallied under ``'errors'`` while the remaining rows still get reconciled.
     *provenance_conflict_sink* (task 2677), when given, is threaded straight
     through to :func:`reconcile_landed_row` so a ``done_evidence_stale``
-    rejection reports the honest ``'stale_conflict'`` disposition below
-    instead of falling into the generic ``'errors'`` tally; ``None``
+    rejection reports the honest ``'pruned_stale_evidence'`` or
+    ``'stale_conflict'`` disposition below instead of falling into the
+    generic ``'errors'`` tally; ``None``
     preserves the pre-task-2677 propagate-and-tally-as-``'errors'`` behavior.
 
     RESOLVED (task 2681/ζ, extended by task 2280 — was a KNOWN LIMITATION of
@@ -2711,6 +2775,7 @@ async def reconcile_landed_outbox(
         'already_done_pruned': 0,
         'skipped': 0,
         'stale_conflict': 0,
+        'pruned_stale_evidence': 0,
         'delivered_checks_withheld': 0,
         'errors': 0,
     }
@@ -3160,6 +3225,17 @@ async def _leased_train_verify(
     await host.release(aborted=False)
 
 
+async def _rebase_tip_onto_main(git_ops: GitOps, req: GroupMergeRequest) -> str | None:
+    """Rebase the train tip onto main; the derail reason when it did not land, else None."""
+    prefix = f'{TRAIN_REBASE_CONFLICT_REASON_PREFIX}: tip branch {req.branch.bare_id!r}'
+    try:
+        if await git_ops.rebase_onto_main(req.worktree):
+            return None
+    except WedgedWorktreeError as wedged:
+        return f'{prefix} could not be rebased onto current main: {wedged}'
+    return f'{prefix} conflicts with current main; rebase aborted — resolve in the tip worktree'
+
+
 async def _do_train_merge(
     worker: _TrainMergeHost,
     req: GroupMergeRequest,
@@ -3355,13 +3431,8 @@ async def _do_train_merge(
         return MergeOutcome('blocked', reason=reason)
 
     # (b) Rebase tip onto current main so the --no-ff merge is clean.
-    ok = await git_ops.rebase_onto_main(req.worktree)
-    if not ok:
-        reason = (
-            f'{TRAIN_REBASE_CONFLICT_REASON_PREFIX}: tip branch '
-            f'{req.branch.bare_id!r} conflicts with current main; rebase aborted '
-            f'— resolve in the tip worktree'
-        )
+    reason = await _rebase_tip_onto_main(git_ops, req)
+    if reason is not None:
         logger.info('Train %s: %s', req.train_id, reason)
         _emit_train_event(
             event_store, EventType.train_derailed,
@@ -5029,6 +5100,7 @@ class SpeculativeMergeWorker:
         self._verifier: VerifyPort = verifier
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
+        self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
         # from the harness's single ProvenanceConflictSink instance so a
         # coalesce re-drive's rejection folds into the same memo + dedupe
@@ -7780,7 +7852,7 @@ class SpeculativeMergeWorker:
         chain_build_timeout_secs = item.request.config.merge_deep.chain_build_timeout_secs
         _build_t0 = self._clock.monotonic()
         try:
-            async with asyncio.timeout(chain_build_timeout_secs):
+            async with self._clock.deadline(chain_build_timeout_secs):
                 result = await build_chain(
                     self._git_ops,
                     plan.links,
@@ -7797,8 +7869,9 @@ class SpeculativeMergeWorker:
             # exactly what the no-silent-fail-soft design invariant forbids.
             #
             # DELIBERATELY NARROW -- `asyncio.CancelledError` is NOT caught
-            # here, and must not be added. `asyncio.timeout` converts its OWN
-            # expiry into TimeoutError (3.11+), so a CancelledError escaping
+            # here, and must not be added. The clock's deadline converts its OWN
+            # expiry into TimeoutError (merge_lane/ports.py::ClockPort.deadline),
+            # so a CancelledError escaping
             # the context manager above can ONLY be EXTERNAL cancellation: the
             # teardown of the verify task this build runs in (task 7824).
             # Absorbing it would CONSUME the cancel request and launch a whole
@@ -7813,7 +7886,7 @@ class SpeculativeMergeWorker:
             # (see the verify-await site) is deliberately NOT copied here, and
             # adding it "for consistency" would be wrong: that idiom exists to
             # tell a LEGITIMATE self-cancel from an external one, and there is
-            # no legitimate self-cancel on this path -- `asyncio.timeout` has
+            # no legitimate self-cancel on this path -- the clock's deadline has
             # already claimed its own expiry as TimeoutError, so nothing but an
             # external cancel can reach this frame as a CancelledError.
             logger.warning(
@@ -10960,6 +11033,21 @@ class SpeculativeMergeWorker:
         self._drift_base.pop(req.request_id, None)
         self._requeue_request(req)
 
+    async def _hold_back_unstarted_train(self, req: GroupMergeRequest, main_sha: str) -> bool:
+        """Whether a dequeued train must not start its merge; True means skip it.
+
+        Stopping: nothing is done here, because :meth:`_merger_loop`'s outer
+        finally resolves the train, still MERGING, as shutdown-blocked via
+        :meth:`_resolve_merging_requests` (task 12944). Admission halted: the
+        train is stood down (:meth:`_stand_down_train`).
+        """
+        if not self._running:
+            return True
+        if self.is_admission_halted:
+            await self._stand_down_train(req, main_sha)
+            return True
+        return False
+
     async def _stand_down_train(self, req: GroupMergeRequest, main_sha: str) -> None:
         """Keep a dequeued train from starting its verify under an admission halt (task 5371).
 
@@ -11083,7 +11171,9 @@ class SpeculativeMergeWorker:
         )
 
     def _log_park_end(self, train_id: str, pred: MergeRequest, waited_secs: float) -> None:
-        if self.is_admission_halted:
+        if not self._running:
+            logger.info('Train %s: lane stopping while parked behind %s', train_id, pred.task_id)
+        elif self.is_admission_halted:
             logger.info('Train %s: admission halted while parked behind %s', train_id, pred.task_id)
         elif pred.result.done():
             logger.info(
@@ -11588,8 +11678,7 @@ class SpeculativeMergeWorker:
                             # the train's DecidedItem base_sha and the
                             # _redrive_coalesce_members is-ancestor checks.
                             actual_main = await self._git_ops.get_main_sha()
-                        if self.is_admission_halted:
-                            await self._stand_down_train(req, actual_main)
+                        if await self._hold_back_unstarted_train(req, actual_main):
                             continue
                         outcome = await _do_train_merge(self, req)
                         # 1867: coalesce-train derail recovery.

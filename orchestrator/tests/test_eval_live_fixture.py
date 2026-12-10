@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.config import load_config
+from orchestrator.config import OrchestratorConfig, SandboxConfig, load_config
 from orchestrator.evals.architect_eval import architect_invocation
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.live_fixture import (
@@ -641,14 +641,15 @@ class TestArchitectTurnCeiling:
         fixture_path = tmp_path / 'shadow.json'
         fixture_path.write_text(json.dumps(fixture))
 
-        invocation = architect_invocation(
+        dispatch = architect_invocation(
             load_task(fixture_path),
             EvalConfig('architect-probe', 'claude', 'opus', 'xhigh'),
             'PROMPT',
             checkout,
+            OrchestratorConfig(project_root=checkout, sandbox=SandboxConfig(enabled=False)),
         )
 
-        assert invocation['max_turns'] == PRODUCTION_ARCHITECT_TURNS
+        assert dispatch.kwargs['max_turns'] == PRODUCTION_ARCHITECT_TURNS
 
 
 class TestLiveVerifyCommands:

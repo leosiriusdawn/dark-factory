@@ -29,10 +29,12 @@
 # by 2 and test_info_l2_never_gates.py by 1, so 1,880 in 442.  Re-measured over
 # main 873e979e48: main added one sleep in test_main_ticket_janitor_wiring.py, so
 # 1,881 in 443.  Task 11733 removed that sleep, and with it that file's entry.
+# Task 10941 deleted the per-workflow claimant heartbeat loop and its reaper, and
+# with them test_workflow_claimant.py's entry and one _orch_helpers.py site.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
-    'orchestrator/tests/test_merge_queue.py': 40,
+    'orchestrator/tests/test_merge_queue.py': 32,
     'orchestrator/tests/test_steward_outcome.py': 35,
     'orchestrator/tests/test_verify_boundary_harness.py': 30,
     'orchestrator/tests/test_deterministic_runner.py': 29,
@@ -48,7 +50,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_queue_coalesce.py': 16,
     'orchestrator/tests/test_shutdown.py': 15,
     'orchestrator/tests/test_warm_lane_scripts_shipped.py': 15,
-    'orchestrator/tests/test_merge_queue_concurrent_verify.py': 14,
+    'orchestrator/tests/test_merge_queue_concurrent_verify.py': 10,
     'orchestrator/tests/test_verify_admission_integration_gate.py': 14,
     'orchestrator/tests/test_git_ops.py': 13,
     'orchestrator/tests/test_merge_lane_package.py': 12,
@@ -99,10 +101,9 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_steward.py': 4,
     'orchestrator/tests/test_task_verify_host_race.py': 4,
     'orchestrator/tests/test_verify_plan_latch.py': 4,
-    'orchestrator/tests/test_workflow_claimant.py': 4,
     'orchestrator/tests/test_workflow_dry_run_hook.py': 4,
     'orchestrator/tests/test_workflow_resume_attribution.py': 4,
-    'orchestrator/tests/_orch_helpers.py': 3,
+    'orchestrator/tests/_orch_helpers.py': 2,
     'orchestrator/tests/_task_verify_integration_rig.py': 3,
     'orchestrator/tests/conftest.py': 3,
     'orchestrator/tests/test_decision_cli_write.py': 3,
@@ -292,7 +293,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/_stub_qdrant_server.py': 1,
     'fused-memory/tests/arm_harness/_fakes.py': 1,
     'fused-memory/tests/middleware/test_dead_letter_escalator.py': 1,
-    'fused-memory/tests/reconciliation/test_status_snapshot_extraction.py': 1,
     'fused-memory/tests/server/test_grouped_read.py': 1,
     'fused-memory/tests/server/test_write_triage_judged_attach.py': 1,
     'fused-memory/tests/test_async_httpx_leak_isolation.py': 1,
@@ -422,7 +422,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/_payload_fleet.py': 1,
     'dashboard/tests/_prd_lanes_tree.py': 1,
     'dashboard/tests/test_boundary_js.py': 1,
-    'dashboard/tests/test_burndown_data.py': 1,
     'dashboard/tests/test_cache_buster_freshness.py': 1,
     'dashboard/tests/test_charts_axis_labels.py': 1,
     'dashboard/tests/test_datum_access_paths.py': 1,

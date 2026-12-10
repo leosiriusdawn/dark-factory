@@ -360,9 +360,12 @@ async def test_run_shadow_architect_eval_asks_the_architect_for_a_shadow_fixture
 ) -> None:
     monkeypatch.setattr(runner, 'load_task', lambda _path: _shadow_fixture(tmp_path))
     deps, create_worktree, invoke = _architect_deps(tmp_path)
+    unconfined_for_the_fake_worktree = OrchestratorConfig(
+        project_root=tmp_path, sandbox=SandboxConfig(enabled=False),
+    )
 
     await run_shadow_architect_eval(
-        tmp_path / 'task.json', _ARCHITECT, OrchestratorConfig(project_root=tmp_path),
+        tmp_path / 'task.json', _ARCHITECT, unconfined_for_the_fake_worktree,
         usage_gate=None, deps=deps,
     )
 

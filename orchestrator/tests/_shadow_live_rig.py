@@ -15,7 +15,8 @@ The SHADOW coordinator is the real one, assembled by
 ``runs.db``, with the real ``ImplementerShadowRunner``. Three of its bindings
 are fitted to the rig:
 - the runner gates its cells with ``'true'``, as production is gated here;
-- production's plan is read where an eval-mode workflow keeps it, its lane root;
+- production's plan is read where an eval-mode workflow keeps it, its lane root,
+  and each read the coordinator makes is recorded;
 - the isolation probe and the host sample are pinned only when a row says so.
 
 Only the agent subprocess is faked, at ``orchestrator.workflow.invoke_agent``,
@@ -58,6 +59,7 @@ from shared.usage_gate import AccountState, UsageGate
 from orchestrator import shadow_wiring
 from orchestrator.agents.briefing import IMPLEMENTER_ACTIONS, BriefingAssembler
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import (
     FusedMemoryConfig,
@@ -333,24 +335,24 @@ class LiveScheduler(FakeScheduler):
 
 
 @dataclass(frozen=True)
-class TaskRead:
-    """One live task read by the coordinator, and production's plan as it stood then."""
+class PlanRead:
+    """One read of production's plan by the coordinator, and the plan it got."""
 
     task_id: str
     plan: dict | None
 
 
-class TaskReads:
-    """The coordinator's view of the scheduler; each read records production's plan at that moment."""
+class PlanReads:
+    """The coordinator's production plan reader, recording every read and its answer."""
 
-    def __init__(self, scheduler: LiveScheduler, read_plan: Callable[[str], dict | None]) -> None:
-        self._scheduler = scheduler
+    def __init__(self, read_plan: Callable[[str], dict | None]) -> None:
         self._read_plan = read_plan
-        self.reads: list[TaskRead] = []
+        self.reads: list[PlanRead] = []
 
-    async def read_task(self, task_id: str, /) -> TaskFound | TaskAbsent:
-        self.reads.append(TaskRead(task_id, self._read_plan(task_id)))
-        return await self._scheduler.read_task(task_id)
+    def __call__(self, task_id: str) -> dict | None:
+        plan = self._read_plan(task_id)
+        self.reads.append(PlanRead(task_id, copy.deepcopy(plan)))
+        return plan
 
 
 async def _obey(cwd: Path, *, one_step: bool) -> AgentResult:
@@ -371,7 +373,8 @@ class LiveAgents(AgentStub):
 
     An implementer handed an eval worktree is a shadow one; while ``hold``
     is set it waits there until ``release``. Reviewers and the judge are
-    ``AgentStub``'s.
+    ``AgentStub``'s. Every answer to an eval worktree carries its role's
+    ``tokens_by_role`` usage, when it has one.
     """
 
     def __init__(self, plan: dict) -> None:
@@ -380,6 +383,7 @@ class LiveAgents(AgentStub):
         self.invocations: list[Invocation] = []
         self.implementer_calls: list[ImplementerCall] = []
         self.shadow_script: ShadowScript | None = None
+        self.tokens_by_role: dict[str, TokenUsage] = {}
         self._gate: asyncio.Event | None = None
         self._held: list[Path] = []
         self._held_changed = asyncio.Condition()
@@ -388,6 +392,17 @@ class LiveAgents(AgentStub):
         role = self._detect_role(kwargs['system_prompt'])
         cwd = Path(kwargs['cwd'])
         self.invocations.append(Invocation(role=role, cwd=cwd))
+        result = await self._answer(role, cwd, kwargs)
+        tokens = self.tokens_by_role.get(role)
+        if tokens is None or not is_eval_worktree_path(cwd):
+            return result
+        return dataclasses.replace(result, **dataclasses.asdict(tokens))
+
+    def shadow_invocations(self, role: str) -> int:
+        """How many invocations of *role* an eval worktree was handed."""
+        return sum(1 for inv in self.invocations if inv.role == role and is_eval_worktree_path(inv.cwd))
+
+    async def _answer(self, role: str, cwd: Path, kwargs: dict[str, Any]) -> AgentResult:
         if role == 'architect':
             return self._write_plan(cwd)
         if role != 'implementer':
@@ -540,7 +555,7 @@ class WiredRun:
     production: Production
     coordinator: ShadowCoordinator
     store: RunStore
-    reads: TaskReads
+    plan_reads: PlanReads
 
     def cells(self, **filters: Any) -> list[ShadowCell]:
         return self.store.find_shadow_cells(ShadowCellQuery(project_id=PROJECT_ID, **filters))
@@ -628,14 +643,14 @@ class LiveShadow:
     ) -> WiredRun:
         """A production repo and its coordinator; ``isolation=None`` runs the real probe."""
         production = self.production('wired', base)
+        plan_reads = PlanReads(production.read_plan)
         self._monkeypatch.setattr(
-            shadow_wiring, 'production_plan_reader', lambda _git_ops: production.read_plan,
+            shadow_wiring, 'production_plan_reader', lambda _git_ops: plan_reads,
         )
         if isolation is not None:
             self._monkeypatch.setattr(shadow_wiring, 'shadow_isolation_available', lambda _config: isolation)
         if host is not None:
             self._monkeypatch.setattr(shadow_wiring, 'read_psi_sample', lambda **_: host)
-        reads = TaskReads(production.scheduler, production.read_plan)
         store = RunStore(self._tmp / 'wired' / 'runs.db')
         coordinator = shadow_wiring.build_shadow_coordinator(
             production.config,
@@ -643,13 +658,15 @@ class LiveShadow:
             event_store=production.events,
             cost_store=self._costs,
             escalation_queue=None,
-            scheduler=reads,
+            scheduler=production.scheduler,
             git_ops=production.git_ops,
             usage_gate=self.usage_gate,
             run_id=RUN_ID,
         )
         assert coordinator is not None
-        wired = WiredRun(production=production, coordinator=coordinator, store=store, reads=reads)
+        wired = WiredRun(
+            production=production, coordinator=coordinator, store=store, plan_reads=plan_reads,
+        )
         self._wired.append(wired)
         return wired
 

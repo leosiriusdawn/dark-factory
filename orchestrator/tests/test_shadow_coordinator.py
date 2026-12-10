@@ -22,6 +22,7 @@ from _shadow_coordinator_doubles import (
     RUN_ID,
     CoordinatorRig,
     FakeClock,
+    FakePlanReader,
     FakeRunner,
     FakeTaskReader,
     RecordingEscalator,
@@ -642,6 +643,7 @@ def _deps_only(tmp_path: Path) -> ShadowCoordinatorDeps:
         read_host_sample=calm_sample,
         psi_config=PsiAdmissionConfig(),
         read_task=FakeTaskReader(),
+        read_production_plan=FakePlanReader(),
     )
 
 

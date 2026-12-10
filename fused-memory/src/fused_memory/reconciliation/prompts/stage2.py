@@ -43,6 +43,7 @@ from fused_memory.reconciliation.prompts import (
     AMEND_AND_EPISODE_TOOLS_BLOCK,
     CITATION_REPAIR_TOOL_BLOCK,
     DUPLICATE_FINDING_SALVAGE_GUIDANCE,
+    EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE,
     GRAPHITI_QUEUED_GUIDANCE,
     PROJECT_ID_GUIDELINE,
     REFERENT_DECLARATION_GUIDANCE,
@@ -101,6 +102,8 @@ retention window, so the row would have been reaped whether or not it was ever w
 `run_status` is DIAGNOSTIC context for a finding's evidence line and must NEVER itself \
 decide whether to flag. This is the authority that DECIDES a carry-forward \
 missing-summary finding (see ## Carry-Forward Missing-Summary Findings below).
+
+{EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE}
 
 ## Creating Tasks
 Task creation is a two-phase operation:

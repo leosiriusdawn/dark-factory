@@ -1571,3 +1571,101 @@ legs were re-judged by hand against this branch's yamls.
   slot is keyed on the budget, which is unchanged; the task 13082 addendum
   records that slot already holding
   `esc-timeout-headroom:leg_budget:orchestrator:7200-1`.
+
+## Task 13349 addendum (2026-12-09): bare_magicmock_repo_scan re-anchored at 2280
+
+### The filing
+
+`esc-timeout-headroom:per_test_headroom:bare_magicmock_repo_scan:2160-1`
+asked for 2280 s. Its row: 280.124 s, passed, fused-memory
+`tests.test_check_bare_magicmock_config.TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero@bare_magicmock_repo_scan`,
+task 5255 attempt-1, remote laptop, fused-memory leg, 2026-12-08T22:40Z, tip
+tree c50ddfaf39. Dated record of the junit, in an archive that is untracked
+and pruned:
+`data/verify-logs/5255/attempt-1.remote-laptop.fused-memory.timings-20261208T224023_792946Z.json`.
+Until now the recorded worst was 268.76 s (task 13083 addendum).
+
+### The rows
+
+The scan's rows at or above 260 s, read first-hand on 2026-12-09 from the 177
+`data/verify-logs/*/*.fused-memory.timings-*.json` files in main's archive,
+stamps taken from each filename. Only remote runs write those files
+(`attempt-N.remote-laptop.…`, `attempt-N.remote-verify-trial.…`); local rows
+sit in the `*.junit-*.xml.gz` archive, worst 184.337 s (self-check reading
+below). All rows listed are laptop, all passed.
+
+| seconds | run | stamp |
+|---|---|---|
+| 280.124 | task 5255 attempt-1 | 2026-12-08T22:40Z |
+| 268.764 | preflight attempt-1 | 2026-12-06T14:20Z |
+| 268.694 | preflight attempt-1 | 2026-12-06T22:30Z |
+| 266.627 | task 9788 attempt-1 | 2026-12-08T05:59Z |
+| 264.699 | task 9788 attempt-1 | 2026-12-08T06:43Z |
+
+- The next row down is 238.515 s, which failed (task 9208 attempt-1), then
+  229.51 s and below.
+- 68 remote rows of this test in all: 67 laptop, and one verify-trial row of
+  59.606 s (task 7976 attempt-1). Local rows are not in that count.
+
+### Why no retirement
+
+`git log --since=2026-12-07T03:45Z -- fused-memory/scripts/check_bare_magicmock_config.py
+fused-memory/tests/test_check_bare_magicmock_config.py
+fused-memory/scripts/_timing_dependence_debt.py`, everything since task 13083's
+merge, lists only one-line
+debt-budget edits to `_timing_dependence_debt.py`: cae552ae55 and 17fed2dbd8
+(2026-12-07), and c5b7b583e8, 611566794a and f5c76e5df0 (2026-12-08). All five
+are ancestors of c50ddfaf39, so the row ran the scan's current code.
+
+### Why re-size, not cheaper
+
+- The reasoning is task 13083's. The cost is laptop inflation of the walk
+  that the shared module-scoped `repo_test_scan` fixture makes over seven
+  packages' tests/ trees, and that cost grows with those trees. Getting the
+  laptop row back under 270 s (2160 / 8) means restructuring that fixture,
+  which three scan classes read. That work is filed as ticket
+  `tkt_0RXY70JTXZEB1QBW5N642Q12N2`, now task 13384.
+- Retiring rows of current code is what `registered_retirements` exists to
+  avoid, and the 2160 slot never re-files, so leaving the bound would blind the
+  nightly.
+
+### Anchors
+
+- `MAGICMOCK_REPO_SCAN_MEASURED_WORST_SECS` 268.76 -> 280.12.
+- `required_ceiling_secs(280.12)` = 2280 (the same for 280.124), so
+  `MAGICMOCK_REPO_SCAN_TEST_TIMEOUT` rises 2160 -> 2280, admissible 285 s, a
+  margin of 4.88 s over the row.
+
+### Leg budgets: none move
+
+Only fused-memory, merge-gate-history and `__fallback__` spell this ceiling at a
+timeout site, and each also holds `whole_tree_scan` 2340, which stays its
+longest held ceiling. Floors, `min_leg_budget_for_ceiling(W, 2340)` computed on
+this branch through the gate's helpers: fused-memory 4800 (budget 4800),
+merge-gate-history 2900 (root 7200), `__fallback__` 9400 (root 7200, excused
+under esc-9396-1).
+
+### The margin
+
+- A re-size to 2340 (a recorded worst of at most 292.5 s) moves nothing.
+- At 2400 (at most 300 s) bare_magicmock_repo_scan becomes the longest held
+  ceiling of all three legs. The fused-memory floor stays 4800,
+  merge-gate-history's becomes 3000, still under the root 7200, and
+  `__fallback__`'s becomes 9500, still excused.
+- From 2460 (a recorded worst above 300 s) the fused-memory floor is 4900, so
+  `fused-memory/orchestrator.yaml` `verify_command_timeout_secs` must rise.
+
+### What the nightly self-check reports after this merge
+
+Measured 2026-12-09, finishing 10:20:48Z, by `scripts/timeout_headroom_selfcheck.py
+--project-root /home/leo/src/dark-factory --dry-run`. It ran with this
+branch's code (main's `.venv` interpreter, with `shared/src` and `scripts`
+imported from the task 13349 worktree) over main's archive and yamls, main at
+6078065e93. It read 3715 junit runs, 0 unreadable; remote runs: laptop 591,
+verify-trial 981. It filed nothing; a dry run consults no escalation store.
+
+- `bare_magicmock_repo_scan` (2280 s, admissible 285.0 s): ok. 278 member
+  rows, worst 280.124 s, the filing's row. Worst by runner: local 184.337 s,
+  laptop 280.124 s, verify-trial 59.606 s. 0 censored, 0 timed out, 0 retired.
+- fused-memory leg: budget 4800, W 2363.17, holds `whole_tree_scan` 2340,
+  needs 4800: ok.

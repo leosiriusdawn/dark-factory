@@ -936,6 +936,7 @@ class LocalRunner:
         event_store: EventStore | None = None,
         verify_cache: CacheAccess | None = None,
         narrow_gate: NarrowGateDecision | None = None,
+        chain_task_ids: tuple[str, ...] | None = None,
     ) -> None:
         """Initialise LocalRunner.
 
@@ -965,6 +966,8 @@ class LocalRunner:
         (``run_scoped_verification``'s parameter); None leaves it outside.
 
         *narrow_gate* is this verify's merge gate decision, handed to ``run_scoped`` (docs/narrow-merge-gate.md).
+
+        *chain_task_ids* are the merge chain's task ids, handed to ``run_scoped`` so the verify outcome store records them on the run.
         """
         self._merge_wt = merge_wt
         self._config = config
@@ -977,6 +980,7 @@ class LocalRunner:
         self._event_store = event_store
         self._verify_cache = verify_cache
         self._narrow_gate = narrow_gate
+        self._chain_task_ids = chain_task_ids
 
     async def health(self) -> bool:
         return True
@@ -1001,7 +1005,9 @@ class LocalRunner:
         the spec via ``spec_to_json(spec)`` and ships it as the ``--spec``
         argument to ``orchestrator verify-merge`` over ssh.
         """
-        narrowing = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
+        options_when_set: dict[str, Any] = {} if self._narrow_gate is None else {'narrow_gate': self._narrow_gate}
+        if self._chain_task_ids is not None:
+            options_when_set['chain_task_ids'] = self._chain_task_ids
         scoped = await self._run_scoped(
             self._merge_wt,
             self._config,
@@ -1021,7 +1027,7 @@ class LocalRunner:
             # None-safe by construction, mirroring merge-flake suppression.
             event_store=self._event_store,
             verify_cache=self._verify_cache,
-            **narrowing,
+            **options_when_set,
         )
         if not scoped.passed:
             # PRD task α: single flake-retry gate. Re-run the named failing tests
@@ -1091,6 +1097,7 @@ class LocalRunner:
                 cache_record=scoped.cache_record,
                 cache_mode=scoped.cache_mode,
                 junit_reports=scoped.junit_reports,
+                run_key=scoped.run_key,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):
