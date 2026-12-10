@@ -233,6 +233,87 @@ class TestGuardTripIsTheHarnessRefusal:
         assert hit.line.startswith('<tool_use_error>Blocked: sleep 60')
 
 
+_RECON_WRITE_REFUSAL_TEXT = (
+    '{"error":"recon-stage write blocked: task 9319 has a live workflow (worktree/branch or '
+    'orchestrator lock active); recon-stage agents may not write status while a workflow is '
+    'live.","error_type":"ReconLiveWorkflowWriteRejected","agent_id":"recon-stage-task_knowledge_sync",'
+    '"task_id":"9319","op":"set_task_status","live_status":"pending","target_status":"cancelled",'
+    '"snapshot_token":null,"hint":"A live orchestrator workflow (worktree, recent commit, or '
+    'project-level lock) is active for this task. Recon-stage status writes would race the '
+    'pipeline and are rejected; wait for the workflow to complete.","corrective_path":""}'
+)
+"""One real refusal, verbatim from archived recon session recon-0cba24f8 (record 70)."""
+
+_RECON_WRITE_REFUSAL_PATTERN = '"error":"recon-stage write blocked:'
+"""The df_guard literal the refusal trips, spelled here rather than read from
+``detectors.DF_GUARD_PATTERNS`` so the test pins that table."""
+
+
+def _unflagged_tool_result_record(content: str) -> dict:
+    return user_record([{'type': 'tool_result', 'tool_use_id': 'tu-1', 'content': content}])
+
+
+class TestGuardTripIsTheReconWriteRefusal:
+    """dark-factory's recon write guard (fused_memory/middleware/recon_write_policy.py::check)
+    refuses with a compact-JSON MCP tool_result carrying no is_error flag, so the
+    trip is its JSON error, not the bare prefix its source and quotes also hold
+    (task 13520)."""
+
+    def test_the_recon_refusal_is_one_guard_trip(self):
+        hits = detectors.record_hits(_unflagged_tool_result_record(_RECON_WRITE_REFUSAL_TEXT))
+
+        [hit] = hits.patterns[SignalClass.DF_GUARD]
+        assert hit.pattern == _RECON_WRITE_REFUSAL_PATTERN
+        assert hit.carrier is CarrierKind.TOOL_RESULT
+        assert hit.column == 1
+        assert hits.count(SignalClass.TOOL_ERROR) == 0
+
+    def test_a_bulk_status_reply_nesting_the_refusal_is_one_guard_trip(self):
+        reply = (
+            '{"success":false,"results":[{"task_id":"8160","result":{"error":"recon-stage write '
+            'blocked: task 8160 has a live workflow (worktree/branch or orchestrator lock active); '
+            'recon-stage agents may not write status while a workflow is live.",'
+            '"error_type":"ReconLiveWorkflowWriteRejected"}}]}'
+        )
+
+        assert _patterns(_unflagged_tool_result_record(reply), SignalClass.DF_GUARD) == [
+            _RECON_WRITE_REFUSAL_PATTERN,
+        ]
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param(
+                "436\t                f'recon-stage write blocked: task {task_id} is {live_status!r} '",
+                id='source_read',
+            ),
+            pytest.param(
+                r'_memory/middleware/recon_write_policy.py:\n\n  {\"error\":\"recon-stage write '
+                r"blocked: task 1175 is 'done' (terminal); recon-stage agents may not write to "
+                r'terminal tasks.\"}',
+                id='escaped_json_quote',
+            ),
+            pytest.param(
+                'error_type: ReconTerminalWriteRejected\n  message: "recon-stage write blocked: '
+                "task 644 is 'done' (terminal); recon-stage agents may not write to terminal tasks.\"",
+                id='yaml_message_quote',
+            ),
+        ],
+    )
+    def test_the_bare_prefix_in_a_tool_result_is_no_guard_trip(self, text):
+        hits = detectors.record_hits(tool_result_record('tu-1', text))
+
+        assert hits.count(SignalClass.DF_GUARD) == 0
+
+    def test_the_bare_prefix_in_assistant_prose_is_no_guard_trip(self):
+        record = assistant_record(text_block(
+            'recon_write_policy.py refuses writes with the fixed text '
+            '`recon-stage write blocked: task N ...`',
+        ))
+
+        assert detectors.record_hits(record).count(SignalClass.DF_GUARD) == 0
+
+
 # ---------------------------------------------------------------------------
 # (c) Carrier scoping and filtering.
 # ---------------------------------------------------------------------------
