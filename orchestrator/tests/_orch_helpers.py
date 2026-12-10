@@ -113,7 +113,9 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     This wires real implementations closing over the mock's own mutable
     state, so tests may still freely reassign ``scheduler_mock._dispatched``
     (a plain set) or ``scheduler_mock.lock_table`` (use :func:`mock_lock_table`)
-    and have the accessors reflect it.
+    and have the accessors reflect it. As on the real Scheduler, a task in
+    ``scheduler_mock._unconfirmed_claims`` counts for ``is_actively_held`` but
+    not for ``held_task_ids``.
 
     It also pins ``is_paused=False`` / ``pause_reason=None`` (task 5311): a
     bare MagicMock attribute is truthy, so every re-pend would otherwise read
@@ -124,6 +126,7 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     scheduler_mock._dispatched = set()
     scheduler_mock.lock_table = mock_lock_table()
     scheduler_mock._workflow_cancel_at = {}
+    scheduler_mock._unconfirmed_claims = set()
     scheduler_mock._RECONCILE_CANCEL_GRACE_S = 30.0
     scheduler_mock.is_dispatched = lambda tid: tid in scheduler_mock._dispatched
     scheduler_mock.note_workflow_cancelled = lambda tid: (
@@ -146,6 +149,11 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
         or scheduler_mock.lock_table.is_held(tid)
         or scheduler_mock.workflow_cancel_recent(tid)
     )
+    scheduler_mock.held_task_ids = lambda: frozenset(
+        tid
+        for tid in {*scheduler_mock._dispatched, *scheduler_mock.lock_table._held, *scheduler_mock._workflow_cancel_at}
+        if scheduler_mock.is_actively_held(tid)
+    ) - scheduler_mock._unconfirmed_claims
 
 
 def wire_clear_claim_then_set_status(scheduler_mock: MagicMock) -> None:

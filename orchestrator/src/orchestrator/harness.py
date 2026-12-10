@@ -64,11 +64,7 @@ from shared.repo_paths import (
 )
 from shared.storm_counter import StormCounter
 from shared.systemd_listeners import take_systemd_listeners
-from shared.task_claimant import (
-    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
-    compose_claimant_run_id,
-    has_live_claimant,
-)
+from shared.task_claimant import compose_claimant_run_id, has_live_claimant
 from shared.task_fields import is_deterministic
 from shared.task_metadata import RoutingState
 from shared.task_submit import SubmittedTask
@@ -340,7 +336,6 @@ from orchestrator.systemd_inspect import (
 from orchestrator.task_ground_truth import (
     ON_MAIN_BRANCH_KINDS,
     BranchStateKind,
-    ClaimantSource,
     RecoveryAction,
     TaskGroundTruth,
     leave_reason,
@@ -6015,8 +6010,6 @@ class Harness:
                 self.scheduler,
                 self._escalation_queue,
                 self._resolve_task_worktree,
-                heartbeat_ttl=DEFAULT_CLAIMANT_HEARTBEAT_TTL,
-                merge_requests=getattr(self, '_merge_inflight_registry', None),
             )
             self._ground_truth = existing
         return existing
@@ -6033,8 +6026,8 @@ class Harness:
         """Sweep stranded in-progress tasks back to pending (or done).
 
         Examines every task that is currently in-progress and checks whether
-        it has a live claimant via plan.lock / owner_pid.  Any task without a
-        live claimant is reverted to pending so the scheduler can re-acquire it.
+        its row carries a live claimant (``TaskGroundTruth.recovery_for``).
+        Any task without a live claimant is reverted to pending so the scheduler can re-acquire it.
 
         At startup (``mid_run=False``) this is called AFTER
         ``_recover_crashed_tasks()`` (which may unlink plan.lock for recovered
@@ -6042,9 +6035,10 @@ class Harness:
         no task is yet ``scheduler.is_dispatched()``.
 
         When ``mid_run=True`` the harness has dispatched tasks during this
-        run; those are NOT stranded — they are actively held by the scheduler
-        — and must be filtered before any liveness check.  Without the filter
-        the sweep would race the workflow that legitimately holds the task.
+        run; those are NOT stranded — they are actively held by the scheduler.
+        In either mode ``_reconcile_one_stranded``'s ``_holds_task`` veto
+        leaves every task this process holds in memory before any liveness
+        check, so the sweep never races the workflow that holds the task.
 
         Returns the number of tasks reverted or marked done so the caller can
         decide whether to keep the main loop running (Fix 4: stuck-blocked
@@ -6080,7 +6074,18 @@ class Harness:
         skips the flip with a WARNING log so operators can spot the race and
         the next sweep retries; reconciliation is best-effort and must not
         abort on this edge case.
+
+        Before reading any row, in both modes, the sweep reconciles the
+        claimant lease (``claimant_lease.py::ClaimantLease``), bounded by
+        ``_CLAIMANT_RECONCILE_BOUND_SECS``.  For this sweep the reconcile's
+        stamps change nothing: ``_reconcile_one_stranded``'s ``_holds_task``
+        veto already leaves every task this process holds in memory, whatever
+        the row says.  What it buys is the clear: a hold released since the
+        last lease tick loses its lease stamp before the row is read, so the
+        same pass can recover the task instead of waiting a stranded TTL.  At
+        startup it also retries any stamp step 1c0a1 gave up on.
         """
+        await self._reconcile_claimant_bounded('stranded sweep')
         statuses, err = await self.scheduler.get_statuses()
         reverted = 0
         marked_done = 0
@@ -6115,25 +6120,18 @@ class Harness:
         for tid, status in statuses.items():
             if status not in _RECONCILE_SWEEP_STATUSES:
                 continue
-            # task 2243, W10-θ2 step-12: the standalone `if mid_run and
-            # is_actively_held(tid): continue` race guard is retired —
-            # is_actively_held (dispatched / module-lock held / recent
-            # workflow-cancel stamp) is folded into recovery_for's
-            # report.live_claimant, and ANY live claimant collapses every
-            # _RECOVERY row to the LEAVE default (see
-            # _reconcile_one_stranded). is_actively_held is still consulted
-            # here (cheap, in-memory, no I/O) purely to decide whether the
-            # cancel-stamp prune below is safe right now — it no longer
-            # gates whether _reconcile_one_stranded runs at all.
+            # is_actively_held (cheap, in-memory, no I/O) decides only whether
+            # the cancel-stamp prune below is safe right now; it does not gate
+            # whether _reconcile_one_stranded runs.
             if mid_run and not self.scheduler.is_actively_held(tid):
                 # Grace window elapsed (or never set) — lazily prune so the
                 # dict stays bounded for tasks that exit terminal and are never
                 # re-dispatched (re-dispatch otherwise clears the stamp).
                 # Gated on is_actively_held being FALSE right now (not merely
                 # "reached this line") so a task still inside its cancel-grace
-                # window isn't pruned out from under recovery_for's own
-                # is_actively_held check a few lines down (which would read
-                # the cleared stamp and wrongly conclude no live claimant).
+                # window isn't pruned out from under the applier's _holds_task
+                # veto in _reconcile_one_stranded, nor from under the claimant
+                # lease, which holds the task's row while the grace lasts.
                 self.scheduler.clear_workflow_cancel(tid)
 
             try:
@@ -6634,17 +6632,16 @@ class Harness:
             (``report_pins_recovery`` -> ``escalation.pins.classify_pins``),
             not a local ``bool(report.open_escalations)`` re-derivation, so
             this applier and ``_shape`` cannot disagree about what pins
-            (E7/INV-5).  The two ``deploy_phase`` / ``is_actively_held``
-            guards beside it are NOT policy: they carry facts the
-            ``_RECOVERY`` table structurally cannot express, and are labelled
-            as such in-code.
+            (E7/INV-5).  The ``deploy_phase`` guard beside it is NOT policy:
+            it carries a fact the ``_RECOVERY`` table structurally cannot
+            express, and is labelled as such in-code.
           - merge-deferred guard (below): task is train-parked (PRD § 9.8);
             the worktree must survive intact for the train-merge worker.
             Mirrors the open-L1 veto pattern — explicit early-return as
             belt-and-suspenders on top of the _RECONCILE_SWEEP_STATUSES filter.
-          - mid-run actively-held short-circuit (below): cheap pre-check for
-            a task recovery_for would classify LEAVE anyway (review
-            amendment, task 2243 W10-θ2 reviewer_comprehensive #1).
+          - process-local hold veto (both modes, below): ``_holds_task``,
+            this process's veto over its own holds, taken before
+            recovery_for is paid for and re-checked once it returns.
         """
         # PRD § 9.8 — train-parked tasks must never be reverted or have their
         # worktree cleaned up; the train-merge worker owns their lifecycle.
@@ -6657,28 +6654,18 @@ class Harness:
             )
             return None
 
-        # Cheap in-memory short-circuit (review amendment, task 2243 W10-θ2
-        # reviewer_comprehensive #1): mid-run, an actively-held task (the
-        # scheduler's own dispatched / module-lock-held / recent-cancel
-        # bookkeeping — the exact signal recovery_for folds into
-        # report.live_claimant) is GUARANTEED to classify LEAVE — no
-        # _RECOVERY row (task_ground_truth.py) has live_claimant=True, so any
-        # live claimant always falls through to the LEAVE default, and
-        # neither sweep-side upgrade above can apply once one is established
-        # (both require report.live_claimant is None). The deep
-        # `is_actively_held` re-check below (kept as defense-in-depth for
-        # mid_run=False and TOCTOU races) would reach the same conclusion —
-        # but only AFTER paying for get_task + recovery_for's derive_truth
-        # (a MergeProvenance lookup and, on a journal miss, up to two git
-        # subprocess calls). This sweep runs periodically over every
-        # in-progress/blocked task, so that cost would otherwise scale with
-        # the number of concurrently-running (i.e. normal, not stranded)
-        # tasks. Outcome-identical to letting recovery_for run — this only
-        # changes WHERE the check happens, not what it decides. The driver
-        # (_reconcile_stranded_in_progress) still calls this function
-        # unconditionally for every candidate (task 2243 step-12 parity — no
-        # driver-level continue reintroduced).
-        if mid_run and self.scheduler.is_actively_held(tid):
+        # The process-local veto, in both modes, taken before recovery_for is
+        # paid for (get_task, a MergeProvenance lookup and, on a journal miss,
+        # up to two git subprocess calls). recovery_for reads liveness from
+        # the row alone, and the claimant lease's stamp of a hold onto that
+        # row is best effort: _reconcile_claimant_bounded gives up after
+        # _CLAIMANT_RECONCILE_BOUND_SECS, and ClaimantLease swallows a failed
+        # row call. A claim Scheduler._claim has taken is not stamped until
+        # its slot starts. So every hold this process has in memory is left,
+        # whatever the row says. The driver (_reconcile_stranded_in_progress)
+        # still calls this function unconditionally for every candidate
+        # (task 2243 step-12 parity — no driver-level continue reintroduced).
+        if self._holds_task(tid):
             return None
 
         branch = f'{self.git_ops.config.branch_prefix}{tid}'
@@ -6702,6 +6689,17 @@ class Harness:
         # (including the citation-guard and stale-marker/prior-incarnation
         # checks) that used to live here.
         report, action = await self._get_ground_truth().recovery_for(tid)
+
+        # The entry veto above, re-checked once get_task and recovery_for
+        # return, so no arm below DECIDES on a task whose hold (a merge
+        # request intake, a dispatch) was taken while they awaited.  It does
+        # not cover the awaits the arms make before they write: MARK_DONE's
+        # git probes and landing checks, RE_FILE's verified-green submit, and
+        # the revert's _orphan_has_commits, cleanup_worktree and get_status
+        # in _revert_in_progress_if_no_live_claimant.  A hold taken during
+        # those is not seen here.
+        if self._holds_task(tid):
+            return None
 
         # θ1's _RECOVERY table only maps ON_MAIN/GONE_WITH_MERGE_MARKER to
         # MARK_DONE for TaskStatus.IN_PROGRESS — it carries no row for a
@@ -7251,7 +7249,7 @@ class Harness:
             #
             # Dispatch + dedup (task 2243, W10-θ2): action ==
             # RE_FILE_ESCALATION (recovery_for's row g) already means no live
-            # claimant (is_actively_held / db claimant / plan.lock) and no
+            # claimant on the row and no
             # escalation open at any level — both folded by the resolver in
             # place of the old in-sweep _escalation_events /
             # workflow_cancel_recent / get_by_task guards.  Once filed, the
@@ -7383,10 +7381,10 @@ class Harness:
         # that used to sit here indistinguishably.  What was removed is the
         # POLICY RE-DERIVATION (the `bool(report.open_escalations)` copy below,
         # now the resolver's own shared answer — E7/INV-5).  What stays, and
-        # why, is stated on each survivor: both are facts the `_RECOVERY` table
-        # structurally CANNOT express, not second opinions about its output.
+        # why, is stated on the survivor: a fact the `_RECOVERY` table
+        # structurally CANNOT express, not a second opinion about its output.
         #
-        # BELT AND BRACES #1 — a deploy phase the table deliberately leaves
+        # BELT AND BRACES — a deploy phase the table deliberately leaves
         # unmapped.  Deploy-phase-tracked in-progress tasks are never
         # auto-recovered by this generic reaper (review amendment, task 2243
         # W10-θ2 reviewer_comprehensive #2). θ1's _RECOVERY table (task_ground_truth.py)
@@ -7409,15 +7407,6 @@ class Harness:
         # task_kind != 'deterministic' exclusion on this path (unlike the
         # 'blocked' branch above).
         if report.deploy_phase is not None:
-            return None
-
-        # BELT AND BRACES #2 — the scheduler's IN-MEMORY dispatch bookkeeping,
-        # which no `TruthReport` field carries.  task 2243, W10-θ2 step-12:
-        # is_actively_held folds dispatched / module-lock held / recent
-        # workflow-cancel — unambiguous, and not something the applier below
-        # independently re-derives (that was the now-deleted driver-level
-        # guard's job). Trust it directly rather than falling through.
-        if self.scheduler.is_actively_held(tid):
             return None
 
         # THE VETO — and no longer a local re-derivation of it (task 3541,
@@ -7459,37 +7448,13 @@ class Harness:
                 )
             return None
 
-        # BELT AND BRACES #3 — R3, the applier-side fact `_shape` cannot
-        # carry.  `_shape` sees only `live_claimant is not None`; it cannot see
-        # that a PLAN_LOCK-sourced claimant proves nothing mid-run.
-        #
-        # A live claimant is a deliberate leave-alone (task 2243, W10-θ2
-        # step-16 — this blanket check replaces the applier's own owner_pid
-        # re-derivation, now retired), EXCEPT the R3 mid-run exception: a
-        # plan.lock's owner_pid is almost always the harness's OWN pid (it
-        # stamps the lock on behalf of whichever workflow it runs), so an
-        # alive owner_pid there proves nothing about whether that workflow
-        # is still running — is_actively_held (already checked above, and
-        # already False here) is the authoritative live signal mid-run, so a
-        # PLAN_LOCK-sourced claimant must still fall through to recovery
-        # mid-run (a workflow that exited without releasing the lock). A
-        # startup sweep (mid_run=False) has no such live-tracking fallback,
-        # so a fresh plan.lock is trusted at face value there. A DB- or
-        # in-memory-sourced claimant has no such false-positive mode and
-        # always leaves alone regardless of mid_run.
-        live_claimant = report.live_claimant
-        if live_claimant is not None:
-            plan_lock_mid_run_exception = (
-                mid_run and live_claimant.source == ClaimantSource.PLAN_LOCK
-            )
-            if not plan_lock_mid_run_exception:
-                return None
+        if report.live_claimant is not None:
+            return None
 
-        # 'in-progress', not on main, no live claimant (or the mid-run R3
-        # plan.lock exception above): revert to pending.  Shared with the
-        # is_ancestor==True degenerate-provisioning-branch guards above so a
-        # never-advanced branch (the 2992 strand) is recovered, not left to
-        # sit.
+        # 'in-progress', not on main, no live claimant: revert to pending.
+        # Shared with the is_ancestor==True degenerate-provisioning-branch
+        # guards above so a never-advanced branch (the 2992 strand) is
+        # recovered, not left to sit.
         return await self._revert_in_progress_if_no_live_claimant(
             tid, mid_run=mid_run, metadata=metadata, status=status,
         )
@@ -7532,16 +7497,12 @@ class Harness:
         whose DB claimant was fresh but whose plan.lock was stale or not
         visible cross-process, and reverted/un-claimed it out from under its
         own live owner. Task 2243 (W10-θ2) fixed this whole class by making
-        ``recovery_for``'s DB-claimant resolution (``_resolve_live_claimant``,
-        task_ground_truth.py:368-376) the primary cross-process liveness
-        signal, consulted BEFORE plan.lock — see the paragraph above. Guarded
-        by two regression pins so a future refactor cannot silently reorder
-        DB-claimant-vs-plan.lock precedence without tripping them:
-        ``test_task_ground_truth.py::TestDeriveTruthLiveClaimant::
-        test_fresh_db_claimant_precedes_stale_plan_lock`` (resolver-level)
-        and ``test_reconcile_stranded.py::TestReconcileStrandedInProgress::
-        test_stale_plan_lock_but_live_db_claimant_left_alone`` (sweep-level,
-        end-to-end through this function's caller).
+        ``recovery_for``'s DB-claimant resolution
+        (``task_ground_truth.py::TaskGroundTruth._resolve_live_claimant``) the
+        primary cross-process liveness signal; task 13140 made the row its
+        only signal. Pinned end-to-end through this function's caller by
+        ``test_reconcile_stranded.py::TestReconcileStrandedInProgress::
+        test_fresh_row_claimant_left_alone``.
 
         For warm tasks the real worktree is the assigned pool lane, not
         ``worktree_base/<tid>``.  ``_resolve_task_worktree`` handles both cases.
@@ -15196,8 +15157,8 @@ class Harness:
             # signal now only means "ask the classifier", and the classifier
             # judges the FILER: promotion proceeds ONLY when the record lands in
             # `dead_l0`, i.e. when both identities are known and DIFFERENT.
-            # Every unprovable case — an unstamped legacy record, an
-            # `is_actively_held`-only IN_MEMORY holder with no identity, a
+            # Every unprovable case — an unstamped legacy record, a
+            # holder whose row carries no identity, a
             # non-`compose_claimant_run_id`-shaped value on either side — falls
             # to QUEUE_HANDOFF and therefore to today's deferral.  The chain
             # that decides this lives in `escalation/pins.py` (link 4) and is
@@ -15563,6 +15524,10 @@ class Harness:
             by_workflow=frozenset(self._workflow_cancel_events),
         )
 
+    def _holds_task(self, task_id: str) -> bool:
+        """True if this process holds *task_id* in memory: a scheduler hold (a claim still being confirmed included, which held_task_ids omits until Scheduler._confirm_claim), a merge request in flight, or a workflow."""
+        return self.scheduler.is_actively_held(task_id) or task_id in self._process_ownership().held
+
     async def _reconcile_claimant_lease_at_startup(self) -> None:
         """Stamp the merge requests and holds recovery restored, before the stranded sweep and the first dispatch."""
         await self._reconcile_claimant_bounded('startup')
@@ -15675,8 +15640,8 @@ class Harness:
             )
         self._file_slot_wedged_l1(task_id, status, polls, modules, stuck)
 
-    # How long the force-release backstop and the startup step wait for a
-    # claimant lease reconcile before moving on. The lease bounds each row call
+    # How long the force-release backstop, the startup step and the stranded
+    # sweep wait for a claimant lease reconcile before moving on. The lease bounds each row call
     # itself; this outer bound keeps a backlog of them (or a reconcile queued
     # behind one) from stalling the backstop that exists for wedges, or startup.
     _CLAIMANT_RECONCILE_BOUND_SECS: float = 20.0
@@ -18472,44 +18437,28 @@ class Harness:
         normalized = ' '.join(raw.split()).lower()
         return f'{escalation.category}:{normalized[:120]}'
 
-    def _resume_repend_liveness(self, task_id: str, row: Mapping | None) -> bool:
-        """True when *task_id* currently has a LIVE claimant.
+    def _resume_repend_liveness(self, row: Mapping | None) -> bool:
+        """True when the store *row* carries a LIVE claimant.
 
         The status-agnostic half of the resume gate (task 3540 / PRD
-        ``plans/task-escalation-state-graph-prd.md`` D8, spec E9). Folds two
-        signals, in-memory FIRST:
+        ``plans/task-escalation-state-graph-prd.md`` D8, spec E9). It reads
+        only the row, through ``shared.task_claimant.has_live_claimant``
+        (task 13140). The claimant lease (``claimant_lease.py::ClaimantLease``)
+        stamps this process's holds onto the row, but best effort. Unlike the
+        stranded sweep, whose ``_holds_task`` veto leaves every in-memory hold,
+        this gate has no process-local veto, so a hold whose stamp has not
+        reached the row does not suppress a re-pend.
 
-          1. ``Scheduler.is_actively_held`` — dispatched, holding a module
-             lock, or inside the cancel-grace window. Consulted first,
-             mirroring ``TaskGroundTruth._resolve_live_claimant``'s priority
-             order: it closes the dispatch race where a workflow holds the slot
-             and the locks but has not yet stamped a claimant row, which a
-             DB-only oracle would read as stranded. ``_escalation_events`` does
-             not cover this — it is popped at slot exit, while
-             ``is_actively_held`` also folds in the cancel-grace window.
-          2. ``shared.task_claimant.has_live_claimant`` on the store row —
-             status-agnostic, unlike ``is_stranded`` (gated on
-             ``status == 'in-progress'``) and ``is_stranded_blocked`` (on
-             ``status == 'blocked'``), neither of which can answer the single
-             status-agnostic question this fork asks. This is also the half
-             that sees a claimant held by ANOTHER orchestrator, which the
-             process-local ``_escalation_events`` check structurally cannot.
+        The TTL is the dispatch gate's knob, ``config.claimant_liveness_ttl_secs``,
+        whose default is ``CLAIMANT_LIVENESS.dispatch_ttl`` and which
+        ``OrchestratorConfig._claimant_knobs_keep_the_liveness_rule`` validates.
+        ``Scheduler._eligible_for_dispatch`` reads the same knob, so a re-pend
+        never targets a row the dispatcher would refuse.
 
-        TTL choice: ``config.claimant_liveness_ttl_secs`` (300s, operator-
-        tunable and green-tier hot-reloadable), NOT the 600s
-        ``shared.task_claimant.DEFAULT_CLAIMANT_HEARTBEAT_TTL``. The re-pend's immediate downstream
-        consumer is ``Scheduler._eligible_for_dispatch``, which gates on
-        exactly this knob and this same ``has_live_claimant`` call; aligning
-        them guarantees we never write ``pending`` to a row the dispatcher
-        would then refuse to dispatch — which would be a fresh silent hold.
-
-        A ``None``/absent row reads as NOT live (no claimant column at all), so
-        an unreadable row never suppresses a re-pend here. The write-time
-        corroborating read applies the opposite, fail-safe rule for a row it
-        cannot read at all — see :meth:`_cascade_unblock_member`.
+        An absent row reads as NOT live, so an unreadable row never suppresses
+        a re-pend here. The write-time corroborating read applies the
+        opposite, fail-safe rule — see :meth:`_cascade_unblock_member`.
         """
-        if self.scheduler.is_actively_held(task_id):
-            return True
         return has_live_claimant(
             row or {},
             datetime.now(UTC),
@@ -19139,7 +19088,7 @@ class Harness:
         # Claimant-liveness fork (task 3540 / PRD D8, spec E9).  Evaluated
         # against the _infra_task snapshot already fetched for the infra
         # pre-gate above, so the SKIP path costs no extra round-trip.
-        if self._resume_repend_liveness(task_id, _infra_task):
+        if self._resume_repend_liveness(_infra_task):
             logger.debug(
                 'cascade-unblock: task %s is %s with a live claimant — the '
                 'synchronous wake path owns the re-pend; skipping flip via %s',
@@ -19212,7 +19161,7 @@ class Harness:
         _late_status = _late.get('status')
         if (
             _late_status not in _RESUME_REPEND_STATUSES
-            or self._resume_repend_liveness(task_id, _late)
+            or self._resume_repend_liveness(_late)
         ):
             # A benign lost race: some other owner (a completing workflow, a
             # freshly-dispatched one, an operator) wrote this row between the

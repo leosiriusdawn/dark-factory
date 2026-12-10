@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _landed_rows import record_landing
 from _orch_helpers import (
+    mock_lock_table,
     wire_clear_claim_then_set_status,
     wire_live_status_from_get_task,
     wire_scheduler_liveness_mock,
@@ -35,11 +36,14 @@ from _startup_harness import (
 )
 from escalation.queue import EscalationQueue
 
+from orchestrator.claimant_lease import lease_claimant_run_id
 from orchestrator.harness import Harness
+from orchestrator.task_ground_truth import TaskGroundTruth
 
 pytestmark = pytest.mark.medium
 
 _TID = '40'
+_RUN_ID = 'run-test'
 
 
 def _stale_claimed_row() -> dict:
@@ -52,13 +56,25 @@ def _stale_claimed_row() -> dict:
 
 
 @pytest.fixture
-def scheduler_double() -> MagicMock:
+def row() -> dict:
+    return _stale_claimed_row()
+
+
+@pytest.fixture
+def scheduler_double(row: dict) -> MagicMock:
+    """One row behind ``get_task``, ``get_status`` and ``set_task_claimant``, so the lease and the sweep share it."""
+
+    async def write_claim(_tid: str, **columns: str | None) -> bool:
+        row.update(columns)
+        return True
+
     scheduler = MagicMock()
     wire_scheduler_liveness_mock(scheduler)
+    scheduler.set_task_claimant = AsyncMock(side_effect=write_claim)
     wire_clear_claim_then_set_status(scheduler)
+    scheduler.get_task = AsyncMock(side_effect=lambda _tid: dict(row))
     wire_live_status_from_get_task(scheduler)
     scheduler.get_statuses = AsyncMock(return_value=({_TID: 'in-progress'}, None))
-    scheduler.get_task = AsyncMock(return_value=_stale_claimed_row())
     scheduler.set_task_status = AsyncMock()
     scheduler.mark_done = AsyncMock()
     return scheduler
@@ -72,6 +88,7 @@ def harness(tmp_path: Path, mock_orch_config, scheduler_double: MagicMock) -> Ha
         h = Harness(mock_orch_config)
     h.config.convert_to_blocked_enforce = False
     h.scheduler = scheduler_double
+    h._run_id = _RUN_ID
     h.git_ops.worktree_base = (tmp_path / '.worktrees').resolve()
     h.git_ops.cleanup_worktree = AsyncMock()
     h.git_ops.is_ancestor = AsyncMock(return_value=False)
@@ -128,6 +145,84 @@ class TestRecoveredRequestOwnsItsTask:
 
         assert len(_pending_writes(scheduler_double)) == 1
 
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_the_sweep_stamps_an_in_flight_request_onto_the_row(
+        self, harness: Harness, scheduler_double: MagicMock, row: dict, mid_run: bool,
+    ) -> None:
+        _hold_recovery_slot(harness)
+
+        before = datetime.now(UTC)
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+        after = datetime.now(UTC)
+
+        assert row['claimant_run_id'] == lease_claimant_run_id(_RUN_ID)
+        assert before <= datetime.fromisoformat(row['heartbeat_at']) <= after
+        assert _pending_writes(scheduler_double) == []
+
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_the_sweep_clears_a_released_holds_stamp_and_reverts_it_in_the_same_pass(
+        self, harness: Harness, scheduler_double: MagicMock, row: dict, mid_run: bool,
+    ) -> None:
+        future = _hold_recovery_slot(harness)
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+        assert row['claimant_run_id'] == lease_claimant_run_id(_RUN_ID)
+        future.set_result(None)
+        await asyncio.sleep(0)
+
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+
+        assert len(_pending_writes(scheduler_double)) == 1
+
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_sweep_leaves_a_task_whose_request_arrives_while_recovery_is_derived(
+        self, harness: Harness, scheduler_double: MagicMock, mid_run: bool,
+    ) -> None:
+        derive = TaskGroundTruth.recovery_for
+
+        async def derive_then_take_a_request(resolver: TaskGroundTruth, tid: str):
+            derived = await derive(resolver, tid)
+            _hold_recovery_slot(harness)
+            return derived
+
+        with patch.object(TaskGroundTruth, 'recovery_for', derive_then_take_a_request):
+            await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+
+        assert _pending_writes(scheduler_double) == []
+
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_sweep_leaves_a_claim_still_being_confirmed(
+        self, harness: Harness, scheduler_double: MagicMock, row: dict, mid_run: bool,
+    ) -> None:
+        scheduler_double._dispatched.add(_TID)
+        scheduler_double._unconfirmed_claims.add(_TID)
+
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+
+        assert row['claimant_run_id'] == 'run-1/session-1/pid=1'
+        assert _pending_writes(scheduler_double) == []
+
+    @pytest.mark.parametrize('hold', ['registry_only', 'restored_hold'])
+    @pytest.mark.parametrize('mid_run', [False, True], ids=['startup', 'mid_run'])
+    async def test_sweep_leaves_a_held_task_when_the_lease_stamp_fails(
+        self, harness: Harness, scheduler_double: MagicMock, row: dict,
+        mid_run: bool, hold: str,
+    ) -> None:
+        async def refuse_stamps(_tid: str, **columns: str | None) -> bool:
+            if columns.get('claimant_run_id') is not None:
+                raise RuntimeError('fused-memory unavailable')
+            row.update(columns)
+            return True
+
+        scheduler_double.set_task_claimant.side_effect = refuse_stamps
+        _hold_recovery_slot(harness)
+        if hold == 'restored_hold':
+            scheduler_double.lock_table = mock_lock_table({_TID: {'lib.py'}})
+
+        await harness._reconcile_stranded_in_progress(mid_run=mid_run)
+
+        assert row['claimant_run_id'] == 'run-1/session-1/pid=1'
+        assert _pending_writes(scheduler_double) == []
+
     @pytest.mark.parametrize('recovered', [True, False], ids=['recovered', 'not_recovered'])
     async def test_sweep_leaves_a_task_whose_journaled_request_startup_recovered(
         self, tmp_path: Path, scheduler_double: MagicMock, recovered: bool,
@@ -138,6 +233,7 @@ class TestRecoveredRequestOwnsItsTask:
             await h._recover_pending_merges()
         h.config.convert_to_blocked_enforce = False
         h.scheduler = scheduler_double
+        h._run_id = _RUN_ID
 
         await Harness._reconcile_stranded_in_progress(h)
 

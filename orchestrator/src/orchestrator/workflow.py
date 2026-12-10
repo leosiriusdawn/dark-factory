@@ -2048,17 +2048,12 @@ class TaskWorkflow:
         its declaration) composes the PARTIAL identity
         ``'/{session_id}/pid={pid}'``.  That string carries the ``/pid=``
         marker, so it passes ``escalation.pins._norm_id``'s shape guard and is
-        then compared whole as if it were KNOWN.  The ``plan.lock`` writer
-        deliberately does the OPPOSITE — it omits the key entirely when the
-        run id is unknown, so ``TaskGroundTruth`` resolves a fail-safe
-        ``None`` (see the :meth:`Artifacts.lock_plan` call site and the
-        ``Claimant`` docstring), and ``Harness._filing_claimant_run_id``
-        makes that same choice because it has no DB counterpart to match.
-        Task 3563 landed while deliberately leaving THIS side alone, so the
-        asymmetry is ratified and owned elsewhere.  Normalising it is the
-        follow-up's job; do not "fix" it by changing the plan.lock side to
-        match, and do not change it here — this side must keep matching the
-        DB stamp it composes.
+        then compared whole as if it were KNOWN.
+        ``Harness._filing_claimant_run_id`` deliberately does the OPPOSITE,
+        because it has no DB counterpart to match.  Task 3563 landed while
+        deliberately leaving THIS side alone, so the asymmetry is ratified and
+        owned elsewhere.  Normalising it is the follow-up's job; do not change
+        it here — this side must keep matching the DB stamp it composes.
 
         Both components are read via ``getattr`` because this sits on the
         ESCALATION-FILING path, which ``object.__new__(TaskWorkflow)`` test
@@ -3478,16 +3473,7 @@ class TaskWorkflow:
             elif self.initial_plan:
                 self.artifacts.write_plan(self.initial_plan)
                 self.artifacts.stamp_plan_provenance(self.session_id)
-                # run_id lets TaskGroundTruth compose a full
-                # shared.task_claimant.compose_claimant_run_id identity from
-                # this lock (task 3563).  lock_plan records os.getpid() in
-                # THIS process and we pass THIS session_id, so the resulting
-                # identity is byte-identical to the DB claimant stamp built
-                # from the same three components above.  Passed RAW, not
-                # `or ''` as the DB stamp does: a harness-less workflow must
-                # write no run_id key and degrade to a fail-safe unknown
-                # rather than to a well-shaped-but-wrong identity.
-                self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id)
+                self.artifacts.lock_plan(self.session_id)
                 self.plan = self.artifacts.read_plan()
                 logger.info(
                     f'Task {self.task_id}: using provided plan '
@@ -6163,10 +6149,10 @@ class TaskWorkflow:
         ):
             return outcome
 
-        # Stamp provenance and acquire lock (run_id — task 3563; see _drive)
+        # Stamp provenance and acquire lock
         applied = await self._write_back_premise_corrections()
         await self._stamp_architect_plan(finalized_before_invoke, applied=applied)
-        self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id)
+        self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
         if revalidation and self.event_store:
@@ -6889,7 +6875,7 @@ class TaskWorkflow:
         # Acquire plan lock (the architect path also does this; the eval
         # path skips it entirely).  If another session holds the lock,
         # fall through to the architect path which has its own retry logic.
-        if not self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id):
+        if not self.artifacts.lock_plan(self.session_id):
             logger.info(
                 'Task %s: revalidation skip declined — plan.lock contended',
                 self.task_id,
@@ -7061,7 +7047,7 @@ class TaskWorkflow:
                 self.task_id, exc,
             )
             return None
-        self.artifacts.lock_plan(self.session_id, run_id=self._process_run_id)
+        self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
         # A conflict means the scheduler already re-pended the row and
