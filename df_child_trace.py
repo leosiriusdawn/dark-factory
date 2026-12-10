@@ -2,21 +2,50 @@
 under ``strace`` behind a small preloaded shim, A7.2 "Child processes" of
 plans/verify-result-cache-prd-a7-per-test.md (leaf O5).
 
-This module is the one reader of the tracer's output: :func:`parse_trace` turns strace's text into
+One process-wide hook at ``subprocess._fork_exec`` (:func:`install`) rewrites a claimed child's
+argument vector so the child runs under strace; the test's view of its child is unchanged. This
+module is the one reader of the tracer's output: :func:`parse_trace` turns strace's text into
 df_access_classes values, each with the program its process last executed. A line it cannot read
 whole is kept as unparsed, never guessed into an access.
 """
 from __future__ import annotations
 
 import ipaddress
+import itertools
+import os
+import posix
 import posixpath
 import re
-from collections.abc import Iterator, Mapping
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import PurePosixPath
-from types import MappingProxyType
+from pathlib import Path, PurePosixPath
+from types import FrameType, MappingProxyType
+from typing import Any
 
 from df_access_classes import Access, Connection, PathAccess, PathAccessKind, UnixSocket
+
+STRACE = Path('/usr/bin/strace')
+#: What strace is asked for: follow every descendant, with the tracer a detached grandchild (-DD) so
+#: the child keeps its pid, parent, group and session; decorate descriptors with paths (-y); escape
+#: every non-ASCII string (-x); print a whole PATH_MAX path (-s 4096); trace what is an access.
+STRACE_OPTIONS = (
+    '-DD', '-f', '--seccomp-bpf', '-q', '-y', '-x', '-s', '4096',
+    '-e', 'trace=%file,%process,chdir,fchdir,connect,bind,getdents64',
+)
+#: The variable naming the lock the shim holds in the tracer for its whole life; strace's env only.
+LOCK_ENV = 'DF_CHILD_TRACE_LOCK'
+_PRELOAD_ENV = 'LD_PRELOAD'
+#: The subprocess module's spawn below Popen, which the hook replaces, and its posix_spawn switch,
+#: forced off while hooked so every Popen child reaches the hook.
+_FORK_EXEC = '_fork_exec'
+_USE_POSIX_SPAWN = '_USE_POSIX_SPAWN'
+_NO_CANDIDATE = 'no executable candidate resolved for the tracer'
 
 #: Calls that probe a path, by the index of their directory-descriptor argument (None: no such
 #: argument, the path comes first; otherwise the path follows it).
@@ -440,3 +469,216 @@ def _bound_port(address: str) -> frozenset[int]:
         return frozenset()
     port = _inet_port(address)
     return frozenset({port}) if port else frozenset()
+
+
+@dataclass(frozen=True)
+class Tracer:
+    """How a child is traced: the strace program and the built shim preloaded into it."""
+
+    strace: Path
+    shim: Path
+
+
+@dataclass(frozen=True)
+class NotTracing:
+    """No tracer, and why: a claimed child is still handed over, untraced, with this reason."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class TracePaths:
+    """Where one child's trace is written and the lock its tracer holds while it runs."""
+
+    trace: Path
+    lock: Path
+
+
+@dataclass(frozen=True)
+class StartedChild:
+    """A child started under the tracer: its command, its trace, the directory it started in and
+    the OLDPWD its environment carried."""
+
+    command: tuple[str, ...]
+    trace: TracePaths
+    root_cwd: PurePosixPath
+    oldpwd: PurePosixPath | None
+
+
+@dataclass(frozen=True)
+class UntracedChild:
+    """A child started without the tracer, and why."""
+
+    command: tuple[str, ...]
+    reason: str
+
+
+Child = StartedChild | UntracedChild
+Sink = Callable[[Child], None]
+Claim = Callable[[FrameType | None], Sink | None]
+_Arg = str | bytes | os.PathLike[str] | os.PathLike[bytes]
+
+
+def wrapped_spawn(
+    args: Sequence[_Arg], executable_list: Sequence[bytes], cwd: _Arg | None, env_list: Sequence[bytes] | None,
+    tracer: Tracer, trace: TracePaths,
+) -> tuple[list[bytes], tuple[bytes, ...], list[bytes]] | None:
+    """The (args, executable_list, env_list) that run *args* under strace, or None when no
+    candidate in *executable_list* is an executable file, so the spawn fails as it would have.
+    The child's own LD_PRELOAD and environment reach it through strace's -E; the shim and the
+    lock are in strace's environment only."""
+    executable = _resolved(executable_list, cwd)
+    if executable is None:
+        return None
+    env = list(env_list) if env_list is not None else [key + b'=' + value for key, value in os.environb.items()]
+    preload = _env_value(env, _PRELOAD_ENV.encode())
+    restore = _PRELOAD_ENV.encode() if preload is None else _PRELOAD_ENV.encode() + b'=' + preload
+    strace = os.fsencode(tracer.strace)
+    wrapped = [
+        strace, *(os.fsencode(option) for option in STRACE_OPTIONS), b'-o', os.fsencode(trace.trace),
+        b'-E', restore, b'-E', LOCK_ENV.encode(), b'--argv0', os.fsencode(args[0]), b'--', executable,
+        *(os.fsencode(arg) for arg in args[1:]),
+    ]
+    added = {_PRELOAD_ENV.encode(): os.fsencode(tracer.shim), LOCK_ENV.encode(): os.fsencode(trace.lock)}
+    kept = [entry for entry in env if entry.partition(b'=')[0] not in added]
+    return wrapped, (strace,), kept + [key + b'=' + value for key, value in added.items()]
+
+
+def _resolved(executable_list: Sequence[bytes], cwd: _Arg | None) -> bytes | None:
+    """The first candidate the child's exec would run, as subprocess's own search finds it:
+    relative to the child's directory, written with ./ when bare so strace does no PATH search.
+    Probed through the posix module's own functions, which no interception wraps."""
+    for candidate in executable_list:
+        path = os.fsencode(candidate)
+        probe = path if path.startswith(b'/') or cwd is None else os.path.join(os.fsencode(cwd), path)
+        if _is_executable_file(probe):
+            return path if b'/' in path else b'./' + path
+    return None
+
+
+def _is_executable_file(path: bytes) -> bool:
+    try:
+        return posix.access(path, os.X_OK) and not stat.S_ISDIR(posix.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _env_value(env: Sequence[bytes], name: bytes) -> bytes | None:
+    for entry in env:
+        key, _, value = entry.partition(b'=')
+        if key == name:
+            return value
+    return None
+
+
+@dataclass(frozen=True, eq=False)
+class _Install:
+    """One install: its tracer, its claim, and the directory its traces are written into."""
+
+    tracer: Tracer | NotTracing
+    claim: Claim
+    directory: Path | None
+
+
+class _Hook:
+    """The one replacement of subprocess._fork_exec, shared by every install and in place while
+    any install exists; the installs are republished whole, so a spawn reads them without a lock."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.installs: tuple[_Install, ...] = ()
+        self.original: Callable[..., int] | None = None
+        self.use_posix_spawn: bool = False
+        self.sequence = itertools.count()
+
+    def add(self, install: _Install) -> None:
+        with self.lock:
+            if not self.installs:
+                self.original = vars(subprocess)[_FORK_EXEC]
+                self.use_posix_spawn = vars(subprocess)[_USE_POSIX_SPAWN]
+                setattr(subprocess, _FORK_EXEC, _hooked_fork_exec)
+                setattr(subprocess, _USE_POSIX_SPAWN, False)
+            self.installs = (*self.installs, install)
+
+    def remove(self, install: _Install) -> None:
+        with self.lock:
+            if install not in self.installs:
+                return
+            self.installs = tuple(other for other in self.installs if other is not install)
+            if not self.installs:
+                setattr(subprocess, _FORK_EXEC, self.original)
+                setattr(subprocess, _USE_POSIX_SPAWN, self.use_posix_spawn)
+                self.original = None
+
+
+_HOOK = _Hook()
+
+
+def install(tracer: Tracer | NotTracing, claim: Claim) -> Callable[[], None]:
+    """Hand each child that *claim* takes, given the spawning frame, to the sink it returns: as a
+    StartedChild under *tracer*, or an UntracedChild. The newest install whose claim returns a sink
+    takes a child, so no child is traced twice. Returns the uninstall, which removes this install's
+    trace directory; the hook leaves when the last install does."""
+    if _FORK_EXEC not in vars(subprocess):
+        return lambda: None
+    directory = Path(tempfile.mkdtemp(prefix='df-child-trace-')) if isinstance(tracer, Tracer) else None
+    registered = _Install(tracer, claim, directory)
+    _HOOK.add(registered)
+
+    def uninstall() -> None:
+        _HOOK.remove(registered)
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
+    return uninstall
+
+
+def _hooked_fork_exec(
+    args: Sequence[_Arg], executable_list: Sequence[bytes], close_fds: bool, fds_to_keep: tuple[int, ...],
+    cwd: _Arg | None, env_list: Sequence[bytes] | None, *rest: Any,
+) -> int:
+    original = _HOOK.original
+    if original is None:
+        raise RuntimeError('df_child_trace: the _fork_exec hook ran after its last uninstall')
+    frame = sys._getframe(1)
+    for registered in reversed(_HOOK.installs):
+        sink = registered.claim(frame)
+        if sink is not None:
+            return _spawn(registered, sink, original, (args, executable_list, close_fds, fds_to_keep, cwd, env_list),
+                          rest)
+    return original(args, executable_list, close_fds, fds_to_keep, cwd, env_list, *rest)
+
+
+def _spawn(
+    registered: _Install, sink: Sink, original: Callable[..., int], first: tuple[Any, ...], rest: tuple[Any, ...],
+) -> int:
+    args, executable_list, close_fds, fds_to_keep, cwd, env_list = first
+    command = tuple(os.fsdecode(arg) for arg in args)
+    tracer, directory = registered.tracer, registered.directory
+    if isinstance(tracer, NotTracing) or directory is None:
+        pid = original(*first, *rest)
+        sink(UntracedChild(command, tracer.reason if isinstance(tracer, NotTracing) else _NO_CANDIDATE))
+        return pid
+    stem = directory / f"{os.environ.get('PYTEST_XDIST_WORKER', 'master')}-{os.getpid()}-{next(_HOOK.sequence)}.st"
+    trace = TracePaths(stem, stem.with_name(stem.name + '.lock'))
+    wrapped = wrapped_spawn(args, executable_list, cwd, env_list, tracer, trace)
+    if wrapped is None:
+        pid = original(*first, *rest)
+        sink(UntracedChild(command, _NO_CANDIDATE))
+        return pid
+    new_args, new_executables, new_env = wrapped
+    pid = original(new_args, new_executables, close_fds, fds_to_keep, cwd, new_env, *rest)
+    sink(StartedChild(command, trace, _started_in(cwd), _oldpwd(env_list)))
+    return pid
+
+
+def _started_in(cwd: _Arg | None) -> PurePosixPath:
+    here = os.getcwd()
+    return PurePosixPath(os.path.normpath(here if cwd is None else os.path.join(here, os.fsdecode(cwd))))
+
+
+def _oldpwd(env_list: Sequence[bytes] | None) -> PurePosixPath | None:
+    env = list(env_list) if env_list is not None else [key + b'=' + value for key, value in os.environb.items()]
+    value = _env_value(env, b'OLDPWD')
+    if value is None or not value.startswith(b'/'):
+        return None
+    return PurePosixPath(os.path.normpath(os.fsdecode(value)))

@@ -594,6 +594,18 @@ class TestHook:
         assert not child.trace.trace.parent.exists()
 
     def test_a_spawn_that_raises_hands_nothing(self, tmp_path: Path) -> None:
+        script = _file(tmp_path / 'run.sh')
+        claimed: Claimed = []
+        uninstall = install(NotTracing('why'), _claiming(claimed))
+        try:
+            with pytest.raises(ValueError, match='null byte'):
+                subprocess.run([str(script)], env={'BROKEN': 'a\x00b'}, check=False)
+        finally:
+            uninstall()
+
+        assert claimed == []
+
+    def test_a_child_whose_exec_fails_was_still_started(self, tmp_path: Path) -> None:
         claimed: Claimed = []
         uninstall = install(NotTracing('why'), _claiming(claimed))
         try:
@@ -602,4 +614,4 @@ class TestHook:
         finally:
             uninstall()
 
-        assert claimed == []
+        assert [child for _, child in claimed] == [UntracedChild((str(tmp_path / 'missing'),), 'why')]
