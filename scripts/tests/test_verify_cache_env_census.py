@@ -836,23 +836,40 @@ SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_is_temp.py'
 ENTRY_CWD = 'shared'
 
 
+class _FakeClock:
+    """A monotonic clock that moves only when a fake moves it."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 class _FakeHosts:
     """The census's remote host seam: records each verify and how many run at once, and answers from
-    *verdicts* by host name (default: nothing failing), or raises *raises* by host name."""
+    *verdicts* by host name (default: nothing failing), or raises *raises* by host name. Each verify moves
+    *clock* on by *takes* seconds."""
 
     def __init__(
         self,
         verdicts: Mapping[str, remote.HostVerdict] | None = None,
         raises: Mapping[str, Exception] | None = None,
+        *,
+        clock: _FakeClock | None = None,
+        takes: float = 0.0,
     ) -> None:
         self.verdicts = dict(verdicts or {})
         self.raises = dict(raises or {})
+        self.clock = clock or _FakeClock()
+        self.takes = takes
         self.calls: list[tuple[str, str, dict[str, str]]] = []
         self.in_flight = 0
         self.max_in_flight = 0
 
     async def __call__(self, host: VerifyRunnerConfig, sha: str, env: Mapping[str, str]) -> remote.HostVerdict:
         self.calls.append((host.name, sha, dict(env)))
+        self.clock.now += self.takes
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
         try:
@@ -907,6 +924,7 @@ class _Census:
     def seams(self) -> census.CensusSeams:
         return census.CensusSeams(
             runner=self.runner, provision=self.provision, filer=self.filer, head=lambda: HEAD, hosts=self.hosts,
+            clock=self.hosts.clock,
         )
 
     def run(self, now: datetime = LATER, every_hours: float = 24.0) -> int:
@@ -1225,9 +1243,55 @@ class TestRunCensusHosts:
         [spare] = _host_lines(out, 'spare')
         [rack] = _host_lines(out, 'rack')
         assert 'verified' in box and HEAD in box and '1 test' in box
+        assert str(census.HostDue.MISSING) in box
         assert 'carried' in spare and FRESH.isoformat() in spare
         assert 'could not reach' in rack and str(remote.UnreachedCause.NOT_IN_POOL) in rack
+        assert str(census.HostDue.MISSING) in rack
         assert _host_lines(out, 'off') == []
+
+    @pytest.mark.parametrize(
+        ('previous', 'due'),
+        [
+            (_result(taken_at=STALE), census.HostDue.STALE),
+            (_result(taken_at=FRESH, not_yet=((remote.GATE_SITE, UNSETTLED),)), census.HostDue.FAILING),
+            (census.HostUnreached(head=HEAD, taken_at=FRESH, cause=remote.UnreachedCause.PARKED, reason='parked'), census.HostDue.UNREACHED),
+        ],
+    )
+    def test_a_verified_hosts_line_says_why_it_was_due(
+        self, tmp_path: Path, capsys, previous: census.HostResult, due: census.HostDue,
+    ) -> None:
+        setting = _hosts_census(tmp_path, previous_hosts={'box': previous, 'spare': _result(taken_at=FRESH)})
+        assert setting.run() == 0
+        [box] = _host_lines(capsys.readouterr().out, 'box')
+        assert 'verified' in box
+        assert str(due) in box
+
+    @pytest.mark.parametrize(('box_takes_less_than_the_budget_by', 'spare_starts'), [(0.0, False), (1.0, True)])
+    def test_a_due_host_not_started_within_the_budget_is_out_of_time_and_the_record_is_written(
+        self, tmp_path: Path, capsys, box_takes_less_than_the_budget_by: float, spare_starts: bool,
+    ) -> None:
+        setting = _hosts_census(tmp_path)
+        budget = census.host_start_budget(setting.project.config())
+        setting.hosts.takes = budget - box_takes_less_than_the_budget_by
+        assert setting.run() == 0
+        record = _newest(setting)
+        assert record.dispatcher.head == HEAD
+        spare = record.hosts['spare']
+        if spare_starts:
+            assert setting.hosts.verified == ['box', 'spare']
+            assert isinstance(spare, census.CensusResult)
+        else:
+            assert setting.hosts.verified == ['box']
+            assert isinstance(record.hosts['box'], census.CensusResult)
+            assert isinstance(spare, census.HostUnreached)
+            assert spare.cause is remote.UnreachedCause.OUT_OF_TIME
+            assert f'{budget:.0f}s' in spare.reason
+            [line] = _host_lines(capsys.readouterr().out, 'spare')
+            assert str(remote.UnreachedCause.OUT_OF_TIME) in line
+
+    def test_the_host_start_budget_is_a_share_of_the_lane_run_timeout(self, tmp_path: Path) -> None:
+        config = Project(tmp_path, {'alpha': 'pytest a'}, [], git={'offline_lane_commands': [], 'offline_lane_run_timeout_secs': 3600}).config()
+        assert census.host_start_budget(config) == 3600 * census.HOST_START_SHARE
 
     def test_host_failures_are_not_filed(self, tmp_path: Path) -> None:
         failing = {WD: {'alpha': (HOST_TEST,)}, HG: {'alpha': (HOST_TEST,)}}

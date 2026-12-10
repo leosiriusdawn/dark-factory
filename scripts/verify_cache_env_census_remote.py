@@ -63,6 +63,7 @@ class UnreachedCause(StrEnum):
     NO_GATE = 'no-gate'
     NO_VERDICT = 'no-verdict'
     CRASHED = 'crashed'
+    OUT_OF_TIME = 'out-of-time'
 
 
 @dataclass(frozen=True)

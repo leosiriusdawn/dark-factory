@@ -29,7 +29,11 @@ both switches on, one host at a time, while the dispatcher measures its own site
 the two switches apart, so each failure there counts against both. A host is verified again when it
 has no result, could not be reached, lists a failing test or an unsettled site, is older than
 HOST_RESULT_MAX_AGE, or was taken before main held the working-directory switch; otherwise its newest
-result is carried forward. The dispatch, and how it runs beside the merge lane without queueing, is
+result is carried forward. A host's verify starts only within HOST_START_SHARE of
+git.offline_lane_run_timeout_secs, counted from the end of the provision; a due host not started by then
+could not be reached (out of time). That keeps the lane from killing the census before it writes its
+record, on the assumption that the last host started finishes its one verify in the rest of the lane's
+timeout. The dispatch, and how it runs beside the merge lane without queueing, is
 scripts/verify_cache_env_census_remote.py's.
 
 The lane runs it once a day; every line it prints is a comment, and it exits non-zero only
@@ -52,6 +56,7 @@ import posixpath
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -138,6 +143,8 @@ WORKING_DIRECTORY_SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_i
 CENSUS_MAX_AGE = timedelta(days=2)
 #: How old a remote verify host's result may be for a check to pass.
 HOST_RESULT_MAX_AGE = timedelta(days=7)
+#: The share of git.offline_lane_run_timeout_secs within which the census starts a remote host's verify.
+HOST_START_SHARE = 0.5
 #: How much of one remaining item the checks' JSON verdict quotes.
 _SHOWN_ITEM_MAX_CHARS = 120
 _RECORD_PREFIX = 'census-'
@@ -832,14 +839,15 @@ class HostVerify(Protocol):
 
 @dataclass(frozen=True)
 class CensusSeams:
-    """Where a census reaches a process or a server: the suite runner, the provision, the filer, the head
-    and the remote host verify."""
+    """Where a census reaches a process, a server or the time: the suite runner, the provision, the filer, the
+    head, the remote host verify, and the clock its host phase is budgeted on."""
 
     runner: SuiteRunner
     provision: Callable[[], Awaitable[bool]]
     filer: Filer
     head: Callable[[], str]
     hosts: HostVerify
+    clock: Callable[[], float] = time.monotonic
 
 
 async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: float, now: datetime) -> int:
@@ -868,19 +876,23 @@ async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: floa
     if not await seams.provision():
         return EXIT_ERROR
     holds_switch = (inputs.tree / WORKING_DIRECTORY_SWITCH_TEST).is_file()
+    host_phase = _HostPhase(
+        head=head, taken_at=now, holds_switch=holds_switch, verify=seams.hosts,
+        clock=seams.clock, started=seams.clock(), budget_secs=host_start_budget(inputs.config),
+    )
     outcomes, hosts = await asyncio.gather(
         _measured_sites(sites, head, inputs.stores.lane, seams.runner, now),
-        _host_results(newest, remote_hosts(inputs.config), head, holds_switch, now, seams.hosts),
+        host_phase.dispositions(newest, remote_hosts(inputs.config)),
     )
     result = _census_result(head, now, holds_switch, outcomes)
-    record = CensusRecord(census_id_of(result), result, hosts)
+    record = CensusRecord(census_id_of(result), result, {name: host.result for name, host in hosts.items()})
     try:
         path = inputs.stores.census.write(record)
     except OSError as exc:
         say(f'the census could not write its record: {exc}')
         return EXIT_ERROR
     _report(result, path)
-    _report_hosts(record.hosts, now)
+    _report_hosts(hosts)
     compared_with = {name: outcome.compared_with for name, outcome in outcomes.items() if outcome.compared_with}
     await _file(inputs, seams.filer, newest, record, sites, compared_with, now)
     return 0
@@ -922,28 +934,62 @@ def host_result(verdict: HostVerdict, head: str, taken_at: datetime, holds_switc
     )
 
 
-async def _host_results(
-    previous: CensusRecord | None, roster: Sequence[VerifyRunnerConfig], head: str, holds_switch: bool, now: datetime,
-    verify: HostVerify,
-) -> dict[str, HostResult]:
-    """Each roster host's result: its newest carried when not due, else verified again, one host at a time."""
-    results: dict[str, HostResult] = {}
-    for host in roster:
-        before = None if previous is None else previous.hosts.get(host.name)
-        if before is not None and host_due(before, now, holds_switch) is None:
-            results[host.name] = before
-        else:
-            results[host.name] = host_result(await _verified(host, head, verify), head, now, holds_switch)
-    return results
+def host_start_budget(config: OrchestratorConfig) -> float:
+    """How many seconds after its start the census's host phase may still start a host's verify."""
+    return config.git.offline_lane_run_timeout_secs * HOST_START_SHARE
 
 
-async def _verified(host: VerifyRunnerConfig, head: str, verify: HostVerify) -> HostVerdict:
-    """*host*'s verdict; an exception from its verify makes it unreached, naming the exception, so one host's
-    crash does not discard the dispatcher's measurement."""
-    try:
-        return await verify(host, head, Switches.BOTH.env)
-    except Exception as exc:
-        return Unreached(UnreachedCause.CRASHED, f'{type(exc).__name__}: {exc}')
+@dataclass(frozen=True)
+class HostDisposition:
+    """A roster host's result in this census and why it has it: *due* sent it to be verified, and is None when
+    its newest result was carried forward."""
+
+    result: HostResult
+    due: HostDue | None
+
+
+@dataclass(frozen=True)
+class _HostPhase:
+    """The census's remote hosts at one head: each due host verified, one at a time, while *budget_secs* on
+    *clock* since *started* has not run out."""
+
+    head: str
+    taken_at: datetime
+    holds_switch: bool
+    verify: HostVerify
+    clock: Callable[[], float]
+    started: float
+    budget_secs: float
+
+    async def dispositions(
+        self, previous: CensusRecord | None, roster: Sequence[VerifyRunnerConfig],
+    ) -> dict[str, HostDisposition]:
+        """Each roster host's disposition: its newest result carried when not due, else verified again."""
+        dispositions: dict[str, HostDisposition] = {}
+        for host in roster:
+            before = None if previous is None else previous.hosts.get(host.name)
+            due = host_due(before, self.taken_at, self.holds_switch)
+            if before is not None and due is None:
+                dispositions[host.name] = HostDisposition(before, None)
+            else:
+                verdict = await self._verdict(host)
+                dispositions[host.name] = HostDisposition(
+                    host_result(verdict, self.head, self.taken_at, self.holds_switch), due,
+                )
+        return dispositions
+
+    async def _verdict(self, host: VerifyRunnerConfig) -> HostVerdict:
+        """*host*'s verdict: out of time once the budget has run out, and unreached naming the exception when its
+        verify raises, so one host's crash does not discard the dispatcher's measurement."""
+        if self.clock() - self.started >= self.budget_secs:
+            return Unreached(
+                UnreachedCause.OUT_OF_TIME,
+                f'the census starts no host verify more than {self.budget_secs:.0f}s after its host phase began',
+            )
+        try:
+            return await self.verify(host, self.head, Switches.BOTH.env)
+        except Exception as exc:
+            return Unreached(UnreachedCause.CRASHED, f'{type(exc).__name__}: {exc}')
 
 
 def _census_result(head: str, taken_at: datetime, holds_switch: bool, outcomes: Mapping[str, SiteOutcome]) -> CensusResult:
@@ -979,16 +1025,17 @@ def _report(result: CensusResult, path: Path) -> None:
         say(f'{site}: failed with both switches on and a re-run could not run it; both checks wait on it: {test}')
 
 
-def _report_hosts(hosts: Mapping[str, HostResult], taken_at: datetime) -> None:
-    """One line per host: verified by this census (taken at *taken_at*), carried from an earlier one, or not reached."""
-    for name, result in hosts.items():
-        if isinstance(result, HostUnreached):
-            say(f'host {name}: could not reach ({result.cause}): {result.reason}')
-        elif result.taken_at != taken_at:
+def _report_hosts(hosts: Mapping[str, HostDisposition]) -> None:
+    """One line per host: carried from an earlier census, or why it was due and what its verify found."""
+    for name, host in hosts.items():
+        result = host.result
+        if host.due is None:
             say(f'host {name}: carried from {_iso(result.taken_at)}: it is settled and not yet due again')
+        elif isinstance(result, HostUnreached):
+            say(f'host {name}: due because {host.due}; could not reach ({result.cause}): {result.reason}')
         else:
             failing = sorted({test for sites in result.failing.values() for tests in sites.values() for test in tests})
-            say(f'host {name}: verified at head {result.head}: {_host_finding(result, failing)}')
+            say(f'host {name}: due because {host.due}; verified at head {result.head}: {_host_finding(result, failing)}')
             for test in failing:
                 say(f'  {test}')
 
