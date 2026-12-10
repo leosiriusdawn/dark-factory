@@ -3,7 +3,8 @@ remote path (plans/verify-result-cache-prd-a7-per-test.md A7.7, A7.20, leaf C2).
 
 The host pool (the allocator and its quarantine set) lives inside the running orchestrator, so a
 host is admitted by reading that orchestrator's escalation MCP get_merge_queue snapshot just before
-its dispatch: it must be listed, not quarantined, and its slot not parked. A busy slot is admitted.
+its dispatch: it must be listed and managed by the allocator, not quarantined, with its slot free or
+busy. A busy slot is admitted.
 
 The verify holds no allocator slot and does not queue. Like verify-host-preflight
 (docs/verify-host-preflight.md) it runs on the host beside the merge lane, in its own ephemeral merge
@@ -18,9 +19,9 @@ import importlib
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, assert_never
 
 from orchestrator.deployed_sha import DeployedSha, capture_deployed_sha, resolve_code_checkout
 from orchestrator.flake_ledger import FlakeVerdict
@@ -44,8 +45,6 @@ if TYPE_CHECKING:
 
 #: The escalation MCP tool whose snapshot lists the orchestrator's verify hosts.
 POOL_TOOL = 'get_merge_queue'
-#: The slot state that snapshot reports for a parked slot (verify_runner.py::_SLOT_WIRE).
-PARKED_SLOT = 'parked'
 #: The archive key a census verify runs under, so its archives land apart from the preflight's.
 CENSUS_ARCHIVE_KEY = 'env-census'
 #: The site a host's failure is named under when no module claims it: the whole verify.
@@ -72,13 +71,23 @@ class Unreached:
     reason: str
 
 
+class SlotState(Enum):
+    """A host's slot as orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine.host_states
+    reports it; UNMANAGED is an orphan the pool tracks but its allocator does not manage."""
+
+    FREE = 'free'
+    BUSY = 'busy'
+    PARKED = 'parked'
+    UNMANAGED = None
+
+
 @dataclass(frozen=True)
 class HostState:
     """One verify host as the orchestrator's pool reports it."""
 
     quarantined: bool
     quarantine_class: str | None
-    slot_state: str | None
+    slot_state: SlotState
 
 
 @dataclass(frozen=True)
@@ -99,9 +108,15 @@ def admission(reading: PoolReading, host: str) -> Unreached | None:
         return Unreached(UnreachedCause.NOT_IN_POOL, f'the orchestrator pool does not list {host}; it lists {listed}')
     if state.quarantined:
         return Unreached(UnreachedCause.QUARANTINED, f'the orchestrator holds {host} in quarantine ({state.quarantine_class})')
-    if state.slot_state == PARKED_SLOT:
-        return Unreached(UnreachedCause.PARKED, f"{host}'s merge slot is parked")
-    return None
+    match state.slot_state:
+        case SlotState.FREE | SlotState.BUSY:
+            return None
+        case SlotState.PARKED:
+            return Unreached(UnreachedCause.PARKED, f"{host}'s merge slot is parked")
+        case SlotState.UNMANAGED:
+            return Unreached(UnreachedCause.NOT_IN_POOL, f'the orchestrator tracks {host} but its allocator does not manage it')
+        case _:
+            assert_never(state.slot_state)
 
 
 class PoolReader(Protocol):
@@ -162,9 +177,17 @@ def _host_entry(entry: object, where: str) -> tuple[str, HostState]:
     state = HostState(
         quarantined=typed_field(entry, 'quarantined', bool, where),
         quarantine_class=optional_field(entry, 'quarantine_class', str, where),
-        slot_state=optional_field(entry, 'slot_state', str, where),
+        slot_state=_slot_state(entry, where),
     )
     return typed_field(entry, 'name', str, where), state
+
+
+def _slot_state(entry: Mapping[str, object], where: str) -> SlotState:
+    value = entry['slot_state']
+    try:
+        return SlotState(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{where}.slot_state must be one of 'free', 'busy', 'parked' or null, got {value!r}") from None
 
 
 @dataclass(frozen=True)
