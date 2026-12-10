@@ -1,0 +1,97 @@
+{
+ "_rule": "Two side measurements. Writes extras.json beside this script.\n\n1. BASE_P3: the base (F2c, functions run at import keyed by source) with the process-wide fall-back also raised\n   by a site in a function that ran at import in a file the test covers (the base keys those bodies too, and\n   fallback/fb.py did not count their sites). Same seam-file-out rule and stand-ins as price.py's planning.\n2. STATIC: over every first-party .py file of fn/py_sources.json, what the closure cannot follow or must widen\n   for: first-party star imports; files defining a module __getattr__; imports under `if TYPE_CHECKING:`;\n   first-party module objects used bare (not through an attribute) in a top-level statement; first-party\n   imported names the target file does not bind (after following re-exports); defining statements that call\n   something while the module loads (a call in an assignment's value, a decorator, a class's bases or\n   keywords, a default value); and the import-time functions of the sample's recording ('' coverage context).\n\nRun as price.py is run:  python -B extras.py",
+ "base_p3": {
+  "orchestrator": {
+   "fallback_share_P1": 0.3782894736842105,
+   "fallback_share_P3": 0.45394736842105265,
+   "itf_functions": 1164,
+   "itf_files": 2485,
+   "P3|worker": 0.5537511057054401,
+   "P3|closure": 0.6769405130473242
+  },
+  "fused-memory": {
+   "fallback_share_P1": 0.15676959619952494,
+   "fallback_share_P3": 1.0,
+   "itf_functions": 1152,
+   "itf_files": 2142,
+   "P3|worker": 0.30479650292421007,
+   "P3|closure": 0.6428072416615103
+  },
+  "tests--scripts": {
+   "fallback_share_P1": 0.12295081967213115,
+   "fallback_share_P3": 0.1680327868852459,
+   "itf_functions": 494,
+   "itf_files": 816,
+   "P3|worker": 0.8747072599531616,
+   "P3|closure": 0.8832139413142306
+  },
+  "shared": {
+   "fallback_share_P1": 0.03461538461538462,
+   "fallback_share_P3": 0.03461538461538462,
+   "itf_functions": 274,
+   "itf_files": 438,
+   "P3|worker": 0.967049127343245,
+   "P3|closure": 0.9703135100193924
+  },
+  "escalation": {
+   "fallback_share_P1": 0.19617224880382775,
+   "fallback_share_P3": 0.19617224880382775,
+   "itf_functions": 353,
+   "itf_files": 717,
+   "P3|worker": 0.8631136665192393,
+   "P3|closure": 0.8662900566925335
+  },
+  "dashboard": {
+   "fallback_share_P1": 0.07647058823529412,
+   "fallback_share_P3": 0.08823529411764706,
+   "itf_functions": 204,
+   "itf_files": 391,
+   "P3|worker": 0.9519772614928325,
+   "P3|closure": 0.950494315373208
+  },
+  "client-feed": {
+   "fallback_share_P1": 0.11239193083573487,
+   "fallback_share_P3": 0.11239193083573487,
+   "itf_functions": 126,
+   "itf_files": 129,
+   "P3|worker": 0.9734216453151866,
+   "P3|closure": 0.9720049403046521
+  },
+  "cockpit": {
+   "fallback_share_P1": 0.13636363636363635,
+   "fallback_share_P3": 0.13636363636363635,
+   "itf_functions": 37,
+   "itf_files": 75,
+   "P3|worker": 0.9789915966386554,
+   "P3|closure": 0.9732620320855615
+  },
+  "sampler": {
+   "fallback_share_P1": 0.061855670103092786,
+   "fallback_share_P3": 0.061855670103092786,
+   "itf_functions": 45,
+   "itf_files": 38,
+   "P3|worker": 0.9773455774062202,
+   "P3|closure": 0.9750064974443385
+  }
+ },
+ "base_p3_pooled": {
+  "fallback_share_P1": 0.21693624623173502,
+  "fallback_share_P3": 0.520144378090526,
+  "P3|worker": 0.5908080099019465,
+  "P3|closure": 0.7446985982246392
+ },
+ "static": {
+  "files": 5560,
+  "star_import_statements": 0,
+  "star_import_first_party": 0,
+  "module_getattr_files": 3,
+  "defining_statements": 119347,
+  "defining_statements_calling_at_load": 31207,
+  "  of_which_decorated_def_or_class": 18234,
+  "import_bindings": 91480,
+  "import_bindings_under_TYPE_CHECKING": 746,
+  "first_party_import_bindings": 49620,
+  "re_export_steps": 924,
+  "bare_first_party_module_use_in_top_level_statement": 8
+ }
+}

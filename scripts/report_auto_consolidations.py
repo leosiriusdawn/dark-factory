@@ -66,6 +66,11 @@ from pathlib import Path
 from typing import Any
 
 import _checkout as _checkout
+from fused_memory.recon_state.recon_ledger import (
+    SERVICE_SCOPE_PROJECT_ID,
+    ReconLedgerRecord,
+    ReconLedgerStore,
+)
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import CalibrationRecord
 from fused_memory.reconciliation.consolidation_auto_executor import (
     RevertNotAuthorized,
@@ -82,11 +87,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     ProposalState,
     from_ledger_record,
     outcome_from_record,
-)
-from fused_memory.reconciliation.recon_ledger import (
-    SERVICE_SCOPE_PROJECT_ID,
-    ReconLedgerRecord,
-    ReconLedgerStore,
 )
 from fused_memory.utils.store_mutation_preflight import (
     StoreMutationUnavailable,

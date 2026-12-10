@@ -38,6 +38,7 @@ from escalation.models import (
     ReviewDueState,
     TaskMetaGcFailureFacts,
     TrainState,
+    VerifyFailure,
     max_severity,
     normalised_severity,
 )
@@ -561,6 +562,46 @@ class TestEscalationDeliveredCheckOwnerField:
         del payload['delivered_check_owner']
         restored = Escalation.from_json(json.dumps(payload))
         assert restored.delivered_check_owner is None
+
+
+class TestEscalationVerifyFailureField:
+    """Escalation carries the red verify's structured identity (task 8795).
+
+    Same additive zero-migration contract as `delivered_check_owner`.
+    """
+
+    _FAILURE: VerifyFailure = {
+        'category': 'test_failure',
+        'cause_hint': 'tests/x.py::test_y',
+    }
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-42-1',
+            'task_id': '42',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'post_merge_verify',
+            'summary': 'post-merge verify failed',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_default_is_none_and_surfaces_in_to_dict(self):
+        esc = self._make_base_esc()
+        assert esc.verify_failure is None
+        assert esc.to_dict()['verify_failure'] is None
+
+    def test_round_trip_via_to_dict_from_dict(self):
+        esc = self._make_base_esc(verify_failure=self._FAILURE)
+        restored = Escalation.from_dict(esc.to_dict())
+        assert restored.verify_failure == self._FAILURE
+
+    def test_legacy_json_without_the_key_deserialises_to_none(self):
+        payload = self._make_base_esc().to_dict()
+        del payload['verify_failure']
+        restored = Escalation.from_json(json.dumps(payload))
+        assert restored.verify_failure is None
 
 
 class TestEscalationRuledByHumanField:
@@ -1120,7 +1161,7 @@ class TestEscalationResolutionClass:
     def test_resolution_classes_contains_exactly_the_legal_values(self):
         """RESOLUTION_CLASSES contains exactly {'benign', 'actionable',
         'moot-terminal-subject', 'stale-strand', 'addressed', 'observation-consumed',
-        'converted', 'status-info', 'note-to-file'} — no extras.
+        'converted', 'status-info', 'note-to-file', 'stale-premise'} — no extras.
 
         'moot-terminal-subject' is the distinct, non-benign stamp the task-2724
         revalidation sweep writes.
@@ -1137,17 +1178,21 @@ class TestEscalationResolutionClass:
 
         'note-to-file' is the filer-declared note-to-file class of
         plans/plan-deviation-recording-prd.md D2.
+
+        'stale-premise' is the class the task-3048 sweep stamps when it dismisses a
+        dependency_capability record whose cited-dependency premise was withdrawn.
         """
         assert (
             frozenset({
                 'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
                 'addressed', 'observation-consumed', 'converted', 'status-info',
-                'note-to-file',
+                'note-to-file', 'stale-premise',
             })
             == RESOLUTION_CLASSES
         )
         assert 'moot-terminal-subject' in RESOLUTION_CLASSES
         assert 'stale-strand' in RESOLUTION_CLASSES
+        assert 'stale-premise' in RESOLUTION_CLASSES
 
     # --- (c) round-trip to_dict/from_dict and to_json/from_json ---
 

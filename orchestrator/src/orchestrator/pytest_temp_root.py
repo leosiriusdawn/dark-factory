@@ -3,12 +3,16 @@
 Without one, every pytest session a leg spawns shares the host's default temp
 root and its exit hook deletes other sessions' leftovers outside any test
 timeout. Why: task 10939 (esc-6986-4,
-plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B). A leg also removes
-the roots that legs killed without unwinding left behind, once they are older
-than STALE_ROOT_AGE_SECS (task 12088). Roots sit at <tmp>/dfpt-<uid>/<4 hex>,
-short enough for a socket in a test's tmp_path to fit the AF_UNIX path limit
-(task 12494); the pre-12494 <tmp>/df-pytest-temproots-<uid> dir is reaped the
-same way and removed once empty.
+plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B). A leg that ends
+normally also starts removing the roots that legs killed without unwinding
+left behind, once they are older than STALE_ROOT_AGE_SECS (task 12088), on a
+daemon thread it does not wait for (task 13270); a process that exits
+mid-reap leaves a .reaping-* entry for a later reap. Roots sit at
+<tmp>/dfpt-<uid>/<4 hex>, short enough for a socket in a test's tmp_path to
+fit the AF_UNIX path limit (task 12494); the pre-12494 <tmp>/df-pytest-temproots-<uid> dir is reaped the
+same way and removed once empty. Every pytest session under a root keeps its
+numbered dir until the leg removes the root, so a later session in the leg
+never deletes an earlier one's tree (task 11079).
 """
 
 from __future__ import annotations
@@ -18,22 +22,32 @@ import contextlib
 import logging
 import os
 import secrets
+import shlex
 import shutil
 import stat
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from shared.asyncio_tasks import await_all_through_cancels
 
 logger = logging.getLogger(__name__)
 
 PYTEST_TEMP_ROOT_ENV = 'PYTEST_DEBUG_TEMPROOT'
+PYTEST_ADDOPTS_ENV = 'PYTEST_ADDOPTS'
+
+#: Far more sessions than any leg runs, so no session's exit deletes another's numbered dir.
+KEEP_EVERY_SESSION_ADDOPTS = ('-o', 'tmp_path_retention_count=1000000')
+
+_NO_ENV: Mapping[str, str] = MappingProxyType({})
 
 STALE_ROOT_AGE_SECS = 24 * 3600.0
+STALE_ROOT_REAP_THREAD_NAME = 'pytest-temp-root-reap'
 
 _LEG_DIR_NAME_BYTES = 2
 _LEG_DIR_NAME_ATTEMPTS = 100
@@ -58,10 +72,34 @@ class PytestTempRoot:
 
     path: Path | None
 
-    def export_into(self, env: Mapping[str, str]) -> dict[str, str]:
+    def export_into(
+        self, env: Mapping[str, str], *, overlaid_on: Mapping[str, str] = _NO_ENV,
+    ) -> dict[str, str]:
+        """*env* plus the root and the retention option; *overlaid_on* is what the child lays *env* over."""
         if self.path is None:
             return dict(env)
-        return {**env, PYTEST_TEMP_ROOT_ENV: str(self.path)}
+        addopts = env.get(PYTEST_ADDOPTS_ENV, overlaid_on.get(PYTEST_ADDOPTS_ENV, ''))
+        return {
+            **env,
+            PYTEST_TEMP_ROOT_ENV: str(self.path),
+            PYTEST_ADDOPTS_ENV: _with_retention_option(addopts),
+        }
+
+
+def _with_retention_option(addopts: str) -> str:
+    if _carries_retention_option(addopts):
+        return addopts
+    option = shlex.join(KEEP_EVERY_SESSION_ADDOPTS)
+    return f'{addopts} {option}' if addopts.strip() else option
+
+
+def _carries_retention_option(addopts: str) -> bool:
+    try:
+        tokens = shlex.split(addopts)
+    except ValueError:
+        return False
+    option = list(KEEP_EVERY_SESSION_ADDOPTS)
+    return any(tokens[i:i + len(option)] == option for i in range(len(tokens)))
 
 
 def _allocate() -> Path:
@@ -128,7 +166,7 @@ def _remove_tree(path: Path) -> None:
         logger.warning('could not fully remove private pytest temp root %s', path)
 
 
-def _reap_stale_roots(parent: Path) -> None:
+def _reap_stale_roots_in(parent: Path) -> None:
     """Remove each real directory in *parent* older than STALE_ROOT_AGE_SECS; symlinks and files are left alone."""
     try:
         _require_private_dir(parent)
@@ -164,14 +202,36 @@ def _claim_if_stale(entry: os.DirEntry[str], cutoff: float) -> Path | None:
 def _retire_legacy_roots_dir(legacy: Path) -> None:
     if not os.path.lexists(legacy):
         return
-    _reap_stale_roots(legacy)
+    _reap_stale_roots_in(legacy)
     with contextlib.suppress(OSError):
         os.rmdir(legacy)
 
 
-def _reap_on_leg_exit(roots_dir: Path) -> None:
-    _reap_stale_roots(roots_dir)
+def reap_stale_roots(roots_dir: Path) -> None:
+    """Remove every root in *roots_dir* older than STALE_ROOT_AGE_SECS, then retire the legacy roots dir beside it; never raises."""
+    _reap_stale_roots_in(roots_dir)
     _retire_legacy_roots_dir(_legacy_roots_dir_beside(roots_dir))
+
+
+def _reap_logging_any_failure(roots_dir: Path) -> None:
+    try:
+        reap_stale_roots(roots_dir)
+    except Exception:
+        logger.exception('reaping stale private pytest temp roots in %s failed', roots_dir)
+
+
+def start_stale_root_reap(roots_dir: Path) -> None:
+    """Run :func:`reap_stale_roots` on *roots_dir* in a daemon thread nobody waits for; never raises."""
+    reap = threading.Thread(
+        target=_reap_logging_any_failure, args=(roots_dir,), name=STALE_ROOT_REAP_THREAD_NAME, daemon=True,
+    )
+    try:
+        reap.start()
+    except RuntimeError as exc:
+        logger.warning(
+            'could not start a thread to reap stale private pytest temp roots in %s; '
+            'they stay for a later leg to reap: %s', roots_dir, exc,
+        )
 
 
 async def _remove_through_cancels(loop: asyncio.AbstractEventLoop, path: Path) -> None:
@@ -189,8 +249,9 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
     Cancelling the leg, even repeatedly, cuts short neither the allocation nor
     the removal, so a cancelled leg ends with its root gone. Both run as plain
     executor futures, which nothing cancels, not even ``asyncio.run``'s teardown.
-    A leg that leaves without an exception then reaps its stale siblings; a
-    cancel meanwhile ends the leg's wait, not the reap.
+    A leg that leaves without an exception then starts reaping its stale
+    siblings on a daemon thread it does not wait for, so no leg's latency
+    includes another leg's leftovers (task 13270).
     """
     loop = asyncio.get_running_loop()
     allocation = loop.run_in_executor(None, _allocate_or_warn)
@@ -202,4 +263,4 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
         if allocation.done() and (path := allocation.result()) is not None:
             await _remove_through_cancels(loop, path)
     if root.path is not None:
-        await loop.run_in_executor(None, _reap_on_leg_exit, root.path.parent)
+        start_stale_root_reap(root.path.parent)

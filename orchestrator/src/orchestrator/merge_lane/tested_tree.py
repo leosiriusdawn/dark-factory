@@ -11,9 +11,11 @@ A base resolves by commit through the three-row table of
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from shared.merge_evidence import MergeEvidenceDecodeError
 
 __all__ = [
     'TestedTree',
@@ -65,6 +67,18 @@ class TreeMember:
             'tip': self.tip,
             'own': self.own,
         }
+
+    @classmethod
+    def from_wire(cls, data: object, at: str) -> TreeMember:
+        """Decode :meth:`to_wire`'s form found at dotted path *at*; refuse a bad field by its path."""
+        row = _wire_mapping(data, at)
+        return cls(
+            request_id=_wire_field(row, at, 'request_id', str),
+            task_id=_wire_field(row, at, 'task_id', str),
+            merge_commit=_wire_field(row, at, 'merge_commit', str),
+            tip=_wire_field(row, at, 'tip', str, optional=True),
+            own=_wire_field(row, at, 'own', bool),
+        )
 
 
 @dataclass(frozen=True)
@@ -119,6 +133,43 @@ class TestedTree:
             'root_commit': self.root_commit,
             'members': [m.to_wire() for m in self.members],
         }
+
+    @classmethod
+    def from_wire(cls, data: object) -> TestedTree:
+        """Decode :meth:`to_wire`'s form, through the constructor, so T1 holds on decode too.
+
+        A missing or ill-typed field raises ``MergeEvidenceDecodeError`` whose
+        ``field`` is its dotted path, e.g. ``members[1].merge_commit``.
+        """
+        row = _wire_mapping(data, '')
+        members = _wire_field(row, '', 'members', list)
+        return cls(
+            base_commit=_wire_field(row, '', 'base_commit', str),
+            root_commit=_wire_field(row, '', 'root_commit', str, optional=True),
+            members=tuple(TreeMember.from_wire(m, f'members[{i}]') for i, m in enumerate(members)),
+        )
+
+
+def _wire_mapping(data: object, at: str) -> Mapping[str, Any]:
+    if not isinstance(data, Mapping):
+        raise MergeEvidenceDecodeError(at or '<row>', data, 'expected a mapping')
+    return data
+
+
+def _wire_field(
+    row: Mapping[str, Any], at: str, key: str, kind: type, *, optional: bool = False,
+) -> Any:
+    """``row[key]`` when it is a *kind* (or None, when *optional*); a bool is never a str, nor a str a bool."""
+    where = f'{at}.{key}' if at else key
+    if key not in row:
+        raise MergeEvidenceDecodeError(where, None, 'missing')
+    value = row[key]
+    if value is None and optional:
+        return None
+    if type(value) is not kind and not (kind is list and isinstance(value, (list, tuple))):
+        expected = f'{kind.__name__} or null' if optional else kind.__name__
+        raise MergeEvidenceDecodeError(where, value, f'expected {expected}')
+    return value
 
 
 def _check_t1(members: Sequence[TreeMember]) -> None:

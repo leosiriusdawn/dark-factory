@@ -42,15 +42,12 @@ from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.mcp_envelope import write_failure_reason
 from shared.toolcall_markup import MARKUP_OVERRIDE_KEY
 
-from fused_memory.backends.sqlite_task_backend import (
-    _MACHINE_AUTHORED_METADATA_KEYS,
-    _RESERVED_METADATA_CONTROL_KEYS,
-)
+from fused_memory.backends.sqlite_task_backend import _RESERVED_METADATA_CONTROL_KEYS
 from fused_memory.utils.script_loader import load_script
 
 DEFAULT_SERVER = 'http://127.0.0.1:8002'
 COUNTER_KEYS = ('consecutive_infra_resume_failures', 'last_infra_resume_iteration_count')
-REPLACE_STRIPPED_KEYS = _RESERVED_METADATA_CONTROL_KEYS | _MACHINE_AUTHORED_METADATA_KEYS
+REPLACE_STRIPPED_KEYS = _RESERVED_METADATA_CONTROL_KEYS
 
 
 class ToolClient(Protocol):

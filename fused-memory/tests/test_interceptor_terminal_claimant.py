@@ -21,7 +21,9 @@ from _fm_helpers import make_db_without_claimant_columns
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
+
+pytestmark = pytest.mark.medium
 
 CLAIMANT = 'run-a/sess-1/pid=11'
 

@@ -71,12 +71,12 @@ from _tree_scan import (
     TreePass,
     python_files,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# The family mark and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT, _tree_scan.py.
+# The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
 pytestmark = [
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
+    pytest.mark.medium,
 ]
 
 
@@ -1013,16 +1013,15 @@ class TestMockWorkflowProjectRootContract:
         classification is checkable rather than merely asserted.
 
         The claim being kept honest: nothing ever writes through these mock
-        configs' ``project_root``.  It is not structurally guaranteed.  Four
+        configs' ``project_root``.  It is not structurally guaranteed.  Three
         ``config.project_root`` reads in workflow.py call
         ``mkdir(parents=True, exist_ok=True)``
         (``TaskWorkflow._archive_then_cleanup_config_dir`` and
         ``TaskWorkflow._invoke`` for the transcript archive,
         ``TaskWorkflow._run_scoped_verification_with_infra_retry`` for the verify
-        archive, ``TaskWorkflow._maybe_file_chronic_flakes`` for the
-        chronic-flake ledger), and their
+        archive), and their
         gates read ``spec_set`` MagicMock attributes
-        (``config.transcript_archive.enabled``, ``config.chronic_flake.enabled``)
+        (``config.transcript_archive.enabled``)
         which are TRUTHY by default.  The only thing preventing a real ``mkdir``
         is that those paths are not currently exercised under these mocks.  If
         that changes, the directory appears and this test goes RED.

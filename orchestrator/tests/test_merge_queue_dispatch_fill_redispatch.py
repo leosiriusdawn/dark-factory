@@ -63,7 +63,14 @@ from _fill_drive_harness import (  # noqa: F401,E402
     _drive_fill,
     _teardown_fill_drive,
 )
-from _merge_lane_fakes import FakeVerifier, VerifyScript, fails, hangs_until, passes
+from _merge_lane_fakes import (
+    FakeVerifier,
+    GatedAdvanceGitOps,
+    VerifyScript,
+    fails,
+    hangs_until,
+    passes,
+)
 from _merge_worker_drive import make_merge_request
 from _orch_helpers import MERGE_RESULT_TIMEOUT, wait_responsive
 from _stacked_repo import rev_parse
@@ -85,6 +92,8 @@ from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease, RunnerUnavailable
+
+pytestmark = pytest.mark.medium
 
 #: The item whose verify fails, triggering the head-failure cascade.
 HEAD = 'rd-head'
@@ -862,6 +871,101 @@ class TestHostFreedWhileHeadVerifies:
 
 
 # ---------------------------------------------------------------------------
+# task 12177: a loop still finishing work past stop()'s shutdown window
+# ---------------------------------------------------------------------------
+
+
+async def _hold_head_finalizing_with_no_shutdown_window(
+    lane: _Lane, task_id: str,
+) -> MergeRequest:
+    """Close stop()'s shutdown window, then submit *task_id*, let its verify
+    pass, and wait until its gated CAS advance holds it at FINALIZING -- the
+    state stop() leaves running.
+
+    With no window, stop() re-drains its queues at once, so the head
+    deterministically outlives it."""
+    lane.worker._shutdown_timeout = 0.0
+    head = await lane.enqueue(task_id)
+    lane.local_gate.set()
+    lane.remote_gate.set()
+    await lane.settle(
+        lambda: lane.states().get(task_id) == 'finalizing',
+        expected=f'{task_id} held at finalizing',
+        why='its verify passed; its CAS advance is gated',
+    )
+    return head
+
+
+async def _assert_lane_finishes(lane: _Lane) -> None:
+    assert lane.run_task is not None
+    await wait_responsive(
+        asyncio.shield(lane.run_task),
+        label=(
+            'the lane finishing after stop() -- a loop that outlived '
+            "stop()'s shutdown window is blocked on a queue get whose None "
+            f"sentinel stop()'s re-drain already discarded; {lane.observed()}"
+        ),
+    )
+
+
+@pytest.mark.asyncio
+class TestStopOutlastedByAFinishingHead:
+    """stop() waits only its shutdown window for the loops to end. It then
+    re-drains its queues and discards the None sentinels it put there, so a
+    loop still finishing work past that window must exit on the stop request
+    itself, not on a sentinel."""
+
+    async def test_the_lane_finishes_when_its_head_outlasts_the_shutdown_window(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        advance_gate = asyncio.Event()
+        gated = GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate)
+        async with _running_lane(gated, config) as lane:
+            try:
+                head = await _hold_head_finalizing_with_no_shutdown_window(lane, 'outlast-head')
+
+                await lane.worker.stop()
+                advance_gate.set()
+
+                await wait_responsive(
+                    head.result,
+                    label="the outlasting head's own merge() Future after its advance was released",
+                )
+                await _assert_lane_finishes(lane)
+            finally:
+                advance_gate.set()
+
+    async def test_a_head_redispatched_after_stop_is_resolved_with_the_shutdown_outcome(
+        self, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        advance_gate = asyncio.Event()
+        gated = GatedAdvanceGitOps(git_ops.config, git_ops.project_root, advance_gate=advance_gate)
+        async with _running_lane(gated, config) as lane:
+            try:
+                head = await _hold_head_finalizing_with_no_shutdown_window(lane, 'redispatch-late-head')
+                # Main moves under the held head, so its released CAS rebases and
+                # the re-verify gate re-dispatches it onto the park after stop().
+                await _land_foreign_commit(git_ops.project_root)
+
+                await lane.worker.stop()
+                advance_gate.set()
+
+                outcome = await wait_responsive(
+                    head.result,
+                    label=(
+                        'the head re-dispatched after stop() -- still parked '
+                        'awaiting_host with its merge() Future pending'
+                    ),
+                )
+                assert (outcome.status, outcome.reason) == (
+                    'blocked', MERGE_WORKER_SHUTDOWN_REASON,
+                ), f'{outcome!r}; {lane.observed()}'
+                await _assert_lane_finishes(lane)
+            finally:
+                advance_gate.set()
+
+
+# ---------------------------------------------------------------------------
 # task 6155: the head's gate re-verify must not park the verifier loop
 # ---------------------------------------------------------------------------
 
@@ -1008,13 +1112,16 @@ class TestGateReverifyDoesNotParkTheLoop:
             assert not head.result.done(), lane.observed()
             assert lane.worker.frozen_prefix() == (head.request_id, waiter.request_id)
 
-    async def test_finished_follower_waits_for_gated_head_and_lands_after_it(
+    async def test_finished_follower_adopts_the_gated_head_and_lands_after_it(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
+        """The follower's tree holds the head's rebased commit on an unmoved
+        main, so its green lands the head on its verdict, cancelling the
+        head's gate re-verify (task 10995), and then lands itself."""
         verifier = _GateVerifier()
         async with _running_lane(git_ops, config, verifier=verifier) as lane:
             lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
-            head, drift = await _gate_head(lane, verifier)
+            head, _drift = await _gate_head(lane, verifier)
             waiter = await lane.enqueue(GATE_WAITER)
             await lane.settle(
                 lambda: _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER],
@@ -1023,18 +1130,17 @@ class TestGateReverifyDoesNotParkTheLoop:
             )
 
             lane.remote_gate.set()
-            for _ in range(10):
-                await asyncio.sleep(_FAST_POLL_SECS)
-                assert not waiter.result.done(), lane.observed()
-                assert await lane.git_ops.get_main_sha() == drift, lane.observed()
-
-            verifier.gate_release.set()
             head_outcome = await wait_responsive(head.result, label=f'{GATED_HEAD} outcome')
             waiter_outcome = await wait_responsive(
                 waiter.result, label=f'{GATE_WAITER} outcome',
             )
+            assert not verifier.gate_release.is_set()
+            verifier.gate_release.set()
 
             assert head_outcome.status == 'done', head_outcome
+            assert head_outcome.vouched_by is not None, head_outcome
+            assert head_outcome.vouched_by.request_id == waiter.request_id, head_outcome
+            assert waiter_outcome.vouched_by is None, waiter_outcome
             assert waiter_outcome.status == 'done', waiter_outcome
             assert head_outcome.merge_sha is not None and waiter_outcome.merge_sha is not None, (
                 head_outcome, waiter_outcome,
@@ -1169,9 +1275,23 @@ class TestGateReverifyDoesNotParkTheLoop:
             first_rebased_sha = await rev_parse(verifier.worktree_of(GATED_HEAD), 'HEAD')
             await lane.enqueue(GATE_WAITER)
             await lane.settle(
-                lambda: _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER],
-                expected=f'{GATE_WAITER} dispatched to the free laptop',
-                why="the verifier loop is blocked on the head's dispatched rebased-commit verify.",
+                lambda: (
+                    _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER]
+                    and lane.remote.run_merge_verify.await_count >= 1
+                ),
+                expected=f'{GATE_WAITER} verifying on the laptop',
+                why=(
+                    "the lane holds the laptop lease before the waiter's verify starts; the "
+                    "gate must tear down a running verify for the waiter's re-dispatch to be "
+                    "the laptop's second verify."
+                ),
+            )
+            assert lane.remote.run_merge_verify.await_count == 1, (
+                f"exactly one laptop verify ({GATE_WAITER}'s first) must be running before "
+                f'the gate is released; a second one means the waiter was re-dispatched, or '
+                f'something else ran on the laptop, before the gate fired. '
+                f'await_count={lane.remote.run_merge_verify.await_count} '
+                f'{lane.observed()}'
             )
             await _land_another_foreign_commit(lane.git_ops.project_root)
 

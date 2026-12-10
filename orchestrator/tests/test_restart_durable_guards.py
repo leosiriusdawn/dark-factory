@@ -47,6 +47,8 @@ from orchestrator.offline_lane_episode_state import (
     EpisodeStore,
 )
 
+pytestmark = pytest.mark.medium
+
 # A round, arbitrary instant.  Every TTL assertion is relative to it, so no
 # test here depends on the wall clock.
 _T0 = datetime(2026, 1, 1, tzinfo=UTC)
@@ -535,6 +537,7 @@ class _LaneProcess:
             offline_lane_commands=[LaneCommand(name=_LANE_COMMAND, command='sh red.sh')],
             offline_lane_poll_interval_secs=0.01,
         )
+        config.verify_cold_preprovision_command = ''
         self.worker = OfflineLaneWorker(
             self._git_ops,
             config,

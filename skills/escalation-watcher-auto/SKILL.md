@@ -65,8 +65,8 @@ Understanding the system helps you form accurate root-cause hypotheses without p
 - RCA tool: fused-memory `get_task` on each escalated task to compare its `metadata.prd_path` and its `dependencies` (a task record has no parent field), `search_tasks` on the PRD title for siblings that have not escalated, `search` for related design decisions
 
 **Monitor signal** — a synthetic sentinel `task_id` that reports ON a task rather than recording work done on one:
-- Signature: the `task_id` is not a task number but a sentinel — `__recovery_veto_streak__<real_task_id>` (the same recovery veto held a task for N consecutive sweeps) and, by the same shape, `__zero_progress_requeue__<real_task_id>`. The record pins nothing real: the sentinel exists precisely so that observing a hold cannot deepen it, which is why an open L2 in this class never blocks the task it names.
-- Promote a record of either sentinel class, when it is promoted at all — see [Sentinel detector L1s — Q6 rules](#sentinel-detector-l1s--q6-rules) — under its sentinel `task_id` VERBATIM, never under the real id read out of its body: for both classes the server refuses a real id with `code: 'sentinel_task_id_required'` (`escalation.authority.PROMOTE_SENTINEL_BOUND_ROLES`) and returns the `required_task_ids` to re-issue with.
+- Signature: the `task_id` is not a task number but a sentinel — `__recovery_veto_streak__<real_task_id>` (the same recovery veto held a task for N consecutive sweeps) and, by the same shape, `__zero_progress_requeue__<real_task_id>` and `__progress_stall__<real_task_id>` (see [`workflow_progress_stalled`](#workflow_progress_stalled)). The record pins nothing real: the sentinel exists precisely so that observing a hold cannot deepen it, which is why an open L2 in this class never blocks the task it names.
+- Promote a record of any of these sentinel classes, when it is promoted at all — see [Sentinel detector L1s — Q6 rules](#sentinel-detector-l1s--q6-rules) and the class's own section — under its sentinel `task_id` VERBATIM, never under the real id read out of its body: for every one of them the server refuses a real id with `code: 'sentinel_task_id_required'` (`escalation.authority.PROMOTE_SENTINEL_BOUND_ROLES`) and returns the `required_task_ids` to re-issue with.
 - Every record in a class like this looks alike at the mechanism level, so clustering by that shared mechanism over-folds unrelated incidents into one L2. Key each by its ORIGINATING cause instead — for veto streaks, the escalations the record already names as open on the held task: see [Recovery veto-streak sentinel L1s](#recovery-veto-streak-sentinel-l1s-__recovery_veto_streak__).
 
 ## Shallow-by-default → Deepen-on-signal RCA
@@ -100,6 +100,8 @@ The auto-watcher's allowed tools strictly limit what you can access. Use these f
 | `mcp__fused-memory__get_task` | Full task record including metadata and recent history |
 | `mcp__fused-memory__get_tasks` | Filtered task list — pass `statuses`, `fields` and `page_size`, and page with `offset` until `pagination.has_more` is false before treating a miss as absence; never call it bare (it returns every task in the store). Use it only on a filter narrow enough to page through: whether a task for X already exists is a `search_tasks` question |
 | `mcp__fused-memory__search_tasks` | Semantic search over filed tasks, each hit carrying its current `status`: the existence check for "is there already a task for X". Its corpus excludes deferred and uncommitted tasks |
+| `mcp__fused-memory__find_tasks_by_metadata` | Exact lookup of tasks by one top-level metadata key and value, over every status including `deferred` and `cancelled` |
+| `mcp__fused-memory__get_ticket` | One `submit_task` ticket's full row by id, `candidate_json` included; window-free, and readable after the ticket failed |
 | `mcp__fused-memory__search` | Semantic search for prior decisions, related tasks, conventions |
 | `mcp__escalation__get_escalation` | One full escalation record by id, archive included |
 | `mcp__escalation__get_task_escalation_history` | Every escalation ever filed for one task, archive included, as a `{task_id, count, level_filter, escalations}` envelope. It has no `compact`, so the drain's cross-check keeps `get_task_escalations(compact=True)` ([Draining pending escalations](#draining-pending-escalations)) |
@@ -275,6 +277,8 @@ result = mcp__escalation__promote_to_l2(
 
 Clusters are **causal, not superficial** — members need not share category or error signature; the common factor is the hypothesized underlying cause.
 
+**A cancel-children residue record (`scope_violation` with a non-empty `cancel_children`) never joins a cluster**, however alike it looks to its siblings: a batch cancel files one per parent in a single drain, all with near-identical summaries. Each goes alone through the [residue branch](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume), because the L2's resolution cascades `close_only` to every member and would close the other parents' records with their children undecided.
+
 If `result['status'] == 'refused'` (`info_only_cluster`), nothing was filed: follow the [info-only cluster rung](#info-only-cluster-info_only_cluster) instead. Otherwise add to digest: `PROMOTED cluster (L2 <result['id']>): <root_cause> — <N> members: [<ids>]`
 
 ### One-evolving-L2-per-root-cause (dedup)
@@ -338,6 +342,8 @@ The three classes, and the evidence each requires you to **quote verbatim in `re
 
 For the two "moved on" shapes, the citation must name the task or run it moved to, as a token carrying a digit. Bare `re-scoped` / `re-dispatched` prose with no identifier — "was re-scoped per get_task", "re-dispatched it this morning" — no longer satisfies the gate (task 4192): the server checks this evidence structurally against your own free-form close prose, so an unanchored word would let an incidental turn of phrase carry the close. Punctuation around the identifier is free: `re-scoped to task #3821`, `re-scoped to #3821`, and a backtick- or quote-wrapped `` re-scoped to `3821` `` all pass, so write the `#3821` spelling if it reads more naturally.
 
+**NEVER a `stale_task_scoped` close of an L2 that holds a cancel-children residue record.** That L2's `task_id` is the cancelled parent, so `status=cancelled` is always quotable, and so is `re-scoped to task <id>` when the parent was cancelled `superseded by <ids>`. The close would cascade `close_only` to the residue member and leave its children undecided, so the server refuses it, and any `close_only`, `resume`, `restart` or `abandon` of the residue record itself, with code `cancel_children_residue_requires_late_disposition`; on that code, leave the record or its L2 pending for the human. So before ANY `stale_task_scoped` close of an L2, whichever citation it quotes, read each id in its compact row's `member_ids` with `mcp__escalation__get_escalation(escalation_id=<id>)` and apply the [residue discriminator](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume). If any member matches, leave the L2 for the human.
+
 **Stamp `resolution_class="benign"` on every one of these three closes.** They are allowlisted precisely *because* they are predictably benign — a superseded sweep, a self-cleared infra probe, or a stale/terminal task-scoped record is a confirmed **no-action** close (the escalation's stated condition already resolved itself; nothing was fixed or decided). Passing the class explicitly keeps the archived record's provenance **stamped, not inferred** by the origin analytics panel — see [Classify the resolution](#classify-the-resolution-resolution_class).
 
 Example call, closing a superseded main-sweep escalation:
@@ -368,6 +374,9 @@ Every auto-closed L2 **MUST** be enumerated in the rotation digest — see [Dige
    mcp__fused-memory__submit_task / mcp__fused-memory__resolve_ticket available?
    All present → full mode
    Any missing → DEGRADED (see Graceful Degradation)
+   Also: are the ticket_failure probe reads mcp__fused-memory__get_ticket AND
+   mcp__fused-memory__find_tasks_by_metadata available? Either missing → promote
+   every ticket_failure record (see Graceful Degradation); the rest of the mode stands.
 3. Drain and deduplicate pending L1 escalations (exact call shapes: Draining pending escalations):
    a. get_pending_escalations(level=1) → candidate_l1s
       (FULL shape: the handlers read agent_role and detail)
@@ -380,7 +389,8 @@ Every auto-closed L2 **MUST** be enumerated in the rotation digest — see [Dige
    e. Close each stranded member (its L2's cascade missed it) — see Draining pending escalations
    (Member L1s stay pending at L1 after promotion; without this filter every cycle re-scans
     and re-promotes the same items, inflating the counter and re-spending RCA budget)
-4. Apply shallow RCA across work_batch — detect causal clusters (see Shallow-by-default RCA)
+4. Apply shallow RCA across work_batch — detect causal clusters (see Shallow-by-default RCA);
+   a cancel-children residue record never joins one (see Case B — causal cluster)
 5. For each escalation in work_batch, apply exactly one terminal disposition (see Terminal dispositions):
    resolve it (autonomous dispatch: path-guard scope_violation closes / dependency / stranded),
    file-and-resolve it (Convert to tracked work, including cleanup_needed and review_suggestions), or
@@ -566,6 +576,7 @@ There is NO fourth branch you may choose; the two states named at the end of thi
 - **A `stamp_triage` stamp is not a disposition.** It changes neither status nor level, so a stamped-only L1 is still parked.
 - **A parked record costs every later rotation.** The launch check, `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1`, and the `--level 1` wait both count every L1 that `escalation/src/escalation/actionable_l1.py::actionable_l1s` calls actionable, so the records that launch rotations also wake the wait. An unstamped parked record re-arms rotations on every poll and fires every wait; a stamped one does both each time its stamp goes stale.
 - **Pending L2s are the human's queue**, not records you parked; the L2 guards above stand.
+- **A cancel-children residue record is never "stale or benign".** Its subject task is cancelled because that is what it reports. It always ends promoted: see [Cancel-children residue records](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume).
 - The `promote_to_l2`-absent defect in [Graceful Degradation](#graceful-degradation) is a non-terminal state. It is not a disposition.
 - The [Q6 veto-streak hold](#recovery-veto-streak-sentinel-l1s-__recovery_veto_streak__) is the one DELIBERATE non-terminal state, ruled by Leo: a veto-streak L1 that a pending L2 already covers, or whose release edge is due, is stamped and left for its detector's release edge. The stamp keeps both `Harness._watcher_has_actionable_l1` and the `--level 1` wait from counting it until the stamp goes stale; the rotation that stale stamp launches re-runs the Q6 predicates.
 
@@ -581,8 +592,9 @@ Typical sources: `harness-orphan-reaper` L0→L1 promotions of completion-time n
 
 **Does NOT apply — [promote](#promote-to-l2) instead:**
 - **Judgement-shaped content.** `design_concern` / `risk_identified` / `missing_premise` content you cannot resolve at L1 needs a human ruling. Never file a task that amounts to "have an agent resolve this design concern" (operator ruling 2026-08-12). Unsure whether it is work or judgement → promote.
-- **Curator-origin records** — `agent_role` is `fused-memory/task-curator` or `fused-memory/ticket-janitor`. The curator is the failing component, so a re-file feeds a watcher→curator→watcher loop. Handle them under [Curator-origin records](#curator-origin-records--promote-never-re-file); never call `submit_task` for them.
+- **Curator-origin records** — `agent_role` is `fused-memory/task-curator` or `fused-memory/ticket-janitor`. The curator is the failing component, so a re-file feeds a watcher→curator→watcher loop. Handle them under [Curator-origin records](#curator-origin-records--promote-never-re-file); never call `submit_task` for them. The exception is a ticket-janitor `ticket_failure` record, handled under [`ticket_failure`](#ticket_failure), whose loop-breaker caps refiles at one per finding.
 - **A record that already reports a curator `refused` outcome.** A refusal is a deterministic guard; a re-file re-hits it.
+- **A cancel-children residue record** (`scope_violation` with a non-empty `cancel_children`). Condition (a)'s "the task is terminal" is true of every one, because its subject is the cancelled parent. Handle it under [Cancel-children residue records](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume).
 
 **Clusters.** Several L1s carrying ONE finding become ONE filing, with every member id in the description; resolve each member citing the same task id. A re-drain of the cluster must reproduce both R4 keys exactly, so pick them by rule, not by whichever member you read first: `escalation_id` is the earliest-filed member's id (smallest `timestamp`, ties broken by the smallest id), which a member joining later cannot displace; `suggestion_hash` is derived from the finding itself, never from a member id.
 
@@ -734,7 +746,41 @@ These categories require only admin-level MCP operations. Dispatch them directly
 
 Agent discovered it needs to touch files beyond its assigned scope.
 
-**This category is split.** Path-guard synthetic-anchor records (no real task) are closed autonomously by the branch immediately below. A real-task `scope_violation` is resumed with a file-level `granted_files` grant only when the request is a clean widening of what the task already does, and promoted to L2 otherwise; "Any other `scope_violation`" below gives both tests. Do not read this heading's "handle and resolve" framing as licence to resume anything that is not a clean file-level widening.
+**This category is split three ways.** A cancel-children residue record (a non-empty `cancel_children`) is promoted to L2 by the first branch below, and never closed or resumed. Path-guard synthetic-anchor records (no real task) are closed autonomously by the second. A real-task `scope_violation` is resumed with a file-level `granted_files` grant only when the request is a clean widening of what the task already does, and promoted to L2 otherwise; "Any other `scope_violation`" below gives both tests. Do not read this heading's "handle and resolve" framing as licence to resume anything that is not a clean file-level widening.
+
+##### Cancel-children residue records (cancelled parent — promote, never close or resume)
+
+**Class discriminator.** `category == "scope_violation"` AND a non-empty `cancel_children` on the FULL-shape L1 row the drain reads (the compact projection drops that field). Match these structured fields, never `suggested_action` or `summary`: the same rule, for the same reason, as the path-guard branch below.
+
+**What it is.** One record per cancelled parent whose children were never dispositioned, filed by the cancelled-descendant backstop (`plans/cancel-with-children-prd.md` §4.11). Its `task_id` is the cancelled parent, so a cancelled subject is what the record REPORTS, not evidence that it is stale. Resolving it takes `/cancel-with-children <parent> --late` through the Skill tool, which this rotation cannot run: `orchestrator/src/orchestrator/harness.py::_WATCHER_DISALLOWED_TOOLS` removes Skill, and you hold no task-status write. So promote it, alone:
+
+```python
+is_residue = esc["category"] == "scope_violation" and bool(esc.get("cancel_children"))
+result = mcp__escalation__promote_to_l2(
+    task_id=esc["task_id"],
+    agent_role="escalation-watcher-auto",
+    member_ids=[esc["id"]],
+    root_cause="cancel-children-residue:" + esc["task_id"],
+    evidence=esc["detail"]
+    + "\n\nUndispositioned children of cancelled task " + esc["task_id"] + ": ["
+    + ", ".join(str(child["id"]) for child in esc["cancel_children"]) + "]. "
+    + "Run /cancel-with-children " + esc["task_id"] + " --late through the Skill tool, "
+    + "then close this L2 with action='close_only'; its cascade closes the residue record.",
+    options=[
+        "A: run /cancel-with-children " + esc["task_id"] + " --late through the Skill tool, "
+        + "then close this L2 with close_only (its cascade closes the residue record)",
+        "B: something else",
+    ],
+    summary="cancel-children residue: parent " + esc["task_id"] + " cancelled with "
+    + str(len(esc["cancel_children"])) + " undispositioned children",
+    category="scope_violation",
+    severity="blocking",
+)
+```
+
+- **Why `severity` is explicit here.** An L1 record is only `info` or `blocking`: `critical` and `urgent` are born at L2 (`escalation/src/escalation/models.py::BORN_AT_L2_SEVERITIES`). So `blocking` never demotes, and it keeps an `info` residue record away from the [info-only cluster rung](#info-only-cluster-info_only_cluster), whose default path closes the member.
+- **Never** `close_only`, `resume`, `abandon`, [Convert to tracked work](#convert-to-tracked-work-file-and-resolve), a stale close, or a cluster with any other record: an L2's resolution cascades `close_only` to every member, which would close this one with its children undecided. One 1-member L2 per parent.
+- **Outcomes.** `created` or `updated` → digest line `PROMOTED (L2 <result['id']>): scope_violation — <parent> — cancel-children residue; children [<ids>] await /cancel-with-children --late`. A `refused` result with `code == "members_already_clustered"` → a pending L2 already holds it (`claimed` names that L2); nothing to do. Any other refusal or error → leave the record pending and UNSTAMPED, and name it in the digest, so the next rotation retries. Never close it.
 
 ##### Path-guard synthetic-anchor audit records (no real task — close, do not resume)
 
@@ -776,6 +822,8 @@ mcp__escalation__resolve_issue(
 Then continue to the next escalation — the steps below apply only to records whose `task_id` is a real task.
 
 ##### Any other `scope_violation`: probe the task before acting
+
+A cancel-children residue record never reaches this branch: the [residue branch](#cancel-children-residue-records-cancelled-parent--promote-never-close-or-resume) above promotes it first.
 
 Before the steps below, probe the subject task once — the same get-task-then-branch idiom [`stranded_blocked`](#stranded_blocked) uses to re-verify its predicate:
 
@@ -967,6 +1015,101 @@ A task is blocked with no active workflow and no pending sibling escalation (fil
    )
    ```
    Add to digest: `DISPATCHED: stranded_blocked — <task_id> — predicate stale, closed (close_only)`
+
+#### `ticket_failure`
+
+**Discriminator:** `category == "ticket_failure"` AND `agent_role == "fused-memory/ticket-janitor"` (`fused-memory/src/fused_memory/middleware/ticket_janitor.py::TicketJanitor._escalate_failed_tickets`). `detail` is a JSON list with one entry per failed ticket: `{ticket_id, reason, candidate_title, suggestion_hash, created_at, resolved_at}`. This rule covers EVERY `reason` (`server_restart`, `worker_dead`, `curator_failed`, `bad_candidate_json`, ...). The janitor's other records (`infra_issue`) stay on the [Curator-origin rung](#curator-origin-records--promote-never-re-file).
+
+**Probe, never trust status.** `status`, `reason`, `task_id` and `resolved_at` do NOT tell a lost finding from a landed one; `resolved_at` is when the record was closed, not a success. On 2026-08-27 two tickets failed alike: `tkt_0RSY04GQ884D1NFRRFXH5BVVE8` was lost, while `tkt_0RSY04VQQ9JESXRC7ZFKSY628J`'s finding landed as reify task 6816 through an agent-followup filing.
+
+For each ticket in `json.loads(esc["detail"])`:
+
+**1. Read the payload.** The ticket row is durable and keeps its full submission.
+
+```python
+row = mcp__fused-memory__get_ticket(ticket_id=<ticket_id>)
+candidate = json.loads(row["candidate_json"])
+kwargs = candidate["kwargs"]      # title or prompt, description, details, priority, task_kind, ...
+meta = candidate["metadata"] or {}  # None when the caller sent none
+if isinstance(meta, str):
+    meta = json.loads(meta)       # a caller may send metadata as a JSON string
+title = kwargs.get("title") or kwargs.get("prompt")  # a prompt=-only submission has no title
+# {"error": "not_found", ...}, any other error, or unparseable candidate_json
+#   → this ticket cannot be reconstructed → promote.
+```
+
+**2. Loop-breaker.** A ticket that is itself one of this rule's refiles is never refiled again, so the watcher→curator→watcher loop is capped at one refile per finding:
+
+```python
+if meta.get("source") == "watcher-ticket-failure-refile":
+    ...  # our refile failed too → promote, never refile
+```
+
+**3. Probe for an owner.** A hit is a candidate owner, not proof: read its title and description against the payload.
+
+```python
+# Exact: also sees deferred and cancelled tasks, which search_tasks does not.
+# value is type-strict, so pass it as stored (spawned_from is a string).
+mcp__fused-memory__find_tasks_by_metadata(project_root=<root>, key="spawned_from", value=meta["spawned_from"])
+mcp__fused-memory__find_tasks_by_metadata(project_root=<root>, key="suggestion_hash", value=meta["suggestion_hash"])  # when present
+# Semantic: the title, then a paraphrase of the description. 0.1 is deliberate.
+mcp__fused-memory__search_tasks(project_root=<root>, query=title, score_threshold=0.1)
+mcp__fused-memory__search_tasks(project_root=<root>, query="<paraphrase of kwargs['description']>", score_threshold=0.1)
+# A reply with "degraded": true, or an error → the probe did not run → promote, never "nothing found".
+```
+
+**4. Owned.** An owner in `pending`/`in-progress`/`blocked`/`deferred`/`review`/`done` → the ticket is "owned by task N"; never refile. A `cancelled` owner → promote: a refile would reverse a cancel.
+
+**5. Not owned → refile once.** The refile carries the original submission verbatim: its title, description, `details`, `dependencies`, priority, `task_kind` and every metadata key the caller sent (the server-stamped `declared_scope` and `_causation_id` dropped), with the description extended by the original ticket id, its failure reason, the `spawned_from` task and this escalation id. The refile keys overlay the original metadata. The original `suggestion_hash` is kept, so sibling tickets of one finding (a `server_restart` retry) share one R4 key. Overwriting `source` and `spawn_context` takes a refiled follow-up out of the follow-up hold. That is deliberate: `source` is the loop-breaker key.
+
+```python
+# get_ticket's metadata is the post-stamp value: submit_task refuses a carried
+# declared_scope, and _causation_id is the original run's attribution.
+orig = {k: v for k, v in meta.items() if k not in ("declared_scope", "_causation_id")}
+ticket = mcp__fused-memory__submit_task(
+    title=title,
+    description="<kwargs.get('description') verbatim> + provenance: <ticket_id>, <reason>, spawned_from, esc id",
+    details=kwargs.get("details"),
+    dependencies=kwargs.get("dependencies"),
+    priority=kwargs.get("priority", "low"),
+    task_kind=kwargs.get("task_kind", "normal"),
+    metadata={
+        **orig,
+        "source": "watcher-ticket-failure-refile",
+        "spawn_context": "watcher_ticket_failure_refile",
+        "spawned_from": meta.get("spawned_from") or "N/A",
+        "escalation_id": esc["id"],
+        "suggestion_hash": meta.get("suggestion_hash") or hashlib.sha256(ticket_id.encode()).hexdigest()[:16],
+    },
+    project_root=<root>,
+)
+# {"error": ..., "error_type": ...} with NO "ticket" key → nothing was filed → promote with the error.
+result = mcp__fused-memory__resolve_ticket(ticket=ticket["ticket"], project_root=<root>)
+# "created" | "combined" → refiled as task result["task_id"]; "combined" is the curator
+#              catching a racing refile: expected and safe, so add no race-avoidance.
+# "refused"  → terminal and a SUCCESS, no "task_id" key, never retry → "refused: <reason>".
+# "pending" | "awaiting_curation" → resolve_ticket ONCE more on the SAME ticket
+#              (skills/_shared/ticket-failure-handling.md); still open → promote with the ticket id.
+# "failed"   → promote with result["reason"] and the ticket id.
+```
+
+Never call `submit_task` twice for one ticket in a rotation.
+
+**Close or promote.** Close only when every ticket ended owned, refiled (`created`/`combined`) or refused; the resolution lists each ticket's outcome:
+
+```python
+mcp__escalation__resolve_issue(
+    escalation_id=esc["id"],
+    resolution="ticket_failure: <ticket_id> → owned by task N | refiled as task N (created|combined) | refused: <reason>; ...",
+    action="close_only",
+    resolved_by="escalation-watcher-auto",
+    resolution_class="converted" if any_refiled else "benign",
+)
+```
+
+Any other outcome → promote the record via [Convert to tracked work](#convert-to-tracked-work-file-and-resolve) step 4, with every ticket's outcome in `evidence`.
+
+Add to digest: `TICKET-FAILURE (L1 <id>): <ticket_id> → owned by task N | refiled as task N (created|combined) | refused: <reason>; ... [benign|converted]`
 
 #### Done-step-commit "orphan" amend-fold (`orphan-reaper-amend-folded-step-recurring-df`)
 
@@ -1224,6 +1367,20 @@ Add to digest: `PROMOTED (L2 <id>): workflow_exit_contract — <task_id> — <ch
 
 Add to digest: `PROMOTED (L2 <id>): workflow_slot_wedged — <task_id> — <Culprit line>`
 
+#### `workflow_progress_stalled`
+
+**Producer.** The harness's `progress-age` background service (`orchestrator/src/orchestrator/progress_age.py::ProgressAgeDetector`, task 3171) files ONE L1 per task under the sentinel `task_id` `__progress_stall__<task_id>`, `agent_role="orchestrator-progress-age"`, `severity="blocking"`, `suggested_action="investigate_stalled_workflow"`. `workflow_state` is the slot's phase. `evidence[0]` measures the task's silence in the run its `ref` names. `evidence[1]`, present only when the task has an event in that run, is its newest runs.db event, and its `measured_at` is that event's time. A `workflow_progress_stalled` event under the real task id goes with it.
+
+**Meaning.** A live workflow holds a slot, and its task has written no runs.db event for longer than its phase's threshold, which the record's summary states. The age never counts through a fleet-wide usage pause, and a pause never resolves an open record: only a new event from the task, a reload raising its phase's threshold above the task's silence, or the task leaving its slot does. Claimant liveness was not consulted, so a fresh heartbeat on the task says nothing against the record. The first line of `detail` is the slot's `Culprit: <task name> at <file>:<line> in <function>`, as in [`workflow_slot_wedged`](#workflow_slot_wedged). Thresholds and their measured basis: OPERATIONS.md §"A workflow that makes no progress".
+
+**Disposition.** Never cancel or re-pend the task, and never close the record as a fix: the task may hold uncommitted work, and the detector resolves the record itself when the task writes an event or leaves its slot. So re-read it with `mcp__escalation__get_escalation` first. If it has already auto-resolved, there is nothing to do. Otherwise [promote](#promote-to-l2) it under its sentinel `task_id` VERBATIM, quoting the Culprit line and the evidence; the detector discharges that L2 itself once every stall record it wraps has resolved, so never hand-close it as a fix.
+
+**Cluster.** Three or more pending `workflow_progress_stalled` L1s whose newest-event times (`evidence[1].measured_at`) fall within the same clock hour share a fleet-wide cause, such as a usage cap, a verify host or a merge halt, whatever their Culprit lines say. File one L2 keyed on that cause: `root_cause="workflow-progress-stalled:fleet:<the shared cause>"`. A record without `evidence[1]` has no event in its run and does not cluster by time. Otherwise, records whose Culprit lines name the same `<file>` and `<function>` share one cause.
+
+`root_cause="workflow-progress-stalled:<file>:<function of the Culprit line>"`; options: `A: file a fix for the await the Culprit line names`, `B: the wait is legitimate — record why, and retune the progress_age threshold for that phase (OPERATIONS.md §"A workflow that makes no progress")`, `C: something else`.
+
+Add to digest: `PROMOTED (L2 <id>): workflow_progress_stalled — <sentinel task_id> — <phase> — <Culprit line>`
+
 #### `cold_build_fallback`
 
 **Class.** `category` is `cold_build_fallback`, `agent_role` is `orchestrator-cold-fallback`, and `task_id` is the sentinel `__cold_build_fallback__<site>__<reason>`. A record missing any of the three did not come from the orchestrator's reporter: promote it and say so in the evidence.
@@ -1448,7 +1605,7 @@ Add to digest: `PROMOTED (L2 <id>): <category> — <task_id> — <summary>`
 
 **Discriminator: `agent_role`**, not a category list — curator categories already outnumber any list:
 - `fused-memory/task-curator` — every curator L1, filed by `fused-memory/src/fused_memory/middleware/curator_escalator.py::_curator_escalation` under task_id `task-curator`;
-- `fused-memory/ticket-janitor` — `ticket_failure` L1s from `fused-memory/src/fused_memory/middleware/ticket_janitor.py`.
+- `fused-memory/ticket-janitor` — that role's records of every category EXCEPT `ticket_failure` (the curation-backlog and dedup-outage `infra_issue` records) from `fused-memory/src/fused_memory/middleware/ticket_janitor.py`. Its `ticket_failure` records go to [`ticket_failure`](#ticket_failure), which may refile: its loop-breaker caps refiles at one per finding.
 
 Never apply [Convert to tracked work](#convert-to-tracked-work-file-and-resolve) to these, and never call `submit_task` while handling them: the curator is the failing component, and a re-file loops watcher→curator→watcher. Promote them; the `root_cause` keeps the `recon-issue:` prefix (e.g. `"recon-issue:curator_failure"`) so pending L2s under that key still fold:
 
@@ -1494,13 +1651,14 @@ Add to digest: `PROMOTED (L2 <id>): <category> — <task_id or N/A> — <summary
 
 ## Graceful Degradation
 
-Feature-detect **once at startup** (step 2 in the Main Loop) by checking whether each tool appears in your available toolset: `mcp__escalation__promote_to_l2`, and the filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_ticket`. Never make a trial call — it would mutate the queue or file a task.
+Feature-detect **once at startup** (step 2 in the Main Loop) by checking whether each tool appears in your available toolset: `mcp__escalation__promote_to_l2`, the filing pair `mcp__fused-memory__submit_task` / `mcp__fused-memory__resolve_ticket`, and the [`ticket_failure`](#ticket_failure) probe reads `mcp__fused-memory__get_ticket` / `mcp__fused-memory__find_tasks_by_metadata`. Never make a trial call — it would mutate the queue or file a task.
 
 | Condition | Behaviour |
 |-----------|-----------|
 | All present | Full mode: every L1 ends resolved, filed-and-resolved or promoted ([Terminal dispositions](#terminal-dispositions--never-park)). |
 | Filing pair **absent** | Promote every item you would have filed, with its content verbatim in `evidence`. The tree stays total. |
-| `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — a real-task `scope_violation` that is not a clean file-level widening included — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
+| `get_ticket` or `find_tasks_by_metadata` **absent** (an orchestrator not yet restarted onto the task-5255 grant) | Promote every [`ticket_failure`](#ticket_failure) record with its `detail` verbatim in `evidence`. |
+| `promote_to_l2` **absent** | A misconfiguration: a defect state, not a mode to run in. Autonomous dispatch and file-and-resolve continue. Items whose only disposition is promotion — a real-task `scope_violation` that is not a clean file-level widening and a cancel-children residue record included — cannot be dispositioned: leave them pending and UNSTAMPED, so the first rotation with `promote_to_l2` back reassesses them at once. |
 
 Nothing durable records the items the `promote_to_l2`-absent state leaves pending. The digest is this rotation's final chat message and no component reads it, so it is not a fallback. What an operator sees is the symptom: `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` keeps re-arming rotations on them.
 
@@ -1544,10 +1702,14 @@ Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <too
 - FILED: infra_issue — task-61 — tracked as task 6120 (created) — residual: scripts/watcher-rearm.sh still reads the pre-6118 queue path [converted]
 - FILED: review_suggestions — task-71 — tracked as task 6122 (created) — 4 review suggestion(s) the curator never received [converted]
 
+### Ticket failure (probe-then-refile)
+- TICKET-FAILURE (L1 esc-task-curator-12): tkt_0RSY04GQ884D1NFRRFXH5BVVE8 → refiled as task 6901 (created); tkt_0RSY04VQQ9JESXRC7ZFKSY628J → owned by task 6816 [converted]
+
 ### Promoted to L2
 - PROMOTED (L2 esc-42-7): task_failure — task-12 — verify exhausted after 3 attempts
     Proposal: fix import in tests/test_foo.py line 42 [risk: low]
 - PROMOTED (L2 esc-42-11): scope_violation — task-42 — widening needs a re-plan; requested files [orchestrator/src/orchestrator/harness.py]
+- PROMOTED (L2 esc-91001-2): scope_violation — 91001 — cancel-children residue; children [910011, 910012] await /cancel-with-children --late
 - PROMOTED cluster (L2 esc-42-8): bad-merge-to-main-breaks-scheduler — 3 members: [esc-42-1, esc-42-3, esc-42-5]
 - PROMOTED (L2 esc-42-9): design_concern — task-88 — architectural question about X
 - PROMOTED (L2 esc-42-10): dependency_discovered — task-33 — no matching task for: "GraphitiV2 migration complete"
@@ -1586,6 +1748,6 @@ Mode: <"full (promote_to_l2 + filing pair available)" | "DEGRADED (missing: <too
 - PENDING: dependency_discovered — task-33 — no matching task for: "GraphitiV2 migration complete"
 ```
 
-The trailing `[actionable]` / `[benign]` / `[converted]` tag on each `DISPATCHED`, `FILED` and `AUTO-CLOSED` line (the stale-L0 strand recover-and-route close included) is the `resolution_class` you stamped on that resolve/close — recorded on **every** `resolve_issue` you make (see [Classify the resolution](#classify-the-resolution-resolution_class)). `PROMOTED` and `LEFT FOR RELEASE EDGE` lines carry no class (nothing was resolved).
+The trailing `[actionable]` / `[benign]` / `[converted]` tag on each `DISPATCHED`, `FILED`, `TICKET-FAILURE` and `AUTO-CLOSED` line (the stale-L0 strand recover-and-route close included) is the `resolution_class` you stamped on that resolve/close — recorded on **every** `resolve_issue` you make (see [Classify the resolution](#classify-the-resolution-resolution_class)). `PROMOTED` and `LEFT FOR RELEASE EDGE` lines carry no class (nothing was resolved).
 
 Maintain a running in-context summary as you handle each escalation. Emit the final digest only once, as your last output before returning.

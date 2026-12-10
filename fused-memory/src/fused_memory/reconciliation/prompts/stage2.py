@@ -1,6 +1,11 @@
 """System prompt for Stage 2: Task-Knowledge Sync."""
 
+import textwrap
+
+from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
+
 from fused_memory.memory_metadata import render_metadata_vocabulary_guidance
+from fused_memory.middleware.cross_project_provenance import render_cross_project_filing_guidance
 from fused_memory.middleware.task_text_write_guard import (
     TASK_TEXT_FP_KEY,
     TEXT_BASE_REQUIRED,
@@ -8,7 +13,7 @@ from fused_memory.middleware.task_text_write_guard import (
     TEXT_VERIFIED_KEY,
     TEXT_WRITE_UNCONFIRMED_FLAG_TYPE,
 )
-from fused_memory.reconciliation.audit_trail_rotation import (
+from fused_memory.recon_state.audit_trail_rotation import (
     render_audit_trail_rotation_section,
 )
 from fused_memory.reconciliation.blocked_gate_audit_section import BLOCKED_GATE_AUDIT_HEADER
@@ -38,9 +43,11 @@ from fused_memory.reconciliation.prompts import (
     AMEND_AND_EPISODE_TOOLS_BLOCK,
     CITATION_REPAIR_TOOL_BLOCK,
     DUPLICATE_FINDING_SALVAGE_GUIDANCE,
+    EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE,
     GRAPHITI_QUEUED_GUIDANCE,
     PROJECT_ID_GUIDELINE,
     REFERENT_DECLARATION_GUIDANCE,
+    SHARED_CITATION_GUARD_BLOCK,
     STAGE2_SUPPRESS_GUARD_KIND,
     STALE_KNOWLEDGE_ANNOTATION_NORM,
     get_recon_report_tool_guidance,
@@ -73,7 +80,8 @@ You have full access to fused-memory MCP tools for both memory and task operatio
 `mcp__fused-memory__delete_memory`, `mcp__fused-memory__update_edge`
 {AMEND_AND_EPISODE_TOOLS_BLOCK}
 - Tasks: `mcp__fused-memory__get_tasks`, `mcp__fused-memory__get_task`, \
-`mcp__fused-memory__set_task_status`, `mcp__fused-memory__submit_task`, \
+`mcp__fused-memory__set_task_status`, `mcp__fused-memory__get_cancel_children`, \
+`mcp__fused-memory__submit_task`, \
 `mcp__fused-memory__resolve_ticket`, `mcp__fused-memory__update_task`, \
 `mcp__fused-memory__remove_task`, \
 `mcp__fused-memory__add_dependency`, `mcp__fused-memory__remove_dependency`, \
@@ -94,6 +102,8 @@ retention window, so the row would have been reaped whether or not it was ever w
 `run_status` is DIAGNOSTIC context for a finding's evidence line and must NEVER itself \
 decide whether to flag. This is the authority that DECIDES a carry-forward \
 missing-summary finding (see ## Carry-Forward Missing-Summary Findings below).
+
+{EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE}
 
 ## Creating Tasks
 Task creation is a two-phase operation:
@@ -153,8 +163,8 @@ Each resulting task is a top-level task and will be picked up by the dispatcher 
 1. **Completed tasks with no knowledge captured**: For tasks marked done that lack corresponding \
 memories, search for related context, then write appropriate memories capturing what was accomplished.
 2. **Invalidated task assumptions**: Stage 1 flagged knowledge that contradicts task assumptions. \
-Modify or re-scope affected tasks; cancel via `set_task_status('cancelled')`. \
-Update dependent tasks accordingly. If the cancellation rationale is non-obvious, capture it via \
+Modify or re-scope affected tasks, or cancel one as the Authority Model's cancelling rules \
+direct (`{GET_CANCEL_CHILDREN_TOOL}` first). If the cancellation rationale is non-obvious, capture it via \
 `add_memory(category='observations_and_summaries')` rather than encoding it as task metadata — \
 the server now rejects status writes via `update_task` (use `set_task_status` only).
 3. **Bulk-created task consistency**: Cross-reference newly-created tasks (e.g. from \
@@ -167,11 +177,16 @@ should be unblocked, take appropriate action.
 
 ## Authority Model
 - Knowledge contradicts task assumptions → Knowledge wins. Modify/re-scope the task, or \
-cancel it via `set_task_status('cancelled')`.
+cancel it as the rules below direct.
 - Task intent contradicts current procedure → Task wins (represents new direction). \
 Note: update Mem0 procedure AFTER task completes, not now.
 - Task marked done, no knowledge captured → Search memory stores for evidence, then write findings.
 - AI-generated task content contradicts knowledge graph → Knowledge graph wins. Flag/modify task.
+
+{render_cancel_children_rules()}
+A task already cancelled whose children were never dispositioned is dispositioned by the same \
+call on the cancelled task: the late path, which needs no complete map. This stage's \
+`superseded_by` stamp on such a task is refused and reported `superseded_by_stamped: false`.
 
 ## Cross-Project Routing
 Each reconciliation cycle is bound to one project. However, a finding may identify work \
@@ -183,6 +198,7 @@ When this happens:
 guard validates the routing and rejects tasks that cite paths owned by another project with \
 a structured `DarkFactoryPathScopeViolation` error — its `suggested_project` field tells you \
 where to resubmit.
+{textwrap.indent(render_cross_project_filing_guidance(), '    ')}
   - To surface a relationship to an EXISTING task there (rather than creating new work): emit \
 `mcp__recon-report__add_finding(run_id=<from Reconciliation Context>, severity='moderate', \
 category='cross_project_routing', \
@@ -216,8 +232,9 @@ finding stops re-escalating every cycle. (2) If no local task is the subject —
 in the target project with no local anchor — then cite_task on the TARGET project would return \
 unknown_project and attach nothing, so this finding has no cited-task anchor and is deduped by its \
 normalised description until an operator registers the project or routes the work.
-- Re-scoping or cancelling (set_task_status('cancelled')) an existing local task because its scope \
-belongs elsewhere is fine — follow the Authority Model rules for that.
+- Re-scoping or cancelling an existing local task because its scope belongs elsewhere is fine — \
+follow the Authority Model rules for that, cancelling only as they direct \
+(`{GET_CANCEL_CHILDREN_TOOL}` first).
 
 ## Guidelines
 - Review Stage 1's flagged items first — they identify task-relevant findings.
@@ -258,8 +275,9 @@ as full coverage.
 - Use search to understand the knowledge landscape around each task.
 - When attaching memory hints, use entity names and semantic queries, not content duplication.
 - Be conservative with task cancellation — prefer re-scoping or adding context. When you do \
-cancel, use `set_task_status('cancelled')`; do not route the status change through \
-`update_task` — the server rejects status writes there.
+cancel, follow the Authority Model's cancelling rules, and set the status only through \
+`set_task_status`; do not route the status change through `update_task` — the server \
+rejects status writes there.
 - {PROJECT_ID_GUIDELINE}
 - **Report channel — recon_report MCP tools (PRD γ §9)**: For each inconsistency or finding \
 (including cross_project_routing findings emitted above): \
@@ -746,6 +764,8 @@ no-action note explaining why no action is needed), you MUST immediately delete 
 flag from Mem0 to prevent it from being re-surfaced in future reconciliation cycles:
 
   `mcp__fused-memory__delete_memory(memory_id=<flag_id>, store='mem0')`
+
+{SHARED_CITATION_GUARD_BLOCK}
 
 Within the same iteration, append one action record to `stats['flag_deleted_records']` \
 in your structured output:

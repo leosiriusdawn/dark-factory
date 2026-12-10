@@ -1,31 +1,22 @@
-"""Stage 2: Task-Knowledge Sync — reconcile task state against memory state.
-Stage 3: Cross-System Integrity Check — read-only verification."""
+"""Stage 2: Task-Knowledge Sync — reconcile task state against memory state."""
 
 from __future__ import annotations
 
 import asyncio
 import heapq
 import itertools
-import json
 import logging
-import sys
 from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
-    from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.services.memory_service import MemoryService
 
-from shared.elision import elide_at_word
+from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 
-from fused_memory.backends.task_backend_errors import (
-    DuplicateCandidateKeyError,
-    LeakedEnvelopeMarkupError,
-)
 from fused_memory.middleware.task_creation_journal import read_run_creation_outcomes
 from fused_memory.models.reconciliation import (
     ReconciliationEvent,
@@ -38,19 +29,11 @@ from fused_memory.reconciliation.blocked_gate_audit_section import (
     render_blocked_gate_audit_section,
 )
 from fused_memory.reconciliation.capped_task_list import render_capped_task_list
-from fused_memory.reconciliation.citation_verifier import STAGE_STAT_PREFIX
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE2_DISALLOWED,
-    STAGE3_DISALLOWED,
-    STAGE3_REPORT_SCHEMA,
 )
-from fused_memory.reconciliation.cross_run_citation_scan import scan_cross_run_citations
-from fused_memory.reconciliation.dangling_citation import build_dangling_citation_finding
 from fused_memory.reconciliation.flag_dedup import (
     acknowledge_resolved_flags,
-    filter_contamination_ceiling_findings,
-    filter_false_phantom_task_creation_flags,
-    filter_task_count_snapshot_findings,
 )
 from fused_memory.reconciliation.flag_identity import (
     compute_flag_signature,
@@ -68,6 +51,7 @@ from fused_memory.reconciliation.mem0_tombstone import (
     is_protected_mirror_record,
     record_mem0_deletion_tombstones,
 )
+from fused_memory.reconciliation.policies.briefing_refresh import run_briefing_refresh
 from fused_memory.reconciliation.prompts import (
     FLAG_FOR_STAGE2_MARKER_KIND,
     PROJECT_ID_GUIDELINE,
@@ -79,13 +63,16 @@ from fused_memory.reconciliation.recon_pool_map import (
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
 )
-from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
-from fused_memory.reconciliation.standing_decision_constants import (
-    EXPIRY_REASON_GROWTH,
-    STATE_ACTIVE,
+from fused_memory.reconciliation.stage_report_format import (
+    format_flagged_items,
+    format_stage_report,
 )
-from fused_memory.reconciliation.standing_decision_writer import (
-    expire_entity_standing_decision,
+from fused_memory.reconciliation.stages.base import BaseStage, RequiredSection
+from fused_memory.reconciliation.standing_decision_growth_sweep import (
+    ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY,
+    ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY,
+    maybe_escalate_growth_sweep_failures,
+    sweep_entity_standing_decision_growth,
 )
 from fused_memory.reconciliation.summary_pool import (
     trailing_incomplete_agent_run_ids,
@@ -93,8 +80,6 @@ from fused_memory.reconciliation.summary_pool import (
 )
 from fused_memory.reconciliation.task_filter import (
     FilteredTaskTree,
-    available_tree,
-    detect_task_dump_contamination,
     filter_task_tree,
     format_task_list,
     id_key,
@@ -106,18 +91,8 @@ from fused_memory.reconciliation.task_filter import (
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.utils.async_utils import gather_collect
 
-try:
-    from escalation.models import Escalation  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - escalation package is optional
-    Escalation = None  # type: ignore[assignment,misc]
-
 logger = logging.getLogger(__name__)
 
-
-# Projects allowed to use the briefing-refresh hook.  This is a reify-specific
-# feature; gating on project_id prevents accidental triggering by other projects
-# that happen to have the same file layout.  Extend when needed.
-_BRIEFING_REFRESH_PROJECT_ALLOWLIST: frozenset[str] = frozenset({'reify'})
 
 # Persistence-threshold constant for FIX D (stale-flag escalation guard).
 # A flag that has survived this many Stage 2 cycles without being deleted is
@@ -658,7 +633,7 @@ def _query_recon_report_findings(
     Dropping rather than merely deprioritising is load-bearing:
     ``assemble_payload``'s poll loop dedups FIRST-WINS on signature/content
     fingerprint, so a superseded finding appearing earlier in this run-scoped
-    list would SHADOW its own replacement; and ``_format_flagged`` truncates
+    list would SHADOW its own replacement; and ``format_flagged_items`` truncates
     the TAIL at a fixed char budget, so a retained-but-dead row can also push
     the live one off the end.
 
@@ -931,7 +906,7 @@ _FLAG_FOR_STAGE2_ENUM_FILTERS: dict = {'flag_for_stage2': True}
 # the string 'true'. The GC filter above is type-EXACT (boolean True only),
 # because Qdrant payload filters are type-sensitive. Nothing at the
 # add_memory write boundary normalizes this key's type (it is an LLM
-# tool-call argument, and only ``_normalize_task_id_metadata`` runs
+# tool-call argument, and only ``memory_metadata_policy.py::normalize_task_id_metadata`` runs
 # server-side) — so a producer writing the string 'true' instead of the
 # boolean is not structurally prevented. Such a marker would be rendered
 # and consumed normally by _query_stage2_flags but INVISIBLE to the GC
@@ -940,48 +915,6 @@ _FLAG_FOR_STAGE2_ENUM_FILTERS: dict = {'flag_for_stage2': True}
 # log loudly rather than let it grow unbounded and silent.
 _FLAG_FOR_STAGE2_STRING_VARIANT_FILTERS: dict = {'flag_for_stage2': 'true'}
 
-# --- Entity-standing-decision growth-freshness sweep (task 2899 ζ) -----------
-# PRD plans/stage1-entity-standing-decision-prd.md §Staleness: a standing
-# decision's decision-time edge-count snapshot (``edge_count_at_decision``) is
-# corroborated against the LIVE graph at each Stage-2 tail. An ACTIVE row is
-# flipped to expired/growth when the entity has grown materially since the
-# decision:
-#     live > edge_count_at_decision * FACTOR
-#     OR live >= edge_count_at_decision + ABS_DELTA
-# (whichever trips first). The two-armed rule keeps a small entity from expiring
-# on a single-edge wobble (the ABS_DELTA floor) while still catching proportional
-# growth on a large entity (the FACTOR). These are the PRD contract defaults; each
-# is overridable PER RECORD via optional payload keys ``growth_factor`` /
-# ``growth_abs_delta`` (α's row-schema override path) — a local sweep constant
-# mirrors the file's existing convention (STAGE1_FLAG_MARKER_MEM0_MAX_AGE_DAYS).
-STANDING_DECISION_GROWTH_FACTOR: float = 1.25
-STANDING_DECISION_GROWTH_ABS_DELTA: int = 15
-
-# Per-cycle Stage-2 stats recorded by the growth sweep (explicit-zero, like the
-# marker-sweep stats): whether >=1 active row could not be verified this cycle
-# (fail-safe: the row is left ACTIVE) and how many rows were flipped to
-# expired/growth.
-ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY = (
-    'entity_standing_decision_growth_sweep_failed'
-)
-ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY = (
-    'entity_standing_decision_growth_expired'
-)
-
-# Consecutive-failure streak (in full+completed cycles) at which the growth
-# sweep files a recon escalation (INV-4). Recomputed from the journal each
-# cycle (no stored counter), so any successful sweep resets it.
-GROWTH_SWEEP_FAILURE_STREAK_THRESHOLD: int = 3
-
-# Escalation category for the growth-sweep failure streak (INV-4). Free-form str
-# on ``Escalation.category``; kept distinct from the Stage-1/Stage-2 recon
-# categories (reconciliation_stale_human_operator / reconciliation_stale_flag)
-# so it can be filtered independently.
-ENTITY_STANDING_DECISION_GROWTH_SWEEP_ESCALATION_CATEGORY = (
-    'reconciliation_growth_sweep_failure'
-)
-
-
 async def _resolve_terminal_task_ids(
     taskmaster,
     scope: ProjectScope,
@@ -989,7 +922,7 @@ async def _resolve_terminal_task_ids(
 ) -> list[str]:
     """Resolve the terminal-status task ids for *scope* via ONE bulk status read.
 
-    Feeds :meth:`fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`'s
+    Feeds :meth:`fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`'s
     ``terminal_task_ids`` argument (task 2228 W5-κ). Replaces the per-marker
     ``taskmaster.get_task`` loop previously used by the now-deleted
     ``_sweep_terminal_task_flag_markers``: a single bulk
@@ -1048,7 +981,7 @@ async def _gc_recon_markers(
     Replaces three of the original four Mem0 sweeps — the now-deleted
     ``_sweep_stale_fixc_markers``, ``_sweep_stale_flag_markers``, and
     ``_sweep_terminal_task_flag_markers`` — with a single
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc` call
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc` call
     (task 2228 W5-κ): the ledger's ``expires_at < now`` clause replaces the
     age-based sweeps and the fixc residue delete, and its
     ``record_kind IN MARKER_KINDS AND task_id IN terminal_task_ids`` clause
@@ -1068,7 +1001,7 @@ async def _gc_recon_markers(
 
     **Bounding (task 2228 W5-κ amendment)**: before being forwarded to
     ``gc()``, a non-empty ``terminal_task_ids`` is intersected with
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.marker_task_ids`
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.marker_task_ids`
     — the set of task ids that actually have a marker row in the ledger right
     now. A terminal id with no marker row can never match ``gc()``'s
     ``task_id IN (...)`` clause, so dropping it keeps the DELETE's
@@ -1088,12 +1021,12 @@ async def _gc_recon_markers(
     ``'12,15'``) never matches even when every cited task is terminal. This is
     an intentional, fail-safe simplification: such markers are reaped via the
     ``expires_at`` TTL path instead of promptly on terminal transition. See
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc` for
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc` for
     the full rationale.
 
     Args:
         memory_service: Service that may expose a ``recon_ledger``
-            (:class:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore`)
+            (:class:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore`)
             attribute. Missing/``None`` => no-op (returns ``0``).
         taskmaster: Forwarded to :func:`_resolve_terminal_task_ids`. Falsy => no-op there.
         scope: ``ProjectScope`` supplying ``project_id`` (ledger scope) and
@@ -1334,7 +1267,7 @@ async def _sweep_stale_mem0_pool(
     required to cite a ``metadata.task_id`` that is confirmed TERMINAL before
     it may be retired, mirroring on the Mem0 side the ``task_id IN (...)``
     arm that
-    :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`
+    :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`
     already applies to ledger rows. The semantics are AND, never OR: the gate
     is ADDITIONAL to — never an alternative to — the age cutoff and the two
     protected-record guards above.
@@ -2009,7 +1942,7 @@ async def _sweep_stale_mem0_flag_markers(
 
     Task 2406 retired the Mem0 ``stage1_flag_marker`` mirror write — markers
     now persist only to the ``recon_ledger`` SQLite table, reaped by
-    :func:`_gc_recon_markers` / :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`.
+    :func:`_gc_recon_markers` / :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`.
     Task 2228 W5-κ deleted the prior in-cycle Mem0 sweeps for this source
     (the old ``_sweep_stale_flag_markers`` and
     ``_sweep_terminal_task_flag_markers``) on the assumption that the ledger
@@ -2167,7 +2100,7 @@ async def _sweep_stale_mem0_flag_for_stage2_markers(
     written ONLY to Mem0 by the Stage-1 flag_dedup/LLM ``add_memory`` path
     (``metadata.flag_for_stage2=true``), with no code path that ever upserts
     a ``flag_for_stage2`` row into the ``recon_ledger`` SQLite table. This
-    means :meth:`~fused_memory.reconciliation.recon_ledger.ReconLedgerStore.gc`
+    means :meth:`~fused_memory.recon_state.recon_ledger.ReconLedgerStore.gc`
     STRUCTURALLY cannot reap it — its ``record_kind IN (...)`` clause never
     matches — even though ``recon_self_model.MARKER_LIFECYCLE`` classifies
     ``flag_for_stage2`` as ``deleter=DELETER_GC`` (see that module for the
@@ -2390,301 +2323,6 @@ async def retire_flag_markers_for_terminal_task(
         log_name='retire_flag_markers_for_terminal_task',
         now=now,
     )
-
-
-async def _sweep_entity_standing_decision_growth(
-    memory_service,
-    project_id: str,
-    run_id: str,
-) -> dict:
-    """Corroborate each ACTIVE entity_standing_decision against the live graph (ζ).
-
-    The growth-freshness sweep (task 2899), a sibling of the Stage-2-tail marker
-    sweeps. For each ACTIVE ``entity_standing_decision`` row it fetches the
-    entity's LIVE edge count via graphiti and EXPIRES the row (reason='growth',
-    through the single-source :func:`expire_entity_standing_decision` flip helper)
-    when the entity has grown materially past its decision-time snapshot:
-
-        live > edge_count_at_decision * factor
-        OR live >= edge_count_at_decision + abs_delta
-
-    ``factor`` / ``abs_delta`` default to :data:`STANDING_DECISION_GROWTH_FACTOR`
-    / :data:`STANDING_DECISION_GROWTH_ABS_DELTA` and are overridable per row via
-    optional payload keys ``growth_factor`` / ``growth_abs_delta`` (a non-numeric
-    override is ignored in favour of the default).
-
-    **Fail-safe (never raises):**
-
-    * Unwired ledger (``memory_service.recon_ledger`` is ``None``) ⇒
-      ``{'checked': 0, 'expired': 0, 'failed': False}`` — the sweep did not run,
-      which is NOT a failure (mirrors the writer's ledger-None convention).
-    * A failure LISTING the active rows ⇒ ``failed=True`` (nothing checked).
-    * A per-row error (unparseable/incomplete payload, live-edge fetch failure,
-      or flip failure) ⇒ that row is LEFT ACTIVE (TTL-bounded; re-verified next
-      cycle) and ``failed=True``; the sweep continues to the next row. Leaving a
-      row active on unverified information is strictly safer than expiring it —
-      the marker sweeps' uncertain⇒keep direction.
-
-    ``failed=True`` is the signal the Stage-2 tail feeds to the consecutive-
-    failure streak escalation (:func:`_maybe_escalate_growth_sweep_failures`).
-
-    Returns ``{'checked': int, 'expired': int, 'failed': bool}``.
-    """
-    ledger = getattr(memory_service, 'recon_ledger', None)
-    if ledger is None:
-        return {'checked': 0, 'expired': 0, 'failed': False}
-
-    log_extra = {'project_id': project_id, 'run_id': run_id}
-    try:
-        rows = await ledger.list_entity_standing_decisions(project_id, state=STATE_ACTIVE)
-    except Exception:
-        logger.warning(
-            '_sweep_entity_standing_decision_growth: listing active standing '
-            'decisions failed for project_id=%s (sweep did not run)',
-            project_id, extra=log_extra, exc_info=True,
-        )
-        return {'checked': 0, 'expired': 0, 'failed': True}
-
-    checked = 0
-    expired = 0
-    failed = False
-    for row in rows:
-        checked += 1
-
-        # Reconstruct the decision-time snapshot + optional per-record overrides.
-        try:
-            payload = json.loads(row.payload_json)
-            decision_count = payload['edge_count_at_decision']
-        except Exception:
-            failed = True
-            logger.warning(
-                '_sweep_entity_standing_decision_growth: unreadable payload/snapshot '
-                'for entity_uuid=%s project_id=%s (left active)',
-                row.entity_uuid, project_id, extra=log_extra, exc_info=True,
-            )
-            continue
-        if not isinstance(decision_count, (int, float)):
-            failed = True
-            logger.warning(
-                '_sweep_entity_standing_decision_growth: non-numeric '
-                'edge_count_at_decision=%r for entity_uuid=%s project_id=%s (left active)',
-                decision_count, row.entity_uuid, project_id, extra=log_extra,
-            )
-            continue
-        factor = payload.get('growth_factor')
-        if not isinstance(factor, (int, float)):
-            factor = STANDING_DECISION_GROWTH_FACTOR
-        abs_delta = payload.get('growth_abs_delta')
-        if not isinstance(abs_delta, (int, float)):
-            abs_delta = STANDING_DECISION_GROWTH_ABS_DELTA
-
-        # Sample the live edge count — a fetch failure leaves the row ACTIVE.
-        try:
-            edges = await memory_service.graphiti.get_valid_edges_for_node(
-                row.entity_uuid, group_id=project_id
-            )
-            live = len(edges)
-        except Exception:
-            failed = True
-            logger.warning(
-                '_sweep_entity_standing_decision_growth: live edge fetch failed for '
-                'entity_uuid=%s project_id=%s (left active, TTL-bounded)',
-                row.entity_uuid, project_id, extra=log_extra, exc_info=True,
-            )
-            continue
-
-        if live > decision_count * factor or live >= decision_count + abs_delta:
-            try:
-                await expire_entity_standing_decision(
-                    ledger, row, reason=EXPIRY_REASON_GROWTH
-                )
-                expired += 1
-            except Exception:
-                failed = True
-                logger.warning(
-                    '_sweep_entity_standing_decision_growth: flip to expired/growth '
-                    'failed for entity_uuid=%s project_id=%s (left active)',
-                    row.entity_uuid, project_id, extra=log_extra, exc_info=True,
-                )
-
-    return {'checked': checked, 'expired': expired, 'failed': failed}
-
-
-# ── Growth-sweep failure-streak escalation (task 2899 ζ, INV-4) ──────────────
-# Pure helpers for a streak-on-failure rule: the counted flag is
-# True=sweep-failed (a Graphiti error left >=1 active row unverified this
-# cycle). The streak is recomputed from journalled prior-run stats each cycle
-# (no persisted counter), so any successful sweep resets it and it survives a
-# restart.
-
-
-def _extract_growth_sweep_failed(stage_report: object) -> bool | None:
-    """Read the growth-sweep failed flag off a Stage-2 report.
-
-    Accepts a real ``StageReport`` (attribute access), a raw dict shape (a
-    journal-reconstructed report or test double), or ``None``.
-
-    Returns ``True`` when
-    ``stats[ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY] == 1``,
-    ``False`` when ``== 0``, and ``None`` when the report is ``None``, its
-    ``stats`` is absent, or the key itself is absent — "unknown", never
-    miscounted as a confirmed failure or a confirmed success.
-    """
-    if stage_report is None:
-        return None
-    if isinstance(stage_report, dict):
-        stats = stage_report.get('stats') or {}
-    else:
-        stats = getattr(stage_report, 'stats', None) or {}
-    value = stats.get(ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY)
-    if value == 1:
-        return True
-    if value == 0:
-        return False
-    return None
-
-
-def _compute_growth_sweep_failure_streak(recent_flags: list[bool | None]) -> int:
-    """Count the leading run of consecutive failures in *recent_flags*.
-
-    *recent_flags* is most-recent-first. Counts consecutive ``True`` entries
-    from the start, stopping at the first ``False`` (a successful sweep resets
-    the streak) or ``None`` (unknown — stop, fail-safe: an inconclusive cycle
-    must never be counted as either a failure or a reset).
-    """
-    streak = 0
-    for flag in recent_flags:
-        if flag is True:
-            streak += 1
-        else:
-            break
-    return streak
-
-
-def _evaluate_growth_sweep_escalation(
-    current_failed: bool | None,
-    prior_flags: list[bool | None],
-    *,
-    threshold: int = GROWTH_SWEEP_FAILURE_STREAK_THRESHOLD,
-) -> dict:
-    """Decide whether the current cycle's sweep failure should escalate.
-
-    Fail-safe short-circuit (checked before the streak is computed): when
-    *current_failed* is not ``True`` (i.e. ``False`` — the sweep succeeded this
-    cycle — or ``None`` — it did not run / was inconclusive) the streak is ``0``
-    and there is no escalation. Only a CONFIRMED current failure can trigger.
-
-    Otherwise the streak is ``_compute_growth_sweep_failure_streak(prior_flags)
-    + 1`` (the "+1" is the current confirmed failure) and ``escalate`` is
-    ``streak >= threshold``.
-
-    Returns ``{'streak': int, 'escalate': bool}``.
-    """
-    if current_failed is not True:
-        return {'streak': 0, 'escalate': False}
-    streak = _compute_growth_sweep_failure_streak(prior_flags) + 1
-    return {'streak': streak, 'escalate': streak >= threshold}
-
-
-async def _maybe_escalate_growth_sweep_failures(
-    escalation_queue,
-    journal,
-    project_id: str,
-    run_id: str,
-    current_failed: bool | None,
-    *,
-    threshold: int = GROWTH_SWEEP_FAILURE_STREAK_THRESHOLD,
-) -> bool:
-    """File a level-1 recon escalation on a sustained growth-sweep failure streak.
-
-    Mirrors ``stage1_stall_detector.maybe_escalate_stalled_tasks`` (a Stage may
-    file a recon escalation directly via ``self._escalation_queue``). The
-    consecutive-failure streak is recomputed each cycle from
-    ``journal.get_recent_runs`` rather than a stored counter, so it resets on any
-    successful sweep and survives a restart with no new schema.
-
-    * Fail-safe short-circuit: only a CONFIRMED current failure
-      (*current_failed* is ``True``) is eligible — a successful or inconclusive
-      cycle returns ``False`` WITHOUT a journal read (cheap steady state).
-    * Prior runs are filtered to full-cycle COMPLETED runs only, EXCLUDING the
-      current *run_id* (a remediation/targeted or still-running run neither
-      counts toward nor resets the streak).
-    * On reaching *threshold*, a single ``Escalation`` (level=1) is filed under
-      a STABLE per-project synthetic key ``recon-esd-growth-sweep:<project_id>``
-      and deduped via ``escalation_queue.has_open_l1`` so a persistent streak
-      folds into one open escalation rather than re-filing every cycle.
-
-    Fails open — never raises (the journal read is wrapped too), so a journal
-    hiccup never aborts the Stage-2 tail. Returns whether a NEW escalation was
-    filed. No-op (``False``) when the ``escalation`` package is unavailable or
-    *escalation_queue* is ``None``.
-    """
-    if Escalation is None or escalation_queue is None:
-        return False
-    if current_failed is not True:
-        return False
-    try:
-        recent = await journal.get_recent_runs(project_id, limit=max(20, threshold * 4))
-        prior_runs = [
-            r for r in recent
-            if getattr(r, 'id', None) != run_id
-            and str(getattr(r, 'run_type', '')) == 'full'
-            and str(getattr(r, 'status', '')) == 'completed'
-        ]
-        # Defensive re-sort most-recent-first: get_recent_runs already orders by
-        # started_at DESC, but _compute_growth_sweep_failure_streak depends on it.
-        prior_runs.sort(
-            key=lambda r: getattr(r, 'started_at', None) or datetime.min.replace(tzinfo=UTC),
-            reverse=True,
-        )
-        prior_flags: list[bool | None] = []
-        for r in prior_runs:
-            stage_reports = getattr(r, 'stage_reports', None)
-            report = stage_reports.get('task_knowledge_sync') if isinstance(stage_reports, dict) else None
-            prior_flags.append(_extract_growth_sweep_failed(report))
-
-        result = _evaluate_growth_sweep_escalation(current_failed, prior_flags, threshold=threshold)
-        if not result['escalate']:
-            return False
-
-        key = f'recon-esd-growth-sweep:{project_id}'
-        if escalation_queue.has_open_l1(key):
-            logger.info(
-                'reconciliation.growth_sweep_failure_escalation_suppressed: '
-                'project_id=%s already has an open level-1 escalation',
-                project_id, extra={'project_id': project_id, 'run_id': run_id},
-            )
-            return False
-
-        streak = result['streak']
-        esc = Escalation(
-            id=escalation_queue.make_id(key),
-            task_id=key,
-            agent_role='reconciliation-stage2',
-            severity='blocking',
-            category=ENTITY_STANDING_DECISION_GROWTH_SWEEP_ESCALATION_CATEGORY,
-            summary=(
-                f'entity_standing_decision growth sweep failed for {streak} '
-                f'consecutive full cycles (project {project_id})'
-            ),
-            detail=(
-                'The reconciliation Stage-2 entity_standing_decision '
-                'growth-freshness sweep left >=1 ACTIVE row unverified (a Graphiti '
-                f'error) for {streak} consecutive completed full reconciliation '
-                f'cycles for project {project_id!r} (latest run_id={run_id}). '
-                'Active standing decisions may be growing stale without '
-                'corroboration; investigate Graphiti reachability for this project.'
-            ),
-            level=1,
-        )
-        escalation_queue.submit(esc)
-        return True
-    except Exception as e:
-        logger.warning(
-            'reconciliation.growth_sweep_failure_escalation_failed',
-            extra={'project_id': project_id, 'run_id': run_id, 'error': str(e)},
-        )
-        return False
 
 
 async def _track_flag_persistence(
@@ -3034,7 +2672,12 @@ class TaskKnowledgeSync(BaseStage):
         # short-circuited can never leave a PRIOR run's combined_flags visible
         # to the post-flight guard's flag_deleted_records join.
         self._stage2_combined_flags = []
-        await self._maybe_queue_briefing_refresh_tasks(run_id=run_id)
+        await run_briefing_refresh(
+            self.taskmaster,
+            self.scope,
+            filtered_task_tree=self.filtered_task_tree,
+            run_id=run_id,
+        )
         report = await super().run(
             events, watermark, prior_reports, run_id, model=model,
         )
@@ -3257,7 +2900,7 @@ class TaskKnowledgeSync(BaseStage):
     ) -> None:
         """Run the ζ growth-freshness sweep and record its per-cycle stats (task 2899).
 
-        Delegates the row work to :func:`_sweep_entity_standing_decision_growth`
+        Delegates the row work to :func:`sweep_entity_standing_decision_growth`
         (best-effort, never raises), then records explicit-zero stats — the
         ``failed`` flag (``1``/``0``) that the streak escalation reads next cycle
         and the count of rows flipped to expired/growth — so downstream consumers
@@ -3269,7 +2912,7 @@ class TaskKnowledgeSync(BaseStage):
         nothing to file to. The filer itself is
         journal-recompute + ``has_open_l1``-deduped and never raises.
         """
-        result = await _sweep_entity_standing_decision_growth(
+        result = await sweep_entity_standing_decision_growth(
             self.memory, self.project_id, run_id,
         )
         report.stats[ENTITY_STANDING_DECISION_GROWTH_SWEEP_FAILED_STAT_KEY] = (
@@ -3278,7 +2921,7 @@ class TaskKnowledgeSync(BaseStage):
         report.stats[ENTITY_STANDING_DECISION_GROWTH_EXPIRED_STAT_KEY] = result['expired']
 
         if not self.remediation_mode and self._escalation_queue is not None:
-            await _maybe_escalate_growth_sweep_failures(
+            await maybe_escalate_growth_sweep_failures(
                 self._escalation_queue,
                 self.journal,
                 self.project_id,
@@ -3337,66 +2980,6 @@ class TaskKnowledgeSync(BaseStage):
             run_id=run_id,
             journal=journal,
         ))
-
-    async def _maybe_queue_briefing_refresh_tasks(self, run_id: str = '') -> None:
-        """Best-effort: queue 'Refresh briefing' tasks for each briefing-known-gaps mismatch.
-
-        Silently skips if taskmaster is absent, or if project_id is not in
-        ``_BRIEFING_REFRESH_PROJECT_ALLOWLIST`` (reify-specific feature). Any
-        exception is caught and logged as a WARNING so a broken script can
-        never abort Stage 2.
-        """
-        if not self.taskmaster:
-            return
-        if self.project_id not in _BRIEFING_REFRESH_PROJECT_ALLOWLIST:
-            return
-        try:
-            mismatches = await _run_briefing_known_gaps_script(self.scope.project_root)
-            if not mismatches:
-                return
-            # Avoid a redundant get_tasks round-trip when the harness has
-            # already injected a FETCHED task tree into self.filtered_task_tree.
-            existing_tasks: list[dict] | None = None
-            tree = available_tree(self.filtered_task_tree)
-            if tree is not None:
-                existing_tasks = list(
-                    itertools.chain(tree.active_tasks, tree.done_tasks, tree.cancelled_tasks)
-                )
-            summary = await queue_briefing_refresh_tasks(
-                self.taskmaster,
-                self.scope.project_root,
-                mismatches,
-                existing_tasks=existing_tasks,
-                run_id=run_id,
-            )
-            # Extract values inside the try/except so a contract violation
-            # (e.g. summary being None due to a future refactor) is caught
-            # here rather than propagating out of this method.
-            created_ids = summary.get('created', [])
-            skipped_ids = summary.get('skipped', [])
-            failed_ids = summary.get('failed', [])
-        except Exception:
-            logger.warning(
-                'briefing_refresh_hook_failed',
-                exc_info=True,
-                extra={'project_root': self.project_root},
-            )
-            return
-        # Logging is intentionally outside the try/except above so a logging
-        # bug (e.g. a reserved-name collision in `extra`) surfaces as a real
-        # error rather than being swallowed as a misleading
-        # 'briefing_refresh_hook_failed' WARNING. Note: 'created' is a
-        # reserved LogRecord attribute (the timestamp), so we use
-        # 'created_ids'/'skipped_ids'/'failed_ids' here.
-        logger.info(
-            'briefing_refresh_tasks_queued',
-            extra={
-                'project_root': self.project_root,
-                'created_ids': created_ids,
-                'skipped_ids': skipped_ids,
-                'failed_ids': failed_ids,
-            },
-        )
 
     async def _resolve_task_tree(self) -> tuple[FilteredTaskTree, datetime]:
         """The task tree this payload renders, paired with the instant it was read.
@@ -3781,7 +3364,7 @@ class TaskKnowledgeSync(BaseStage):
                     'content': finding.get('description'),
                     # Hook B (task 2897 δ): carry the standing-decision
                     # annotation through this re-projection so it renders into
-                    # the Stage 2 payload (_format_flagged json.dumps verbatim);
+                    # the Stage 2 payload (format_flagged_items json.dumps verbatim);
                     # None when the finding was not adjudicated.
                     'standing_decision_id': finding.get('standing_decision_id'),
                 }
@@ -3793,7 +3376,7 @@ class TaskKnowledgeSync(BaseStage):
             appended += 1
         self._recon_report_systemic_polled = appended
 
-        flagged_text = _format_flagged(combined_flags, run_stage='stage2')
+        flagged_text = format_flagged_items(combined_flags, run_stage='stage2')
 
         # Stash for the post-run guard flow (task-2029 scenario b): run()'s
         # _apply_post_flight_guards joins report.stats['flag_deleted_records']
@@ -3881,7 +3464,7 @@ class TaskKnowledgeSync(BaseStage):
 ## Project: {self.project_id}
 
 {remediation_note}### Stage 1 Report Summary
-{_format_report(stage1_report)}
+{format_stage_report(stage1_report)}
 
 ### Stage 1 Flagged Items (Task-Relevant)
 {flagged_text}
@@ -3897,7 +3480,8 @@ Reconcile task state against memory:
 1. For completed tasks: verify knowledge was captured. If sparse, search for related memories \
 to check context, then write appropriate memories.
 2. For tasks whose assumptions were invalidated by Stage 1 findings: modify, re-scope, or \
-cancel tasks (set_task_status('cancelled')). Update dependent tasks.
+cancel tasks as the system prompt's cancelling rules direct: `{GET_CANCEL_CHILDREN_TOOL}` first, \
+then one `set_task_status` carrying `children`.
 3. For AI-generated tasks: cross-reference against knowledge graph for factual consistency.
 4. Attach memory_hints to tasks that would benefit from knowledge context at execution time. \
 Use entity references + semantic queries, NOT inline content. Request the ADDITIVE merge by \
@@ -4022,226 +3606,6 @@ For cross-project routing see "Known Projects" above.
         )
 
 
-class IntegrityCheck(BaseStage):
-    """Stage 3: Read-only cross-system consistency verification."""
-
-    # Active task tree — injected by harness before run() (mirrors Stage 1/2 wiring).
-    # Used by record_task_dump_spot_check to spot-check the cached task dump source.
-    filtered_task_tree: FilteredTaskTree | None = None
-
-    def get_system_prompt(self) -> str:
-        from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-
-        return STAGE3_SYSTEM_PROMPT
-
-    def get_disallowed_tools(self) -> list[str]:
-        return STAGE3_DISALLOWED
-
-    def get_report_schema(self) -> dict:
-        return STAGE3_REPORT_SCHEMA
-
-    async def run(
-        self,
-        events: list[ReconciliationEvent],
-        watermark: Watermark,
-        prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
-    ) -> StageReport:
-        """Execute Stage 3 and post-process with task-dump spot-check.
-
-        Calls super().run() first (LLM agent + report extraction), then:
-        1. Applies filter_task_count_snapshot_findings() to drop false-positive
-           findings that a task-count snapshot is missing or stale (no project
-           keeps one).  Records
-           report.stats['task_count_snapshot_findings_dropped'] = before - after.
-        2. Applies filter_false_phantom_task_creation_flags() to drop
-           phantom-tasks_created findings corroborated by a task that was
-           legitimately created in a different known project via cross-project
-           routing.  Records
-           report.stats['phantom_task_creation_findings_dropped'] = before - after.
-        3. Applies filter_contamination_ceiling_findings() to suppress
-           false-positive missing_knowledge/memory_stale findings asserting a
-           retired Stage-1 task-ID contamination-ceiling guardrail memory is
-           missing or stale, for projects whose ceiling is retired-by-design
-           (e.g. autopilot_video; task 2818/2826).  Records
-           report.stats['contamination_ceiling_findings_dropped'] = before - after.
-        4. Calls scan_cross_run_citations() and appends one finding per
-           confirmed-absent mem0 citation on a settled run's finding, recording
-           the scan's stage3_cross_run_* stats (task 5749).
-        5. Calls record_task_dump_spot_check() to record a non-destructive
-           observability stat when the cached task tree contains contamination
-           signals.
-
-        Mirrors MemoryConsolidator.run() override structure (Stage 1).
-        """
-        report = await super().run(
-            events, watermark, prior_reports, run_id, model=model,
-        )
-
-        # Layer 3 (finding-side) gate for task-count snapshot false positives.
-        # Mirrors the filter_stale_count_snapshot_corrections idiom in
-        # stages/memory_consolidator.py::MemoryConsolidator.run.
-        if report.items_flagged:
-            _before = len(report.items_flagged)
-            report.items_flagged = filter_task_count_snapshot_findings(report.items_flagged)
-            report.stats['task_count_snapshot_findings_dropped'] = (
-                _before - len(report.items_flagged)
-            )
-        else:
-            report.stats['task_count_snapshot_findings_dropped'] = 0
-
-        # Layer 3 (finding-side) gate for false phantom-tasks_created findings
-        # (task-2525): drop a finding only when a cited task is positively
-        # confirmed present in a different known project (cross-project routing).
-        if report.items_flagged:
-            _before = len(report.items_flagged)
-            report.items_flagged = await filter_false_phantom_task_creation_flags(
-                taskmaster=self.taskmaster,
-                known_projects=self.known_projects,
-                flags=report.items_flagged,
-            )
-            report.stats['phantom_task_creation_findings_dropped'] = (
-                _before - len(report.items_flagged)
-            )
-        else:
-            report.stats['phantom_task_creation_findings_dropped'] = 0
-
-        # Layer 3 (finding-side) gate for retired-contamination-ceiling false
-        # positives (task 2818/2826): for projects whose Stage-1 task-ID
-        # contamination ceiling is retired-by-design, drop
-        # missing_knowledge/memory_stale findings asserting the (correctly absent)
-        # ceiling guardrail memory is missing or stale.  Mirrors the two gates
-        # above.
-        if report.items_flagged:
-            _before = len(report.items_flagged)
-            report.items_flagged = filter_contamination_ceiling_findings(
-                report.items_flagged, project_id=self.project_id
-            )
-            report.stats['contamination_ceiling_findings_dropped'] = (
-                _before - len(report.items_flagged)
-            )
-        else:
-            report.stats['contamination_ceiling_findings_dropped'] = 0
-
-        scan = await scan_cross_run_citations(
-            self.journal, self.memory, project_id=self.project_id
-        )
-        report.items_flagged.extend(build_dangling_citation_finding(r) for r in scan.dangling)
-        report.stats.update(scan.as_stats(STAGE_STAT_PREFIX[self.stage_id]))
-
-        self.record_task_dump_spot_check(report)
-        return report
-
-    def record_task_dump_spot_check(self, report: StageReport) -> None:
-        """Spot-check the harness-injected filtered_task_tree for contamination signals.
-
-        If self.filtered_task_tree is set and was really fetched, builds a synthetic raw-dump dict from the
-        tree's task lists, runs detect_task_dump_contamination against it, and — when
-        contamination is detected — records report.stats['task_dump_spot_check'] and
-        emits a WARNING for operator triage.
-
-        Non-destructive: never empties the task tree or affects subsequent stages.
-        Only records the stat key when contaminated=True (clean cycles leave stats
-        untouched, matching the Stage 1 census-inconsistency pattern).
-        """
-        tree = available_tree(self.filtered_task_tree)
-        if tree is None:
-            return
-
-        # Build a synthetic dump from the tree's task lists, stamping self.project_id so
-        # the dump mirrors what get_tasks now returns (task-1661 envelope stamp).
-        #
-        # Note on project_mismatch signal: through this code path the dump is always
-        # stamped with self.project_id and compared against the same value, so
-        # project_mismatch can never be non-None here.  The stamped-project_id mismatch
-        # signal is delegated to the Stage-3 LLM via the prompt's cross_project_routing
-        # guard (stage3.py).  The title-plausibility heuristic (step_pattern_title_ids)
-        # remains the active in-process signal.
-        raw_tasks = list(tree.active_tasks) + list(tree.done_tasks) + list(tree.cancelled_tasks)
-        dump: dict = {'project_id': self.project_id, 'tasks': raw_tasks}
-
-        result = detect_task_dump_contamination(dump, expected_project_id=self.project_id)
-        if not result['contaminated']:
-            return
-
-        stat_payload = {
-            'contaminated': True,
-            'project_mismatch': result.get('project_mismatch'),
-            'step_pattern_title_ids': result.get('step_pattern_title_ids', []),
-        }
-        report.stats['task_dump_spot_check'] = stat_payload
-        logger.warning(
-            'reconciliation.task_dump_contamination',
-            extra={
-                'project_id': self.project_id,
-                'project_mismatch': result.get('project_mismatch'),
-                'step_pattern_title_ids': result.get('step_pattern_title_ids', []),
-            },
-        )
-
-    async def assemble_payload(
-        self,
-        events: list[ReconciliationEvent],
-        watermark: Watermark,
-        prior_reports: list[StageReport],
-    ) -> str:
-        stage1_report = prior_reports[0] if len(prior_reports) > 0 else None
-        stage2_report = prior_reports[1] if len(prior_reports) > 1 else None
-
-        flagged = []
-        if stage1_report:
-            flagged.extend(stage1_report.items_flagged)
-        if stage2_report:
-            flagged.extend(stage2_report.items_flagged)
-
-        flagged_text = _format_flagged(flagged, run_stage='stage3')
-        known_projects_section = render_known_projects_section(
-            self.known_projects, current_project_id=self.project_id
-        )
-
-        return f"""## Stage 3: Cross-System Integrity Check
-## Project: {self.project_id}
-
-### Stage 1 Report
-{_format_report(stage1_report)}
-
-### Stage 2 Report
-{_format_report(stage2_report)}
-
-### Items Flagged for Cross-System Verification ({len(flagged)})
-{flagged_text}{known_projects_section}
-
-## Your Task
-Verify consistency across all three systems:
-1. Spot-check: do recently modified tasks align with current memory state?
-2. Spot-check: do recently written memories align with task state?
-3. For flagged items: investigate and classify as consistent/inconsistent.
-4. Record each inconsistency with `mcp__recon-report__add_finding`. Inconsistencies found here \
-will be addressed in the next cycle's Stage 1 and Stage 2.
-
-{PROJECT_ID_GUIDELINE.format(project_id=self.project_id)}
-Use project_root="{self.project_root}" for tasks scoped to this project.
-"""
-
-
-def _format_report(report: StageReport | None) -> str:
-    if report is None:
-        return 'No report available.'
-    duration = (report.completed_at - report.started_at).total_seconds()
-    return (
-        f'Stage: {report.stage.value}\n'
-        f'Duration: {duration:.1f}s | LLM calls: {report.llm_calls} | '
-        f'Tokens: {report.tokens_used}\n'
-        f'Agent outcome: {report.agent_outcome or "unrecorded"}\n'
-        f'Stats: {json.dumps(report.stats, default=str)}\n'
-        f'Items flagged: {len(report.items_flagged)}'
-    )
-
-
-_FLAGGED_ITEMS_CHAR_BUDGET = 40_000
-
-
 def _inject_flag_id(flag: dict) -> dict:
     """Promote a Mem0 id to the canonical ``flag_id`` key if absent.
 
@@ -4299,72 +3663,6 @@ def _flag_content_fingerprint(item: dict) -> str | None:
     return content_fingerprint(text) if normalize_description(text) else None
 
 
-def _format_flagged(
-    items: list[dict],
-    *,
-    budget_chars: int = _FLAGGED_ITEMS_CHAR_BUDGET,
-    run_stage: str | None = None,
-) -> str:
-    """Render flagged items as a bullet list, capped by *budget_chars*.
-
-    Returns the rendered bullet-list text.  The per-render breakdown
-    (``rendered``, ``dropped``, ``first_item_fragmented``) is emitted in the
-    structured warning's ``extra`` when truncation fires — callers that need
-    telemetry should read it from the warning record, not the return value.
-
-    When *run_stage* is provided it is embedded in the warning's ``extra`` dict
-    so ops can correlate the drop to its call site without a separate
-    stage-specific shortfall warning.
-
-    Edge case: if the very first item's JSON alone exceeds *budget_chars*, a
-    truncated fragment is always rendered so the LLM receives at least some
-    signal rather than an opaque footer-only body.  The fragment is cut by
-    ``shared/elision.py::elide_at_word``, whose counted marker keeps the line
-    within *budget_chars*; a budget too small to hold that marker raises its
-    ``ValueError``.  ``rendered`` stays 0 (the fragment is not a full render) and the
-    warning's ``extra`` includes ``first_item_fragmented=True`` so
-    callers/telemetry can distinguish fragmented-first-item from all-dropped.
-    """
-    if not items:
-        return 'No flagged items.'
-    lines: list[str] = []
-    running_chars = 0
-    first_item_fragmented = False
-    for idx, item in enumerate(items):
-        json_str = json.dumps(item, default=str)
-        line = f'- {json_str}'
-        # +1 for the '\n' separator between lines
-        separator = 1 if lines else 0
-        if running_chars + separator + len(line) > budget_chars:
-            # Budget exceeded — stop and emit a truncation footer + warning.
-            if idx == 0:
-                # First item alone exceeds the budget.  Always show at least a
-                # truncated fragment so the LLM has some signal rather than an
-                # opaque footer-only body.
-                lines.append(f'- {elide_at_word(json_str, budget_chars - len("- "))}')
-                first_item_fragmented = True
-            dropped = len(items) - idx
-            # Footer shows only items that are completely absent (not the
-            # fragmented first item, which already appears as a truncated line).
-            completely_missing = dropped - (1 if first_item_fragmented else 0)
-            if completely_missing > 0:
-                lines.append(f'... and {completely_missing} more (truncated: char budget)')
-            extra: dict = {
-                'total': len(items),
-                'rendered': idx,
-                'dropped': dropped,
-                'budget_chars': budget_chars,
-                'first_item_fragmented': first_item_fragmented,
-            }
-            if run_stage is not None:
-                extra['run_stage'] = run_stage
-            logger.warning('reconciliation.flagged_items_truncated', extra=extra)
-            return '\n'.join(lines)
-        lines.append(line)
-        running_chars += separator + len(line)
-    return '\n'.join(lines)
-
-
 _DONE_PROVENANCE_SECTION_CHAR_BUDGET = 20_000
 
 
@@ -4390,7 +3688,7 @@ async def _render_done_provenance_section(
     - Without either: emits ``provenance: unknown (legacy)``.
 
     The section as a whole is additionally capped at *section_budget_chars*,
-    mirroring :func:`_format_flagged`'s pattern: once appending the next
+    mirroring :func:`format_flagged_items`'s pattern: once appending the next
     task's block would exceed the budget, rendering stops, a ``... and N
     more (truncated: section char budget)`` footer line is appended, and a
     ``reconciliation.done_provenance_section_truncated`` warning is logged
@@ -4655,193 +3953,3 @@ def select_tasks_needing_hint_attention(
         if _needs_hint_attention(t)
         and not has_live_claimant(t, claims_read_at, DEFAULT_CLAIMANT_HEARTBEAT_TTL)
     ]
-
-
-async def _run_briefing_known_gaps_script(project_root: ProjectRoot) -> list[dict] | None:
-    """Run reify's refresh_briefing_known_gaps.py in --json mode.
-
-    Returns a list of mismatch dicts when mismatches are present, an empty list
-    when none are found, or None when the script is absent (non-reify project),
-    the briefing file is missing, or the subprocess fails.
-
-    Exit codes:
-    - 0: no mismatches → return []
-    - 1: mismatches present → return parsed JSON list
-    - 2+: script error → log WARNING, return None
-    """
-    script_path = Path(project_root) / 'scripts' / 'refresh_briefing_known_gaps.py'
-    if not script_path.exists():
-        return None
-
-    briefing_path = Path(project_root) / 'review' / 'briefing.yaml'
-    if not briefing_path.exists():
-        return None
-
-    tasks_path = Path(project_root) / '.taskmaster' / 'tasks' / 'tasks.json'
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(script_path),
-            '--briefing',
-            str(briefing_path),
-            '--tasks',
-            str(tasks_path),
-            '--json',
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10.0)
-        except TimeoutError:
-            proc.kill()
-            logger.warning(
-                'briefing_known_gaps_script_timeout',
-                extra={'project_root': project_root},
-            )
-            return None
-    except FileNotFoundError:
-        logger.warning(
-            'briefing_known_gaps_script_not_found',
-            extra={'project_root': project_root},
-        )
-        return None
-    except Exception as exc:
-        logger.warning(
-            'briefing_known_gaps_script_error',
-            extra={'project_root': project_root, 'error': str(exc)},
-        )
-        return None
-
-    if proc.returncode not in (0, 1):
-        logger.warning(
-            'briefing_known_gaps_script_failed',
-            extra={
-                'project_root': project_root,
-                'returncode': proc.returncode,
-                'stderr': stderr.decode('utf-8', errors='replace')[:500],
-            },
-        )
-        return None
-
-    try:
-        return json.loads(stdout.decode('utf-8', errors='replace'))
-    except json.JSONDecodeError as exc:
-        logger.warning(
-            'briefing_known_gaps_script_bad_json',
-            extra={'project_root': project_root, 'error': str(exc)},
-        )
-        return None
-
-
-async def queue_briefing_refresh_tasks(
-    taskmaster: TaskBackendProtocol,
-    project_root: ProjectRoot,
-    mismatches: list[dict],
-    existing_tasks: list[dict] | None = None,
-    run_id: str = '',
-) -> dict:
-    """Create 'Refresh briefing: remove task N from known_gaps' tasks for each mismatch.
-
-    Each mismatch is a dict carrying the ``task_id`` still listed in a
-    briefing's known_gaps, its ``subproject``, its ``title``, and the gap
-    text ``what``; one refresh task is filed per mismatch.
-
-    Skips creation when a task with status 'pending' and the same canonical title
-    already exists (exact-title de-dup, case-sensitive string equality).
-
-    ``existing_tasks`` may be pre-supplied by the caller (e.g. derived from
-    the harness-injected ``filtered_task_tree``) to avoid a redundant
-    ``get_tasks`` round-trip.  When ``None``, the function fetches the tree
-    itself.
-
-    ``run_id`` is written into task metadata as ``_causation_id`` so the
-    created tasks are traceable back to the reconciliation run that filed them.
-
-    Returns ``{"created": [task_ids], "skipped": [task_ids], "failed": [task_ids]}``.
-    """
-    if existing_tasks is None:
-        existing_raw = await taskmaster.get_tasks(project_root=project_root)
-        existing_tasks = existing_raw.get('tasks', []) if isinstance(existing_raw, dict) else []
-    pending_titles = {t.get('title', '') for t in existing_tasks if t.get('status') == 'pending'}
-
-    created: list[str] = []
-    skipped: list[str] = []
-    failed: list[str] = []
-
-    task_metadata: str | None = (
-        json.dumps({'_causation_id': run_id, 'agent_id': 'recon-stage-task_knowledge_sync'})
-        if run_id
-        else None
-    )
-
-    for mismatch in mismatches:
-        task_id = str(mismatch.get('task_id', ''))
-        title = f'Refresh briefing: remove task {task_id} from known_gaps'
-
-        if title in pending_titles:
-            skipped.append(task_id)
-            continue
-
-        subproject = mismatch.get('subproject', '')
-        task_title = mismatch.get('title', '')
-        what = mismatch.get('what', '')
-        description = f'Subproject: {subproject}\nTask title: {task_title}\nGap: {what}'
-        try:
-            result = await taskmaster.add_task(
-                project_root=project_root,
-                title=title,
-                description=description,
-                metadata=task_metadata,
-            )
-            id_val = result.get('id') if isinstance(result, dict) else None
-            if isinstance(id_val, str) and id_val and id_val.strip() == id_val:
-                created.append(id_val)
-            else:
-                logger.warning(
-                    'briefing_refresh_add_task_unexpected_shape',
-                    extra={
-                        'project_root': project_root,
-                        'task_id': task_id,
-                        'result_type': type(result).__name__,
-                    },
-                )
-                failed.append(task_id)
-        except DuplicateCandidateKeyError as exc:
-            # The store's index-independent dedup guard (or, when the
-            # partial UNIQUE index is present, the index itself) rejected
-            # this insert as a duplicate of an existing non-cancelled row.
-            # PRD decision #3: a candidate_key collision is a successful
-            # dedup, not a failure -- fold it into `skipped` rather than
-            # `failed` so this direct add_task path (bypassing the curator
-            # entirely) matches the interceptor's combined resolution.
-            logger.info(
-                'briefing_refresh_add_task_deduped',
-                extra={
-                    'project_root': project_root,
-                    'task_id': task_id,
-                    'existing_id': exc.existing_id,
-                },
-            )
-            skipped.append(task_id)
-        except LeakedEnvelopeMarkupError as exc:
-            logger.warning(
-                'briefing_refresh_add_task_refused_leaked_markup',
-                extra={
-                    'project_root': project_root,
-                    'task_id': task_id,
-                    'column': exc.column,
-                    'fragment': exc.fragment,
-                    'recovered': exc.recovered,
-                },
-            )
-            failed.append(task_id)
-        except Exception:
-            logger.warning(
-                'briefing_refresh_add_task_failed',
-                exc_info=True,
-                extra={'project_root': project_root, 'task_id': task_id},
-            )
-            failed.append(task_id)
-
-    return {'created': created, 'skipped': skipped, 'failed': failed}

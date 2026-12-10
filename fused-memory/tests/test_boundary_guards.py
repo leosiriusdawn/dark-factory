@@ -37,7 +37,6 @@ from shared.uuid_prefix_guard import (
     ResolverUnavailable,
     UuidPrefixGuardMiddleware,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.server import markup_guard
@@ -49,7 +48,7 @@ from fused_memory.server.unknown_argument_guard import UnknownArgumentMiddleware
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import validate_full_uuid
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 _PROJECT_ID = 'dark_factory'
 _PROJECT_ROOT = '/project'
@@ -562,9 +561,7 @@ class TestMainInstallsTheUuidMember:
     ):
         """run_server's resolver is built per use, so a hot-reloaded collection prefix applies next call."""
         mem0 = FakeMem0({FULL: {'data': 'the dead repair', 'user_id': 'reify'}})
-        service = build_memory_service(mock_config)
-        monkeypatch.setattr(service, 'mem0', mem0)
-        monkeypatch.setattr(service, 'graphiti', FakeGraphiti())
+        service = build_memory_service(mock_config, graphiti=FakeGraphiti(), mem0=mem0)
         monkeypatch.setattr(service, 'find_mem0_deletion_tombstones', RecordingTombstones())
         resolve = per_use_prefix_resolver(service)
         loaded_prefix = mock_config.mem0.collection_prefix

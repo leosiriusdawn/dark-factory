@@ -58,6 +58,7 @@ from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
 )
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
+from reconciliation.stage_builders import build_stage, run_stage
 
 GATE_BACKLOG = 'reconciliation_stale_gate_backlog'
 HUMAN_OPERATOR = 'reconciliation_stale_human_operator'
@@ -1499,27 +1500,26 @@ _STAT_KEYS = (
 )
 
 
-def _make_consolidator(*, escalation_queue, taskmaster):
+def _make_consolidator(*, escalation_queue, taskmaster, **inputs):
     """Build a ``MemoryConsolidator`` wired for the sweep (mirrors test_stage1.py)."""
     memory_mock = AsyncMock()
     memory_mock.get_episodes = AsyncMock(return_value=[])
-    memory_mock.mem0 = AsyncMock()
-    memory_mock.mem0.get_all = AsyncMock(return_value={'results': []})
+    memory_mock.list_memories = AsyncMock(return_value={'results': []})
     memory_mock.get_status = AsyncMock(return_value={})
 
-    stage = MemoryConsolidator(
-        StageId.memory_consolidator,
-        memory_mock,
-        taskmaster,
-        AsyncMock(),  # journal
-        ReconciliationConfig(),
+    return build_stage(
+        MemoryConsolidator,
+        memory_service=memory_mock,
+        taskmaster=taskmaster,
+        journal=AsyncMock(),
+        config=ReconciliationConfig(),
         scope=ProjectScope(ProjectId('dark_factory'), ProjectRoot(DARK_ROOT)),
         known_projects=dict(KNOWN_PROJECTS),
+        episode_limit=5,
+        memory_limit=10,
+        escalation_queue=escalation_queue,
+        **inputs,
     )
-    stage.episode_limit = 5
-    stage.memory_limit = 10
-    stage._escalation_queue = escalation_queue
-    return stage
 
 
 async def _run_stage(stage, *, base_flags=None, dedup_mock=None):
@@ -1540,7 +1540,8 @@ async def _run_stage(stage, *, base_flags=None, dedup_mock=None):
             new=dedup_mock,
         ),
     ):
-        report = await stage.run(
+        report = await run_stage(
+            stage,
             events=[],
             watermark=Watermark(project_id='dark_factory'),
             prior_reports=[],
@@ -1654,8 +1655,11 @@ class TestMemoryConsolidatorOrphanedEscalationWiring:
         """
         queue = make_queue([make_escalation(task_id='650')])
         taskmaster = make_taskmaster({DARK_ROOT: {'master': {'650': 'done'}}})
-        stage = _make_consolidator(escalation_queue=queue, taskmaster=taskmaster)
-        stage.remediation_findings = [{'description': 'fix something'}]
+        stage = _make_consolidator(
+            escalation_queue=queue,
+            taskmaster=taskmaster,
+            remediation_findings=[{'description': 'fix something'}],
+        )
 
         report, _ = await _run_stage(stage)
 

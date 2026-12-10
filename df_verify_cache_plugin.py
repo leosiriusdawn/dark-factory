@@ -1,6 +1,8 @@
 """The verify-result cache's per-test observer: what each test read, as keyable
 repository inputs or as an unkeyable access, recorded for the offline lane and
-enforced on the task role (plans/verify-result-cache-prd.md § Per-test tier).
+enforced on the task role (plans/verify-result-cache-prd.md § Per-test tier);
+and its replayer, which deselects the tests a dispatcher's manifest decided to
+replay and reports what the session replayed and ran.
 
 Why recording rides coverage started at interpreter startup, what a
 recording keys a test by (session inputs and shared-fixture setups among
@@ -10,15 +12,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import builtins
 import functools
-import glob
 import importlib.util
-import inspect
 import io
-import ipaddress
 import json
-import linecache
 import os
 import pathlib
 import re
@@ -34,28 +31,42 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from functools import cached_property
 from pathlib import Path
-from types import FrameType, ModuleType
+from types import FrameType, MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Any
 
 import pytest
+
+import df_pytest_interception as interception
+import df_test_observer
 
 if TYPE_CHECKING:
     import coverage
 
 RECORD_ENV = 'DF_VERIFY_CACHE_RECORD'
+OBSERVE_ENV = 'DF_VERIFY_CACHE_OBSERVE'
+#: The absolute directory an observed session writes one observation file per worker into
+#: (df_observation_file.py), set by the audit runner (leaf O6b).
+OBSERVE_DIR_ENV = 'DF_VERIFY_CACHE_OBSERVE_DIR'
 RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
 ENFORCE_ENV = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
 ROLE_ENV = 'DF_VERIFY_ROLE'
 COVERAGE_ENV = 'COVERAGE_PROCESS_START'
+REPLAY_ENV = 'DF_VERIFY_CACHE_REPLAY'
+REPLAY_MANIFEST_FORMAT = 1
+VERDICT_FORMAT = 1
 REPO_STATE_MARKER = 'repo_state'
 SHARD_FORMAT = 2
 REPO_ROOT = Path(__file__).resolve().parent
 
 #: The plugin's own environment contract, hidden from every test so its child
-#: processes neither record nor enforce; DF_VERIFY_ROLE is verify's, not ours.
-_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV)
+#: processes neither record, enforce, replay nor observe; DF_VERIFY_ROLE is verify's, not ours.
+_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV, OBSERVE_ENV, OBSERVE_DIR_ENV)
 
 PLUGIN_NAME = 'df-verify-cache'
+REPLAY_PLUGIN_NAME = 'df-verify-cache-replay'
+_SESSION_ENV_HIDER_NAME = 'df-verify-cache-session-env-hidden'
+#: The config.workeroutput key an xdist worker hands its replayed nodeids to the controller under.
+_WORKER_REPLAYED = 'df_verify_cache_replayed'
 _MARKER_LINE = (
     f'{REPO_STATE_MARKER}: the test reads state outside the tracked tree (home, data/, the network, '
     'a subprocess in the repo); the verify-result cache never records or replays it'
@@ -69,6 +80,12 @@ _INFRASTRUCTURE_PACKAGES = (
 )
 _INFRASTRUCTURE_ROOT_FILES = ('df_verify_cache_plugin.py',)
 _TRANSPARENT_ROOT_FILES = ('df_pytest_isolation.py', 'df_pytest_child_env.py')
+#: The shared layer's wrappers run the test's own calls, so it is walked through too.
+_INTERCEPTION_FILE = os.path.abspath(interception.__file__)
+_OBSERVED_KINDS = frozenset({
+    interception.Read, interception.SourceLines, interception.Probe, interception.Stat, interception.Listing,
+    interception.Spawn, interception.Connect, interception.Bind,
+})
 _ENFORCEMENT_ADVICE = (
     'A test that reads outside the tracked tree, runs a subprocess in the repository or opens a network '
     f'connection must declare it with @pytest.mark.{REPO_STATE_MARKER} '
@@ -147,14 +164,19 @@ class Access:
 
 @dataclass(frozen=True)
 class Modes:
-    """What the environment asks of this session: record into *record_dir*, enforce, or neither."""
+    """What the environment asks of this session: record into *record_dir*,
+    enforce, replay the manifest at *replay*, observe each test (*observe_tests*)
+    and write the observations into *observation_dir*, or none of these."""
 
     record_dir: Path | None
     enforce: bool
+    replay: Path | None
+    observe_tests: bool = False
+    observation_dir: Path | None = None
 
     @property
-    def inert(self) -> bool:
-        return self.record_dir is None and not self.enforce
+    def records_or_enforces(self) -> bool:
+        return self.record_dir is not None or self.enforce
 
 
 class _Place(Enum):
@@ -233,18 +255,19 @@ def classify_subprocess(
     return Access(AccessKind.SUBPROCESS, target, read_class, f'subprocess runs in {place.value} at {target}')
 
 
-def classify_connect(family: int, address: object, scope: ObservationScope, *, bound: Collection[int]) -> Access:
-    """A connection to *address*: keyless only to a loopback port this process
-    bound, or to a unix socket under the session basetemp."""
+def classify_connect(connect: interception.Connect, scope: ObservationScope, *, bound: Collection[int]) -> Access:
+    """A connection: keyless only to a loopback port this process bound, or to a
+    unix socket under the session basetemp."""
+    family, address = connect.family, connect.address
     if family == socket.AF_UNIX and isinstance(address, str | bytes):
         target = os.fsdecode(address)
         if target.startswith('/') and _under(os.path.normpath(target), scope.test_tmp):
             return Access(AccessKind.CONNECT, target, ReadClass.SCRATCH, f'unix socket {target} under the session basetemp')
         return Access(AccessKind.CONNECT, target, ReadClass.UNKEYABLE, f'connection to unix socket {target}')
-    if family in (socket.AF_INET, socket.AF_INET6) and isinstance(address, tuple) and len(address) >= 2:
-        host, port = str(address[0]), address[1]
+    if connect.endpoint is not None:
+        host, port = connect.endpoint
         target = f'{host}:{port}'
-        if _is_loopback(host) and port in bound:
+        if connect.is_loopback and port in bound:
             return Access(AccessKind.CONNECT, target, ReadClass.SCRATCH, f'connection to {target}, a port this process bound')
         return Access(
             AccessKind.CONNECT, target, ReadClass.UNKEYABLE,
@@ -257,18 +280,50 @@ def modes_from_environ(environ: Mapping[str, str]) -> Modes:
     """The session's modes; a malformed variable is a usage error naming it."""
     record = _switch(environ, RECORD_ENV)
     enforce = _switch(environ, ENFORCE_ENV) and environ.get(ROLE_ENV) == 'task'
-    return Modes(_record_dir(environ) if record else None, enforce)
+    observe_tests = _switch(environ, OBSERVE_ENV)
+    return Modes(
+        _record_dir(environ) if record else None, enforce, _replay_manifest_path(environ),
+        observe_tests=observe_tests, observation_dir=_observation_dir(environ) if observe_tests else None,
+    )
 
 
 def arm_verify_cache_plugin(config: pytest.Config) -> None:
-    """Register the ``repo_state`` marker, and the observer when the environment
-    asks to record or enforce, from every test root's ``pytest_configure``."""
+    """Register the ``repo_state`` marker, the observer when the environment asks
+    to record or enforce, the test observer started at the plugin's import (or one
+    started now when none was) when it asks to observe tests, and the replayer when
+    it names a replay manifest, from every test root's ``pytest_configure``. A test
+    observer that cannot start still hides the variables."""
     if config.pluginmanager.has_plugin(PLUGIN_NAME) or _MARKER_LINE in config.getini('markers'):
         return
     config.addinivalue_line('markers', _MARKER_LINE)
     modes = modes_from_environ(os.environ)
-    if not modes.inert:
-        config.pluginmanager.register(_VerifyCachePlugin(modes), PLUGIN_NAME)
+    if modes.records_or_enforces:
+        plugin = _VerifyCachePlugin(modes)
+        config.pluginmanager.register(plugin, PLUGIN_NAME)
+        config.add_cleanup(interception.listen(_OBSERVED_KINDS, plugin._on_call))
+    if modes.observe_tests or modes.replay is not None:
+        config.pluginmanager.register(_SessionEnvHidden(), _SESSION_ENV_HIDER_NAME)
+    if modes.observe_tests:
+        observer = df_test_observer.arm(
+            config, REPO_ROOT, started=OBSERVER_STARTED_AT_IMPORT, observations=modes.observation_dir,
+        )
+        if isinstance(observer, df_test_observer.Observer) and modes.observation_dir is None:
+            print(f'{PLUGIN_NAME}: observing without {OBSERVE_DIR_ENV}: no observation file is written', file=sys.stderr)
+    if modes.replay is not None:
+        config.pluginmanager.register(_ReplayPlugin(read_replay_manifest(modes.replay), config), REPLAY_PLUGIN_NAME)
+
+
+class _SessionEnvHidden:
+    """Hides _SESSION_ONLY_ENV from each item of a session that traces its tests or replays, so no child process
+    observes or replays; a recording or enforcing session's own plugin hides them itself."""
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
+        hidden = _hide_session_env()
+        try:
+            return (yield)
+        finally:
+            os.environ.update(hidden)
 
 
 Classify = Callable[[ObservationScope], Access]
@@ -329,11 +384,9 @@ class _VerifyCachePlugin:
         if self._recorder is None:
             return (yield)
         self._observation = self._collection
-        saved = _install_patches(self)
         try:
             return (yield)
         finally:
-            _restore_patches(saved)
             self._observation = None
 
     def pytest_collection_finish(self, session: pytest.Session) -> None:
@@ -348,11 +401,9 @@ class _VerifyCachePlugin:
         if self._recorder is not None:
             self._recorder.enter(item)
         hidden = _hide_session_env()
-        saved = _install_patches(self)
         try:
             return (yield)
         finally:
-            _restore_patches(saved)
             os.environ.update(hidden)
             self._observation = None
             if self._recorder is not None:
@@ -395,14 +446,37 @@ class _VerifyCachePlugin:
         if self._recorder is not None:
             self._recorder.finish(session.config, self._scope, self._collection)
 
+    def _on_call(self, call: interception.Call, frame: FrameType | None) -> None:
+        if self._observation is None:
+            return
+        match call:
+            case interception.Read(path=path, base=base) | interception.Probe(path=path, base=base):
+                self.note_read(frame, path, base=base)
+            case interception.SourceLines():
+                self.note_source_read(frame, call.filename)
+            case interception.Stat():
+                self.note_direct_read(frame, call.path, base=call.base)
+            case interception.Listing():
+                self.note_listing(frame, call.path)
+            case interception.Spawn():
+                self.note_spawn(frame, call)
+            case interception.Connect():
+                self.note_connect(frame, call)
+            case interception.Bind():
+                self.note_bind(call)
+
     def note_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
         if self._watching(frame):
             self._note_read(path, base)
 
-    def note_direct_read(self, frame: FrameType, path: Any, *, base: str | None = None) -> None:
+    def note_direct_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
         """A read counted only when *frame*, its immediate caller, is the test's own code."""
-        if self._observation is not None and self._origins.own(frame):
+        if self._observation is not None and frame is not None and self._origins.own(frame):
             self._note_read(path, base)
+
+    def note_source_read(self, frame: FrameType | None, filename: str) -> None:
+        if self._watching(frame) and os.path.isabs(filename) and os.path.exists(filename):
+            self._note_read(filename, None)
 
     def _note_read(self, path: Any, base: str | None) -> None:
         try:
@@ -415,13 +489,13 @@ class _VerifyCachePlugin:
             functools.partial(_classify_absolute_read, existed=os.path.exists(target)), target, resolved,
         )
 
-    def note_spawn(self, frame: FrameType | None, arguments: Mapping[str, Any]) -> None:
+    def note_spawn(self, frame: FrameType | None, call: interception.Spawn) -> None:
         if not self._watching(frame):
             return
-        cwd = arguments.get('cwd')
+        cwd = call.cwd
         try:
             child_cwd = os.getcwd() if cwd is None else _anchored(cwd, None)
-            spawn = _spawn(arguments, child_cwd)
+            spawn = _spawn(call, child_cwd)
         except _BOOKKEEPING_FAILURES as exc:
             self._pend(functools.partial(_unplaced, AccessKind.SUBPROCESS, repr(cwd), _failure(exc)))
             return
@@ -440,13 +514,14 @@ class _VerifyCachePlugin:
             functools.partial(_classify_absolute_listing, existed=os.path.isdir(target)), target, resolved,
         )
 
-    def note_connect(self, frame: FrameType | None, family: int, address: object) -> None:
+    def note_connect(self, frame: FrameType | None, call: interception.Connect) -> None:
         if self._watching(frame):
-            self._pend(functools.partial(classify_connect, family, address, bound=self._bound))
+            self._pend(functools.partial(classify_connect, call, bound=self._bound))
 
-    def note_bind(self, sock: socket.socket) -> None:
-        if sock.family in (socket.AF_INET, socket.AF_INET6):
-            self._bound.add(sock.getsockname()[1])
+    def note_bind(self, call: interception.Bind) -> None:
+        endpoint = call.endpoint
+        if endpoint is not None:
+            self._bound.add(endpoint[1])
 
     def _watching(self, frame: FrameType | None) -> bool:
         return self._observation is not None and self._origins.attributed(frame)
@@ -607,6 +682,151 @@ class _Recorder:
             self._conftests = _loaded_conftests(item.config)
         item_path = os.path.realpath(item.path)
         return tuple(sorted(relpath for directory, relpath in self._conftests if _under_root(item_path, directory)))
+
+
+class ReplayDecision(StrEnum):
+    """A test's decision in a replay manifest; only HIT is deselected."""
+
+    HIT = 'hit'
+    WOULD_HIT = 'would_hit'
+    MISS = 'miss'
+
+
+@dataclass(frozen=True)
+class ReplayEntry:
+    """One manifest test: its decision, its key, and the recorded green a HIT
+    replays or a WOULD_HIT would have replayed."""
+
+    decision: ReplayDecision
+    key: str
+    evidence_event_id: int | None
+
+    def __post_init__(self) -> None:
+        if (self.evidence_event_id is None) != (self.decision is ReplayDecision.MISS):
+            raise ValueError(f'a {self.decision} test cannot carry evidence_event_id {self.evidence_event_id!r}')
+
+
+@dataclass(frozen=True)
+class ReplayManifest:
+    """The dispatcher's decisions for one session's tests by repo nodeid, and
+    the directory its verdict goes to."""
+
+    verdict_dir: Path
+    tests: Mapping[str, ReplayEntry]
+
+
+def read_replay_manifest(path: Path) -> ReplayManifest:
+    """The manifest at *path*; a usage error naming REPLAY_ENV and *path* when it cannot be read."""
+    try:
+        return _parse_manifest(json.loads(path.read_text(encoding='utf-8')))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise pytest.UsageError(f'{REPLAY_ENV}={path}: unreadable replay manifest: {type(exc).__name__}: {exc}') from exc
+
+
+def _parse_manifest(document: Any) -> ReplayManifest:
+    if not isinstance(document, dict):
+        raise TypeError(f'a replay manifest is a JSON object, got {type(document).__name__}')
+    if document.get('format') != REPLAY_MANIFEST_FORMAT:
+        raise ValueError(f'replay manifest format {document.get("format")!r}, expected {REPLAY_MANIFEST_FORMAT}')
+    verdict_dir, tests = document['verdict_dir'], document['tests']
+    if not isinstance(verdict_dir, str) or not os.path.isabs(verdict_dir):
+        raise ValueError(f'verdict_dir must be an absolute path, got {verdict_dir!r}')
+    if not isinstance(tests, dict):
+        raise TypeError(f'tests must map nodeids to decisions, got {type(tests).__name__}')
+    return ReplayManifest(
+        Path(verdict_dir), MappingProxyType({nodeid: _replay_entry(nodeid, raw) for nodeid, raw in tests.items()}),
+    )
+
+
+def _replay_entry(nodeid: str, raw: Any) -> ReplayEntry:
+    if not isinstance(raw, dict):
+        raise TypeError(f'{nodeid}: a test decision is a JSON object, got {type(raw).__name__}')
+    key, evidence = raw['key'], raw['evidence_event_id']
+    if not isinstance(key, str) or not (evidence is None or (isinstance(evidence, int) and not isinstance(evidence, bool))):
+        raise TypeError(f'{nodeid}: key is a string and evidence_event_id an integer or null, got {key!r}, {evidence!r}')
+    return ReplayEntry(ReplayDecision(raw['decision']), key, evidence)
+
+
+class _ReplayPlugin:
+    """Deselects the tests the manifest decided HIT, and has the reporting
+    process (the only process, or the xdist controller) write the session's
+    replays, each other manifest test's outcome and how many tests outside the
+    manifest ran as one verdict file.
+
+    xdist workers collect but never report, so each hands its replays to the
+    controller through config.workeroutput. The controller collects nothing,
+    so it learns outcomes from the reports workers forward. A session whose
+    every collected test replayed exits OK: pytest alone would call it empty."""
+
+    def __init__(self, manifest: ReplayManifest, config: pytest.Config) -> None:
+        self._manifest = manifest
+        self._config = config
+        self._workeroutput: dict[str, Any] | None = getattr(config, 'workeroutput', None)
+        self._replayed: dict[str, ReplayEntry] = {}
+        self._outcomes: dict[str, set[str]] = {}
+        self._ran_unlisted: set[str] = set()
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, session: pytest.Session, config: pytest.Config, items: list[pytest.Item]) -> None:
+        kept: list[pytest.Item] = []
+        replayed: list[pytest.Item] = []
+        for item in items:
+            nodeid = repo_nodeid(item)
+            entry = self._manifest.tests.get(nodeid)
+            if entry is not None and entry.decision is ReplayDecision.HIT:
+                self._replayed[nodeid] = entry
+                replayed.append(item)
+            else:
+                kept.append(item)
+        if replayed:
+            config.hook.pytest_deselected(items=replayed)
+            items[:] = kept
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if self._workeroutput is not None:
+            return
+        nodeid = _repo_node_path(self._config, report.nodeid)
+        if nodeid not in self._manifest.tests:
+            self._ran_unlisted.add(nodeid)
+            return
+        phases = self._outcomes.setdefault(nodeid, set())
+        if report.failed or report.outcome == 'rerun':
+            phases.add('failed')
+        elif report.when == 'call' and report.passed:
+            phases.add('passed')
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: Any, error: object) -> None:
+        for nodeid in getattr(node, 'workeroutput', {}).get(_WORKER_REPLAYED, ()):
+            entry = self._manifest.tests.get(nodeid)
+            if entry is not None and entry.decision is ReplayDecision.HIT:
+                self._replayed[nodeid] = entry
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        if self._workeroutput is not None:
+            self._workeroutput[_WORKER_REPLAYED] = sorted(self._replayed)
+            return
+        _write_atomically(self._manifest.verdict_dir / f'verdict-{os.getpid()}.json', self._verdict())
+        if session.exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and self._replayed:
+            session.exitstatus = pytest.ExitCode.OK
+
+    def _verdict(self) -> dict[str, Any]:
+        return {
+            'format': VERDICT_FORMAT,
+            'replayed': [
+                {'nodeid': nodeid, 'key': entry.key, 'evidence_event_id': entry.evidence_event_id}
+                for nodeid, entry in sorted(self._replayed.items())
+            ],
+            'outcomes': {nodeid: _folded_outcome(phases) for nodeid, phases in sorted(self._outcomes.items())},
+            'ran_unlisted': len(self._ran_unlisted),
+        }
+
+
+def _folded_outcome(phases: Collection[str]) -> str:
+    """'failed' if any phase failed or was rerun, else 'passed' if the call passed, else 'skipped'."""
+    if 'failed' in phases:
+        return 'failed'
+    return 'passed' if 'passed' in phases else 'skipped'
 
 
 def repo_nodeid(item: pytest.Item) -> str:
@@ -863,6 +1083,7 @@ class _OriginIndex:
         self._libraries = (
             *(os.fspath(root) for root in environment_roots),
             *(os.fspath(REPO_ROOT / name) for name in _TRANSPARENT_ROOT_FILES),
+            _INTERCEPTION_FILE,
         )
         self._origins: dict[str, _Origin] = {}
 
@@ -898,200 +1119,12 @@ class _OriginIndex:
         return _Origin.TEST
 
 
-def _observed_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_open(file: Any, mode: Any = 'r', *args: Any, **kwargs: Any) -> Any:
-        if _mode_reads(mode) and not isinstance(file, int):
-            plugin.note_read(sys._getframe(1), file)
-        return original(file, mode, *args, **kwargs)
-    return observed_open
-
-
-def _observed_path_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_path_open(self: pathlib.Path, mode: Any = 'r', *args: Any, **kwargs: Any) -> Any:
-        if _mode_reads(mode):
-            plugin.note_read(sys._getframe(1), self)
-        return original(self, mode, *args, **kwargs)
-    return observed_path_open
-
-
-def _observed_os_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_os_open(path: Any, flags: int, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
-        if _flags_read(flags) and not isinstance(path, int):
-            plugin.note_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
-        return original(path, flags, *args, dir_fd=dir_fd, **kwargs)
-    return observed_os_open
-
-
-def _observed_getlines(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    """linecache reads source through tokenize's own captured ``open``, or from
-    its cache with no open at all, so ``inspect.getsource`` of a body the test
-    never calls is seen here, where every source read lands."""
-    @functools.wraps(original)
-    def observed_getlines(filename: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(filename, str) and os.path.isabs(filename) and os.path.exists(filename):
-            plugin.note_read(sys._getframe(1), filename)
-        return original(filename, *args, **kwargs)
-    return observed_getlines
-
-
-def _observed_popen_init(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    signature = inspect.signature(original)
-
-    @functools.wraps(original)
-    def observed_popen_init(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> None:
-        try:
-            arguments = signature.bind(self, *args, **kwargs).arguments
-        except TypeError:
-            return original(self, *args, **kwargs)
-        plugin.note_spawn(sys._getframe(1), arguments)
-        return original(self, *args, **kwargs)
-    return observed_popen_init
-
-
-def _observed_listing(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_listing(path: Any = None, *args: Any, **kwargs: Any) -> Any:
-        if not isinstance(path, int):
-            plugin.note_listing(sys._getframe(1), '.' if path is None else path)
-        return original(*(() if path is None else (path,)), *args, **kwargs)
-    return observed_listing
-
-
-def _observed_bound_listing(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> staticmethod[..., Any]:
-    """Python 3.13's glob._StringGlobber binds os.scandir at class definition,
-    so pathlib's glob and rglob list through that attribute, not os's."""
-    return staticmethod(_observed_listing(original, plugin))
-
-
-def _observed_probe(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    """An existence probe is a read of the path: its oid, or its absence, keys it."""
-    @functools.wraps(original)
-    def observed_probe(path: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(path, str | bytes | os.PathLike):
-            plugin.note_read(sys._getframe(1), path)
-        return original(path, *args, **kwargs)
-    return observed_probe
-
-
-def _observed_stat(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    """A stat-class probe of a path, as an existence probe; *dir_fd* anchors a relative one."""
-    @functools.wraps(original)
-    def observed_stat(path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
-        if isinstance(path, str | bytes | os.PathLike):
-            plugin.note_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
-        return original(path, *args, dir_fd=dir_fd, **kwargs)
-    return observed_stat
-
-
-def _observed_direct_stat(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    """``os.stat``/``os.lstat`` are what the standard library itself stats with
-    (``realpath`` lstats every ancestor of the path it resolves), so only a
-    call the test's own code makes is a probe; the library's probing helpers
-    each carry their own patch."""
-    @functools.wraps(original)
-    def observed_direct_stat(path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
-        if isinstance(path, str | bytes | os.PathLike):
-            plugin.note_direct_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
-        return original(path, *args, dir_fd=dir_fd, **kwargs)
-    return observed_direct_stat
-
-
-def _observed_connect(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_connect(sock: socket.socket, address: Any) -> Any:
-        plugin.note_connect(sys._getframe(1), sock.family, address)
-        return original(sock, address)
-    return observed_connect
-
-
-def _observed_bind(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
-    @functools.wraps(original)
-    def observed_bind(sock: socket.socket, address: Any) -> None:
-        original(sock, address)
-        plugin.note_bind(sock)
-    return observed_bind
-
-
-_GLOBBER: type = getattr(glob, '_StringGlobber', object)
-
 #: The frame every event-loop callback, a Task's step included, runs under.
 _LOOP_CALLBACK = asyncio.events.Handle._run.__code__
-
-#: The os capability sets a caller may test a function's identity against.
-_OS_CAPABILITY_SETS: tuple[set[Callable[..., Any]], ...] = (
-    os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks, os.supports_effective_ids,
-)
-
-#: Every patch the observer installs for one item: owner, attribute, wrapper factory.
-#: asyncio's Unix subprocess transport spawns through subprocess.Popen, so the
-#: Popen patch covers it; asyncio.create_subprocess_* stay unpatched because
-#: orchestrator/tests/_spawn_seam_guard.py fails a test whose seam identity moves.
-_PATCHES: tuple[tuple[object, str, Callable[[Any, _VerifyCachePlugin], Callable[..., Any]]], ...] = (
-    (builtins, 'open', _observed_open),
-    (io, 'open', _observed_open),
-    (pathlib.Path, 'open', _observed_path_open),
-    (os, 'open', _observed_os_open),
-    (linecache, 'getlines', _observed_getlines),
-    (os, 'scandir', _observed_listing),
-    (os, 'listdir', _observed_listing),
-    (os.path, 'exists', _observed_probe),
-    (os.path, 'isfile', _observed_probe),
-    (os.path, 'isdir', _observed_probe),
-    (pathlib.Path, 'exists', _observed_probe),
-    (pathlib.Path, 'is_file', _observed_probe),
-    (pathlib.Path, 'is_dir', _observed_probe),
-    (pathlib.Path, 'stat', _observed_probe),
-    (os.path, 'lexists', _observed_probe),
-    (os.path, 'islink', _observed_probe),
-    (os.path, 'getsize', _observed_probe),
-    (os.path, 'getmtime', _observed_probe),
-    (os.path, 'getatime', _observed_probe),
-    (os.path, 'getctime', _observed_probe),
-    (os, 'access', _observed_stat),
-    (os, 'stat', _observed_direct_stat),
-    (os, 'lstat', _observed_direct_stat),
-    (subprocess.Popen, '__init__', _observed_popen_init),
-    (socket.socket, 'connect', _observed_connect),
-    (socket.socket, 'connect_ex', _observed_connect),
-    (socket.socket, 'bind', _observed_bind),
-    *(
-        ((_GLOBBER, 'scandir', _observed_bound_listing),)
-        if isinstance(vars(_GLOBBER).get('scandir'), staticmethod) else ()
-    ),
-)
-_MISSING = object()
 
 #: What the observer's own bookkeeping can raise (a removed cwd, a path the
 #: call itself will refuse); it is recorded, never raised into the test.
 _BOOKKEEPING_FAILURES = (OSError, ValueError, TypeError)
-
-
-def _install_patches(plugin: _VerifyCachePlugin) -> tuple[tuple[object, str, object], ...]:
-    """Install every patch; a wrapper joins each os capability set its original
-    is in, so ``os.stat in os.supports_follow_symlinks`` still answers True."""
-    saved = tuple((owner, attribute, vars(owner).get(attribute, _MISSING)) for owner, attribute, _wrap in _PATCHES)
-    for owner, attribute, wrap in _PATCHES:
-        original = getattr(owner, attribute)
-        wrapper = wrap(original, plugin)
-        for capabilities in _OS_CAPABILITY_SETS:
-            if original in capabilities and owner is not _GLOBBER:
-                capabilities.add(wrapper)
-        setattr(owner, attribute, wrapper)
-    return saved
-
-
-def _restore_patches(saved: tuple[tuple[object, str, object], ...]) -> None:
-    for owner, attribute, original in saved:
-        wrapper = vars(owner)[attribute]
-        for capabilities in _OS_CAPABILITY_SETS:
-            capabilities.discard(wrapper)
-        if original is _MISSING:
-            delattr(owner, attribute)
-        else:
-            setattr(owner, attribute, original)
 
 
 def _hide_session_env() -> dict[str, str]:
@@ -1101,13 +1134,11 @@ def _hide_session_env() -> dict[str, str]:
     return {name: os.environ.pop(name) for name in _SESSION_ONLY_ENV if name in os.environ}
 
 
-def _spawn(arguments: Mapping[str, Any], child_cwd: str) -> Spawn:
-    """What a Popen with bound *arguments*, run in *child_cwd*, was asked to run."""
-    argv = _argv_strings(arguments.get('args', ()))
-    env = arguments.get('env')
-    environ = os.environ if env is None else env
-    executable = arguments.get('executable')
-    program = os.fsdecode(executable) if isinstance(executable, str | bytes | os.PathLike) else (argv[0] if argv else '')
+def _spawn(call: interception.Spawn, child_cwd: str) -> Spawn:
+    """What the spawn *call*, run in *child_cwd*, was asked to run."""
+    argv = _argv_strings(call.args)
+    environ = os.environ if call.env is None else call.env
+    program = call.executable if call.executable is not None else (argv[0] if argv else '')
     return Spawn(
         argv=argv,
         git_locations=tuple(
@@ -1118,16 +1149,13 @@ def _spawn(arguments: Mapping[str, Any], child_cwd: str) -> Spawn:
     )
 
 
-def _argv_strings(args: object) -> tuple[str, ...]:
-    if isinstance(args, str | bytes | os.PathLike):
-        line = os.fsdecode(args)
-        try:
-            return tuple(shlex.split(line))
-        except ValueError:
-            return tuple(line.split())
-    if isinstance(args, Sequence):
-        return tuple(os.fsdecode(arg) for arg in args if isinstance(arg, str | bytes | os.PathLike))
-    return ()
+def _argv_strings(args: str | tuple[str, ...]) -> tuple[str, ...]:
+    if not isinstance(args, str):
+        return args
+    try:
+        return tuple(shlex.split(args))
+    except ValueError:
+        return tuple(args.split())
 
 
 def _argument_paths(argv: Sequence[str]) -> tuple[str, ...]:
@@ -1158,25 +1186,6 @@ def _runs_python(program: str, child_cwd: str, search_path: object) -> bool:
     except OSError:
         return False
     return first_line.startswith(b'#!') and b'python' in first_line
-
-
-def _mode_reads(mode: object) -> bool:
-    return isinstance(mode, str) and ('r' in mode or '+' in mode)
-
-
-def _flags_read(flags: int) -> bool:
-    if flags & os.O_ACCMODE == os.O_WRONLY:
-        return False
-    return not flags & (os.O_TRUNC | getattr(os, 'O_DIRECTORY', 0))
-
-
-def _dir_fd_path(dir_fd: int | None) -> str | None:
-    if dir_fd is None:
-        return None
-    try:
-        return os.readlink(f'/proc/self/fd/{dir_fd}')
-    except OSError:
-        return None
 
 
 def _enforcement_message(nodeid: str, unkeyable: list[Access]) -> str:
@@ -1286,15 +1295,6 @@ def _under_root(target: str, root: str) -> bool:
     return target == root or target.startswith(root.rstrip('/') + '/')
 
 
-def _is_loopback(host: str) -> bool:
-    if host == 'localhost':
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
 def _switch(environ: Mapping[str, str], name: str) -> bool:
     value = environ.get(name, '0')
     if value not in _SWITCH_VALUES:
@@ -1307,3 +1307,27 @@ def _record_dir(environ: Mapping[str, str]) -> Path:
     if not os.path.isabs(raw):
         raise pytest.UsageError(f'{RECORD_ENV}=1 needs {RECORD_DIR_ENV} set to an absolute directory, got {raw!r}')
     return Path(raw)
+
+
+def _observation_dir(environ: Mapping[str, str]) -> Path | None:
+    raw = environ.get(OBSERVE_DIR_ENV)
+    if raw is None:
+        return None
+    if not os.path.isabs(raw):
+        raise pytest.UsageError(f'{OBSERVE_DIR_ENV} names a directory by absolute path, got {raw!r}')
+    return Path(raw)
+
+
+def _replay_manifest_path(environ: Mapping[str, str]) -> Path | None:
+    raw = environ.get(REPLAY_ENV)
+    if raw is None:
+        return None
+    if not os.path.isabs(raw):
+        raise pytest.UsageError(f'{REPLAY_ENV} names a replay manifest by absolute path, got {raw!r}')
+    return Path(raw)
+
+
+#: Started at import so that what a conftest loads after importing the plugin is observed too.
+OBSERVER_STARTED_AT_IMPORT: df_test_observer.Observer | df_test_observer.NotObserving | None = (
+    df_test_observer.start(REPO_ROOT) if _switch(os.environ, OBSERVE_ENV) else None
+)

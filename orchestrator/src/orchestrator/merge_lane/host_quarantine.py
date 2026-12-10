@@ -4,9 +4,9 @@
 only writer of the shared quarantine set and of the per-host
 RunnerUnavailable tracker. Every other lane site asks it through a method:
 a RunnerUnavailable goes through :meth:`HostQuarantine.bench` or
-:meth:`HostQuarantine.quarantine_unreachable`, and a verdict divergence (the
-land-time cross-check, the drift detective) through
-:meth:`HostQuarantine.quarantine_divergent`.
+:meth:`HostQuarantine.quarantine_unreachable`, and the land-time
+cross-check's verdict divergence through
+:meth:`HostQuarantine.quarantine_divergent`.  The drift check benches no host.
 
 Lane-side, the set leaves this class only into the ``verify_runner.HostAllocator``
 it builds (:meth:`HostQuarantine.allocator_over`), which shares it BY
@@ -55,36 +55,6 @@ def _ssh_targets_by_runner(config: OrchestratorConfig) -> Mapping[str, str]:
     return {r.name: r.ssh_host for r in config.enabled_verify_runners}
 
 
-class _RunnerLookup:
-    """The runner handle of a tracked host, for one reprobe sweep.
-
-    Resolution asks ``allocator.remote_runner`` first, because a tracked host
-    may NOT be in the quarantine set — the strand shape
-    ``quarantined_remote_runners()`` structurally cannot report.  The
-    ``quarantined_remote_runners()`` fallback keeps pre-existing allocator
-    doubles (which predate ``remote_runner``) working.
-
-    The fallback map is loop-INVARIANT, so it is built AT MOST ONCE per
-    sweep, lazily on the first ``remote_runner`` miss (task 3043 amend).
-    Against a real HostAllocator ``remote_runner`` always resolves, so it is
-    never built and costs nothing; only the legacy-double path pays, and it
-    pays O(n_quarantined) per sweep instead of per tracked host.
-    """
-
-    def __init__(self, allocator: Any) -> None:
-        self._allocator = allocator
-        self._resolve = getattr(allocator, 'remote_runner', None)
-        self._fallback: dict[str, Any] | None = None
-
-    def __call__(self, name: str) -> Any:
-        runner = self._resolve(name) if self._resolve is not None else None
-        if runner is not None:
-            return runner
-        if self._fallback is None:
-            self._fallback = dict(self._allocator.quarantined_remote_runners())
-        return self._fallback.get(name)
-
-
 class HostQuarantine:
     """The lane's remote verify hosts out of the pool, and the sweep that brings them back.
 
@@ -119,7 +89,7 @@ class HostQuarantine:
         self,
         *,
         clock: ClockPort,
-        allocator: Callable[[], Any],
+        allocator: Callable[[], object],
         event_store: Callable[[], EventStore | None],
         escalation_queue: Callable[[], Any],
         deployed_sha: DeployedSha | None,
@@ -140,25 +110,18 @@ class HostQuarantine:
         self._verify_hosts = tuple(verify_hosts)
         # The set of remote runner names out of the verify pool: benched for
         # a RunnerUnavailable (tracked below) or quarantined for verdict
-        # divergence by the drift detective or the land-time cross-check
-        # (untracked).  Additive across submissions; the dedup'd L1
-        # escalation in DriftDetector is the durable cross-restart
-        # protection.  None-safe: empty here so bare-worker tests that don't
-        # set up remotes stay green.
+        # divergence by the land-time cross-check (untracked).  The drift
+        # check benches no host.  None-safe: empty here so bare-worker tests
+        # that don't set up remotes stay green.
         #
         # RESTART RE-TRUST WINDOW: an injected *quarantine* is owned by
         # the harness for the PROCESS lifetime (task 6670, PRD
         # plans/remote-task-leg-verify-prd.md decision 4, §12 Q4), shared by
         # reference with the task path's HostPool, so it survives an
         # in-process worker rebuild; the RU tracker below stays this worker's.
-        # It still resets to empty on a process restart: a remote that
-        # diverged (remote PASS / local FAIL) becomes re-eligible then.  The
-        # dedup'd L1 blocking escalation (submitted by DriftDetector before
-        # quarantine) is the cross-restart guard: an open
-        # verify_drift_divergence L1 halts the merge queue across restart via
-        # the normal EscalationQueue gate, so the re-trusted remote's verdict
-        # is never authoritative for real merges until the escalation is
-        # resolved.  Rely on that coupling rather than persisting the set.
+        # It still resets to empty on a process restart and nothing persists
+        # it, so a remote the cross-check quarantined (remote PASS / local
+        # FAIL) is eligible again after a restart.
         self._runner_quarantine: set[str] = set() if quarantine is None else quarantine
         # Task 6670: the harness's reader of task-path holds per remote host,
         # shown as task_held_by on the snapshot's host rows, and its hook for
@@ -204,7 +167,7 @@ class HostQuarantine:
     ) -> _Allocator:
         """A *factory* allocator over *remotes* sharing the quarantine set BY REFERENCE.
 
-        HostAllocator-driven (RunnerUnavailable) and DriftDetector-driven
+        HostAllocator-driven (RunnerUnavailable) and cross-check divergence
         quarantines then share one source of truth, and a bench here stops
         ``acquire_remote`` handing the host out with no allocator rebuild.
         """
@@ -246,6 +209,19 @@ class HostQuarantine:
         self._runner_ssh_targets = _ssh_targets_by_runner(config)
 
     # ── reads ────────────────────────────────────────────────────────────
+
+    def _host_allocator(self) -> HostAllocator | None:
+        """The worker's live allocator when it is a real HostAllocator, else None.
+
+        The one home of the type gate every allocator read in this class goes
+        through.  It is a TYPE check, not a defensive fail-soft: the worker
+        only ever builds a real HostAllocator, so in production this is None
+        only before one is built.  It exists because tests place ``MagicMock``
+        doubles in the worker's ``_host_allocator``; those answer every
+        attribute, so duck typing would let them crash or inject garbage.
+        """
+        allocator = self._allocator()
+        return allocator if isinstance(allocator, HostAllocator) else None
 
     def is_quarantined(self, name: str) -> bool:
         """Whether *name* is out of the verify pool, for any reason."""
@@ -337,10 +313,8 @@ class HostQuarantine:
         ``host_states()`` for the ``is_local`` flag, which materialised one
         dict per host on every call (task 3043 amend).
         """
-        allocator = self._allocator()
-        if isinstance(allocator, HostAllocator):
-            return allocator.local_name
-        return 'local'
+        allocator = self._host_allocator()
+        return 'local' if allocator is None else allocator.local_name
 
     def quarantine_unreachable(
         self, host: str, reason: str, now: float, *,
@@ -421,10 +395,10 @@ class HostQuarantine:
         )
 
     def quarantine_divergent(self, name: str) -> None:
-        """Take *name* out of the pool for a verdict divergence: the detective-control sink.
+        """Take *name* out of the pool for a verdict divergence: the cross-check's sink.
 
-        The land-time cross-check and the drift detective call it when a
-        remote's verdict disagrees with the local trust anchor's.  It opens NO
+        The land-time cross-check calls it when a remote's verdict disagrees
+        with the local trust anchor's.  It opens NO
         tracker entry, so the reprobe sweep never re-admits the host on mere
         reachability (Invariant 5): only an operator :meth:`clear` lifts it.
         """
@@ -524,14 +498,8 @@ class HostQuarantine:
           answer it, since an orphan has no slot to report.  Consequence:
           ``len(hosts)`` equals ``occupancy.hosts_total`` **plus** the number
           of orphan entries; with no orphans (the steady state) the two agree.
-        - The ``isinstance`` gate is a TYPE check, not a defensive fail-soft:
-          the worker's ``_ensure_host_allocator`` always constructs a real
-          :class:`~orchestrator.verify_runner.HostAllocator` and nothing else is
-          ever assigned in production, so the ``[]`` branch is unreachable
-          there.  It exists solely because the worker's ``_host_allocator``
-          carries a ``MagicMock`` double at 79 assignment sites across 15 test
-          files; those doubles answer every attribute, so ``hasattr``/duck-typing
-          would let them crash or inject garbage into this read-only path.
+        - An allocator that is not a HostAllocator reads as none
+          (:meth:`_host_allocator`).
         - ``task_held_by`` is the harness's task-hold reading for the host
           (``'task:<id>[,task:<id>]'``), else None.  It is independent of
           ``slot_state``: a task turn on a remote host takes no merge slot
@@ -540,8 +508,8 @@ class HostQuarantine:
           dispatched)".  Deliberately NOT a fabricated ``local`` entry — an
           absent allocator is a distinct fact from an idle one.
         """
-        allocator = self._allocator()
-        if not isinstance(allocator, HostAllocator):
+        allocator = self._host_allocator()
+        if allocator is None:
             return []
         holders = self._host_holder_reader() if self._host_holder_reader is not None else {}
 
@@ -643,17 +611,15 @@ class HostQuarantine:
 
         1. Probes via :meth:`probe_host` — ``runner.health()`` for an 'ru'
            bench, ensure-gate for a 'skew' one; a sticky bench is not probed.
-        2. **On success** (host recovered): if the slot is PARKED and the runner
-           exposes ``probe_clean``, re-admission additionally requires a clean
-           probe — PARK means "the cancel RPC failed, so a stale verify may
-           still be running there", and freeing the slot on mere reachability
-           could double-dispatch onto a host still churning on the previous
-           merge.  A dirty host stays tracked and parked so the NEXT sweep
-           retries it.  A PARKED host whose runner does NOT expose the optional
-           probe is re-admitted on reachability alone but **loudly** (WARNING) —
-           see the inline note: refusing would make it permanently
-           non-acquirable, and the arm is unreachable against a real
-           ``HostAllocator``.  Otherwise the host is **re-admitted** via
+        2. **On success** (host recovered): if the slot is PARKED,
+           re-admission additionally requires a clean ``probe_clean()`` —
+           PARK means "the cancel RPC failed, so a stale verify may still be
+           running there", and freeing the slot on mere reachability could
+           double-dispatch onto a host still churning on the previous merge.
+           A dirty host, or one whose runner cannot answer the probe, stays
+           tracked and parked so the NEXT sweep retries it, as in
+           ``HostAllocator.reprobe_parked_slots``.  Otherwise the host is
+           **re-admitted** via
            ``allocator.readmit`` — which un-quarantines *and* un-PARKs; plain
            ``clear_quarantine`` cannot recover a PARKED slot, since
            ``acquire_remote`` additionally requires ``_SLOT_FREE`` — then
@@ -668,22 +634,18 @@ class HostQuarantine:
            churn for a host that recovers in the same cycle it would have tripped
            the time-based threshold.
 
-        **Correctness invariant (Invariant 5)**: hosts quarantined for verdict
-        divergence — by :class:`DriftDetector`'s sampled parity check OR by the
-        land-time per-land cross-check in the post-merge verify (task 2822 fix
-        b) — go through :meth:`quarantine_divergent`, which adds to the same
-        quarantine set and never to ``self._runner_unavailable``, so
-        tracker-driven candidacy excludes them **by construction** rather than
-        by an explicit skip.  Clearing either on mere SSH reachability would
-        bypass the verdict parity gate; both stay quarantined until an operator
-        re-proves the host and clears it explicitly.
+        **Correctness invariant (Invariant 5)**: a host quarantined for
+        verdict divergence by the land-time per-land cross-check in the
+        post-merge verify (task 2822 fix b) goes through
+        :meth:`quarantine_divergent`, which adds to the same quarantine set and
+        never to ``self._runner_unavailable``, so tracker-driven candidacy
+        excludes it **by construction** rather than by an explicit skip.
+        Clearing it on mere SSH reachability would bypass the verdict parity
+        gate; it stays quarantined until an operator re-proves the host and
+        clears it explicitly.
 
-        Runner resolution (:class:`_RunnerLookup`) deliberately uses
-        ``getattr`` + a ``quarantined_remote_runners()`` fallback rather than
-        the ``isinstance(allocator, HostAllocator)`` gate used elsewhere in
-        this class: the reprobe suites drive this method through lightweight
-        allocator doubles that are not ``HostAllocator`` instances, and an
-        isinstance gate would make the sweep a silent no-op for them.
+        The sweep requires a HostAllocator, read through
+        :meth:`_host_allocator` like every allocator read in this class.
 
         The tracker is iterated as a **snapshot** because the sweep mutates it
         (``_record_runner_recovered``).  Per-host exceptions are caught so one
@@ -710,14 +672,13 @@ class HostQuarantine:
         3043 amend).  Every other record is a TRANSITION, at most one per
         episode, and is never throttled.
         """
-        allocator = self._allocator()
+        allocator = self._host_allocator()
         if allocator is None:
             self._warn_tracked_hosts_cannot_recover()
             return
-        runner_for = _RunnerLookup(allocator)
         for name, entry in list(self._runner_unavailable.items()):
             try:
-                await self._reprobe_host(name, entry, now, runner_for(name))
+                await self._reprobe_host(allocator, name, entry, now)
             except Exception:
                 logger.exception(
                     'reprobe_quarantined_hosts: unexpected error probing %r; skipping',
@@ -737,9 +698,10 @@ class HostQuarantine:
             )
 
     async def _reprobe_host(
-        self, name: str, entry: _HostUnavailability, now: float, runner: Any,
+        self, allocator: HostAllocator, name: str, entry: _HostUnavailability, now: float,
     ) -> None:
         downtime_s = now - entry.first_unavailable_at
+        runner = allocator.remote_runner(name)
         if runner is None:
             logger.warning(
                 'reprobe: host %r is tracked unavailable (down %.0fs) but has '
@@ -754,7 +716,7 @@ class HostQuarantine:
         # recovery path, avoiding a spurious open→immediate-resolve L1.
         evidence = await self.probe_host(name, runner)
         if evidence is not None:
-            await self._readmit_benched_host(name, runner, now, evidence=evidence)
+            await self._readmit_benched_host(allocator, name, runner, now, evidence=evidence)
         else:
             self._note_host_still_out(name, entry, now)
 
@@ -786,7 +748,8 @@ class HostQuarantine:
         return RecoveryEvidence.SSH_HEALTH_PROBE if await runner.health() else None
 
     async def _readmit_benched_host(
-        self, name: str, runner: Any, now: float, *, evidence: RecoveryEvidence,
+        self, allocator: HostAllocator, name: str, runner: Any, now: float, *,
+        evidence: RecoveryEvidence,
     ) -> bool:
         """Re-admit *name* on *evidence* unless its PARKED slot is not yet clean.
 
@@ -795,11 +758,8 @@ class HostQuarantine:
         ``probe_clean()``; a dirty host stays tracked and parked for the next
         sweep.  Returns whether the host was re-admitted.
         """
-        allocator = self._allocator()
-        _is_parked = getattr(allocator, 'is_parked', None)
-        _was_parked = bool(_is_parked(name)) if _is_parked is not None else False
-        _park_epoch = getattr(allocator, 'park_epoch', None)
-        _probed_epoch = _park_epoch(name) if _park_epoch is not None else None
+        _was_parked = allocator.is_parked(name)
+        _probed_epoch = allocator.park_epoch(name)
         entry = self._runner_unavailable.get(name)
         downtime_s = now - entry.first_unavailable_at if entry is not None else 0.0
         if _was_parked and not await self._parked_slot_is_clean(name, runner, downtime_s):
@@ -816,23 +776,7 @@ class HostQuarantine:
         return True
 
     async def _parked_slot_is_clean(self, name: str, runner: Any, downtime_s: float) -> bool:
-        _probe_clean = getattr(runner, 'probe_clean', None)
-        if _probe_clean is None:
-            # FAIL-OPEN, but never SILENTLY (task 3043 amend).  Refusing would
-            # make such a host PERMANENTLY non-acquirable; and against a real
-            # HostAllocator it is unreachable, since cancel_and_release (the
-            # only PARK writer) calls probe_clean() on that very path.
-            logger.warning(
-                'reprobe: host %r is reachable again after %.0fs and its '
-                'slot is PARKED, but its runner (%s) exposes no '
-                'probe_clean() — re-admitting on reachability ALONE; a '
-                'stale verify could still be running there',
-                name,
-                downtime_s,
-                type(runner).__name__,
-            )
-            return True
-        if await _probe_clean():
+        if await runner.probe_clean():
             return True
         logger.info(
             'reprobe: host %r is reachable again after %.0fs but its '
@@ -900,13 +844,8 @@ class HostQuarantine:
         so the task pool re-offers the host (task 6670).  Returns whether the
         host was re-admitted.
         """
-        allocator = self._allocator()
-        _readmit = getattr(allocator, 'readmit', None)
-        if _readmit is None:
-            if allocator is None:
-                return False
-            allocator.clear_quarantine(name)
-        elif not _readmit(name, expect_epoch=expect_epoch):
+        allocator = self._host_allocator()
+        if allocator is None or not allocator.readmit(name, expect_epoch=expect_epoch):
             return False
         entry = self._runner_unavailable.get(name)
         downtime_s = now - entry.first_unavailable_at if entry is not None else 0.0
@@ -957,17 +896,13 @@ class HostQuarantine:
             ),
             'was_sticky': bool(entry is not None and entry.sticky),
         }
-        allocator = self._allocator()
-        runner = (
-            allocator.remote_runner(name)
-            if isinstance(allocator, HostAllocator) else None
-        )
-        if runner is None:
+        allocator = self._host_allocator()
+        if allocator is None or (runner := allocator.remote_runner(name)) is None:
             return {**result, 'reason': f'{name!r} is not a remote verify host of this worker'}
         if entry is None and not quarantined:
             return {**result, 'reason': f'{name!r} is not benched'}
         if not await self._readmit_benched_host(
-            name, runner, self._clock.now(), evidence=RecoveryEvidence.OPERATOR_CLEAR,
+            allocator, name, runner, self._clock.now(), evidence=RecoveryEvidence.OPERATOR_CLEAR,
         ):
             return {
                 **result,
@@ -994,8 +929,8 @@ class HostQuarantine:
 
     async def _reprobe_untracked_parked_slots(self) -> None:
         """Free PARKED hosts the tracker sweep cannot see; tracked ones stay its job."""
-        allocator = self._allocator()
-        if not isinstance(allocator, HostAllocator):
+        allocator = self._host_allocator()
+        if allocator is None:
             return
         await allocator.reprobe_parked_slots(
             exclude=frozenset(self._runner_unavailable),
@@ -1008,8 +943,8 @@ class HostQuarantine:
         verdict divergence included) is skipped.  Each launch's reap-stamp
         reading goes to the gate reaper watch (task 8520).
         """
-        allocator = self._allocator()
-        if not isinstance(allocator, HostAllocator):
+        allocator = self._host_allocator()
+        if allocator is None:
             return
         last = self._last_gate_reap_at
         if last is not None and now - last < self.GATE_REAP_INTERVAL_SECS:

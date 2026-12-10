@@ -207,6 +207,13 @@ gives. A chain verify that raises marks its owner the same way, and a gate-rebas
 marks its own task. `_chain_halving_state`, `select_chain_depth` and `next_halving_state` are retired. (D6 as
 first ruled, a suspect list searched by halving, never landed.)
 
+Amended 2026-12-10, task 11051 (plans/merge-pool-batches-prd.md task rho, L5/L9/D13): the un-chained mark is
+replaced by 'alone' in `orchestrator/src/orchestrator/merge_lane/batch_state.py::BatchState`, keyed by request
+and restored at start from `merge_batch_state` rows. Members of a red batch that were new verify alone as one
+red set, members that were cleared become new; when one of a red set is blocked on its own red verify the
+others are new requests again. A raised batch verify sends its owner alone and a gate-rebased head (D3) goes
+alone, both until they leave the lane. Task 11047's file-backed set is removed.
+
 **D7. Depth from a rolling pass-rate estimate, no fixed cap.** p̂ = per-item pass estimate from the last 30
 tip verdicts of the rounds the policy sized, p̂ = pass_rate^(1/mean k). A round the policy did not size (a
 marked task's verify alone, a dispatch that may not chain, the kill switch) is not counted, by the live fold
@@ -391,7 +398,9 @@ the queue, with basis `no_estimate`. Red-chain isolation is not policy state: it
 small Python helper `scripts/hook_module_checks.py` that imports `verify_plan.effective_merge_module_configs`
 and prints the commands for the staged paths; the hook runs them; exit non-zero blocks the commit with the
 module and command named. The screen leg runs `scripts/merge_screen.yaml`'s node ids with plain `pytest`
-(no `run_node_ids` dependency).
+(no `run_node_ids` dependency). Since task 12714 (2026-12-04) the helper also lists `reader:<id>` units from
+`scripts/hook_file_readers.yaml`, the one home of the tracked-file → tests map: a staged file an entry's
+patterns match runs that entry's node ids, scoped exactly as a screen check is.
 
 ## 7. Boundary-test sketch (B + H)
 

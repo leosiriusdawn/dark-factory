@@ -45,9 +45,9 @@ MCP ``resolve_issue`` path. Direct-queue paths also auto-close L2s, gated by
 MEMBERSHIP rather than by class, so the category denylist does not bind them:
 
 - ``orchestrator/src/orchestrator/sentinel_alarm_wrappers.py::discharge_sentinel_wrappers``,
-  called by ``recovery_emission.py::resolve_recovery_veto_streak_escalation``
-  and ``zero_progress_requeue.py::resolve_zero_progress_requeue_alert``,
-  resolves an L2 of ANY category whose every member is an already-resolved
+  called by ``recovery_emission.py::resolve_recovery_veto_streak_escalation``,
+  ``zero_progress_requeue.py::resolve_zero_progress_requeue_alert`` and
+  ``progress_age.py::ProgressAgeDetector``, resolves an L2 of ANY category whose every member is an already-resolved
   alarm of the resolving detector's own class;
 - ``orchestrator/src/orchestrator/offline_lane_escalations.py::release_lane_record``
   resolves an L2 whose only member is the lane's own released record.
@@ -58,7 +58,7 @@ Task 4541 adds ``PROMOTE_SENTINEL_BOUND_ROLES``, keyed on the agent_role of
 the records being PROMOTED rather than on the caller's identity, so unlike
 the tables above it binds header-less callers too. Tasks 6861 and 5880 bind
 the offline lane's records and the zero-progress requeue alarm by the same
-rule.
+rule, and task 3171 the progress-age alarm.
 
 Task 8422 adds ``POLICY_TABLE`` (PRD ``plans/decision-stream-prd.md`` §5.1):
 the ONE enumeration of escalation policy classes. Each :class:`PolicyRow`
@@ -70,6 +70,12 @@ given queue is a per-queue :class:`ClassSwitch` held outside this module.
 Two more identified callers read it: ``EXECUTOR_IDENTITY`` (levels {0,1,2},
 every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
 (full levels, denied only by :func:`coordinator_denied`).
+
+Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
+auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
+directly or through an L2's cascade, enforced by
+``escalation/src/escalation/policy_gate.py::residue_close_refusal`` from ``resolve_issue`` and,
+for the executor's claim, ``claim_policy_class``.
 """
 
 from __future__ import annotations
@@ -109,9 +115,27 @@ ROLE_LEVEL_ALLOWLIST: dict[str, frozenset[int]] = {
     EXECUTOR_IDENTITY: frozenset({0, 1, 2}),
 }
 
-# Identities refused when they assert ruled_by_human=True: neither seat is a
-# human (plans/instruments-honesty-prd.md decision 9).
-RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+# The identified automated seats. The policies below that refuse them are
+# denylists and fail open, so a new rotation identity must join this set.
+AUTOMATED_SEATS: frozenset[str] = frozenset({_WATCHER_AUTO_IDENTITY, EXECUTOR_IDENTITY})
+
+# Identities refused when they assert ruled_by_human=True: no automated seat is
+# a human (plans/instruments-honesty-prd.md decision 9).
+RULED_BY_HUMAN_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+# No automated seat can run `/cancel-with-children <parent> --late`, the only disposition
+# of a residue record's children (plans/cancel-with-children-prd.md §4.11, D8).
+RESIDUE_CLOSE_FORBIDDEN: frozenset[str] = AUTOMATED_SEATS
+
+
+def residue_close_blockers(identity: str | None, records: Iterable[Escalation]) -> tuple[Escalation, ...]:
+    """The pending cancel-children residue records among *records* that *identity* may not archive.
+
+    The caller passes the resolve or claim target plus its readable cascade members; order is kept.
+    """
+    if identity not in RESIDUE_CLOSE_FORBIDDEN:
+        return ()
+    return tuple(record for record in records if record.status == 'pending' and record.cancel_children)
 
 # Identities permitted to mint a new L2 via promote_to_l2. Header-less
 # (absent identity) callers are unaffected — this only gates identified
@@ -129,8 +153,9 @@ PROMOTE_ALLOWED: frozenset[str] = frozenset({
 # on that task, so the alarm about a hold becomes part of the hold
 # (esc-5469-11).
 # Must equal orchestrator.recovery_emission.RECOVERY_VETO_STREAK_ROLE,
-# orchestrator.offline_lane_escalations.LANE_ESCALATION_ROLE and
-# orchestrator.zero_progress_requeue.ZERO_PROGRESS_REQUEUE_ROLE; the full WHY is
+# orchestrator.offline_lane_escalations.LANE_ESCALATION_ROLE,
+# orchestrator.zero_progress_requeue.ZERO_PROGRESS_REQUEUE_ROLE and
+# orchestrator.progress_age.PROGRESS_AGE_ROLE; the full WHY is
 # at orchestrator/src/orchestrator/recovery_emission.py::
 # RECOVERY_VETO_STREAK_SENTINEL_PREFIX. Duplicated (not imported) to preserve
 # the escalation -> orchestrator layer direction; each member is pinned in
@@ -139,6 +164,7 @@ PROMOTE_SENTINEL_BOUND_ROLES: frozenset[str] = frozenset({
     'orchestrator-recovery-veto-streak',
     'orchestrator-offline-lane',
     'orchestrator-zero-progress-requeue',
+    'orchestrator-progress-age',
 })
 
 
@@ -429,15 +455,6 @@ _MOVED_ROWS: tuple[PolicyRow, ...] = (
         'owner_finding_appended', _ANY_RECORD,
         _actions(_A.UPDATE_TASK_AMENDMENT, _A.CLOSE_ONLY),
         (_any_of(_TASK_CITE), _any_of(r'status\s*[=:]\s*pending'), _any_of(r'\bappend')),
-    ),
-    # Class 1a's TRUE arm closes the gate record, as humans always did (Leo,
-    # 2026-11-09, sitting item 522). Item 11, cancelling the router-spawned
-    # task, has no row and stays interactive-only: docs/escalation-standing-policy.md
-    # '## First-tranche candidate classes' says why.
-    PolicyRow(
-        'completion_claim_true', _categories(_C.UNVERIFIED_COMPLETION_CLAIM),
-        _actions(_A.CLOSE_ONLY),
-        (_any_of(r'status\s*[=:]\s*done'), _any_of(_SHA), _any_of(*_ANCESTOR)),
     ),
     # The three task-2630 carve-out classes; L2_AUTO_CLOSE_ALLOWLIST below
     # orders them for the auto-watcher.

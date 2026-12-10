@@ -15,7 +15,16 @@ from typing import Any
 
 from graphiti_core.driver.driver import GraphDriver
 from graphiti_core.edges import EntityEdge, get_entity_edge_from_record
-from graphiti_core.models.edges.edge_db_queries import get_entity_edge_return_query
+
+from fused_memory.backends.falkor_projected_read import read_projected
+
+ENTITY_EDGE_RETURN = (
+    'e.uuid AS uuid, n.uuid AS source_node_uuid, m.uuid AS target_node_uuid,'
+    ' e.group_id AS group_id, e.created_at AS created_at, e.name AS name,'
+    ' e.fact AS fact, e.episodes AS episodes, e.expired_at AS expired_at,'
+    ' e.valid_at AS valid_at, e.invalid_at AS invalid_at,'
+    ' e {.*, fact_embedding: NULL} AS attributes'
+)
 
 
 def bind_entity_endpoints(edges: str, filter_queries: Sequence[str] = ()) -> str:
@@ -38,17 +47,11 @@ async def read_entity_edges(
     """Run *edges* (Cypher leaving ``e`` bound, one row per edge) and return the entity edges.
 
     *filter_queries* are ANDed onto the ``:Entity`` endpoint checks.  Without
-    *limit* every row is returned.  The projection and record parsing are
-    graphiti's own.
+    *limit* every row is returned.  The columns and record parsing are
+    graphiti's own; the fact embedding is nulled server-side because graphiti
+    drops it from the parsed edge anyway.
     """
-    ranking = f' ORDER BY {order_by}' if order_by else ''
-    cap = ''
-    if limit is not None:
-        cap = ' LIMIT $limit'
-        params['limit'] = limit
-    cypher = (
-        f'{bind_entity_endpoints(edges, filter_queries)}'
-        f' RETURN {get_entity_edge_return_query(driver.provider)}{ranking}{cap}'
+    return await read_projected(
+        driver, bind_entity_endpoints(edges, filter_queries), ENTITY_EDGE_RETURN,
+        get_entity_edge_from_record, order_by=order_by, limit=limit, params=params,
     )
-    records, _, _ = await driver.execute_query(cypher, routing_='r', **params)
-    return [get_entity_edge_from_record(record, driver.provider) for record in records]

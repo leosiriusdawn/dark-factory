@@ -48,13 +48,11 @@ TESTS_SCRIPTS = ModuleConfig(
 # globbing a directory: the whole-tree census guard would read this module as a scanner.
 _GUARD_SOURCE = (
     'import pytest\n'
-    'from _orch_helpers import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
-    'pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)\n'
+    'pytestmark = pytest.mark.whole_tree_guard\n'
 )
 _DESELECTED_GUARD_SOURCE = (
     'import pytest\n'
-    'from _orch_helpers import WHOLE_TREE_SCAN_TEST_TIMEOUT\n'
-    'pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.warm_lane_bash]\n'
+    'pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.warm_lane_bash]\n'
 )
 GUARD_A = 'orchestrator/tests/test_guard_a.py'
 GUARD_B = 'orchestrator/tests/test_guard_b.py'
@@ -227,10 +225,10 @@ class TestPlanShape:
 class TestWholeTreeGuardFamily:
 
     def test_it_is_public_and_sorted(self) -> None:
-        assert whole_tree_guard_family('orchestrator', _list_pkg_tests, _reader()) == (GUARD_A, GUARD_B)
+        assert whole_tree_guard_family(('orchestrator',), _list_pkg_tests, _reader()) == (GUARD_A, GUARD_B)
 
     def test_no_lister_enumerates_nothing(self) -> None:
-        assert whole_tree_guard_family('orchestrator', None, _reader()) == ()
+        assert whole_tree_guard_family(('orchestrator',), None, _reader()) == ()
 
 
 class TestNarrowGateDecision:

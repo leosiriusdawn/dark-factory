@@ -28,6 +28,7 @@ from orchestrator.artifacts import (
     PlanNotConfirmed,
     PlanState,
     TaskArtifacts,
+    drops_not_redeclared,
     plan_base_commit,
     plan_task_text_fp,
 )
@@ -40,6 +41,8 @@ from orchestrator.mcp.plan_tools import (
     _record_descoped_step,
     _update_plan_metadata,
 )
+
+pytestmark = pytest.mark.medium
 
 _FIXTURES = Path(__file__).parent / 'fixtures'
 
@@ -442,6 +445,48 @@ class TestWithFiles:
         after = Plan.from_json(LIVE_SHAPED_PLAN).with_files(['b.py'], owner='scope', at=_LATER)
         assert after.lifecycle.session_id == 'scope'
         assert after.lifecycle.created_at == LIVE_SHAPED_PLAN['_created_at']
+
+    def test_re_declaring_a_dropped_path_forgets_its_drop_record(self):
+        before = Plan.from_json({**LIVE_SHAPED_PLAN, 'dropped_files': copy.deepcopy(_DROPS)})
+        after = before.with_files(['a.py', 'b.py'], owner=LIVE_SHAPED_PLAN['_session_id'], at=_LATER)
+        document = after.to_json()
+        assert document['files'] == ['a.py', 'b.py']
+        assert document['dropped_files'] == [{'path': 'c.py', 'reason': 'r'}]
+        assert after.state is PlanState.STAMPED
+        assert after.lifecycle == before.lifecycle
+
+    def test_a_files_edit_that_re_declares_no_drop_leaves_dropped_files_alone(self):
+        before = Plan.from_json({**LIVE_SHAPED_PLAN, 'dropped_files': copy.deepcopy(_DROPS)})
+        after = before.with_files(['a.py'], owner=LIVE_SHAPED_PLAN['_session_id'], at=_LATER)
+        assert after.to_json()['dropped_files'] == _DROPS
+
+    def test_a_malformed_dropped_files_value_is_left_as_is(self):
+        before = Plan.from_json({**LIVE_SHAPED_PLAN, 'dropped_files': 'b.py'})
+        after = before.with_files(['b.py'], owner=LIVE_SHAPED_PLAN['_session_id'], at=_LATER)
+        assert after.to_json()['dropped_files'] == 'b.py'
+
+
+_DROPS: list[dict[str, str]] = [
+    {'path': 'b.py', 'reason': 'needed no change', 'grant_step': 'grant-esc-1-1'},
+    {'path': 'c.py', 'reason': 'r'},
+]
+
+
+class TestDropsNotRedeclared:
+    def test_keeps_the_drops_whose_path_is_not_re_declared(self):
+        assert drops_not_redeclared(_DROPS, {'b.py'}) == [{'path': 'c.py', 'reason': 'r'}]
+
+    def test_reads_frozen_drop_records_alike(self):
+        frozen = Plan.from_json({**LIVE_SHAPED_PLAN, 'dropped_files': _DROPS}).body['dropped_files']
+        kept = drops_not_redeclared(frozen, {'c.py'})
+        assert [dict(entry) for entry in kept] == [_DROPS[0]]
+
+    def test_keeps_a_non_mapping_entry(self):
+        assert drops_not_redeclared(['b.py', {'path': 'b.py'}], {'b.py'}) == ['b.py']
+
+    @pytest.mark.parametrize('value', ['b.py', None, {'path': 'b.py'}])
+    def test_a_non_sequence_holds_no_drops(self, value: object):
+        assert drops_not_redeclared(value, {'b.py'}) == []
 
 
 class TestRevalidated:

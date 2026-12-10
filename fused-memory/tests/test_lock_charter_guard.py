@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 import shared.locking as shared_locking
 from _census_helpers import census_lines
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.gitignored_deliverable_guard import (
     GitignoredDeliverableFinding,
@@ -28,7 +28,7 @@ from fused_memory.middleware.lock_charter_guard import (
     lock_charter_error,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _SOURCE = 'lock_charter_guard.extract_files'
 

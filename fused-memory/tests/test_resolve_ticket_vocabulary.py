@@ -15,7 +15,6 @@ import pytest_asyncio
 from _fastmcp_tool_result import tool_result_dict
 from _fm_git_repos import _init_git_repo
 from _fused_memory_tool_surface import FUSED_MEMORY_TOOL_PREFIX, registered_fused_memory_tools
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import CuratorConfig, TaskmasterConfig
@@ -34,12 +33,13 @@ from fused_memory.middleware.ticket_store import (
     TicketStatus,
     TicketStore,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation import recon_self_model
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
+from fused_memory.server.read_deadline import ReadDeadline
 from fused_memory.server.tools import create_mcp_server
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 WAIT_SECONDS = 30.0
 
@@ -138,14 +138,11 @@ class _Stack:
         assert 'ticket' in answer, answer
         return answer['ticket']
 
-    async def resolve(self, ticket: str, *, timeout_seconds: float, deadline: float) -> dict:
-        return await asyncio.wait_for(
-            self.call(
-                'resolve_ticket',
-                {'ticket': ticket, 'project_root': self.root, 'timeout_seconds': timeout_seconds},
-            ),
-            timeout=deadline,
-        )
+    async def resolve(self, ticket: str, *, timeout_seconds: float | None, deadline: float) -> dict:
+        arguments: dict[str, Any] = {'ticket': ticket, 'project_root': self.root}
+        if timeout_seconds is not None:
+            arguments['timeout_seconds'] = timeout_seconds
+        return await asyncio.wait_for(self.call('resolve_ticket', arguments), timeout=deadline)
 
 
 @pytest_asyncio.fixture
@@ -158,7 +155,7 @@ async def make_stack(tmp_path):
     await event_buffer.initialize()
     built: list[TaskInterceptor] = []
 
-    async def _make(curator: _HeldCurator | None) -> _Stack:
+    async def _make(curator: _HeldCurator | None, *, read_deadline: ReadDeadline | None = None) -> _Stack:
         store = TicketStore(tmp_path / f'tickets_{len(built)}.db')
         await store.initialize()
         interceptor = TaskInterceptor(
@@ -166,7 +163,7 @@ async def make_stack(tmp_path):
             ticket_store=store, curator=cast(TaskCurator | None, curator),
         )
         built.append(interceptor)
-        server = create_mcp_server(AsyncMock(), task_interceptor=interceptor)
+        server = create_mcp_server(AsyncMock(), task_interceptor=interceptor, read_deadline=read_deadline)
         return _Stack(server, interceptor, store, backend, event_buffer, str(root))
 
     yield _make
@@ -193,6 +190,63 @@ class TestResolveTicketReportsTheRow:
         assert answer == {'status': 'pending', 'ticket': ticket, 'reason': 'wait_timeout'}
         assert 'task_id' not in answer
         assert (await stack.store.get(ticket))['status'] == 'pending'
+
+    @pytest.mark.timing(reason='the omitted wait is the injected read deadline; 5 s only guards a hang')
+    @pytest.mark.asyncio
+    async def test_an_omitted_wait_answers_pending_within_the_read_deadline(self, make_stack):
+        stack = await make_stack(
+            _held_curator(), read_deadline=ReadDeadline(deadline_s=0.05, retry_after_s=1.0),
+        )
+        ticket = await stack.submit('Held work')
+
+        answer = await stack.resolve(ticket, timeout_seconds=None, deadline=5)
+
+        assert answer == {'status': 'pending', 'ticket': ticket, 'reason': 'wait_timeout'}
+        assert (await stack.store.get(ticket))['status'] == 'pending'
+
+    @pytest.mark.timing(
+        reason='the curator is released after the read deadline has passed, so a wait clamped to it answers pending',
+    )
+    @pytest.mark.asyncio
+    async def test_an_explicit_wait_outlasts_the_read_deadline(self, make_stack):
+        read_deadline = ReadDeadline(deadline_s=0.05, retry_after_s=1.0)
+        curator = _held_curator()
+        stack = await make_stack(curator, read_deadline=read_deadline)
+        ticket = await stack.submit('Held work')
+        assert curator.release is not None
+        release = curator.release
+
+        async def _release_after_the_read_deadline() -> None:
+            await asyncio.sleep(read_deadline.deadline_s * 4)
+            release.set()
+
+        releasing = asyncio.create_task(_release_after_the_read_deadline())
+        try:
+            answer = await stack.resolve(ticket, timeout_seconds=WAIT_SECONDS, deadline=WAIT_SECONDS + 5)
+        finally:
+            await releasing
+
+        assert answer['status'] == 'created'
+
+    @pytest.mark.asyncio
+    async def test_a_zero_wait_answers_an_undecided_ticket_at_once(self, make_stack):
+        stack = await make_stack(_held_curator())
+        ticket = await stack.submit('Held work')
+
+        answer = await stack.resolve(ticket, timeout_seconds=0, deadline=5)
+
+        assert answer == {'status': 'pending', 'ticket': ticket, 'reason': 'wait_timeout'}
+
+    @pytest.mark.asyncio
+    async def test_a_zero_wait_answers_a_decided_ticket_with_its_outcome(self, make_stack):
+        stack = await make_stack(_HeldCurator())
+        ticket = await stack.submit('Free work')
+        decided = await stack.resolve(ticket, timeout_seconds=WAIT_SECONDS, deadline=WAIT_SECONDS + 5)
+        assert decided['status'] == 'created'
+
+        answer = await stack.resolve(ticket, timeout_seconds=0, deadline=5)
+
+        assert answer == decided
 
     @pytest.mark.asyncio
     async def test_b2_resolving_the_same_ticket_again_gets_the_one_task(self, make_stack):

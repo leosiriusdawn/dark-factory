@@ -23,9 +23,8 @@ from merge_queue_fakes import (
     deploy_tmpdir_env,
     main_tip,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = pathlib.Path(merge_queue_landing_cli.__file__).resolve()
 

@@ -52,6 +52,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # Same src-root expression as shared/tests/conftest.py and
 # test_public_api.py:255 — read the LOCAL tree, never an installed copy.
 _SRC = Path(__file__).resolve().parent.parent / 'src'
@@ -60,6 +62,7 @@ _SRC = Path(__file__).resolve().parent.parent / 'src'
 #: See the module docstring: this list is a contract, not a snapshot.
 PURE_STDLIB_LEAVES = (
     'agent_result',
+    'agentic_turns',
     'asyncio_tasks',
     'backends',
     'branch_names',
@@ -73,6 +76,7 @@ PURE_STDLIB_LEAVES = (
     'git_async',
     'governed_exceptions',
     'host_half',
+    'junit_cases',
     'locking',
     'mcp_envelope',
     'mcp_idempotency',
@@ -100,6 +104,11 @@ PURE_STDLIB_LEAVES = (
     'ratchet',
     'reify_checkout',
     'safe_io',
+    'sandbox',
+    'sandbox.backends',
+    'sandbox.bwrap',
+    'sandbox.landlock',
+    'sandbox.landlock_exec',
     'secret_env',
     'secret_redaction',
     'session_liveness',
@@ -120,9 +129,11 @@ PURE_STDLIB_LEAVES = (
     'testing_code_writer_contract',
     'testing_fake_claude',
     'testing_fake_clock',
+    'testing_held_loop_clock',
     'testing_mcp_stub',
     'testing_own_time',
     'testing_repo_wide_tests',
+    'testing_sandbox',
     'testing_sockets',
     'testing_streams',
     'testing_timeout_headroom',
@@ -130,6 +141,7 @@ PURE_STDLIB_LEAVES = (
     'testing_virtual_clock',
     'timestamps',
     'transcript_archive',
+    'transcript_fields',
     'verify_admission',
     'verify_scope_tag',
     'watchdog_bounds',

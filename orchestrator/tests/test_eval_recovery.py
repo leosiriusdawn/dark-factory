@@ -38,6 +38,8 @@ from orchestrator.evals.task_sampler import (
     stratification_counts,
 )
 
+pytestmark = pytest.mark.medium
+
 TASKS_DIR = Path(runner.__file__).parent / 'tasks'
 
 
@@ -338,6 +340,7 @@ def _wf_metrics() -> MagicMock:
     wm.failed_invocations = ()
     wm.review_rounds = ()
     wm.amendment_rounds = 0
+    wm.invocation_usages = ()
     return wm
 
 

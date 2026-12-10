@@ -17,15 +17,15 @@ from escalation.shadow_ruling import ShadowRuling, agreement_report
 from fake_systemctl import install_fake_systemctl, systemctl_calls
 from landing_history import landing_repo
 from orchestrator.decision_registry import DecisionRecord, normalize_escalations_dir
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_landing_history import LandingRepo, record_merge_done, record_train
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import fleet_state as mod
 from sitting import inventory, payloads
 from sitting.payloads import AgreedMarker, PreparedMarker
 
 from orchestrator import digest
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 NOW = datetime(2026, 9, 26, 5, 30, tzinfo=UTC)
 WINDOW = mod.Window(NOW - timedelta(days=1), NOW)

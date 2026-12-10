@@ -7,7 +7,8 @@ census in ``plans/os-sandbox-worktree-containment-prd.md``.
 The sibling-repo half is deliberately absent. Its absolute host paths are not
 portable, and each sibling's flip is held by that project's own registry (D6),
 so it is re-measured by hand; ``docs/sandbox-fleet-status.md`` carries the
-dated census and the recipe.
+dated census and the recipe. What this file does pin for siblings is the
+``/factory-init`` config template every new sibling config is copied from.
 
 Eval cells inherit the base config's sandbox (D12 retired, task 9849). That
 inheritance is pinned by ``orchestrator/tests/test_eval_corpus_sandbox.py``
@@ -23,6 +24,7 @@ model and resolves to disabled at dispatch.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -31,11 +33,15 @@ import yaml
 
 from orchestrator.config import SandboxConfig
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 FACTORY_TARGETS: tuple[str, ...] = ('dark-factory-orchestrator.yaml', 'dashboard/orchestrator.yaml')
 LANDLOCK_PINNED = {'enabled': True, 'backend': 'landlock'}
 SHIPPED_DEFAULTS = 'orchestrator/src/orchestrator/defaults.yaml'
+FACTORY_INIT_TEMPLATE = 'skills/factory-init/references/config-templates.md'
+_YAML_FENCE = re.compile(r'^```yaml\n(.*?)^```', re.DOTALL | re.MULTILINE)
 # The canonical `--config` name, plus the module-config name that
 # orchestrator/src/orchestrator/config.py::_discover_module_configs walks for.
 CONFIG_BASENAMES = frozenset({'dark-factory-orchestrator.yaml', 'orchestrator.yaml'})
@@ -70,6 +76,33 @@ def _sandbox_block(rel: str) -> object:
     """The top-level ``sandbox`` value of the config at *rel*; None when it has none."""
     config = _load_config(rel)
     return config.get('sandbox') if isinstance(config, dict) else None
+
+
+def _factory_init_template_config() -> object:
+    """Parse the one ```yaml fence of the /factory-init config template, failing loudly."""
+    try:
+        doc = (REPO_ROOT / FACTORY_INIT_TEMPLATE).read_text(encoding='utf-8')
+    except OSError as exc:
+        raise AssertionError(
+            f'cannot read {FACTORY_INIT_TEMPLATE} while pinning its sandbox block: '
+            f'{exc.__class__.__name__}: {exc}.\n'
+            f'FIX: if the template was moved or renamed, update FACTORY_INIT_TEMPLATE in '
+            f'this file and the pointer in docs/sandbox-fleet-status.md.'
+        ) from exc
+    fences = _YAML_FENCE.findall(doc)
+    assert len(fences) == 1, (
+        f'{FACTORY_INIT_TEMPLATE} must fence exactly one ```yaml block, the '
+        f'dark-factory-orchestrator.yaml template; found {len(fences)}.\n'
+        f'FIX: keep the template the only ```yaml fence, so this guard cannot read the '
+        f'wrong block. Fence any other YAML example under a different info string.'
+    )
+    try:
+        return yaml.safe_load(fences[0])
+    except yaml.YAMLError as exc:
+        raise AssertionError(
+            f'the ```yaml fence of {FACTORY_INIT_TEMPLATE} is not parseable YAML: {exc}.\n'
+            f'FIX: repair the template. Every config /factory-init writes is copied from it.'
+        ) from exc
 
 
 def _declared_sandbox_configs() -> set[str]:
@@ -123,6 +156,20 @@ def test_factory_target_pins_landlock(rel: str) -> None:
         f'omitted or misspelled `enabled` is merged over defaults.yaml\'s `enabled: false` '
         f'and leaves the project unconfined; why the backend is pinned rather than `auto` '
         f'is in docs/sandbox-fleet-status.md.'
+    )
+
+
+def test_factory_init_template_pins_landlock() -> None:
+    config = _factory_init_template_config()
+    block = config.get('sandbox') if isinstance(config, dict) else None
+    assert block == LANDLOCK_PINNED, (
+        f'The dark-factory-orchestrator.yaml template in {FACTORY_INIT_TEMPLATE} has the '
+        f'sandbox block {block!r}, not {LANDLOCK_PINNED!r}.\n'
+        f'FIX: every config /factory-init writes is copied from this fence, so it must '
+        f'declare both keys explicitly under `sandbox:`. defaults.yaml ships '
+        f'`enabled: false`, so a project onboarded without the block runs its sandboxed '
+        f'roles unconfined, as scoping-intake did (gate 12857). See '
+        f'docs/sandbox-fleet-status.md.'
     )
 
 

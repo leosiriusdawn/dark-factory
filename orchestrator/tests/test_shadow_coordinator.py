@@ -22,12 +22,16 @@ from _shadow_coordinator_doubles import (
     RUN_ID,
     CoordinatorRig,
     FakeClock,
+    FakePlanReader,
     FakeRunner,
+    FakeTaskReader,
     RecordingEscalator,
+    architect_role_config,
     blank_token_endpoint_config,
     build_coordinator,
     calm_sample,
     completed,
+    glm_subscription_config,
     make_task,
     metered_native_config,
     shadow_config,
@@ -35,8 +39,9 @@ from _shadow_coordinator_doubles import (
 from shared.cost_store import CostStore
 
 from orchestrator.config import PsiAdmissionConfig
-from orchestrator.evals.configs import get_config_by_name
+from orchestrator.evals.configs import EvalConfig, get_config_by_name
 from orchestrator.evals.live_fixture import live_stratum
+from orchestrator.evals.metrics import CANDIDATE_ROLES, RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import CellChange, RunStore, ShadowCell, ShadowCellQuery
 from orchestrator.shadow_eval import (
@@ -47,6 +52,8 @@ from orchestrator.shadow_eval import (
     ShadowCoordinator,
     ShadowCoordinatorDeps,
     cost_basis_of,
+    sample_point,
+    shape_admits,
 )
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
@@ -56,7 +63,7 @@ from orchestrator.shadow_types import (
     ShadowCellState,
     ShadowShape,
 )
-from orchestrator.workflow_types import WorkflowOutcome, WorkflowState
+from orchestrator.workflow_types import WorkflowState
 
 _S = ShadowCellState
 
@@ -640,6 +647,8 @@ def _deps_only(tmp_path: Path) -> ShadowCoordinatorDeps:
         isolation=lambda: True,
         read_host_sample=calm_sample,
         psi_config=PsiAdmissionConfig(),
+        read_task=FakeTaskReader(),
+        read_production_plan=FakePlanReader(),
     )
 
 
@@ -649,13 +658,19 @@ _CANDIDATE_PLAN = {
 }
 
 
+_ARCHITECT_CANDIDATE = architect_role_config().name
+
+
 def _consequence_rig(tmp_path, costs, *, shapes=(ShadowShape.ARCHITECT_CONSEQUENCE,)) -> CoordinatorRig:
-    return build_coordinator(tmp_path, costs, config=shadow_config(shapes=list(shapes)))
+    return build_coordinator(
+        tmp_path, costs,
+        config=shadow_config(shapes=list(shapes), candidates=[_ARCHITECT_CANDIDATE]),
+    )
 
 
 def _script_leg_one(rig: CoordinatorRig, **metrics) -> None:
     rig.runner.script(
-        ShadowShape.ARCHITECT, 'claude-sonnet-max',
+        ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE,
         outcome=completed(plan=metrics.pop('plan', None), **metrics),
     )
 
@@ -696,15 +711,21 @@ async def test_a_declined_leg_one_opens_no_leg_two_and_records_the_decline(tmp_p
     assert leg_one is not None
     assert leg_one.state is _S.AWAITING_REFERENCE
 
-    await rig.coordinator.on_production_terminal('5387', WorkflowOutcome.CANCELLED)
+    landed_sha = 'f' * 40
+    await rig.coordinator.on_merge_finalized(
+        {'task_id': '5387', 'request_id': 'req-5387', 'branch': 'task/5387',
+         'state': 'done', 'merge_sha': landed_sha},
+    )
 
     leg_one = rig.store.get_shadow_cell(leg_one_id)
     assert leg_one is not None
-    assert (leg_one.state, leg_one.reference_kind) == (_S.SETTLED, ReferenceKind.NONE)
+    assert (leg_one.state, leg_one.reference_kind, leg_one.reference_sha) == (
+        _S.SETTLED, ReferenceKind.LANDED, landed_sha,
+    )
     [request] = rig.runner.ran
-    outcome = rig.runner.scripts[(ShadowShape.ARCHITECT, 'claude-sonnet-max')].outcome
+    outcome = rig.runner.scripts[(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE)].outcome
     assert outcome is not None and outcome.metrics is not None
-    score = score_architect_cell(outcome.metrics, ShadowReference.none(), None)
+    score = score_architect_cell(outcome.metrics, ShadowReference.landed(landed_sha), None)
     assert score.terminal_kind == 'already_done'
     assert request.cell.cell_id == leg_one_id
 
@@ -739,6 +760,31 @@ async def test_a_planned_leg_one_opens_leg_two_on_the_candidate_plan(tmp_path, c
         if request.cell.shape is ShadowShape.ARCHITECT_CONSEQUENCE
     ]
     assert leg_two_request.plan == _CANDIDATE_PLAN
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_architect_opens_no_leg_two(tmp_path, costs, caplog):
+    subscription_architect = dataclasses.replace(
+        glm_subscription_config(), name='glm-architect-endpoint', role=RoleUnderTest.ARCHITECT,
+    )
+    assert cost_basis_of(subscription_architect) is CostBasis.SUBSCRIPTION
+    rig = build_coordinator(
+        tmp_path, costs,
+        config=shadow_config(
+            shapes=[ShadowShape.ARCHITECT_CONSEQUENCE], candidates=[subscription_architect.name],
+        ),
+        candidates={subscription_architect.name: subscription_architect},
+    )
+    rig.runner.script(
+        ShadowShape.ARCHITECT, subscription_architect.name,
+        outcome=completed(plan=_CANDIDATE_PLAN, terminal_kind='planned', plan_steps=3),
+    )
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.shadow_eval'):
+        await _plan_entry(rig, make_task('5387'))
+
+    assert [cell.shape for cell in _cells(rig)] == [ShadowShape.ARCHITECT]
+    assert 'subscription' in caplog.text
 
 
 @pytest.mark.asyncio
@@ -782,3 +828,228 @@ async def test_shutdown_during_the_leg_two_open_still_fails_leg_two(tmp_path, co
     assert [request.cell.shape for request in rig.runner.prepared] == [ShadowShape.ARCHITECT]
     assert (leg_two.state, leg_two.reason) == (_S.FAILED, 'cancelled_at_shutdown')
     assert not any(cell.state.held_by_run for cell in _cells(rig))
+
+
+def _mixed_role_rig(tmp_path, costs, *extra: str) -> CoordinatorRig:
+    return build_coordinator(tmp_path, costs, config=shadow_config(
+        shapes=[ShadowShape.IMPLEMENTER, ShadowShape.ARCHITECT],
+        candidates=['claude-sonnet-max', _ARCHITECT_CANDIDATE, *extra],
+    ))
+
+
+def _shape_candidate_pairs(cells: list[ShadowCell]) -> list[tuple[ShadowShape, str]]:
+    return [(cell.shape, cell.candidate) for cell in cells]
+
+
+@pytest.mark.asyncio
+async def test_plan_entry_opens_an_architect_cell_only_for_the_architect_role_candidate(
+    tmp_path, costs,
+):
+    rig = _mixed_role_rig(tmp_path, costs)
+
+    opened = await _plan_entry(rig, make_task('5390'))
+
+    [cell] = _cells(rig)
+    assert opened == [cell.cell_id]
+    assert _shape_candidate_pairs([cell]) == [(ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE)]
+    assert rig.events_of(EventType.shadow_cell_skipped) == []
+
+
+@pytest.mark.asyncio
+async def test_planning_done_opens_an_implementer_cell_only_for_the_implementer_role_candidate(
+    tmp_path, costs,
+):
+    rig = _mixed_role_rig(tmp_path, costs)
+
+    opened = await _plan_exit(rig, make_task('5390'))
+    await rig.coordinator.join()
+
+    [cell] = _cells(rig)
+    assert opened == [cell.cell_id]
+    assert _shape_candidate_pairs([cell]) == [(ShadowShape.IMPLEMENTER, 'claude-sonnet-max')]
+    assert rig.events_of(EventType.shadow_cell_skipped) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_candidate_is_still_named_for_each_shape_tried(tmp_path, costs):
+    rig = _mixed_role_rig(tmp_path, costs, 'no-such-candidate')
+
+    await _plan_entry(rig, make_task('5390'))
+    await _plan_exit(rig, make_task('5390'))
+    await rig.coordinator.join()
+
+    skipped = rig.events_of(EventType.shadow_cell_skipped)
+    assert sorted((row['data']['shape'], row['data']['candidate'], row['data']['reason'])
+                  for row in skipped) == [
+        ('architect', 'no-such-candidate', 'unknown_candidate'),
+        ('implementer', 'no-such-candidate', 'unknown_candidate'),
+    ]
+    assert sorted(_shape_candidate_pairs(_cells(rig))) == sorted([
+        (ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE),
+        (ShadowShape.IMPLEMENTER, 'claude-sonnet-max'),
+    ])
+
+
+def _leg_two_resampled_out_task(seed: int) -> tuple[dict, float]:
+    """A task and a rate that sample leg 1 in and would sample leg 2 out on its own point."""
+    for number in range(5390, 7390):
+        task = make_task(str(number))
+        stratum = live_stratum(task, project=PROJECT_ID)
+        leg_one, leg_two = (
+            sample_point(task['id'], _ARCHITECT_CANDIDATE, shape, stratum, seed)
+            for shape in (ShadowShape.ARCHITECT, ShadowShape.ARCHITECT_CONSEQUENCE)
+        )
+        if leg_one < leg_two:
+            return task, leg_two
+    raise AssertionError('no task in range samples leg 1 in and leg 2 out')
+
+
+@pytest.mark.asyncio
+async def test_leg_two_inherits_leg_ones_sampling_below_full_rate(tmp_path, costs):
+    seed = shadow_config().seed
+    task, rate = _leg_two_resampled_out_task(seed)
+    rig = build_coordinator(tmp_path, costs, config=shadow_config(
+        shapes=[ShadowShape.ARCHITECT_CONSEQUENCE],
+        candidates=[_ARCHITECT_CANDIDATE],
+        sample_rate=rate,
+        seed=seed,
+    ))
+    _script_leg_one(rig, terminal_kind='planned', plan_steps=3, plan=_CANDIDATE_PLAN)
+
+    [leg_one_id] = await _plan_entry(rig, task)
+
+    [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
+    assert leg_two.parent_cell_id == leg_one_id
+    assert [
+        row for row in rig.events_of(EventType.shadow_cell_skipped)
+        if row['data']['shape'] == ShadowShape.ARCHITECT_CONSEQUENCE.value
+    ] == []
+
+
+def _end_to_end_rig(
+    tmp_path, costs, *, candidates: list[str], listed: list[str],
+    configs: dict | None = None, isolation_probe=None,
+) -> CoordinatorRig:
+    return build_coordinator(
+        tmp_path, costs,
+        config=shadow_config(
+            shapes=[ShadowShape.END_TO_END], candidates=candidates, end_to_end_candidates=listed,
+        ),
+        candidates=configs,
+        isolation_probe=isolation_probe,
+    )
+
+
+@pytest.mark.asyncio
+async def test_plan_entry_opens_an_end_to_end_cell_only_for_a_listed_candidate(tmp_path, costs):
+    listed, unlisted = 'claude-sonnet-max', 'glm-5.3-endpoint'
+    rig = _end_to_end_rig(tmp_path, costs, candidates=[listed, unlisted], listed=[listed])
+
+    opened = await _plan_entry(rig, make_task('5391'))
+
+    cell = _only_cell(rig)
+    assert opened == [cell.cell_id]
+    assert (cell.shape, cell.candidate, cell.plan_source) == (ShadowShape.END_TO_END, listed, None)
+    assert cell.incumbent == INCUMBENTS[ShadowShape.END_TO_END]
+    [request] = rig.runner.prepared
+    assert request.plan is None
+    skipped = rig.events_of(EventType.shadow_cell_skipped)
+    assert [
+        (row['data']['reason'], row['data']['shape'], row['data']['candidate']) for row in skipped
+    ] == [('shape_disabled', 'end-to-end', unlisted)]
+
+
+@pytest.mark.asyncio
+async def test_implementer_and_architect_role_candidates_each_open_an_end_to_end_cell(
+    tmp_path, costs,
+):
+    both = ['claude-sonnet-max', _ARCHITECT_CANDIDATE]
+    rig = _end_to_end_rig(tmp_path, costs, candidates=both, listed=both)
+
+    await _plan_entry(rig, make_task('5391'))
+
+    assert sorted(_shape_candidate_pairs(_cells(rig))) == sorted(
+        (ShadowShape.END_TO_END, name) for name in both
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('listed', [True, False], ids=['listed-for-end-to-end', 'shared-list-only'])
+async def test_a_judge_role_candidate_opens_no_end_to_end_cell_and_is_warned_of_only_when_listed(
+    tmp_path, costs, caplog, listed: bool,
+):
+    judge = EvalConfig('judge-sonnet-high', 'claude', 'sonnet', 'high', role=RoleUnderTest.JUDGE)
+    rig = _end_to_end_rig(
+        tmp_path, costs, candidates=[judge.name], listed=[judge.name] if listed else [],
+        configs={judge.name: judge},
+    )
+
+    with caplog.at_level(logging.DEBUG, logger='orchestrator.shadow_eval'):
+        assert await _plan_entry(rig, make_task('5391')) == []
+
+    assert _cells(rig) == []
+    assert rig.runner.prepared == []
+    warnings = [
+        record.getMessage() for record in caplog.records
+        if record.name == 'orchestrator.shadow_eval' and record.levelno >= logging.WARNING
+    ]
+    if listed:
+        [warning] = warnings
+        assert judge.name in warning and 'end_to_end_candidates' in warning
+    else:
+        assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_an_unlisted_end_to_end_candidate_is_refused_before_the_isolation_probe_runs(
+    tmp_path, costs,
+):
+    probes: list[None] = []
+
+    def isolation_probe() -> bool:
+        probes.append(None)
+        return True
+
+    listed, unlisted = 'claude-sonnet-max', 'glm-5.3-endpoint'
+    rig = _end_to_end_rig(
+        tmp_path, costs, candidates=[listed, unlisted], listed=[listed],
+        isolation_probe=isolation_probe,
+    )
+
+    await _plan_entry(rig, make_task('5391'))
+
+    assert len(probes) == 1
+    assert [
+        (row['data']['reason'], row['data']['candidate'])
+        for row in rig.events_of(EventType.shadow_cell_skipped)
+    ] == [('shape_disabled', unlisted)]
+
+
+_ADMITTED_ROLES = {
+    ShadowShape.IMPLEMENTER: {RoleUnderTest.IMPLEMENTER},
+    ShadowShape.ARCHITECT: {RoleUnderTest.ARCHITECT},
+    ShadowShape.ARCHITECT_CONSEQUENCE: {RoleUnderTest.ARCHITECT},
+    ShadowShape.END_TO_END: {RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT},
+}
+
+
+_CANDIDATE_ROLES = sorted(CANDIDATE_ROLES, key=lambda role: role.value)
+
+
+@pytest.mark.parametrize('shape', list(ShadowShape), ids=[shape.value for shape in ShadowShape])
+@pytest.mark.parametrize('role', _CANDIDATE_ROLES, ids=[role.value for role in _CANDIDATE_ROLES])
+def test_every_shape_admits_exactly_its_candidate_roles(shape: ShadowShape, role: RoleUnderTest):
+    assert shape_admits(shape, role) is (role in _ADMITTED_ROLES[shape])
+
+
+@pytest.mark.asyncio
+async def test_the_plan_to_execute_edge_opens_no_end_to_end_cell(tmp_path, costs):
+    rig = _end_to_end_rig(
+        tmp_path, costs, candidates=['claude-sonnet-max'], listed=['claude-sonnet-max'],
+    )
+
+    assert await _plan_exit(rig, make_task('5391')) == []
+    await rig.coordinator.join()
+
+    assert _cells(rig) == []
+    assert rig.events_of(EventType.shadow_cell_skipped) == []

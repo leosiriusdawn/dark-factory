@@ -30,7 +30,6 @@ from _curator_helpers import (
 )
 from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.usage_gate import PoolFrozen
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.candidate_key import normalize_title
@@ -45,9 +44,9 @@ from fused_memory.middleware.curator_types import (
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import FailOpenMode, TicketStatus, TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 PROJECT_ROOT = '/project'
 RESOLVE_DEADLINE_SECONDS = 30.0

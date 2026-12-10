@@ -11,17 +11,22 @@ from typing import Any
 import pytest
 from _task_facts_store import TaskFactsStore
 from orchestrator.completion_record import completion_record_metadata
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.task_backend_types import TaskFactsRow
 from fused_memory.middleware.recall_annotation import MAX_RESULTS_SCANNED
-from fused_memory.middleware.task_facts import TaskFactsReader
+from fused_memory.middleware.task_facts import NO_TASK_STORE, TaskFactsReader, TaskRef
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.task_facts_reply import task_facts_field, written_task_facts
+from fused_memory.server.task_facts_reply import (
+    MAX_TASK_FACTS_REFS,
+    parse_task_fact_refs,
+    task_facts_by_ref,
+    task_facts_field,
+    written_task_facts,
+)
 from server.task_facts_harness import NO_STORE, task_facts_store_fixture, without_read_at
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROJECT = 'dark_factory'
 
@@ -294,3 +299,104 @@ class TestFixtureMatchesTheProducer:
         assert _key_sets_by_lookup(fixture['tasks']) == produced
         assert _nested_key_sets(fixture['tasks'], 'waits_on') == _nested_key_sets(reply['tasks'], 'waits_on')
         assert _nested_key_sets(fixture['tasks'], 'finished') == _nested_key_sets(reply['tasks'], 'finished')
+
+
+class TestParseTaskFactRefs:
+    def test_refs_keep_first_appearance_order_and_collapse_duplicates(self):
+        refs = parse_task_fact_refs(['5', 'reify:3', f'{PROJECT}:5', '9'], default_project_id=PROJECT)
+
+        assert refs == (TaskRef(PROJECT, '5'), TaskRef('reify', '3'), TaskRef(PROJECT, '9'))
+
+    def test_exactly_the_bound_of_distinct_refs_is_accepted(self):
+        texts = [str(n) for n in range(1, MAX_TASK_FACTS_REFS + 1)]
+
+        assert len(parse_task_fact_refs(texts, default_project_id=PROJECT)) == MAX_TASK_FACTS_REFS
+
+    def test_one_more_than_the_bound_is_refused(self):
+        texts = [str(n) for n in range(1, MAX_TASK_FACTS_REFS + 2)]
+
+        with pytest.raises(ValueError, match=str(MAX_TASK_FACTS_REFS)):
+            parse_task_fact_refs(texts, default_project_id=PROJECT)
+
+    def test_duplicates_do_not_count_against_the_bound(self):
+        texts = [str(n) for n in range(1, MAX_TASK_FACTS_REFS + 1)] + ['1', f'{PROJECT}:2']
+
+        assert len(parse_task_fact_refs(texts, default_project_id=PROJECT)) == MAX_TASK_FACTS_REFS
+
+    def test_an_int_is_a_bare_id_and_collapses_with_its_text(self):
+        refs = parse_task_fact_refs([7, '7', f'{PROJECT}:7', 8], default_project_id=PROJECT)
+
+        assert refs == (TaskRef(PROJECT, '7'), TaskRef(PROJECT, '8'))
+
+    def test_a_non_positive_int_is_malformed(self):
+        with pytest.raises(ValueError) as refused:
+            parse_task_fact_refs([0, -3], default_project_id=PROJECT)
+
+        assert "'0'" in str(refused.value) and "'-3'" in str(refused.value)
+
+    def test_every_malformed_text_is_named(self):
+        with pytest.raises(ValueError) as refused:
+            parse_task_fact_refs(['15.2', '7', 'abc', 'reify:0'], default_project_id=PROJECT)
+
+        for text in ('15.2', 'abc', 'reify:0'):
+            assert repr(text) in str(refused.value)
+
+
+class TestTaskFactsByRef:
+    async def _by_ref(self, store: TaskFactsStore, refs: Sequence[TaskRef], reader: TaskFactsReader | None):
+        return without_read_at(await task_facts_by_ref(
+            refs, reader=reader, known_projects=store.known_projects,
+        ))
+
+    @pytest.mark.asyncio
+    async def test_every_ref_has_one_entry_in_request_order(self, store: TaskFactsStore):
+        done = await store.add('Ship the fix')
+        store.merge(done, 'abc123def')
+
+        reply = await self._by_ref(
+            store, [TaskRef(PROJECT, '4242'), TaskRef('nowhere', '3'), TaskRef(PROJECT, done)], store.backend,
+        )
+
+        assert reply == {'tasks': [
+            {'ref': f'{PROJECT}:4242', 'lookup': 'no_such_task'},
+            {'ref': 'nowhere:3', 'lookup': 'could_not_check', 'reason': 'project not registered'},
+            {
+                'ref': f'{PROJECT}:{done}', 'lookup': 'found', 'status': 'done', 'title': 'Ship the fix',
+                'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
+            },
+        ]}
+
+    @pytest.mark.asyncio
+    async def test_no_reader_is_could_not_check_for_every_ref(self, store: TaskFactsStore):
+        reply = await self._by_ref(store, [TaskRef(PROJECT, '1'), TaskRef(PROJECT, '2')], None)
+
+        assert reply == {'tasks': [
+            {'ref': f'{PROJECT}:1', 'lookup': 'could_not_check', 'reason': NO_TASK_STORE},
+            {'ref': f'{PROJECT}:2', 'lookup': 'could_not_check', 'reason': NO_TASK_STORE},
+        ]}
+
+    @pytest.mark.asyncio
+    async def test_no_refs_give_an_empty_task_list(self, store: TaskFactsStore):
+        assert await self._by_ref(store, [], store.backend) == {'tasks': []}
+
+    @pytest.mark.asyncio
+    async def test_an_entry_is_the_reply_fields_entry_less_its_binding(self, store: TaskFactsStore):
+        pending = await store.add('Wire the reply')
+        blocker = await store.add('Land the store read')
+        await store.backend.add_dependency(pending, blocker, store.root)
+        done = await store.add('Ship the fix')
+        store.merge(done, 'abc123def')
+
+        field = await _field(store, [
+            _edge('g1', 'Leo reviewed the wiring', [f'Task {pending}', f'Task {done}']),
+        ], store.backend)
+        by_ref = await self._by_ref(
+            store, [TaskRef(PROJECT, pending), TaskRef(PROJECT, done)], store.backend,
+        )
+
+        field_entries = {
+            entry['ref']: {key: value for key, value in entry.items() if key not in ('binding', 'result_ids')}
+            for entry in field['tasks']
+        }
+        assert {entry['ref']: entry for entry in by_ref['tasks']} == field_entries
+        assert len(field_entries) == 2

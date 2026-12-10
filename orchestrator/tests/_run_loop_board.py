@@ -28,6 +28,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import stub_verify_scope_reaper
 from _orch_helpers import HermeticMcpSession, wait_responsive
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, ReviewConfig
@@ -279,6 +280,7 @@ def build_board_harness(
     )
     for name, stub in stubs:
         monkeypatch.setattr(h, name, stub)
+    stub_verify_scope_reaper(monkeypatch)
     return h, board
 
 

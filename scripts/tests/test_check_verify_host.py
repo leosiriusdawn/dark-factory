@@ -5,22 +5,24 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from fake_verify_host_ssh import write_fake_ssh
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from stand_in_daemon import fake_tool, reaped_pid, stand_in_daemon
 from verify_host_roster_waived import with_waived
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy'
 CHECKER = DEPLOY / 'check_verify_host.py'
 CONTRACT = DEPLOY / 'verify_host_contract.py'
 CLI_TIMEOUT = cli_timeout_from_env('CHECK_VERIFY_HOST_TEST_TIMEOUT')
 VERDICTS = {'ok', 'fail', 'warn', 'waived'}
+DAEMON_PID_ENV = 'VERIFY_HOST_DAEMON_PID'
 
 
 class Host:
@@ -55,12 +57,11 @@ hosts:
             'VERIFY_HOST_WRAPPER_PATH': str(self.wrapper),
             'FAKE_SSH_LOG': str(tmp_path / 'ssh.log'),
         }
-        self._provision()
 
     def _git(self, *args: str) -> None:
         subprocess.run(['git', *args], check=True, capture_output=True, timeout=CLI_TIMEOUT)
 
-    def _provision(self) -> None:
+    def provision(self) -> None:
         rendered = self.tmp / 'rendered'
         proc = subprocess.run(
             [sys.executable, str(CONTRACT), 'render', 'box', '--roster', str(self.roster), '--out', str(rendered)],
@@ -94,17 +95,26 @@ hosts:
             capture_output=True, text=True, timeout=CLI_TIMEOUT, check=False,
         )
 
-    def rows(self, **env: str) -> tuple[int, dict[str, dict[str, Any]]]:
+    def report(self, **env: str) -> tuple[int, dict[str, Any]]:
         proc = self.check('box', '--roster', str(self.roster), '--json', **env)
         assert 'Traceback' not in proc.stderr, proc.stderr
         report = json.loads(proc.stdout)
         assert report['host'] == 'box'
-        return proc.returncode, {row['requirement']: row for row in report['rows']}
+        return proc.returncode, report
+
+    def rows(self, **env: str) -> tuple[int, dict[str, dict[str, Any]]]:
+        returncode, report = self.report(**env)
+        return returncode, {row['requirement']: row for row in report['rows']}
 
 
 @pytest.fixture
-def host(tmp_path: Path) -> Host:
-    return Host(tmp_path)
+def host(tmp_path: Path) -> Iterator[Host]:
+    host = Host(tmp_path)
+    with stand_in_daemon(host.env) as pid:
+        host.env[DAEMON_PID_ENV] = str(pid)
+        host.provision()
+        yield host
+
 
 
 def _table_ids() -> list[str]:
@@ -251,4 +261,31 @@ def test_a_malformed_roster_exits_2_rather_than_reporting_no_hosts(host: Host) -
     proc = host.check('box', '--roster', str(host.roster))
     assert proc.returncode == 2
     assert str(host.roster) in proc.stderr
+    assert proc.stdout == ''
+
+
+def test_the_reference_is_the_daemons_environment_not_the_calling_shells(host: Host) -> None:
+    shell_path = f'{fake_tool(host.tmp / "shell-bin", "node", "v26.14.0").parent}:{host.env["PATH"]}'
+    daemon_path = f'{fake_tool(host.tmp / "daemon-bin", "node", "v22.23.4").parent}:{host.env["PATH"]}'
+    with stand_in_daemon({**host.env, 'PATH': daemon_path}) as daemon_pid:
+        overrides = {'PATH': shell_path, DAEMON_PID_ENV: str(daemon_pid)}
+        _, report = host.report(**overrides)
+        table = host.check('box', '--roster', str(host.roster), **overrides).stdout
+    (toolchain,) = [row for row in report['rows'] if row['requirement'] == 'toolchain']
+    assert 'node v22.x' in toolchain['needed']
+    assert 'v26' not in toolchain['needed']
+    assert toolchain['verdict'] == 'fail'
+    assert 'node v26.14.0' in toolchain['observed'].split('; ')
+    (difference,) = [line for line in table.splitlines() if 'node_version' in line]
+    assert 'v22.23.4' in difference
+    assert 'v26.14.0' in difference
+    assert report['reference']['daemon']['node_version'] == 'v22.23.4'
+    assert report['reference']['shell']['node_version'] == 'v26.14.0'
+
+
+def test_an_unreadable_daemon_environment_exits_2_naming_the_knob(host: Host) -> None:
+    proc = host.check('box', '--roster', str(host.roster), **{DAEMON_PID_ENV: str(reaped_pid())})
+    assert proc.returncode == 2
+    assert DAEMON_PID_ENV in proc.stderr
+    assert 'Traceback' not in proc.stderr
     assert proc.stdout == ''

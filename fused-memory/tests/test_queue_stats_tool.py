@@ -15,10 +15,12 @@ from reconciliation.harness_fixtures import (
 )
 from test_backlog_policy import _seed_buffered, _StubQueue
 
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.durable_queue import DurableWriteQueue
+
+pytestmark = pytest.mark.medium
 
 # ── helpers ────────────────────────────────────────────────────────────────
 

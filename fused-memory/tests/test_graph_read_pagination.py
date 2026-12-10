@@ -25,7 +25,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
-from unittest.mock import MagicMock
 
 import pytest
 import pytest_asyncio
@@ -34,6 +33,7 @@ from _fm_helpers import (
     complete_paged_read,
     incomplete_paged_read,
 )
+from _graph_access_fake import FakeGraphAccess
 from falkordb.asyncio import FalkorDB
 
 from fused_memory.backends.falkor_string_bounds import exact_string_upper_bound
@@ -842,9 +842,9 @@ class TestReadCompleteness:
 # ---------------------------------------------------------------------------
 
 
-def _wire(backend, graph):
-    backend._driver._get_graph = MagicMock(return_value=graph)
-    return graph
+def _backend_over(make_backend, config, graph):
+    """A backend whose ``test`` graph is *graph*."""
+    return make_backend(config, graph_access=FakeGraphAccess({'test': graph}))
 
 
 class TestGetAllValidEdgesPagination:
@@ -871,8 +871,9 @@ class TestGetAllValidEdgesPagination:
         self, mock_config, make_backend
     ):
         """Every one of the 12506 distinct edge uuids reaches the caller."""
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_live_shaped_edge_corpus()),
+        )
         grouped = await backend.get_all_valid_edges(group_id='test')
         assert len(distinct_edge_uuids(grouped)) == _LIVE_DISTINCT_EDGES
         assert total_attributions(grouped) == _LIVE_EDGE_ROWS
@@ -881,8 +882,9 @@ class TestGetAllValidEdgesPagination:
     async def test_enumerate_reports_complete_on_a_full_corpus(
         self, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_live_shaped_edge_corpus()),
+        )
         grouped, paged = await backend.enumerate_all_valid_edges(group_id='test')
         assert paged.complete is True
         assert paged.reason is None
@@ -895,9 +897,8 @@ class TestGetAllValidEdgesPagination:
         self, mock_config, make_backend
     ):
         """A disagreeing census flips completeness without withholding the data."""
-        backend = make_backend(mock_config)
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph(
                 make_live_shaped_edge_corpus(),
                 census_override=_LIVE_EDGE_ROWS + 5000,
@@ -914,9 +915,8 @@ class TestGetAllValidEdgesPagination:
         self, mock_config, make_backend, caplog
     ):
         """No longer a silently short dict: the shim says so, and still returns it."""
-        backend = make_backend(mock_config)
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph(
                 make_live_shaped_edge_corpus(),
                 census_override=_LIVE_EDGE_ROWS + 5000,
@@ -934,8 +934,9 @@ class TestGetAllValidEdgesPagination:
     async def test_shim_is_silent_on_a_complete_enumeration(
         self, mock_config, make_backend, caplog
     ):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_live_shaped_edge_corpus()),
+        )
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             await backend.get_all_valid_edges(group_id='test')
         assert _warnings(caplog) == []
@@ -947,8 +948,8 @@ class TestGetAllValidEdgesEmittedCypher:
     @pytest.fixture
     def emitted(self, mock_config, make_backend):
         async def _run():
-            backend = make_backend(mock_config)
-            graph = _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+            graph = FakeCappedGraph(make_live_shaped_edge_corpus())
+            backend = _backend_over(make_backend, mock_config, graph)
             await backend.get_all_valid_edges(group_id='test')
             return graph
 
@@ -991,11 +992,11 @@ class TestGetAllValidEdgesEmittedCypher:
 
     @pytest.mark.asyncio
     async def test_reads_use_ro_query_only(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
         # FakeCappedGraph.query raises outright, so reaching it fails loudly;
         # only ro_query appends to .queries, so a non-empty log proves the
         # whole read went through the read-only path.
-        graph = _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+        graph = FakeCappedGraph(make_live_shaped_edge_corpus())
+        backend = _backend_over(make_backend, mock_config, graph)
         await backend.get_all_valid_edges(group_id='test')
         assert graph.queries
         assert len(graph.queries) == len(graph.census_queries) + len(graph.page_queries)
@@ -1006,8 +1007,10 @@ class TestGetAllValidEdgesBehaviourPreserved:
 
     @pytest.mark.asyncio
     async def test_double_attribution_preserved(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph([['A', 'e1', 'f', 'n'], ['B', 'e1', 'f', 'n']]))
+        backend = _backend_over(
+            make_backend, mock_config,
+            FakeCappedGraph([['A', 'e1', 'f', 'n'], ['B', 'e1', 'f', 'n']]),
+        )
         result = await backend.get_all_valid_edges(group_id='test')
         assert set(result.keys()) == {'A', 'B'}
         assert result['A'] == [{'uuid': 'e1', 'fact': 'f', 'name': 'n'}]
@@ -1015,16 +1018,17 @@ class TestGetAllValidEdgesBehaviourPreserved:
 
     @pytest.mark.asyncio
     async def test_self_loop_double_match_collapsed(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph([['A', 'e1', 'f', 'n'], ['A', 'e1', 'f', 'n']]))
+        backend = _backend_over(
+            make_backend, mock_config,
+            FakeCappedGraph([['A', 'e1', 'f', 'n'], ['A', 'e1', 'f', 'n']]),
+        )
         result = await backend.get_all_valid_edges(group_id='test')
         assert result['A'] == [{'uuid': 'e1', 'fact': 'f', 'name': 'n'}]
 
     @pytest.mark.asyncio
     async def test_distinct_edges_same_entity_preserved(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph([['A', 'e1', 'f1', 'n1'], ['A', 'e2', 'f2', 'n2']]),
         )
         result = await backend.get_all_valid_edges(group_id='test')
@@ -1037,9 +1041,8 @@ class TestGetAllValidEdgesBehaviourPreserved:
     async def test_shared_pair_differing_content_keeps_first_and_logs(
         self, mock_config, make_backend, caplog
     ):
-        backend = make_backend(mock_config)
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph([
                 ['A', 'e1', 'first-fact', 'first-name'],
                 ['A', 'e1', 'second-fact', 'second-name'],
@@ -1052,8 +1055,9 @@ class TestGetAllValidEdgesBehaviourPreserved:
 
     @pytest.mark.asyncio
     async def test_null_fact_and_name_coerced(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph([['A', 'e1', None, None]]))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph([['A', 'e1', None, None]]),
+        )
         result = await backend.get_all_valid_edges(group_id='test')
         assert result['A'] == [{'uuid': 'e1', 'fact': '', 'name': ''}]
 
@@ -1064,14 +1068,13 @@ class TestGetAllValidEdgesBehaviourPreserved:
         The ``seen`` map must be built ONCE over all pages. A per-page map
         would let the second occurrence through and double-count the edge.
         """
-        backend = make_backend(mock_config)
         corpus = [
             ['A', 'e1', 'f', 'n'],
             ['B', 'e1', 'f', 'n'],
             ['A', 'e1', 'f', 'n'],  # page 2 — same pair as row 0
             ['C', 'e2', 'f2', 'n2'],
         ]
-        _wire(backend, FakeCappedGraph(corpus))
+        backend = _backend_over(make_backend, mock_config, FakeCappedGraph(corpus))
         grouped, paged = await backend.enumerate_all_valid_edges(
             group_id='test', page_size=2
         )
@@ -1109,8 +1112,7 @@ class TestEnumerateValidEdgesMentioning:
     @pytest.fixture
     def run(self, mock_config, make_backend):
         async def _run(graph, substring=_MENTIONING_NEEDLE, **kwargs):
-            backend = make_backend(mock_config)
-            _wire(backend, graph)
+            backend = _backend_over(make_backend, mock_config, graph)
             return await backend.enumerate_valid_edges_mentioning(
                 substring, group_id='test', **kwargs
             )
@@ -1146,8 +1148,9 @@ class TestEnumerateValidEdgesMentioning:
     ):
         grouped, paged = await run(FakeCappedGraph(list(_MENTIONING_CORPUS)), page_size=2)
 
-        full_backend = make_backend(mock_config)
-        _wire(full_backend, FakeCappedGraph(list(_MENTIONING_CORPUS)))
+        full_backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(list(_MENTIONING_CORPUS)),
+        )
         full_grouped, _ = await full_backend.enumerate_all_valid_edges(
             group_id='test', page_size=2
         )
@@ -1230,8 +1233,8 @@ class TestListEntityNodesPagination:
 
     @pytest.mark.asyncio
     async def test_every_entity_node_is_returned(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
-        graph = _wire(backend, FakeCappedGraph(make_entity_node_corpus()))
+        graph = FakeCappedGraph(make_entity_node_corpus())
+        backend = _backend_over(make_backend, mock_config, graph)
         nodes = await backend.list_entity_nodes(group_id='test')
         assert len(nodes) == _LIVE_ENTITY_NODES
         # The LAST node specifically: a silently-reordered or short final page
@@ -1243,8 +1246,9 @@ class TestListEntityNodesPagination:
     async def test_enumerate_reports_complete_on_a_full_corpus(
         self, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_entity_node_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_entity_node_corpus()),
+        )
         nodes, paged = await backend.enumerate_entity_nodes(group_id='test')
         assert paged.complete is True
         assert paged.reason is None
@@ -1256,9 +1260,8 @@ class TestListEntityNodesPagination:
     async def test_enumerate_reports_incomplete_but_still_returns_the_nodes(
         self, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph(
                 make_entity_node_corpus(), census_override=_LIVE_ENTITY_NODES + 4000
             ),
@@ -1272,9 +1275,8 @@ class TestListEntityNodesPagination:
     async def test_shim_warns_when_the_enumeration_is_incomplete(
         self, mock_config, make_backend, caplog
     ):
-        backend = make_backend(mock_config)
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph(
                 make_entity_node_corpus(), census_override=_LIVE_ENTITY_NODES + 4000
             ),
@@ -1290,8 +1292,9 @@ class TestListEntityNodesPagination:
     async def test_shim_is_silent_on_a_complete_enumeration(
         self, mock_config, make_backend, caplog
     ):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_entity_node_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_entity_node_corpus()),
+        )
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             await backend.list_entity_nodes(group_id='test')
         assert _warnings(caplog) == []
@@ -1299,8 +1302,7 @@ class TestListEntityNodesPagination:
     @pytest.mark.asyncio
     async def test_null_name_and_summary_coerced(self, mock_config, make_backend):
         """Existing contract preserved: NULL properties still become ''."""
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph([['u1', None, None]]))
+        backend = _backend_over(make_backend, mock_config, FakeCappedGraph([['u1', None, None]]))
         nodes = await backend.list_entity_nodes(group_id='test')
         assert nodes == [{'uuid': 'u1', 'name': '', 'summary': ''}]
 
@@ -1317,14 +1319,15 @@ class TestListEntityNodesPagination:
         up by one and the next page's SKIP re-returns the previous page's last
         row — modelled here directly as a repeated row.
         """
-        backend = make_backend(mock_config)
         corpus = [
             ['u1', 'n1', 's1'],
             ['u2', 'n2', 's2'],
             ['u1', 'n1', 's1'],   # page 2 — the boundary row, re-emitted
             ['u3', 'n3', 's3'],
         ]
-        _wire(backend, FakeCappedGraph(corpus, resultset_cap=None))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(corpus, resultset_cap=None),
+        )
         nodes, paged = await backend.enumerate_entity_nodes(
             group_id='test', page_size=2
         )
@@ -1343,13 +1346,14 @@ class TestListEntityNodesPagination:
         duplicated uuid would both double-report the entity and inflate the
         denominator the pagination fix exists to make trustworthy.
         """
-        backend = make_backend(mock_config)
         node_rows = [
             ['u1', 'n1', 'summary-1'],
             ['u2', 'n2', 'summary-2'],
             ['u1', 'n1', 'summary-1'],   # the re-emitted boundary row
         ]
-        _wire(backend, FakeCappedGraph(node_rows, resultset_cap=None))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(node_rows, resultset_cap=None),
+        )
         nodes = await backend.list_entity_nodes(group_id='test')
         assert len(nodes) == 2
         assert len({n['uuid'] for n in nodes}) == 2
@@ -1361,8 +1365,8 @@ class TestListEntityNodesEmittedCypher:
     @pytest.fixture
     def emitted(self, mock_config, make_backend):
         async def _run():
-            backend = make_backend(mock_config)
-            graph = _wire(backend, FakeCappedGraph(make_entity_node_corpus()))
+            graph = FakeCappedGraph(make_entity_node_corpus())
+            backend = _backend_over(make_backend, mock_config, graph)
             await backend.list_entity_nodes(group_id='test')
             return graph
 
@@ -1393,8 +1397,8 @@ class TestListEntityNodesEmittedCypher:
 
     @pytest.mark.asyncio
     async def test_reads_use_ro_query_only(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
-        graph = _wire(backend, FakeCappedGraph(make_entity_node_corpus()))
+        graph = FakeCappedGraph(make_entity_node_corpus())
+        backend = _backend_over(make_backend, mock_config, graph)
         await backend.list_entity_nodes(group_id='test')
         assert graph.queries
         assert len(graph.queries) == len(graph.census_queries) + len(graph.page_queries)
@@ -1462,9 +1466,9 @@ class TestIncompleteEnumerationErrorType:
     def test_subclasses_exception_not_baseexception(self):
         """MUST be an ``Exception``, or it escapes every caller's handler.
 
-        Both reconciliation sweeps catch ``Exception`` while deliberately
+        The reconciliation sweeps catch ``Exception`` while deliberately
         re-raising ``CancelledError``/``KeyboardInterrupt``/``SystemExit``
-        (stale_status_snapshot_edge_sweep.py, stale_priority_override_edge_sweep.py).
+        (stale_priority_override_edge_sweep.py among them).
         Deriving from ``BaseException`` would turn a handled per-cycle error
         into an unhandled crash that escapes those handlers — converting a
         self-healing degradation into an outage.
@@ -1506,8 +1510,9 @@ class TestShimsRaiseOnStructuralIncompleteness:
     ):
         from fused_memory.backends import graphiti_client
 
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_live_shaped_edge_corpus()),
+        )
         force(monkeypatch)
 
         # The enumerate_* method still REPORTS rather than raising — the raise
@@ -1537,8 +1542,9 @@ class TestShimsRaiseOnStructuralIncompleteness:
     ):
         from fused_memory.backends import graphiti_client
 
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_entity_node_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_entity_node_corpus()),
+        )
         force(monkeypatch)
 
         _, paged = await backend.enumerate_entity_nodes(group_id='test')
@@ -1565,8 +1571,9 @@ class TestShimsRaiseOnStructuralIncompleteness:
         """
         from fused_memory.backends.graphiti_client import IncompleteEnumerationError
 
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_live_shaped_edge_corpus()),
+        )
         _page_cap(monkeypatch)
 
         grouped, paged = await backend.enumerate_all_valid_edges(group_id='test')
@@ -1617,8 +1624,7 @@ class TestShimsStillWarnOnEmpiricalIncompleteness:
     ):
         from fused_memory.backends import graphiti_client
 
-        backend = make_backend(mock_config)
-        _wire(backend, make_graph())
+        backend = _backend_over(make_backend, mock_config, make_graph())
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             grouped = await backend.get_all_valid_edges(group_id='test')
 
@@ -1653,8 +1659,9 @@ class TestShimsStillWarnOnEmpiricalIncompleteness:
     ):
         from fused_memory.backends import graphiti_client
 
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_entity_node_corpus(), **graph_kwargs))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_entity_node_corpus(), **graph_kwargs),
+        )
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             nodes = await backend.list_entity_nodes(group_id='test')
 
@@ -1674,8 +1681,9 @@ class TestCompleteEnumerationIsUnaffected:
     async def test_get_all_valid_edges_neither_raises_nor_warns(
         self, mock_config, make_backend, caplog
     ):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_live_shaped_edge_corpus()),
+        )
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             grouped = await backend.get_all_valid_edges(group_id='test')
         assert len(distinct_edge_uuids(grouped)) == _LIVE_DISTINCT_EDGES
@@ -1685,8 +1693,9 @@ class TestCompleteEnumerationIsUnaffected:
     async def test_list_entity_nodes_neither_raises_nor_warns(
         self, mock_config, make_backend, caplog
     ):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_entity_node_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_entity_node_corpus()),
+        )
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             nodes = await backend.list_entity_nodes(group_id='test')
         assert len(nodes) == _LIVE_ENTITY_NODES
@@ -1703,8 +1712,7 @@ class TestCompleteEnumerationIsUnaffected:
         an empty collection quietly — if this raised, the raise would be
         firing on the very case it exists to tell apart from a refusal.
         """
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph([]))
+        backend = _backend_over(make_backend, mock_config, FakeCappedGraph([]))
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             grouped = await backend.get_all_valid_edges(group_id='test')
             nodes = await backend.list_entity_nodes(group_id='test')
@@ -1922,14 +1930,17 @@ class TestShimPolicyIsUnchangedByThePromotion:
     ):
         from fused_memory.backends.graphiti_client import IncompleteEnumerationError
 
-        backend = make_backend(mock_config)
         force(monkeypatch)
 
-        _wire(backend, FakeCappedGraph(make_live_shaped_edge_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_live_shaped_edge_corpus()),
+        )
         with pytest.raises(IncompleteEnumerationError):
             await backend.get_all_valid_edges(group_id='test')
 
-        _wire(backend, FakeCappedGraph(make_entity_node_corpus()))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(make_entity_node_corpus()),
+        )
         with pytest.raises(IncompleteEnumerationError):
             await backend.list_entity_nodes(group_id='test')
 
@@ -1937,10 +1948,8 @@ class TestShimPolicyIsUnchangedByThePromotion:
     async def test_shims_still_warn_and_return_on_empirical_incompleteness(
         self, mock_config, make_backend, caplog
     ):
-        backend = make_backend(mock_config)
-
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph(
                 make_live_shaped_edge_corpus(), census_override=_LIVE_EDGE_ROWS + 5000
             ),
@@ -1951,8 +1960,8 @@ class TestShimPolicyIsUnchangedByThePromotion:
         assert any('enumerate_all_valid_edges' in m for m in _warnings(caplog))
 
         caplog.clear()
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph(
                 make_entity_node_corpus(), census_override=_LIVE_ENTITY_NODES + 4000
             ),
@@ -2018,8 +2027,7 @@ class TestListEntityNodesLiveFalkorDB:
         )
 
         # (b) The paginated read sees every node.
-        backend = make_backend(mock_config)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         nodes = await backend.list_entity_nodes(group_id='test')
         assert len(nodes) == self.LIVE_NODE_COUNT
         assert {n['uuid'] for n in nodes} == {
@@ -2080,8 +2088,7 @@ class TestStaleEmbeddingsLiveFalkorDB:
         raw = await graph.ro_query(unpaginated_cypher)
         assert len(raw.result_set) == _LIVE_RESULTSET_CAP
 
-        backend = make_backend(mock_config)
-        backend._driver._get_graph = MagicMock(return_value=graph)
+        backend = make_backend(mock_config, graph_access=FakeGraphAccess({'test': graph}))
         stale = await getattr(backend, method)(expected_dim=1536, group_id='test')
         assert len(stale) == _LIVE_EMBEDDED_COUNT
         assert {s[0] for s in stale} == {f'u{i}' for i in range(_LIVE_EMBEDDED_COUNT)}
@@ -2212,8 +2219,7 @@ class TestStructuralRefusalProducesNoStaleVerdicts:
         damage it describes is exactly what a fabricated empty would have
         caused indistinguishably.  That indistinguishability is the defect.
         """
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(_healthy_entities(), []))
+        backend = _backend_over(make_backend, mock_config, DualCorpusGraph(_healthy_entities(), []))
         result = await backend.detect_stale_with_edges(group_id='test')
         assert result.total_count == 5
         assert len(result.stale) == 5           # every single one, blanked-to-be
@@ -2228,8 +2234,9 @@ class TestStructuralRefusalProducesNoStaleVerdicts:
         Without this the assertion above proves nothing — it would be
         satisfied by a fixture that reports everything stale regardless.
         """
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(_healthy_entities(), _healthy_edges()))
+        backend = _backend_over(
+            make_backend, mock_config, DualCorpusGraph(_healthy_entities(), _healthy_edges()),
+        )
         result = await backend.detect_stale_with_edges(group_id='test')
         assert result.total_count == 5
         assert result.stale == []
@@ -2257,8 +2264,9 @@ class TestStructuralRefusalProducesNoStaleVerdicts:
         """No StaleSummaryResult is produced at all — the raise precedes verdicts."""
         from fused_memory.backends import graphiti_client
 
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(_healthy_entities(), _healthy_edges()))
+        backend = _backend_over(
+            make_backend, mock_config, DualCorpusGraph(_healthy_entities(), _healthy_edges()),
+        )
         force_edge_read_only(monkeypatch, **forced)
 
         # The node read is genuinely healthy — this is the unmasked shape.
@@ -2297,8 +2305,9 @@ class TestDetectStaleWithEdgesReportsBothReads:
     async def test_healthy_reads_report_both_complete(self, mock_config, make_backend):
         from fused_memory.backends.graphiti_client import ReadCompleteness
 
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(_healthy_entities(), _healthy_edges()))
+        backend = _backend_over(
+            make_backend, mock_config, DualCorpusGraph(_healthy_entities(), _healthy_edges()),
+        )
         result = await backend.detect_stale_with_edges(group_id='test')
         complete = ReadCompleteness(complete=True, incomplete_kind=None)
         assert result.entities_completeness == complete
@@ -2313,8 +2322,7 @@ class TestDetectStaleWithEdgesReportsBothReads:
         from fused_memory.backends.graphiti_client import ReadCompleteness
 
         edges = _healthy_edges()
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(
+        backend = _backend_over(make_backend, mock_config, DualCorpusGraph(
             _healthy_entities(), edges,
             edge_graph_kwargs={'census_override': len(edges) + 3},
         ))
@@ -2331,8 +2339,7 @@ class TestDetectStaleWithEdgesReportsBothReads:
     ):
         from fused_memory.backends.graphiti_client import ReadCompleteness
 
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(
+        backend = _backend_over(make_backend, mock_config, DualCorpusGraph(
             _healthy_entities(), _healthy_edges(),
             node_graph_kwargs={'census_result_set': [], 'census_result_set_set': True},
         ))
@@ -2348,8 +2355,7 @@ class TestDetectStaleWithEdgesReportsBothReads:
         from fused_memory.backends.graphiti_client import ReadCompleteness
 
         edges = _healthy_edges()
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(
+        backend = _backend_over(make_backend, mock_config, DualCorpusGraph(
             _healthy_entities(), edges,
             node_graph_kwargs={'census_result_set': [], 'census_result_set_set': True},
             edge_graph_kwargs={'census_override': len(edges) + 3},
@@ -2368,8 +2374,7 @@ class TestDetectStaleWithEdgesReportsBothReads:
     ):
         """Both reads' policy warnings; ``paged_ro_query``'s own diagnostics stay on the backend's."""
         edges = _healthy_edges()
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(
+        backend = _backend_over(make_backend, mock_config, DualCorpusGraph(
             _healthy_entities(), edges,
             node_graph_kwargs={'census_result_set': [], 'census_result_set_set': True},
             edge_graph_kwargs={'census_override': len(edges) + 3},
@@ -2392,8 +2397,9 @@ class TestDetectStaleWithEdgesReportsBothReads:
         """A refused node read is ``[]`` entities: zero verdicts and, without the policy, no raise."""
         from fused_memory.backends import graphiti_client
 
-        backend = make_backend(mock_config)
-        _wire(backend, DualCorpusGraph(_healthy_entities(), _healthy_edges()))
+        backend = _backend_over(
+            make_backend, mock_config, DualCorpusGraph(_healthy_entities(), _healthy_edges()),
+        )
         force_node_read_only(monkeypatch, **forced)
 
         _, node_paged = await backend.enumerate_entity_nodes(group_id='test')
@@ -2543,10 +2549,8 @@ class TestStaleEmbeddingReadsPagination:
         self, method, where_fragment, order_key, vector_prop, mock_config, make_backend
     ):
         """HEADLINE: 16038 stale rows in, 16038 stale tuples out — not 10000."""
-        backend = make_backend(mock_config)
-        graph = _wire(
-            backend, FakeCappedGraph(make_embedded_row_corpus(_LIVE_ENTITY_NODES, 3))
-        )
+        graph = FakeCappedGraph(make_embedded_row_corpus(_LIVE_ENTITY_NODES, 3))
+        backend = _backend_over(make_backend, mock_config, graph)
         stale = await getattr(backend, method)(expected_dim=1536, group_id='test')
         assert len(stale) == _LIVE_ENTITY_NODES
         assert {s[0] for s in stale} == {r[0] for r in graph.corpus}
@@ -2555,14 +2559,13 @@ class TestStaleEmbeddingReadsPagination:
     async def test_only_mismatched_dimensions_come_back(
         self, method, where_fragment, order_key, vector_prop, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
         corpus = [
             ['fresh-1', 'Fresh One', _vector_text(1536)],
             ['stale-1', 'Stale One', _vector_text(3)],
             ['fresh-2', 'Fresh Two', _vector_text(1536)],
             ['stale-2', 'Stale Two', _vector_text(3)],
         ]
-        _wire(backend, FakeCappedGraph(corpus))
+        backend = _backend_over(make_backend, mock_config, FakeCappedGraph(corpus))
         stale = await getattr(backend, method)(expected_dim=1536, group_id='test')
         assert stale == [('stale-1', 'Stale One', 3), ('stale-2', 'Stale Two', 3)]
 
@@ -2576,10 +2579,8 @@ class TestStaleEmbeddingReadsPagination:
         or edge refs and materialises only ``page_size`` vectors rather than
         carrying every matched vector through every page's sort.
         """
-        backend = make_backend(mock_config)
-        graph = _wire(
-            backend, FakeCappedGraph(make_embedded_row_corpus(_LIVE_ENTITY_NODES, 3))
-        )
+        graph = FakeCappedGraph(make_embedded_row_corpus(_LIVE_ENTITY_NODES, 3))
+        backend = _backend_over(make_backend, mock_config, graph)
         await getattr(backend, method)(expected_dim=1536, group_id='test')
 
         assert len(graph.census_queries) == 1
@@ -2607,14 +2608,14 @@ class TestStaleEmbeddingReadsPagination:
         Pages of two put the repeated ``u1`` on page 2, so the dedup under
         test is the cross-page one, not a within-page one.
         """
-        backend = make_backend(mock_config)
         corpus = [
             ['u1', 'n1', _vector_text(3)],
             ['u2', 'n2', _vector_text(3)],
             ['u1', 'n1', _vector_text(3)],   # page 2 — the boundary row, re-emitted
             ['u3', 'n3', _vector_text(3)],
         ]
-        graph = _wire(backend, FakeCappedGraph(corpus))
+        graph = FakeCappedGraph(corpus)
+        backend = _backend_over(make_backend, mock_config, graph)
         _force_paged_kwargs(monkeypatch, page_size=2)
         stale = await getattr(backend, method)(expected_dim=1536, group_id='test')
         assert len(graph.page_queries) > 1
@@ -2625,10 +2626,9 @@ class TestStaleEmbeddingReadsPagination:
         self, method, where_fragment, order_key, vector_prop,
         mock_config, make_backend, caplog,
     ):
-        backend = make_backend(mock_config)
         corpus = make_embedded_row_corpus(_LIVE_ENTITY_NODES, 3)
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph(corpus, census_override=len(corpus) + 5000),
         )
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
@@ -2651,9 +2651,9 @@ class TestStaleEmbeddingReadsPagination:
         """A prefix or a fabricated empty must not pass for the full stale set."""
         from fused_memory.backends import graphiti_client
 
-        backend = make_backend(mock_config)
-        _wire(
-            backend, FakeCappedGraph(make_embedded_row_corpus(_LIVE_ENTITY_NODES, 3))
+        backend = _backend_over(
+            make_backend, mock_config,
+            FakeCappedGraph(make_embedded_row_corpus(_LIVE_ENTITY_NODES, 3))
         )
         force(monkeypatch)
         with pytest.raises(graphiti_client.IncompleteEnumerationError) as exc:
@@ -2667,8 +2667,7 @@ class TestStaleEmbeddingReadsPagination:
         self, method, where_fragment, order_key, vector_prop,
         mock_config, make_backend, caplog,
     ):
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph([]))
+        backend = _backend_over(make_backend, mock_config, FakeCappedGraph([]))
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             stale = await getattr(backend, method)(expected_dim=1536, group_id='test')
         assert stale == []
@@ -2710,8 +2709,10 @@ class TestQueryEdgesByTimeRangePagination:
     @pytest.mark.asyncio
     async def test_every_edge_in_the_window_is_returned(self, mock_config, make_backend):
         """HEADLINE: 12000 edges in the window, 12000 out — not 10000."""
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_windowed_edge_corpus(self.WINDOW_EDGES)))
+        backend = _backend_over(
+            make_backend, mock_config,
+            FakeCappedGraph(make_windowed_edge_corpus(self.WINDOW_EDGES)),
+        )
         edges = await _edges_in_window(backend)
         assert len(edges) == self.WINDOW_EDGES
         assert len({e['uuid'] for e in edges}) == self.WINDOW_EDGES
@@ -2720,10 +2721,8 @@ class TestQueryEdgesByTimeRangePagination:
     async def test_census_and_every_page_describe_the_same_window(
         self, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
-        graph = _wire(
-            backend, FakeCappedGraph(make_windowed_edge_corpus(self.WINDOW_EDGES))
-        )
+        graph = FakeCappedGraph(make_windowed_edge_corpus(self.WINDOW_EDGES))
+        backend = _backend_over(make_backend, mock_config, graph)
         await _edges_in_window(backend)
         assert len(graph.census_queries) == 1
         assert graph.page_queries
@@ -2735,10 +2734,8 @@ class TestQueryEdgesByTimeRangePagination:
     async def test_emitted_cypher_pages_a_total_order_over_the_window(
         self, mock_config, make_backend
     ):
-        backend = make_backend(mock_config)
-        graph = _wire(
-            backend, FakeCappedGraph(make_windowed_edge_corpus(self.WINDOW_EDGES))
-        )
+        graph = FakeCappedGraph(make_windowed_edge_corpus(self.WINDOW_EDGES))
+        backend = _backend_over(make_backend, mock_config, graph)
         await _edges_in_window(backend)
         where = 'e.valid_at >= $start AND ' + exact_string_upper_bound(
             'e.valid_at', 'end', inclusive=True,
@@ -2766,14 +2763,14 @@ class TestQueryEdgesByTimeRangePagination:
         Pages of two put the repeated ``e1`` on page 2, so the dedup under
         test is the cross-page one, not a within-page one.
         """
-        backend = make_backend(mock_config)
         corpus = [
             ['e1', 'first fact', 'n1', '2026-03-22T18:00:00', None],
             ['e2', 'fact two', 'n2', '2026-03-22T18:00:00', None],
             ['e1', 'later fact', 'n1', '2026-03-22T18:00:00', None],   # page 2
             ['e3', 'fact three', 'n3', '2026-03-22T18:00:00', None],
         ]
-        graph = _wire(backend, FakeCappedGraph(corpus))
+        graph = FakeCappedGraph(corpus)
+        backend = _backend_over(make_backend, mock_config, graph)
         _force_paged_kwargs(monkeypatch, page_size=2)
         edges = await _edges_in_window(backend)
         assert len(graph.page_queries) > 1
@@ -2784,9 +2781,10 @@ class TestQueryEdgesByTimeRangePagination:
     async def test_empirical_incompleteness_warns_and_returns(
         self, mock_config, make_backend, caplog
     ):
-        backend = make_backend(mock_config)
         corpus = make_windowed_edge_corpus(self.WINDOW_EDGES)
-        _wire(backend, FakeCappedGraph(corpus, census_override=len(corpus) + 5000))
+        backend = _backend_over(
+            make_backend, mock_config, FakeCappedGraph(corpus, census_override=len(corpus) + 5000),
+        )
         with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
             edges = await _edges_in_window(backend)
         assert len(edges) == len(corpus)
@@ -2805,8 +2803,10 @@ class TestQueryEdgesByTimeRangePagination:
     ):
         from fused_memory.backends import graphiti_client
 
-        backend = make_backend(mock_config)
-        _wire(backend, FakeCappedGraph(make_windowed_edge_corpus(self.WINDOW_EDGES)))
+        backend = _backend_over(
+            make_backend, mock_config,
+            FakeCappedGraph(make_windowed_edge_corpus(self.WINDOW_EDGES)),
+        )
         force(monkeypatch)
         with pytest.raises(graphiti_client.IncompleteEnumerationError) as exc:
             await _edges_in_window(backend)
@@ -2816,9 +2816,8 @@ class TestQueryEdgesByTimeRangePagination:
 
     @pytest.mark.asyncio
     async def test_the_edge_dict_shape_is_preserved(self, mock_config, make_backend):
-        backend = make_backend(mock_config)
-        _wire(
-            backend,
+        backend = _backend_over(
+            make_backend, mock_config,
             FakeCappedGraph([
                 ['e1', 'a fact', 'a name', '2026-03-22T17:51:00', '2026-03-22T18:00:00'],
             ]),

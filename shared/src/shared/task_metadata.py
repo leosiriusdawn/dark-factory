@@ -58,6 +58,7 @@ __all__ = [
     'HUMAN_CURATOR_GATE_KEY',
     'KNOWN_ROLE_NAMES',
     'RECHECK_SECS_MIN',
+    'RETIRED_ROLE_NAMES',
     'TASK_METADATA_CAPABILITIES',
     'TRIGGER_CHAIN_KEY',
     'BeforeDone',
@@ -103,32 +104,38 @@ __all__ = [
 # KNOWN_ROLE_NAMES) so this mirror can't silently diverge from either real
 # authority.
 #
-# CAVEAT -- collapsed ModelsConfig-only keys are accepted-but-INERT as a
-# model_overrides key: resolve_route's layer-1 metadata_override reader
-# keys strictly on `inputs.role_name`, which is always the full dispatch
-# identity from ROLES (e.g. 'reviewer_comprehensive'), never the collapsed
-# config key ('reviewer', 'triage', 'module_tagger' — present here only
-# because they are ModelsConfig fields). An override authored under one of
-# those three collapsed keys passes this shape guard but will silently
-# never match at resolve time. Authors pinning a model override MUST use
-# the full role_name (see orchestrator.agents.roles.ROLES), not the
-# collapsed config key.
-KNOWN_ROLE_NAMES: frozenset[str] = frozenset(
-    {
-        'architect',
-        'implementer',
-        'debugger',
-        'reviewer',
-        'reviewer_comprehensive',
-        'merger',
-        'steward',
-        'triage',
-        'module_tagger',
-        'deep_reviewer',
-        'judge',
-        'simple_task',
-        'resettled_adjudicator',
-    }
+# CAVEAT -- two kinds of name are accepted-but-INERT as a model_overrides
+# key: resolve_route's layer-1 metadata_override reader keys strictly on
+# `inputs.role_name`, which is always the full dispatch identity from ROLES
+# (e.g. 'reviewer_comprehensive'), so an override under either passes this
+# shape guard but silently never matches at resolve time:
+# * 'reviewer', the only collapsed ModelsConfig key (present here only
+#   because it is a ModelsConfig field) -- authors pinning a model override
+#   MUST use the full role_name (see orchestrator.agents.roles.ROLES);
+# * RETIRED_ROLE_NAMES below, which no dispatch site uses any more.
+
+# Retired 2026-08 -- historical records only, no live writer. Still accepted
+# so metadata amendments that re-carry an old model_overrides pin validate
+# (plans/module-tagger-retirement-prd.md decision 5).
+RETIRED_ROLE_NAMES: frozenset[str] = frozenset({'module_tagger'})
+
+KNOWN_ROLE_NAMES: frozenset[str] = (
+    frozenset(
+        {
+            'architect',
+            'implementer',
+            'debugger',
+            'reviewer',
+            'reviewer_comprehensive',
+            'merger',
+            'steward',
+            'deep_reviewer',
+            'judge',
+            'simple_task',
+            'resettled_adjudicator',
+        }
+    )
+    | RETIRED_ROLE_NAMES
 )
 
 
@@ -322,11 +329,16 @@ class _KindRules:
     ``required`` and ``write_required`` pair a field with the remedy text a
     caller sees when it is missing; ``evidence`` names the kind-specific
     fields a done write records beyond ``kind``, ``commit`` and ``note``.
+    ``exempt_from_declared_files_check`` marks a kind whose close vouches for
+    something other than landed files, so a done write of it skips the
+    declared ``metadata.files`` check with no commit (see
+    :meth:`DoneProvenance.vouches_for_declared_files`).
     """
 
     required: tuple[tuple[str, str], ...] = ()
     write_required: tuple[tuple[str, str], ...] = ()
     evidence: tuple[str, ...] = ()
+    exempt_from_declared_files_check: bool = False
 
 
 _DONE_PROVENANCE_RULES: Mapping[str, _KindRules] = MappingProxyType(
@@ -369,6 +381,7 @@ _DONE_PROVENANCE_RULES: Mapping[str, _KindRules] = MappingProxyType(
                 ),
             ),
             evidence=('escalation_id',),
+            exempt_from_declared_files_check=True,
         ),
         'deterministic-deploy': _KindRules(evidence=('unit', 'pid', 'active_enter_timestamp')),
         'deterministic-deploy-scheduled': _KindRules(
@@ -403,7 +416,8 @@ class DoneProvenance(BaseModel):
     in ``fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._apply_status_transition``
     and ``fused-memory/src/fused_memory/middleware/task_interceptor.py::_check_reopen_freshness``
     read it that way. A kind that requires a commit meaning anything else must
-    split that set first.
+    split that set first. :meth:`vouches_for_declared_files` is the whole
+    phantom-done skip rule.
 
     ``stamped_at`` (task 3576) is the dedicated stamp-*write* timestamp
     (ISO-8601 UTC) for ``kind='found_on_main'``. It is written SERVER-SIDE
@@ -459,6 +473,25 @@ class DoneProvenance(BaseModel):
     def parse_for_write(cls, raw: object) -> DoneProvenance:
         """Validate ``raw`` as a done write, enforcing every rule's ``write_required``."""
         return cls.model_validate(raw, context={_WRITE_CHOKEPOINT: True})
+
+    @classmethod
+    def vouches_for_declared_files(cls, resolved: object) -> bool:
+        """Whether a resolved done provenance stands in for the declared ``metadata.files`` check.
+
+        A kind in ``COMMIT_REQUIRED_KINDS`` vouches through its ancestor-checked
+        commit; a kind marked ``exempt_from_declared_files_check`` vouches
+        through what it cites, a resolved gate escalation for
+        ``deterministic-gate``.
+        """
+        if not isinstance(resolved, Mapping):
+            return False
+        kind = resolved.get('kind')
+        rules = _DONE_PROVENANCE_RULES.get(kind) if isinstance(kind, str) else None
+        if rules is None:
+            return False
+        if rules.exempt_from_declared_files_check:
+            return True
+        return kind in cls.COMMIT_REQUIRED_KINDS and resolved.get('commit') is not None
 
     def recorded_evidence(self) -> dict[str, Any]:
         """The fields a done write records for this kind, absent ones omitted."""
@@ -1418,34 +1451,9 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'before_done_ran_at',
         'before_done_verified_at',
         'before_done_verified_pid',
+        # Retired 2026-08 -- historical records only, no live writer (the
+        # module tagger, deleted by task 4523).
         'files_tagged_at',
-        # The module tagger's affirmative "no local file predicted" verdict,
-        # written unconditionally as a bool in the SAME payload and by the
-        # same line of code as the files_tagged_at sentinel above (task 3122).
-        # Tier-A rather than parked in the x_ forward-compat namespace for
-        # the same reason as that sibling: it is machine-written by an
-        # orchestrator stage, not an ad-hoc one-off.
-        #
-        # THE WRITE PATH IS INERT ON ARRIVAL. `_MODULE_TAGGER_ENABLED` is
-        # False (task 4523, commit bdcd9f5eff), guarding every production
-        # call site of `Harness._tag_task_modules`, so nothing writes this
-        # key: a fleet-wide census on 2026-08-28 found 0 records carrying it
-        # in any of the 9 project stores, against 325 dark_factory / 269
-        # reify carrying `files_tagged_at`. It is blessed, and lands, because
-        # plans/module-tagger-retirement-prd.md decision 4 (Leo, 2026-08-20)
-        # ratified this ordering -- 3122 lands the persistence, then task
-        # 4523 (pending, blocked on 3122) deletes the write path along with
-        # the tagger and re-annotates this entry historical beside
-        # `files_tagged_at` (PRD decision 5). Blessing it here leaves 4523's
-        # deletion diff unchanged and keeps the key from warning as
-        # `unknown_key` on any record written should the constant be flipped
-        # back before 4523 lands.
-        #
-        # There is no code READER either, and task 3121 is not one: it landed
-        # with deliberately no leg for the soft-signal marker -- see
-        # `orchestrator/src/orchestrator/cross_repo_gate.py::
-        # classify_cross_repo`.
-        'files_tagged_empty',
         # Finding-provenance family (esc-3796-1, 2026-08-17). `source_finding_id`
         # is the CANONICAL key naming the finding a task was spawned from;
         # `stage1_finding_id` is a distinct canonical key naming a Stage-1
@@ -1757,6 +1765,12 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         # fused-memory's amendment advisory (task 4034).
         'plan_text_fp',
         'plan_authored_at',
+        # The plan-time premise corrections written back to the task text (task
+        # 4560): written by orchestrator TaskWorkflow._write_back_premise_corrections
+        # through Scheduler.amend_task_text; read back by
+        # orchestrator/src/orchestrator/premise_correction.py::amendment_for as its
+        # idempotency record.
+        'premise_correction',
         # The sha-independent main-break signature a fix-main task owns (task 5471):
         # written by orchestrator/src/orchestrator/main_health_fix_owner.py, which
         # also reads it back through find_tasks_by_metadata as its dedupe key.

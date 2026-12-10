@@ -24,7 +24,9 @@ from orchestrator.cli_config import CONFIG_OPTION_HELP_PREFIX, load_program_dote
 from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
 from orchestrator.config_census_ignore import audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
+from orchestrator.open_file_limit import raise_open_file_soft_limit
 from orchestrator.verify_cancel import (
+    WATCHDOG_HEARTBEAT_TIMEOUT_ENV,
     WATCHDOG_HEARTBEAT_TIMEOUT_SECS,
     WATCHDOG_KILL_GRACE_SECS,
     WatchdogTrigger,
@@ -44,6 +46,13 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
     write_pgid_file,
     write_worktree_path,
+)
+from orchestrator.verify_scope_registry import (
+    ScopeRun,
+    StopCause,
+    reap_dead_runs,
+    registry_dir,
+    scope_run,
 )
 
 if TYPE_CHECKING:
@@ -71,6 +80,11 @@ TEARDOWN_WATCHDOG_TIMEOUT_SECS = 10
 # distinguished contention VerifyResult instead of ever falling back to an
 # ephemeral worktree. Monkeypatchable so tests run the bounded wait fast.
 MERGE_VERIFY_FLOCK_WAIT_SECS = 10.0
+
+# How long cancel-verify waits, across its whole dead-run sweep, for the run it
+# just SIGKILLed to release its scope record's flock (its fds close a moment
+# after the signal). A record still locked at the deadline is a live run's.
+CANCEL_SCOPE_SETTLE_SECS = 5.0
 
 
 def _env_float(name: str, default: float) -> float:
@@ -288,6 +302,26 @@ def main(verbose: bool):
     )
 
 
+def _prepare_process_before_dispatch(logger: logging.Logger) -> None:
+    """Process-wide setup that precedes every agent and verify spawn; each step is non-fatal."""
+    try:
+        raise_open_file_soft_limit()
+    except Exception:
+        logger.warning(
+            'Raising the open-file soft limit (RLIMIT_NOFILE) failed (non-fatal, startup continues)',
+            exc_info=True,
+        )
+    # The sweep is host-wide, so it also reclaims fused-memory's and scripts' orphans.
+    # See shared/src/shared/spawn_temp_files.py::sweep_orphaned_spawn_temp_files.
+    try:
+        sweep_orphaned_spawn_temp_files()
+    except Exception:
+        logger.warning(
+            'Startup sweep of orphaned agent-spawn temp files failed (non-fatal, startup continues)',
+            exc_info=True,
+        )
+
+
 @main.command()
 @click.option('--prd', type=click.Path(exists=True, path_type=Path), default=None,
               help='Path to PRD markdown file (omit to run existing tasks)')
@@ -299,20 +333,22 @@ def main(verbose: bool):
 @click.option('--force-dirty-start', is_flag=True,
               help='project_root with uncommitted changes always starts; this '
                    'silently skips filing the born-at-L2 cleanup escalation')
-@click.option('--retag-modules', is_flag=True,
-              help='Force re-tag all non-done/cancelled tasks with code modules')
 @click.option('--until-idle', is_flag=True,
               help='Exit when the task queue drains (default: run forever, '
                    'idling for newly-scheduled tasks)')
 def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str | None,
-        force_dirty_start: bool, retag_modules: bool, until_idle: bool):
+        force_dirty_start: bool, until_idle: bool):
     """Run the orchestrator against a PRD, or execute existing tasks if no PRD given."""
-    from orchestrator.deployed_sha import capture_deployed_sha, resolve_code_checkout
+    from orchestrator.deployed_sha import (
+        RUN_STARTUP_MODULE,
+        capture_deployed_sha,
+        resolve_code_checkout,
+    )
 
     # Task 6565 (D1): importing the harness loads the whole verify wire path, so
     # bracketing this one import records which commit the process runs.
     deployed_sha = capture_deployed_sha(
-        resolve_code_checkout(), lambda: importlib.import_module('orchestrator.harness'),
+        resolve_code_checkout(), lambda: importlib.import_module(RUN_STARTUP_MODULE),
     )
     from orchestrator.harness import Harness
 
@@ -326,16 +362,7 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
         )
         sys.exit(1)
     logger = logging.getLogger(__name__)
-    # Process start, before this process spawns any agent; the sweep is host-wide, so it
-    # also reclaims fused-memory's and scripts' orphans. See
-    # shared/src/shared/spawn_temp_files.py::sweep_orphaned_spawn_temp_files.
-    try:
-        sweep_orphaned_spawn_temp_files()
-    except Exception:
-        logger.warning(
-            'Startup sweep of orphaned agent-spawn temp files failed (non-fatal, startup continues)',
-            exc_info=True,
-        )
+    _prepare_process_before_dispatch(logger)
     harness = Harness(config, deployed_sha=deployed_sha)
 
     async def _main():
@@ -360,7 +387,6 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
         return await harness.run(
             prd, dry_run=dry_run, delay_secs=delay_secs,
             force_dirty_start=force_dirty_start,
-            retag_modules=retag_modules,
             until_idle=until_idle,
             apply_project_slice_weight=True,
         )
@@ -443,7 +469,11 @@ def flake_ledger_cmd(config: OrchestratorConfig):
     """
     # Named flake_ledger_cmd so the function does not shadow the flake_ledger module.
     from orchestrator.flake_ledger import ledger_db_path
-    from orchestrator.flake_report import build_report, corroborate_owners, render_report
+    from orchestrator.flake_report import (
+        build_configured_report,
+        corroborate_owners,
+        render_report,
+    )
 
     # Built only when there are owners to read, so an absent ledger never builds one.
     async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
@@ -453,9 +483,45 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
         return await client.get_statuses(ids)
 
-    report = build_report(ledger_db_path(Path(config.project_root)))
+    report = build_configured_report(ledger_db_path(Path(config.project_root)), config.flake_ledger)
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))
+
+
+@main.command('flake-ledger-accept')
+@pass_config()
+@click.argument('test_id')
+@click.option(
+    '--ruling', required=True,
+    help='The human won\'t-fix ruling this cites: who ruled, when, and the item, '
+         'for example "Leo 2026-11-28, item 731".',
+)
+def flake_ledger_accept_cmd(config: OrchestratorConfig, test_id: str, ruling: str):
+    """Record a won't-fix acceptance for TEST_ID's open debt row.
+
+    Refused unless the row's owner reads cancelled or gone, read live from
+    fused-memory. While the acceptance holds, the age backstop skips the row and
+    `orchestrator flake-ledger` shows it ACCEPTED. This writes the ledger only,
+    never task status.
+    """
+    from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+    from orchestrator.flake_debt_acceptance import AcceptRefused, accept_debt
+    from orchestrator.flake_ledger import ledger_db_path
+    from orchestrator.flake_report import DEFAULT_OWNER_READ_BUDGET_SECS
+    from orchestrator.scheduler import Scheduler
+
+    client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
+    outcome = asyncio.run(accept_debt(
+        ledger_db_path(Path(config.project_root)), test_id, ruling=ruling, task_client=client,
+        owner_read_budget_secs=DEFAULT_OWNER_READ_BUDGET_SECS,
+    ))
+    if isinstance(outcome, AcceptRefused):
+        click.echo(f'flake-ledger-accept: {outcome.refusal}: {outcome.detail}', err=True)
+        sys.exit(1)
+    click.echo(
+        f'accepted {outcome.test_id} cycle {outcome.open_count} owner {outcome.owner_task_id} '
+        f'as won\'t-fix: {outcome.ruling}'
+    )
 
 
 @main.group('verify-cache')
@@ -491,19 +557,23 @@ def verify_cache_status_cmd(config: OrchestratorConfig):
 
 @verify_cache_group.command('audit-run')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree audited.')
-@click.option('--log-dir', type=click.Path(path_type=Path), default=None,
-              help='Where each module\'s raw output is written '
-                   '(default: <project_root>/.df-verify-cache-audit).')
-def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None):
-    """Run every module's test leg uncached, printing failures as <module>::<node id>.
+@click.argument('nodes', nargs=-1)
+def verify_cache_audit_run_cmd(config: OrchestratorConfig, nodes: tuple[str, ...]):
+    """Run every module's test, lint and type legs uncached, printing failures as <module>::<node id>.
 
+    A red lint or type leg names no test and prints as <module>::__leg__.py::<leg>.
     The offline lane's verify-cache-audit command (plans/verify-result-cache-prd.md § Audit).
+    Given NODES, as it prints them, it runs only those tests, each in its module's serial
+    confirm form, and each named lint or type leg whole, as the lane's narrowed confirm does.
+    Each run's logs, and a detect's pass record, go to a new directory of the observation store
+    under the tree's main checkout's data/ (verify_cache/observation_store.py).
     """
-    from orchestrator.verify_cache.audit_run import DEFAULT_LOG_DIR, drop_runner_only_env, run_audit
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env, run_audit
+    from orchestrator.verify_cache.observation_store import store_of
 
     drop_runner_only_env(os.environ)
     tree = Path(config.project_root)
-    sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR)))
+    sys.exit(asyncio.run(run_audit(tree, config, store_of(tree), nodes)))
 
 
 @verify_cache_group.command('record-run')
@@ -584,6 +654,27 @@ def verify_cache_enable_cmd(reason: str, config: OrchestratorConfig):
         sys.exit(1)
     for escalation_id in resolved:
         click.echo(f'resolved kill-switch blocker {escalation_id}')
+
+
+@main.group('merge-test-schedule')
+def merge_test_schedule_group():
+    """The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md)."""
+
+
+@merge_test_schedule_group.command('plan')
+@pass_config()
+@click.option('--tip', required=True, help='The commit to plan, as one request on its merge-base with main.')
+def merge_test_schedule_plan_cmd(config: OrchestratorConfig, tip: str):
+    """Print what the schedule would run on --tip, and why, as a record-only dispatch would plan it.
+
+    READ ONLY: it will NOT create the schedule store.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.merge_test_schedule.plan_command import plan_report
+
+    for line in plan_report(config, tip, datetime.now(UTC)):
+        click.echo(line)
 
 
 @main.command('probe-models')
@@ -859,14 +950,50 @@ def _hand_exit_to_fired_watchdog(
 
     The watchdog's SIGTERM routinely makes the body RAISE rather than return
     (e.g. it kills ``git worktree add``, rc=-15), so the shared prologue
-    (:func:`_run_remote_verify`) calls this from its ``finally``: every exit
-    path must hand off, not just a return.
+    (:func:`_run_remote_verify`) calls this from its ``finally``, through
+    :func:`_release_then_hand_exit_to_fired_watchdog`: every exit path must
+    hand off, not just a return.
     """
     if fired is None or not fired.is_set():
         return
     if thread is not None:
         thread.join()
     sys.exit(1)
+
+
+def _release_then_hand_exit_to_fired_watchdog(
+    hold: contextlib.ExitStack,
+    fired: threading.Event | None,
+    thread: threading.Thread | None,
+) -> None:
+    """Release everything a remote verify run entered, then hand its exit to a fired watchdog.
+
+    The hand-off runs even when a release raises. A release that raises is an
+    infrastructure error: it exits 1 with an ``Error:`` line, not a traceback.
+    """
+    try:
+        hold.close()
+    except Exception as e:
+        click.echo(f'Error: verify cleanup failed: {e}', err=True)
+        sys.exit(1)
+    finally:
+        _hand_exit_to_fired_watchdog(fired, thread)
+
+
+async def _cancel_on_termination_signals(
+    coro: Coroutine[Any, Any, 'VerifyResult'],
+) -> 'VerifyResult':
+    """Await *coro*, letting SIGTERM/SIGHUP cancel it so every ``finally`` runs.
+
+    Installed only on the main thread: in-process callers run verify-task on
+    worker threads, where a signal handler cannot be installed.
+    """
+    if threading.current_thread() is threading.main_thread():
+        loop = asyncio.get_running_loop()
+        cancel = _make_cancel_handler(asyncio.current_task(), logging.getLogger(__name__))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            loop.add_signal_handler(sig, cancel, sig.name)
+    return await coro
 
 
 class _RemoteVerifyContext(NamedTuple):
@@ -878,6 +1005,46 @@ class _RemoteVerifyContext(NamedTuple):
 
 
 _SpecT = TypeVar('_SpecT')
+
+
+def _start_dispatch_watchdog(
+    pgid: int, scopes: ScopeRun,
+) -> tuple[threading.Event, threading.Thread]:
+    """Start the connection-death watchdog (task 2308 γ); return its fired flag and thread.
+
+    The watchdog ties this process's lifetime to the ssh dispatch channel on
+    fd 0. It fires on stdin EOF (channel closed) or heartbeat starvation (hard
+    partition), killing the build subtree and self-exiting instead of
+    surviving as a setsid orphan. It kills *pgid*, the pgid file's group, so a
+    concurrent cancel-verify still tree-kills coherently.
+
+    The fire callback sets the flag as its FIRST action, strictly before any
+    signal is sent, so the flag always happens-before the kill that unblocks
+    _run_cmd's awaited subprocess. Without it, a killed build command returns
+    a normal (if failed) VerifyResult up through the body, and the main
+    thread can print it and exit 0 in a race against fire_watchdog_kill's own
+    grace-period sleep + os._exit(1), observed as flaky exit codes on the same
+    watchdog-fired outcome (task 2309 boundary gate).
+    :func:`_hand_exit_to_fired_watchdog` reads the flag.
+
+    The kill reaches only /proc descendants and ends in os._exit, which skips
+    the scope-run close, so the callback stops the run's scopes first.
+    """
+    heartbeat_timeout = _env_float(WATCHDOG_HEARTBEAT_TIMEOUT_ENV, WATCHDOG_HEARTBEAT_TIMEOUT_SECS)
+    grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
+    fired = threading.Event()
+
+    def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
+        fired.set()
+        try:
+            scopes.stop_all(StopCause.WATCHDOG)
+        finally:
+            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
+
+    thread = start_stdin_watchdog(
+        pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
+    )
+    return fired, thread
 
 
 def _run_remote_verify(
@@ -893,13 +1060,18 @@ def _run_remote_verify(
 ) -> None:
     """The prologue and exit contract every remote verify subcommand shares.
 
-    Parses ``--spec``, joins its own process group and writes
-    the pgid file (with ``--request-id``), enters *preflight*, starts the
-    stdin watchdog, then runs *body*.  Prints one VerifyResult JSON to stdout
-    and exits 0 whenever it has one (even ``passed=False``); exits 1 on bad
-    input or an infrastructure error.  *preflight* yields a VerifyResult to
-    emit instead of running *body*, or None to proceed; whatever it holds is
-    released first on the way out.
+    Parses ``--spec``, joins its own process group and writes the pgid file
+    (with ``--request-id``), enters *preflight*, enters the run's scope
+    record, starts the stdin watchdog, then runs *body*.  Prints one
+    VerifyResult JSON to stdout and exits 0 whenever it has one (even
+    ``passed=False``); exits 1 on bad input, an infrastructure error or a
+    SIGTERM/SIGHUP (which cancels *body* so every cleanup still runs).  A
+    failure while entering the preflight, the scope record or the watchdog is
+    an infrastructure error like one in *body*.  *preflight* yields a
+    VerifyResult to emit instead of running *body*, or None to proceed.
+    Everything entered after the pgid file is released on every path out,
+    and the pgid file is removed last; a release that raises is an
+    infrastructure error too, and a fired watchdog still owns the exit.
     """
     from orchestrator.git_ops import GitOps
     from orchestrator.verify_runner import result_to_json
@@ -918,70 +1090,44 @@ def _run_remote_verify(
     # Cancellation support: write pgid file before starting work so that a
     # concurrent `cancel-verify --request-id X` can locate and kill this process.
     pgf: Path | None = None
+    pgid: int | None = None
     if request_id is not None:
         pgf = pgid_file(git_ops.worktree_base, request_id)
         pgid = start_own_process_group()
         write_pgid_file(pgf, pgid)
     ctx = _RemoteVerifyContext(config, git_ops, pgf)
 
-    preflight_hold = contextlib.ExitStack()
-    preflight_result = (
-        preflight_hold.enter_context(preflight(ctx)) if preflight is not None else None
-    )
-    if preflight_result is not None:
-        preflight_hold.close()
+    hold = contextlib.ExitStack()
+    if pgf is not None:
         # Always remove the pgid file so cancel-verify knows this run is done.
-        if pgf is not None:
-            remove_pgid_file(pgf)
-        # Any preflight result exits 0: stdout is the only channel to
-        # RemoteRunner, which reads a non-zero exit as RunnerUnavailable and
-        # discards the result.
-        click.echo(result_to_json(preflight_result))
-        return
-
-    # Connection-death watchdog (task 2308 γ): ties this process's lifetime to
-    # the ssh dispatch channel on fd 0. Fires on stdin EOF (channel closed) or
-    # heartbeat starvation (hard partition), killing the build subtree and
-    # self-exiting instead of surviving as a setsid orphan. Same pgid as the
-    # pgid file, so a concurrent cancel-verify still tree-kills coherently.
-    #
-    # watchdog_fired is set as the FIRST action of the fire callback --
-    # strictly before any signal is sent -- so it always happens-before the
-    # kill that unblocks _run_cmd's awaited subprocess. Without this flag,
-    # a killed build command returns a normal (if failed) VerifyResult up
-    # through the body, and the main thread can reach the click.echo/return
-    # below and exit 0 in a race against fire_watchdog_kill's own grace-period
-    # sleep + os._exit(1) -- observed as flaky exit codes on the same
-    # watchdog-fired outcome (task 2309 boundary gate).
+        # Registered first, so it runs last, even if a later exit raises.
+        hold.callback(remove_pgid_file, pgf)
     watchdog_fired: threading.Event | None = None
     watchdog_thread: threading.Thread | None = None
-    if request_id is not None:
-        heartbeat_timeout = _env_float(
-            'ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS', WATCHDOG_HEARTBEAT_TIMEOUT_SECS
-        )
-        grace_secs = _env_float('ORCH_WATCHDOG_KILL_GRACE_SECS', WATCHDOG_KILL_GRACE_SECS)
-        watchdog_fired = threading.Event()
-
-        def _on_watchdog_fire(trigger: WatchdogTrigger) -> None:
-            watchdog_fired.set()
-            fire_watchdog_kill(pgid, trigger=trigger, grace_secs=grace_secs)
-
-        watchdog_thread = start_stdin_watchdog(
-            pgid, heartbeat_timeout=heartbeat_timeout, fire=_on_watchdog_fire
-        )
-
     try:
-        result = asyncio.run(body(ctx, spec))
+        result = hold.enter_context(preflight(ctx)) if preflight is not None else None
+        if result is None:
+            # Every scope a leg starts is recorded in this run and stopped when it
+            # ends; entering also stops the scopes of this project's dead runs. A
+            # remote host runs no orchestrator, so nothing else would (task 7805).
+            scopes = hold.enter_context(
+                scope_run(registry_dir(git_ops.worktree_base), project=str(config.project_root))
+            )
+            if pgid is not None:
+                watchdog_fired, watchdog_thread = _start_dispatch_watchdog(pgid, scopes)
+            result = asyncio.run(_cancel_on_termination_signals(body(ctx, spec)))
+    except asyncio.CancelledError:
+        click.echo('Error: verify cancelled by a termination signal', err=True)
+        sys.exit(1)
     except Exception as e:
         click.echo(f'Error: {e}', err=True)
         sys.exit(1)
     finally:
-        preflight_hold.close()
-        # Always remove the pgid file so cancel-verify knows this run is done.
-        if pgf is not None:
-            remove_pgid_file(pgf)
-        _hand_exit_to_fired_watchdog(watchdog_fired, watchdog_thread)
+        _release_then_hand_exit_to_fired_watchdog(hold, watchdog_fired, watchdog_thread)
 
+    # Any result exits 0, a preflight verdict included: stdout is the only
+    # channel to RemoteRunner, which reads a non-zero exit as RunnerUnavailable
+    # and discards the result.
     click.echo(result_to_json(result))
 
 
@@ -1476,7 +1622,9 @@ def cancel_verify(request_id: str, config: OrchestratorConfig):
     (which leave ``verify-merge``'s process group but remain its descendants in
     the ``/proc`` parent chain).  The SIGKILL skips that run's own ``finally``,
     so the ``_merge-`` worktree it recorded beside the pgid file is reaped here
-    (:func:`_recorded_merge_worktree_remover`).
+    (:func:`_recorded_merge_worktree_remover`).  It also skips the run's own
+    scope stop, so cancel-verify then stops the scopes recorded by any run of
+    this project whose owner is dead (``verify_scope_registry.py::reap_dead_runs``).
 
     **Idempotent**: exits 0 when the file is absent (already cancelled or never
     started), when the content is corrupt, or when all processes are already
@@ -1550,6 +1698,13 @@ def cancel_verify(request_id: str, config: OrchestratorConfig):
     # route and is deliberately NOT addressed here.
     if killed_pgid and read_lock_holder_pgid(git_ops.worktree_base) == killed_pgid[0]:
         remove_lock_holder_pgid(git_ops.worktree_base)
+    try:
+        reap_dead_runs(
+            registry_dir(git_ops.worktree_base),
+            settle_secs=CANCEL_SCOPE_SETTLE_SECS if killed_pgid else 0.0,
+        )
+    except Exception as e:  # the sweep never changes cancel-verify's verdict
+        click.echo(f'cancel-verify: dead-run scope sweep failed: {e!r}', err=True)
     for pid in failed_pids:
         click.echo(
             f'cancel-verify: PermissionError: could not SIGKILL pid {pid} '

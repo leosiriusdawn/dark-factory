@@ -22,14 +22,12 @@ from shared.config_models import AccountConfig, UsageCapConfig
 
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.models.reconciliation import StageReport
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.harness import ReconciliationHarness
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
-    TaskKnowledgeSync,
-)
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 
 if TYPE_CHECKING:
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
@@ -69,8 +67,7 @@ def make_memory_service() -> AsyncMock:
     )
     service.get_entity = AsyncMock(return_value={'nodes': [], 'edges': []})
     service.get_memories_by_metadata = AsyncMock(return_value=[])
-    service.mem0 = AsyncMock()
-    service.mem0.get_all = AsyncMock(return_value={'results': []})
+    service.list_memories = AsyncMock(return_value={'results': []})
     service.earliest_unfinished_graphiti_write_start = MagicMock(return_value=None)
     return service
 

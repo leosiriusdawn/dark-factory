@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import stub_verify_scope_reaper
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
@@ -20,7 +21,6 @@ _STUBBED_STARTUP_METHODS: tuple[str, ...] = (
     '_start_escalation_server',
     '_start_merge_worker',
     '_dismiss_stale_escalations',
-    '_tag_task_modules',
     '_recover_crashed_tasks',
     '_reconcile_lane_checkouts',
     '_reconcile_stranded_in_progress',
@@ -35,7 +35,9 @@ def dry_run_harness(
     shutdown finally for real over ``runs_db(config.project_root)``.
 
     The caller sets ``config.fused_memory.project_id``. The scheduler is a
-    MagicMock with no tasks; override its methods to record call order.
+    MagicMock with no tasks; override its methods to record call order. The
+    startup verify-scope reaper is faked in-process, so startup spawns no host
+    ``systemctl``.
     """
     with patch('orchestrator.harness.McpLifecycle') as mock_mcp_cls, \
          patch('orchestrator.harness.Scheduler'), \
@@ -52,6 +54,7 @@ def dry_run_harness(
 
     for name in _STUBBED_STARTUP_METHODS:
         monkeypatch.setattr(h, name, AsyncMock())
+    stub_verify_scope_reaper(monkeypatch)
 
     h.scheduler = MagicMock()
     h.scheduler.get_tasks = AsyncMock(return_value=[])

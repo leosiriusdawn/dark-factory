@@ -13,14 +13,14 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeGuard
 
 from shared import safe_io
 from shared.defects import issue_kind_of
@@ -431,6 +431,13 @@ def _thawed(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
+def drops_not_redeclared(drops: object, declared: Collection[str]) -> list:
+    """The drop records of *drops* whose path *declared* does not re-declare; a non-sequence holds none."""
+    if not isinstance(drops, (list, tuple)):
+        return []
+    return [entry for entry in drops if not (isinstance(entry, Mapping) and entry.get('path') in declared)]
+
+
 def _is_step_list(value: object) -> bool:
     return isinstance(value, (list, tuple)) and all(isinstance(step, Mapping) for step in value)
 
@@ -557,8 +564,14 @@ class Plan:
         return self._with_markers(**markers)
 
     def with_files(self, files: list[str], *, owner: str, at: str) -> Plan:
-        """A files-only edit that keeps confirmation and makes *owner* own the plan."""
-        edited = self._with_body({'files': files})
+        """A files-only edit that keeps confirmation, makes *owner* own the plan, and forgets the drop record of any path it re-declares."""
+        changes: dict[str, Any] = {'files': files}
+        drops = self.body.get('dropped_files')
+        if isinstance(drops, (list, tuple)):
+            kept = drops_not_redeclared(drops, set(files))
+            if len(kept) < len(drops):
+                changes['dropped_files'] = _thawed(kept)
+        edited = self._with_body(changes)
         if self.lifecycle.owned_by(owner):
             return edited
         return edited._with_markers(session_id=owner, created_at=self.lifecycle.created_at or at)
@@ -688,6 +701,10 @@ class ZeroOutputEvidencePhase(StrEnum):
 _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-{phase}{n}.json'
 _ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='<phase>', n='<n>')
 
+#: Where a sandboxed plan-tools spools the escalation records it cannot file,
+#: for the orchestrator to deliver (orchestrator/src/orchestrator/mcp/markup_outbox.py).
+MARKUP_OUTBOX = 'markup_outbox'
+
 ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'metadata.json': ArtifactRoot.LANE,
     'agent_session.json': ArtifactRoot.LANE,
@@ -710,6 +727,7 @@ ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     _REVIEW_ARCHIVE_FAMILY: ArtifactRoot.TASK,
     _RETIRED_REVIEWS_DIR: ArtifactRoot.TASK,
     _ZERO_OUTPUT_EVIDENCE_FAMILY: ArtifactRoot.TASK,
+    MARKUP_OUTBOX: ArtifactRoot.TASK,
 })
 """The single routing table: artifact name (or family key) -> owning root.
 
@@ -865,6 +883,33 @@ def _is_nonempty_file(path: Path) -> bool:
     except FileNotFoundError:
         return False
     return stat.S_ISREG(status.st_mode) and status.st_size > 0
+
+
+_CACHEABLE_VERDICTS = frozenset({'PASS', 'suggestions_only'})
+
+
+def verdict_minted_under(
+    record: object, reviewer_fingerprint: str | None,
+) -> TypeGuard[dict[str, Any]]:
+    """Whether a cached verdict *record* (``TaskArtifacts.get_cached_verdict``) is a
+    passing verdict minted under *reviewer_fingerprint*, the only proof that today's
+    reviewers passed that tree. An unknown fingerprint (``None``) never matches, so the
+    caller re-reviews.
+    """
+    return (
+        reviewer_fingerprint is not None
+        and isinstance(record, dict)
+        and record.get('verdict') in _CACHEABLE_VERDICTS
+        and recorded_reviewer_fingerprint(record) == reviewer_fingerprint
+    )
+
+
+def recorded_reviewer_fingerprint(record: object) -> str | None:
+    """The reviewer fingerprint a cached verdict *record* was minted under, if any."""
+    if not isinstance(record, dict):
+        return None
+    fingerprint = record.get('reviewer_fingerprint')
+    return fingerprint if isinstance(fingerprint, str) else None
 
 
 class TaskArtifacts:
@@ -1059,7 +1104,7 @@ class TaskArtifacts:
         IMPORTANT: This method is safe to call when the roots already exist
         (e.g. inherited from a contaminated main).
         """
-        self._lane_root.mkdir(parents=True, exist_ok=True)
+        self.lane_root.mkdir(parents=True, exist_ok=True)
         self._task_root.mkdir(parents=True, exist_ok=True)
         self.artifact_path('reviews').mkdir(exist_ok=True)
         self.artifact_path('verdicts').mkdir(exist_ok=True)
@@ -1495,20 +1540,24 @@ class TaskArtifacts:
 
         Read-modify-write of ``review_state.json`` that preserves the
         lifetime counters and any other recorded verdicts.  Only PASS /
-        suggestions_only verdicts are ever recorded by the caller — a
-        cache hit therefore unconditionally short-circuits REVIEW to DONE.
+        suggestions_only verdicts are recorded (any other raises
+        ``ValueError``), and :func:`verdict_minted_under` honours only those,
+        so a cache hit is always proof of a passing review.
 
         ``reviewer_fingerprint`` (optional) captures the identity of the
         review inputs — the active reviewer roster and their resolved
-        models — at the moment the verdict was minted.  The cache reader
-        (``workflow._execute_verify_review_loop``) only honours a hit when
-        this fingerprint still matches, so a reviewer-roster or per-role
-        model-config change forces a fresh review even on a byte-identical
-        committed tree (task 2749 amendment).  ``None`` is stored when the
-        caller could not compute a fingerprint; such a record can never
-        satisfy the reader's positive-match requirement, so it fails safe
+        config — at the moment the verdict was minted.  Readers honour a hit
+        only through :func:`verdict_minted_under`, so a reviewer-config
+        change forces a fresh review even on a byte-identical committed tree
+        (task 2749 amendment).  ``None`` is stored when the caller could not
+        compute a fingerprint; such a record never matches, so it fails safe
         to a full review rather than a stale skip.
         """
+        if verdict not in _CACHEABLE_VERDICTS:
+            raise ValueError(
+                f'only a passing review verdict is cacheable, got {verdict!r} '
+                f'(cacheable: {sorted(_CACHEABLE_VERDICTS)})'
+            )
         state = self.read_review_state()
         state['verdicts'][tree_hash] = {
             'verdict': verdict,
@@ -2122,11 +2171,12 @@ class TaskArtifacts:
     # ──────────────────────────────────────────────────────────────────
     # Agent-session sidecar — marker for "an agent subprocess is in flight".
     #
-    # Written before _invoke spawns the subprocess and deleted in the
-    # invocation's finally block.  Presence after an orchestrator restart
-    # signals that the prior orchestrator died mid-invocation; the harness
-    # uses this to preserve the worktree and resume the same Claude session
-    # via --resume rather than spawning a fresh agent.
+    # When it is written and cleared:
+    # orchestrator/src/orchestrator/invocation_sidecar.py::InvocationSidecar.
+    # Presence after an orchestrator restart signals that the prior
+    # orchestrator died mid-invocation; the harness uses this to preserve the
+    # worktree and resume the same Claude session via --resume rather than
+    # spawning a fresh agent.
     # ──────────────────────────────────────────────────────────────────
 
     def write_agent_session(
@@ -2314,29 +2364,12 @@ class TaskArtifacts:
         _validate_verdict_role(role)
         self._clear_path(f'verdicts/{role}.json')
 
-    def lock_plan(self, session_id: str, *, run_id: str | None = None) -> bool:
+    def lock_plan(self, session_id: str) -> bool:
         """Atomically acquire the plan lock.
 
         Uses O_CREAT|O_EXCL for atomic exclusive creation (POSIX).
         Returns True if the lock was acquired, False if already locked.
         Raises ValueError if os.getpid() returns a non-int (unexpected env).
-
-        *run_id* is the PROCESS-level run id (``Harness._run_id``, threaded
-        through as ``TaskWorkflow._process_run_id``).  Recording it lets
-        ``TaskGroundTruth._resolve_live_claimant`` compose a full
-        ``shared.task_claimant.compose_claimant_run_id`` identity from the
-        lock — byte-identical to the DB claimant stamp that this same
-        incarnation writes, since ``owner_pid`` below is this same process's
-        pid and the caller passes this same ``session_id`` (task 3563).
-
-        The ``run_id`` key is written ONLY when it is known and non-blank, so
-        its ABSENCE unambiguously means "unknown" — the state of every legacy
-        lock already on disk and of harness-less (test/eval) workflows, whose
-        ``_process_run_id`` is None.  TaskGroundTruth reads that as an unknown
-        claimant identity (``Claimant.run_id is None``) rather than composing
-        a partial one: a well-shaped-but-wrong identity would string-mismatch
-        the DB-composed filing identity and be read downstream as "a DIFFERENT
-        incarnation is live", which is the unsafe direction.
         """
         lock_path = self.artifact_path('plan.lock')
         try:
@@ -2349,15 +2382,11 @@ class TaskArtifacts:
                 raise ValueError(
                     f'plan.lock owner_pid must be a non-null int, got {owner_pid!r}'
                 )
-            payload = {
+            data = json.dumps({
                 'session_id': session_id,
                 'locked_at': datetime.now(UTC).isoformat(),
                 'owner_pid': owner_pid,
-            }
-            # Omit entirely when unknown — never write '' (see docstring).
-            if isinstance(run_id, str) and run_id.strip():
-                payload['run_id'] = run_id
-            data = json.dumps(payload)
+            })
             os.write(fd, data.encode())
         except Exception:
             # Clean up the empty file created by O_CREAT|O_EXCL so a subsequent
@@ -2568,3 +2597,33 @@ class TaskArtifacts:
                 'TaskArtifacts: skipping _write_json to %s — root %s no longer exists',
                 path, root,
             )
+
+
+class TaskRootArtifacts(TaskArtifacts):
+    """The TASK-rooted artifacts of a task whose dispatch lane is unknown.
+
+    Its TASK root is the task's wherever it ran. It has no lane, so every
+    LANE-rooted access raises ``LookupError`` rather than reading a guessed lane.
+    """
+
+    @classmethod
+    def of(cls, worktree_base: Path, task_id: str) -> TaskRootArtifacts:
+        """
+        Raises:
+            ValueError: *task_id* fails ``_validate_task_id``.
+        """
+        return cls(worktree_base / task_id, task_root=cls.task_root_for(worktree_base, task_id))
+
+    @property
+    def lane_root(self) -> Path:
+        raise LookupError(f'{self.task_root}: this task\'s dispatch lane is unknown')
+
+    def _root_for(self, key: str) -> Path:
+        if ARTIFACT_ROOTS.get(key) is ArtifactRoot.LANE:
+            raise LookupError(
+                f'{key!r} is LANE-rooted, and the dispatch lane of {self.task_root} is unknown'
+            )
+        return super()._root_for(key)
+
+    def ensure_lane_symlinks(self) -> None:
+        raise LookupError(f'{self.task_root}: this task\'s dispatch lane is unknown')

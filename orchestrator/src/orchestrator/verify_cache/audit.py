@@ -8,9 +8,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
-from orchestrator.verify_cache.audit_run import AuditNode
+from orchestrator.verify_cache.audit_nodes import parse_node
 from orchestrator.verify_cache.registry import MIN_DISABLING_LEAKS, Entry, PolicyState, Registry
-from orchestrator.verify_evidence import Leg, module_leg_name
 from orchestrator.verify_spec_shared import canonical_json
 
 logger = logging.getLogger(__name__)
@@ -104,7 +103,7 @@ async def attribute(head: str, reproduced: Sequence[str], registry: Registry) ->
     entries: dict[int, Entry] = {}
     unattributed: list[str] = []
     for node in dict.fromkeys(reproduced):
-        replayed = consumed.get(_unit_of(node) or '', [])
+        replayed = [entry for unit_id in _unit_ids_of(node) for entry in consumed.get(unit_id, ())]
         if not replayed:
             unattributed.append(node)
         for entry in replayed:
@@ -114,9 +113,9 @@ async def attribute(head: str, reproduced: Sequence[str], registry: Registry) ->
     return AuditVerdict(attributions, tuple(unattributed))
 
 
-def _unit_of(node: str) -> str | None:
-    parsed = AuditNode.parse(node)
-    return None if parsed is None else module_leg_name(parsed.module, Leg.TEST)
+def _unit_ids_of(node: str) -> tuple[str, ...]:
+    parsed = parse_node(node)
+    return () if parsed is None else parsed.unit_ids
 
 
 @dataclass(frozen=True)

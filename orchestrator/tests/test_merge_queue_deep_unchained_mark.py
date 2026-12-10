@@ -1,10 +1,13 @@
-"""A member of a red deep chain verifies un-chained until its verdict is applied (task 10723).
+"""A member of a red deep chain verifies alone until its request leaves the lane (tasks 10723, 11051).
 
-The mark is set by a red tip (owner and every link) or a chain-arm error
-(owner). It lasts until a verdict for the task is applied: the request lands,
-is blocked or is dropped. A verify whose result the head-failure cascade voids
-is no applied verdict, so the re-dispatch must still verify un-chained; the
-sequence measured on task 5715 is the regression these rows pin.
+A red tip sends its owner and every link alone, and a chain-arm error sends
+its owner alone (``merge_lane/batch_state.py::BatchState``). A request stays
+alone until it leaves the lane: it lands, is blocked or is dropped. A verify
+whose result the head-failure cascade voids does not end it, so the
+re-dispatch must still verify alone; the sequence measured on task 5715 is the
+regression these rows pin. A member blocked on its own red verify makes the
+rest of its red set new requests again (the release rule, PRD 6.4), so the
+rows here end a member's verify on a time-out where they must release nobody.
 
 Live merger and verifier loops over a real tmp git repo, observed only through
 the lane's public surface: request futures, ``snapshot()``, the event store
@@ -20,8 +23,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _merge_lane_fakes import TreeKeyedRemote, TreeKeyedVerifier, fails, no_tree, passes
-from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
+from _merge_lane_fakes import TreeKeyedRemote, TreeKeyedVerifier, fails, no_tree, passes, times_out
+from _orch_helpers import wait_responsive
 from test_merge_queue_deep_reservation import (
     _deep,
     _lane_time_passes,
@@ -39,7 +42,7 @@ from orchestrator.event_store import EventType
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _RED_FILES = frozenset({'S.txt', 'F1.txt'})
 """S and F1 are genuinely red: any tree holding either fails its verify."""
@@ -91,20 +94,26 @@ def _f1_alone(files: frozenset[str]) -> bool:
     return 'F1.txt' in files and 'S.txt' not in files
 
 
-class TestAVoidedVerifyKeepsTheMark:
+def _times_out_alone(files: frozenset[str]) -> VerifyResult:
+    """F1's alone verify times out, a block that shows no red; any other tree is tree-keyed."""
+    return times_out().result if _f1_alone(files) else _verdict(files)
+
+
+class TestAVoidedVerifyKeepsTheRequestAlone:
     """Task 5715's sequence: verified alone, voided by a red entry ahead, re-dispatched."""
 
-    async def test_a_voided_red_is_followed_by_an_unchained_verify_until_the_block(
+    async def test_a_voided_verify_is_followed_by_an_alone_verify_until_the_block(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """S owns a red four-item tip over F1, F2 and F3, so all four are
-        marked and the halving state drops to 2. S and F1 ride the high lane,
+        alone and the halving state drops to 2. S and F1 ride the high lane,
         so F1 is the entry ahead of S: it verifies alone on the remote and is
         held, while S verifies alone behind it on local, red. F2 then waits
-        for a host and G1-G3 wait in the lane. F1 goes red and the cascade
-        voids S's result. S's re-dispatch, alone in the frontier with G1-G3
-        chainable behind it, must still build no chain; S then blocks on its
-        own verify, and that applied verdict lets a resubmission chain."""
+        for a host and G1-G3 wait in the lane. F1's verify times out, which
+        releases nobody, and the cascade voids S's result. S's re-dispatch,
+        alone in the frontier with G1-G3 chainable behind it, must still build
+        no chain; S then blocks on its own verify, and its resubmission, a new
+        request, chains."""
         scene = _scene(tmp_path, monkeypatch, merge_deep=_deep(6))
         reqs = {
             'S': await _high(scene, 'S'), 'F1': await _high(scene, 'F1'),
@@ -112,16 +121,18 @@ class TestAVoidedVerifyKeepsTheMark:
         }
         f1_entered, release_f1 = asyncio.Event(), asyncio.Event()
         remote = TreeKeyedRemote(
-            'ahead-host', scene.git_ops.project_root, verdict=_verdict,
+            'ahead-host', scene.git_ops.project_root, verdict=_times_out_alone,
             hold=_f1_alone, release=release_f1, entered=f1_entered,
         )
         async with _running(
             scene, verifier=TreeKeyedVerifier(_verdict), remotes=[remote], speculation_depth=2,
         ) as run:
-            run.put(*(reqs[name] for name in ('S', 'F1', 'F2', 'F3')))
-            await wait_responsive(
-                f1_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            first_wave = tuple(reqs[name] for name in ('S', 'F1', 'F2', 'F3'))
+            run.put(*first_wave)
+            await run.lane_run.reaches(
+                f1_entered,
                 label='F1 verifying alone on the remote after the red tip',
+                unresolved=first_wave,
             )
             await _until(
                 lambda: len(_verify_events_for(scene, {'S'})) == 2,
@@ -146,7 +157,7 @@ class TestAVoidedVerifyKeepsTheMark:
                 'voided it, rather than being cancelled mid-verify'
             )
             assert _chain_items(scene, 'S') == [4, 1, 1], (
-                'S re-dispatched after the void must verify un-chained, though '
+                'S re-dispatched after the void must verify alone, though '
                 'G1-G3 were chainable behind it'
             )
             for name in ('F2', 'F3', 'G1', 'G2', 'G3'):
@@ -157,7 +168,7 @@ class TestAVoidedVerifyKeepsTheMark:
             assert (await _outcome(again, 'resubmitted S')).status == 'blocked'
             assert (await _outcome(h1, 'H1')).status == 'done'
         assert _chain_items(scene, 'S')[3] == 2, (
-            "S's blocked verdict cleared the mark, so its resubmission chains H1"
+            "S's resubmission is a new request, so it chains H1"
         )
 
 
@@ -184,15 +195,15 @@ class _SecondSVerifyHangs(TreeKeyedVerifier):
         return await super().run_scoped(worktree, config, module_configs, task_files, **options)
 
 
-class TestADroppedRequestTakesItsMarkWithIt:
-    """A drop applies no verdict but ends the request, so the mark leaves with it."""
+class TestADroppedRequestLeavesTheLane:
+    """A drop applies no verdict but ends the request, so being alone ends with it."""
 
-    async def test_a_marked_request_cancelled_mid_verify_lets_its_resubmission_chain(
+    async def test_an_alone_request_cancelled_mid_verify_lets_its_resubmission_chain(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """S owns a red tip over B1, so both are marked. S's un-chained verify
-        is cancelled by its waiter and the request is dropped; S's
-        resubmission is a new request and chains H1."""
+        """S owns a red tip over B1, so both are alone. S's alone verify is
+        cancelled by its waiter and the request is dropped; S's resubmission
+        is a new request and chains H1."""
         scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
         reqs = await _requests(scene, 'S', 'B1')
         verifier = _SecondSVerifyHangs()
@@ -209,9 +220,9 @@ class TestADroppedRequestTakesItsMarkWithIt:
             assert (await _outcome(again, 'resubmitted S')).status == 'blocked'
             assert (await _outcome(h1, 'H1')).status == 'done'
         s_chains = [chains for task_id, _files, chains in verifier.calls if task_id == 'S']
-        assert s_chains[0] == [('S', ['B1'])], 'the red tip that marked S'
+        assert s_chains[0] == [('S', ['B1'])], 'the red tip that sent S alone'
         assert s_chains[1] == [('S', ['H1'])], (
-            "dropping S's request cleared the mark, so its resubmission chains H1"
+            "S's resubmission is a new request, so it chains H1"
         )
 
 
@@ -221,10 +232,10 @@ class TestBAChainArmErrorStillTerminates:
     async def test_a_raised_tip_then_a_raised_alone_verify_blocks_once(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """S's tip over B1 raises, which marks S and requeues it. B1 lands on
-        its own round. S's alone verify raises too, and since it was not
-        chained that error is S's own: S blocks, after exactly two verifies.
-        The applied block clears the mark, so a resubmission chains H1."""
+        """S's tip over B1 raises, which sends S alone and requeues it. B1
+        lands on its own round. S's alone verify raises too, and since it was
+        not chained that error is S's own: S blocks, after exactly two
+        verifies. A resubmission is a new request, so it chains H1."""
         scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
         reqs = await _requests(scene, 'S', 'B1')
         verifier = TreeKeyedVerifier(_verdict, raising=lambda files: 'S.txt' in files)
@@ -247,5 +258,5 @@ class TestBAChainArmErrorStillTerminates:
             assert (await _outcome(again, 'resubmitted S')).status == 'blocked'
         s_chains = [chains for task_id, _files, chains in verifier.calls if task_id == 'S']
         assert s_chains[2] == [('S', ['H1'])], (
-            "S's blocked verdict cleared the mark, so its resubmission chains H1"
+            "S's resubmission is a new request, so it chains H1"
         )

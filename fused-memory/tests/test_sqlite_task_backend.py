@@ -51,6 +51,7 @@ from fused_memory.backends.task_backend_errors import (
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.stage_trace import StageTrace, stage_trace
 
 
 @pytest_asyncio.fixture
@@ -581,6 +582,66 @@ async def test_get_task_backend_unavailable_is_not_task_not_found_error(
     with pytest.raises(TaskmasterError) as exc:
         await backend.get_task('1', project_root=project_root)
     assert not isinstance(exc.value, TaskNotFoundError)
+
+
+@pytest.mark.asyncio
+async def test_get_task_marks_each_store_stage_into_the_active_trace(backend, project_root):
+    """Each await of a get_task is a named stage, so a read deadline can name where it stalled."""
+    dto = await backend.add_task(project_root=project_root, title='traced')
+    trace = StageTrace()
+    with stage_trace(trace):
+        await backend.get_task(dto['id'], project_root=project_root)
+    assert [name for name, _ in trace.completed()] == [
+        'task_store.connect',
+        'task_store.read_connection',
+        'task_store.read_row',
+        'task_store.read_dependencies',
+    ]
+    assert all(seconds >= 0 for _, seconds in trace.completed())
+
+
+@pytest.mark.asyncio
+async def test_a_get_task_cancelled_mid_bring_up_leaves_the_store_writable(
+    backend, project_root, monkeypatch,
+):
+    """A read deadline cancelling a cold get_task must not strand the store's write lock.
+
+    The stalled migration has an uncommitted write open, as the v2->v3 and v4->v5
+    backfills do. The cancellation is held, as a chained ReadDeadlineExceeded holds
+    it, so nothing finalizes a stranded connection early. The bring-up finishes
+    despite the cancel, so the retry finds it warm and migrates nothing again.
+    """
+    from fused_memory.backends import sqlite_task_backend as stb
+
+    real_migrate = stb._migrate
+    migrations = 0
+    stalled = asyncio.Event()
+    release = asyncio.Event()
+
+    async def migrate_stalled_mid_write(conn: aiosqlite.Connection, **kwargs: Any) -> None:
+        nonlocal migrations
+        migrations += 1
+        if migrations == 1:
+            await conn.execute('UPDATE tasks SET status = status')
+            stalled.set()
+            await release.wait()
+            await conn.commit()
+        await real_migrate(conn, **kwargs)
+
+    monkeypatch.setattr(stb, '_migrate', migrate_stalled_mid_write)
+    read = asyncio.create_task(backend.get_task('1', project_root=project_root))
+    await stalled.wait()
+    read.cancel()
+    with pytest.raises(asyncio.CancelledError) as held_cancellation:
+        await read
+    release.set()
+
+    dto = await backend.add_task(project_root=project_root, title='written after the cancelled read')
+    assert (await backend.get_task(dto['id'], project_root=project_root))['title'] == (
+        'written after the cancelled read'
+    )
+    assert migrations == 1
+    assert held_cancellation.value is not None
 
 
 @pytest.mark.asyncio
@@ -1274,13 +1335,16 @@ async def test_update_task_replace_allows_omitting_absent_done_provenance(
         project_root=project_root, title='x',
         metadata=json.dumps({'stale_key': 1, 'files': ['src']}),
     )
+    anchor = (await backend.get_task('1', project_root=project_root))['metadata'][
+        'pending_since'
+    ]
     await backend.update_task(
         '1', project_root=project_root,
         metadata=json.dumps({'files': ['lib']}),
         metadata_mode='replace',
     )
     task = await backend.get_task('1', project_root=project_root)
-    assert task['metadata'] == {'files': ['lib']}
+    assert task['metadata'] == {'files': ['lib'], 'pending_since': anchor}
 
 
 @pytest.mark.asyncio
@@ -1595,6 +1659,9 @@ async def test_update_task_overwrites_metadata_without_append(backend, project_r
         project_root=project_root, title='x',
         metadata=json.dumps({'prd': 'old.md'}),
     )
+    anchor = (await backend.get_task('1', project_root=project_root))['metadata'][
+        'pending_since'
+    ]
     # Default is now shallow-merge; use explicit replace to overwrite wholesale.
     await backend.update_task(
         '1', project_root=project_root,
@@ -1602,7 +1669,7 @@ async def test_update_task_overwrites_metadata_without_append(backend, project_r
         metadata_mode='replace',
     )
     one = await backend.get_task('1', project_root=project_root)
-    assert one['metadata'] == {'prd': 'new.md'}
+    assert one['metadata'] == {'prd': 'new.md', 'pending_since': anchor}
 
 
 # ── update_task: candidate_key stays in sync (task 2186 amendment) ──
@@ -2482,7 +2549,7 @@ async def test_row_to_task_warning_deduplicated_per_id_per_process(
 ):
     """Repeated reads of the same malformed-metadata row emit at most one WARNING.
 
-    `_get_tasks_internal` invokes `_row_to_task` on every row of every `get_tasks`
+    `_read_task_rows` invokes `_row_to_task` on every row of every `get_tasks`
     call. A project DB with many corrupted rows would otherwise flood the log
     with one WARNING per row per call. The dedup gate caches `(project_root, tag,
     id)` triples already warned about and skips subsequent emissions for the
@@ -3205,7 +3272,7 @@ async def test_migration_drops_parent_id_column_and_straggler(tmp_path):
     assert 'parent_id' not in tasks_cols, f'tasks still has parent_id column: {tasks_cols}'
     assert 'parent_id' not in deps_cols, f'dependencies still has parent_id column: {deps_cols}'
     assert 'parent_id' not in counters_cols, f'id_counters still has parent_id column: {counters_cols}'
-    assert user_version == 6, f'Expected user_version=6 after migration; got {user_version}'
+    assert user_version == 7, f'Expected user_version=7 after migration; got {user_version}'
     assert {'claimant_run_id', 'heartbeat_at'} <= tasks_cols, (
         f'Expected claimant_run_id/heartbeat_at columns after full-rebuild migration; got {tasks_cols}'
     )
@@ -3250,7 +3317,7 @@ async def test_migration_idempotent_second_open(tmp_path):
     finally:
         conn.close()
 
-    assert user_version == 6
+    assert user_version == 7
     assert 'parent_id' not in tasks_cols
     assert {'claimant_run_id', 'heartbeat_at'} <= tasks_cols
 
@@ -3282,7 +3349,7 @@ async def test_fresh_db_has_no_parent_id_and_user_version_6(tmp_path):
         conn.close()
 
     assert 'parent_id' not in tasks_cols, f'New DB should not have parent_id; got {tasks_cols}'
-    assert user_version == 6, f'Fresh DB should have user_version=6; got {user_version}'
+    assert user_version == 7, f'Fresh DB should have user_version=7; got {user_version}'
     assert {'claimant_run_id', 'heartbeat_at'} <= tasks_cols, (
         f'Expected claimant_run_id/heartbeat_at columns in fresh schema; got {tasks_cols}'
     )
@@ -3380,7 +3447,7 @@ async def test_migration_v1_to_v2_adds_claimant_columns(tmp_path):
     assert {'claimant_run_id', 'heartbeat_at'} <= tasks_cols, (
         f'Expected ALTER TABLE to add claimant_run_id/heartbeat_at; got {tasks_cols}'
     )
-    assert user_version == 6, f'Expected user_version=6 after v1->v6 migration; got {user_version}'
+    assert user_version == 7, f'Expected user_version=7 after v1->v7 migration; got {user_version}'
 
 
 def _make_v1_schema_db_no_candidate_key(db_path: Path) -> None:
@@ -3649,7 +3716,7 @@ async def test_v2_to_v3_migration_clean_audit_logs_info_with_zero_duplicates(
     # residual audit over the same rows is trivially clean too, so the chain
     # runs on past v4 (index built) to the v4->v5 pending_since back-fill
     # rather than stopping at v3.
-    assert user_version == 6, f'Expected user_version=6 after migration; got {user_version}'
+    assert user_version == 7, f'Expected user_version=7 after migration; got {user_version}'
 
     # Exactly one audit record, at INFO (not WARNING), naming duplicate_groups=0.
     audit_records = [r for r in caplog.records if 'duplicate_groups=' in r.message]
@@ -4013,7 +4080,7 @@ async def test_v4_to_v5_backfills_pending_since_from_updated_at(tmp_path, caplog
     assert after[11] is None
 
     # (e) the chain lands at the new top.
-    assert user_version == 6, f'Expected user_version=6; got {user_version}'
+    assert user_version == 7, f'Expected user_version=7; got {user_version}'
 
     # (f) exactly one line, reporting the COUNT -- the migration reporting N is
     # part of the user-observable signal (PRD boundary row 3).
@@ -4065,7 +4132,7 @@ async def test_v4_to_v5_backfill_is_a_no_op_on_reopen(tmp_path, caplog):
     after_second, user_version = _read_backfill_state(db_path)
     assert after_second == after_first, 'a second open must touch no row'
     assert [r.getMessage() for r in caplog.records if 'v4->v5' in r.getMessage()] == []
-    assert user_version == 6
+    assert user_version == 7
 
 
 @pytest.mark.asyncio
@@ -4197,8 +4264,8 @@ async def test_v3_to_v4_migration_clean_audit_builds_partial_unique_index(
     assert 'tag' in index_sql and 'candidate_key' in index_sql, index_sql
     # (d) the version advances past 4 on a clean build -- the v3->v4 step
     # stamps 4 and the chain then runs the v4->v5 back-fill to the top.
-    assert user_version == 6, (
-        f'Expected user_version=6 after clean v3->v4 migration + chain; got {user_version}'
+    assert user_version == 7, (
+        f'Expected user_version=7 after clean v3->v4 migration + chain; got {user_version}'
     )
 
 
@@ -4445,8 +4512,8 @@ async def test_v3_to_v4_self_heal_cancels_non_canonical_and_builds_index(
     assert 'ux_tasks_candidate_key' in indexes, (
         f'Expected the index to be built once the residual is self-healed; got {indexes}'
     )
-    assert user_version == 6, (
-        f'Expected user_version=6 after a fully self-healed residual; got {user_version}'
+    assert user_version == 7, (
+        f'Expected user_version=7 after a fully self-healed residual; got {user_version}'
     )
 
     # (e) nothing ambiguous here — the escalation callback must NOT fire.
@@ -5920,8 +5987,8 @@ async def test_get_tasks_tree_fresh_despite_pinned_write_connection(
     Companion to
     ``test_get_statuses_and_get_task_agree_under_pinned_write_connection``
     (above), covering the full-tree read surface (``get_tasks`` /
-    ``_get_tasks_internal``), which task 2651 step-2's ``get_task`` reroute
-    does NOT itself touch. As of task 2651 step-4, ``_get_tasks_internal``
+    ``_read_task_rows``), which task 2651 step-2's ``get_task`` reroute
+    does NOT itself touch. As of task 2651 step-4, that read
     is separately rerouted to the same cached unpinnable read connection
     (:meth:`_get_read_access`) that ``get_task`` and ``get_statuses``
     use — that reroute is exactly why the tree read stays fresh here even
@@ -7040,7 +7107,8 @@ async def test_update_task_metadata_mode_additive_unions_list(backend, project_r
 
 @pytest.mark.asyncio
 async def test_update_task_metadata_mode_replace_overwrites(backend, project_root):
-    """metadata_mode='replace' overwrites the whole blob (siblings dropped)."""
+    """metadata_mode='replace' overwrites the whole blob: caller siblings are
+    dropped, the machine's wait anchor is carried."""
     await backend.add_task(
         project_root=project_root, title='t',
         metadata=json.dumps({'_causation_id': 'keep', 'extra': 'sibling'}),
@@ -7052,7 +7120,9 @@ async def test_update_task_metadata_mode_replace_overwrites(backend, project_roo
     )
     task = await backend.get_task('1', project_root=project_root)
     meta = task['metadata']
-    assert list(meta.keys()) == ['files'], f'replace should drop siblings: {meta}'
+    assert sorted(meta) == ['files', 'pending_since'], (
+        f'replace should drop siblings: {meta}'
+    )
     assert meta['files'] == ['f.py']
 
 
@@ -8407,10 +8477,10 @@ async def test_update_task_replace_passthrough_tolerates_legacy_invalid_done_pro
             metadata=json.dumps({'done_provenance': legacy, 'files': ['src']}),
             metadata_mode='replace',
         )
-        task = await backend.get_task(dto['id'], project_root=project_root)
-        assert task['metadata']['done_provenance'] == legacy
-        assert 'stale_key' not in task['metadata']
-        assert task['metadata']['files'] == ['src']
+        replaced = (await backend.get_task(dto['id'], project_root=project_root))['metadata']
+        assert replaced['done_provenance'] == legacy
+        assert 'stale_key' not in replaced
+        assert replaced['files'] == ['src']
 
         with pytest.raises(DoneProvenanceWriteAuthorityError):
             await backend.update_task(
@@ -8428,7 +8498,7 @@ async def test_update_task_replace_passthrough_tolerates_legacy_invalid_done_pro
                 metadata_mode='replace',
             )
         task = await backend.get_task(dto['id'], project_root=project_root)
-        assert task['metadata'] == {'done_provenance': legacy, 'files': ['src']}
+        assert task['metadata'] == replaced
     finally:
         await backend.close()
 

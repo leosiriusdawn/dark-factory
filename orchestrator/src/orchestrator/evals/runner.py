@@ -19,7 +19,6 @@ from shared.task_submit import looks_like_task_id
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
@@ -39,6 +38,7 @@ from orchestrator.workflow import (
     WorkflowOutcome,
     build_workflow,
 )
+from orchestrator.workflow_types import TerminalReport
 
 from .architect_eval import (
     ArchitectEvalDeps,
@@ -66,7 +66,7 @@ from .eval_gate import (
     campaign_usage_gate,
     owned_usage_gate,
 )
-from .fixture_agent_env import fixture_role_env_overrides
+from .fixture_agent_env import cell_role_env_overrides
 from .fixture_gate import fixture_task_gate, run_fixture_gate
 from .hermeticity import (
     NO_PRODUCTION_WRITERS,
@@ -80,10 +80,13 @@ from .metrics import (
     DispatchRecord,
     EndpointKind,
     EvalMetrics,
+    ProviderRefusalRecord,
     ReviewRoundStamps,
     RoleUnderTest,
     TaintStamps,
     bridge_stamps,
+    candidate_refusals,
+    candidate_usage,
     compute_composite,
     dispatched_models,
     is_false_green,
@@ -91,11 +94,13 @@ from .metrics import (
     is_proxied_endpoint,
     off_pin_roles,
     reached_done,
-    resolve_cost_usd,
     review_round_records,
     review_round_stamps,
+    role_usage,
+    sum_role_usage,
     workflow_taint_stamps,
 )
+from .outcome import EvalOutcome
 from .profile import apply_eval_profile
 from .replay_frame import REPLAY_FRAME_ID, ReplayFramedBriefingAssembler
 from .results import CellName, EvalResult, ResultStore
@@ -228,6 +233,8 @@ def build_eval_orch_config(
     opus/claude/high, so an architect×implementer combo can be scored end-to-end.
     Left ``None`` (every existing caller), the architect pin is byte-identical to
     today, so the P1/B1 parity tripwire and the frozen-plan paths stay intact.
+    Its ``env_overrides`` reach the architect through ``role_env_overrides``
+    (``evals/fixture_agent_env.py``), the one env channel that role has.
 
     ``judge_config`` (eval-revival ο) drives the judge OFAT axis (``run_ofat_stage``
     's judge branch via ``run_eval``): when supplied, the ζ completion judge's
@@ -277,10 +284,11 @@ def build_eval_orch_config(
     # Re-rooted BEFORE profiling, so the profile's eval-root leaves resolve
     # against the fixture's project, the project its worktree is cut from.
     project_root = Path(task.get('project_root', str(base_config.project_root)))
+    architect_env = architect_config.env_overrides if architect_config else {}
     base = base_config.model_copy(update={
         'project_root': project_root,
-        'role_env_overrides': fixture_role_env_overrides(
-            base_config, project_root, config.env_overrides,
+        'role_env_overrides': cell_role_env_overrides(
+            base_config, project_root, config.env_overrides, architect_env=architect_env,
         ),
     })
 
@@ -306,7 +314,6 @@ def build_eval_orch_config(
         debugger=config.model,
         reviewer='opus',          # 1× opus comprehensive reviewer (production parity)
         merger='opus',
-        module_tagger='sonnet',
         judge=judge_model,        # ζ completion judge — read-only, small budget (ο: derivable)
     )
 
@@ -316,7 +323,6 @@ def build_eval_orch_config(
         debugger=config.max_budget_usd / 2,
         reviewer=5.0,             # opus reviewer needs more headroom than sonnet
         merger=5.0,
-        module_tagger=2.0,
         judge=0.50,
     )
 
@@ -326,7 +332,6 @@ def build_eval_orch_config(
         debugger=config.effort or 'high',
         reviewer='high',           # opus reviewer at high effort (matches defaults.yaml)
         merger='high',
-        module_tagger='medium',
         judge=judge_effort,
     )
 
@@ -336,7 +341,6 @@ def build_eval_orch_config(
         debugger=config.backend,
         reviewer='claude',        # reviewers always on Claude
         merger='claude',
-        module_tagger='claude',
         judge='claude',           # judge always on Claude (read-only quality call)
     )
 
@@ -404,8 +408,9 @@ def build_eval_orch_config(
     # hardening, not a silent-fail fix). Merge, not replace: profiled.prices
     # (the base/manually-seeded table) wins on conflict, mirroring
     # claude_endpoint_price_table()'s own default-table-then-candidate-table
-    # override order.
-    if is_proxied_endpoint(config.env_overrides):
+    # override order. An architect candidate's env reaches its architect
+    # through role_env_overrides, so a proxied architect seeds the table too.
+    if is_proxied_endpoint(config.env_overrides) or is_proxied_endpoint(architect_env):
         seeded_prices = {
             model: PriceEntry(**rates)
             for model, rates in claude_endpoint_price_table().items()
@@ -445,6 +450,9 @@ WORKFLOW_CELL_TIMEOUT_MINUTES = 180
 
 ARCHITECT_CELL_TIMEOUT_MINUTES = 60
 """A plan-only architect cell runs no verify."""
+
+PROVIDER_LIMIT_STATUSES = frozenset({402, 429})
+"""The HTTP statuses a provider refuses with on a quota (429) or billing (402) limit."""
 
 
 def cell_timeout_minutes(task: dict, timeout_override: float | None, default: float) -> float:
@@ -523,6 +531,7 @@ async def run_architect_eval(
     usage_gate: InjectedGate = GATE_UNSET,
     store: ResultStore | None = None,
     deps: ArchitectEvalDeps | None = None,
+    profile: CellProfile | None = None,
 ) -> EvalResult:
     """Run ONE architect eval: invoke the architect live, score its plan, persist the cell.
 
@@ -535,13 +544,24 @@ async def run_architect_eval(
     :meth:`ResultStore.packaged` when neither is given). Rationale:
     docs/plan-scoring-and-judge.md, "The architect cell: invoke, classify,
     assemble (task 6737)".
+
+    The cell's config is built once, by *profile*'s builder (``None``: the
+    corpus profile), before a worktree is cut, so a builder's refusal stops
+    the cell before anything is spent; an unaddressable label is refused
+    before the builder runs. A plan-only cell runs no task gate, so
+    the profile's ``task_gate`` is unused.
     """
     if store is not None and deps is not None:
         raise ValueError(
             'run_architect_eval takes store= or deps=, not both: deps.store is '
             'where an injected deps persists the cell'
         )
+    cell_profile = profile or _corpus_profile()
     task = load_task(task_path)
+    _require_addressable(task['id'], config.name)
+    orch_config = cell_profile.orch_config_builder(
+        config, task, base_config, memory_endpoint=memory_endpoint,
+    )
     timeout_minutes = cell_timeout_minutes(task, timeout_override, ARCHITECT_CELL_TIMEOUT_MINUTES)
     deps = deps or ArchitectEvalDeps(store=store or ResultStore.packaged())
     label = cell_label(task, config)
@@ -549,9 +569,7 @@ async def run_architect_eval(
     start_ms = int(time.monotonic() * 1000)
     attempt = await invoke_architect(
         task, config, deps,
-        build_orch_config=lambda: build_eval_orch_config(
-            config, task, base_config, memory_endpoint=memory_endpoint,
-        ),
+        build_orch_config=lambda: orch_config,
         usage_gate=usage_gate,
         timeout_minutes=timeout_minutes,
     )
@@ -579,6 +597,15 @@ async def run_architect_eval(
     return result
 
 
+_UNASSIGNED_RUN_ID = 'unassigned'
+"""A well-formed run id standing in for the one a worktree has not yet been cut for."""
+
+
+def _require_addressable(task_id: str, label: str) -> None:
+    """Raise ValueError unless a cell of *task_id* labelled *label* would be addressable."""
+    CellName(task_id, label, _UNASSIGNED_RUN_ID)
+
+
 async def run_end_to_end(
     task_path: Path,
     arch_config: EvalConfig,
@@ -591,6 +618,7 @@ async def run_end_to_end(
     usage_gate: InjectedGate = GATE_UNSET,
     store: ResultStore | None = None,
     profile: CellProfile | None = None,
+    worktree_path: Path | None = None,
 ) -> EvalResult:
     """Run ONE both-live end-to-end cell: the architect plans live and feeds the live implementer.
 
@@ -601,8 +629,14 @@ async def run_end_to_end(
     briefed in the replay frame. It persists into *store* (``None``:
     :meth:`ResultStore.packaged`). A caller running the cell under another
     profile — the shadow profile — passes it as *profile* (``None``: the
-    corpus profile).
+    corpus profile). *worktree_path* adopts a prepared worktree (its name is
+    the run id; ``None`` creates one). The workflow is handed no initial plan,
+    so it would resume any plan.json already in the worktree's lane root: an
+    adopted worktree holding one is refused with ValueError before anything
+    is spent.
     """
+    if worktree_path is not None:
+        _refuse_planned_worktree(worktree_path)
     cell_profile = profile or _corpus_profile()
     task = load_task(task_path)
     return await _run_workflow_cell(
@@ -616,13 +650,23 @@ async def run_end_to_end(
         endpoint_kind=impl_config.endpoint_kind,
         initial_plan=None,
         replay_framed=True,
-        worktree=None,
+        worktree=worktree_path,
         trial=trial,
         timeout_override=timeout_override,
         usage_gate=usage_gate,
         store=store or ResultStore.packaged(),
         task_gate=cell_profile.task_gate,
     )
+
+
+def _refuse_planned_worktree(worktree: Path) -> None:
+    """Raise ValueError when *worktree*'s lane root already holds a plan.json for its workflow to resume."""
+    plan_path = open_eval_artifacts(worktree).artifact_path('plan.json')
+    if plan_path.exists():
+        raise ValueError(
+            f'run_end_to_end adopts no planned worktree: {plan_path} exists, and its '
+            f'workflow would resume that plan instead of planning live'
+        )
 
 
 async def _run_workflow_cell(
@@ -756,7 +800,7 @@ def _cell_workflow(
     return workflow
 
 
-async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: str) -> str:
+async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: str) -> EvalOutcome:
     """The workflow's terminal outcome, where a ceiling that fired or a raise becomes the cell's outcome.
 
     A workflow can absorb the deadline's cancellation and return CANCELLED, or
@@ -773,16 +817,25 @@ async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: s
         if deadline.expired():
             return _timed_out(cell, timeout_minutes)
         logger.error(f'Eval {cell} failed: {e}')
-        return WorkflowOutcome.BLOCKED.value
+        return EvalOutcome.BLOCKED
     if deadline.expired():
         return _timed_out(cell, timeout_minutes)
+    return _report_outcome(report)
+
+
+def _report_outcome(report: TerminalReport) -> EvalOutcome:
+    """The cell outcome *report* states, read from its structured fields only."""
+    if report.cap_patience_spent:
+        return EvalOutcome.CAP_PATIENCE_SPENT
     outcome = report.outcome
-    return outcome.value if isinstance(outcome, WorkflowOutcome) else str(outcome)
+    if outcome is not WorkflowOutcome.DONE and report.api_error_status in PROVIDER_LIMIT_STATUSES:
+        return EvalOutcome.PROVIDER_LIMIT
+    return EvalOutcome.of_workflow(outcome)
 
 
-def _timed_out(cell: str, timeout_minutes: float) -> str:
+def _timed_out(cell: str, timeout_minutes: float) -> EvalOutcome:
     logger.error(f'Eval {cell} timed out after {timeout_minutes}m')
-    return 'timeout'
+    return EvalOutcome.TIMEOUT
 
 
 async def _cell_metrics(
@@ -810,6 +863,7 @@ async def _cell_metrics(
             'dispatched_models': _dispatched_models_or_none(workflow),
             **_bridge_stamps_or_unrecorded(workflow),
             **_taint_stamps_or_unrecorded(workflow),
+            **_candidate_refusals_or_unrecorded(workflow, role),
             **_review_rounds_or_unrecorded(workflow),
         }
     return metrics.to_dict()
@@ -839,6 +893,19 @@ def _taint_stamps_or_unrecorded(workflow: TaskWorkflow) -> TaintStamps | dict[st
         return workflow_taint_stamps(workflow.metrics.failed_invocations)
     except Exception as e:
         logger.warning(f'Failed-invocation record unreadable: {e}')
+        return {}
+
+
+def _candidate_refusals_or_unrecorded(
+    workflow: TaskWorkflow, role: RoleUnderTest,
+) -> dict[str, list[ProviderRefusalRecord]]:
+    """The workflow's candidate refusals, or none (not recorded) when reading its record raised."""
+    try:
+        return {'candidate_refusals': candidate_refusals(
+            workflow.metrics.invocation_usages, workflow.metrics.failed_invocations, role,
+        )}
+    except Exception as e:
+        logger.warning(f'Failed-invocation record unreadable for candidate refusals: {e}')
         return {}
 
 
@@ -891,36 +958,23 @@ async def collect_metrics(
     # Inference speed metrics
     duration_secs = wf_metrics.total_duration_ms / 1000 if wf_metrics.total_duration_ms else 0.0
     tps = wf_metrics.total_output_tokens / duration_secs if duration_secs > 0 else 0.0
-    # Via the shared predicate, NOT an inline env read: the same signal decides
-    # whether build_eval_orch_config seeds the proxied price table, so the two
-    # must not be able to drift apart (see is_proxied_endpoint).
+    # A persisted stamp, not a pricing input: whether env_overrides, and so the
+    # config.py::ENV_OVERRIDE_ROLES roles, reached a proxied endpoint. It reads
+    # the predicate build_eval_orch_config seeds the proxied price table by.
     cli_cost_untrusted = is_proxied_endpoint(workflow.config.env_overrides)
 
-    # Cost provenance (Invariant P5): the CLI's own cost figure is wrong for a
-    # proxied endpoint, so resolve cost from the config price table by the run's
-    # model, tracking which source was used. The workflow totals include every
-    # role's tokens (judge and reviewer too), cache reads and writes included,
-    # and all of them are priced at config.models.implementer whatever *role*
-    # the cell is stamped with; per-role pricing is task 9968.
-    # ``run_architect_eval`` resolves through this SAME seam (task 3656) — with
-    # ``model=EvalConfig.model`` and ``prices`` from its own eval orch config,
-    # the leaves that actually produced its tokens — and then composes its
-    # two-component (architect + plan-judge) label via ``compose_cost_source``.
-    # So both eval paths share ONE cost-provenance seam rather than one
-    # resolving and one copying the raw CLI number.
-    run_model = workflow.config.models.implementer
-    resolved_cost, cost_source = resolve_cost_usd(
-        TokenUsage(
-            input_tokens=wf_metrics.total_input_tokens,
-            output_tokens=wf_metrics.total_output_tokens,
-            cache_read_tokens=wf_metrics.total_cache_read_tokens,
-            cache_create_tokens=wf_metrics.total_cache_create_tokens,
-        ),
-        model=run_model,
+    # Cost provenance (Invariant P5): each role is priced at its own route's
+    # model, its CLI figure trusted or not per role
+    # (metrics.py::role_cli_cost_untrusted), and cost_usd is the sum over every
+    # role. run_architect_eval still resolves its single architect component
+    # through resolve_cost_usd.
+    usage_by_role = role_usage(
+        wf_metrics.invocation_usages,
         prices=workflow.config.prices,
-        cli_cost_usd=wf_metrics.total_cost_usd,
-        cli_cost_untrusted=cli_cost_untrusted,
+        env_overrides=workflow.config.env_overrides,
+        role_env_overrides=workflow.config.role_env_overrides,
     )
+    cell_usage = sum_role_usage(usage_by_role.values())
     dispatched = dispatched_models(wf_metrics.dispatched_routes, workflow.config.models)
     taint = workflow_taint_stamps(wf_metrics.failed_invocations)
 
@@ -930,8 +984,8 @@ async def collect_metrics(
         typecheck_clean=(not verification.type_output) if verification else False,
         plan_completion_pct=plan_completion,
         plan_steps=total_steps,
-        cost_usd=resolved_cost,
-        cost_source=cost_source,
+        cost_usd=cell_usage['cost_usd'],
+        cost_source=cell_usage['cost_source'],
         workflow_duration_ms=wf_metrics.total_duration_ms,
         turns_used=wf_metrics.total_turns,
         iterations=wf_metrics.execute_iterations,
@@ -958,6 +1012,11 @@ async def collect_metrics(
         **bridge_stamps(wf_metrics.bridge_settings),
         **taint,
         dispatched_models=dispatched,
+        role_usage=usage_by_role,
+        candidate_usage=candidate_usage(usage_by_role, role),
+        candidate_refusals=candidate_refusals(
+            wf_metrics.invocation_usages, wf_metrics.failed_invocations, role,
+        ),
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
     _warn_refused_cell(task.get('id', '?'), taint)

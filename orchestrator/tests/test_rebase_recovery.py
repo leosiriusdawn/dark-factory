@@ -54,6 +54,8 @@ from orchestrator import rebase_recovery
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixture scaffolding
 # ---------------------------------------------------------------------------
@@ -1445,11 +1447,11 @@ class TestGitOpsGuardedAbort:
         repo, conflict_id = build_mid_rebase_repo(tmp_path)
         _make_dangling(repo, conflict_id)
 
-        rc, _, err = await rebase_recovery.guarded_abort(
+        outcome = await rebase_recovery.guarded_abort(
             'rebase', repo, _isolated_run,
         )
 
-        assert rc == 0, err
+        assert outcome.rc == 0, outcome.stderr
         assert not (repo / '.git' / 'rebase-merge').exists()
         assert _git_ok(repo, 'status', '--porcelain') == ''
         backups = _specimens(repo / '.git')
@@ -1602,11 +1604,15 @@ class TestGuardedAbortLogsOnlyAWedgedFailure:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
-            rc, _, _ = await rebase_recovery.guarded_abort(
+            outcome = await rebase_recovery.guarded_abort(
                 'rebase', repo, _failing_run(),
             )
 
-        assert rc == 128
+        assert outcome.rc == 128
+        assert outcome.wedged is True
+        assert outcome.stderr == 'fatal: No rebase in progress?'
+        assert outcome.verb == 'rebase'
+        assert outcome.worktree == repo
         logged = '\n'.join(r.getMessage() for r in caplog.records)
         assert 'STILL THERE' in logged, logged
         assert '128' in logged, logged
@@ -1623,14 +1629,104 @@ class TestGuardedAbortLogsOnlyAWedgedFailure:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
-            rc, _, _ = await rebase_recovery.guarded_abort(
+            outcome = await rebase_recovery.guarded_abort(
                 'rebase', repo, _failing_run(),
             )
 
-        assert rc == 128, 'the failure still reaches the caller unchanged'
+        assert outcome.rc == 128, 'the failure still reaches the caller unchanged'
         assert [r.getMessage() for r in caplog.records] == [], (
             'an abort that found nothing to abort is not a wedged worktree'
         )
+        assert outcome.wedged is False
+
+    async def test_a_successful_abort_is_not_wedged(self, tmp_path: Path) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+
+        outcome = await rebase_recovery.guarded_abort('rebase', repo, _isolated_run)
+
+        assert outcome.rc == 0, outcome.stderr
+        assert outcome.wedged is False
+
+    async def test_another_operations_marker_does_not_wedge_a_rebase_abort(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+        _git_ok(repo, *rebase_recovery.RECOVERY_GIT[1:], 'rebase', '--abort')
+        _git_ok(repo, 'update-ref', 'CHERRY_PICK_HEAD', 'HEAD')
+        assert (repo / '.git' / 'CHERRY_PICK_HEAD').exists()
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.rebase_recovery'):
+            outcome = await rebase_recovery.guarded_abort(
+                'rebase', repo, _failing_run(),
+            )
+
+        assert outcome.wedged is False
+        assert [r.getMessage() for r in caplog.records] == []
+
+    async def test_a_failed_merge_abort_over_a_live_merge_is_wedged(
+        self, tmp_path: Path,
+    ) -> None:
+        repo, _ = build_mid_rebase_repo(tmp_path)
+        _git_ok(repo, *rebase_recovery.RECOVERY_GIT[1:], 'rebase', '--abort')
+        _git_ok(repo, 'update-ref', 'MERGE_HEAD', 'HEAD')
+
+        outcome = await rebase_recovery.guarded_abort('merge', repo, _failing_run())
+
+        assert outcome.wedged is True
+
+
+def _wedged_outcome(worktree: Path) -> rebase_recovery.AbortOutcome:
+    return rebase_recovery.AbortOutcome(
+        verb='rebase', worktree=worktree, rc=128, stdout='',
+        stderr='fatal: Unable to create index.lock', wedged=True,
+    )
+
+
+class TestAbortOutcomeAndWedgedWorktreeError:
+    """A wedged abort is a value with one invariant, and an error that names the way out."""
+
+    def test_a_successful_abort_cannot_be_wedged(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            rebase_recovery.AbortOutcome(
+                verb='rebase', worktree=tmp_path, rc=0, stdout='', stderr='',
+                wedged=True,
+            )
+
+        assert 'rc 0' in str(excinfo.value)
+        assert str(tmp_path) in str(excinfo.value)
+
+    def test_the_error_names_the_worktree_the_failure_and_the_remedy(
+        self, tmp_path: Path,
+    ) -> None:
+        outcome = _wedged_outcome(tmp_path)
+
+        error = rebase_recovery.WedgedWorktreeError(outcome)
+
+        assert error.outcome is outcome
+        message = str(error)
+        assert str(tmp_path) in message
+        assert '128' in message
+        assert 'fatal: Unable to create index.lock' in message
+        assert rebase_recovery.abort_recovery_hint(tmp_path) in message
+
+    def test_the_recovery_hint_names_the_preflight_and_the_guarded_abort(
+        self, tmp_path: Path,
+    ) -> None:
+        hint = rebase_recovery.abort_recovery_hint(tmp_path)
+
+        assert (
+            f'python -m orchestrator.rebase_recovery preflight --worktree {tmp_path}'
+        ) in hint
+        assert '-c rerere.enabled=false rebase --abort' in hint
+
+    def test_a_clean_outcome_is_not_a_wedged_worktree(self, tmp_path: Path) -> None:
+        clean = rebase_recovery.AbortOutcome(
+            verb='rebase', worktree=tmp_path, rc=128, stdout='',
+            stderr='fatal: No rebase in progress?', wedged=False,
+        )
+
+        with pytest.raises(ValueError):
+            rebase_recovery.WedgedWorktreeError(clean)
 
 
 class TestGitOpsAbortUniformity:
@@ -1674,6 +1770,84 @@ class TestGitOpsAbortUniformity:
             and node.func.attr == 'guarded_abort'
         ]
         assert len(routed) >= 4, [node.lineno for node in routed]
+
+
+def _build_conflict_free_branch(root: Path) -> Path:
+    """An isolated repo checked out on ``side``, which rebases onto main cleanly."""
+    repo = _build_conflicting_branches(root, 'repo')
+    _git_ok(repo, 'checkout', '-qb', 'side', 'main~1')
+    (repo / 'g.txt').write_text('side\n')
+    _git_ok(repo, 'add', 'g.txt')
+    _git_ok(repo, 'commit', '-qm', 'side edit')
+    return repo
+
+
+@pytest.mark.asyncio
+class TestGuardedRebase:
+    """Every rebase spawn runs the preflight first and carries the rerere-off prefix."""
+
+    async def test_the_rebase_carries_the_rerere_disabling_prefix(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        recorded: list[list[str]] = []
+
+        await rebase_recovery.guarded_rebase(
+            _recording_run(recorded), repo, '--onto', 'main', 'base',
+        )
+
+        assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', '--onto', 'main', 'base']]
+        assert recorded[0].index('rerere.enabled=false') < recorded[0].index('rebase')
+
+    async def test_the_preflight_runs_BEFORE_the_rebase(self, tmp_path: Path) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        observed: list[str] = []
+        real_preflight = rebase_recovery.preflight_rebase_recovery
+
+        def spy_preflight(worktree, **kwargs):
+            observed.append('preflight')
+            return real_preflight(worktree, **kwargs)
+
+        async def spy_run(cmd, cwd=None, **kwargs):
+            observed.append('rebase')
+            return 0, '', ''
+
+        with patch.object(
+            rebase_recovery, 'preflight_rebase_recovery', side_effect=spy_preflight,
+        ):
+            await rebase_recovery.guarded_rebase(spy_run, repo, 'main')
+
+        assert observed == ['preflight', 'rebase']
+
+    async def test_an_abandoned_index_lock_is_swept_before_the_rebase(
+        self, tmp_path: Path,
+    ) -> None:
+        """Measured on git 2.43: without the sweep this rebase exits 1 with
+        'Unable to create ... index.lock' before any rebase state exists."""
+        repo = _build_conflict_free_branch(tmp_path)
+        lock = _plant_lock(repo / '.git', 'index.lock', age_seconds=_STALE * 2)
+
+        rc, _, err = await rebase_recovery.guarded_rebase(_isolated_run, repo, 'main')
+
+        assert rc == 0, err
+        assert not lock.exists()
+
+    async def test_a_held_lock_is_logged_and_the_rebase_still_runs(
+        self, tmp_path: Path, caplog,
+    ) -> None:
+        repo = _build_conflict_free_branch(tmp_path)
+        lock = _plant_lock(repo / '.git', 'MERGE_RR.lock', age_seconds=_STALE * 2)
+        recorded: list[list[str]] = []
+
+        with lock.open('a'), caplog.at_level(
+            logging.WARNING, logger='orchestrator.rebase_recovery',
+        ):
+            await rebase_recovery.guarded_rebase(_recording_run(recorded), repo, 'main')
+
+        logged = '\n'.join(r.getMessage() for r in caplog.records)
+        assert str(os.getpid()) in logged, logged
+        assert str(lock) in logged, logged
+        assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', 'main']]
 
 
 # ---------------------------------------------------------------------------
@@ -1818,11 +1992,11 @@ class TestQuarantineFailureDoesNotSwallowTheAbort:
         )
         recorded: list[list[str]] = []
 
-        rc, _, _ = await rebase_recovery.guarded_abort(
+        outcome = await rebase_recovery.guarded_abort(
             'rebase', repo, _recording_run(recorded),
         )
 
-        assert rc == 0
+        assert outcome.rc == 0
         assert recorded == [[*rebase_recovery.RECOVERY_GIT, 'rebase', '--abort']]
         assert recorded[0].index('rerere.enabled=false') < recorded[0].index('rebase')
         assert merge_rr.read_bytes() == original

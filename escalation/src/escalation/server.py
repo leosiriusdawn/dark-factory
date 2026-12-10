@@ -50,6 +50,18 @@ from shared.uuid_prefix_guard import (
 
 from escalation import git_authority
 from escalation import sweep as _sweep
+from escalation.abandon_children import (
+    ABANDON_ACTION,
+    AbandonDispositions,
+    Clear,
+    PreflightVerdict,
+    Refused,
+    UnverifiedCause,
+    WouldRefuse,
+    cascade_task_ids,
+    parse_abandon_dispositions,
+    unverified,
+)
 from escalation.action_effects import effect_for
 from escalation.authority import (
     PROMOTE_ALLOWED,
@@ -98,13 +110,20 @@ from escalation.models import (
     STATUS_ACCEPTED_UNPERSISTED,
     Escalation,
     EvidenceEntry,
+    MainFixTaskRefusal,
     max_severity,
     note_to_file_class_conflict,
     recut_action_conflict,
 )
 from escalation.note_to_file import file_note_to_file, note_to_file_refusal
 from escalation.pins import classify_pins
-from escalation.policy_gate import identity_resolve_refusal, perform_claim, queue_kind_of
+from escalation.policy_gate import (
+    cascade_candidates,
+    identity_resolve_refusal,
+    perform_claim,
+    queue_kind_of,
+    residue_close_refusal,
+)
 from escalation.project_root_guard import ProjectRootGuard
 from escalation.queue import (
     AmendmentOutcome,
@@ -549,6 +568,52 @@ def _granted_files_blocker(harness: Any | None, task_id: str) -> GrantDelivery |
         'GrantDelivery (ignored)', task_id, blocker,
     )
     return None
+
+
+NO_ORCHESTRATOR_TASK_STATUS_EFFECT = 'none_no_orchestrator'
+
+
+def _abandon_preflight(
+    harness: Any | None,
+    rec: Escalation,
+    members: Sequence[Escalation | None],
+    dispositions: AbandonDispositions,
+) -> PreflightVerdict | None:
+    """Ask *harness* whether the abandon's cancels would be refused; None with no orchestrator.
+
+    Centralises the ``cancel_children_blocker`` probe
+    (``orchestrator/src/orchestrator/harness.py::Harness.cancel_children_blocker``) as
+    ``_granted_files_blocker`` does its own. Unlike that diagnostic this one gates the
+    resolve, so it fails closed: a probe that raises or answers something other than a
+    verdict is ``cancel_children_unverified``. Only a harness without the attribute at all
+    (a test stub) proceeds unprobed.
+    """
+    if harness is None:
+        return None
+    probe = getattr(harness, 'cancel_children_blocker', None)
+    if not callable(probe):
+        logger.debug('harness has no cancel_children_blocker; abandon of %s not probed', rec.id)
+        return Clear()
+    task_ids = cascade_task_ids(rec, members)
+    if not task_ids:
+        return Clear()
+    try:
+        verdict = probe(task_ids, dispositions)
+    except Exception as exc:
+        logger.warning('abandon pre-flight for %s failed', rec.id, exc_info=True)
+        return unverified(
+            f'the pre-flight probe raised {exc!r}',
+            cause=UnverifiedCause.RAISED,
+            task_id=rec.task_id,
+        )
+    if isinstance(verdict, Clear | Refused | WouldRefuse):
+        return verdict
+    logger.warning('abandon pre-flight for %s answered %r, not a verdict', rec.id, verdict)
+    return unverified(
+        f'the pre-flight probe answered {type(verdict).__name__}, not a verdict',
+        cause=UnverifiedCause.NOT_A_VERDICT,
+        task_id=rec.task_id,
+    )
 
 
 def _stamp_grant_delivery(
@@ -1040,6 +1105,7 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'claim_warm_worktree',
     'clear_verify_host_quarantine',
     'declare_pin',
+    'ensure_main_fix_task',
     'escalate_blocker',
     'escalate_info',
     'get_escalation',
@@ -2454,6 +2520,8 @@ def create_server(
         terminate: Any = None,
         ruled_by_human: bool | None = None,
         project_root: str | None = None,
+        children: dict[str, Any] | None = None,
+        superseded_by: list[int] | None = None,
     ) -> dict[str, Any]:
         """Resolve or dismiss an escalation.
 
@@ -2551,6 +2619,32 @@ def create_server(
         returns before the record is resolved, so it DISCARDS a grant and says
         so; a resolve against an already-closed record records nothing.
 
+        ``children`` / ``superseded_by`` (task 8145) qualify ``action='abandon'``
+        only: a ``children`` map keyed by each child's id (or
+        ``<project_id>:<id>`` for an external dependent) with one disposition
+        each, and the task ids replacing the abandoned ones, exactly as
+        ``set_task_status(<id>, 'cancelled', children=..., superseded_by=...)``
+        takes them (plans/cancel-with-children-prd.md §4.12). One flat map
+        covers every task the abandon cancels, the head's and each pending
+        member's. Either on another action, or a malformed map, is refused
+        ``cancel_children_invalid`` with no record change. Before the record is
+        touched, the harness pre-flight reads each cancelled task's live
+        children and refuses, returning the §4.4 payload verbatim plus a
+        ``code`` equal to its ``error``: ``cancel_children_undispositioned`` (a
+        live child the map does not decide), ``cancel_children_unknown`` (a key
+        no cancelled task lists as a live child), ``cancel_children_invalid``
+        (a key or target the abandon itself cancels),
+        ``cancel_children_parent_terminal`` (dispositions on a head task already
+        done or cancelled: use the late path, then ``close_only``) and
+        ``cancel_children_unverified`` (the children could not be read; fails
+        closed). With ``cancel_children.enforce`` off an undispositioned abandon
+        proceeds, and the response carries the refusal it would have returned
+        as ``cancel_children_would_refuse``. The archived record keeps
+        ``children`` and ``superseded_by``, the audit of what was decided, and
+        the harness cancels from them. With no orchestrator attached an abandon
+        cancels nothing, and the response says so with ``task_status_effect:
+        'none_no_orchestrator'``.
+
         ``resolution_class`` optionally stamps an explicit
         ``'benign'``/``'actionable'`` classification
         (escalation-lifecycle-dashboard-prd.md Contract Seam 1). Validated
@@ -2647,8 +2741,9 @@ def create_server(
         **Gate precedence**, in order: the ``project_root`` guard (a bare
         ``{'error': ...}`` with no ``code`` key, the same shape as the sibling
         tools' refusal) → the argument-validation refusals
-        (``invalid_resolution_class``, ``recut_requires_restart``) → the
-        connection-capability gate
+        (``invalid_resolution_class``, ``recut_requires_restart``, and, after
+        the record is read, ``cancel_children_invalid`` for the shape of
+        ``children`` / ``superseded_by``) → the connection-capability gate
         (``bad_capability_header`` / ``level_forbidden``) → the policy-table
         identity gate (``ruled_by_human_forbidden`` /
         ``resolution_class_required`` / ``policy_state_unreadable`` /
@@ -2657,7 +2752,10 @@ def create_server(
         (``park_on_info``, via ``_park_on_info_refusal``; ``park`` only, on an
         info-severity target, because an info record never pins its task,
         pins.py link 1) → park's early return → the declared-pin gate
-        (``declared_pin_refused``) → the level-2 class refusal
+        (``declared_pin_refused``) → the residue gate
+        (``cancel_children_residue_requires_late_disposition``) → the abandon pre-flight (the
+        ``cancel_children_*`` refusals above; ``abandon`` of a pending record
+        only) → the level-2 class refusal
         (``resolution_class_required``), raised inside ``queue.resolve``. A
         caller failing several gates receives the earliest one's error. None of these gates mutates the record, so the
         ordering is an error-reporting precedence only, not a correctness
@@ -2737,11 +2835,21 @@ def create_server(
         POSITIONALLY (the gate sits after park's early return) so it cannot be
         got wrong by a later edit.
 
-        In the **Gate precedence** ordering this gate runs LAST: after the
+        In the **Gate precedence** ordering this gate runs after the
         capability, Table B and park-on-info gates, so a caller failing several
         gates learns about the capability and legality problems first.  None
         of them mutates the record, so the ordering is an error-reporting
         precedence only.
+
+        **Residue gate** (task 12940).  The auto-watcher and executor identities
+        (``authority.RESIDUE_CLOSE_FORBIDDEN``) are refused any resume, restart,
+        abandon or close_only when the target or any pending cascade member
+        carries a non-empty ``cancel_children``: neither seat can run
+        ``/cancel-with-children <parent> --late``.  Header-less callers and the
+        coordinator are unaffected: ``claim_policy_class`` refuses the executor
+        the same records, so no claim it could never spend holds the coordinator
+        off.  The payload is
+        ``escalation/src/escalation/policy_gate.py::residue_close_refusal``'s.
 
         NOTE: resolve_issue itself writes no task status — this call changes
         only the escalation record. The orchestrator harness applies the
@@ -2813,6 +2921,13 @@ def create_server(
             conflict := note_to_file_class_conflict(rec, resolution_class)
         ):
             return {'error': conflict, 'code': 'invalid_resolution_class'}
+        dispositions = parse_abandon_dispositions(
+            children=children, superseded_by=superseded_by, action=action,
+            head_task_id=rec.task_id,
+            project_id=store_identity.project_id if store_identity is not None else None,
+        )
+        if not isinstance(dispositions, AbandonDispositions):
+            return {**dispositions, 'code': dispositions['error']}
 
         # D7 effective ceiling: an identity mapped in ROLE_LEVEL_ALLOWLIST is
         # AUTHORITATIVE — a present X-Escalation-Levels header may only
@@ -2960,11 +3075,8 @@ def create_server(
         # acknowledge_declared_pins-as-a-list was shaped to prevent.  The target
         # needs the filter for the same reason a member does — queue.get falls
         # back to the ARCHIVE, so `rec` itself may already be closed.
-        candidates = [rec] if rec.status == 'pending' else []
-        for member_id in rec.members:
-            member = queue.get(member_id)
-            if member is not None and member.status == 'pending':
-                candidates.append(member)
+        members = [queue.get(member_id) for member_id in rec.members]
+        candidates = cascade_candidates(rec, members)
         blocked = blocking_pin_declarations(
             candidates, acknowledged=acknowledge_declared_pins or (),
         )
@@ -2982,6 +3094,21 @@ def create_server(
                 ],
             }
 
+        # After park's early return and before queue.resolve for the declared-pin gate's
+        # reasons; `candidates` carries the pending members the cascade would close.
+        if (refusal := residue_close_refusal(identity, candidates)) is not None:
+            return refusal
+
+        # ABANDON PRE-FLIGHT (plans/cancel-with-children-prd.md §4.12 step 2): after
+        # the declared-pin gate and before queue.resolve, for the declared-pin gate's
+        # reason: the head is archived before its members cascade, so a refusal
+        # here is the last point at which nothing has been written.
+        preflight: PreflightVerdict | None = None
+        if action == ABANDON_ACTION and rec.status == 'pending':
+            preflight = _abandon_preflight(harness, rec, members, dispositions)
+            if isinstance(preflight, Refused):
+                return {**preflight.payload, 'code': preflight.payload['error']}
+
         dismiss = action in _DISMISS_ACTIONS
         resolve_outcome = blank_resolve_outcome()
         try:
@@ -2994,6 +3121,8 @@ def create_server(
                 recut=recut,
                 outcome=resolve_outcome,
                 ruled_by_human=ruled_by_human,
+                children=dispositions.children_json(),
+                superseded_by=dispositions.superseded_by_json(),
             )
         except ResolutionClassRequired as exc:
             return {'error': str(exc), 'code': exc.code}
@@ -3047,6 +3176,10 @@ def create_server(
             workflow_disposition=effect.workflow_disposition,
             applied=resolve_outcome['applied'],
         )
+        if isinstance(preflight, WouldRefuse):
+            payload['cancel_children_would_refuse'] = dict(preflight.payload)
+        if action == ABANDON_ACTION and harness is None:
+            payload['task_status_effect'] = NO_ORCHESTRATOR_TASK_STATUS_EFFECT
         return _attach_related_pending(payload, esc)
 
     @mcp.tool()
@@ -3446,6 +3579,11 @@ def create_server(
         uncommitted changes.  A record on the executor's deny list gets
         ``level_forbidden``.  A claim expires ``authority.CLAIM_TTL`` after
         ``claimed_at``.  ``stamp_triage`` stays ungated.
+
+        A record that is, or whose L2 cascade reaches, a pending cancel-children
+        residue record is refused with
+        ``cancel_children_residue_requires_late_disposition``, as
+        ``resolve_issue`` refuses its close (task 12940).
         """
         return perform_claim(
             queue,
@@ -4437,12 +4575,13 @@ def create_server(
           or the worker detected the branch was already merged via merge marker
           (worker-path — also carries request_id and a None commit from
           outcome.merge_sha).  The degeneracy guard REDIRECTS a degenerate
-          branch from the fast path to the worker rather than eliminating it:
-          the worker reaches ``already_merged`` by its own ancestry
-          short-circuit, so this status is still reachable for that shape — but
-          it arrives with ``commit=None`` and a request_id instead of the
-          parked foreign SHA.  All keys are present in both paths; callers
-          can safely read reason/conflict_details/push_status without KeyError.
+          branch from the fast path to the worker, which answers
+          ``status='blocked'`` (its reason names the zero-commit branch) when
+          the task's metadata records its ``branch_base_sha`` (task 4324), and
+          ``already_merged`` with ``commit=None`` only when it could not read
+          the metadata or found no recorded base in it (fail-open).  All keys
+          are present in both paths; callers can safely read
+          reason/conflict_details/push_status without KeyError.
         """
         if merge_queue is None:
             return {'error': 'Merge queue not available — orchestrator not running'}
@@ -4628,17 +4767,17 @@ def create_server(
             # no enclosing fire-safe wrapper): a probe fault must never break
             # submission.
             #
-            # What declining the fast path actually does.  NOT "the worker
-            # re-detects already-merged, a redundant no-op merge" — the worker
-            # performs no merge at all here.  merge_queue.py:5616 finds
-            # effective_tip (the parked base) an ancestor of main;
-            # _already_merged_is_genuine (:5455) resolves candidate_tip to that
-            # same parked base and returns True at its FIRST ancestry check
-            # (:5515); :5650 returns a terminal MergeOutcome('already_merged')
-            # with merge_sha=None, which the terminal-outcome block below maps
-            # to {'status':'already_merged', 'commit': None, 'request_id': ...}.
-            # A degenerate branch is therefore REDIRECTED to the worker, not
-            # eliminated, and this guard buys exactly three things:
+            # What declining the fast path actually does: it REDIRECTS a
+            # degenerate branch to the merge worker, whose degenerate-branch
+            # guard
+            # (orchestrator/src/orchestrator/merge_lane/worker.py::classify_and_merge,
+            # task 4324) re-reads the task's branch_base_sha at decision time
+            # and answers a terminal 'blocked' whose reason names the
+            # zero-commit branch.  The terminal-outcome block below maps it to
+            # {'status': 'blocked', 'commit': None, 'request_id': ...}.  A
+            # worker that cannot read the metadata, or finds no recorded base
+            # in it, falls open to already_merged, still with commit=None.
+            # Declining here buys:
             #   (i)   the submit-time response can no longer carry the parked
             #         foreign SHA as 'commit', which skills/unblock/SKILL.md
             #         stamps verbatim as done_provenance={"commit": ...} — a
@@ -4647,28 +4786,13 @@ def create_server(
             #   (ii)  the submission becomes an auditable queue record (a
             #         request_id and a merge_queued event) instead of a silent
             #         submit-time short-circuit;
-            #   (iii) on the worker path 'commit' is None, which routes that
-            #         same runbook clause to its exact-subject marker search —
-            #         empty for a genuinely unmerged branch — and thence to a
-            #         {"note": ...} provenance rather than a SHA.
-            # Residual, stated plainly: 'status' is still 'already_merged',
-            # which the runbooks treat as terminal success, so the phantom-done
-            # hole is narrowed, not closed.  Follow-up
-            # tkt_0RSHM98C6F78MW4J0SK3S29YZG; single fix point
-            # merge_queue.py:5515.
+            #   (iii) the final status is the worker's, judged against the
+            #         branch's live tip rather than this probe's.
             #
-            # Why this task does NOT instead gate _already_merged_is_genuine on
-            # branch_is_degenerate: that makes the worker fall THROUGH and
-            # merge.  _classify_branch_presence (merge_queue.py:3939) returns
-            # None because the ref is present, and `git merge --no-ff
-            # <ancestor>` is a no-op ("Already up to date.", rc 0, HEAD
-            # unchanged), so merge_to_main's `git rev-parse HEAD`
-            # (git_ops.py:9306) reads back that unchanged main HEAD and reports
-            # MergeResult(success=True, merge_commit=<unrelated main commit>).
-            # That converts today's already_merged/None into a 'done' carrying
-            # a real-looking foreign SHA — strictly worse — and burns a
-            # head-of-line verify slot on a guaranteed no-op.  Long form lives
-            # in the ticket above.
+            # Where the worker asks, and why, is the worker's own record:
+            # orchestrator/src/orchestrator/merge_lane/worker.py::_degenerate_branch_decision,
+            # pinned by
+            # orchestrator/tests/test_merge_guard_pipeline.py::TestClassifyAndMergeDegenerateBranch.
             _degenerate_verdict: bool | None = None
 
             async def _declined() -> bool:
@@ -5055,9 +5179,9 @@ def create_server(
         # 'commit' (outcome.merge_sha) is included for shape convergence with the
         # fast-path already_merged response.  It is None for most statuses and for
         # the worker-produced already_merged case (neither the merge-marker path
-        # nor the ancestry short-circuit that a degenerate branch takes returns a
-        # SHA); it is non-None for 'done' and 'done_wip_recovery' where main was
-        # advanced.
+        # nor the worker's ancestry or patch-id short-circuit returns a SHA), and
+        # for the 'blocked' a degenerate branch is answered with (task 4324); it
+        # is non-None for 'done' and 'done_wip_recovery' where main was advanced.
         result: dict[str, Any] = {
             'status': outcome.status,
             'request_id': merge_req.request_id,
@@ -5094,6 +5218,28 @@ def create_server(
                 'reason': 'No orchestrator harness wired in — running in standalone mode',
             }
         return await harness.clear_verify_host_quarantine(host)
+
+    @mcp.tool()
+    async def ensure_main_fix_task(escalation_id: str) -> dict[str, Any]:
+        """Give a confirmed main break its one fix-main task, for the steward.
+
+        Call it once you have confirmed that the escalation's failure is
+        already on bare main.  It adopts the open fix-main task that owns the
+        break (``metadata.main_health_signature``), or files one, through the
+        orchestrator's MainFixTaskFiler.  It answers ``{ensured: true,
+        task_id, filed, signature}``, or ``{ensured: false, reason, detail}``
+        with ``reason`` from ``escalation.models::MainFixTaskRefusal``.
+        """
+        if harness is None:
+            return MainFixTaskRefusal.NO_ORCHESTRATOR.answer(
+                'No orchestrator harness wired in — running in standalone mode',
+            )
+        esc = await asyncio.to_thread(queue.get, escalation_id)
+        if esc is None:
+            return MainFixTaskRefusal.UNKNOWN_ESCALATION.answer(
+                f'No escalation {escalation_id} in this store',
+            )
+        return await harness.ensure_main_fix_task(esc)
 
     @mcp.tool()
     async def release_workflow(

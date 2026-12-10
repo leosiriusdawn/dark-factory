@@ -19,8 +19,8 @@ import pytest
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.services.durable_queue import DurableWriteQueue
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.write_journal import WriteJournal

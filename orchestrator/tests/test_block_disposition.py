@@ -4,8 +4,8 @@ PRD: plans/workflow-state-machine-prd.md task ε (§10 + Contract §8.1/§8.2
 BD-1/BD-2 + Resolved decision 7). Replaces ``TaskWorkflow._drive()``'s
 eight-clause exception ladder (workflow.py:2175-2397) with ONE
 ``classify_failure(exc) -> BlockDisposition`` TABLE consulted by one
-``except`` per outcome-kind, and unifies the four independent
-``AllAccountsCappedException`` cap-catch sites (workflow.py, steward.py,
+``except`` per outcome-kind, and unifies the three independent
+``AllAccountsCappedException`` cap-catch sites (workflow.py,
 review_checkpoint.py, dry_run_unblock.py) through that same table.
 
 Test coverage:
@@ -14,7 +14,7 @@ Test coverage:
   step-05: BD-2 completeness test (boundary row 11)
   step-07/09: run()-level BLOCK / REQUEUE outcome-kind tests
   step-11: _mark_blocked disposition-sourced BlockRecord / TerminalReport.category
-  step-13: BD-1 four-cap-site-identity test (boundary row 10)
+  step-13: BD-1 three-cap-site-identity test (boundary row 10)
 
 step-09 note: the ``counts_against_requeue_cap`` policy per warm-lane
 subclass (EXHAUSTED=False, DISK_PRESSURE/HARD_DOWN=False) is already pinned
@@ -55,6 +55,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.workflow_types import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # step-01: RequeueKind + BlockDisposition value types
@@ -1071,18 +1073,18 @@ class TestMarkBlockedDispositionSourcedBlockClass:
 
 
 # ---------------------------------------------------------------------------
-# step-13: BD-1 four-cap-site-identity test (boundary row 10). The SAME
-# AllAccountsCappedException classification must be consulted by all four
+# step-13: BD-1 three-cap-site-identity test (boundary row 10). The SAME
+# AllAccountsCappedException classification must be consulted by all three
 # independent cap-catch sites: workflow.py (already covered by step-07's
 # TestRunLevelBlockOutcomeKind.test_all_accounts_capped_still_blocks_with_
-# cap_reason), steward.py, review_checkpoint.py, dry_run_unblock.py.
+# cap_reason), review_checkpoint.py, dry_run_unblock.py.
 # ---------------------------------------------------------------------------
 
 
 class TestBD1CanonicalCapDisposition:
     """classify_failure(AllAccountsCappedException) is canonical — the
     resolved disposition depends only on the exception's TYPE, never on the
-    instance's retries/elapsed_secs/label — so every one of the four sites
+    instance's retries/elapsed_secs/label — so every one of the three sites
     below is guaranteed to consult the identical BlockDisposition regardless
     of the retries/elapsed/label it happens to observe."""
 
@@ -1094,64 +1096,6 @@ class TestBD1CanonicalCapDisposition:
         exc_a = AllAccountsCappedException(retries=1, elapsed_secs=10.0, label='A')
         exc_b = AllAccountsCappedException(retries=99, elapsed_secs=9999.0, label='B')
         assert classify_failure(exc_a) == classify_failure(exc_b)
-
-
-@pytest.mark.asyncio
-class TestBD1StewardConsultsSharedClassifier:
-    """steward.py's pre-triage cap handler (steward.py:703) must derive its
-    inline-triage-fallback warning from ``classify_failure(exc).reason_
-    prefix`` — not a hand-written 'all accounts capped' literal.
-
-    Patches ``orchestrator.steward.classify_failure`` to return a
-    disposition with a distinctive sentinel ``reason_prefix`` and asserts
-    the emitted warning reflects it — the un-patched value already contains
-    'all accounts capped' today (coincidentally matching the table's own
-    row), so a plain substring assertion against that literal would pass
-    whether or not the site actually consults the table.
-
-    RED today: the handler hard-codes its own prose inline, never calling
-    classify_failure, so the patch has no observable effect. Turns GREEN in
-    step-14.
-    """
-
-    async def test_pre_triage_warning_is_single_sourced_from_table(self, caplog, make_steward):
-        import json
-        import logging
-
-        from shared.cli_invoke import AllAccountsCappedException
-        from test_suggestion_triage import _make_escalation, _make_suggestions
-
-        from orchestrator.unblock_types import BlockClass
-        from orchestrator.workflow_types import BlockDisposition, RequeueKind
-
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        escalation = _make_escalation(detail=json.dumps(suggestions))
-        cap_exc = AllAccountsCappedException(
-            retries=2, elapsed_secs=30.0, label='Steward for task 42 [pre-triage]',
-        )
-        sentinel = BlockDisposition(
-            category=FailureCategory.NONE,
-            escalate_to_human=False,
-            requeue_kind=RequeueKind.BLOCK,
-            counts_against_requeue_cap=True,
-            reason_prefix='SENTINEL_steward_cap',
-            block_class=BlockClass.AGENT_FAILURE,
-        )
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry',
-            AsyncMock(side_effect=cap_exc),
-        ), patch(
-            'orchestrator.steward.classify_failure', lambda _e: sentinel,
-        ), caplog.at_level(logging.WARNING, logger='orchestrator.steward'):
-            result = await steward._pre_triage_suggestions(escalation)
-
-        assert result is escalation
-        warning_texts = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any('sentinel_steward_cap' in t.lower() for t in warning_texts), (
-            f'Expected warning single-sourced from classify_failure, got: {warning_texts}'
-        )
 
 
 @pytest.mark.asyncio
@@ -1496,3 +1440,26 @@ class TestRequeueClauseCauses:
         assert RequeueCause.PROVIDER_SERVER_ERROR == 'provider_server_error'
         assert RequeueCause.REVIEWER_TRANSIENT == 'reviewer_transient'
         assert RequeueCause.RESTACK_CONFLICT == 'restack_conflict'
+
+
+class TestWedgedWorktreeRow:
+    """A rebase whose guarded abort wedged reaches run()'s generic fallback
+    from every workflow site, which must block it to a human (task 5697)."""
+
+    def test_a_wedged_rebase_blocks_to_a_human(self, tmp_path: Path):
+        from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
+        from orchestrator.unblock_types import BlockClass
+        from orchestrator.workflow_types import RequeueKind, classify_failure
+
+        disp = classify_failure(WedgedWorktreeError(AbortOutcome(
+            verb='rebase', worktree=tmp_path, rc=128, stdout='',
+            stderr='fatal: injected', wedged=True,
+        )))
+
+        assert disp.requeue_kind is RequeueKind.BLOCK
+        assert disp.escalate_to_human is True
+        assert disp.counts_against_requeue_cap is True
+        assert disp.block_class is BlockClass.AGENT_FAILURE
+        assert disp.category is FailureCategory.NONE
+        assert 'wedged' in disp.reason_prefix.lower()
+        assert 'rebase' in disp.reason_prefix

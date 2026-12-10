@@ -36,9 +36,8 @@ from committed_git_repo import committed_repo
 from locate_session_transcript import EXIT_FOUND, EXIT_NO_CHECKOUT, EXIT_NOT_FOUND
 from shared.project_layout import agent_transcripts_dir
 from shared.transcript_archive import archive_task_transcripts, durable_archive_path
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOL = REPO_ROOT / 'scripts' / 'locate_session_transcript.py'

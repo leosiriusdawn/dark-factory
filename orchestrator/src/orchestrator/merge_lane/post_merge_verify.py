@@ -23,12 +23,14 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from orchestrator import chronic_flake
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.flake_recorder import record_merge_flake_suppression
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.history_leg import HistoryLegRunner
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
+from orchestrator.merge_lane.observation import VerdictSink, verdict_facts
 from orchestrator.merge_lane.ports import VerifyPort
 from orchestrator.merge_lane.retry_verify_env import (
     assemble_retry_verify_env,
@@ -180,6 +182,7 @@ async def run_post_merge_verify(
     event_store: EventStore | None = None,
     merge_sha: str = '',
     on_result: Callable[[VerifyResult], None] | None = None,
+    verdict_sink: VerdictSink | None = None,
     shadow_baseline_sink: dict[str, str] | None = None,
     quarantine_divergent: Callable[[str], None] | None = None,
     keep_worktrees: Collection[Path] | None = None,
@@ -228,6 +231,15 @@ async def run_post_merge_verify(
             :class:`~orchestrator.verify.VerifyResult` BEFORE the pass/fail
             branch.  Used by :class:`SpeculativeMergeWorker` to capture warm
             per-test results for PRD §10 invariant 6(b) shadow compare.
+        verdict_sink: Optional per-dispatch sink handed this verify's
+            ``VerdictFacts`` and its final ``VerifyResult`` exactly once, after
+            the cross-check, for a pass as for a red
+            (plans/merge-pool-batches-prd.md §6.2).  The facts' host is the
+            runner whose result is the verdict and their duration runs from the
+            first dispatch through the cross-check.  The disk-guard skip and a
+            verify that raises hand it nothing, and a failed delivery is logged,
+            never raised.  The lane's in-flight verify passes a
+            ``observation.py::VerdictCapture``.
         shadow_baseline_sink: Optional mutable out-param (PRD
             verify-retry-failed-only D4, §5.4).  When supplied AND this call
             actually narrowed the retry, the attempt-0 ``debug_verdicts`` ∪
@@ -342,7 +354,7 @@ async def run_post_merge_verify(
         max_narrowed=max_narrowed,
         narrowed_retries={} if narrowed_retries is None else narrowed_retries,
         event_store=event_store, merge_sha=merge_sha, on_result=on_result,
-        shadow_baseline_sink=shadow_baseline_sink,
+        verdict_sink=verdict_sink, shadow_baseline_sink=shadow_baseline_sink,
         quarantine_divergent=quarantine_divergent, keep_worktrees=keep_worktrees,
         runner=runner, escalation_queue=escalation_queue, halt_hook=halt_hook,
         dry_run_handles=dry_run_handles,
@@ -373,6 +385,7 @@ class _PostMergeVerify:
     event_store: EventStore | None
     merge_sha: str
     on_result: Callable[[VerifyResult], None] | None
+    verdict_sink: VerdictSink | None
     shadow_baseline_sink: dict[str, str] | None
     quarantine_divergent: Callable[[str], None] | None
     keep_worktrees: Collection[Path] | None
@@ -483,6 +496,7 @@ class _PostMergeVerify:
                 verify, self._cross_check(spec, task_files, remote),
             )
         self._record_gate_resolution(verify, duration_ms=duration_ms)
+        self._deliver_verdict(verify, dispatched=attempts[-1], started=started)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
             return await red_verify_outcome(verify, self._red_verify_context())
@@ -557,7 +571,9 @@ class _PostMergeVerify:
         narrow_gate: NarrowGateDecision | None = None,
     ) -> LocalRunner:
         """The local scoped + unscoped bundle; outside the cache unless given *verify_cache*,
-        so the cross-check's trust anchor always runs, and on the full gate unless given *narrow_gate*."""
+        so the cross-check's trust anchor always runs, and on the full gate unless given *narrow_gate*.
+        It carries the dispatch's chain task ids when they are known."""
+        members = None if self.dispatch_facts is None else self.dispatch_facts.members
         return LocalRunner(
             self.merge_wt, self.req.config, self.effective_module_configs, task_files,
             run_scoped=self.verifier.run_scoped,
@@ -567,6 +583,7 @@ class _PostMergeVerify:
             event_store=self.event_store,
             verify_cache=verify_cache,
             narrow_gate=narrow_gate,
+            chain_task_ids=None if members is None else members.task_ids,
         )
 
     def _holds_merge_lane_lease(self) -> bool:
@@ -715,18 +732,18 @@ class _PostMergeVerify:
         return dataclasses.replace(spec, verify_env={**spec.verify_env, **retry_env})
 
     async def _record_observations(self, attempts: list[VerifyResult]) -> None:
-        """Record EVERY attempt's flake observation, oldest first (task ε).
+        """Record EVERY attempt's flake observations, oldest first (task ε).
 
         A superseded attempt's VERDICT is dead, but its OBSERVATION is not
         (§5.5 — record the observation, not the remedy): an attempt whose
         SCOPED red was suppressed can still come back failing on the unscoped
         gate or on ENOSPC and be retried.  §8.3's dedup keeps a replay
-        idempotent, and each attempt stamps its own ``observed_at``.
+        idempotent, and each attempt stamps its own ``observed_at``.  An
+        attempt carrying neither a suppression nor a chronic marker records
+        nothing, so every attempt is handed over unfiltered.
         """
-        for superseded in attempts[:-1]:
-            if getattr(superseded, 'flake_suppression', None) is not None:
-                await self._record_observation(superseded)
-        await self._record_observation(attempts[-1])
+        for attempt in attempts:
+            await self._record_observation(attempt)
 
     async def _record_observation(self, result: VerifyResult) -> None:
         """Record whatever flake observation *result* carries (PRD task ε, §5.8).
@@ -737,8 +754,10 @@ class _PostMergeVerify:
         sits alongside an ``EventStore``, an escalation queue,
         ``project_root``, ``merge_sha`` and ``task_id`` at once — which makes
         the ``flake_occurrence`` row, the ``merge_flake_suppressed`` fact and
-        the INV-4 storm-streak bump unconditional BY CONSTRUCTION.  Never
-        raises (the recorder owns that guarantee).
+        the INV-4 storm-streak bump unconditional BY CONSTRUCTION.  reify's
+        chronic-flaky WARNING lines in the output are recorded here too, as
+        ``chronic_marker`` occurrences (plans/flake-ledger-prd.md §5.10).
+        Never raises (the recorders own that guarantee).
         """
         await record_merge_flake_suppression(
             result,
@@ -748,6 +767,14 @@ class _PostMergeVerify:
             task_id=self.task_id,
             event_store=self.event_store,
             escalation_queue=self.escalation_queue,
+        )
+        await chronic_flake.record_chronic_markers(
+            result.test_output,
+            enabled=self.req.config.chronic_flake.enabled,
+            project_root=self.req.config.project_root,
+            project_id=self.req.config.fused_memory.project_id,
+            head_sha=self.merge_sha,
+            observing_task_id=self.task_id,
         )
 
     def _cross_check_remote(self, verify: VerifyResult) -> VerifyRunner | None:
@@ -807,6 +834,19 @@ class _PostMergeVerify:
             'merge_sha': self.merge_sha,
             'duration_ms': duration_ms,
         })
+
+    def _deliver_verdict(self, verify: VerifyResult, *, dispatched: VerifyResult, started: float) -> None:
+        """Hand the verdict sink *verify*'s facts and *verify*, once; a failed delivery never fails the verify."""
+        if self.verdict_sink is None:
+            return
+        try:
+            host = self.runner.name if self.runner is not None and verify is dispatched else LocalRunner.name
+            facts = verdict_facts(verify, duration_secs=time.monotonic() - started, host=host)
+            self.verdict_sink(facts, verify)
+        except Exception:
+            logger.exception(
+                'Task %s: the verdict of merge %s did not reach the lane', self.task_id, self.merge_sha,
+            )
 
     def _red_verify_context(self) -> RedVerifyContext:
         # HOST-AFFINITY (task 2565): recorded, never steered by.  getattr's

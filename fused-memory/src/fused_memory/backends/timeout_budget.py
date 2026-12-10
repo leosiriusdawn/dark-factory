@@ -8,7 +8,7 @@ is indistinguishable from a genuinely empty store or a genuine not-found
 It also NAMES the store, the operation and the budget it overran.
 ``asyncio.wait_for``'s own ``TimeoutError`` stringifies empty, and this text is
 what reaches an operator's log and
-``services/memory_service.py::_store_failure_diagnostics``'s ``error`` field —
+``services/store_records.py::store_failure_diagnostics``'s ``error`` field —
 so the message is a contract, and this module is its only home.
 
 A client's own socket timeout must outlast every budget its calls run under.

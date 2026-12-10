@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
+from enum import StrEnum
 from typing import Any
 
 from escalation.models import Escalation
@@ -110,6 +111,33 @@ def verify_hit_enospc(verify: VerifyResult) -> bool:
         verify.type_output,
     )
     return reports_disk_full(' '.join(filter(lambda s: isinstance(s, str), streams)))
+
+
+class InfraRed(StrEnum):
+    """Which infra class a red verify is in: it shows nothing about the merged code."""
+
+    LOCK_CONTENTION = 'lock_contention'
+    DISK_FULL = 'disk_full'
+    TRANSIENT = 'transient'
+
+
+def infra_red(verify: VerifyResult) -> InfraRed | None:
+    """The infra class of a red *verify*, or None for a pass and for any other red.
+
+    The unscoped type-check gate's sentinel is not infra even when its
+    ``type_output`` carries disk-full text, so it is ruled out before ENOSPC.
+    """
+    if verify.passed:
+        return None
+    if is_flock_contention_failure(verify):
+        return InfraRed.LOCK_CONTENTION
+    if is_unscoped_gate_failure(verify):
+        return None
+    if verify_hit_enospc(verify):
+        return InfraRed.DISK_FULL
+    if (verify.category or '') in INFRA_TRANSIENT_CATEGORIES:
+        return InfraRed.TRANSIENT
+    return None
 
 
 # Sentinel task_id prefix for a laptop-side flock-worktree-contention alarm
@@ -479,12 +507,13 @@ class RedVerifyContext:
 
 async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome:
     """The blocked outcome a red post-merge *verify* earns, arm by arm in priority order."""
+    infra = infra_red(verify)
     # Flock-worktree-contention sentinel (task 2307 β): a laptop-side verify
     # reported that .merge_verify.lock was already held (task 2306 α).  Checked
     # FIRST — before the unscoped-gate sentinel and the main-health probe — since
     # contention is not a pre-existing main-HEAD break; probing would be wasteful
     # and misleading.  Files a born-at-L2 escalation and keeps the merge blocked.
-    if is_flock_contention_failure(verify):
+    if infra is InfraRed.LOCK_CONTENTION:
         payload = verify.contention or {}
         _alarm_verify_worktree_contention(
             ctx.escalation_queue,
@@ -506,7 +535,7 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
         return _unscoped_gate_outcome(verify, ctx)
 
     # Persistent ENOSPC after the prune-and-retry → transient infra.
-    if verify_hit_enospc(verify):
+    if infra is InfraRed.DISK_FULL:
         return _transient_infra_outcome(
             verify,
             DISK_PRESSURE_CAUSE,
@@ -521,7 +550,7 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
     # dry-run spawn / generic block so this outcome consumes no merge verify
     # attempt and routes through the same loud infra_issue L1 consumer as the
     # ENOSPC arm — no steward, no branch-blaming.
-    if (verify.category or '') in INFRA_TRANSIENT_CATEGORIES:
+    if infra is InfraRed.TRANSIENT:
         return _transient_infra_outcome(
             verify,
             f'category={verify.category}',

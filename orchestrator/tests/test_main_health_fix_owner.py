@@ -9,6 +9,7 @@ with neither a fix task nor an owned escalation.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 from os.path import commonprefix
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from escalation.models import Escalation, MainFixTaskRefusal
 from escalation.queue import EscalationQueue
 from shared.elision import elision_marker
 from shared.task_submit import SubmitFailed, SubmittedTask
@@ -31,14 +33,17 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_health_fix_owner import (
+    DETAILS_PREDATE_THIS_TASK,
     REPRODUCE_FIRST,
     SIGNATURE_KEY,
     FixSpawnContext,
     MainBreak,
     MainFixTaskFiler,
     build_main_fix_task_arguments,
+    ensure_fix_owner_for_escalation,
     ensure_main_fix_owner,
     is_main_health_fix,
+    verify_failure_key,
 )
 from orchestrator.merge_lane.main_health_probe import _build_main_health_outcome
 from orchestrator.merge_lane.worker import (
@@ -47,7 +52,7 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import INHERITED_BREAK_NO_FIX_OWNER_LINE, TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 OTHER_MAIN_SHA = 'cafef00d0987654321'
 
@@ -257,6 +262,7 @@ class TestMainFixTaskFiler:
         assert arguments['priority'] == 'high'
         assert arguments['title'].startswith('fix main:')
         assert REPRODUCE_FIRST in arguments['description']
+        assert DETAILS_PREDATE_THIS_TASK in arguments['description']
         assert arguments['metadata'] == {
             'merge_lane': 'high',
             'spawn_context': 'main_health_fix_filed',
@@ -462,6 +468,113 @@ class TestMainFixTaskFiler:
         assert {task_id for task_id, _ in store.precedence_grants} == {owner}
 
 
+def _probe_signature(verify: VerifyResult) -> str:
+    return _break_of(_build_main_health_outcome(verify, MAIN_SHA)).signature
+
+
+def _steward_escalation(verify: VerifyResult, esc_id: str = 'esc-42-1') -> Escalation:
+    """The steward's post-merge-verify L0 for a red *verify*, carrying its structured identity."""
+    return Escalation(
+        id=esc_id,
+        task_id='42',
+        agent_role='orchestrator',
+        severity='blocking',
+        category='post_merge_verify',
+        summary='post-merge verify failed',
+        detail=f'Post-merge verify failed (provisional task fault)\n{verify.failure_report()}',
+        verify_failure=verify_failure_key(verify.category, verify.cause_hint),
+    )
+
+
+def _ensure_for(
+    escalation: Escalation, store: FakeTaskStore | None, project_root: str = '/proj',
+) -> dict:
+    filer = MainFixTaskFiler(store) if store is not None else None
+    return asyncio.run(
+        ensure_fix_owner_for_escalation(filer, escalation, project_root=project_root),
+    )
+
+
+class TestVerifyFailureKey:
+    """A red verify's key exists exactly when its signature is sha- and reason-independent."""
+
+    @pytest.mark.parametrize(('category', 'cause_hint', 'key'), [
+        ('test_failure', 'tests/x::y', {'category': 'test_failure', 'cause_hint': 'tests/x::y'}),
+        ('test_failure', '', {'category': 'test_failure', 'cause_hint': ''}),
+        (None, 'tests/x::y', {'category': '', 'cause_hint': 'tests/x::y'}),
+    ], ids=['both', 'category-only', 'cause-only'])
+    def test_either_field_yields_a_key(self, category, cause_hint, key) -> None:
+        assert verify_failure_key(category, cause_hint) == key
+
+    @pytest.mark.parametrize(('category', 'cause_hint'), [(None, None), ('', '')])
+    def test_neither_field_yields_no_key(self, category, cause_hint) -> None:
+        assert verify_failure_key(category, cause_hint) is None
+
+    @pytest.mark.parametrize('verify', [TEST_FAILURE_RESULT, COMPILE_ERROR_RESULT], ids=['test', 'compile'])
+    def test_the_keyed_break_meets_the_probes_signature(self, verify: VerifyResult) -> None:
+        key = verify_failure_key(verify.category, verify.cause_hint)
+        assert key is not None
+
+        brk = MainBreak.of_verify_failure(key, 'any reason')
+
+        assert brk is not None
+        assert brk.signature == _probe_signature(verify)
+
+    def test_a_blank_key_rebuilds_no_break(self) -> None:
+        assert MainBreak.of_verify_failure({'category': '', 'cause_hint': ''}, 'r') is None
+
+
+class TestEnsureFixOwnerForEscalation:
+    """A steward's escalation reaches the break's one owner through the filer."""
+
+    def test_an_empty_store_files_a_steward_owner_the_reserve_admits(self) -> None:
+        store = FakeTaskStore()
+
+        answer = _ensure_for(_steward_escalation(TEST_FAILURE_RESULT), store)
+
+        task_id = answer['task_id']
+        signature = _probe_signature(TEST_FAILURE_RESULT)
+        assert answer == {'ensured': True, 'task_id': task_id, 'filed': True, 'signature': signature}
+        task = store.tasks[task_id]
+        assert task['metadata'][SIGNATURE_KEY] == signature
+        assert task['metadata']['spawn_context'] == FixSpawnContext.STEWARD.value
+        assert task['metadata']['main_health_escalation_id'] == 'esc-42-1'
+        assert is_main_health_fix(task)
+        assert task['status'] == 'pending'
+        assert store.precedence_grants == [(task_id, 'pending')]
+
+    def test_an_open_owner_is_adopted_and_nothing_is_submitted(self) -> None:
+        store = FakeTaskStore()
+        signature = _probe_signature(TEST_FAILURE_RESULT)
+        owner = store.add(
+            status='pending', metadata={SIGNATURE_KEY: signature, 'spawn_context': 'main_health_fix_filed'},
+        )
+
+        answer = _ensure_for(_steward_escalation(TEST_FAILURE_RESULT), store)
+
+        assert answer == {'ensured': True, 'task_id': owner, 'filed': False, 'signature': signature}
+        assert store.submits == []
+
+    @pytest.mark.parametrize(('make_store', 'blank_key', 'reason'), [
+        (FakeTaskStore, True, MainFixTaskRefusal.NO_VERIFY_FAILURE),
+        (None, False, MainFixTaskRefusal.NO_TASK_STORE),
+        (lambda: FakeTaskStore(lookup_fails=True), False, MainFixTaskRefusal.NOT_ENSURED),
+        (lambda: FakeTaskStore(submit_fails=True), False, MainFixTaskRefusal.NOT_ENSURED),
+    ], ids=['no-verify-failure', 'no-task-store', 'lookup-fails', 'submit-fails'])
+    def test_a_refusal_names_its_reason_and_files_nothing(self, make_store, blank_key, reason) -> None:
+        store = make_store() if make_store is not None else None
+        escalation = _steward_escalation(TEST_FAILURE_RESULT)
+        if blank_key:
+            escalation = dataclasses.replace(escalation, verify_failure=None)
+
+        answer = _ensure_for(escalation, store)
+
+        assert answer['ensured'] is False
+        assert answer['reason'] == reason.value
+        assert answer['detail']
+        assert store is None or store.tasks == {}
+
+
 # ---------------------------------------------------------------------------
 # The three classification sites, driven with one shared task store
 # ---------------------------------------------------------------------------
@@ -639,8 +752,9 @@ class TestNoOutcomeTerminatesOwnerless:
 
 class TestTaskVerifyArmGuidesTheSteward:
     """The task-verify L0 asks its steward to re-run the failures in isolation,
-    and its detail names the fix owner the steward defers to if they fail again,
-    or, with none, asks for a re-escalation so one is filed."""
+    and its detail names the fix owner the steward defers to if they fail again.
+    With none, the detail is the bare failure report: a steward's
+    ensure_main_fix_task call files it as the fix task's details."""
 
     @pytest.mark.parametrize('case', VERIFY_ARM_CASES)
     def test_the_l0_asks_for_an_isolated_rerun_and_names_the_owner(
@@ -655,17 +769,16 @@ class TestTaskVerifyArmGuidesTheSteward:
         [owner] = store.open_owners(brk.signature)
         assert f'task {owner}' in detail
         assert detail.startswith(VERIFY_ARM_CASES[case].failure_report())
-        assert INHERITED_BREAK_NO_FIX_OWNER_LINE not in detail
 
     @pytest.mark.parametrize('case', VERIFY_ARM_CASES)
-    def test_without_a_task_store_the_l0_asks_for_an_isolated_rerun_then_a_re_escalation(
+    def test_without_a_task_store_the_l0_asks_for_an_isolated_rerun_over_the_bare_report(
         self, tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _brk, filed = _run_site('task_verify', case, tmp_path, None, monkeypatch)
 
         [(action, detail)] = filed
         assert action == MainHealthNextAction.STEWARD_RERUN_IN_ISOLATION
-        assert detail == f'{VERIFY_ARM_CASES[case].failure_report()}\n\n{INHERITED_BREAK_NO_FIX_OWNER_LINE}'
+        assert detail == VERIFY_ARM_CASES[case].failure_report()
 
 
 class TestOneTaskPerSignature:
@@ -740,3 +853,25 @@ class TestOneTaskPerSignature:
         assert {esc.suggested_action for esc in queue.get_pending()} == {
             MainHealthNextAction.FIX_TASK_FILED,
         }
+
+    def test_a_steward_owner_filed_first_is_adopted_by_the_probe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        store = FakeTaskStore()
+
+        steward = _ensure_for(_steward_escalation(COMPILE_ERROR_RESULT), store, str(tmp_path))
+        brk, _filed = _run_site('deferred_worker', 'happy', tmp_path, store, monkeypatch)
+
+        assert steward['filed'] is True
+        assert store.open_owners(brk.signature) == [steward['task_id']]
+
+    def test_a_probe_owner_filed_first_is_adopted_by_the_steward(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        store = FakeTaskStore()
+
+        brk, _filed = _run_site('deferred_worker', 'happy', tmp_path, store, monkeypatch)
+        steward = _ensure_for(_steward_escalation(COMPILE_ERROR_RESULT), store, str(tmp_path))
+
+        assert steward['filed'] is False
+        assert store.open_owners(brk.signature) == [steward['task_id']]

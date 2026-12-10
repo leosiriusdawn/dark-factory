@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 from escalation.models import Escalation
+from shared.billing_mode import BillingMode
 from shared.cost_store import _SCHEMA as _COST_SCHEMA
 from shared.cost_store import CostStore
 
@@ -722,6 +723,181 @@ class TestCostInWindow:
             await store.close()
 
 
+async def _save_billed(
+    store: CostStore,
+    *,
+    task_id: str | None,
+    cost_usd: float,
+    billing_mode: BillingMode | None,
+    completed_at: str,
+) -> None:
+    await store.save_invocation(
+        run_id='r1', task_id=task_id, project_id='p', account_name='a',
+        model='opus', role='implementer',
+        cost_usd=cost_usd, input_tokens=None, output_tokens=None,
+        cache_read_tokens=None, cache_create_tokens=None, duration_ms=100, capped=False,
+        started_at=completed_at, completed_at=completed_at,
+        billing_mode=billing_mode,
+    )
+
+
+class TestCostInWindowCashSplit:
+    """cost_in_window splits API-key cash out of the list-price total."""
+
+    @pytest.mark.asyncio
+    async def test_cash_is_the_api_rows_only(self, _cost_store: CostStore) -> None:
+        recent = _iso_offset(timedelta(hours=-1))
+        await _save_billed(
+            _cost_store, task_id='142', cost_usd=3.0,
+            billing_mode=BillingMode.API, completed_at=recent,
+        )
+        await _save_billed(
+            _cost_store, task_id='143', cost_usd=5.0,
+            billing_mode=BillingMode.POOL, completed_at=recent,
+        )
+        await _save_billed(
+            _cost_store, task_id='144', cost_usd=1.0, billing_mode=None, completed_at=recent,
+        )
+
+        stats = await digest.cost_in_window(
+            _cost_store, _iso_offset(timedelta(hours=-3)), _iso_offset(timedelta(hours=1)),
+        )
+
+        assert stats.total_cost_in_window == pytest.approx(9.0)
+        assert stats.cash_cost_in_window == pytest.approx(3.0)
+        assert stats.cash_by_task_in_window == (('142', pytest.approx(3.0)),)
+        assert stats.total_cost_24h == pytest.approx(9.0)
+        assert stats.cash_cost_24h == pytest.approx(3.0)
+
+    @pytest.mark.asyncio
+    async def test_per_task_cash_is_sorted_by_cost_descending(
+        self, _cost_store: CostStore,
+    ) -> None:
+        recent = _iso_offset(timedelta(hours=-1))
+        for task_id, cost in (('142', 1.0), (None, 0.5), ('143', 4.0), ('142', 1.5)):
+            await _save_billed(
+                _cost_store, task_id=task_id, cost_usd=cost,
+                billing_mode=BillingMode.API, completed_at=recent,
+            )
+
+        stats = await digest.cost_in_window(
+            _cost_store, _iso_offset(timedelta(hours=-3)), _iso_offset(timedelta(hours=1)),
+        )
+
+        assert stats.cash_by_task_in_window == (
+            ('143', pytest.approx(4.0)),
+            ('142', pytest.approx(2.5)),
+            (None, pytest.approx(0.5)),
+        )
+        assert stats.cash_cost_in_window == pytest.approx(7.0)
+
+    @pytest.mark.asyncio
+    async def test_none_store_yields_zero_cash(self) -> None:
+        stats = await digest.cost_in_window(
+            None, '2026-05-10T00:00:00+00:00', '2026-05-10T23:59:59+00:00',
+        )
+
+        assert stats == digest.CostStats()
+        assert stats.cash_cost_in_window == 0.0
+        assert stats.cash_cost_24h == 0.0
+        assert stats.cash_by_task_in_window == ()
+
+
+def _cost_section(md: str) -> list[str]:
+    lines = md.splitlines()
+    start = lines.index('## Cost')
+    end = lines.index('', start)
+    return lines[start + 1:end]
+
+
+class TestRenderCostCashSplit:
+    """The ## Cost section separates cash (api) from every other row (pool or unrecorded)."""
+
+    def _render(self, cost_stats: digest.CostStats) -> list[str]:
+        inputs = dataclasses.replace(_make_digest_inputs(), cost_stats=cost_stats)
+        return _cost_section(digest.render_digest_markdown(inputs))
+
+    def test_cash_and_other_lines_for_window_and_24h(self) -> None:
+        section = self._render(digest.CostStats(
+            total_cost_in_window=9.0,
+            cash_cost_in_window=3.0,
+            cash_by_task_in_window=(('142', 3.0), (None, 0.25)),
+            total_cost_24h=10.0,
+            cash_cost_24h=4.0,
+        ))
+
+        assert any(line.startswith('- Cash (api, window):') and line.endswith('$3.00')
+                   for line in section), section
+        assert any('task 142' in line and line.endswith('$3.00') for line in section), section
+        assert any('(no task)' in line and line.endswith('$0.25') for line in section), section
+        assert any(line.startswith('- Other (pool/unrecorded, window):') and line.endswith('$6.00')
+                   for line in section), section
+        assert any(line.startswith('- Cash (api, 24h):') and line.endswith('$4.00')
+                   for line in section), section
+        assert any(line.startswith('- Other (pool/unrecorded, 24h):') and line.endswith('$6.00')
+                   for line in section), section
+
+    def test_per_task_lines_follow_the_window_cash_line(self) -> None:
+        section = self._render(digest.CostStats(
+            total_cost_in_window=9.0,
+            cash_cost_in_window=3.0,
+            cash_by_task_in_window=(('142', 3.0),),
+        ))
+
+        cash_at = next(i for i, line in enumerate(section)
+                       if line.startswith('- Cash (api, window):'))
+        assert section[cash_at + 1].startswith('  - ')
+        assert 'task 142' in section[cash_at + 1]
+
+    def test_zero_cash_renders_zero_and_a_none_marker(self) -> None:
+        section = self._render(digest.CostStats(total_cost_in_window=2.0, total_cost_24h=2.0))
+
+        cash_at = next(i for i, line in enumerate(section)
+                       if line.startswith('- Cash (api, window):'))
+        assert section[cash_at].endswith('$0.00')
+        assert section[cash_at + 1].strip() == '- none'
+        assert any(line.startswith('- Other (pool/unrecorded, window):') and line.endswith('$2.00')
+                   for line in section), section
+
+    def test_per_task_lines_stop_at_ten_and_sum_the_rest(self) -> None:
+        cash_by_task = tuple((str(200 + i), 12.0 - i) for i in range(12))
+        section = self._render(digest.CostStats(
+            total_cost_in_window=200.0,
+            cash_cost_in_window=sum(usd for _, usd in cash_by_task),
+            cash_by_task_in_window=cash_by_task,
+        ))
+
+        task_lines = [line for line in section if line.startswith('  - ')]
+        assert len(task_lines) == 11, section
+        assert all(f'task {200 + i}' in task_lines[i] for i in range(10)), section
+        assert task_lines[10] == '  - … and 2 more: $3.00', section
+
+    def test_ten_tasks_need_no_remainder_line(self) -> None:
+        cash_by_task = tuple((str(200 + i), 1.0) for i in range(10))
+        section = self._render(digest.CostStats(
+            total_cost_in_window=20.0,
+            cash_cost_in_window=10.0,
+            cash_by_task_in_window=cash_by_task,
+        ))
+
+        task_lines = [line for line in section if line.startswith('  - ')]
+        assert len(task_lines) == 10, section
+        assert not any('more' in line for line in task_lines), section
+
+    def test_existing_watcher_and_total_lines_are_kept(self) -> None:
+        section = self._render(digest.CostStats(
+            watcher_cost_in_window=5.25, total_cost_in_window=12.5,
+            watcher_cost_24h=8.0, total_cost_24h=20.0,
+        ))
+
+        assert section[:4] == [
+            '- Watcher (window):  $5.25',
+            '- Total   (window):  $12.50',
+            '- Watcher (24h):     $8.00',
+            '- Total   (24h):     $20.00',
+        ]
+
+
 # ---------------------------------------------------------------------------
 # TestRenderDigestMarkdown (step-11)
 # ---------------------------------------------------------------------------
@@ -1344,7 +1520,8 @@ class TestModelRoleRollupCore:
         )
         _insert_event(
             db_path, run_id=run_id, task_id='t1', event_type='invocation_end',
-            role='implementer', data={'turns': 30}, timestamp='2026-05-10T08:00:00+00:00',
+            role='implementer', data={'turns': 30, 'agentic_turns': 30},
+            timestamp='2026-05-10T08:00:00+00:00',
         )
 
         conn = sqlite3.connect(db_path)
@@ -1392,49 +1569,54 @@ class TestModelRoleRollupTurnCapSaturation:
     """Tests for digest.model_role_rollup(...).turn_cap_saturation (step-3/4)."""
 
     def test_saturation_per_role(self, tmp_path: Path) -> None:
-        """Per-role saturation = fraction of invocation_end turns >= that
-        role's MAX(routing_decision.max_turns) in the window; roles with no
-        routing_decision max_turns report None (fail-open, not 0/1)."""
+        """Per-role saturation = fraction of invocation_end agentic_turns >=
+        that role's MAX(routing_decision.max_turns) in the window; roles with
+        no routing_decision max_turns report None (fail-open, not 0/1)."""
         db_path = tmp_path / 'runs.db'
         _seed_rollup_runs_db(db_path)
         run_id = 'run-test'
         window_start = '2026-05-10T00:00:00+00:00'
         window_end = '2026-05-10T23:59:59+00:00'
 
-        # simple_task: max_turns=30, invocation_end turns=30 and turns=12 -> 1/2 = 0.5
+        # simple_task: max_turns=30, invocation_end agentic_turns=30 and 12 -> 1/2 = 0.5
         _insert_event(
             db_path, run_id=run_id, task_id='t1', event_type='routing_decision',
             role='simple_task', data={'max_turns': 30}, timestamp='2026-05-10T08:00:00+00:00',
         )
         _insert_event(
             db_path, run_id=run_id, task_id='t1', event_type='invocation_end',
-            role='simple_task', data={'turns': 30}, timestamp='2026-05-10T08:01:00+00:00',
+            role='simple_task', data={'turns': 30, 'agentic_turns': 30},
+            timestamp='2026-05-10T08:01:00+00:00',
         )
         _insert_event(
             db_path, run_id=run_id, task_id='t2', event_type='invocation_end',
-            role='simple_task', data={'turns': 12}, timestamp='2026-05-10T08:02:00+00:00',
+            role='simple_task', data={'turns': 12, 'agentic_turns': 12},
+            timestamp='2026-05-10T08:02:00+00:00',
         )
 
-        # architect: max_turns=60, invocation_end turns=20 -> 0/1 = 0.0
+        # architect: max_turns=60, invocation_end agentic_turns=20 -> 0/1 = 0.0
         _insert_event(
             db_path, run_id=run_id, task_id='t3', event_type='routing_decision',
             role='architect', data={'max_turns': 60}, timestamp='2026-05-10T09:00:00+00:00',
         )
         _insert_event(
             db_path, run_id=run_id, task_id='t3', event_type='invocation_end',
-            role='architect', data={'turns': 20}, timestamp='2026-05-10T09:01:00+00:00',
+            role='architect', data={'turns': 20, 'agentic_turns': 20},
+            timestamp='2026-05-10T09:01:00+00:00',
         )
 
         # no_max_turns_role: invocation_end rows but no routing_decision -> None
         _insert_event(
             db_path, run_id=run_id, task_id='t4', event_type='invocation_end',
-            role='no_max_turns_role', data={'turns': 5}, timestamp='2026-05-10T10:00:00+00:00',
+            role='no_max_turns_role', data={'turns': 5, 'agentic_turns': 5},
+            timestamp='2026-05-10T10:00:00+00:00',
         )
 
         # Out-of-window invocation_end — must be excluded.
         _insert_event(
             db_path, run_id=run_id, task_id='t5', event_type='invocation_end',
-            role='simple_task', data={'turns': 999}, timestamp='2026-05-09T00:00:00+00:00',
+            role='simple_task', data={'turns': 999, 'agentic_turns': 999},
+            timestamp='2026-05-09T00:00:00+00:00',
         )
 
         rollup = digest.model_role_rollup(db_path, window_start, window_end)
@@ -1442,6 +1624,45 @@ class TestModelRoleRollupTurnCapSaturation:
         assert rollup.turn_cap_saturation['simple_task'] == pytest.approx(0.5)
         assert rollup.turn_cap_saturation['architect'] == pytest.approx(0.0)
         assert rollup.turn_cap_saturation['no_max_turns_role'] is None
+
+    def test_saturation_compares_agentic_turns_not_the_cli_num_turns(
+        self, tmp_path: Path,
+    ) -> None:
+        """The CLI's num_turns counts tool results, so a run that stayed under
+        the cap can report turns above it; only agentic_turns, the round-trips
+        --max-turns bounds, is compared. A legacy row without agentic_turns is
+        not comparable and counts in neither numerator nor denominator."""
+        db_path = tmp_path / 'runs.db'
+        _seed_rollup_runs_db(db_path)
+        run_id = 'run-test'
+        _insert_event(
+            db_path, run_id=run_id, task_id='t1', event_type='routing_decision',
+            role='implementer', data={'max_turns': 120}, timestamp='2026-05-10T08:00:00+00:00',
+        )
+        for task_id, data, minute in (
+            ('t1', {'turns': 134, 'agentic_turns': 113}, '01'),
+            ('t2', {'turns': 121, 'agentic_turns': 120}, '02'),
+            ('t3', {'turns': 999}, '03'),
+        ):
+            _insert_event(
+                db_path, run_id=run_id, task_id=task_id, event_type='invocation_end',
+                role='implementer', data=data, timestamp=f'2026-05-10T08:{minute}:00+00:00',
+            )
+        _insert_event(
+            db_path, run_id=run_id, task_id='t4', event_type='routing_decision',
+            role='legacy_only_role', data={'max_turns': 10}, timestamp='2026-05-10T09:00:00+00:00',
+        )
+        _insert_event(
+            db_path, run_id=run_id, task_id='t4', event_type='invocation_end',
+            role='legacy_only_role', data={'turns': 50}, timestamp='2026-05-10T09:01:00+00:00',
+        )
+
+        rollup = digest.model_role_rollup(
+            db_path, '2026-05-10T00:00:00+00:00', '2026-05-10T23:59:59+00:00',
+        )
+
+        assert rollup.turn_cap_saturation['implementer'] == pytest.approx(0.5)
+        assert 'legacy_only_role' not in rollup.turn_cap_saturation
 
 
 def _make_model_role_rollup() -> digest.ModelRoleRollup:

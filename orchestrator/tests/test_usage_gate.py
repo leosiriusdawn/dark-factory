@@ -18,6 +18,8 @@ from _orch_helpers import build_usage_gate
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.usage_gate import SessionBudgetExhausted, UsageGate
 
+pytestmark = pytest.mark.medium
+
 # --- Helpers ---
 
 
@@ -112,6 +114,23 @@ class TestSessionBudget:
         gate.on_agent_complete(999.0)
         # Should not raise when no budget is set
         await gate.before_invoke()
+
+    def test_check_session_budget_raises_once_tally_reaches_budget(self):
+        gate = _make_gate(num_accounts=1, session_budget_usd=10.0)
+        gate.on_agent_complete(10.0)
+        with pytest.raises(SessionBudgetExhausted) as exc_info:
+            gate.check_session_budget()
+        assert exc_info.value.cumulative_cost == 10.0
+
+    def test_check_session_budget_is_silent_under_budget(self):
+        gate = _make_gate(num_accounts=1, session_budget_usd=10.0)
+        gate.on_agent_complete(5.0)
+        assert gate.check_session_budget() is None
+
+    def test_check_session_budget_is_silent_with_no_budget(self):
+        gate = _make_gate(num_accounts=1, session_budget_usd=None)
+        gate.on_agent_complete(999.0)
+        assert gate.check_session_budget() is None
 
 
 # --- Gate lifecycle ---

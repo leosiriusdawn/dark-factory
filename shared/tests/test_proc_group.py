@@ -30,6 +30,7 @@ from shared.proc_group import (
     cpu_ticks_under_path,
     parse_start_ticks,
     pid_running,
+    process_display_cmdline,
     process_group_members,
     process_group_terminated,
     read_cpu_ticks,
@@ -42,9 +43,9 @@ from shared.proc_group import (
     terminate_process_group,
     unified_cgroup_path,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 async def _await_group_membership(
@@ -1413,6 +1414,35 @@ class TestSnapshotProcessGroup:
                 )
             finally:
                 _kill_group(pgid)
+
+
+class TestProcessCmdline:
+    """process_display_cmdline renders one pid's argv for a diagnostic message."""
+
+    def _proc_root(self, monkeypatch, tmp_path: Path) -> Path:
+        proc_root = tmp_path / 'proc'
+        proc_root.mkdir()
+        monkeypatch.setattr(proc_group_module, '_PROC_ROOT', proc_root)
+        return proc_root
+
+    def test_a_nul_separated_argv_renders_space_joined(self, monkeypatch, tmp_path):
+        entry = self._proc_root(monkeypatch, tmp_path) / '4242'
+        entry.mkdir()
+        (entry / 'cmdline').write_bytes(b'sleep\x003517\x00')
+
+        assert process_display_cmdline(4242) == 'sleep 3517'
+
+    def test_a_pid_with_no_proc_entry_renders_unreadable(self, monkeypatch, tmp_path):
+        self._proc_root(monkeypatch, tmp_path)
+
+        assert process_display_cmdline(4242) == '?'
+
+    def test_an_empty_cmdline_renders_no_argv(self, monkeypatch, tmp_path):
+        entry = self._proc_root(monkeypatch, tmp_path) / '4242'
+        entry.mkdir()
+        (entry / 'cmdline').write_bytes(b'')
+
+        assert process_display_cmdline(4242) == '(empty)'
 
 
 class TestScanProcessGroupsUnderPath:

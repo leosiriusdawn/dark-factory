@@ -578,11 +578,15 @@ async def test_a_release_that_fails_after_the_status_write_warns_and_can_be_fini
     held = await _file_held(stack, 'The retry loop swallows the timeout')
     holder = await _holder(stack)
 
-    async def unreadable(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError('dependency table locked')
+    read_edges = stack.backend.get_dependency_edges
+
+    async def unreadable_once_cancelled(*args: Any, **kwargs: Any) -> Any:
+        if (await stack.backend.get_task(holder, stack.root))['status'] == 'cancelled':
+            raise RuntimeError('dependency table locked')
+        return await read_edges(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(stack.backend, 'get_dependency_edges', unreadable)
+        patch.setattr(stack.backend, 'get_dependency_edges', unreadable_once_cancelled)
         answer = await stack.call('set_task_status', id=holder, status='cancelled', release_holder=True)
 
     _ok(answer)

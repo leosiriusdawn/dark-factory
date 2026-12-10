@@ -20,6 +20,7 @@ failure mode is recorded in `tests/test_update_memory_tool.py`.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,7 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pydantic_core
 import pytest
 from _fm_helpers import MCP_SAFE_RESPONSE_CHARS
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from _memory_metadata_census_lines import census_messages
 
 import fused_memory.server.tools as tools_module
 from fused_memory.config.schema import Mem0UpdateConfig
@@ -36,9 +37,9 @@ from fused_memory.models.memory import AddMemoryResponse
 from fused_memory.server.consolidation import build_consolidation_result
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_cluster_store import TopicClusterStore
-from fused_memory.services.memory_service import DescendantScan
+from fused_memory.services.memory_mutations import DescendantScan
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 PROJECT_ID = 'dark_factory'
 # On the default allowlist for both mem0_update arms, so no case here can
@@ -154,7 +155,7 @@ def make_service(
     *update_raises* is the OTHER half of that primitive's contract and maps
     a memory id to an exception `update_memory` RAISES for it: only
     `MemoryNotFound` comes back structured, while every backend failure goes
-    through `_journaled_backend_call`, which logs and re-raises. A caller
+    through `services/journaled_ops.py::journaled_backend_call`, which logs and re-raises. A caller
     that only handled the returned shape would let one timeout escape and
     flatten the whole envelope.
 
@@ -500,7 +501,7 @@ class TestValidationIsRefusedBeforeAnyWrite:
         """
         svc = make_service()
 
-        result = await call_consolidate(svc, topic='memory_consolidation')
+        result = await call_consolidate(svc, topic='!!!')
 
         assert result.get('hint')
 
@@ -513,6 +514,54 @@ class TestValidationIsRefusedBeforeAnyWrite:
         assert result['error_type'] == 'ValidationError'
         assert 'run_id' in result['error']
         svc.add_memory.assert_not_awaited()
+
+
+_CENSUS_LOGGER = 'fused_memory.services.memory_metadata_census'
+
+
+class TestTopicIsFoldedThroughTheSharedRule:
+    """A fixable topic spelling is folded, exactly as the write seam folds it.
+
+    3626 ruling E: ``consolidate_memories`` calls the same
+    ``memory_metadata_policy.py::fold_fixable_topic`` as the seam, so the two
+    entry points cannot disagree on the fold or on its census line.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_fixable_topic_is_folded_everywhere_the_op_uses_it(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
+        svc = make_service()
+
+        result = await call_consolidate(svc, topic='Memory_Consolidation')
+
+        assert result['status'] == 'consolidated'
+        assert result['topic'] == TOPIC
+        assert svc.add_memory.await_args.kwargs['metadata']['topic'] == TOPIC
+        assert svc.get_memories_by_metadata.await_args.kwargs['filters'] == {'topic': TOPIC}
+        [line] = census_messages(caplog, 'topic_slug_folded')
+        assert f'project_id={PROJECT_ID}' in line
+        assert f'agent_id={AGENT}' in line
+
+    @pytest.mark.asyncio
+    async def test_the_retain_patch_carries_the_folded_topic(self):
+        svc = make_service()
+
+        await call_consolidate(svc, topic='Memory_Consolidation', retain=[RETAIN_1])
+
+        [call] = svc.update_memory.await_args_list
+        assert call.kwargs['metadata_patch'] == {'topic': TOPIC}
+
+    @pytest.mark.asyncio
+    async def test_an_unfoldable_topic_is_still_refused_before_any_write(self, caplog):
+        caplog.set_level(logging.WARNING, logger=_CENSUS_LOGGER)
+        svc = make_service()
+
+        result = await call_consolidate(svc, topic='!!!')
+
+        assert result['error_type'] == 'ValidationError'
+        assert result.get('hint')
+        svc.add_memory.assert_not_awaited()
+        assert census_messages(caplog, 'topic_slug_folded') == []
 
 
 class TestAuthorizationIsFailClosedAndPreWrite:
@@ -1158,7 +1207,7 @@ class TestRetainAndTagArm:
         becomes a SECOND canonical for (project, T). Nothing downstream
         catches that: `_apply_canonical_uniqueness` is reached only from the
         `add_memory` path, and `update_memory` deliberately does not run
-        `_apply_memory_metadata_validation`. The duplicate would surface one
+        `memory_metadata_policy.py::apply_memory_metadata_validation`. The duplicate would surface one
         pass later, as a failed canonical write on the NEXT consolidation of
         this topic.
 
@@ -1298,7 +1347,7 @@ class TestRetainAndTagArm:
     async def test_a_raising_tag_is_captured_and_does_not_flatten_the_envelope(self):
         """The OTHER half of `update_memory`'s contract. Only
         `MemoryNotFound` comes back as a structured return; every backend
-        failure goes through `_journaled_backend_call`, which logs and
+        failure goes through `services/journaled_ops.py::journaled_backend_call`, which logs and
         RE-RAISES. An unguarded await would let one Qdrant timeout escape to
         `@mcp_tool_errors`, which flattens the whole result to
         {'error', 'error_type'} — destroying the per-id dispositions this op

@@ -159,7 +159,8 @@ import json
 import logging
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
+from enum import StrEnum
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
 if TYPE_CHECKING:
     from shared.task_metadata import TriggerChainSkill
@@ -202,6 +203,45 @@ class DeliveredCheckOwner(TypedDict):
     task_id: str
     check_name: str
     sidecar: CheckSidecarSite | None
+
+
+class VerifyFailure(TypedDict):
+    """A failing verify's sha-independent identity, stamped by the orchestrator so no consumer parses detail prose for it.
+
+    It is the pair `orchestrator/src/orchestrator/main_health_fix_owner.py::MainBreak.signature` keys on.
+    """
+
+    category: str
+    cause_hint: str
+
+
+class MainFixTaskRefusal(StrEnum):
+    """Why the `ensure_main_fix_task` escalation tool answered `ensured: false`."""
+
+    NO_ORCHESTRATOR = 'no_orchestrator'
+    """The escalation server runs standalone, with no orchestrator to file through."""
+    UNKNOWN_ESCALATION = 'unknown_escalation'
+    """No escalation record has the given id."""
+    NO_VERIFY_FAILURE = 'no_verify_failure'
+    """The record carries no usable `verify_failure`, so the break has no signature to own."""
+    NO_TASK_STORE = 'no_task_store'
+    """The orchestrator has no fix-main task filer (no merge worker)."""
+    NOT_ENSURED = 'not_ensured'
+    """The filer could neither adopt nor file an owner (task store lookup or submit failed)."""
+
+    def answer(self, detail: str) -> dict[str, Any]:
+        """The tool's refusal answer, for the server and the orchestrator alike; `main_fix_task_ensured_answer` is its success."""
+        return {'ensured': False, 'reason': self.value, 'detail': detail}
+
+
+def main_fix_task_ensured_answer(task_id: str, *, filed: bool, signature: str) -> dict[str, Any]:
+    """The `ensure_main_fix_task` tool's success answer; `MainFixTaskRefusal.answer` is its refusal.
+
+    *filed* is False when the break's open owner was adopted.  Plain dicts,
+    not TypedDicts, because every escalation-server tool answers
+    `dict[str, Any]`.
+    """
+    return {'ensured': True, 'task_id': task_id, 'filed': filed, 'signature': signature}
 
 
 class IndexHealthState(TypedDict):
@@ -634,11 +674,17 @@ AGENT_FILABLE_LEVELS: frozenset[int] = frozenset({0, 1})
 # NOTE_TO_FILE_CLASS is stamped only by escalate_info(note_to_file=True), filed
 # resolved at filing; like 'moot-terminal-subject' it is neither benign nor
 # actionable.  Rationale: plans/plan-deviation-recording-prd.md D2.
+#
+# 'stale-premise' (task 3048) is the DISTINCT, non-benign stamp written when a
+# dependency_capability record is dismissed because its premise (the cited
+# dependency is still a dependency of the blocked task, still terminal, and
+# still declares the check) was withdrawn; like 'moot-terminal-subject' it is
+# neither benign nor actionable.
 NOTE_TO_FILE_CLASS: str = 'note-to-file'
 RESOLUTION_CLASSES: frozenset[str] = frozenset({
     'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
     'addressed', 'observation-consumed', 'converted', 'status-info',
-    NOTE_TO_FILE_CLASS,
+    NOTE_TO_FILE_CLASS, 'stale-premise',
 })
 
 
@@ -725,6 +771,8 @@ class Escalation:
     # from_dict __dataclass_fields__ filter — zero migration, same pattern as
     # train_state / index_health above.
     delivered_check_owner: DeliveredCheckOwner | None = None
+    # Task 8795 — the red verify's identity, filed by TaskWorkflow._mark_blocked; zero migration via the from_dict filter.
+    verify_failure: VerifyFailure | None = None
     # Born-at-L2 human-gate payload, filed only by orchestrator/src/orchestrator/
     # deterministic_runner.py::build_gate_escalation_fields; zero migration via the from_dict filter.
     review_due: ReviewDueState | None = None

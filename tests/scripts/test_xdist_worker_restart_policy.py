@@ -68,9 +68,8 @@ from host_pytest_temp_root import (
     temproot_recorder_source,
 )
 from pytest_config_discovery import discovered_pytest_configs
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 # The configs that keep the flag under timeout_method = "signal". The module
 # docstring states why.
@@ -399,6 +398,7 @@ def _captured(result: subprocess.CompletedProcess[str]) -> str:
     return f'stdout:\n{result.stdout}\nstderr:\n{result.stderr}'
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(RESTART_REPRO_GROUP)
 @pytest.mark.timeout(300)
 def test_restarts_permitted_abort_the_session_unattributed(
@@ -441,6 +441,7 @@ def test_restarts_permitted_abort_the_session_unattributed(
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(RESTART_REPRO_GROUP)
 @pytest.mark.timeout(300)
 def test_restarts_disabled_attribute_the_worker_death(
@@ -475,6 +476,7 @@ def test_restarts_disabled_attribute_the_worker_death(
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(RESTART_REPRO_GROUP)
 @pytest.mark.timeout(300)
 def test_a_synthetic_suite_run_leaves_the_hosts_default_temp_root_untouched(

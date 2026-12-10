@@ -28,13 +28,16 @@ from _write_set_helpers import make_write_set
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import AgentResult
-from orchestrator.agents.write_set import WriteSet
+from orchestrator.agents.roles import JUDGE, MERGER, REVIEWER_COMPREHENSIVE
+from orchestrator.agents.write_set import WriteSet, sandbox_tool_env
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import IMPLEMENTER, SIMPLE_TASK, TaskWorkflow
+from orchestrator.workflow import ARCHITECT, IMPLEMENTER, SIMPLE_TASK, TaskWorkflow
 from orchestrator.workflow_types import WorkflowState, WorkflowStateMachine
+
+pytestmark = pytest.mark.medium
 
 
 def _make_bare_workflow(
@@ -247,6 +250,7 @@ class TestInvokeWiresEnsureSandboxDirs:
 
 async def _task42_workflow(
     tmp_path: Path, *, metadata_files: list[str],
+    role_env_overrides: dict[str, dict[str, str]] | None = None,
 ) -> tuple[TaskWorkflow, Path]:
     """A fully-constructed TaskWorkflow for task 42 over a real repo and
     linked worktree — the ``_invoke`` prologue needs config/git_ops/scheduler/
@@ -263,6 +267,7 @@ async def _task42_workflow(
             remote='origin',
             worktree_dir='.worktrees',
         ),
+        role_env_overrides=role_env_overrides or {},
     )
     git_ops = GitOps(config.git, config.project_root)
     wt_info = await git_ops.create_worktree('42')
@@ -307,6 +312,27 @@ async def _invoke_unconfined(workflow: TaskWorkflow, role, cwd: Path) -> AsyncMo
     finally:
         sandbox_dispatch.set_backend(saved_backend)
     return mock_cap_retry
+
+
+@pytest.mark.asyncio
+class TestInvokeEmitsSandboxAppliedForReadMostlyRoles:
+    """Task 3262: the architect, the comprehensive reviewer and the judge run
+    sandboxed, so one real ``_invoke`` of each emits exactly one
+    ``sandbox_applied`` event naming that role."""
+
+    @pytest.mark.parametrize(
+        'role', [ARCHITECT, REVIEWER_COMPREHENSIVE, JUDGE], ids=lambda r: r.name,
+    )
+    async def test_one_invoke_emits_one_sandbox_applied_event(self, tmp_path, role):
+        workflow, cwd = await _task42_workflow(tmp_path, metadata_files=['README'])
+        workflow.config.sandbox.enabled = True
+        store = EventStore(tmp_path / 'events.db', 'run')
+        workflow.event_store = store
+
+        await _invoke_unconfined(workflow, role, cwd)
+
+        events = store.fetch_events_by_type(EventType.sandbox_applied)
+        assert [(e['role'], e['task_id']) for e in events] == [(role.name, '42')]
 
 
 async def _declared_files_seen(
@@ -360,3 +386,78 @@ class TestInvokeForwardsDeclaredFiles:
         assert grant_logs, [r.getMessage() for r in caplog.records]
         assert '42' in grant_logs[0]
         assert SIMPLE_TASK.name in grant_logs[0]
+
+    @pytest.mark.parametrize(
+        'role', [ARCHITECT, REVIEWER_COMPREHENSIVE, JUDGE], ids=lambda r: r.name,
+    )
+    async def test_a_read_only_role_gets_no_docs_only_main_grant(
+        self, tmp_path, monkeypatch, role,
+    ):
+        # The read-only sandboxed roles never commit to main, so a docs-only
+        # task's main-checkout rows are not theirs (task 3262).
+        seen = await _declared_files_seen(
+            tmp_path, monkeypatch, role=role,
+            plan={'files': ['docs/a.md']}, metadata_files=['docs/a.md'],
+            write_set=make_write_set(tmp_path),
+        )
+        assert seen == [None]
+
+
+async def _env_overrides_seen(
+    tmp_path: Path, monkeypatch, role, *,
+    role_env_overrides: dict[str, dict[str, str]] | None = None,
+) -> tuple[dict[str, str] | None, WriteSet]:
+    """The ``env_overrides`` ``_invoke`` hands ``invoke_with_cap_retry`` for
+    *role* in task 42, with ``compute_write_set`` stubbed to a hermetic set."""
+    write_set = make_write_set(tmp_path)
+    _stub_compute_write_set(monkeypatch, write_set)
+    workflow, cwd = await _task42_workflow(
+        tmp_path, metadata_files=['x.py'], role_env_overrides=role_env_overrides,
+    )
+    mock_cap_retry = await _invoke_unconfined(workflow, role, cwd)
+    await_args = mock_cap_retry.await_args
+    assert await_args is not None
+    return await_args.kwargs['env_overrides'], write_set
+
+
+@pytest.mark.asyncio
+class TestInvokeRedirectsToolCaches:
+    """``_invoke`` hands every sandboxed role the ``sandbox_tool_env``
+    redirects as the base layer of its env, so a project override still wins
+    and an unsandboxed role is left alone."""
+
+    @pytest.mark.parametrize(
+        'role',
+        [IMPLEMENTER, SIMPLE_TASK, ARCHITECT, REVIEWER_COMPREHENSIVE, JUDGE],
+        ids=lambda r: r.name,
+    )
+    async def test_sandboxed_role_gets_the_tool_cache_redirect(
+        self, tmp_path, monkeypatch, role,
+    ):
+        env, write_set = await _env_overrides_seen(tmp_path, monkeypatch, role)
+
+        assert env is not None
+        assert sandbox_tool_env(write_set).items() <= env.items()
+
+    async def test_unsandboxed_role_gets_no_redirect(self, tmp_path, monkeypatch):
+        assert not MERGER.sandboxed
+
+        env, write_set = await _env_overrides_seen(tmp_path, monkeypatch, MERGER)
+
+        assert set(sandbox_tool_env(write_set)).isdisjoint(env or {})
+
+    async def test_project_role_env_override_wins_without_infra_warning(
+        self, tmp_path, monkeypatch, caplog,
+    ):
+        with caplog.at_level(logging.WARNING):
+            env, _ = await _env_overrides_seen(
+                tmp_path, monkeypatch, IMPLEMENTER,
+                role_env_overrides={'implementer': {'npm_config_cache': '/tmp/project-npm-cache'}},
+            )
+
+        assert env is not None
+        assert env['npm_config_cache'] == '/tmp/project-npm-cache'
+        assert not [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING and 'role_env_overrides' in r.getMessage()
+        ]

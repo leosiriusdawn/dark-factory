@@ -33,6 +33,8 @@ from orchestrator.lane_lifecycle import LaneLifecycle
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool, WarmLanePoolCensus
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helper
 # ---------------------------------------------------------------------------
@@ -147,6 +149,32 @@ class TestTryAcquire:
         pool = _make_pool(tmp_path, size=0)
         lane = asyncio.run(pool.try_acquire())
         assert lane is None
+
+
+@pytest.mark.asyncio
+class TestTryAcquireExclude:
+    """try_acquire(exclude=...) never re-draws a lane the caller already tried."""
+
+    async def test_an_excluded_lane_is_skipped_and_stays_free(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+        lane0, lane1, _ = pool.lane_paths()
+
+        assert await pool.try_acquire(exclude=[lane0]) == lane1
+        assert pool.state(lane0) == LaneState.FREE
+
+    async def test_excluding_every_free_lane_returns_none_and_leaves_them_free(
+        self, tmp_path: Path
+    ):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+        lanes = pool.lane_paths()
+
+        assert await pool.try_acquire(exclude=lanes) is None
+        assert [pool.state(lane) for lane in lanes] == [LaneState.FREE] * 3
+
+    async def test_no_exclude_returns_the_lowest_index_free_lane(self, tmp_path: Path):
+        pool = WarmLanePool(tmp_path, 3, name_prefix='_spec-')
+
+        assert await pool.try_acquire() == pool.lane_paths()[0]
 
 
 # ---------------------------------------------------------------------------
@@ -2306,9 +2334,9 @@ class TestAcquireWarmLaneResetInPlace:
         await git_ops.warm_lane_pool.release(lane_path)
 
         # Inject _seed_warm_lane returning 127 (absent seed script sentinel).
-        # Called as self._seed_warm_lane(lane, '--fresh-checkout'), so the
-        # instance-attribute override receives (lane, mode) positionally.
-        async def fake_seed_absent(lane_dir: Path, mode: str) -> int:
+        # Called as self._seed_warm_lane(lane, '--fresh-checkout', lane_lock=...),
+        # so the instance-attribute override receives (lane, mode) positionally.
+        async def fake_seed_absent(lane_dir: Path, mode: str, **_kwargs: object) -> int:
             return 127
 
         monkeypatch.setattr(git_ops, '_seed_warm_lane', fake_seed_absent)

@@ -12,7 +12,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _held_loop_clock import held_loop_clock
 from _script_survivor import (
     SURVIVOR_SCRIPT,
     await_recorded_pid,
@@ -21,6 +20,7 @@ from _script_survivor import (
 )
 from shared.proc_group import SigkillDispatch
 from shared.process_identity import Liveness, ProcessIdentity, capture, liveness
+from shared.testing_held_loop_clock import held_loop_clock
 
 from orchestrator.before_done_script import (
     REAP_GRACE_SECS,
@@ -29,6 +29,8 @@ from orchestrator.before_done_script import (
     run_script,
     terminate_process_tree,
 )
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # run_script env merge
@@ -189,7 +191,7 @@ class TestBeforeDoneSubprocessTimeoutHardening:
         ``test_timeout_of_a_reaped_script_kills_the_child_holding_its_pipe``.)
 
         The 1s budget counts from the recorded, live grandchild, not from the
-        spawn: the loop clock is held until then (``_held_loop_clock``), so a
+        spawn: the loop clock is held until then (``shared.testing_held_loop_clock``), so a
         host stall before the record cannot expire it (task 9612).
         """
         script = tmp_path / 'hang.sh'

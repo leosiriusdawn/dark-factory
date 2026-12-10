@@ -25,6 +25,7 @@ from _adjudicator_doubles import (
 
 from fused_memory.config.schema import ConsolidationAutoConfig
 from fused_memory.llm.openai_responses import ResponsesReply
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.consolidation_adjudicator import (
     INPUT_TEMPLATE,
     AdjudicatorSettings,
@@ -41,7 +42,6 @@ from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     evaluate,
 )
 from fused_memory.reconciliation.consolidation_auto_adjudication import AdjudicatorWiring
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 
 
 def settings_for(config: ConsolidationAutoConfig) -> AdjudicatorSettings:

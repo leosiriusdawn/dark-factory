@@ -78,9 +78,12 @@ from orchestrator.verify_cmd import (
     split_chain_tail,
     split_top_level_and,
     strip_cwd,
+    with_collect_only,
     with_junitxml,
     with_pytest_timeout,
 )
+
+pytestmark = pytest.mark.medium
 
 #: Resolved once, absolutely — bash is a hard dependency of the code under
 #: test (verify.py execs ``/bin/bash -c`` at :3517,:3530), so a missing bash
@@ -1024,6 +1027,7 @@ class TestSerialPytest:
     # test_timeout_marker_inversion_guard.py ratchets. The subprocess timeout
     # stays the operative bound, so a hung probe surfaces as a `TimeoutExpired`
     # carrying both streams rather than as an `os._exit()`d xdist worker.
+    @pytest.mark.large
     @pytest.mark.xdist_group('verify_cmd_real_pytest')
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     def test_recovered_live_scripts_leg_is_accepted_by_a_real_pytest(self, tmp_path):
@@ -3971,3 +3975,46 @@ class TestVersionedNpxPyrightSpec:
         assert parse_config_command('npx pyright').tool_version is None
         assert parse_config_command('pyright src/').tool_version is None
         assert VerifyCmd(tool=ToolKind.PYRIGHT).tool_version is None
+
+
+class TestWithCollectOnly:
+    """``with_collect_only`` turns a structured pytest command into a collection probe."""
+
+    def test_a_structured_pytest_command_gains_the_flag_before_its_targets(self):
+        scoped = scope_to(parse_config_command('pytest -q tests/'), ['pkg/tests/test_a.py::test_x'])
+
+        probe = with_collect_only(scoped)
+
+        assert probe.base_flags == (*scoped.base_flags, '--collect-only')
+        argv = shlex.split(render(probe))
+        assert argv.index('--collect-only') < argv.index('pkg/tests/test_a.py::test_x')
+
+    def test_the_flag_survives_a_render_parse_round_trip_as_a_flag(self):
+        scoped = scope_to(parse_config_command('pytest tests/'), ['pkg/tests/test_a.py::test_x'])
+
+        reparsed = parse_config_command(render(with_collect_only(scoped)))
+
+        assert '--collect-only' in reparsed.base_flags
+        assert reparsed.targets == ('pkg/tests/test_a.py::test_x',)
+
+    def test_a_cd_prefixed_command_keeps_its_cwd(self):
+        cmd = parse_config_command('cd pkg && uv run pytest tests/')
+
+        probe = with_collect_only(cmd)
+
+        assert probe.cwd_rel == 'pkg'
+        assert render(probe).startswith('cd pkg && ')
+
+    def test_a_flag_already_present_is_not_doubled(self):
+        cmd = with_collect_only(parse_config_command('pytest tests/'))
+
+        assert with_collect_only(cmd) is cmd
+
+    @pytest.mark.parametrize(
+        'raw', ['make test', 'pytest tests/ && echo done', 'ruff check src'],
+        ids=['opaque', 'raw-retained-pytest-chain', 'non-pytest-tool'],
+    )
+    def test_anything_else_comes_back_unchanged(self, raw):
+        cmd = parse_config_command(raw)
+
+        assert with_collect_only(cmd) is cmd

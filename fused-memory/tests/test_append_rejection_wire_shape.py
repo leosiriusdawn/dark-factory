@@ -47,7 +47,7 @@ from fused_memory.backends.task_backend_errors import (
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tool_errors import mcp_tool_errors
 
 _ORIGINAL_DESCRIPTION = (

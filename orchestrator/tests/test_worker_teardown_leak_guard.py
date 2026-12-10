@@ -24,12 +24,12 @@ from _tree_scan import (
 )
 from _wait_budget_audit import RESPONSIVE_WAIT_HELPERS
 from _wait_hygiene_scan import WorkerTeardownScan, scan_worker_teardown_in
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# The family mark and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT, _tree_scan.py.
+# The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
 pytestmark = [
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
+    pytest.mark.medium,
 ]
 
 # Shrink-only debt (task 7676 burns it down): delete an entry when its item stops offending; never add one for new code.
@@ -73,15 +73,12 @@ _UNGUARDED_TEARDOWN_DEBT: frozenset[str] = frozenset({
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_basic_throughput',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_cas_failure_retries_until_advanced',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_cas_retry_limit_exhausted',
-    'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_chain_invalidation_propagates',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_conflict_n_plus_1',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_depth_cap',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_discard_on_failure',
-    'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_events_emitted',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_follower_chain_invalidated_after_pickup_rebase',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_merge_worker_emits_duration_ms_on_done',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_merge_worker_success_returns_merge_sha',
-    'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_merger_phase_emits_duration_ms',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_permanent_failure_returns_blocked',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_remerge_preserves_duration_ms',
     'test_merge_queue.py::TestSpeculativeMergeWorker::test_speculative_single_item_degenerates',

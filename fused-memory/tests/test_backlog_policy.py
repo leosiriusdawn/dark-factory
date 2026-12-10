@@ -8,6 +8,7 @@ import fcntl
 import json
 import logging
 import os
+from collections.abc import MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -18,12 +19,12 @@ from _fm_helpers import pydantic_spec, submit_and_resolve
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation import backlog_policy
 from fused_memory.reconciliation.backlog_policy import (
     _POLICY_ONLY_KEYS,
     BacklogPolicy,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.services.orchestrator_detector import (
     is_orchestrator_live_for,
     orchestrator_started_at,
@@ -1892,3 +1893,40 @@ class TestDegradedFilingPaths:
         assert pending[second_id]['dedupe_count'] == 0
         assert pending[second_id]['project_id'] == 'proj'
         assert _persisted_record(esc_dir, first_id)['status'] == 'resolved'
+
+
+# ── known_project_roots (cancel-with-children external-dependent enumeration) ──
+
+
+def test_known_project_roots_is_empty_for_a_fresh_policy(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+
+    assert dict(policy.known_project_roots()) == {}
+
+
+def test_known_project_roots_lists_seeded_and_observed_roots_alike(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+    policy.register_known_project_roots({'a': '/r/a', 'b': '/r/b'})
+    policy.register_project_root('c', '/r/c')
+
+    assert dict(policy.known_project_roots()) == {'a': '/r/a', 'b': '/r/b', 'c': '/r/c'}
+
+
+@pytest.mark.asyncio
+async def test_known_project_roots_omits_projects_with_no_root(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue(), hard_limit=5)
+    policy.register_known_project_roots({'blank': ''})
+    await policy.check('unregistered')
+
+    assert dict(policy.known_project_roots()) == {}
+
+
+def test_known_project_roots_is_a_read_only_snapshot(event_buffer):
+    policy = BacklogPolicy(event_buffer, _StubQueue())
+    policy.register_project_root('a', '/r/a')
+
+    earlier = policy.known_project_roots()
+    policy.register_project_root('b', '/r/b')
+
+    assert dict(earlier) == {'a': '/r/a'}
+    assert not isinstance(earlier, MutableMapping)

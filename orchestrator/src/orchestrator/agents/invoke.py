@@ -17,6 +17,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from shared.claude_md_system_prompt import claude_md_dispatch
 from shared.cli_invoke import (
     AgentResult,
     ArgvWrapper,
@@ -130,6 +131,7 @@ async def invoke_agent(
     resume_prior_total_cost_usd: float | None = None,
     *,
     setting_sources: list[str] | None = None,
+    claude_md_in_system_prompt: bool = False,
     runner: CliRunner = run_cli_subprocess,
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
@@ -144,6 +146,10 @@ async def invoke_agent(
     reads; ``[]`` reads none, so no ambient permission allow rule reaches the
     call. It is forwarded to ``shared.cli_invoke.build_claude_argv``, which
     validates it; the other backends ignore it.
+    *claude_md_in_system_prompt* (claude backend ONLY): when True, the system
+    prompt carries *cwd*'s CLAUDE.md and ``~/.claude/CLAUDE.md`` and the CLI's
+    own CLAUDE.md load is switched off (``shared.claude_md_system_prompt``);
+    the other backends ignore it.
     *oauth_token*, when set, overrides the Claude CLI's default credentials
     via the ``CLAUDE_CODE_OAUTH_TOKEN`` env var (multi-account failover).
     *resume_session_id*, when set, resumes an existing Claude session.
@@ -191,6 +197,7 @@ async def invoke_agent(
             strict_mcp_config=strict_mcp_config,
             resume_prior_total_cost_usd=resume_prior_total_cost_usd,
             setting_sources=setting_sources,
+            claude_md_in_system_prompt=claude_md_in_system_prompt,
             runner=runner,
         )
     elif backend == 'codex':
@@ -333,6 +340,7 @@ async def _invoke_claude_with_sandbox(
     resume_prior_total_cost_usd: float | None = None,
     *,
     setting_sources: list[str] | None = None,
+    claude_md_in_system_prompt: bool = False,
     runner: CliRunner,
 ) -> AgentResult:
     """Invoke Claude Code CLI with optional bwrap sandboxing.
@@ -350,7 +358,12 @@ async def _invoke_claude_with_sandbox(
     # reset described at its definition above.  Both sub-paths below consume
     # env_overrides, so this single transform is project-agnostic and cannot
     # miss a dispatch site.  setdefault lets explicit caller values win.
+    # claude_md_in_system_prompt: see shared/src/shared/claude_md_system_prompt.py.
     env_overrides = apply_bash_cwd_reset_env(apply_mcp_startup_env(env_overrides))
+    if claude_md_in_system_prompt:
+        system_prompt, env_overrides = await claude_md_dispatch(
+            system_prompt, env_overrides, session_dir=cwd,
+        )
 
     # For sandboxed invocations we build the command ourselves and hand the
     # runner the sandbox wrap to apply before spawn.
@@ -486,16 +499,23 @@ def _codex_sandbox_mode(
 
 _CODEX_HONOURED_TOOLS = _CODEX_WRITE_TOOLS | {'Read', 'Glob', 'Grep'}
 
+# Claude Code built-ins with no codex counterpart, so a deny of one already holds on codex.
+_CODEX_ABSENT_BUILTINS = frozenset({
+    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+})
+
 
 def _codex_inexpressible_tool_specs(
     allowed_tools: list[str] | None,
     disallowed_tools: list[str] | None,
 ) -> list[str]:
-    """The specs codex's sandbox axis cannot honour: all but Edit/Write (which pick the mode) and Read/Glob/Grep (which read-only permits)."""
-    return [
-        spec for spec in [*(allowed_tools or ()), *(disallowed_tools or ())]
-        if spec not in _CODEX_HONOURED_TOOLS
+    """The specs codex's sandbox axis cannot honour: all but Edit/Write (which pick the mode), Read/Glob/Grep (which read-only permits) and a deny of a built-in codex lacks."""
+    lost_allows = [spec for spec in allowed_tools or () if spec not in _CODEX_HONOURED_TOOLS]
+    lost_denies = [
+        spec for spec in disallowed_tools or ()
+        if spec not in _CODEX_HONOURED_TOOLS and spec not in _CODEX_ABSENT_BUILTINS
     ]
+    return [*lost_allows, *lost_denies]
 
 
 _TOML_BARE_KEY = re.compile(r'[A-Za-z0-9_-]+')

@@ -120,6 +120,8 @@ from orchestrator.workflow_types import (
     classify_failure,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_merge_provenance():
@@ -1079,6 +1081,30 @@ class TestStateMachineLegalityAndConsistency:
         assert _exit_contract_records(caplog, 'violation') == []
         assert _exit_contract_events(event_store) == []
 
+    @pytest.mark.parametrize(
+        'drive', [
+            _drive_plan_into_lock_conflict,
+            _drive_replan_into_lock_conflict,
+            _drive_simple_task_into_lock_conflict,
+        ],
+        ids=['plan', 'replan', 'simple'],
+    )
+    @pytest.mark.parametrize('counts', [True, False], ids=['counted', 'uncounted'])
+    async def test_row6_lock_conflict_carries_whether_its_requeue_counts(
+        self, drive, counts, config, git_ops, task_assignment, monkeypatch,
+    ):
+        """A widening only sealed attempts refused requeues without a count (plans/start-on-queued-work-prd.md row 33)."""
+        workflow, _scheduler = drive(
+            config, git_ops, task_assignment, monkeypatch,
+            BlastRadiusResult(applied=False, counts_against_requeue_cap=counts),
+        )
+
+        report = await workflow.run()
+
+        assert report.outcome == WorkflowOutcome.REQUEUED
+        assert report.requeue_cause is RequeueCause.MODULE_LOCK_CONFLICT
+        assert report.counts_against_requeue_cap is counts
+
     async def test_row6_simple_task_give_up_falls_through_to_the_architect(
         self, config, git_ops, task_assignment, monkeypatch,
     ):
@@ -1857,7 +1883,7 @@ class TestStewardOutcomeRouting:
 
 # ---------------------------------------------------------------------------
 # Boundary rows 10-11 — BlockDisposition (``classify_failure`` PRODUCER ↔ the
-# four independent ``AllAccountsCappedException`` cap-catch-site CONSUMERs),
+# three independent ``AllAccountsCappedException`` cap-catch-site CONSUMERs),
 # BD-1 / BD-2.
 # ---------------------------------------------------------------------------
 
@@ -1886,9 +1912,8 @@ def _public_exception_types(module):
 
 class TestBlockDispositionOneClassifierAndCompleteness:
     """Boundary rows 10-11 (PRD §9): ``classify_failure`` (PRODUCER) ↔ the
-    four independent ``AllAccountsCappedException`` cap-catch sites —
-    ``workflow.run()``, ``steward._pre_triage_suggestions``,
-    ``review_checkpoint.run_focused``, ``dry_run_unblock.run_dry_run_unblock``
+    three independent ``AllAccountsCappedException`` cap-catch sites —
+    ``workflow.run()``, ``review_checkpoint.run_focused``, ``dry_run_unblock.run_dry_run_unblock``
     (CONSUMERs) — plus the BD-2 completeness sweep, BD-1 / BD-2.
     """
 
@@ -1897,7 +1922,7 @@ class TestBlockDispositionOneClassifierAndCompleteness:
     def test_row10_two_distinct_cap_instances_classify_identically(self):
         """classify_failure is a function of the exception's TYPE alone —
         payload (retries/elapsed_secs/label) never affects the resolved
-        disposition, so all four cap sites below are guaranteed to consult
+        disposition, so all three cap sites below are guaranteed to consult
         an IDENTICAL BlockDisposition regardless of instance payload."""
         from shared.cli_invoke import AllAccountsCappedException
 
@@ -1943,48 +1968,12 @@ class TestBlockDispositionOneClassifierAndCompleteness:
         assert mark_blocked_spy.await_args is not None
         assert mark_blocked_spy.await_args.kwargs.get('escalate_to_human', False) is False
 
-    # -- Row 10 (BD-1): the other three sites consult the SAME classifier ----
+    # -- Row 10 (BD-1): the other two sites consult the SAME classifier ------
     # (sentinel-patched — proves consultation rather than a coincidental
     # literal match; reuses each sibling seam's own exposed helper factories,
     # imported function-locally — a local `from X import Y` binds Y only in
     # this function's namespace, so it does not collide with this module's
     # own row-8 `_make_escalation` module-level name.)
-
-    @pytest.mark.asyncio
-    async def test_row10_steward_pre_triage_consults_shared_classifier(self, caplog, make_steward):
-        import json
-        import logging
-
-        from shared.cli_invoke import AllAccountsCappedException
-        from test_suggestion_triage import _make_escalation, _make_suggestions
-
-        steward = make_steward()
-        suggestions = _make_suggestions(15)
-        escalation = _make_escalation(detail=json.dumps(suggestions))
-        cap_exc = AllAccountsCappedException(
-            retries=2, elapsed_secs=30.0, label='Steward for task 42 [pre-triage]',
-        )
-        sentinel = BlockDisposition(
-            category=FailureCategory.NONE,
-            escalate_to_human=False,
-            requeue_kind=RequeueKind.BLOCK,
-            counts_against_requeue_cap=True,
-            reason_prefix='SENTINEL_steward_cap',
-            block_class=BlockClass.AGENT_FAILURE,
-        )
-
-        with patch(
-            'orchestrator.steward.invoke_with_cap_retry', AsyncMock(side_effect=cap_exc),
-        ), patch(
-            'orchestrator.steward.classify_failure', lambda _e: sentinel,
-        ), caplog.at_level(logging.WARNING, logger='orchestrator.steward'):
-            result = await steward._pre_triage_suggestions(escalation)
-
-        assert result is escalation
-        warning_texts = [r.message for r in caplog.records if r.levelno >= logging.WARNING]
-        assert any('sentinel_steward_cap' in t.lower() for t in warning_texts), (
-            f'Expected warning single-sourced from classify_failure, got: {warning_texts}'
-        )
 
     @pytest.mark.asyncio
     async def test_row10_review_checkpoint_consults_shared_classifier(

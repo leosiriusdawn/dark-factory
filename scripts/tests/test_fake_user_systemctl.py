@@ -26,15 +26,15 @@ from pathlib import Path
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from fake_user_systemctl_state import kill_all_units, pid_file, unit_pid
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from zombie_leader_service import SYS_EXIT, instance_lock
 
 pytestmark = [
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.whole_tree_guard,
     pytest.mark.skipif(
         os.uname().machine not in SYS_EXIT,
         reason=f"no SYS_exit number known for {os.uname().machine}",
     ),
+    pytest.mark.medium,
 ]
 
 HERE = Path(__file__).resolve().parent

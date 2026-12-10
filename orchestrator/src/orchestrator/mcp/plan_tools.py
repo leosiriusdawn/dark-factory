@@ -7,8 +7,10 @@ step's text proved wrong via ``record_step_deviation``.  On revalidation
 (blast-radius requeue), the architect uses ``update_plan_metadata``,
 ``remove_plan_step``, ``replace_plan_step``, and ``confirm_plan`` to
 update an existing plan without recreating it from scratch,
-``supersede_design_decision`` when a recorded decision proves wrong, and
-``record_descoped_step`` when it genuinely drops a done step.  All writes
+``supersede_design_decision`` when a recorded decision proves wrong,
+``record_descoped_step`` when it genuinely drops a done step, and
+``record_premise_correction`` when it refutes a premise of the task text.
+All writes
 go through ``TaskArtifacts`` methods, preserving ``_session_id`` and
 enforcing correct schema.
 
@@ -65,17 +67,33 @@ from shared.mcp_markup_middleware import (
     HostAttribution,
     MarkupGuardMiddleware,
     RepairPolicy,
+    ResiduePreservation,
 )
 from shared.mcp_missing_arguments import MissingArgumentMiddleware
 from shared.plan_deviation import DeviationRecord, UnknownDeviationKind
 
-from orchestrator import defect_tests, plan_decisions, plan_descope, quarantine_provenance
-from orchestrator.artifacts import Plan, PlanConfirmation, PlanState, TaskArtifacts
+from orchestrator import (
+    defect_tests,
+    grant_edits,
+    plan_decisions,
+    plan_descope,
+    premise_correction,
+    quarantine_provenance,
+)
+from orchestrator.artifacts import (
+    MARKUP_OUTBOX,
+    Plan,
+    PlanConfirmation,
+    PlanState,
+    TaskArtifacts,
+    drops_not_redeclared,
+)
 from orchestrator.mcp import (
     branch_probes,
     foreign_task_meta,
     host_config_paths,
     markup_journal,
+    markup_outbox,
     markup_sink,
     plan_markup_repair,
     plan_markup_stamp,
@@ -485,8 +503,12 @@ def _create_plan(
     # descope record (`plan_descope.DESCOPE_PLAN_KEYS`), whose prose already
     # passed the inbound guard on `record_descoped_step`, and the quarantine
     # back-pointer (`quarantine_provenance.QUARANTINED_FROM_KEY`), which the
-    # orchestrator writes and which carries no agent prose. Do not "simplify"
-    # it onto `_read_plan_repaired`.
+    # orchestrator writes and which carries no agent prose, and the
+    # `dropped_files` records the new files list does not re-declare (task
+    # 13175), whose reasons already passed the inbound guard on
+    # `drop_plan_file` / `close_grant_step_unchanged` and which the next
+    # `_read_plan_repaired` repairs under its ('dropped_files', 'reason') row.
+    # Do not "simplify" it onto `_read_plan_repaired`.
     files = _coerce_files(files)
     carried: dict[str, Any] = {}
     replaced = Plan.from_json({})
@@ -532,6 +554,8 @@ def _create_plan(
         if isinstance(existing, dict):
             carried.update(plan_descope.descope_record_of(existing))
             carried.update(quarantine_provenance.quarantined_from_of(existing))
+            if drops := drops_not_redeclared(existing.get('dropped_files'), set(files)):
+                carried['dropped_files'] = drops
             replaced = Plan.from_json(existing)
     except Exception:
         # BOOKKEEPING CAN NEVER FAIL A create_plan. The counter is a legibility
@@ -707,6 +731,38 @@ def _supersede_design_decision(
 
 
 @_plan_mutation
+def _record_premise_correction(
+    artifacts: TaskArtifacts,
+    premise: str,
+    evidence: str,
+    correction: str,
+    corrected_task_title: str = '',
+) -> dict[str, Any]:
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists. Call create_plan first.'}
+
+    try:
+        entry = premise_correction.PremiseCorrection(
+            premise=premise,
+            evidence=evidence,
+            correction=correction,
+            corrected_task_title=corrected_task_title,
+        )
+    except premise_correction.InvalidPremiseCorrection as exc:
+        return _with_markup_repairs(
+            {'status': 'error', 'message': str(exc), 'field': exc.field}, markup_facts,
+        )
+
+    key = premise_correction.PREMISE_CORRECTIONS_PLAN_KEY
+    plan[key] = premise_correction.with_correction(plan.get(key), entry)
+    artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(
+        {'status': 'ok', 'premise_corrections': len(plan[key])}, markup_facts,
+    )
+
+
+@_plan_mutation
 def _add_reuse_item(
     artifacts: TaskArtifacts,
     what: str,
@@ -759,62 +815,9 @@ def _drop_plan_file(
     plan, markup_facts = _read_plan_repaired(artifacts)
     if not plan:
         return {'status': 'error', 'message': 'No plan exists.'}
-
-    # Every refusal below returns BEFORE any artifacts.write_plan_model call — the
-    # module-wide convention that a refusal envelope always implies no write.
-    if not reason or not reason.strip():
-        return _with_markup_repairs(
-            {
-                'status': 'error',
-                'message': (
-                    f'Cannot drop {path!r} without a reason. Every drop must '
-                    'record WHY the entry was in scope and WHY the branch '
-                    'legitimately needed no edit to it — a drop with no '
-                    'recorded reason is the falsified provenance this tool '
-                    'exists to avoid.'
-                ),
-            },
-            markup_facts,
-        )
-
-    current = _coerce_files(plan.get('files'))
-    if path not in current:
-        return _with_markup_repairs(
-            {
-                'status': 'error',
-                'message': (
-                    f'{path!r} is not in the plan files list, so there is '
-                    'nothing to drop and no declaration to explain. Current '
-                    f'files: {current!r}'
-                ),
-            },
-            markup_facts,
-        )
-
-    # Scoped HERE rather than left to _confirm_plan's own empty-files check:
-    # the narrowing pass's dropping option never calls confirm_plan() at all,
-    # so that check never fires on this route.
-    if len(current) <= 1:
-        return _with_markup_repairs(
-            {
-                'status': 'error',
-                'message': (
-                    f'Refusing to drop {path!r}: it is the last file in the '
-                    'plan, and the plan must never be narrowed to an empty '
-                    'files list — an empty list is not a narrowed plan, it is '
-                    'an unchecked one. If nothing in the plan legitimately '
-                    'remains, call confirm_plan() instead and let the '
-                    'escalation triage the scope.'
-                ),
-            },
-            markup_facts,
-        )
-
-    plan['files'] = [f for f in current if f != path]
-    plan.setdefault('dropped_files', []).append({
-        'path': path,
-        'reason': reason,
-    })
+    refusal = _drop_file_from(plan, path, reason)
+    if refusal is not None:
+        return _with_markup_repairs({'status': 'error', 'message': refusal}, markup_facts)
     artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
     return _with_markup_repairs(
         {
@@ -823,6 +826,87 @@ def _drop_plan_file(
             'total_dropped': len(plan['dropped_files']),
             'files': len(plan['files']),
         },
+        markup_facts,
+    )
+
+
+def _drop_file_from(
+    plan: dict[str, Any],
+    path: str,
+    reason: str,
+    provenance: Mapping[str, str] = MappingProxyType({}),
+) -> str | None:
+    """Drop *path* from *plan* with *reason* and *provenance*, or return why not, mutating nothing.
+
+    The one home of the drop rules: a reason is required, the path must be
+    declared, and the plan is never narrowed to an empty files list.
+    """
+    if not reason or not reason.strip():
+        return (
+            f'Cannot drop {path!r} without a reason. Every drop must '
+            'record WHY the entry was in scope and WHY the branch '
+            'legitimately needed no edit to it — a drop with no '
+            'recorded reason is the falsified provenance this tool '
+            'exists to avoid.'
+        )
+
+    current = _coerce_files(plan.get('files'))
+    if path not in current:
+        return (
+            f'{path!r} is not in the plan files list, so there is '
+            'nothing to drop and no declaration to explain. Current '
+            f'files: {current!r}'
+        )
+
+    # Scoped HERE rather than left to _confirm_plan's own empty-files check:
+    # the narrowing pass's dropping option never calls confirm_plan() at all,
+    # so that check never fires on this route.
+    if len(current) <= 1:
+        return (
+            f'Refusing to drop {path!r}: it is the last file in the '
+            'plan, and the plan must never be narrowed to an empty '
+            'files list — an empty list is not a narrowed plan, it is '
+            'an unchecked one. If nothing in the plan legitimately '
+            'remains, call confirm_plan() instead and let the '
+            'escalation triage the scope.'
+        )
+
+    plan['files'] = [f for f in current if f != path]
+    plan.setdefault('dropped_files', []).append({'path': path, 'reason': reason, **provenance})
+    return None
+
+
+@_plan_mutation
+def _close_grant_step_unchanged(
+    artifacts: TaskArtifacts,
+    step_id: str,
+    confirmed_by_step: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Close pending grant step *step_id* without an edit, citing done step *confirmed_by_step*.
+
+    Drops each granted file the plan still declares through :func:`_drop_file_from`
+    and marks the grant step done at the confirming step's commit, in one write:
+    any refusal leaves plan.json unwritten (task 13175).
+    """
+    plan, markup_facts = _read_plan_repaired(artifacts)
+    if not plan:
+        return {'status': 'error', 'message': 'No plan exists.'}
+    try:
+        closure = grant_edits.grant_closure(
+            plan, step_id=step_id, confirmed_by_step=confirmed_by_step, reason=reason,
+        )
+    except grant_edits.GrantClosureRefused as refused:
+        return _with_markup_repairs({'status': 'error', 'message': str(refused)}, markup_facts)
+    provenance = {'grant_step': step_id, 'confirmed_by_step': confirmed_by_step}
+    for path in closure.files:
+        refusal = _drop_file_from(plan, path, reason, provenance)
+        if refusal is not None:
+            return _with_markup_repairs({'status': 'error', 'message': refusal}, markup_facts)
+    grant_edits.close_grant_step(plan, closure)
+    artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
+    return _with_markup_repairs(
+        {'status': 'ok', 'step_id': step_id, 'commit': closure.commit, 'dropped': list(closure.files)},
         markup_facts,
     )
 
@@ -1058,11 +1142,7 @@ def _forget_redeclared_drops(plan: dict) -> None:
     drops = plan.get('dropped_files')
     if not isinstance(drops, list):
         return
-    declared = set(plan['files'])
-    plan['dropped_files'] = [
-        entry for entry in drops
-        if not (isinstance(entry, dict) and entry.get('path') in declared)
-    ]
+    plan['dropped_files'] = drops_not_redeclared(drops, set(plan['files']))
 
 
 @_plan_mutation
@@ -1596,7 +1676,7 @@ def _markup_subject_task_id(artifacts: TaskArtifacts) -> str:
 def _markup_escalation_sink(
     artifacts: TaskArtifacts,
     loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
-) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
     """Build plan-tools' emitter — the shared channel, this server's spec.
 
     The queue-or-nothing payload floor is ``markup_sink``'s, shared with
@@ -1609,6 +1689,40 @@ def _markup_escalation_sink(
         loss_sink=loss_sink,
         # Resolved through THIS module's globals per call, so a test that
         # substitutes either seam steers an already-built sink.
+        resolve_root=lambda worktree: _markup_project_root(worktree),
+        open_channel=lambda project_root: _escalation_channel(project_root),
+    )
+
+
+def _markup_outbox(artifacts: TaskArtifacts) -> markup_outbox.MarkupOutbox:
+    """plan-tools' outbox under the task root, filed under this server's spec."""
+    return markup_outbox.MarkupOutbox(
+        root=artifacts.artifact_path(MARKUP_OUTBOX), spec=MARKUP_SINK_SPEC,
+    )
+
+
+def _markup_outbox_sink(
+    artifacts: TaskArtifacts,
+    loss_sink: Callable[[dict[str, Any]], Awaitable[object]],
+) -> Callable[[dict[str, Any]], Awaitable[ResiduePreservation]]:
+    """Build plan-tools' emitter for a launch that cannot write the queue: it spools."""
+    return markup_outbox.outbox_escalation_sink(
+        _markup_outbox(artifacts),
+        worktree=artifacts.worktree,
+        subject_task_id=lambda: _markup_subject_task_id(artifacts),
+        loss_sink=loss_sink,
+    )
+
+
+def deliver_markup_outbox(artifacts: TaskArtifacts) -> markup_outbox.OutboxDelivery:
+    """File what a sandboxed plan-tools spooled for *artifacts* into the queue.
+
+    Resolved through the same seams the direct sink files through, so a relayed
+    record is the record the direct path would have filed.
+    """
+    return markup_outbox.deliver_outbox(
+        _markup_outbox(artifacts),
+        worktree=artifacts.worktree,
         resolve_root=lambda worktree: _markup_project_root(worktree),
         open_channel=lambda project_root: _escalation_channel(project_root),
     )
@@ -1725,7 +1839,7 @@ def _markup_fact_sink(
 
 def create_server(
     artifacts: TaskArtifacts, granted_tools: frozenset[str] | None = None,
-    caller_role: str | None = None,
+    caller_role: str | None = None, *, markup_outbox: bool = False,
 ) -> FastMCP:
     """Create the plan-tools MCP server; the one home of its grant policy.
 
@@ -1738,8 +1852,11 @@ def create_server(
 
     *caller_role* names the role this server serves on its markup records;
     ``None`` leaves them attributed from each call's arguments alone.
+
+    *markup_outbox* spools the guard's escalation records under the task root
+    instead of filing them, for a launch that cannot write the queue.
     """
-    mcp, registered = _server_with_every_tool(artifacts, caller_role)
+    mcp, registered = _server_with_every_tool(artifacts, caller_role, markup_outbox=markup_outbox)
     if granted_tools is not None:
         unknown = sorted(granted_tools - registered)
         if unknown:
@@ -1754,7 +1871,7 @@ def create_server(
 
 
 def _server_with_every_tool(
-    artifacts: TaskArtifacts, caller_role: str | None = None,
+    artifacts: TaskArtifacts, caller_role: str | None = None, *, markup_outbox: bool = False,
 ) -> tuple[FastMCP, frozenset[str]]:
     mcp = FastMCP('plan-tools')
     registered: list[str] = []
@@ -1784,12 +1901,18 @@ def _server_with_every_tool(
     #   one: shared/src/shared/mcp_markup_middleware.py::HostAttribution.
     # * The stored-markup facts a response discloses, journalled through the
     #   same journal: orchestrator/src/orchestrator/mcp/stored_markup_journal.py.
+    # * Outbox mode (sandboxed launches) spools escalation records to the task
+    #   root for the orchestrator to relay:
+    #   orchestrator/src/orchestrator/mcp/markup_outbox.py.
     journal = _markup_fact_journal(artifacts)
     mcp.add_middleware(
         MarkupGuardMiddleware(
             RepairPolicy.REJECT_WITH_REPAIR,
             exempt_tools=frozenset(),
-            escalation_sink=_markup_escalation_sink(artifacts, journal),
+            escalation_sink=(
+                _markup_outbox_sink(artifacts, journal) if markup_outbox
+                else _markup_escalation_sink(artifacts, journal)
+            ),
             fact_sink=_markup_fact_sink(artifacts, journal),
             host_attribution=(
                 None if caller_role is None
@@ -1922,6 +2045,34 @@ def _server_with_every_tool(
 
     @tool
     @accepts_markup_override
+    def record_premise_correction(
+        premise: str,
+        evidence: str,
+        correction: str,
+        corrected_task_title: str = '',
+    ) -> dict[str, Any]:
+        """Record a premise of the task text that you refuted while still planning its real remedy.
+
+        After planning, the orchestrator prepends it to the task description,
+        so every later dispatch is briefed with the correction. Recording the
+        same premise, evidence and correction again replaces the entry.
+
+        Args:
+            premise: What the task text claims, quoted or closely paraphrased.
+            evidence: What you measured that refutes it.
+            correction: What is actually true, and the remedy you planned.
+            corrected_task_title: A replacement task title. Pass it only when
+                the title itself states the false premise; otherwise leave it
+                empty.
+        """
+        # Flat str parameters DELIBERATELY, as drop_plan_file: only flat
+        # strings get MarkupGuardMiddleware's inbound coverage.
+        return _record_premise_correction(
+            artifacts, premise, evidence, correction, corrected_task_title,
+        )
+
+    @tool
+    @accepts_markup_override
     def add_reuse_item(
         what: str,
         where: str,
@@ -1968,6 +2119,33 @@ def _server_with_every_tool(
         # prose, exactly the leak class that guard exists for. A later
         # refactor to a batch/map signature would silently drop the guard.
         return _drop_plan_file(artifacts, path, reason)
+
+    @tool
+    @accepts_markup_override
+    def close_grant_step_unchanged(
+        step_id: str,
+        confirmed_by_step: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Close a pending grant step whose granted files a done step already confirmed need no change.
+
+        Use it only on a pending ``grant-<escalation id>`` step, and only when
+        a DONE plan step (cite it as ``confirmed_by_step``) already confirmed
+        that the granted files need no change. It drops each granted file the
+        plan still declares with your reason (``dropped_files`` keeps the
+        grant step and the confirming step beside it) and marks the grant step
+        done at the confirming step's commit. Do not make a cosmetic edit to
+        satisfy a grant step instead.
+
+        Args:
+            step_id: The pending grant step's id (``grant-<escalation id>``).
+            confirmed_by_step: The done, non-grant plan step that found the
+                granted files need no change.
+            reason: One line: why the granted files need no edit.
+        """
+        # Flat str parameters DELIBERATELY, as drop_plan_file: only flat
+        # strings get MarkupGuardMiddleware's inbound coverage.
+        return _close_grant_step_unchanged(artifacts, step_id, confirmed_by_step, reason)
 
     @tool
     @accepts_markup_override
@@ -2479,6 +2657,7 @@ def server_from_argv(argv: list[str] | None = None) -> FastMCP:
     args = _cli_parser().parse_args(argv)
     return create_server(
         _artifacts_from_namespace(args), _launch_grant(args), args.caller_role,
+        markup_outbox=args.markup_outbox,
     )
 
 
@@ -2532,6 +2711,15 @@ def _cli_parser() -> argparse.ArgumentParser:
         help=(
             'Attribution only: the role this server serves, named on its '
             'markup records. Optional, because older launchers pass none.'
+        ),
+    )
+    parser.add_argument(
+        '--markup-outbox', action='store_true',
+        help=(
+            "Spool the markup guard's escalation records under the task root "
+            'instead of filing them. The orchestrator passes it for sandboxed '
+            "invocations, whose server cannot write the main checkout's "
+            'escalation queue, and delivers the outbox afterwards.'
         ),
     )
     return parser

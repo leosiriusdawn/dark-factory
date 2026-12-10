@@ -260,8 +260,8 @@ def _child_block(position: int, total: int, row: Mapping[str, Any], texts: _roun
     metadata: dict[str, Any] = {PARENT_ID_KEY: row['target_id'], 'kind': _child_kind(row['outcome'])}
     if contested:
         metadata[CONTESTED_METADATA_KEY] = True
-    child, _ = format_memories([{'id': row['entry_id'], 'memory': texts.child_text, 'metadata': metadata}])
-    parent, _ = format_memories([{'id': row['target_id'], 'memory': texts.parent_text, 'metadata': {}}])
+    child = format_memories([{'id': row['entry_id'], 'memory': texts.child_text, 'metadata': metadata}])
+    parent = format_memories([{'id': row['target_id'], 'memory': texts.parent_text, 'metadata': {}}])
     return '\n'.join([
         f'#### child {row["entry_id"]} ({position} of {total})',
         f'triage_outcome={row["outcome"]} {CONTESTED_METADATA_KEY}={"true" if contested else "false"}',

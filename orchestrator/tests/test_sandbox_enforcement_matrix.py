@@ -1,9 +1,10 @@
 """Real-kernel Landlock enforcement-matrix suite (test_sandbox_enforcement_matrix).
 
-Pins the 26 rows of ``plans/os-sandbox-worktree-containment-prd.md``'s
+Pins the 27 rows of ``plans/os-sandbox-worktree-containment-prd.md``'s
 §Enforcement matrix (task alpha4; D9; INV-1 machine-pin of the §Write-set
-contract; rows 15-23 are task 4627's docs-only main grant; rows 24-26 are
-task 12150's markup-guard journal grant) against the REAL
+contract; rows 15-23 are task 4627's docs-only main grant; rows 24-25 are
+task 12150's markup-guard journal grant; rows 26-27 are task 7927's markup
+outbox relay) against the REAL
 production chain: ``compute_write_set()`` ->
 ``build_landlock_command()`` -> ``landlock_exec.py``, driven on a real
 landlock-capable kernel (skip-gated elsewhere).
@@ -17,7 +18,7 @@ driven by the shared test harness (the ``landlock_matrix_scaffold``
 fixture + ``_run_sandboxed``/``_assert_denied`` helpers) growing per row
 group, one PRD row group per test-file step pair.
 
-Modeled on ``test_landlock.py``'s ``TestLandlockEnforcement`` /
+Modeled on ``shared/tests/test_landlock.py``'s ``TestLandlockEnforcement`` /
 ``TestLandlockClaudeHomeNarrowing``: class-level skip-if-no-landlock,
 ``/var/tmp`` scaffolding, the ``_reset_landlock_probe`` autouse fixture,
 and driving ``build_landlock_command`` directly (not the backend-agnostic
@@ -26,7 +27,7 @@ and driving ``build_landlock_command`` directly (not the backend-agnostic
 Everything is built under ``/var/tmp``, never ``/tmp``: ``landlock_exec.py``
 blanket-grants ``/tmp`` (``FS_V1_ALL``) for agent scratch, so a scaffold
 placed under ``/tmp`` would be writable regardless of the ruleset under
-test — silently nullifying every denial row (see ``test_landlock.py``'s
+test — silently nullifying every denial row (see ``shared/tests/test_landlock.py``'s
 matching rationale at its ``TestLandlockEnforcement`` docstring).
 """
 from __future__ import annotations
@@ -45,20 +46,30 @@ from pathlib import Path
 import pytest
 from _markup_helpers import INVOKE_CLOSER, closer, param_opener
 from _markup_journal_reader import journal_lines
+from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir, markup_guard_journal_dir
-
-from orchestrator.agents.landlock import (
+from shared.sandbox.landlock import (
     _reset_probe as _landlock_reset_probe,
 )
-from orchestrator.agents.landlock import build_landlock_command, is_landlock_available
-from orchestrator.agents.write_set import compute_write_set, ensure_sandbox_dirs
-from orchestrator.mcp import markup_journal
+from shared.sandbox.landlock import build_landlock_command, is_landlock_available
+from shared.testing_own_time import run_on_own_time
+
+from orchestrator.agents.write_set import (
+    compute_write_set,
+    ensure_sandbox_dirs,
+    sandbox_tool_env,
+)
+from orchestrator.artifacts import MARKUP_OUTBOX, TaskArtifacts
+from orchestrator.mcp import markup_journal, plan_tools
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
+from orchestrator.stale_pick_markers import clear_stale_pick_markers
+
+pytestmark = pytest.mark.medium
 
 # subprocess timeout for each sandboxed inner command — comfortably under
 # this suite's 60s per-test pytest-timeout even accounting for scaffold
-# setup (real git init/worktree-add), matching test_landlock.py's own
-# bounded subprocess.run calls.
+# setup (real git init/worktree-add), matching shared/tests/test_landlock.py's own
+# bounded child runs.
 _RUN_TIMEOUT = 30
 
 # Denial rows accept EITHER EACCES (landlock) or EROFS (bwrap) as a
@@ -79,7 +90,7 @@ _PERMISSION_SIGNALS = (
 
 @pytest.fixture(autouse=True)
 def _reset_landlock_probe():
-    """Reset cached probe before and after each test (mirrors test_landlock.py)."""
+    """Reset cached probe before and after each test (mirrors shared/tests/test_landlock.py)."""
     _landlock_reset_probe()
     yield
     _landlock_reset_probe()
@@ -101,7 +112,7 @@ def _var_tmp_writable() -> bool:
     whole module, the exact failure mode these guards exist to prevent. Must be
     an actual write attempt rather than an os.access/stat-mode check.
 
-    NOTE: duplicated verbatim in test_landlock.py and in
+    NOTE: duplicated verbatim in shared/tests/test_landlock.py and in
     fused-memory/tests/reconciliation/test_recon_sandbox_guard.py — no shared
     test-helper module spans both packages, so keep the three copies in sync.
     """
@@ -122,7 +133,7 @@ def _skip_var_tmp() -> bool:
     /var/tmp is an environment regression, not a reason to skip: quietly
     dropping all 12 enforcement-matrix rows would leave the suite green while
     every denial assertion stopped running. Fail loudly there instead (mirrors
-    test_landlock.py's copy).
+    shared/tests/test_landlock.py's copy).
     """
     if _var_tmp_writable():
         return False
@@ -146,7 +157,7 @@ def _skip_landlock() -> bool:
     green-suite / empty-surface failure, relocated to the other guard (task
     4635 amendment). Fail loudly under ``DF_REQUIRE_SANDBOX_TESTS=1`` instead.
 
-    Mirrors test_landlock.py's copy — see that one for the full rationale,
+    Mirrors shared/tests/test_landlock.py's copy — see that one for the full rationale,
     including why ``TestLandlockRefer``'s ``ABI < 2`` arm is deliberately left
     quiet even when armed.
     """
@@ -249,6 +260,7 @@ class _Scaffold:
     uv_data: Path
     tree_sitter_cache: Path
     cache_sibling: Path
+    home_npm: Path
     claude_fleet: Path
     settings_json: Path
 
@@ -264,7 +276,8 @@ def _run_sandboxed(
     must-pre-exist carve-outs OUTSIDE the sandbox via the real
     ``ensure_sandbox_dirs()``, feed its ``writable_paths()`` into
     ``build_landlock_command()`` as ``writable_extras`` (never a hand-rolled
-    path list — INV-5), and run with ``HOME`` redirected to the scaffold's
+    path list — INV-5), and run with the real ``sandbox_tool_env()`` cache
+    redirects overlaid on the env and ``HOME`` redirected to the scaffold's
     hermetic fake home.
     """
     write_set = compute_write_set(
@@ -279,7 +292,7 @@ def _run_sandboxed(
     return subprocess.run(
         cmd,
         cwd=str(cwd or scaffold.worktree),
-        env={**os.environ, 'HOME': str(scaffold.home)},
+        env={**os.environ, **sandbox_tool_env(write_set), 'HOME': str(scaffold.home)},
         capture_output=True,
         text=True,
         timeout=_RUN_TIMEOUT,
@@ -313,12 +326,13 @@ def _run_sandboxed_plan_tools_leak(
     """Send one leaked record_step_deviation through the plan-tools server
     production launches for an implementer, inside the sandbox, and return
     the refusal payload with the run. A plan-tools stdio server is a child of
-    the sandboxed CLI, so it inherits the ruleset."""
+    the sandboxed CLI, so it inherits the ruleset, and is launched with
+    ``--markup-outbox`` as a sandboxed invocation's is (task 7927)."""
     launch = plan_tools_mcp_server(
         Path(__file__).resolve().parents[1], scaffold.worktree,
         python_executable=sys.executable, meta_root=scaffold.task_meta,
         task_root=scaffold.task_root, granted_tools=('record_step_deviation',),
-        caller_role='implementer',
+        caller_role='implementer', markup_outbox=True,
     )
     server_args = launch['args'][launch['args'].index('orchestrator.mcp.plan_tools') + 1:]
     result = _run_sandboxed(
@@ -444,6 +458,9 @@ def landlock_matrix_scaffold():
         cache_sibling = home / '.cache' / 'other-tool'
         cache_sibling.mkdir(parents=True)
         claude_fleet = home / '.claude' / 'fleet'
+        # Row 08c: ~/.npm exists, so its denied half is a true EACCES.
+        home_npm = home / '.npm'
+        home_npm.mkdir()
 
         # Row 9: ~/.claude/settings.json is a file directly under ~/.claude/
         # (NOT under the fleet/ carve-out), so it is outside the write set —
@@ -479,7 +496,7 @@ def landlock_matrix_scaffold():
             plan_symlink=plan_symlink, plan_target=plan_target,
             uv_cache=uv_cache, uv_data=uv_data,
             tree_sitter_cache=tree_sitter_cache, cache_sibling=cache_sibling,
-            claude_fleet=claude_fleet, settings_json=settings_json,
+            home_npm=home_npm, claude_fleet=claude_fleet, settings_json=settings_json,
         )
     finally:
         shutil.rmtree(base, ignore_errors=True)
@@ -574,7 +591,7 @@ class TestSandboxEnforcementMatrix:
         assert not target.exists()
         _assert_denied(result, side_effect_verified=True)
 
-    # -- Group 3: git operations (rows 2/6/12) ----------------------------
+    # -- Group 3: git operations (rows 2/6/12/28) -------------------------
 
     def test_row02_worktree_commit_allowed(self, landlock_matrix_scaffold):
         scaffold = landlock_matrix_scaffold
@@ -604,6 +621,50 @@ class TestSandboxEnforcementMatrix:
         )
         for token in noise_tokens:
             assert token not in result.stderr, result.stderr
+
+    def test_row28_sandboxed_rebase_marker_cleared_outside_sandbox(
+        self, landlock_matrix_scaffold,
+    ):
+        scaffold = landlock_matrix_scaffold
+        _git(
+            ['commit', '--author=Picked Author <picked@test.invalid>',
+             '--date=2001-01-01T00:00:00', '-m', 'row28 picked commit'],
+            scaffold.worktree,
+        )
+        (scaffold.main / 'main-1.txt').write_text('main 1\n')
+        _git(['add', 'main-1.txt'], scaffold.main)
+        _git(['commit', '-m', 'row28 main advance 1'], scaffold.main)
+
+        rebase = _run_sandboxed(scaffold, ['git', 'rebase', 'main'])
+        assert rebase.returncode == 0, rebase.stderr
+        verify_marker = ['git', 'rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD']
+        residue = subprocess.run(
+            verify_marker, cwd=scaffold.worktree, capture_output=True, text=True,
+        )
+        assert residue.returncode == 0, (
+            'a sandboxed replaying rebase no longer leaves CHERRY_PICK_HEAD on '
+            'this host git; the orchestrator-side clear may be retirable (see '
+            'docs/shared-repo-git-maintenance.md, "Pseudo-refs a sandboxed git '
+            'cannot delete")'
+        )
+
+        assert clear_stale_pick_markers(scaffold.worktree) == ('CHERRY_PICK_HEAD',)
+        cleared = subprocess.run(
+            verify_marker, cwd=scaffold.worktree, capture_output=True, text=True,
+        )
+        assert cleared.returncode != 0, cleared.stdout
+
+        (scaffold.worktree / 'after.txt').write_text('after\n')
+        _git(['add', 'after.txt'], scaffold.worktree)
+        commit = _run_sandboxed(scaffold, ['git', 'commit', '-m', 'row28 own commit'])
+        assert commit.returncode == 0, commit.stderr
+        assert _git(['log', '-1', '--format=%an'], scaffold.worktree) == 'Landlock Matrix Test'
+
+        (scaffold.main / 'main-2.txt').write_text('main 2\n')
+        _git(['add', 'main-2.txt'], scaffold.main)
+        _git(['commit', '-m', 'row28 main advance 2'], scaffold.main)
+        merge = _run_sandboxed(scaffold, ['git', 'merge', '--no-edit', 'main'])
+        assert merge.returncode == 0, merge.stderr
 
     # -- Group 4: child-tree + uv-cache (rows 7/8) ------------------------
 
@@ -675,6 +736,37 @@ class TestSandboxEnforcementMatrix:
         assert 'sibling_denied' in result.stdout, result.stdout
         assert not sibling_marker.exists()
 
+    def test_row08c_npm_cache_redirect_writable_home_npm_ro(
+        self, landlock_matrix_scaffold,
+    ):
+        # Task 4840: an extension of the uv/tree-sitter cache group, like 08b.
+        # npm's cache is redirected (sandbox_tool_env) under the task root
+        # .task-meta/task-<id>/ rather than granted at ~/.npm. The tool must be
+        # able to create its own cache root there from inside the sandbox,
+        # while ~/.npm stays read-only.
+        scaffold = landlock_matrix_scaffold
+        redirect_root = scaffold.task_root / 'npm-cache'
+        assert not redirect_root.exists()
+
+        probe = uuid.uuid4().hex
+        home_npm_marker = scaffold.home_npm / probe
+        inner = [
+            '/bin/sh', '-c',
+            (
+                f'(mkdir -p "$npm_config_cache" && touch "$npm_config_cache/{probe}" '
+                '&& echo redirect_ok || echo redirect_denied) && '
+                f'(touch "$HOME/.npm/{probe}" 2>/dev/null && echo home_npm_ok || echo home_npm_denied) && '
+                'echo end'
+            ),
+        ]
+        result = _run_sandboxed(scaffold, inner)
+        assert result.returncode == 0, result.stderr
+        assert 'end' in result.stdout
+        assert 'redirect_ok' in result.stdout, result.stdout
+        assert (redirect_root / probe).exists()
+        assert 'home_npm_denied' in result.stdout, result.stdout
+        assert not home_npm_marker.exists()
+
     # -- Group 5: ~/.claude narrowing (rows 9/10) -------------------------
 
     def test_row09_claude_settings_denied(self, landlock_matrix_scaffold):
@@ -700,7 +792,7 @@ class TestSandboxEnforcementMatrix:
         assert result.returncode == 0, result.stderr
         assert target.read_text() == 'X'
 
-    # -- Group 6: main-checkout data/ (rows 24/25/26, task 12150) ----------
+    # -- Group 6: main-checkout data/ (rows 24-27, tasks 12150 and 7927) ---
 
     def test_row24_plan_tools_markup_fact_reaches_the_main_checkout_journal(
         self, landlock_matrix_scaffold,
@@ -736,37 +828,51 @@ class TestSandboxEnforcementMatrix:
         assert not target.exists()
         _assert_denied(result, side_effect_verified=True)
 
-    def test_row26_unrepairable_leak_journals_the_lost_residue(
+    def test_row26_unrepairable_leak_spools_its_residue_to_the_task_root(
         self, landlock_matrix_scaffold,
     ):
         # The residue escalation cannot be filed from inside the sandbox,
-        # because data/escalations is not granted (row 25). The loss is
-        # journalled beside the fact instead of vanishing.
+        # because data/escalations is not granted (row 25). plan-tools is
+        # launched with --markup-outbox, so it spools the residue under the
+        # task root (write-set row 2b) and names the file to its caller.
         scaffold = landlock_matrix_scaffold
-        assert not markup_guard_journal_dir(scaffold.main).exists()
 
         payload, result = _run_sandboxed_plan_tools_leak(scaffold, _UNREPAIRABLE_OBSERVED)
 
         assert payload['error_type'] == 'mcp_markup_unrepairable', payload
         assert payload['escalation_id'] is None, payload
+        spooled = Path(payload['residue_spool_path'])
+        assert spooled.parent == (scaffold.task_root / MARKUP_OUTBOX / 'plan-tools').resolve()
+        assert spooled.is_file(), f'stderr={result.stderr!r}'
         lines = journal_lines(scaffold.main, 'plan-tools')
-        assert [_journal_identity(line) for line in lines] == [
-            {
-                'fact': 'markup_detected',
-                'tool': 'record_step_deviation',
-                'param': 'observed',
-                'outcome': 'unrepairable',
-            },
-            {
-                'fact': 'markup_record_lost',
-                'tool': 'record_step_deviation',
-                'param': 'observed',
-                'outcome': 'lost',
-            },
-        ], f'stderr={result.stderr!r}'
-        assert lines[1]['cause'] == 'queue_unopened', lines[1]
+        assert [_journal_identity(line) for line in lines] == [{
+            'fact': 'markup_detected',
+            'tool': 'record_step_deviation',
+            'param': 'observed',
+            'outcome': 'unrepairable',
+        }], f'stderr={result.stderr!r}'
         assert not escalation_queue_dir(scaffold.main).exists()
 
+    def test_row27_orchestrator_relays_the_spooled_residue_into_the_queue(
+        self, landlock_matrix_scaffold,
+    ):
+        # The orchestrator is unsandboxed, so it files what the sandboxed
+        # session spooled, through the filer the direct path uses.
+        scaffold = landlock_matrix_scaffold
+        payload, result = _run_sandboxed_plan_tools_leak(scaffold, _UNREPAIRABLE_OBSERVED)
+        spooled = Path(payload['residue_spool_path'])
+
+        report = plan_tools.deliver_markup_outbox(
+            TaskArtifacts(scaffold.worktree, scaffold.task_meta, scaffold.task_root),
+        )
+
+        assert report.filed == 1, f'stderr={result.stderr!r}'
+        queue = EscalationQueue(escalation_queue_dir(scaffold.main))
+        (filed,) = queue.get_by_task(
+            plan_tools.MARKUP_SINK_SPEC.residue_anchor_task_id, status='pending',
+        )
+        assert filed.detail.endswith(_UNREPAIRABLE_OBSERVED)
+        assert not spooled.exists()
 
 _DOCS_DECLARED = ['docs/existing.md', 'docs/prds/new.md', 'CLAUDE.md']
 
@@ -908,3 +1014,163 @@ class TestDocsMainGrantMatrix:
         )
         assert _git(['rev-parse', 'refs/heads/main'], ds.main) == ds.main_sha
         _assert_denied(result, side_effect_verified=True)
+
+
+# ---------------------------------------------------------------------------
+# An agent concludes a conflicted merge inside the sandbox (task 5844)
+# ---------------------------------------------------------------------------
+
+_CONFLICT_BASE = '1\n2\n3\n'
+_CONFLICT_RESOLVED = '1\nRESOLVED\n3\n'
+_AGENT_SUCCESS_JSON = json.dumps({
+    'result': 'ok', 'is_error': False, 'subtype': 'success', 'cost_usd': 0.0,
+    'duration_ms': 1, 'num_turns': 1, 'session_id': 's',
+})
+
+
+def _scaffold_git(cwd: Path, *args: str) -> str:
+    proc = run_on_own_time(
+        ['git', *args], budget=30, cwd=str(cwd),
+        env={**os.environ, 'GIT_CEILING_DIRECTORIES': str(cwd.resolve().parent)},
+    )
+    assert proc.returncode == 0, f'git {" ".join(args)} failed: {proc.stderr}'
+    return proc.stdout
+
+
+@pytest.mark.skipif(_skip_landlock(), reason=_LANDLOCK_SKIP_REASON)
+@pytest.mark.skipif(_skip_var_tmp(), reason=_VAR_TMP_SKIP_REASON)
+@pytest.mark.spawns_agent_cli
+class TestLandlockSandboxedConflictedMerge:
+    """A sandboxed agent resolves a NEW merge conflict and commits it cleanly.
+
+    The common dir's rr-cache is read-only to the sandbox, so under half-on
+    rerere the concluding commit died rc 139 and left MERGE_RR.lock plus a
+    dangling MERGE_RR record behind. Real production chain: compute_write_set
+    -> invoke_agent -> wrap_command -> build_landlock_command.
+    """
+
+    @pytest.mark.asyncio
+    async def test_agent_commits_conflicted_merge_without_rerere_debris(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ):
+        from orchestrator.agents import sandbox_dispatch
+        from orchestrator.agents.invoke import invoke_agent
+        from orchestrator.rebase_recovery import scan_merge_rr
+
+        # /var/tmp, never /tmp: landlock_exec blanket-grants /tmp, which would
+        # make rr-cache writable and this test vacuous.
+        base = Path(tempfile.mkdtemp(prefix='landlock-rerere-', dir='/var/tmp'))
+        try:
+            name = 'wt'
+            main, worktree, fake_home = self._scaffold(base, name)
+            monkeypatch.setenv('PATH', f'{base / "bin"}{os.pathsep}{os.environ.get("PATH", "")}')
+            monkeypatch.setenv('HOME', str(fake_home))
+            for var in ('DF_AGENT_CPU_NICE', 'DF_AGENT_CPU_GOVERN'):
+                monkeypatch.delenv(var, raising=False)
+            sandbox_dispatch.set_backend('landlock')
+            write_set = compute_write_set(worktree, task_id='1', home=fake_home)
+            extras = [str(p) for p in write_set.writable_paths()]
+
+            self._assert_rr_cache_denied(main, worktree, fake_home, extras)
+            assert _scaffold_git(worktree, 'config', '--get', 'rerere.enabled').strip() == 'true', (
+                'premise broken: git already reads rerere off in the env invoke_agent '
+                'inherits, so this test cannot observe invoke_agent turning it off'
+            )
+
+            result = await invoke_agent(
+                prompt='resolve', system_prompt='s', cwd=worktree, model='opus',
+                max_turns=1, max_budget_usd=0.01, timeout_seconds=60,
+                sandbox_modules=[], sandbox_extras=extras,
+            )
+
+            assert result.success, f'fake claude dispatch did not succeed: {result!r}'
+            rcs = dict(
+                item.split('=') for item in (worktree / '.task' / 'merge-rcs').read_text().split()
+            )
+            assert rcs['merge'] == '1', (
+                f'the merge must stop on a NEW conflict, or this test is vacuous: {rcs}'
+            )
+            assert rcs['add'] == '0', rcs
+            assert rcs['commit'] == '0', (
+                f'the concluding commit must succeed inside the sandbox: {rcs}'
+            )
+            admin = main / '.git' / 'worktrees' / name
+            assert not (admin / 'MERGE_RR.lock').exists(), 'stale MERGE_RR.lock left behind'
+            # A 0-byte MERGE_RR from the unsandboxed setup commit is legitimate;
+            # the defect is a RECORD.
+            assert scan_merge_rr(git_dir=admin, common_dir=main / '.git').records == ()
+            parents = _scaffold_git(worktree, 'rev-list', '--parents', '-n1', 'HEAD').split()
+            assert len(parents) == 3, f'expected a two-parent merge commit, got {parents}'
+            assert (worktree / 'f.txt').read_text() == _CONFLICT_RESOLVED
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    @staticmethod
+    def _scaffold(base: Path, name: str) -> tuple[Path, Path, Path]:
+        main = base / 'main'
+        main.mkdir()
+        _scaffold_git(main, 'init', '-q', '-b', 'main')
+        for key, value in (
+            ('user.email', 'landlock-rerere@test.invalid'),
+            ('user.name', 'Landlock Rerere Test'),
+            ('commit.gpgsign', 'false'),
+            ('rerere.enabled', 'true'),
+            ('rerere.autoupdate', 'true'),
+            ('gc.auto', '0'),
+            ('maintenance.auto', 'false'),
+        ):
+            _scaffold_git(main, 'config', key, value)
+        (main / 'f.txt').write_text(_CONFLICT_BASE)
+        _scaffold_git(main, 'add', 'f.txt')
+        _scaffold_git(main, 'commit', '-qm', 'base')
+
+        worktree = base / name
+        _scaffold_git(main, 'worktree', 'add', '-q', '-b', f'task/{name}', str(worktree), 'main')
+        (main / 'f.txt').write_text('1\nMAIN\n3\n')
+        _scaffold_git(main, 'commit', '-qam', 'main edit')
+        (worktree / 'f.txt').write_text('1\nTASK\n3\n')
+        _scaffold_git(worktree, 'commit', '-qam', 'task edit')
+
+        (base / '.task-meta' / name).mkdir(parents=True)
+        fake_home = base / 'home'
+        (fake_home / '.cache' / 'uv').mkdir(parents=True)
+        (fake_home / '.claude' / 'fleet').mkdir(parents=True)
+
+        bin_dir = base / 'bin'
+        bin_dir.mkdir()
+        agent = bin_dir / 'claude'
+        agent.write_text(
+            '#!/bin/sh\n'
+            'cat >/dev/null\n'
+            'git merge --no-ff main >/dev/null 2>&1; m=$?\n'
+            "printf '1\\nRESOLVED\\n3\\n' > f.txt\n"
+            'git add f.txt; a=$?\n'
+            'git commit --no-edit >/dev/null 2>&1; c=$?\n'
+            'mkdir -p .task\n'
+            'printf "merge=%s add=%s commit=%s\\n" "$m" "$a" "$c" > .task/merge-rcs\n'
+            f"printf '%s\\n' '{_AGENT_SUCCESS_JSON}'\n"
+        )
+        agent.chmod(0o755)
+        return main, worktree, fake_home
+
+    @staticmethod
+    def _assert_rr_cache_denied(
+        main: Path, worktree: Path, fake_home: Path, extras: list[str],
+    ) -> None:
+        """Premise guard: rr-cache really is read-only to this sandbox.
+
+        rr-cache is created OUTSIDE the sandbox first, so the denial below is a
+        landlock EACCES rather than ENOENT.
+        """
+        rr_cache = main / '.git' / 'rr-cache'
+        rr_cache.mkdir(exist_ok=True)
+        probe = rr_cache / 'premise-probe'
+        guard = run_on_own_time(
+            build_landlock_command(['mkdir', str(probe)], worktree, [], writable_extras=extras),
+            budget=15,
+            env={**os.environ, 'HOME': str(fake_home)},
+        )
+        assert guard.returncode != 0 and not probe.exists(), (
+            'premise broken: the sandbox could write rr-cache, so this test cannot '
+            f'observe the half-on rerere defect (rc={guard.returncode}, stderr={guard.stderr})'
+        )

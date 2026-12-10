@@ -26,7 +26,13 @@ from shared.project_layout import runs_db
 from orchestrator.evals.metrics import EvalMetrics
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.run_store import RunStore, ShadowCell
-from orchestrator.shadow_types import CostBasis, ReferenceKind, ShadowCellState, ShadowShape
+from orchestrator.shadow_types import (
+    CostBasis,
+    PlanSource,
+    ReferenceKind,
+    ShadowCellState,
+    ShadowShape,
+)
 
 PROJECT_ID = 'demo'
 CANDIDATE = 'glm-5.3-endpoint'
@@ -116,10 +122,12 @@ def seed_cell(store: RunStore, **overrides: Any) -> ShadowCell:
 
 def write_result(results_dir: Path, cell: ShadowCell, **metric_overrides: Any) -> Path:
     """Persist *cell*'s EvalResult; the metrics are usable unless overridden."""
+    return _save_result(results_dir, cell, {**USABLE_METRICS, **metric_overrides})
+
+
+def _save_result(results_dir: Path, cell: ShadowCell, measured: Mapping[str, Any]) -> Path:
     metrics = EvalMetrics(
-        **{**USABLE_METRICS, **metric_overrides},
-        shadow_cell_id=cell.cell_id,
-        reference_kind=cell.reference_kind,
+        **measured, shadow_cell_id=cell.cell_id, reference_kind=cell.reference_kind,
     )
     result = EvalResult(
         task_id=cell.task_id,
@@ -143,6 +151,49 @@ def seed_scored_cell(
     return scored
 
 
+@dataclass(frozen=True)
+class ConsequenceChain:
+    """One task's consequence legs: the architect cell and, when it planned, its leg 2."""
+
+    leg_one: ShadowCell
+    leg_two: ShadowCell | None
+
+
+def seed_consequence_chain(
+    project: SeededProject,
+    *,
+    terminal_kind: str,
+    leg_two_metrics: Mapping[str, Any] | None = None,
+    leg_two_reference: ReferenceKind = ReferenceKind.LANDED,
+    with_leg_two: bool = True,
+    **overrides: Any,
+) -> ConsequenceChain:
+    """A settled leg-1 architect cell resolved to *terminal_kind*, and optionally its leg 2.
+
+    Leg 1's result carries only what an architect run measures; leg 2 is linked
+    through ``parent_cell_id`` and scored on the implementer gates.
+    """
+    first = build_cell(shape=ShadowShape.ARCHITECT, **overrides)
+    leg_one = replace(
+        first,
+        result_path=_save_result(project.results_dir, first, {'terminal_kind': terminal_kind}),
+    )
+    project.store.insert_shadow_cell(leg_one)
+    if not with_leg_two:
+        return ConsequenceChain(leg_one, None)
+    leg_two = seed_scored_cell(
+        project,
+        metrics=leg_two_metrics,
+        shape=ShadowShape.ARCHITECT_CONSEQUENCE,
+        task_id=leg_one.task_id,
+        parent_cell_id=leg_one.cell_id,
+        plan_source=PlanSource.CANDIDATE,
+        reference_kind=leg_two_reference,
+        **overrides,
+    )
+    return ConsequenceChain(leg_one, leg_two)
+
+
 def seed_two_lines(project: SeededProject) -> ShadowCell:
     """Four metered pairs for CANDIDATE and two subscription pairs for OTHER_CANDIDATE.
 
@@ -159,12 +210,13 @@ def seed_two_lines(project: SeededProject) -> ShadowCell:
 
 async def seed_production_cost(
     db_path: Path, project_id: str, task_id: str, cost_usd: float, completed_at: datetime,
+    *, role: str = 'implementer',
 ) -> None:
     stamp = completed_at.astimezone(UTC).isoformat()
     async with CostStore(db_path) as costs:
         await costs.save_invocation(
             run_id='run-production', task_id=task_id, project_id=project_id,
-            account_name='max-a', model='opus', role='implementer',
+            account_name='max-a', model='opus', role=role,
             cost_usd=cost_usd, input_tokens=None, output_tokens=None,
             cache_read_tokens=None, cache_create_tokens=None, duration_ms=100,
             capped=False, started_at=stamp, completed_at=stamp,

@@ -1,591 +1,589 @@
-"""Lever-C drift-check detective (MQ-refactor task γ).
+"""Lever-C drift check: one commit's full gate on the local host and on a remote (task 11001).
 
-The drift-check runner (runs a local and a remote leg concurrently through
-:class:`~orchestrator.verify_runner.DriftDetector`, the local leg in the lane
-:func:`~orchestrator.merge_lane.liveness.drift_check_lane` picks) and the
-land-hook cadence gate; the remote-pool builder lives in
-:mod:`orchestrator.verify_hosts`.  A due check that cannot get both host slots,
-or a warm lane where a pool is configured, defers, and the gate re-arms it for
-the next landing.  The local trust-anchor verifies through the
-worker's injected :class:`~orchestrator.merge_lane.ports.VerifyPort`; this
-module never imports the worker.
+Every ``verify_drift_check_every_n_lands``-th counted landing makes one check
+owed (``drift_check_owed``), never more than one.  The next landing resting on
+a remote host's merge verify whose commit is on main settles it:
+:class:`DriftCheck` samples that commit (``drift_check_sampled``).  When the
+gate breadth is full, the remote verdict is accepted as that host's leg;
+otherwise that leg runs too.
 
-Note: despite both being off-serial-lane detective controls spawned from the
-same 'done'-land hook, :func:`_run_drift_check` does NOT call
-``_run_cold_shadow_verify`` or ``_run_shadow_compare`` (in
-:mod:`orchestrator.merge_lane.shadow`) — drift-check and shadow-compare are
-independent sibling detectives, not caller/callee.
+The legs run through :class:`~orchestrator.verify_runner.DriftDetector`, which
+compares them and re-runs a failing leg once on its own host.  A recorded leg
+returns its persisted result.  A leg still owed waits for its host's next free
+slot through the :class:`~orchestrator.verify_runner.HostAllocator` claimant
+queue, ahead of any queued merge, and holds the slot only while it runs; the
+local leg verifies in the lane
+:func:`~orchestrator.merge_lane.liveness.drift_check_lane` picks.  The owed
+check, its sample and each leg's result persist through
+:class:`~orchestrator.merge_lane.drift_state.DriftStateStore`, so a restart
+resumes on the same commit with only the legs still owed (:meth:`DriftCheck.resume`).
+
+A leg honours the halts a merge dispatch honours (operator halt, the restart
+drain's admission halt), checked before it claims and again once the slot is
+handed over.  A remote leg whose host is quarantined or no longer a verify
+host moves to an eligible remote, persisted on the sample.  A halted leg, a
+remote leg with no claimable host, or a local leg whose warm lane cannot be
+seeded runs nothing, holds nothing and stays owed for the next landing.  A remote that raises
+RunnerUnavailable is benched before its slot is released.  The env probes
+run once at the tick that owes a check, against a remote named without a
+lease, so they take no slot.
+
+This module reaches the lane only through :class:`DriftCheckPorts`.
 """
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
-import json
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from enum import Enum
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
+from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WarmSeedUnavailable
+from orchestrator.merge_lane.drift_state import DriftCheckState, DriftSample, DriftStateStore
 from orchestrator.merge_lane.liveness import drift_check_lane
-from orchestrator.merge_lane.types import MergeRequest
+from orchestrator.merge_lane.types import LeaseActivity, LeaseRow
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
+from orchestrator.verify_plan import effective_merge_module_configs, merge_breadth_is_full
 from orchestrator.verify_runner import (
+    DriftCheckResult,
     DriftDetector,
     HostAllocator,
     HostLease,
     LocalRunner,
+    MergeVerifySpec,
+    RunnerUnavailable,
     RunnerUnavailableSink,
-    VerifyRunner,
     VerifyRunnerPool,
     build_merge_verify_spec,
 )
 
 if TYPE_CHECKING:
+    from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.ports import VerifyPort
-    from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
-# How long a due drift check waits for both host slots before it defers.  It
-# must outlast the landing merge's own host lease, which
-# merge_lane/worker.py::SpeculativeMergeWorker._finalize_inflight releases only
-# in its finally, after this land hook, refresh_warm_base and the CAS walk.
-_DRIFT_HOST_SETTLE_SECS = 600.0
-_DRIFT_HOST_POLL_SECS = 5.0
-
-
-# ---------------------------------------------------------------------------
-# Lever-C drift-check cadence persistence (task 2886 fix 1a)
-#
-# Modelled on merge_lane/shadow.py::ShadowCompareState and its
-# _load_shadow_compare_state / _save_shadow_compare_state.  The drift-check
-# land counter was a worker-level in-memory int (``worker._drift_land_count``)
-# that the ~8h fleet redeploy resets to 0 before it ever reaches
-# ``verify_drift_check_every_n_lands`` (default 20) — which is exactly why the
-# drift check has NEVER fired in any runs.db.  Persisting the counter to
-# ``project_root/data/orchestrator/drift_check_state.json`` makes the cadence
-# survive restarts.  The runner quarantine set is deliberately NOT persisted:
-# the dedup'd open L1 verify_drift_divergence escalation is the cross-restart
-# guard (see merge_lane/host_quarantine.py::HostQuarantine.__init__ RESTART
-# RE-TRUST WINDOW note).
-# ---------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class DriftCheckState:
-    """Persisted cadence state for the Lever-C drift check.
-
-    Stored as JSON at
-    ``config.project_root/data/orchestrator/drift_check_state.json`` so the
-    drift-check cadence survives orchestrator restarts (the ~8h fleet redeploy
-    otherwise resets the in-memory ``worker._drift_land_count`` before it ever
-    reaches ``verify_drift_check_every_n_lands``).
-
-    Fields:
-        land_count: Count of successful ('done') lands observed so far.
-            Additive across the worker lifetime (never reset or decremented),
-            mirroring the in-memory ``worker._drift_land_count`` it supersedes.
-        consecutive_deferrals: Consecutive due checks that never ran their
-            legs (:class:`DriftDeferralCause`).  Greater than 0 means a check
-            is overdue and fires at the next land; reset when a check starts
-            its legs.
-    """
-
-    land_count: int = 0
-    consecutive_deferrals: int = 0
-
-    def is_due(self, every_n: int) -> bool:
-        """The firing rule: a cadence multiple, or a deferred check still owed."""
-        return self.consecutive_deferrals > 0 or self.land_count % every_n == 0
-
-    def after_land(self) -> DriftCheckState:
-        return dataclasses.replace(self, land_count=self.land_count + 1)
-
-    def after_deferral(self) -> DriftCheckState:
-        return dataclasses.replace(
-            self, consecutive_deferrals=self.consecutive_deferrals + 1,
-        )
-
-    def after_start(self) -> DriftCheckState:
-        return dataclasses.replace(self, consecutive_deferrals=0)
-
-
-def _load_drift_check_state(path: Path) -> DriftCheckState:
-    """Load the drift-check cadence state from a JSON file.
-
-    Fail-safe: returns a default ``DriftCheckState()`` on any error (file not
-    found, unreadable, unparseable JSON, or missing/wrong-typed keys) so the
-    orchestrator never fails to start due to a corrupt state file.  A file
-    written before ``consecutive_deferrals`` existed loads with 0 deferrals.
-    Modelled on merge_lane/shadow.py::_load_shadow_compare_state.
-
-    Args:
-        path: Path to the JSON state file (typically
-            ``config.project_root/data/orchestrator/drift_check_state.json``).
-
-    Returns:
-        The persisted state, or ``DriftCheckState(0)`` on any failure.
-    """
-    try:
-        data = json.loads(path.read_text())
-        return DriftCheckState(
-            land_count=int(data['land_count']),
-            consecutive_deferrals=int(data.get('consecutive_deferrals', 0)),
-        )
-    except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError, ValueError):
-        return DriftCheckState()
-
-
-def _save_drift_check_state(path: Path, state: DriftCheckState) -> None:
-    """Persist the drift-check cadence state to a JSON file.
-
-    Creates parent directories as needed.  Modelled on
-    merge_lane/shadow.py::_save_shadow_compare_state.
-
-    Args:
-        path: Destination path for the JSON state file.
-        state: The :class:`DriftCheckState` to serialise.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(dataclasses.asdict(state)))
-
-
-def _record_drift_deferral(path: Path | None) -> int:
-    """Persist one more consecutive deferral; the new count (1 with no state file)."""
-    if path is None:
-        return 1
-    state = _load_drift_check_state(path).after_deferral()
-    _save_drift_check_state(path, state)
-    return state.consecutive_deferrals
-
-
-def _record_drift_start(path: Path | None) -> int:
-    """Clear the deferral count once a check starts its legs; the count it cleared."""
-    if path is None:
-        return 0
-    state = _load_drift_check_state(path)
-    if state.consecutive_deferrals > 0:
-        _save_drift_check_state(path, state.after_start())
-    return state.consecutive_deferrals
-
-
-class _HeldHostLeases:
-    """The host-slot leases one drift check still holds; each is released once.
-
-    ``HostAllocator.release`` keys on slot state, not lease identity, so a
-    second release of a lease whose slot was since re-acquired would free the
-    new occupant.  A lease is forgotten before it is released.
-    """
-
-    def __init__(self, allocator: HostAllocator) -> None:
-        self._allocator = allocator
-        self._held: list[HostLease] = []
-
-    def hold(self, *leases: HostLease | None) -> None:
-        self._held.extend(lease for lease in leases if lease is not None)
-
-    def seat(self, lease: HostLease, runner: VerifyRunner) -> None:
-        """Put *runner* on held *lease*'s slot, so the end of its leg releases it."""
-        self._held[self._held.index(lease)] = dataclasses.replace(lease, runner=runner)
-
-    async def release_leg(self, runner: VerifyRunner) -> None:
-        """Release the lease whose runner just ended its leg; idempotent."""
-        lease = next((held for held in self._held if held.runner is runner), None)
-        if lease is not None:
-            self._held.remove(lease)
-            await self._allocator.release(lease)
-
-    async def release_remaining(self) -> None:
-        while self._held:
-            await self._allocator.release(self._held.pop())
-
-
-async def _try_acquire_drift_hosts(
-    allocator: HostAllocator,
-) -> tuple[HostLease, HostLease] | None:
-    """One all-or-nothing attempt: (local, remote) leases, or None holding neither.
-
-    The local lease claims the slot with no runner yet: the local leg's runner
-    needs its worktree, which is built only once both slots are held (see
-    :meth:`_HeldHostLeases.seat`), so a busy-slot deferral costs no git work.
-    """
-    remote = allocator.acquire_remote()
-    if remote is None:
-        return None
-    local = allocator.acquire_local(lambda: None)
-    if local is None:
-        await allocator.release(remote)
-        return None
-    return local, remote
-
-
-async def _acquire_drift_hosts(
-    allocator: HostAllocator,
-    *,
-    settle_secs: float,
-    poll_secs: float,
-) -> tuple[HostLease, HostLease] | None:
-    """Both host slots, retried for *settle_secs*; None if they never came free.
-
-    A waiting check holds no slot.  ``settle_secs=0`` makes exactly one attempt.
-    """
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + settle_secs
-    while True:
-        leases = await _try_acquire_drift_hosts(allocator)
-        if leases is not None or loop.time() >= deadline:
-            return leases
-        await asyncio.sleep(poll_secs)
-
-
-class DriftDeferralCause(Enum):
-    """Why a due drift check never ran its legs; ``text`` is how its log line says so."""
-
-    HOST_SLOTS_BUSY = ('host_slots_busy', 'host slots stayed busy')
-    NO_WARM_LANE = ('no_warm_lane', 'no warm lane could be seeded')
-
-    text: str
-
-    def __new__(cls, value: str, text: str) -> DriftDeferralCause:
-        member = object.__new__(cls)
-        member._value_ = value
-        member.text = text
-        return member
+_LegRun = Callable[[str, MergeVerifySpec], Awaitable[VerifyResult]]
 
 
 @dataclass(frozen=True)
-class _DriftDeferral:
-    """A due drift check that never ran its legs: its cause, and what the cause reported."""
+class DriftCheckPorts:
+    """What the drift check reads from the lane, each resolved when it is used, and how it
+    waits (*sleep*) before it reports an overdue slot claim."""
 
-    cause: DriftDeferralCause
-    detail: str | None = None
-
-    def describe(self) -> str:
-        return self.cause.text if self.detail is None else f'{self.cause.text} ({self.detail})'
-
-
-def _report_drift_deferral(
-    event_store: EventStore | None,
-    req: MergeRequest,
-    merge_commit: str,
-    allocator: HostAllocator,
-    deferral: _DriftDeferral,
-    consecutive: int,
-) -> None:
-    """Log the deferral (INFO for the first of a run, DEBUG after) and emit its event."""
-    hosts = allocator.host_states()
-    logger.log(
-        logging.INFO if consecutive == 1 else logging.DEBUG,
-        'Drift check deferred for task %s / commit %s: %s '
-        '(%d consecutive deferral(s)); re-armed for the next landing. Hosts: %s',
-        req.task_id, merge_commit, deferral.describe(), consecutive, hosts,
-    )
-    if event_store is not None:
-        event_store.emit(
-            EventType.drift_check_deferred,
-            task_id=req.task_id,
-            data={
-                'merge_sha': merge_commit,
-                'consecutive_deferrals': consecutive,
-                'hosts': hosts,
-                'cause': deferral.cause.value,
-                'detail': deferral.detail,
-            },
-        )
+    git_ops: Callable[[], GitOps]
+    allocator: Callable[[OrchestratorConfig], HostAllocator]
+    verifier: Callable[[], VerifyPort]
+    event_store: Callable[[], EventStore | None]
+    escalation_queue: Callable[[], Any]
+    on_unavailable: RunnerUnavailableSink
+    halted: Callable[[], bool]
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
-def _report_drift_start(req: MergeRequest, merge_commit: str, cleared: int) -> None:
-    if cleared:
-        logger.info(
-            'Drift check for task %s / commit %s running after %d deferred landing(s)',
-            req.task_id, merge_commit, cleared,
-        )
+class _DriftLegRunner:
+    """One drift leg as the VerifyRunner DriftDetector runs: *run* is what running it does."""
+
+    is_local: ClassVar[bool]
+
+    def __init__(self, name: str, run: _LegRun) -> None:
+        self.name = name
+        self._run = run
+
+    async def health(self) -> bool:
+        return True
+
+    async def run_merge_verify(self, merge_sha: str, spec: MergeVerifySpec) -> VerifyResult:
+        return await self._run(merge_sha, spec)
 
 
-async def _run_drift_legs(
-    wt: Path,
-    leases: tuple[HostLease, HostLease],
-    held: _HeldHostLeases,
-    req: MergeRequest,
-    merge_commit: str,
-    escalation_queue: Any,
-    event_store: EventStore | None,
-    quarantine: Callable[[str], None],
-    *,
-    verifier: VerifyPort,
-    on_unavailable: RunnerUnavailableSink | None,
-) -> None:
-    """Run the local leg in *wt* and the remote leg on its lease, and compare them."""
-    local_slot, remote_lease = leases
-    # FULL-GATE drift spec (task 2886 fix 1b, PRD §8δ): the drift check
-    # re-dispatches this spec to BOTH the local trust-anchor and the
-    # eligible remote and alarms on divergence.  Re-dispatching the SAME
-    # scoped/no-source spec that produced a trivial pass would trivially
-    # pass on both hosts and structurally cannot catch the trivial-pass
-    # divergence class.  Forcing task_files=None runs the complete
-    # workspace gate (verify.py task_files=None path) on both hosts so a
-    # genuine divergence is observable.  This deliberately does NOT
-    # derive/scope task_files (unlike merge_lane/post_merge_verify.py::run_post_merge_verify's serial-lane
-    # dispatching-host derivation) — the derivation gate is intentionally
-    # dropped here.  task_files_tuple stays None so BOTH the spec and the
-    # LocalRunner below run the whole suite.
-    task_files_tuple = None
-    spec = build_merge_verify_spec(req.config, req.module_configs, task_files_tuple)
-    local_runner = LocalRunner(
-        wt, req.config, req.module_configs, task_files_tuple,
-        run_scoped=verifier.run_scoped,
-        run_unscoped=verifier.run_unscoped_typechecks,
-        task_id=req.task_id,
-    )
-    held.seat(local_slot, local_runner)
-    pool = VerifyRunnerPool(
-        [local_runner, remote_lease.runner],
-        event_store=event_store,
-        task_id=req.task_id,
-        on_unavailable=on_unavailable,
+class _LocalLegRunner(_DriftLegRunner):
+    is_local: ClassVar[bool] = True
+
+
+class _RemoteLegRunner(_DriftLegRunner):
+    is_local: ClassVar[bool] = False
+
+
+class _DriftLegHeld(Exception):
+    """A leg that ran nothing and holds no slot, and stays owed: *reason* says why."""
+
+
+async def _never_run(_merge_sha: str, _spec: MergeVerifySpec) -> VerifyResult:
+    raise AssertionError('the env check never runs a merge verify')
+
+
+def _recorded(result: VerifyResult) -> _LegRun:
+    """A leg run that runs nothing and returns the leg's recorded *result*."""
+    async def run(_merge_sha: str, _spec: MergeVerifySpec) -> VerifyResult:
+        return result
+    return run
+
+
+def _accepted_first_leg(verdict: VouchingVerdict, host: str) -> VerifyResult:
+    """The landing verify's pass, taken as *host*'s leg: a landing rests only on a green."""
+    return VerifyResult(
+        passed=True, test_output='', lint_output='', type_output='',
+        summary=f'accepted: request {verdict.request_id} passed its merge verify on {host}',
+        failing_leg_categories=[], incomplete_causes=[],
     )
 
-    # Cadence is already enforced upstream in _maybe_run_drift_check
-    # (DriftCheckState.is_due).  DriftDetector.should_sample is
-    # never called on this path, so omitting every_n_lands here keeps a
-    # single source of truth and avoids a dead duplicate cadence value.
-    detector = DriftDetector(
-        pool,
-        event_store=event_store,
-        escalation_queue=escalation_queue,
-        task_id=req.task_id,
+
+def _sample_for(
+    config: OrchestratorConfig, verdict: VouchingVerdict, host: str, task_id: str,
+) -> DriftSample:
+    """The sample *verdict* settles; its leg is accepted when the gate breadth is full."""
+    return DriftSample(
+        merge_sha=verdict.merge_sha,
+        task_id=task_id,
+        request_id=verdict.request_id,
+        first_host=host,
+        remote=_accepted_first_leg(verdict, host) if merge_breadth_is_full(config) else None,
     )
-    await detector.check_env_safely(req.config.verify_env_probes)
-    # Capture the eligible remote BEFORE check() so we can propagate its
-    # name even after the pool quarantines it (eligible_remote() returns
-    # None after quarantine).
-    eligible_before = pool.eligible_remote()
-    result = await detector.check(
-        merge_commit, spec, on_leg_done=held.release_leg,
-    )
-    if result.quarantined and eligible_before is not None:
-        quarantine(eligible_before.name)
 
 
-async def _run_drift_check_once(
-    git_ops: GitOps,
-    req: MergeRequest,
-    merge_commit: str,
-    escalation_queue: Any,
-    event_store: EventStore | None,
-    quarantine: Callable[[str], None],
-    *,
-    verifier: VerifyPort,
-    allocator: HostAllocator,
-    on_unavailable: RunnerUnavailableSink | None,
-    state_path: Path | None,
-    host_settle_secs: float,
-    host_poll_secs: float,
-) -> _DriftDeferral | None:
-    """Acquire both host slots and the local leg's lane, then run both legs.
+def _host_line(host: dict) -> str:
+    quarantined = ', quarantined' if host['quarantined'] else ''
+    return f"{host['name']} ({host['slot_state']}{quarantined})"
 
-    Returns the deferral when the check never ran its legs, or None once they
-    ran.  Every slot it took is released before it returns.
+
+def _hosts_line(allocator: HostAllocator) -> str:
+    """Each host's slot state and quarantine, as one log fragment."""
+    return '; '.join(_host_line(host) for host in allocator.host_states())
+
+
+def _starved_waits_on(
+    sample: DriftSample | None, allocator: HostAllocator, running_on: list[str],
+) -> str:
+    """What a starved check waits on: a sample to settle it, or its pending legs' hosts.
+
+    *running_on* names the hosts whose slot a leg holds now, so a leg that is
+    verifying reads apart from one still waiting for its slot.
     """
-    held = _HeldHostLeases(allocator)
-    try:
-        leases = await _acquire_drift_hosts(
-            allocator, settle_secs=host_settle_secs, poll_secs=host_poll_secs,
+    hosts = f'(hosts: {_hosts_line(allocator)})'
+    if sample is None:
+        return (
+            "it is unsampled: no landing has rested on a remote host's verdict on main "
+            f'since it fell owed {hosts}'
         )
-        if leases is None:
-            return _DriftDeferral(DriftDeferralCause.HOST_SLOTS_BUSY)
-        held.hold(*leases)
-        async with drift_check_lane(git_ops, merge_commit) as wt:
-            _report_drift_start(req, merge_commit, _record_drift_start(state_path))
-            await _run_drift_legs(
-                wt, leases, held, req, merge_commit,
-                escalation_queue, event_store, quarantine,
-                verifier=verifier, on_unavailable=on_unavailable,
-            )
-    except WarmSeedUnavailable as unseeded:
-        return _DriftDeferral(DriftDeferralCause.NO_WARM_LANE, str(unseeded))
-    finally:
-        await held.release_remaining()
+    legs = [str(leg) for leg in sample.pending_legs]
+    running = f'a leg is running on {running_on}' if running_on else 'no leg holds a slot'
+    return (
+        f'commit {sample.merge_sha} still owes legs {legs}, its remote leg on {sample.remote_host}; '
+        f'{running} {hosts}'
+    )
+
+
+def _unclaimable_because(allocator: HostAllocator, host: str) -> str | None:
+    """Why remote *host*'s slot cannot be claimed; None when it can.
+
+    A busy or parked host can: its slot is handed over when it frees.
+    """
+    if allocator.remote_runner(host) is None:
+        return 'no longer a verify host'
+    if allocator.is_quarantined(host):
+        return 'quarantined'
     return None
 
 
-async def _run_drift_check(
-    git_ops: GitOps,
-    req: MergeRequest,
-    merge_commit: str,
-    escalation_queue: Any,
-    event_store: EventStore | None,
-    quarantine: Callable[[str], None],
-    *,
-    verifier: VerifyPort,
-    allocator: HostAllocator,
-    on_unavailable: RunnerUnavailableSink | None = None,
-    state_path: Path | None = None,
-    host_settle_secs: float = _DRIFT_HOST_SETTLE_SECS,
-    host_poll_secs: float = _DRIFT_HOST_POLL_SECS,
-) -> None:
-    """Drift detective control: run DriftDetector.check on a local and a remote leg.
+def _owed_remote_leg_unclaimable_because(allocator: HostAllocator, sample: DriftSample) -> str | None:
+    """Why *sample*'s owed remote leg cannot claim its host; None when it can or is recorded."""
+    if sample.remote is not None:
+        return None
+    return _unclaimable_because(allocator, sample.remote_host)
 
-    Mirrors ``_run_cold_shadow_verify`` / ``_run_shadow_compare`` as an
-    off-serial-lane detective control (spawned via :func:`_maybe_run_drift_check`).
-    Waits up to *host_settle_secs* for both host slots, then enters the local
-    leg's lane (:func:`~orchestrator.merge_lane.liveness.drift_check_lane`:
-    warm-seeded where a warm-lane pool is configured, else a cold throwaway
-    under its task-3018 lane flock), builds a 2-host pool (local trust-anchor +
-    eligible remote), runs ``DriftDetector.check_env_safely`` and then
-    ``check``, and hands any quarantined remote name to *quarantine* (the
-    lane's ``HostQuarantine.quarantine_divergent``, which takes it out of the
-    shared set the allocator dispatches from).
 
-    Each host slot is released the moment its own leg ends; the rest are
-    released before the check returns, and the lane removes its own tree.  The
-    check DEFERS, running no leg, when the slots never come free or, where a
-    pool is configured, no warm lane can be seeded (a deferral there builds no
-    cold tree): it records the deferral in *state_path* and emits
-    ``drift_check_deferred`` naming its :class:`DriftDeferralCause` and that
-    cause's detail, after its slots are released.  Exceptions are caught and
-    logged so this detective control never crashes the worker.
+def _same_sample(left: DriftSample, right: DriftSample) -> bool:
+    return (left.merge_sha, left.request_id) == (right.merge_sha, right.request_id)
 
-    Args:
-        git_ops: Live :class:`~orchestrator.git_ops.GitOps` instance.
-        req: The :class:`MergeRequest` that just landed (config, task_files, …).
-        merge_commit: The just-landed merge commit SHA.
-        escalation_queue: Live escalation queue (None-safe: passed to DriftDetector).
-        event_store: Optional event store (None-safe: passed to DriftDetector).
-        quarantine: The divergence sink; a quarantined remote name is handed
-            to it so subsequent dispatches skip the diverged remote.
-        allocator: Worker-lifetime :class:`~orchestrator.verify_runner.HostAllocator`
-            (β decision 5), from which both host slots are acquired.
-        verifier: The worker's :class:`~orchestrator.merge_lane.ports.VerifyPort`;
-            the local trust-anchor runs its scoped verify and unscoped type-checks.
-        on_unavailable: Where the remote leg's RunnerUnavailable is reported
-            (the worker's bench); the check itself stays INCONCLUSIVE.
-        state_path: The persisted :class:`DriftCheckState`, where a deferral is
-            recorded and cleared; None counts nothing.
-        host_settle_secs: How long to wait for both host slots before deferring.
-        host_poll_secs: How often to retry the slots while waiting.
+
+@dataclass(frozen=True)
+class _SampleRun:
+    """One run of a sample's legs: the full gate (task 2886 fix 1b) and the hosts it runs on.
+
+    The spec is built from config alone, so no landing's task scope narrows
+    it and a resumed check needs no request.
     """
-    try:
-        deferral = await _run_drift_check_once(
-            git_ops, req, merge_commit, escalation_queue, event_store, quarantine,
-            verifier=verifier, allocator=allocator, on_unavailable=on_unavailable,
-            state_path=state_path,
-            host_settle_secs=host_settle_secs, host_poll_secs=host_poll_secs,
-        )
-        if deferral is not None:
-            _report_drift_deferral(
-                event_store, req, merge_commit, allocator, deferral,
-                _record_drift_deferral(state_path),
+
+    config: OrchestratorConfig
+    sample: DriftSample
+    allocator: HostAllocator
+    module_configs: list[ModuleConfig]
+    spec: MergeVerifySpec
+
+    @classmethod
+    def of(cls, config: OrchestratorConfig, sample: DriftSample, allocator: HostAllocator) -> _SampleRun:
+        registry = list(config.module_configs_or_empty.values())
+        module_configs = effective_merge_module_configs(config, registry)
+        spec = build_merge_verify_spec(config, module_configs, None)
+        return cls(config, sample, allocator, module_configs, spec)
+
+    def host(self, leg: DriftLeg) -> str:
+        return self.allocator.local_name if leg is DriftLeg.LOCAL else self.sample.remote_host
+
+
+@dataclass(eq=False)
+class _HeldLease:
+    """A slot one of the drift check's legs holds, and the sample it runs."""
+
+    lease: HostLease
+    sample: DriftSample
+
+
+@dataclass(frozen=True)
+class _DriftLegProbe:
+    """:class:`~orchestrator.drift_conclusion.DivergenceProbe` over one sample's hosts.
+
+    A re-run claims its host's next free slot afresh, as a leg's own run does,
+    and persists nothing.  An unavailable remote, already benched on its slot,
+    re-runs to no verdict.
+    """
+
+    run_on_slot: Callable[[DriftLeg, str], Awaitable[VerifyResult]]
+    git_ops: GitOps
+
+    async def rerun(self, leg: DriftLeg, sha: str) -> VerifyResult | None:
+        try:
+            return await self.run_on_slot(leg, sha)
+        except RunnerUnavailable:
+            if leg is DriftLeg.LOCAL:
+                raise
+            return None
+
+    async def descendant_tip(self, sha: str) -> str | None:
+        tip = await self.git_ops.get_main_sha()
+        if tip != sha and await self.git_ops.is_ancestor_checked(sha, tip) is True:
+            return tip
+        return None
+
+
+class DriftCheck:
+    """The lane's one drift check: owed by the cadence, sampled from a remote verdict,
+    its legs run on claimed host slots."""
+
+    def __init__(self, store: DriftStateStore, ports: DriftCheckPorts) -> None:
+        self._store = store
+        self._ports = ports
+        self._legs: asyncio.Task[None] | None = None
+        self._env_checks: set[asyncio.Task[None]] = set()
+        self._held: list[_HeldLease] = []
+
+    async def note_landing(
+        self,
+        config: OrchestratorConfig,
+        verdict: VouchingVerdict | None,
+        *,
+        task_id: str,
+        counted: bool,
+    ) -> asyncio.Task[None] | None:
+        """Count a landing, sample its resting *verdict* when it settles the owed check, run the legs.
+
+        Only a *counted* landing ticks the cadence.  Returns the running legs'
+        task, or None when there is nothing to run.  A no-op when Lever C is
+        off or the cadence is not positive; never raises.
+        """
+        every_n = config.verify_drift_check_every_n_lands
+        if not config.enabled_verify_runners or every_n <= 0:
+            return None
+        try:
+            state = self._store.load()
+            if counted:
+                state = self._counted(config, state, verdict, task_id)
+            if state.owed and state.sample is None and verdict is not None:
+                state = await self._sampled(config, verdict, task_id)
+            return self._run_legs(config, state)
+        except Exception:
+            logger.warning(
+                'Drift check bookkeeping failed for task %s; ignoring (detective control)',
+                task_id, exc_info=True,
             )
-    except Exception:
+            return None
+
+    def resume(self, config: OrchestratorConfig) -> asyncio.Task[None] | None:
+        """Run the legs a persisted sample still owes, as at startup; None when there are none."""
+        if not config.enabled_verify_runners or config.verify_drift_check_every_n_lands <= 0:
+            return None
+        return self._run_legs(config, self._store.load())
+
+    def lease_rows(self, is_quarantined: Callable[[str], bool]) -> list[LeaseRow]:
+        """One row per host slot a drift leg holds right now."""
+        return [
+            LeaseRow(
+                host=held.lease.name,
+                task_id=held.sample.task_id,
+                request_id=held.sample.request_id,
+                activity=LeaseActivity.DRIFT_CHECK,
+                host_quarantined=is_quarantined(held.lease.name),
+            )
+            for held in self._held
+        ]
+
+    async def stop(self) -> None:
+        """Cancel the running legs and env probes; a cancelled leg stays owed."""
+        running = {task for task in (self._legs, *self._env_checks) if task is not None and not task.done()}
+        for task in running:
+            task.cancel()
+        if running:
+            await asyncio.wait(running)
+
+    def _counted(
+        self,
+        config: OrchestratorConfig,
+        state: DriftCheckState,
+        verdict: VouchingVerdict | None,
+        task_id: str,
+    ) -> DriftCheckState:
+        ticked = state.after_land(config.verify_drift_check_every_n_lands)
+        self._store.save(ticked)
+        self._report_if_starved(config, ticked)
+        if ticked.owed and not state.owed:
+            self._emit(EventType.drift_check_owed, task_id, {
+                'merge_sha': None if verdict is None else verdict.merge_sha,
+                'land_count': ticked.land_count,
+            })
+            self._probe_envs(config, task_id)
+        return ticked
+
+    def _report_if_starved(self, config: OrchestratorConfig, state: DriftCheckState) -> None:
+        if not state.starved(config.verify_drift_check_every_n_lands):
+            return
         logger.warning(
-            'Drift check failed for task %s / commit %s; ignoring (detective control)',
-            req.task_id, merge_commit,
-            exc_info=True,
+            'Drift check starved: owed for %d counted landings past the one that owed it '
+            '(cadence %d); %s',
+            state.owed_landings, config.verify_drift_check_every_n_lands,
+            _starved_waits_on(
+                state.sample, self._ports.allocator(config), [held.lease.name for held in self._held],
+            ),
         )
 
-
-def _advance_land_count(path: Path | None, in_memory_count: int) -> DriftCheckState:
-    """The state with this landing counted, persisted to *path* when there is one.
-
-    The persisted DriftCheckState (task 2886 fix 1a) survives the ~8h fleet
-    redeploy that reset the in-memory counter before it ever reached every_n.
-    With no *path* (a bare-harness worker) the landing is counted onto
-    *in_memory_count* alone, so no deferral can be carried.
-    """
-    if path is None:
-        return DriftCheckState(land_count=in_memory_count).after_land()
-    state = _load_drift_check_state(path).after_land()
-    _save_drift_check_state(path, state)
-    return state
-
-
-def _spawn_drift_task(
-    worker: SpeculativeMergeWorker, coro: Coroutine[Any, Any, None],
-) -> asyncio.Task[None] | None:
-    """Schedule *coro* with a strong reference held until it finishes."""
-    task = asyncio.create_task(coro)
-    if not isinstance(task, asyncio.Task):
-        # create_task was intercepted (e.g. by a test mock) and did not
-        # schedule coro.  Close it here to prevent
-        # "coroutine was never awaited" RuntimeWarning from leaking into
-        # unrelated tests (pyproject.toml converts those warnings to errors).
-        coro.close()
-        return None
-    # asyncio keeps only a weak ref to Tasks, so without this the drift
-    # detective could be GC'd mid-run.  Mirrors _shadow_compare_tasks.
-    worker._drift_check_tasks.add(task)
-    task.add_done_callback(lambda t: worker._drift_check_tasks.discard(t))
-    return task
-
-
-async def _maybe_run_drift_check(
-    worker: SpeculativeMergeWorker,
-    git_ops: GitOps,
-    req: MergeRequest,
-    merge_commit: str,
-    *,
-    verifier: VerifyPort,
-    host_settle_secs: float = _DRIFT_HOST_SETTLE_SECS,
-) -> asyncio.Task[None] | None:
-    """Cadence gate + off-serial-lane spawn for the Lever C drift detective.
-
-    Called from merge_lane/worker.py::SpeculativeMergeWorker._finalize_inflight
-    on every successful ('done') land, immediately after
-    ``_maybe_schedule_shadow_compare``.  Returns immediately: the spawned
-    drift-check Task when one is due, otherwise None.
-
-    Firing rule: :meth:`DriftCheckState.is_due` — every
-    ``config.verify_drift_check_every_n_lands`` lands, and at every land after a
-    check deferred for want of host slots, until one runs.  A due land while a
-    drift check is already in flight (running, or waiting for its slots)
-    spawns nothing: that check serves it.  No-op when
-    ``config.enabled_verify_runners`` is empty (Lever C off) or when
-    ``verify_drift_check_every_n_lands`` is 0 or negative (guards against
-    ``ZeroDivisionError`` for a mocked/hand-built config that bypasses
-    ``OrchestratorConfig``'s ``ge=1`` field validation).
-
-    Args:
-        worker: Live :class:`SpeculativeMergeWorker` instance.
-        git_ops: Live :class:`~orchestrator.git_ops.GitOps` instance.
-        req: The :class:`MergeRequest` that just landed.
-        merge_commit: The just-landed merge commit SHA.
-        verifier: The worker's :class:`~orchestrator.merge_lane.ports.VerifyPort`,
-            handed on to :func:`_run_drift_check`.
-        host_settle_secs: How long the spawned check waits for both host slots.
-    """
-    if not req.config.enabled_verify_runners:
-        return None
-    every_n = req.config.verify_drift_check_every_n_lands
-    if every_n <= 0:
-        # OrchestratorConfig enforces ge=1 at construction, but req.config is
-        # frequently a MagicMock/hand-built stand-in in tests (and could in
-        # principle be mutated post-construction) — guard here too so a
-        # misconfigured/mocked 0-or-negative value degrades to "disabled"
-        # instead of raising ZeroDivisionError on every land.  Mirrors the
-        # every_n > 0 guard in _safety_valve_due (merge_liveness.py).
-        return None
-
-    state = _advance_land_count(worker._drift_state_path, worker._drift_land_count)
-    worker._drift_land_count = state.land_count
-    if not state.is_due(every_n):
-        return None
-    if worker._drift_check_tasks:
-        logger.debug(
-            'Drift check due at commit %s is served by the one already in flight',
-            merge_commit,
+    def _probe_envs(self, config: OrchestratorConfig, task_id: str) -> None:
+        """Compare the hosts' environments in the background, leasing no slot."""
+        allocator = self._ports.allocator(config)
+        remote = allocator.unleased_remote()
+        if not config.verify_env_probes or remote is None:
+            return
+        pool = VerifyRunnerPool([_LocalLegRunner(allocator.local_name, _never_run), remote])
+        detector = DriftDetector(
+            pool,
+            event_store=self._ports.event_store(),
+            escalation_queue=self._ports.escalation_queue(),
+            task_id=task_id,
         )
+        task = asyncio.create_task(detector.check_env_safely(config.verify_env_probes))
+        self._env_checks.add(task)
+        task.add_done_callback(self._env_checks.discard)
+
+    async def _sampled(
+        self, config: OrchestratorConfig, verdict: VouchingVerdict, task_id: str,
+    ) -> DriftCheckState:
+        host = await self._settling_host(config, verdict)
+        state = self._store.load()
+        if host is None or not state.owed or state.sample is not None:
+            return state
+        sample = _sample_for(config, verdict, host, task_id)
+        state = state.with_sample(sample)
+        self._store.save(state)
+        self._emit(EventType.drift_check_sampled, task_id, {
+            'merge_sha': sample.merge_sha,
+            'vouching_request_id': sample.request_id,
+            'first_leg_host': sample.first_host,
+            'first_leg_accepted': sample.remote is not None,
+            'legs_to_run': [str(leg) for leg in sample.pending_legs],
+        })
+        return state
+
+    async def _settling_host(self, config: OrchestratorConfig, verdict: VouchingVerdict) -> str | None:
+        """*verdict*'s host when it is a managed remote and the commit it verified is on main."""
+        host = verdict.host
+        if host is None or self._ports.allocator(config).remote_runner(host) is None:
+            return None
+        git_ops = self._ports.git_ops()
+        main = await git_ops.get_main_sha()
+        if verdict.merge_sha == main or await git_ops.is_ancestor_checked(verdict.merge_sha, main) is True:
+            return host
         return None
-    return _spawn_drift_task(worker, _run_drift_check(
-        git_ops, req, merge_commit,
-        worker._escalation_queue, worker._event_store,
-        worker._host_quarantine.quarantine_divergent,
-        verifier=verifier,
-        allocator=worker._ensure_host_allocator(req.config),
-        on_unavailable=worker.bench_unavailable_runner,
-        state_path=worker._drift_state_path,
-        host_settle_secs=host_settle_secs,
-    ))
+
+    def _run_legs(self, config: OrchestratorConfig, state: DriftCheckState) -> asyncio.Task[None] | None:
+        if self._legs is not None and not self._legs.done():
+            return self._legs
+        if state.sample is None:
+            return None
+        self._legs = asyncio.create_task(self._check(config, state.sample))
+        return self._legs
+
+    async def _check(self, config: OrchestratorConfig, sample: DriftSample) -> None:
+        allocator = self._ports.allocator(config)
+        try:
+            sample = self._move_remote_leg_if_unclaimable(allocator, sample)
+            run = _SampleRun.of(config, sample, allocator)
+            result = await self._detector(run).check(sample.merge_sha, run.spec, probe=self._probe(run))
+        except _DriftLegHeld as held:
+            logger.info(
+                'Drift check of commit %s held a leg (%s); it stays owed for the next landing',
+                sample.merge_sha, held,
+            )
+            return
+        except Exception:
+            logger.warning(
+                'Drift check of commit %s failed; it stays owed (detective control)',
+                sample.merge_sha, exc_info=True,
+            )
+            return
+        self._record_outcome(sample, result)
+
+    def _move_remote_leg_if_unclaimable(self, allocator: HostAllocator, sample: DriftSample) -> DriftSample:
+        """*sample* with its owed remote leg moved to an eligible remote when its host cannot be claimed."""
+        because = _owed_remote_leg_unclaimable_because(allocator, sample)
+        eligible = None if because is None else allocator.unleased_remote()
+        if eligible is None:
+            return sample
+        self._record_move(sample, eligible.name)
+        logger.info(
+            'Drift check of commit %s moves its remote leg from %s (%s) to %s',
+            sample.merge_sha, sample.remote_host, because, eligible.name,
+        )
+        return sample.remote_moved(eligible.name)
+
+    def _record_move(self, sample: DriftSample, host: str) -> None:
+        state = self._store.load()
+        if state.sample is not None and _same_sample(state.sample, sample) and state.sample.remote is None:
+            self._store.save(state.with_remote_moved(host))
+
+    def _detector(self, run: _SampleRun) -> DriftDetector:
+        """The detector over *run*'s legs; a leg benches its own unavailable remote, so the pool has no sink."""
+        pool = VerifyRunnerPool(
+            [self._leg_runner(run, DriftLeg.LOCAL), self._leg_runner(run, DriftLeg.REMOTE)],
+            event_store=self._ports.event_store(),
+            task_id=run.sample.task_id,
+        )
+        return DriftDetector(
+            pool,
+            event_store=self._ports.event_store(),
+            escalation_queue=self._ports.escalation_queue(),
+            task_id=run.sample.task_id,
+        )
+
+    def _probe(self, run: _SampleRun) -> _DriftLegProbe:
+        return _DriftLegProbe(
+            run_on_slot=lambda leg, sha: self._on_claimed_slot(run, leg, sha),
+            git_ops=self._ports.git_ops(),
+        )
+
+    def _leg_runner(self, run: _SampleRun, leg: DriftLeg) -> _DriftLegRunner:
+        recorded = run.sample.leg(leg)
+        side = _LocalLegRunner if leg is DriftLeg.LOCAL else _RemoteLegRunner
+        if recorded is not None:
+            return side(run.host(leg), _recorded(recorded))
+        return side(run.host(leg), lambda sha, _spec: self._run_and_record_leg(run, leg, sha))
+
+    async def _run_and_record_leg(self, run: _SampleRun, leg: DriftLeg, sha: str) -> VerifyResult:
+        """Run a leg the sample still owes and persist its result; a re-run records nothing."""
+        result = await self._on_claimed_slot(run, leg, sha)
+        self._record_leg(run.sample, leg, result)
+        return result
+
+    async def _on_claimed_slot(self, run: _SampleRun, leg: DriftLeg, sha: str) -> VerifyResult:
+        """*leg*'s full gate at *sha* on its host's next free slot, held only while it runs."""
+        lease = await self._claim(run, leg)
+        held = _HeldLease(lease, run.sample)
+        self._held.append(held)
+        try:
+            if leg is DriftLeg.LOCAL:
+                return await self._run_local(run, sha)
+            return await self._run_remote(run, lease, sha)
+        finally:
+            self._held.remove(held)
+            await run.allocator.release(lease)
+
+    async def _claim(self, run: _SampleRun, leg: DriftLeg) -> HostLease:
+        """*leg*'s host slot, the next one free.
+
+        A halt before or at the hand-over holds the leg, as does a remote that
+        is quarantined or no longer a verify host when the leg claims it: a
+        quarantined slot is never handed over.
+        """
+        if self._ports.halted():
+            raise _DriftLegHeld('the merge queue is halted')
+        watcher = asyncio.create_task(self._report_when_overdue(run, leg))
+        try:
+            lease = await self._claimed(run, leg)
+        finally:
+            watcher.cancel()
+        if self._ports.halted():
+            await run.allocator.release(lease)
+            raise _DriftLegHeld('the merge queue halted while the leg waited for its slot')
+        return lease
+
+    async def _claimed(self, run: _SampleRun, leg: DriftLeg) -> HostLease:
+        if leg is DriftLeg.LOCAL:
+            return await run.allocator.acquire_local_when_free(lambda: None)
+        return await self._claim_remote(run)
+
+    async def _report_when_overdue(self, run: _SampleRun, leg: DriftLeg) -> None:
+        """WARN once if *leg*'s claim outlasts the longest command timeout a merge verify can be granted."""
+        window = merge_verify_command_budget_secs(run.config, run.module_configs)
+        await self._ports.sleep(window)
+        host = run.host(leg)
+        state = next((h for h in run.allocator.host_states() if h['name'] == host), None)
+        logger.warning(
+            'Drift check of commit %s: its %s leg has waited %.0fs, one merge verify\'s budget, '
+            'for a slot on %s; it still waits and holds no slot',
+            run.sample.merge_sha, leg, window,
+            host if state is None else _host_line(state),
+        )
+
+    async def _claim_remote(self, run: _SampleRun) -> HostLease:
+        host = run.sample.remote_host
+        because = _unclaimable_because(run.allocator, host)
+        if because is not None:
+            raise _DriftLegHeld(f'remote {host} is {because}')
+        return await run.allocator.acquire_remote_when_free(host)
+
+    async def _run_remote(self, run: _SampleRun, lease: HostLease, sha: str) -> VerifyResult:
+        """The remote leg on its held *lease*; an unavailable host is benched while the slot is still held."""
+        try:
+            return await lease.runner.run_merge_verify(sha, run.spec)
+        except RunnerUnavailable as exc:
+            self._ports.on_unavailable(lease.name, exc)
+            raise
+
+    async def _run_local(self, run: _SampleRun, sha: str) -> VerifyResult:
+        verifier = self._ports.verifier()
+        try:
+            async with drift_check_lane(self._ports.git_ops(), sha) as wt:
+                runner = LocalRunner(
+                    wt, run.config, run.module_configs, None,
+                    run_scoped=verifier.run_scoped,
+                    run_unscoped=verifier.run_unscoped_typechecks,
+                    task_id=run.sample.task_id,
+                )
+                return await runner.run_merge_verify(sha, run.spec)
+        except WarmSeedUnavailable as unseeded:
+            raise _DriftLegHeld(f'no warm lane could be seeded: {unseeded}') from unseeded
+
+    def _record_leg(self, sample: DriftSample, leg: DriftLeg, result: VerifyResult) -> None:
+        state = self._store.load()
+        if state.sample is not None and _same_sample(state.sample, sample) and state.sample.leg(leg) is None:
+            self._store.save(state.with_leg(leg, result))
+
+    def _record_outcome(self, sample: DriftSample, result: DriftCheckResult) -> None:
+        state = self._store.load()
+        if state.sample is None or not _same_sample(state.sample, sample):
+            return
+        if result.outcome is DriftOutcome.NO_RESULT:
+            logger.info(
+                'Drift check of commit %s concluded nothing (%s); it stays owed and samples afresh',
+                sample.merge_sha, result.reason,
+            )
+            self._store.save(state.resampled())
+            return
+        self._store.save(state.concluded())
+
+    def _emit(self, event_type: EventType, task_id: str, data: dict[str, Any]) -> None:
+        event_store = self._ports.event_store()
+        if event_store is not None:
+            event_store.emit(event_type, task_id=task_id, data=data)

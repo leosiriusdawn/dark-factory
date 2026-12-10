@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 from _import_closure import SRC, modules_loaded_by_importing
 
+pytestmark = pytest.mark.medium
+
 _PACKAGE = SRC / 'fused_memory'
 
 
@@ -25,6 +27,26 @@ _PACKAGE = SRC / 'fused_memory'
             'fused_memory.services.topic_anchor',
             _PACKAGE / 'services' / 'topic_anchor.py',
             id='topic_anchor',
+        ),
+        pytest.param(
+            'fused_memory.services.episode_identity',
+            _PACKAGE / 'services' / 'episode_identity.py',
+            id='episode_identity',
+        ),
+        pytest.param(
+            'fused_memory.services.graph_mutations',
+            _PACKAGE / 'services' / 'graph_mutations.py',
+            id='graph_mutations',
+        ),
+        pytest.param(
+            'fused_memory.services.memory_mutations',
+            _PACKAGE / 'services' / 'memory_mutations.py',
+            id='memory_mutations',
+        ),
+        pytest.param(
+            'fused_memory.services.journaled_ops',
+            _PACKAGE / 'services' / 'journaled_ops.py',
+            id='journaled_ops',
         ),
         pytest.param(
             'fused_memory.middleware.dead_letter_escalator',

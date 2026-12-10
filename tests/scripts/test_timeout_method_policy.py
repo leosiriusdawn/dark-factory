@@ -91,7 +91,8 @@ THE DECISION:
     earlier reason, "runs no pytest-xdist", was false: verify injects ``-n``
     into every gated pytest leg, and since task 5408 their own addopts carry
     ``-n auto``.
-  * What thread still offers over signal. Each case is UNMEASURED here:
+  * What thread still offers over signal. Each case is UNMEASURED here
+    unless it says otherwise:
 
       - CPython runs a signal handler only when the main thread returns to the
         interpreter, so a main thread blocked in a C call that never returns is
@@ -100,7 +101,11 @@ THE DECISION:
       - A C call that does return (complexipy's Rust analysis, say) only
         defers the failure until it returns.
       - Code under test that catches ``BaseException`` in the frame where the
-        signal lands can swallow pytest-timeout's single alarm.
+        signal lands can swallow pytest-timeout's single alarm. MEASURED
+        (task 13477): asyncio's own ``Task`` and ``Handle`` do so whenever the
+        alarm lands outside the test's own coroutine. The signal-side remedy
+        is ``shared/src/shared/pytest_timeout_delivery.py::arm_timeout_delivery``,
+        armed today by the cockpit root only.
 
     pytest-timeout's README also calls thread "the surest and most portable
     method" and warns that signal "may interfere with the code under test": a
@@ -149,11 +154,10 @@ from pytest_config_discovery import (
     discovered_pytest_configs,
     workspace_members,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_isolation import wait_pid_gone
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 SIGNAL_METHOD = 'signal'
 THREAD_METHOD = 'thread'
@@ -383,6 +387,7 @@ def _captured(result: subprocess.CompletedProcess[str]) -> str:
     return f'stdout:\n{result.stdout}\nstderr:\n{result.stderr}'
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(TIMEOUT_METHOD_PROBE_GROUP)
 def test_signal_timeout_fails_the_test_and_the_xdist_worker_survives(
     tmp_path: pathlib.Path,
@@ -431,6 +436,7 @@ def test_signal_timeout_fails_the_test_and_the_xdist_worker_survives(
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(TIMEOUT_METHOD_PROBE_GROUP)
 def test_thread_timeout_kills_the_xdist_worker(tmp_path: pathlib.Path) -> None:
     """THE PAIRED CONTROL: the same suite under thread, as orchestrator and fused-memory ran until task 6354.
@@ -466,6 +472,7 @@ def test_thread_timeout_kills_the_xdist_worker(tmp_path: pathlib.Path) -> None:
     )
 
 
+@pytest.mark.large
 def test_a_probe_child_that_outlives_its_budget_fails_the_calling_test(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -486,6 +493,7 @@ def test_a_probe_child_that_outlives_its_budget_fails_the_calling_test(
     assert 'stdout:' in report and 'stderr:' in report, report
 
 
+@pytest.mark.large
 def test_a_descendant_still_holding_the_probe_childs_output_does_not_hold_up_the_probe(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -521,6 +529,7 @@ def test_a_descendant_still_holding_the_probe_childs_output_does_not_hold_up_the
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(TIMEOUT_METHOD_PROBE_GROUP)
 def test_a_probe_suite_run_leaves_the_hosts_default_temp_root_untouched(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,

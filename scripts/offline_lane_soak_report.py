@@ -71,7 +71,7 @@ from orchestrator.offline_lane_episode_state import (
 )
 from orchestrator.offline_lane_escalations import PENDING_ESCALATION
 from orchestrator.offline_lane_filing import LANE_METADATA_KEY, covering_lane_task
-from orchestrator.offline_lane_records import FailureRecord, PassRecord
+from orchestrator.offline_lane_records import FailureRecord, PassRecord, Phase
 from shared.project_layout import default_project_root
 
 
@@ -452,6 +452,31 @@ def _passes_per_command_per_day(inputs: SoakInputs) -> Figure:
     )
 
 
+def _sub_run_hours(inputs: SoakInputs) -> Figure:
+    window_hours = (inputs.now - inputs.since).total_seconds() / 3600
+    hours: dict[str, dict[Phase, list[float]]] = defaultdict(lambda: {Phase.DETECT: [], Phase.CONFIRM: []})
+    for p in inputs.passes:
+        record = p.stored.record
+        if record is None:
+            continue
+        for phase, run in ((Phase.DETECT, record.detect), (Phase.CONFIRM, record.confirm)):
+            if run is not None:
+                hours[p.stored.command_key][phase].append((run.ended_at - run.started_at).total_seconds() / 3600)
+    return Figure(
+        'sub_run_hours',
+        'per command key, the count and wall hours (ended_at - started_at) of the detect and confirm sub-runs, '
+        "each counted in the window of its pass's start; duty is their hours over the window's hours from "
+        "since to now, the lane's own busy fraction for that command (None for an empty window)",
+        {
+            command: {
+                **{phase.value: {'runs': len(runs), 'hours': round(sum(runs), 3)} for phase, runs in phases.items()},
+                'duty': round(sum(map(sum, phases.values())) / window_hours, 3) if window_hours > 0 else None,
+            }
+            for command, phases in sorted(hours.items())
+        },
+    )
+
+
 def _interrupted_passes(inputs: SoakInputs) -> Figure:
     return Figure(
         'interrupted_passes',
@@ -705,6 +730,7 @@ def _record_directory_bytes(inputs: SoakInputs) -> Figure:
 
 _FIGURES: tuple[Callable[[SoakInputs], Figure], ...] = (
     _passes_per_command_per_day,
+    _sub_run_hours,
     _episodes_by_length,
     _filing_delay,
     _lane_debts,

@@ -15,6 +15,11 @@ import re
 import pytest
 import pytest_asyncio
 
+from fused_memory.recon_state.recon_ledger import (
+    SERVICE_SCOPE_PROJECT_ID,
+    ReconLedgerRecord,
+    ReconLedgerStore,
+)
 from fused_memory.reconciliation.consolidation_auto import UNREADABLE
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_ADJUDICATION_ATTEMPT,
@@ -23,11 +28,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     adjudicator_calibration_key,
     content_sha256,
     members_key,
-)
-from fused_memory.reconciliation.recon_ledger import (
-    SERVICE_SCOPE_PROJECT_ID,
-    ReconLedgerRecord,
-    ReconLedgerStore,
 )
 from fused_memory.utils.validation import validate_project_id
 

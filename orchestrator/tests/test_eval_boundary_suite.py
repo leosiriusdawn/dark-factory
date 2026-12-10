@@ -125,6 +125,8 @@ from orchestrator.mcp import verdict_tools as _verdict_tools
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # The non-routable null sentinel EVAL_PROFILE pins fused_memory.url to, and the
 # production endpoint an un-isolated eval run would otherwise write into.
 _NULL_SENTINEL = 'http://127.0.0.1:1'
@@ -781,12 +783,12 @@ async def test_b9_set_task_claimant_heartbeat_no_warning(
 
 
 def test_b10_eval_agent_mcp_isolation_two_way(tmp_path: Path) -> None:
-    """B10 — eval agents are strictly MCP-scoped; production agents are not.
+    """B10 — eval agents are strictly MCP-scoped whatever the base config says.
 
     The premise: the tracked ``.mcp.json`` every eval worktree carries really
     declares the live ``escalation`` and ``fused-memory`` servers, which the CLI
     merges into any agent not run with ``--strict-mcp-config``. The two sides:
-    the deployed ``load_config()`` leaves ``strict_mcp_config`` off, and
+    the code default leaves ``strict_mcp_config`` off, and
     ``build_eval_orch_config`` turns it on for the ``TaskWorkflow._invoke`` path.
     What each eval spawn site then hands the argv builder is pinned in
     ``test_eval_mcp_isolation.py``, which drives the real call sites.

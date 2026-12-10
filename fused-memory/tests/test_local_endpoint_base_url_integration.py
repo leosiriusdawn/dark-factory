@@ -48,7 +48,7 @@ from fused_memory.maintenance.reindex import run_reindex
 # and fails loudly with a connection error rather than reaching a real host.
 UNROUTABLE_SENTINEL = 'http://127.0.0.1:1/v1'
 
-pytestmark = pytest.mark.timeout(60)
+pytestmark = [pytest.mark.timeout(60), pytest.mark.medium]
 
 
 class _Inner(BaseModel):
@@ -306,7 +306,7 @@ class TestReindexEmbedderPathReachesConfiguredEndpoint:
 
     @pytest.mark.asyncio
     async def test_embedder_request_lands_on_the_configured_local_endpoint(
-        self, no_ambient_openai_env, make_fake_maintenance_service,
+        self, no_ambient_openai_env, make_fake_maintenance_stores,
     ):
         from fused_memory.maintenance.reindex import ReindexResult
 
@@ -315,13 +315,13 @@ class TestReindexEmbedderPathReachesConfiguredEndpoint:
 
             mock_service = AsyncMock()
             mock_service.durable_queue = MagicMock()
-            mock_service.graphiti = MagicMock()
             mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+            fake_stores = make_fake_maintenance_stores(cfg, mock_service)
             with (
                 patch(
-                    'fused_memory.maintenance.reindex.maintenance_service',
-                    side_effect=make_fake_maintenance_service(cfg, mock_service),
+                    'fused_memory.maintenance.reindex.maintenance_stores',
+                    side_effect=fake_stores,
                 ),
                 patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
             ):
@@ -353,7 +353,7 @@ class TestIndependentLLMAndEmbedderEndpoints:
 
     @pytest.mark.asyncio
     async def test_each_block_receives_only_its_own_traffic(
-        self, no_ambient_openai_env, make_fake_maintenance_service,
+        self, no_ambient_openai_env, make_fake_maintenance_stores,
     ):
         from fused_memory.maintenance.reindex import ReindexResult
 
@@ -371,13 +371,13 @@ class TestIndependentLLMAndEmbedderEndpoints:
 
             mock_service = AsyncMock()
             mock_service.durable_queue = MagicMock()
-            mock_service.graphiti = MagicMock()
             mock_result = {'reindex_result': ReindexResult(), 'replay_count': 0}
 
+            fake_stores = make_fake_maintenance_stores(cfg, mock_service)
             with (
                 patch(
-                    'fused_memory.maintenance.reindex.maintenance_service',
-                    side_effect=make_fake_maintenance_service(cfg, mock_service),
+                    'fused_memory.maintenance.reindex.maintenance_stores',
+                    side_effect=fake_stores,
                 ),
                 patch('fused_memory.maintenance.reindex.ReindexManager') as mock_mgr_cls,
             ):

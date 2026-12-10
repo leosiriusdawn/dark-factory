@@ -9,14 +9,14 @@ systemd is never touched.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from unit_path_reach import reaches_user_installed_uv
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 SCRIPT = SCRIPTS_DIR / 'install-timeout-headroom-selfcheck-timer.sh'
@@ -125,7 +125,7 @@ def test_service_path_reaches_uv_and_matches_the_fleet_spelling(unit_values):
     ours = _path_env(unit_values, SERVICE_NAME)
     assert len(ours) == 1, ours
     assert ours == _path_env(unit_values, PATH_TWIN)
-    assert shutil.which('uv', path=ours[0].removeprefix('PATH=')) is not None, ours
+    assert reaches_user_installed_uv(ours[0]), ours
 
 
 def test_timer_does_not_collide_with_an_occupied_slot(unit_values):

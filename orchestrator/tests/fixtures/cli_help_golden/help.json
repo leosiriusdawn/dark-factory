@@ -344,8 +344,51 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "flake-ledger-accept": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--ruling TEXT",
+        "The human won't-fix ruling this cites: who ruled, when, and the item, for example \"Leo 2026-11-28, item 731\".  [required]"
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] TEST_ID"
+  },
   "gate-identity": {
     "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "merge-test-schedule": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "merge-test-schedule plan": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--tip TEXT",
+        "The commit to plan, as one request on its merge-base with main.  [required]"
+      ],
       [
         "--help",
         "Show this message and exit."
@@ -401,10 +444,6 @@
         "project_root with uncommitted changes always starts; this silently skips filing the born-at-L2 cleanup escalation"
       ],
       [
-        "--retag-modules",
-        "Force re-tag all non-done/cancelled tasks with code modules"
-      ],
-      [
         "--until-idle",
         "Exit when the task queue drains (default: run forever, idling for newly-scheduled tasks)"
       ],
@@ -444,15 +483,11 @@
         "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree audited."
       ],
       [
-        "--log-dir PATH",
-        "Where each module's raw output is written (default: <project_root>/.df-verify-cache-audit)."
-      ],
-      [
         "--help",
         "Show this message and exit."
       ]
     ],
-    "usage": "[OPTIONS]"
+    "usage": "[OPTIONS] [NODES]..."
   },
   "verify-cache enable": {
     "options": [

@@ -88,11 +88,11 @@ def _eval_cwd(project_root: Path) -> Path:
     return eval_worktree_root(project_root) / _SHADOW_ID
 
 
-def _production_implementer_leg(tmp_path: Path) -> LegInvocation:
-    production = _sandboxed_base(tmp_path)
+def _code_default_implementer_leg(tmp_path: Path) -> LegInvocation:
+    code_default = _sandboxed_base(tmp_path)
     return workflow_leg(
-        production, IMPLEMENTER, task_id=_SHADOW_ID, cwd=_eval_cwd(tmp_path),
-        mcp=McpLifecycle(production), resolve_backend=_landlock,
+        code_default, IMPLEMENTER, task_id=_SHADOW_ID, cwd=_eval_cwd(tmp_path),
+        mcp=McpLifecycle(code_default), resolve_backend=_landlock,
     )
 
 
@@ -102,6 +102,11 @@ def _gaps(legs: tuple[LegInvocation, ...] | list[LegInvocation]) -> list[Isolati
 
 def _workflow_leg_for(legs: tuple[LegInvocation, ...], role: str) -> LegInvocation:
     [leg] = [leg for leg in legs if leg.dispatch is LegDispatch.WORKFLOW and leg.role == role]
+    return leg
+
+
+def _architect_eval_leg(legs: tuple[LegInvocation, ...]) -> LegInvocation:
+    [leg] = [leg for leg in legs if leg.dispatch is LegDispatch.ARCHITECT_EVAL]
     return leg
 
 
@@ -122,10 +127,12 @@ def test_the_built_legs_cover_every_role_plus_the_architect_eval(tmp_path: Path)
 
     workflow_roles = sorted(leg.role for leg in legs if leg.dispatch is LegDispatch.WORKFLOW)
     assert workflow_roles == sorted(role.name for role in ROLES.values())
-    [architect_eval] = [leg for leg in legs if leg.dispatch is LegDispatch.ARCHITECT_EVAL]
+    architect_eval = _architect_eval_leg(legs)
     assert architect_eval.role == 'architect'
     assert architect_eval.strict_mcp_config is True
-    assert architect_eval.sandbox_modules is None
+    assert architect_eval.sandboxed_role is True
+    assert architect_eval.sandbox_modules == ()
+    assert architect_eval.sandbox_backend == 'landlock'
 
 
 def test_the_built_legs_carry_only_per_invocation_mcp_servers(tmp_path: Path) -> None:
@@ -133,8 +140,7 @@ def test_the_built_legs_carry_only_per_invocation_mcp_servers(tmp_path: Path) ->
 
     assert all(leg.mcp_servers <= PER_INVOCATION_MCP_SERVERS for leg in legs)
     assert _workflow_leg_for(legs, 'implementer').mcp_servers == {PLAN_TOOLS_MCP_SERVER}
-    [architect_eval] = [leg for leg in legs if leg.dispatch is LegDispatch.ARCHITECT_EVAL]
-    assert architect_eval.mcp_servers == {PLAN_TOOLS_MCP_SERVER}
+    assert _architect_eval_leg(legs).mcp_servers == {PLAN_TOOLS_MCP_SERVER}
 
 
 def test_a_shadow_leg_handed_the_production_mcp_lifecycle_is_live_mcp_server(
@@ -166,8 +172,9 @@ def test_the_built_shadow_profile_has_no_isolation_gap(tmp_path: Path) -> None:
     assert shadow_isolation_available(base, resolve_backend=_landlock) is True
 
 
-def test_a_production_profile_leg_is_ambient_mcp_and_live_memory(tmp_path: Path) -> None:
-    verdict = probe_isolation((_production_implementer_leg(tmp_path),))
+@pytest.mark.usefixtures('code_default_config')
+def test_a_code_default_profile_leg_is_ambient_mcp_and_live_memory(tmp_path: Path) -> None:
+    verdict = probe_isolation((_code_default_implementer_leg(tmp_path),))
 
     assert verdict.isolation_unavailable is True
     assert [finding.gap for finding in verdict.findings] == [
@@ -226,6 +233,10 @@ def test_a_sandbox_disabled_base_closes_the_shadow_probe(tmp_path: Path) -> None
 
     assert {finding.gap for finding in findings} == {IsolationGap.SANDBOX_OFF}
     assert {finding.role for finding in findings} == _SANDBOXED_ROLES
+    assert _architect_eval_leg(legs).sandbox_modules is None
+    assert [
+        finding.gap for finding in findings if finding.dispatch is LegDispatch.ARCHITECT_EVAL
+    ] == [IsolationGap.SANDBOX_OFF]
 
 
 def test_a_shadow_profile_leg_under_no_backend_is_sandbox_unwrapped(tmp_path: Path) -> None:
@@ -248,7 +259,9 @@ def test_no_backend_leaves_the_unsandboxed_legs_without_a_sandbox_gap(tmp_path: 
 
     assert {finding.gap for finding in findings} == {IsolationGap.SANDBOX_UNWRAPPED}
     assert {finding.role for finding in findings} == _SANDBOXED_ROLES
-    assert all(finding.dispatch is LegDispatch.WORKFLOW for finding in findings)
+    assert [
+        finding.gap for finding in findings if finding.dispatch is LegDispatch.ARCHITECT_EVAL
+    ] == [IsolationGap.SANDBOX_UNWRAPPED]
 
 
 def test_an_empty_probe_refuses_to_claim_isolation() -> None:

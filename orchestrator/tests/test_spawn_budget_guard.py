@@ -53,12 +53,12 @@ from _tree_scan import (
 )
 from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_value
 from shared.testing_timeout_markers import SiteKind, TimeoutSite, timeout_marker_sites
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# The family mark and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT, _tree_scan.py.
+# The family marker and shared group: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_GUARD_MARKER, _tree_scan.py.
 pytestmark = [
-    pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.whole_tree_guard,
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
+    pytest.mark.medium,
 ]
 
 #: The module whose Row 7 class task 5333 sizes through a spawn budget.
@@ -76,9 +76,12 @@ _DEEP_LANDING_MODULE = 'test_merge_queue_deep_landing.py'
 
 #: How many timeout marker sites that module must carry -- an EQUALITY, argued
 #: at :meth:`TestDeepLandingModuleMarkers.test_the_census_is_not_vacuous`.
-_DEEP_LANDING_MARKER_SITES = 9
+#: Task 5582's nine, plus task 11001's TestADueDriftCheckSamplesTheLandedChainTip,
+#: whose worst test measured 153 git spawns (2026-12-08), under the worst
+#: already covered, so DEEP_LANDING_SCENE_SPAWN_BUDGET stands.
+_DEEP_LANDING_MARKER_SITES = 10
 
-#: The ONE module-level fixture those nine classes opt into to have their git
+#: The ONE module-level fixture those ten classes opt into to have their git
 #: spawns counted against DEEP_LANDING_SCENE_SPAWN_BUDGET.  Non-autouse by
 #: design -- the two classes in that module measured at ZERO spawns would hit
 #: the verdict's blind-seam branch and fail by construction.
@@ -1369,7 +1372,7 @@ class TestDeepLandingModuleMarkers:
         )
 
     def test_the_census_is_not_vacuous(self) -> None:
-        """Exactly nine sites, so a sweep that sees nothing fails loudly.
+        """Exactly _DEEP_LANDING_MARKER_SITES sites, so a sweep that sees nothing fails loudly.
 
         An EQUALITY and not a floor, unlike
         test_timeout_marker_inversion_guard.py::_MIN_DEEP_GATE_MARKER_SITES

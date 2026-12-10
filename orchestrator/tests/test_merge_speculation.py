@@ -53,6 +53,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
+    LaneRun,
     VerifyScript,
     hangs_until,
     lane_scene_config,
@@ -105,6 +106,8 @@ from orchestrator.merge_lane.shadow import _submit_shadow_divergence_escalation 
 from orchestrator.merge_lane.worker import MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool  # noqa: F401
+
+pytestmark = pytest.mark.medium
 
 # Late-arrival integration helpers (task 1862): reuse the scene helpers from
 # test_merge_queue_concurrent_verify and the worker-drive helpers from
@@ -1697,41 +1700,34 @@ class TestLateArrivalCleanCAS:
 
         # ── Run harness ────────────────────────────────────────────────────────
         worker_task = asyncio.create_task(worker.run())
+        lane_run = LaneRun(worker_task)
         try:
             # Enqueue A only; wait for its verify to enter the gate (look-ahead done).
             await queue.put(req_a)
-            await wait_responsive(
-                gate_a_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            await lane_run.reaches(
+                gate_a_entered,
                 label='late3-a: gate_a_entered',
+                unresolved=(req_a,),
             )
 
             # Inject B late — after the one-shot look-ahead peek.
             await queue.put(req_b)
 
             # Wait for B's remote verify to enter (B has been merged + dispatched).
-            await wait_responsive(
-                gate_b_entered.wait(),
-                timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            await lane_run.reaches(
+                gate_b_entered,
                 label='late3-b: gate_b_entered',
+                unresolved=(req_a, req_b),
             )
 
             # Release A → A's verify completes, A's advance_main fires, A lands.
             gate_a_release.set()
-            outcome_a = await wait_responsive(
-                req_a.result,
-                timeout=MERGE_RESULT_TIMEOUT,
-                label='late3-a: MergeOutcome',
-            )
+            outcome_a = await lane_run.outcome(req_a, timeout=None)
             assert outcome_a.status == 'done', f'A must land cleanly; got {outcome_a!r}'
 
             # A has landed → main == A's merge commit.  Now release B.
             gate_b_release.set()
-            outcome_b = await wait_responsive(
-                req_b.result,
-                timeout=MERGE_RESULT_TIMEOUT,
-                label='late3-b: MergeOutcome',
-            )
+            outcome_b = await lane_run.outcome(req_b, timeout=None)
         finally:
             await stop_merge_worker(worker, worker_task)
 

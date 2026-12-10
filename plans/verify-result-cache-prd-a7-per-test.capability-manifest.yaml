@@ -1,0 +1,686 @@
+prd: plans/verify-result-cache-prd-a7-per-test.md
+schema_version: 1
+signal_leaves:
+- πR
+- H2
+- μC
+tasks:
+- label: O1
+  task_id: 13304
+  title: 'Verify cache stage 1: the access classification table as its own root module, with the ratified platform list'
+  capabilities:
+  - name: interception-layer-and-plugin-on-main
+    binding: '`grep:df_pytest_interception.py` `grep:df_verify_cache_plugin.py::_SESSION_ONLY_ENV` the interception layer and the plugin whose root-module enrolment the new module copies are on main'
+    verdict: PASS
+  - name: ratification-file-on-main
+    binding: '`grep:docs/legibility/exception-ratifications.yaml` the file that takes one ratification row per platform entry'
+    verdict: PASS
+  - name: classification-table-module
+    binding: 'built here: df_access_classes.py, the closed enum of A7.3 and the pure classifying function'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - df_access_classes.py
+- label: O2
+  task_id: 13310
+  title: 'Verify cache stage 1: the function tracer, executed functions per test and per wider fixture on the interpreter''s monitoring hook, inert unless asked'
+  capabilities:
+  - name: classification-table-upstream
+    binding: 'producer:O1 upstream: the classification module the observer imports'
+    verdict: PASS
+  - name: plugin-arming-sites-on-main
+    binding: '`grep:df_verify_cache_plugin.py::_SESSION_ONLY_ENV` `grep:df_verify_cache_plugin.py::_FixtureBucket` the set of variables hidden from a test''s children, which the observation variable joins, and the existing per-fixture bucket whose setup half the tracer reuses'
+    verdict: PASS
+  - name: monitoring-hook-on-other-interpreters
+    binding: 'built here: the observer fails to "not observing, and said so" on an interpreter where the monitoring hook is missing or differs; CPython 3.13.9 was verified, 3.14 was not (A7.12)'
+    verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: A reviewer confirms the PR states what the leaf's tests did under CPython 3.14, or that no 3.14 interpreter was available, and that an unusable monitoring hook leaves the session running unobserved.
+  - name: function-tracer-module
+    binding: 'built here: df_test_observer.py, the monitoring tool with a set per test and per wider fixture, armed by df_verify_cache_plugin.py only when DF_VERIFY_CACHE_OBSERVE is set'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: DF_VERIFY_CACHE_OBSERVE
+      expect: present
+      paths:
+      - df_verify_cache_plugin.py
+      - df_test_observer.py
+- label: O3
+  task_id: 13314
+  title: 'Verify cache stage 1: load-time records, work done while a module is imported is recorded under the module or package that did it'
+  capabilities:
+  - name: function-tracer-upstream
+    binding: 'producer:O2 upstream: the observer module and its arming, which this leaf starts earlier, at the plugin''s import'
+    verdict: PASS
+  - name: load-time-records
+    binding: 'built here: load-time records in df_test_observer.py under their owning module or package, the "loaded before the observer" list, and what dynamic imports returned'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - tests/scripts/test_df_test_observer_load.py
+- label: O4
+  task_id: 13317
+  title: 'Verify cache stage 1: per-test accesses with their site, and the observation file written after each test'
+  capabilities:
+  - name: load-records-upstream
+    binding: 'producer:O3 upstream: the observer with function sets and load-time records, which this leaf adds accesses to'
+    verdict: PASS
+  - name: interception-layer-and-guard-on-main
+    binding: '`grep:df_pytest_interception.py` `grep:orchestrator/tests/_agent_cli_guard.py::install_agent_cli_guard` the layer the accesses come through and the guard whose wrapper the site rule steps past'
+    verdict: PASS
+  - name: observation-file
+    binding: 'built here: the per-worker observation file with a format number, appended after each test, and its reader'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - tests/scripts/test_df_test_observer_accesses.py
+- label: O5
+  task_id: 13320
+  title: 'Verify cache stage 1: trace every child process a test starts with strace, behind a small compiled shim, and deliver the check that the tracer''s host tests ran'
+  capabilities:
+  - name: observation-file-upstream
+    binding: 'producer:O4 upstream: the observation file that child records are written into, and the classification module from O1'
+    verdict: PASS
+  - name: host-cost-class-and-lane-entry-on-main
+    binding: '`grep:docs/test-cost-classes.md` `grep:dark-factory-orchestrator.yaml` the cost class `host`, and the `cost-class-off-gate-scripts` entry of `git.offline_lane_commands` that runs tests/scripts and scripts/tests with -m "large or host"'
+    verdict: PASS
+  - name: predicate-exit-code-on-main
+    binding: '`grep:scripts/_predicate_exit.py::EXIT_NOT_YET` the "not yet" exit code the new check answers with'
+    verdict: PASS
+  - name: ptrace-in-the-agent-sandbox
+    binding: 'built here: the leaf''s first step probes ptrace in the agent''s sandbox; whether it is permitted there was not verified (A7.12)'
+    verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: A reviewer confirms the PR records the probe's result and, if ptrace was refused, that the host tests' result came from an unsandboxed run on the dispatcher before the merge.
+  - name: strace-in-the-lane-environment
+    binding: 'built here: the host tests run a real strace in the offline lane''s command environment; that it works there was not verified (A7.12), and predicate πT proves it after this leaf lands'
+    verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: 'Proven by predicate πT passing: the lane''s run record must show the tracer''s host tests as passed. A reviewer of this leaf confirms only that those tests fail, and do not skip, where ptrace is refused.'
+  - name: child-tracer-module
+    binding: 'built here: df_child_trace.py with the strace wrapper, the routes it wraps and those it records as not wrappable, the final-record fact, and the one build entry for df_child_trace_shim.c'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - df_child_trace.py
+  - name: tracer-host-tests
+    binding: 'built here: tests/scripts/test_df_child_trace_host.py, rows 32 and 34 against a real strace, failing where ptrace is refused'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - tests/scripts/test_df_child_trace_host.py
+  - name: lane-entry-green-check
+    binding: 'built here: scripts/check_lane_entry_green.py, which answers 0, 75 or 1 from the lane''s run records for one command at heads holding one path'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - scripts/check_lane_entry_green.py
+- label: πT
+  task_id: 13322
+  title: 'Check: the child tracer''s host tests have run green on the offline lane (re-checks daily)'
+  capabilities:
+  - name: lane-entry-green-check-upstream
+    binding: 'producer:O5 upstream: scripts/check_lane_entry_green.py and the host tests it looks for'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` the generic gate runner, which passes a sub-check''s exit 75 through'
+    verdict: PASS
+- label: O6a
+  task_id: 13305
+  title: 'Verify cache stage 1: the audit runner''s every-pass parts, a pass record with CPU per module and the store and log directory outside the tree'
+  capabilities:
+  - name: audit-runner-sites-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/audit_run.py::run_audit` `grep:orchestrator/src/orchestrator/verify_cache/audit_run.py::DEFAULT_LOG_DIR` `grep:orchestrator/src/orchestrator/verify_cache/audit_run.py::gate_path` `grep:orchestrator/src/orchestrator/cli.py::verify_cache_audit_run_cmd` the runner that gains the pass record, the in-tree log directory that moves, the path by which the lane tree''s own code runs, and the command that applies the log directory''s default'
+    verdict: PASS
+  - name: main-checkout-lookup-on-main
+    binding: '`grep:shared/src/shared/project_layout.py::main_checkout_of` `grep:orchestrator/src/orchestrator/cli.py::verify_cache_record_run_cmd` how a lane command finds the main checkout''s data directory today'
+    verdict: PASS
+  - name: observation-store-and-pass-record
+    binding: 'built here: orchestrator/src/orchestrator/verify_cache/observation_store.py, the store under the main checkout''s data directory and the PassRecord with CPU per module, written at every detect'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/observation_store.py
+- label: O6b
+  task_id: 13323
+  title: 'Verify cache stage 1: the observed audit pass, one a day, with an unobserved re-run of whatever failed under observation'
+  capabilities:
+  - name: store-and-pass-record-upstream
+    binding: 'producer:O6a upstream: the observation store and the PassRecord this leaf marks observed'
+    verdict: PASS
+  - name: observer-and-tracer-upstream
+    binding: 'producer:O4 upstream: the observer and its observation file; producer:O5 upstream: the child tracer and the one build entry of its shim'
+    verdict: PASS
+  - name: lane-confirm-and-config-facts-on-main
+    binding: '`grep:orchestrator/src/orchestrator/offline_lane_confirm.py::appended_ids_argv` `grep:orchestrator/src/orchestrator/verify_cache/audit_run.py::select_runs` `grep:orchestrator/src/orchestrator/config.py::VerifyCacheConfig` `grep:orchestrator/src/orchestrator/offline_lane_episodes.py::LaneEngine._cleared_debts` the lane appends ids as arguments, the runner already narrows to ids in an isolated serial form, the cache config forbids unknown keys, and a test the lane''s confirm clears is offered to the flake ledger'
+    verdict: PASS
+  - name: observe-every-hours-option
+    binding: 'built here: the --observe-every-hours option of the audit-run command and the observed pass in orchestrator/src/orchestrator/verify_cache/observed_pass.py'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: observe-every-hours
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/cli.py
+  - name: observed-pass-check-command
+    binding: 'built here: the orchestrator verify-cache observed-pass-check command, answering 0, 75 or 1 from the store'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: observed-pass-check
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/cli.py
+- label: E1
+  task_id: 13306
+  title: 'Config reload step: confirm one entry of a list, such as one offline-lane command, and expect an entry to be absent'
+  capabilities:
+  - name: reload-step-on-main
+    binding: '`grep:scripts/reload_orchestrator_config.py::Expectation.parse` `grep:scripts/reload_orchestrator_config.py::value_at` `grep:scripts/reload_orchestrator_config.py::outcome_in` the key parser that splits at the first "=", the walker that descends mappings only, and the disposition lookup by dotted path'
+    verdict: PASS
+  - name: lane-command-list-is-hot-reloaded
+    binding: '`grep:orchestrator/src/orchestrator/config.py::LaneCommand` `orchestrator describe-config-key git.offline_lane_commands` answers "list[LaneCommand], reload tier green" (run 2026-12-08)'
+    verdict: PASS
+  - name: list-entry-expectation
+    binding: 'built here: key-match path segments and --expect-absent in scripts/reload_orchestrator_config.py'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: expect-absent
+      expect: present
+      paths:
+      - scripts/reload_orchestrator_config.py
+- label: σO
+  task_id: 13326
+  title: 'Verify cache stage 1: switch observation on, add --observe-every-hours 24 to the verify-cache-audit lane command'
+  capabilities:
+  - name: observe-option-upstream
+    binding: 'producer:O6b upstream: the --observe-every-hours option the line uses; producer:πT upstream: the tracer''s host tests ran on the lane'
+    verdict: PASS
+  - name: audit-lane-entry-on-main
+    binding: '`grep:dark-factory-orchestrator.yaml` the `verify-cache-audit` entry of `git.offline_lane_commands`, whose command line gains the option before --config'
+    verdict: PASS
+  - name: observation-switched-on
+    binding: 'built here: the verify-cache-audit command line with --observe-every-hours 24'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: audit-run --observe-every-hours 24
+      expect: present
+      paths:
+      - dark-factory-orchestrator.yaml
+- label: ρO
+  task_id: 13329
+  title: 'Verify cache stage 1: hot-apply the observation switch (the audit lane command with --observe-every-hours 24) to the running orchestrator, after leaf σO'
+  capabilities:
+  - name: switch-and-reload-syntax-upstream
+    binding: 'producer:σO upstream: the yaml edit; producer:E1 upstream: the reload step''s key-match expectation'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` `grep:scripts/reload_orchestrator_config.py` the runner and the reload step it calls'
+    verdict: PASS
+- label: πO
+  task_id: 13332
+  title: 'Check: an observed audit pass exists, with observations for every module that reached a verdict (re-checks daily)'
+  capabilities:
+  - name: observed-pass-check-upstream
+    binding: 'producer:O6b upstream: the observed-pass-check command; producer:ρO upstream: observation live in the running orchestrator'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` the generic gate runner'
+    verdict: PASS
+- label: K1
+  task_id: 13307
+  title: 'Verify cache stage 1: the source model and the whole-code-base definition graph, with the closure rule and the list of fall-back places'
+  capabilities:
+  - name: main-checkout-lookup-on-main
+    binding: '`grep:shared/src/shared/project_layout.py::main_checkout_of` the lookup by which a lane command finds a place outside every tree for the graph''s per-file parts'
+    verdict: PASS
+  - name: source-model-module
+    binding: 'built here: orchestrator/src/orchestrator/verify_cache/source_model.py with RULE_VERSION, model and fallback_places'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def fallback_places
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/source_model.py
+  - name: definition-graph-module
+    binding: 'built here: orchestrator/src/orchestrator/verify_cache/definition_graph.py, the whole-code-base graph with per-file parts cached by object id and the closure rule of A7.5'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/definition_graph.py
+- label: K2
+  task_id: 13311
+  title: 'Verify cache stage 1: the reporting key, computed for measurement only, and the two tree readers it needs'
+  capabilities:
+  - name: source-model-and-graph-upstream
+    binding: 'producer:K1 upstream: the source model, the definition graph and the closure'
+    verdict: PASS
+  - name: tree-objects-module-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/tree_objects.py` the module that gains the two readers'
+    verdict: PASS
+  - name: reporting-key-module
+    binding: 'built here: orchestrator/src/orchestrator/verify_cache/report_key.py reporting_key, priced without fall-backs and with the widest key two ways'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/report_key.py
+- label: F1
+  task_id: 13308
+  title: 'Verify cache stage 1: the filing helper for defect rows (finding key, never file a site twice, a cap, a hold) and the amendment to the quality-findings contract'
+  capabilities:
+  - name: finding-key-and-batch-submit-on-main
+    binding: '`grep:shared/src/shared/finding_key.py` `grep:orchestrator/src/orchestrator/curator_submit.py::submit_task_batch` the one implementation that mints a finding key, and the batch submit that needs only the fused-memory server''s address'
+    verdict: PASS
+  - name: contract-and-its-pins-on-main
+    binding: '`grep:docs/quality-findings-contract.md` `grep:tests/scripts/test_findings_defect_pointer_mirror.py` the contract that takes the amendment and the test that pins passages of it'
+    verdict: PASS
+  - name: lane-command-reaches-the-task-server
+    binding: 'built here: the helper posts to the fused-memory server from a lane command; that a lane command reaches it was not verified (A7.12), and predicate πR proves it in production'
+    verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: 'Proven by predicate πR passing: its check requires a filing attempt whose lookup of existing keys was answered by the task server from the lane. A reviewer of this leaf confirms that every attempt makes that lookup, even with nothing to file, and that an unreachable server is recorded as unanswered, never as zero rows.'
+  - name: defect-filing-helper
+    binding: 'built here: orchestrator/src/orchestrator/verify_cache/defect_filing.py file_rows, with the key lookup that also finds cancelled tasks, the cap and the hold'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/defect_filing.py
+- label: R1
+  task_id: 13327
+  title: 'Verify cache stage 1: the report command with its four defect tables, filing the first and the third'
+  capabilities:
+  - name: observed-passes-and-filing-upstream
+    binding: 'producer:O6b upstream: observed passes with their flags in the store (the observation reader is O4''s, the store O6a''s); producer:F1 upstream: the filing helper'
+    verdict: PASS
+  - name: verify-cache-command-group-on-main
+    binding: '`grep:orchestrator/src/orchestrator/cli.py::verify_cache_group` the command group the report joins'
+    verdict: PASS
+  - name: report-command
+    binding: 'built here: orchestrator/src/orchestrator/verify_cache/stage1_report.py and the orchestrator verify-cache report command with its four tables and the filing of tables 1 and 3'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/stage1_report.py
+- label: R2
+  task_id: 13330
+  title: 'Verify cache stage 1: the report''s key figures, how often a narrow key would have held, what differs between runs, and the fall-back places'
+  capabilities:
+  - name: report-and-key-upstream
+    binding: 'producer:R1 upstream: the report module and its store reading; producer:K2 upstream: the reporting key (the source model and fall-back places are K1''s)'
+    verdict: PASS
+  - name: merge-verify-events-on-main
+    binding: '`grep:orchestrator/src/orchestrator/event_store.py::EventType` `grep:orchestrator/src/orchestrator/verify_runner.py::VerifyRunnerPool` the event vocabulary that holds merge_verify and the dispatch that emits it with the verified commit'
+    verdict: PASS
+  - name: key-figures
+    binding: 'built here: orchestrator/src/orchestrator/verify_cache/stage1_figures.py, the figures of A7.6 that come from observations and the source model'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/stage1_figures.py
+- label: R3
+  task_id: 13333
+  title: 'Verify cache stage 1: the report''s figures from other stores (cost of observing, split by the schedule''s run reason) and its two check modes'
+  capabilities:
+  - name: figures-and-pass-records-upstream
+    binding: 'producer:R2 upstream: the report with its key figures (the pass records with CPU per module are O6a''s, reached through O6b and R1)'
+    verdict: PASS
+  - name: run-reason-vocabulary-on-main
+    binding: '`grep:orchestrator/src/orchestrator/merge_test_schedule/model.py::RunReason` `grep:orchestrator/src/orchestrator/merge_test_schedule/plan.py::FileDecision` the nine run reasons and the per-file decision; the schedule block and its per-file code are task 12427''s and are read as "no producer has written here" until they exist'
+    verdict: PASS
+  - name: report-check-modes
+    binding: 'built here: the --check and --capstone-check modes of the orchestrator verify-cache report command, with the anchor line of A7.10'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: capstone-check
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/cli.py
+- label: σR
+  task_id: 13335
+  title: 'Verify cache stage 1: add the offline-lane command verify-cache-report after the audit'
+  capabilities:
+  - name: report-command-upstream
+    binding: 'producer:R3 upstream: the report command with all its sections; producer:σO upstream: the audit line this entry follows'
+    verdict: PASS
+  - name: lane-command-list-on-main
+    binding: '`grep:dark-factory-orchestrator.yaml` `grep:orchestrator/src/orchestrator/config.py::LaneCommand` the list the entry joins and the shape of an entry'
+    verdict: PASS
+  - name: report-lane-entry
+    binding: 'built here: the verify-cache-report entry of git.offline_lane_commands'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: 'name: verify-cache-report'
+      expect: present
+      paths:
+      - dark-factory-orchestrator.yaml
+- label: ρR
+  task_id: 13337
+  title: 'Verify cache stage 1: hot-apply the report lane command (verify-cache-report) to the running orchestrator, after leaf σR'
+  capabilities:
+  - name: switch-and-reload-syntax-upstream
+    binding: 'producer:σR upstream: the yaml entry; producer:E1 upstream: the reload step''s key-match expectation'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` `grep:scripts/reload_orchestrator_config.py` the runner and the reload step it calls'
+    verdict: PASS
+- label: πR
+  task_id: 13340
+  title: 'Check: a stage-1 report exists with its sections measured, and its filing reached the task server within its cap (re-checks daily)'
+  capabilities:
+  - name: report-check-and-live-inputs-upstream
+    binding: 'producer:R3 upstream: the report''s --check mode; producer:ρR upstream: the report running on the lane; producer:πO upstream: an observed pass exists'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` the generic gate runner'
+    verdict: PASS
+- label: W1
+  task_id: 13309
+  title: 'Test environment: each test''s working directory is its own temp directory, built dormant behind a variable'
+  capabilities:
+  - name: isolation-plugin-and-its-pins-on-main
+    binding: '`grep:df_pytest_isolation.py::_df_git_env_hermetic` `grep:tests/scripts/test_basetemp_git_isolation.py` `grep:tests/scripts/nested_pytest_session.py` the isolation plugin whose arming sites the new module joins, the test that pins those sites, and the nested-session helper the tests use'
+    verdict: PASS
+  - name: test-environment-module
+    binding: 'built here: df_test_environment.py, armed beside df_pytest_isolation.py, with the per-test temp working directory behind DF_TEST_TEMP_WORKDIR'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - df_test_environment.py
+- label: H1
+  task_id: 13312
+  title: 'Test environment: an empty home directory and a masked git configuration for every test session, built dormant behind a variable'
+  capabilities:
+  - name: test-environment-module-upstream
+    binding: 'producer:W1 upstream: df_test_environment.py and its arming in every conftest'
+    verdict: PASS
+  - name: git-env-fixture-on-main
+    binding: '`grep:df_pytest_isolation.py::_df_git_env_hermetic` the fixture that deletes git''s configuration variables at each test boundary and must restore the masked values instead'
+    verdict: PASS
+  - name: empty-home-and-masked-git
+    binding: 'built here: the session-wide empty home and masked git configuration in df_test_environment.py behind DF_TEST_EMPTY_HOME'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: DF_TEST_EMPTY_HOME
+      expect: present
+      paths:
+      - df_test_environment.py
+- label: C1
+  task_id: 13315
+  title: 'Test environment: the census, a lane command that runs every suite with both changes on and lists the tests that fail only then'
+  capabilities:
+  - name: variables-filing-and-pass-record-upstream
+    binding: 'producer:H1 upstream: both variables (the first is W1''s); producer:F1 upstream: the filing helper; producer:O6a upstream: the pass record that says whether an audit result was observed'
+    verdict: PASS
+  - name: audit-enumeration-and-lane-reader-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/audit_run.py::run_audit` `grep:orchestrator/src/orchestrator/offline_lane_runs.py::command_runner` `grep:dark-factory-orchestrator.yaml` how the audit enumerates modules and runs each one''s suite, what the lane parses out of a command''s output as test failures, and the cost-class-off-gate entries of git.offline_lane_commands'
+    verdict: PASS
+  - name: census-script
+    binding: 'built here: scripts/verify_cache_env_census.py with its --every-hours interval, the census record and the two --check modes'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - scripts/verify_cache_env_census.py
+- label: C2
+  task_id: 13318
+  title: 'Test environment: one full verify on each remote verify host with both changes on, its result added to the census record'
+  capabilities:
+  - name: census-upstream
+    binding: 'producer:C1 upstream: the census script and its record with room for one result per remote host'
+    verdict: PASS
+  - name: remote-dispatch-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_runner.py::VerifyRunnerPool` `grep:orchestrator/src/orchestrator/verify_runner.py::run_merge_verify_on_worktree` the pool that dispatches a verify to a remote host and the entry that runs it there'
+    verdict: PASS
+  - name: full-verify-on-a-remote-host-with-variables
+    binding: 'built here: one full verify per remote verify host with both variables on, started by the census; how that is run from a lane command was not verified (A7.12) and is this leaf''s first step'
+    verdict: OPEN
+    delivered_check:
+      kind: manual
+      reason: A reviewer confirms the PR states how a full verify with the two variables is started on a remote host from a lane command, and that the first census record after landing holds one result per remote verify host. Predicate πW cannot pass without those results.
+- label: σC
+  task_id: 13319
+  title: 'Test environment: add the offline-lane command verify-cache-env-census'
+  capabilities:
+  - name: census-script-upstream
+    binding: 'producer:C1 upstream: the census script and the lane command line its docstring states'
+    verdict: PASS
+  - name: lane-command-list-on-main
+    binding: '`grep:dark-factory-orchestrator.yaml` `grep:orchestrator/src/orchestrator/config.py::LaneCommand` the list the entry joins and the shape of an entry'
+    verdict: PASS
+  - name: census-lane-entry
+    binding: 'built here: the verify-cache-env-census entry of git.offline_lane_commands'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: 'name: verify-cache-env-census'
+      expect: present
+      paths:
+      - dark-factory-orchestrator.yaml
+- label: ρC
+  task_id: 13321
+  title: 'Test environment: hot-apply the census lane command (verify-cache-env-census) to the running orchestrator, after leaf σC'
+  capabilities:
+  - name: switch-and-reload-syntax-upstream
+    binding: 'producer:σC upstream: the yaml entry; producer:E1 upstream: the reload step''s key-match expectation'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` `grep:scripts/reload_orchestrator_config.py` the runner and the reload step it calls'
+    verdict: PASS
+- label: θW
+  task_id: 13316
+  title: 'Docs: a page for test authors on what a test''s working directory, home directory and git configuration are, before the switches land'
+  capabilities:
+  - name: both-variables-upstream
+    binding: 'producer:H1 upstream: both variables exist, so the page can name them (the first is W1''s)'
+    verdict: PASS
+  - name: contributing-on-main
+    binding: '`grep:CONTRIBUTING.md` the guide that links to the new page'
+    verdict: PASS
+  - name: test-author-page
+    binding: 'built here: docs/test-environment.md'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - docs/test-environment.md
+- label: πW
+  task_id: 13324
+  title: 'Check: the newest test-environment census lists no test that fails with a temp working directory (re-checks daily)'
+  capabilities:
+  - name: census-check-and-live-census-upstream
+    binding: 'producer:C2 upstream: the census with a result per remote host (the --check mode is C1''s); producer:ρC upstream: the census running on the lane'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` the generic gate runner'
+    verdict: PASS
+- label: W2
+  task_id: 13328
+  title: 'Test environment: switch on the temp working directory for every test run, with a guard test'
+  capabilities:
+  - name: census-clean-and-page-upstream
+    binding: 'producer:πW upstream: the census lists no failing test for the working directory; producer:θW upstream: the page for test authors is on main'
+    verdict: PASS
+  - name: whole-tree-guard-module-on-main
+    binding: '`grep:tests/repo_guards/orchestrator.yaml` the module the guard test joins'
+    verdict: PASS
+  - name: working-directory-switch-and-guard
+    binding: 'built here: the temp working directory on for every run in df_test_environment.py, and its guard test tests/repo_guards/test_test_working_directory_is_temp.py'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - tests/repo_guards/test_test_working_directory_is_temp.py
+- label: πH
+  task_id: 13331
+  title: 'Check: a test-environment census taken after the working-directory switch lists no test that fails with an empty home and masked git configuration (re-checks daily)'
+  capabilities:
+  - name: census-check-and-first-switch-upstream
+    binding: 'producer:W2 upstream: the working-directory switch and its guard test, whose landing day the check reads (the census and its --check mode are C1''s and C2''s, upstream of W2)'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` the generic gate runner'
+    verdict: PASS
+- label: H2
+  task_id: 13334
+  title: 'Test environment: switch on the empty home directory and masked git configuration for every test session, with a guard test'
+  capabilities:
+  - name: census-clean-upstream
+    binding: 'producer:πH upstream: a census taken after the working-directory switch lists no failing test for the home and git change'
+    verdict: PASS
+  - name: whole-tree-guard-module-on-main
+    binding: '`grep:tests/repo_guards/orchestrator.yaml` the module the guard test joins'
+    verdict: PASS
+  - name: home-switch-and-guard
+    binding: 'built here: the empty home and masked git configuration on for every session in df_test_environment.py, and its guard test tests/repo_guards/test_session_home_is_masked.py'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - tests/repo_guards/test_session_home_is_masked.py
+- label: σX
+  task_id: 13336
+  title: 'Test environment: take the census lane command (verify-cache-env-census) out of the yaml once both switches are on'
+  capabilities:
+  - name: both-switches-upstream
+    binding: 'producer:H2 upstream: the second switch has landed (the first, W2, is upstream of it)'
+    verdict: PASS
+  - name: lane-command-list-on-main
+    binding: '`grep:dark-factory-orchestrator.yaml` the list the entry leaves'
+    verdict: PASS
+  - name: census-lane-entry-removed
+    binding: 'built here: git.offline_lane_commands without the verify-cache-env-census entry'
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: A grep for the entry's absence already holds on main today, before leaf σC adds the entry, so it would gate nothing. The reload step ρX checks the absence mechanically with --expect-absent.
+- label: ρX
+  task_id: 13338
+  title: 'Test environment: hot-apply the removal of the census lane command to the running orchestrator, after leaf σX'
+  capabilities:
+  - name: switch-and-reload-syntax-upstream
+    binding: 'producer:σX upstream: the yaml edit; producer:E1 upstream: the reload step''s --expect-absent'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` `grep:scripts/reload_orchestrator_config.py` the runner and the reload step it calls'
+    verdict: PASS
+- label: B
+  task_id: 13313
+  title: 'Verify cache stage 1: fix the five fall-back places that are plainly fixable in code, and pin them through the source model'
+  capabilities:
+  - name: source-model-upstream
+    binding: 'producer:K1 upstream: source_model.fallback_places, through which the pin module checks each fix'
+    verdict: PASS
+  - name: the-five-places-on-main
+    binding: '`grep:orchestrator/tests/_spawn_seam_guard.py` `grep:fused-memory/tests/_fm_httpx_leaks.py::track_async_httpx_clients` `grep:orchestrator/src/orchestrator/config.py::MergeDeepConfig._validate_depth_table` `grep:fused-memory/src/fused_memory/services/mem0_write_retry.py::Mem0RetryPolicy.__post_init__` `grep:orchestrator/tests/_orch_helpers.py::pydantic_spec` the five functions of A7.8 exist at these paths'
+    verdict: PASS
+  - name: fallback-places-pinned-fixed
+    binding: 'built here: orchestrator/tests/test_verify_cache_fallback_places_fixed.py, asserting through the source model that none of the five functions is a fall-back place'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/tests/test_verify_cache_fallback_places_fixed.py
+- label: X2
+  task_id: 13325
+  title: 'Verify cache stage 1: retire the enforcement mode of the per-test plugin; the recorder as built stays, switched off'
+  capabilities:
+  - name: observer-arming-upstream
+    binding: 'producer:O5 upstream: the last leaf of the observer chain (O2 to O5), each of which may edit the plugin''s arming; this leaf edits the same file after them'
+    verdict: PASS
+  - name: enforcement-and-recorder-sites-on-main
+    binding: '`grep:df_verify_cache_plugin.py::ENFORCE_ENV` `grep:orchestrator/tests/_verify_cache_gate_fixture.py` `grep:orchestrator/src/orchestrator/verify_cache/record_run.py` `grep:orchestrator/src/orchestrator/verify_cache/recording.py::RECORDING_MAX_AGE` the enforcement variable that goes; the fixture that makes recordings through the record mode, and record_run, which stay; the 30-day age after which the last recordings lapse'
+    verdict: PASS
+  - name: enforcement-mode-removed
+    binding: 'built here: df_verify_cache_plugin.py without the enforcement mode'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: ENFORCE_ENV
+      expect: absent
+      paths:
+      - df_verify_cache_plugin.py
+- label: θ1
+  task_id: 13339
+  title: 'Docs: rewrite the OPERATIONS.md section "Per-test recordings" for stage 1 of the per-test redesign'
+  capabilities:
+  - name: landed-behaviour-upstream
+    binding: 'producer:X2 upstream: the enforcement mode is gone; producer:σR upstream: the report is complete and its lane entry exists (the observed pass is upstream of it); producer:σC upstream: the census and its lane entry exist'
+    verdict: PASS
+  - name: operations-section-on-main
+    binding: '`grep:OPERATIONS.md` the section "Per-test recordings" and the offline-lane command table'
+    verdict: PASS
+  - name: operations-section-rewritten
+    binding: 'built here: the section "Per-test recordings" of OPERATIONS.md, describing the observed pass, the report, the census and their switches'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: observation store
+      expect: present
+      paths:
+      - OPERATIONS.md
+- label: πC
+  task_id: 13341
+  title: 'Check: stage 1 of the per-test redesign has fourteen days of data, so the stage-2 design milestone can go to Leo (re-checks every two days)'
+  capabilities:
+  - name: capstone-check-and-report-upstream
+    binding: 'producer:πR upstream: a stage-1 report exists in production (the --capstone-check mode is R3''s, upstream of πR)'
+    verdict: PASS
+  - name: generic-gate-runner-on-main
+    binding: '`grep:scripts/check_write_triage_readiness_gate.py` the generic gate runner'
+    verdict: PASS
+- label: μC
+  task_id: 13342
+  title: 'Milestone, to Leo: design stage 2 of the per-test level of the verify-result cache, from stage 1''s data and the committed design record'
+  capabilities:
+  - name: capstone-predicate-upstream
+    binding: 'producer:πC upstream: fourteen days of stage-1 data exist'
+    verdict: PASS
+  - name: design-record-on-main-with-this-plan
+    binding: 'built here: nothing is built; the milestone carries plans/verify-result-cache-prd-a7-stage2-design-record.md, committed in the same change as this manifest, and the newest stage-1 report'
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: 'A pure human gate: nothing mechanical is delivered. The resolver confirms the escalation carried the newest report and the design record, and that task 7254 was re-pointed or cancelled with a disposition when the milestone was resolved.'

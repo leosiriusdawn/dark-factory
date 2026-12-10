@@ -65,10 +65,10 @@ from fused_memory.models.reconciliation import (
     ReconciliationEvent,
     RunStatus,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_SUPPRESSION_KIND
-from fused_memory.reconciliation.journal import ReconciliationJournal
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
 PROJECT_ID = 'atomicity'
 

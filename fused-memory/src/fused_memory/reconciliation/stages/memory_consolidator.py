@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from shared.streak import KeyedStreaks
+
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ReconciliationEvent,
@@ -27,6 +29,8 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     sweep_resolved_curator_gates,
 )
 from fused_memory.reconciliation.degenerate_task_node_sweep import (
+    DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD,
+    escalate_lock_busy_streak,
     extract_terminal_task_ids,
     sweep_degenerate_task_nodes,
 )
@@ -87,11 +91,6 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
     sweep_stale_priority_override_edges,
-)
-from fused_memory.reconciliation.stale_status_snapshot_edge_sweep import (
-    STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY,
-    STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
-    sweep_stale_status_snapshot_edges,
 )
 from fused_memory.reconciliation.standing_decision_constants import (
     SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
@@ -155,17 +154,8 @@ _ORPHAN_FLAGS_EMITTED_STAT = 'orphaned_recon_escalations_flags_emitted'
 _DEGENERATE_SWEEP_STATS: _StatMap = (
     ('degenerate_task_nodes_swept', 'deleted'),
     ('degenerate_task_nodes_scanned', 'scanned'),
-)
-_STATUS_SNAPSHOT_SWEEP_STATS: _StatMap = (
-    ('stale_status_snapshot_edges_invalidated', 'invalidated'),
-    ('stale_status_snapshot_edges_scanned', 'scanned'),
-    ('stale_status_snapshot_edges_candidates', 'candidate_edges'),
-    ('stale_status_snapshot_edges_errors', 'errors'),
-    ('stale_blocked_edges_superseded', 'superseded'),
-    ('stale_blocked_edges_supersede_errors', 'supersede_errors'),
-    ('stale_blocked_edges_supersede_skipped', 'supersede_skipped'),
-    (STATUS_SNAPSHOT_ENUMERATION_COMPLETE_STAT_KEY, 'enumeration_complete'),
-    (STATUS_SNAPSHOT_ENUMERATION_INCOMPLETE_KIND_STAT_KEY, 'enumeration_incomplete_kind'),
+    ('degenerate_task_nodes_lock_busy_skipped', 'lock_busy_skipped'),
+    ('degenerate_task_nodes_refused', 'refused'),
 )
 _PRIORITY_OVERRIDE_SWEEP_STATS: _StatMap = (
     ('stale_priority_override_edges_invalidated', 'invalidated'),
@@ -291,9 +281,6 @@ class MemoryConsolidator(BaseStage):
     # None when the status map was unavailable or in remediation passes.
     status_correction_reconciliation: dict | None = None
 
-    # Count of snapshot lines stripped from the payload in the current cycle (task 1547)
-    _entity_summary_snapshot_lines_stripped: int = 0
-
     # Fetch degraded sources for the current run — reset at the top of assemble_payload
     # and _format_assembled_payload; copied to report.stats['stage1_fetch_degraded'] in run()
     # (task 1812). Empty list = genuine empty corpus; non-empty = fetch failure on that source.
@@ -313,8 +300,18 @@ class MemoryConsolidator(BaseStage):
     # Sampled just before the episode fetch; see reconciliation/episode_window.py.
     _unfinished_graphiti_write_start: datetime | None
 
-    def __init__(self, *args, **kwargs):
+    def __init__(
+        self,
+        *args,
+        degenerate_lock_busy_streaks: KeyedStreaks[str] | None = None,
+        **kwargs,
+    ):
+        """*degenerate_lock_busy_streaks* outlives the cycle: the harness owns it and injects it."""
         super().__init__(*args, **kwargs)
+        self.degenerate_lock_busy_streaks: KeyedStreaks[str] = (
+            KeyedStreaks(threshold=DEGENERATE_LOCK_BUSY_STREAK_THRESHOLD)
+            if degenerate_lock_busy_streaks is None else degenerate_lock_busy_streaks
+        )
         # Per-instance initialisation: avoids shared-mutable-default hazard.
         # A class-level [] would be mutated in-place by any append() that ran before
         # the run-local reset in assemble_payload / _format_assembled_payload, leaking
@@ -378,7 +375,7 @@ class MemoryConsolidator(BaseStage):
         """Publish, at its default, every stat key a Stage 1 report always carries.
 
         Stage 1's stats blob is serialized verbatim into Stage 2's prompt
-        (``stages/task_knowledge_sync.py::_format_report``), so each key
+        (``stage_report_format.py::format_stage_report``), so each key
         published here is present on every report, remediation passes
         included; the full-cycle steps overwrite their own. Other keys stay
         absent until the step that observes them publishes them, because a
@@ -388,7 +385,6 @@ class MemoryConsolidator(BaseStage):
         ``write_cycle_summary`` also attempts.
         """
         report.stats.update({
-            'entity_summary_snapshot_lines_stripped': self._entity_summary_snapshot_lines_stripped,
             'stage1_fetch_degraded': self._fetch_degraded_sources or [],
             'stage1_assembled_budget': (
                 self.assembled_payload.budget_report()
@@ -781,7 +777,7 @@ class MemoryConsolidator(BaseStage):
         report.stats['stage1_gate_backlog_escalated'] = len(gate_escalated)
 
     async def _run_graph_sweeps(self, report: StageReport, run_id: str) -> None:
-        """Run the three Graphiti sweeps: degenerate task nodes, stale status snapshots, stale priority overrides.
+        """Run the two Graphiti sweeps: degenerate task nodes and stale priority overrides.
 
         Each is best-effort, and a sweep that raised publishes none of its
         stats. Absent is honest there, where a False ``enumeration_complete``
@@ -789,21 +785,16 @@ class MemoryConsolidator(BaseStage):
         """
         terminal_ids = extract_terminal_task_ids(available_tree(self.filtered_task_tree))
         if terminal_ids:
-            _publish_sweep_stats(report, _DEGENERATE_SWEEP_STATS, await _await_best_effort(
+            degenerate = await _await_best_effort(
                 lambda: sweep_degenerate_task_nodes(self.memory, self.project_id, terminal_ids),
                 event='reconciliation.degenerate_task_node_sweep_failed',
                 project_id=self.project_id,
                 run_id=run_id,
                 terminal_id_count=len(terminal_ids),
-            ))
-        _publish_sweep_stats(report, _STATUS_SNAPSHOT_SWEEP_STATS, await _await_best_effort(
-            lambda: sweep_stale_status_snapshot_edges(
-                self.memory, self.taskmaster, self.project_id, self.project_root, run_id=run_id,
-            ),
-            event='reconciliation.stale_status_snapshot_edge_sweep_failed',
-            project_id=self.project_id,
-            run_id=run_id,
-        ))
+            )
+            _publish_sweep_stats(report, _DEGENERATE_SWEEP_STATS, degenerate)
+            if degenerate is not None:
+                self._account_lock_busy_streak(degenerate['lock_busy_skipped'], run_id)
         _publish_sweep_stats(report, _PRIORITY_OVERRIDE_SWEEP_STATS, await _await_best_effort(
             lambda: sweep_stale_priority_override_edges(
                 self.memory, self.project_id, self.project_root, run_id=run_id,
@@ -812,6 +803,18 @@ class MemoryConsolidator(BaseStage):
             project_id=self.project_id,
             run_id=run_id,
         ))
+
+    def _account_lock_busy_streak(self, lock_busy_skipped: int, run_id: str) -> None:
+        """Advance this project's lock-busy streak on a skipping cycle, reset it on a clean one; file when it fires."""
+        if not lock_busy_skipped:
+            self.degenerate_lock_busy_streaks.success(self.project_id)
+            return
+        step = self.degenerate_lock_busy_streaks.failure(self.project_id)
+        if step.fired:
+            escalate_lock_busy_streak(
+                self._escalation_queue, self.project_id, run_id,
+                streak=step.count, skipped=lock_busy_skipped,
+            )
 
     async def _account_suppression_streaks(
         self,
@@ -977,14 +980,14 @@ class MemoryConsolidator(BaseStage):
             # WHY an instant comparison and not `str(watermark...) > str(...)`:
             # str(datetime) renders with a space separator
             # ('2026-08-20 12:00:00+00:00'), while e['created_at'] here comes
-            # from services/memory_service.py::_created_at_to_utc_iso as
+            # from services/store_records.py::created_at_to_utc_iso as
             # ISO-8601 with a 'T' separator ('2026-08-20T01:52:27+00:00'). A
             # lexical `>` between the two short-circuits at index 10 ('T'
             # 0x54 > ' ' 0x20) and degenerates to date-granularity, so any
             # episode from the watermark's own calendar day compares as
             # "newer" regardless of its actual time (task 4574). Task 2055
             # fixed retrieve_episodes' ordering and its follow-up 2079 added
-            # _created_at_to_utc_iso to normalize the producer side, but left
+            # store_records.py::created_at_to_utc_iso to normalize the producer side, but left
             # this consumer comparing strings — do not reintroduce that.
             new_episodes = self._filter_records_newer_than_watermark(
                 episodes,
@@ -995,14 +998,14 @@ class MemoryConsolidator(BaseStage):
             )
 
         # 2. Mem0 memories (recent)
-        from fused_memory.models.scope import Scope
-        scope = Scope(project_id=self.project_id)
         try:
-            all_memories = await self.memory.mem0.get_all(scope, limit=self.memory_limit)
+            all_memories = await self.memory.list_memories(
+                project_id=self.project_id, limit=self.memory_limit,
+            )
             results = all_memories.get('results') if isinstance(all_memories, dict) else None
             if not isinstance(results, list):
                 logger.warning(
-                    "mem0.get_all returned malformed/absent 'results' key; "
+                    "list_memories returned malformed/absent 'results' key; "
                     "treating as empty. got: %s",
                     repr(all_memories)[:200],
                 )
@@ -1010,7 +1013,7 @@ class MemoryConsolidator(BaseStage):
             mem0_memories = results
         except Exception:
             logger.warning(
-                "mem0.get_all raised an exception; treating as empty memories.",
+                "list_memories raised an exception; treating as empty memories.",
                 exc_info=True,
             )
             mem0_memories = []
@@ -1021,7 +1024,7 @@ class MemoryConsolidator(BaseStage):
             # Same str(watermark) lexical-compare defect as the episode filter
             # above (task 4574) — Mem0 created_at/updated_at values are also
             # ISO-with-'T' and, unlike episodes, are not normalized by
-            # _created_at_to_utc_iso, so they can carry non-UTC offsets too.
+            # store_records.py::created_at_to_utc_iso, so they can carry non-UTC offsets too.
             # Keep the `or` (not `if/else`) so an empty-string created_at
             # still falls through to updated_at, matching prior behavior.
             new_memories = self._filter_records_newer_than_watermark(
@@ -1069,9 +1072,8 @@ class MemoryConsolidator(BaseStage):
         overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
 
         # 8. Format
-        episodes_str, ep_n = format_episodes(new_episodes)
-        memories_str, mem_n = format_memories(new_memories)
-        self._entity_summary_snapshot_lines_stripped = ep_n + mem_n
+        episodes_str = format_episodes(new_episodes)
+        memories_str = format_memories(new_memories)
         # Episodes arrive newest-first (undatable last), so one the watermark filter
         # dropped proves nothing newer lay past the cap. mem0's get_all scrolls in
         # point-id order, which proves nothing, so its note rests on the count alone.
@@ -1190,8 +1192,7 @@ Review the above data and perform memory consolidation:
         # Overreach shadow flags (design.md §6.1 O4, task 6137)
         overreach_flags_section = render_overreach_flags_section(self.overreach_flags)
 
-        ctx_str, ctx_n = format_context_items(ap.context_items)
-        self._entity_summary_snapshot_lines_stripped = ctx_n
+        ctx_str = format_context_items(ap.context_items)
         ctx_str = append_note(ctx_str, format_context_fetch_failures(ap.context_fetch_failures))
 
         return f"""## Reconciliation Run — Stage 1: Memory Consolidation
@@ -1341,7 +1342,6 @@ Review the above data and perform memory consolidation:
 
     async def _assemble_remediation_payload(self) -> str:
         """Focused payload for remediation runs — findings only, no full data."""
-        self._entity_summary_snapshot_lines_stripped = 0
         findings = self.remediation_findings or []
         return f"""## Remediation Run — Stage 1: Targeted Memory Fixes
 ## Project: {self.project_id}

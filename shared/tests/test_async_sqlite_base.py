@@ -6,7 +6,13 @@ import asyncio
 import sqlite3
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager, suppress
+from contextlib import (
+    AbstractAsyncContextManager,
+    asynccontextmanager,
+    closing,
+    contextmanager,
+    suppress,
+)
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,6 +28,8 @@ from shared.async_sqlite_base import (
     apply_wal_pragmas,
     connect_daemon,
 )
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Step-1: apply_wal_pragmas
@@ -174,6 +182,11 @@ class _SimpleStore(AsyncSqliteBase):
         return _SIMPLE_SCHEMA
 
 
+class _StatementStore(_SimpleStore):
+    async def insert_without_commit(self, name: str) -> None:
+        await self._require_conn().execute('INSERT INTO items (name) VALUES (?)', (name,))
+
+
 # ---------------------------------------------------------------------------
 # Step-3: AsyncSqliteBase.__init__
 # ---------------------------------------------------------------------------
@@ -205,6 +218,32 @@ class TestAsyncSqliteBaseInit:
         """AsyncSqliteBase is abstract; instantiating without _schema raises TypeError."""
         with pytest.raises(TypeError):
             AsyncSqliteBase(tmp_path / 'store.db')  # type: ignore[abstract]
+
+
+@pytest.mark.asyncio
+class TestAutocommitMode:
+    """autocommit=True commits every statement by itself; the default mode holds it."""
+
+    async def test_an_autocommit_store_commits_each_statement_by_itself(
+        self, tmp_path: Path
+    ) -> None:
+        db = tmp_path / 'store.db'
+        async with _StatementStore(db, autocommit=True) as store:
+            await store.insert_without_commit('x')
+            with closing(sqlite3.connect(db, timeout=0)) as other:
+                assert other.execute('SELECT name FROM items').fetchall() == [('x',)]
+                other.execute("INSERT INTO items (name) VALUES ('y')")
+                other.commit()
+                assert other.execute('SELECT COUNT(*) FROM items').fetchone() == (2,)
+
+    async def test_the_default_store_holds_a_statement_until_commit(
+        self, tmp_path: Path
+    ) -> None:
+        db = tmp_path / 'store.db'
+        async with _StatementStore(db) as store:
+            await store.insert_without_commit('x')
+            with closing(sqlite3.connect(db, timeout=0)) as other:
+                assert other.execute('SELECT COUNT(*) FROM items').fetchone() == (0,)
 
 
 # ---------------------------------------------------------------------------

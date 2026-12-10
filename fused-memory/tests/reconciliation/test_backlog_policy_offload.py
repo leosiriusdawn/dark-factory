@@ -11,9 +11,9 @@ from _fm_helpers import LoopFreedomProbe
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation import backlog_policy
 from fused_memory.reconciliation.backlog_policy import BacklogPolicy
-from fused_memory.reconciliation.event_buffer import EventBuffer
 
 
 @pytest_asyncio.fixture

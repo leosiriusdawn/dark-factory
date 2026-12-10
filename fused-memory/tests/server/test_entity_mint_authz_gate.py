@@ -28,7 +28,7 @@ from _task_facts_rows import task_facts_rows
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import EntityMintConfig, FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.entity_mint_authz import (
     resolve_entity_mint_authorization,
     validate_mint_name,
@@ -535,12 +535,10 @@ class TestEnsureEntityNodeToolGate:
 class TestMintNameTaskVerification:
     """Guard 4: the referent must name a task the live registry actually has.
 
-    The THREE-VALUED distinction this needs is exactly what
-    ``_claim_task_statuses`` cannot express — its documented contract is "an
-    ABSENT key is the unresolvable signal", so "no such task" and "could not
-    consult" collapse to the same absence. Guard 4 must refuse on the former
-    ONLY: refusing on the latter would make the tool unusable on any deployment
-    without the registry.
+    The registry's answer is THREE-VALUED: found, no such task, or could not
+    consult. Guard 4 must refuse on "no such task" ONLY: refusing on "could not
+    consult" would make the tool unusable on any deployment without the
+    registry.
     """
 
     @staticmethod
@@ -774,8 +772,9 @@ class TestRefusalEnvelopeShape:
     Amendment (review finding: api-consistency). The tool returns refusals from
     two places — the tool-layer guards here in ``server/tools.py`` (authz, the
     canonical-name guard, the unknown-task guard) and the service-layer ones in
-    ``services/memory_service.py::MemoryService.ensure_entity_node``
-    (``EntityMintLockBusy``, ``EntityMintAmbiguousName``). The service half has
+    ``services/graph_mutations.py::GraphMutations.ensure_entity_node``
+    (the ``EntityMintAmbiguousName`` value, and ``IdentityLockBusy``, raised and
+    rendered by ``server/tool_errors.py::mcp_tool_errors``). The service half has
     always carried ``status='refused'``; the tool half did not, so
     ``result['status'] == 'refused'`` KeyError-ed on three of the five refusal
     types and ``'error' in result`` was the only uniform test. Both halves now
@@ -819,19 +818,20 @@ class TestRefusalEnvelopeShape:
         """The tool must not re-shape or swallow a service refusal.
 
         Every other test here stubs the service to a successful mint, so
-        nothing else exercises the path where the service says no. The lock-busy
-        refusal is a VALUE, not a raise, precisely so it reaches the MCP caller
-        intact — including the ``uuids`` an ambiguous-name refusal needs to
-        carry for an operator to adjudicate by hand.
+        nothing else exercises the path where the service says no. The
+        ambiguous-name refusal is a VALUE, not a raise, precisely so it reaches
+        the MCP caller intact — including the ``uuids`` an operator needs to
+        adjudicate the duplicates by hand.
         """
         from unittest.mock import AsyncMock
 
         mock_service = _mock_service()
         refusal = {
             'status': 'refused',
-            'error_type': 'EntityMintLockBusy',
-            'error': 'Could not acquire the write-time-identity lock ...',
+            'error_type': 'EntityMintAmbiguousName',
+            'error': '2 Entity nodes already carry the name ...',
             'name': _CANONICAL_NAME,
+            'uuids': ['uuid-a', 'uuid-b'],
         }
         mock_service.ensure_entity_node = AsyncMock(return_value=refusal)
         server, _interceptor = TestMintNameTaskVerification._server(
@@ -844,6 +844,29 @@ class TestRefusalEnvelopeShape:
             f'the service refusal must reach the caller unchanged, got {result!r}'
         )
         assert result.get('status') == 'refused'
+
+    @pytest.mark.asyncio
+    async def test_a_busy_identity_lock_reaches_the_caller_as_a_refusal(self):
+        """IdentityLockBusy is raised by the service and rendered once, by
+        mcp_tool_errors, with the same status discriminator (task 9194)."""
+        from unittest.mock import AsyncMock
+
+        from fused_memory.backends.graphiti_client import IdentityLockBusy
+
+        mock_service = _mock_service()
+        mock_service.ensure_entity_node = AsyncMock(
+            side_effect=IdentityLockBusy('dark_factory', 0.25),
+        )
+        server, _interceptor = TestMintNameTaskVerification._server(
+            mock_service, statuses={'3222': 'done'},
+        )
+
+        result = await _call_on(server, agent_id='curator-repair')
+
+        assert result.get('status') == 'refused', result
+        assert result.get('error_type') == 'IdentityLockBusy'
+        assert result.get('group_id') == 'dark_factory'
+        assert result.get('waited_s') == 0.25
 
 
 class TestDisallowListForEnsureEntityNode:

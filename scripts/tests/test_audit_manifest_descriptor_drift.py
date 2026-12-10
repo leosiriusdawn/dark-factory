@@ -38,9 +38,8 @@ from manifest_drift_fixtures import (
     one_project,
     task_row,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # audit_project — the comparison core.
@@ -168,6 +167,50 @@ def test_differing_paths_on_a_path_check_is_a_finding(tmp_path, make_tasks_db):
     audit = audit_project(str(root))
 
     assert [d.differing_fields for d in audit.findings] == [("paths",)]
+
+
+_PREMISE = {"stated": "scripts/x.sh is still in the tree", "as_of": "2026-08-24"}
+_DATED_ABSENT_CHECK = {**PATH_CHECK, "expect": "absent", "premise": _PREMISE}
+
+
+def test_an_identical_premise_on_both_sides_is_not_drift(tmp_path, make_tasks_db):
+    """The sidecar's premise is what the stamper copies, so matching ones agree (task 4700)."""
+    root = one_project(tmp_path, make_tasks_db,
+                        sidecar_check=_DATED_ABSENT_CHECK,
+                        task_entry=check_entry("gate", _DATED_ABSENT_CHECK))
+
+    audit = audit_project(str(root))
+
+    assert audit.findings == []
+    assert audit.coverage.mechanical_capabilities_compared == 1
+
+
+def test_a_re_dated_premise_on_one_side_is_premise_drift(tmp_path, make_tasks_db):
+    """Re-dating the task record but not the sidecar is the drift a re-decompose would undo."""
+    re_dated = {**_DATED_ABSENT_CHECK, "premise": {**_PREMISE, "as_of": "2026-11-30"}}
+    root = one_project(tmp_path, make_tasks_db,
+                        sidecar_check=_DATED_ABSENT_CHECK,
+                        task_entry=check_entry("gate", re_dated))
+
+    audit = audit_project(str(root))
+
+    assert len(audit.findings) == 1
+    assert "premise" in audit.findings[0].differing_fields
+
+
+@pytest.mark.parametrize("side", ["sidecar", "task"])
+def test_a_premise_on_one_side_only_is_premise_drift(tmp_path, make_tasks_db, side):
+    """An absent premise is omitted from a dump, so the field is on one side only."""
+    undated = {**PATH_CHECK, "expect": "absent"}
+    sidecar_check, task_check = (
+        (_DATED_ABSENT_CHECK, undated) if side == "sidecar" else (undated, _DATED_ABSENT_CHECK))
+    root = one_project(tmp_path, make_tasks_db,
+                        sidecar_check=sidecar_check,
+                        task_entry=check_entry("gate", task_check))
+
+    audit = audit_project(str(root))
+
+    assert [d.differing_fields for d in audit.findings] == [("premise",)]
 
 
 def test_abbreviated_task_entry_omitting_defaults_is_NOT_a_finding(

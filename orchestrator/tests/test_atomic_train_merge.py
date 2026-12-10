@@ -46,6 +46,7 @@ from orchestrator.merge_lane.worker import (
     MergeRequest,
 )
 from orchestrator.quarantine_provenance import QuarantineOutcome
+from orchestrator.rebase_recovery import AbortOutcome, WedgedWorktreeError
 from orchestrator.verify import VerifyResult, run_scoped_verification
 
 # Real git + real cargo integration module (see module docstring): a workspace
@@ -57,7 +58,7 @@ from orchestrator.verify import VerifyResult, run_scoped_verification
 # so opt this whole integration module into the 300s ceiling via the
 # pyproject-sanctioned "slow tests opt out with @pytest.mark.timeout(N)"
 # mechanism — mirroring the merge-path per-test 300s timeout (task 2769).
-pytestmark = pytest.mark.timeout(300)
+pytestmark = [pytest.mark.timeout(300), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Fixture constants
@@ -247,6 +248,7 @@ class TestScenario1HappyPath:
     via the ``cargo_or_skip`` session fixture.
     """
 
+    @pytest.mark.large
     async def test_happy_path_3_train_single_merge(
         self,
         cargo_or_skip,  # (skip guard; value unused)
@@ -631,6 +633,7 @@ class TestScenario5GroupMergeVerify:
     Both variants use real cargo (cargo_or_skip).
     """
 
+    @pytest.mark.large
     async def test_group_merge_workspace_verify_green(
         self,
         cargo_or_skip,
@@ -714,6 +717,7 @@ class TestScenario5GroupMergeVerify:
             f"expected 3 mark_member_done calls, got {req.mark_member_done.call_count}"  # type: ignore[union-attr]
         )
 
+    @pytest.mark.large
     @pytest.mark.exercise_merge_verify
     async def test_group_merge_workspace_verify_red(
         self,
@@ -950,6 +954,7 @@ class TestScenario6ParkPrefixDerail:
     (iii) _reap_orphan_worktrees: α/β worktrees survive (live ids, not reaped).
     """
 
+    @pytest.mark.large
     async def test_loop_guard_signature_blocks(
         self,
         tmp_path: Path,
@@ -1292,6 +1297,7 @@ class TestScenario8MainAdvances:
     members not flipped.
     """
 
+    @pytest.mark.large
     async def test_main_advances_then_train_merges_clean(
         self,
         cargo_or_skip,
@@ -1525,6 +1531,68 @@ class TestScenario8MainAdvances:
             f"got {req.mark_member_done.call_count} call(s)"  # type: ignore[union-attr]
         )
 
+    async def test_a_wedged_tip_rebase_derails_the_train(self, tmp_path: Path) -> None:
+        """WEDGED: the tip's rebase abort left it mid-rebase → the same blocked
+        derail as a conflict, whose reason names the wedge rather than claiming
+        the rebase was aborted (task 5697)."""
+        repo = tmp_path
+        await _run(["git", "init", "-b", "main"], cwd=repo)
+        await _run(["git", "config", "user.email", "test@test.com"], cwd=repo)
+        await _run(["git", "config", "user.name", "Test"], cwd=repo)
+        (repo / "shared.txt").write_text("line1\n")
+        await _run(["git", "add", "-A"], cwd=repo)
+        await _run(["git", "commit", "-m", "initial"], cwd=repo)
+
+        config = _probe_on_scene_config(
+            repo, test_command="true", lint_command="true", type_check_command="true",
+        )
+        git_ops = GitOps(config.git, repo)
+        _, main_sha, _ = await _run(["git", "rev-parse", "main"], cwd=repo)
+        main_sha_before = main_sha.strip()
+
+        _, sha_a = await make_stacked_member(
+            git_ops, "alphaw", main_sha_before,
+            lambda wt: (wt / "alphaw.txt").write_text("alphaw\n"),
+        )
+        _, sha_b = await make_stacked_member(
+            git_ops, "betaw", sha_a, lambda wt: (wt / "betaw.txt").write_text("betaw\n"),
+        )
+        wt_c, _ = await make_stacked_member(
+            git_ops, "gammaw", sha_b, lambda wt: (wt / "gammaw.txt").write_text("gammaw\n"),
+        )
+        req = build_group_merge_request(
+            git_ops=git_ops,
+            config=config,
+            train_id="train-wedged-tip",
+            member_names=["alphaw", "betaw", "gammaw"],
+            tip_name="gammaw",
+            tip_worktree=wt_c,
+        )
+        wedged = WedgedWorktreeError(AbortOutcome(
+            verb="rebase", worktree=wt_c, rc=128, stdout="",
+            stderr="fatal: injected", wedged=True,
+        ))
+
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = make_lane(git_ops, queue)
+        with patch.object(
+            git_ops, "rebase_onto_main", AsyncMock(side_effect=wedged),
+        ), patch.object(git_ops, "advance_main", wraps=git_ops.advance_main) as advance:
+            outcome = await merge_through_lane(lane, queue, req)
+
+        assert outcome is not None
+        assert outcome.status == "blocked", outcome
+        assert outcome.reason.startswith(TRAIN_REBASE_CONFLICT_REASON_PREFIX), outcome.reason
+        assert str(wt_c) in outcome.reason
+        assert "rebase --abort" in outcome.reason
+        assert "rebase aborted" not in outcome.reason
+        advance.assert_not_called()
+        _, main_sha_after, _ = await _run(["git", "rev-parse", "main"], cwd=repo)
+        assert main_sha_after.strip() == main_sha_before
+        mark_done = req.mark_member_done
+        assert isinstance(mark_done, AsyncMock)
+        mark_done.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # Scenarios 9, 10 (loop-guard non-train + done-prov gate unweakened) — step-11 RED / step-12 GREEN
@@ -1541,6 +1609,7 @@ class TestScenario9LoopGuardNonTrain:
     train-specific and applies equally to all tasks.
     """
 
+    @pytest.mark.large
     async def test_loop_guard_non_train(
         self,
         tmp_path: Path,
@@ -1709,6 +1778,7 @@ class TestScenario11NonTrainRegression:
     - no merge-deferred state ever entered
     """
 
+    @pytest.mark.large
     async def test_non_train_regression(
         self,
         cargo_or_skip,
@@ -1809,6 +1879,7 @@ class TestScenario12DegenerateTrainOfOne:
     observationally identical to the non-train single-task path (PRD §10 row 12).
     """
 
+    @pytest.mark.large
     async def test_degenerate_train_of_one(
         self,
         cargo_or_skip,
@@ -2246,6 +2317,16 @@ class _SpyEventStore:
             "task_id": task_id,
             "data": data or {},
         })
+
+    def emit_checked(self, event_type: Any, *, data: dict | None = None, **_: Any) -> bool:
+        self.emit(event_type, data=data)
+        return True
+
+    def fetch_newest(self, event_type: Any) -> dict | None:
+        return None
+
+    def fetch_events_after(self, event_types: Any, after_id: int, limit: int) -> list[dict]:
+        return []
 
     def by_type(self, event_type_str: str) -> list[dict]:
         return [e for e in self.events if e["event_type"] == event_type_str]

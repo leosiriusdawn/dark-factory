@@ -23,6 +23,8 @@ from shared.task_text_fingerprint import task_text_fingerprint
 from fused_memory.middleware.curator_types import CuratorDecision, RewrittenTask
 from fused_memory.models.reconciliation import ReconciliationEvent
 
+pytestmark = pytest.mark.medium
+
 ORIG = 'Add a retry loop around the flush.'
 NEW = 'Add a bounded retry loop around the flush, capped at three attempts.'
 DETAILS = 'Touch only writer.py.'
@@ -283,7 +285,7 @@ class AmendmentJournalOutage:
     def __init__(self) -> None:
         self.events: list[ReconciliationEvent] = []
 
-    def enqueue(self, event: ReconciliationEvent) -> bool:
+    async def enqueue(self, event: ReconciliationEvent) -> bool:
         self.events.append(event)
         if event.type == 'task_text_amended':
             raise RuntimeError('event queue unavailable')

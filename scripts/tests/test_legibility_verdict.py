@@ -16,9 +16,8 @@ from pathlib import Path
 
 import pytest
 from legibility import codebook, verdict
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _FULL_RAW = {
     "verified": True,

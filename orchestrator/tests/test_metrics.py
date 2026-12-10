@@ -383,8 +383,8 @@ class TestComposeCostSource:
     — so the label COMPOSES: agreement → that source, disagreement (with judge
     dollars actually in the sum) → ``'mixed'``.
 
-    ``'mixed'`` is deliberately the SAME word ``composite_report.py::_summarize_cost_source``
-    already emits for the cross-trial form of the same situation, so the
+    ``'mixed'`` is deliberately the SAME word ``metrics.py::summarize_cost_sources``
+    already emits for the cross-role and cross-trial forms of the same situation, so the
     reporting vocabulary stays one word list and no report-side change is
     needed.
     """
@@ -847,12 +847,13 @@ def _refused_debugger() -> FailedInvocation:
     return FailedInvocation(
         'debugger', 'claude',
         AgentResult(success=False, output='API Error: Request rejected (429)', api_error_status=429),
+        invocation_index=0,
     )
 
 
 def _content_failure() -> FailedInvocation:
     return FailedInvocation(
-        'debugger', 'claude', AgentResult(success=False, output='tests still failing'),
+        'debugger', 'claude', AgentResult(success=False, output='tests still failing'), invocation_index=0,
     )
 
 

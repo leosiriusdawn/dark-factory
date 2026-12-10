@@ -1,0 +1,24 @@
+{
+  "task_id": "5362",
+  "reason": "Scorer artifact, no new branch: _build_main_health_outcome already chose verify.cause_hint or verify.summary or ''; complexipy scored that or-chain 0 under the old [:160] slice and scores it 1 now that it is the argument of triage_text.clip_cause (the house-marker clip this task routes the S7-15 cause through). The function's control flow is unchanged.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/main_health_probe.py",
+      "baseline": 26,
+      "current": 27
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/main_health_probe.py::_build_main_health_outcome",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5836,
+      "current": 5837
+    }
+  ]
+}

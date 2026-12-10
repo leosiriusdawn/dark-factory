@@ -4,8 +4,9 @@ Task 3088. In-place amendment is a SILENT-REWRITE primitive: it changes what a
 record says while preserving its Qdrant point id, so an agent stuck in a rewrite
 loop leaves behind no new records, no id churn and no failed calls — nothing a
 downstream reader could notice. INV-4 (``storm-escape-required``) therefore
-requires an unconditional escape hatch: ``MemoryService`` counts content-amend
-calls per ``(agent_id, project_id)`` in a rolling window
+requires an unconditional escape hatch: ``MemoryMutations``
+(``services/memory_mutations.py``) counts content-amend calls per
+``(agent_id, project_id)`` in a rolling window
 (:class:`shared.storm_counter.KeyedStormCounters`) and, on a burst, calls
 this module to make the condition reach a human.
 
@@ -36,12 +37,13 @@ keeps decision doc §4's ratified class shape and its state (the queue cache).
 RESOLVING ``project_id`` → ``project_root``. ``update_memory`` carries only a
 ``project_id``, so this escalator resolves the root from a
 ``{project_id: project_root}`` registry INJECTED at construction.
-``MemoryService.__init__`` constructs it with the registry the service itself
-was constructed with: ``configured_known_projects_map`` at server startup and
-in ``maintenance_service``, the same snapshot ``server/main.py`` hands to
+``MemoryMutations`` constructs it in its ``__init__`` with the
+``known_projects`` registry ``MemoryService`` passes it, which is
+``configured_known_projects_map`` at server startup and in
+``maintenance_service``, the same snapshot ``server/main.py`` hands to
 ``ReconciliationHarness`` and ``TicketJanitor``. That is pure data with no lifetime coupling to any
 conditionally-constructed component, which is what lets this escalator be built
-unconditionally in ``MemoryService.__init__`` — the alarm must not vanish when
+unconditionally in ``MemoryMutations.__init__`` — the alarm must not vanish when
 ``config.reconciliation.enabled`` is false, since that is exactly the degraded
 configuration where an unattended rewrite loop is least likely to be noticed any
 other way.
@@ -112,8 +114,9 @@ _FINDING_CATEGORY: str = 'content_amend_storm'
 class Mem0UpdateStormEscalator:
     """File ``mem0_in_place_update_storm`` escalations for update_memory bursts.
 
-    Constructed inside ``MemoryService.__init__`` with the service's
-    ``{project_id: project_root}`` registry.
+    Constructed inside ``MemoryMutations.__init__``
+    (``services/memory_mutations.py``) with the ``{project_id: project_root}``
+    registry ``MemoryService`` builds it with.
 
     Holds one cached :class:`escalation.queue.EscalationQueue` per
     ``project_root``. State is process-local and per-instance, so nothing bleeds

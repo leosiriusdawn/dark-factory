@@ -31,11 +31,12 @@ from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.reconciliation.stages.base import BaseStage
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.stages.task_knowledge_sync import (
-    IntegrityCheck,
-    TaskKnowledgeSync,
-)
+from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
+from reconciliation.stage_builders import build_stage, run_stage
+
+pytestmark = pytest.mark.medium
 
 ESCALATION_URL = 'http://127.0.0.1:8103/mcp'
 PROJECT_ID = 'dark_factory'
@@ -119,25 +120,26 @@ async def spawn(
     journal = AsyncMock()
     journal.data_dir = tmp_path
     memory = AsyncMock()
-    memory.graphiti.enumerate_all_valid_edges = AsyncMock(
+    memory.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
     )
     taskmaster = AsyncMock()
     taskmaster.get_statuses = AsyncMock(return_value={})
-    stage = stage_cls(
-        stage_id,
-        memory,
-        taskmaster,
-        journal,
-        ReconciliationConfig(
+    stage = build_stage(
+        stage_cls,
+        stage_id=stage_id,
+        memory_service=memory,
+        taskmaster=taskmaster,
+        journal=journal,
+        config=ReconciliationConfig(
             enabled=True, sandbox_recon_agents=False, explore_codebase_root=str(tmp_path),
         ),
         scope=ProjectScope(ProjectId(PROJECT_ID), ProjectRoot(str(tmp_path))),
+        escalation_url=ESCALATION_URL,
     )
-    stage._escalation_url = ESCALATION_URL
 
     with patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')):
-        await stage.run([], Watermark(project_id=PROJECT_ID), [], run_id='recon-b8')
+        await run_stage(stage, [], Watermark(project_id=PROJECT_ID), [], run_id='recon-b8')
 
     return json.loads(dump.read_text())
 

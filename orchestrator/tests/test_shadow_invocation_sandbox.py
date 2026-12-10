@@ -32,6 +32,8 @@ from orchestrator.evals.snapshots import create_eval_worktree
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import build_workflow
 
+pytestmark = pytest.mark.medium
+
 _IMPL = EvalConfig('probe', 'claude', 'sonnet', 'high')
 
 
@@ -53,7 +55,7 @@ class _EvalCell:
 @pytest.fixture
 def landlock_host(monkeypatch, tmp_path: Path) -> None:
     sandbox_dispatch.set_backend('landlock')
-    monkeypatch.setattr('orchestrator.agents.landlock.is_landlock_available', lambda: True)
+    monkeypatch.setattr('shared.sandbox.landlock.is_landlock_available', lambda: True)
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
 
 
@@ -171,12 +173,19 @@ async def test_corpus_eval_implementer_is_landlock_wrapped(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('landlock_host')
-async def test_shadow_architect_is_strict_and_unsandboxed(
-    eval_cell: _EvalCell, monkeypatch,
+async def test_shadow_architect_is_strict_and_sandboxed(
+    eval_cell: _EvalCell, pinned_claude: str, monkeypatch,
 ) -> None:
     orch = build_shadow_orch_config(_IMPL, eval_cell.fixture, eval_cell.base_config())
+    worktree = str(eval_cell.worktree.resolve())
 
     kwargs = await _dispatched_kwargs(eval_cell, orch, ARCHITECT, monkeypatch)
 
     assert kwargs['strict_mcp_config'] is True
-    assert kwargs['sandbox_modules'] is None
+    assert kwargs['sandbox_modules'] == []
+    assert worktree in kwargs['sandbox_extras']
+
+    argv = await _spawned_argv(kwargs)
+
+    assert argv[1].endswith('landlock_exec.py')
+    assert ('--writable', worktree) in zip(argv, argv[1:], strict=False)

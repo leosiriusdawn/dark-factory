@@ -34,6 +34,8 @@ from fused_memory.config.schema import (
     QueueConfig,
 )
 
+pytestmark = pytest.mark.medium
+
 _T = TypeVar('_T')
 
 _OUTER_GUARD_S = 5.0
@@ -289,8 +291,8 @@ _UNPAGED_CYPHER_METHODS = [
                  'redirect_node_edges', _WRITE_S, id='redirect_node_edges'),
     pytest.param(lambda b: b.redirect_node_mentions('old', 'new', group_id='g'),
                  'redirect_node_mentions', _READ_S, id='redirect_node_mentions'),
-    pytest.param(lambda b: b.delete_entity_node('n', group_id='g'),
-                 'delete_entity_node', _READ_S, id='delete_entity_node'),
+    pytest.param(lambda b: b._detach_delete_entity_node('n', group_id='g'),
+                 '_detach_delete_entity_node', _READ_S, id='_detach_delete_entity_node'),
     pytest.param(lambda b: b.get_node_text('n', group_id='g'),
                  'get_node_text', _READ_S, id='get_node_text'),
     pytest.param(lambda b: b.get_node_names_by_uuids(['n'], group_id='g'),
@@ -312,6 +314,8 @@ _UNPAGED_CYPHER_METHODS = [
                  'update_node_name', _WRITE_S, id='update_node_name'),
     pytest.param(lambda b: b.get_edge_text('e', group_id='g'),
                  'get_edge_text', _READ_S, id='get_edge_text'),
+    pytest.param(lambda b: b.get_edge_detail('e', group_id='g'),
+                 'get_edge_detail', _READ_S, id='get_edge_detail'),
     pytest.param(lambda b: b.get_edges_by_uuids(['e'], group_id='g'),
                  'get_edges_by_uuids', _READ_S, id='get_edges_by_uuids'),
     pytest.param(lambda b: b.get_edge_invalid_at('e', group_id='g'),

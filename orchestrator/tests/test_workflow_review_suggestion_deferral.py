@@ -30,6 +30,7 @@ from shared.testing_mcp_stub import StubMcpServer
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.git_ops import GitOps, GitQueryFailed
 from orchestrator.review_suggestions.deferral import DeferredSuggestion, ReviewedTip
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
@@ -38,9 +39,13 @@ from orchestrator.review_suggestions.not_filed import (
     NotFiledReason,
     UnfiledSuggestion,
 )
+from orchestrator.scheduler import SetTaskStatusRejected
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 BRANCH = 'task/42'
+_RECOVERY_DEFECT = 'explore:20261204T055413:1'
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -107,6 +112,16 @@ def _numbered(count: int, *, changed: int | None = None) -> str:
 
 
 def _workflow(repo: Path, tmp_path: Path) -> TaskWorkflow:
+    wf = _unbound_workflow(repo)
+    wf.worktree = repo
+    (tmp_path / 'lane').mkdir()
+    (tmp_path / 'task').mkdir()
+    wf.artifacts = TaskArtifacts(repo, tmp_path / 'lane', tmp_path / 'task')
+    return wf
+
+
+def _unbound_workflow(repo: Path) -> TaskWorkflow:
+    """Task 42's workflow over *repo* before any run bound its worktree or artifacts."""
     assignment = MagicMock()
     assignment.task_id = '42'
     assignment.task = {'id': '42', 'title': 'Test Task', 'description': 'desc'}
@@ -116,6 +131,7 @@ def _workflow(repo: Path, tmp_path: Path) -> TaskWorkflow:
     config.max_review_cycles = 2
     config.steward_completion_timeout = 300.0
     config.git.main_branch = 'main'
+    config.git.branch_prefix = 'task/'
     mcp = MagicMock()
     mcp.url = 'http://mcp.invalid:8002'
     wf = TaskWorkflow(
@@ -126,10 +142,6 @@ def _workflow(repo: Path, tmp_path: Path) -> TaskWorkflow:
         briefing=MagicMock(),
         mcp=mcp,
     )
-    wf.worktree = repo
-    (tmp_path / 'lane').mkdir()
-    (tmp_path / 'task').mkdir()
-    wf.artifacts = TaskArtifacts(repo, tmp_path / 'lane', tmp_path / 'task')
     wf.scheduler.update_task = AsyncMock(return_value=True)
     wf._post_submit_tasks = AsyncMock()
     return wf
@@ -498,7 +510,8 @@ class TestMergeAndFinaliseFlushesTheQueue:
         assert outcome is WorkflowOutcome.DONE
         merge.finalise.assert_awaited_once()
 
-    async def test_a_failing_flush_files_the_queue_for_steward_triage_and_keeps_it(
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_failing_flush_files_the_queue_for_steward_triage_and_clears_it(
         self, tmp_path,
     ):
         merge = _MergeScene(tmp_path, None)
@@ -515,8 +528,196 @@ class TestMergeAndFinaliseFlushesTheQueue:
         [filed] = [e for e in queue.get_by_task('42') if e.category == 'review_suggestions']
         assert (filed.severity, filed.status) == ('info', 'pending')
         assert review_issue('alpha')['description'] in filed.detail
-        assert _queue(merge.wf) == [queued]
+        assert _queue(merge.wf) == []
 
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_failing_flush_with_no_escalation_queue_keeps_the_queue(
+        self, tmp_path, caplog,
+    ):
+        merge = _MergeScene(tmp_path, None)
+        merge.flush.side_effect = RuntimeError('curator down')
+        merge.wf.escalation_queue = None
+        queued = DeferredSuggestion(review_issue('alpha'), 'H').to_record()
+        assert merge.wf.artifacts is not None
+        merge.wf.artifacts.append_deferred_suggestions([queued])
+
+        with caplog.at_level('WARNING', logger='orchestrator.workflow'):
+            outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.DONE
+        assert _queue(merge.wf) == [queued]
+        assert any(
+            r.levelname == 'WARNING' and 'stays on disk' in r.getMessage()
+            and 'recovery' in r.getMessage()
+            for r in caplog.records
+        )
+
+
+
+class _RecoveryScene:
+    """``_finalise_recovery_done`` over the real ``task/42`` repo once the branch landed on main."""
+
+    def __init__(self, scene: _Scene) -> None:
+        self.scene = scene
+        self.wf = scene.wf
+        self.route = AsyncMock(return_value=SuggestionDisposition.CURATOR)
+        self.wf._route_review_suggestions_to_curator = self.route
+        self.wf._delivered_checks_block = AsyncMock(return_value=None)
+        self.wf._reconcile_metadata_files_for_done = AsyncMock()
+        self.wf.scheduler.mark_done = AsyncMock()
+        scene.merge_to_main()
+
+    def queue(self, suggestion: dict) -> dict:
+        record = DeferredSuggestion(suggestion, self.scene.c1).to_record()
+        assert self.wf.artifacts is not None
+        self.wf.artifacts.append_deferred_suggestions([record])
+        return record
+
+    async def finalise(self) -> WorkflowOutcome | None:
+        return await self.wf._finalise_recovery_done(
+            basis='journal', sha=self.scene.c1, kind='merged', note='recovered',
+        )
+
+
+@pytest.fixture
+def recovery(scene: _Scene) -> _RecoveryScene:
+    return _RecoveryScene(scene)
+
+
+@pytest.mark.asyncio
+class TestRecoveryDoneFlushesTheQueue:
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_recovery_done_routes_the_queued_suggestion_once_and_empties_it(
+        self, recovery,
+    ):
+        suggestion = _located('src/a.py:18')
+        recovery.queue(suggestion)
+
+        outcome = await recovery.finalise()
+
+        assert outcome is WorkflowOutcome.DONE
+        recovery.route.assert_awaited_once()
+        assert recovery.route.await_args is not None
+        [aggregation] = recovery.route.await_args.args
+        assert aggregation.suggestions == [suggestion]
+        assert _queue(recovery.wf) == []
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_rejected_done_write_keeps_the_queue_unrouted(self, recovery):
+        record = recovery.queue(_located('src/a.py:18'))
+        recovery.wf.scheduler.mark_done.side_effect = SetTaskStatusRejected(
+            '42', 'phantom_done', 'rejected',
+        )
+        recovery.wf._mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+
+        outcome = await recovery.finalise()
+
+        assert outcome is WorkflowOutcome.BLOCKED
+        recovery.route.assert_not_awaited()
+        assert _queue(recovery.wf) == [record]
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_withheld_recovery_keeps_the_queue_unrouted(self, recovery):
+        record = recovery.queue(_located('src/a.py:18'))
+        recovery.wf._delivered_checks_block.return_value = DeliveredChecksBlock(reason='errored')
+
+        outcome = await recovery.finalise()
+
+        assert outcome is None
+        recovery.route.assert_not_awaited()
+        assert _queue(recovery.wf) == [record]
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_an_empty_queue_finishes_done_without_routing(self, recovery):
+        outcome = await recovery.finalise()
+
+        assert outcome is WorkflowOutcome.DONE
+        recovery.route.assert_not_awaited()
+
+class _LandingScene:
+    """Task 42's deferred queue at its TASK root, written from pooled lane ``lane-1``."""
+
+    def __init__(self, scene: _Scene) -> None:
+        self.scene = scene
+        self.base = scene.wf.git_ops.worktree_base
+        TaskArtifacts.task_root_for(self.base, '42').mkdir(parents=True)
+        self.lane_artifacts = TaskArtifacts.for_task(self.base / 'lane-1', '42')
+
+    def queue(self, suggestion: dict, raised_at: str) -> None:
+        record = DeferredSuggestion(suggestion, raised_at).to_record()
+        self.lane_artifacts.append_deferred_suggestions([record])
+
+    def queued(self) -> list[dict]:
+        return self.lane_artifacts.read_deferred_suggestions()
+
+    def never_run(self) -> tuple[TaskWorkflow, AsyncMock]:
+        wf = _unbound_workflow(self.scene.repo)
+        route = AsyncMock(return_value=SuggestionDisposition.CURATOR)
+        wf._route_review_suggestions_to_curator = route
+        return wf, route
+
+
+def _routed_once(route: AsyncMock) -> list[dict]:
+    route.assert_awaited_once()
+    assert route.await_args is not None
+    [aggregation] = route.await_args.args
+    return aggregation.suggestions
+
+
+@pytest.fixture
+def landing(scene: _Scene) -> _LandingScene:
+    return _LandingScene(scene)
+
+
+@pytest.mark.asyncio
+class TestFlushAfterLanding:
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_queue_written_from_a_pooled_lane_is_filed_once_the_task_lands(
+        self, landing,
+    ):
+        suggestion = _located('src/a.py:18')
+        landing.queue(suggestion, landing.scene.c1)
+        landing.scene.merge_to_main()
+
+        wf, route = landing.never_run()
+        assert await wf.flush_review_suggestions_after_landing() is True
+
+        assert _routed_once(route) == [suggestion]
+        assert landing.queued() == []
+        again, again_route = landing.never_run()
+        await again.flush_review_suggestions_after_landing()
+        again_route.assert_not_awaited()
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_an_absent_queue_routes_nothing(self, landing):
+        wf, route = landing.never_run()
+
+        await wf.flush_review_suggestions_after_landing()
+
+        route.assert_not_awaited()
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_line_rewritten_after_its_raise_is_still_routed_with_no_fork_point(
+        self, landing,
+    ):
+        suggestion = _located('src/a.py:5')
+        landing.queue(suggestion, landing.scene.c1)
+        _commit(landing.scene.repo, {'src/a.py': _numbered(20, changed=5)}, 'change line 5')
+        landing.scene.merge_to_main()
+        wf, route = landing.never_run()
+
+        await wf.flush_review_suggestions_after_landing()
+
+        assert _routed_once(route) == [suggestion]
+
+    @pytest.mark.defect(_RECOVERY_DEFECT)
+    async def test_a_workflow_with_bound_artifacts_refuses(self, landing):
+        wf, route = landing.never_run()
+        wf.artifacts = landing.lane_artifacts
+
+        with pytest.raises(RuntimeError, match='42'):
+            await wf.flush_review_suggestions_after_landing()
+        route.assert_not_awaited()
 
 class _OneSuggestionReviewer(AgentStub):
     """Every review finds nothing blocking and one *suggestion*."""

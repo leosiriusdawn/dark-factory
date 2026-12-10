@@ -25,13 +25,12 @@ from _store_mutation_preflight_contract import (
     fail_closed_records,
     neutralise_fixture,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory import topic_slug as topic_slug_module
 from fused_memory.eval import topic_registry
 from fused_memory.utils.store_mutation_preflight import StoreMutationUnavailable
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'retro_stamp_topics.py'
 
@@ -1496,7 +1495,7 @@ class TestStampOne:
         assert kwargs['_source'] == 'retro_stamp_topics'
         assert kwargs['agent_id'] == 'retro_stamp_topics', (
             'a metadata_patch write routes through '
-            '_apply_memory_metadata_validation, whose census/storm keying '
+            'memory_metadata_policy.py::apply_memory_metadata_validation, whose census/storm keying '
             'reads agent_id (not _source) -- an unset agent_id keys every '
             'row from this sweep to a null agent'
         )
@@ -1569,7 +1568,7 @@ class TestStampOne:
     async def test_canonical_uniqueness_is_probed_before_the_write(self):
         """The probe runs FIRST, with ε's exact filter.
 
-        ``update_memory`` reaches ``_apply_memory_metadata_validation`` as of
+        ``update_memory`` reaches ``memory_metadata_policy.py::apply_memory_metadata_validation`` as of
         task 3523, so this is no longer the ONLY layer standing between a
         plan and a second ``canonical: true`` for one ``(project, topic)``.
         It is still the strictest one: under the shipped ``enforce = false``
@@ -1623,7 +1622,7 @@ class TestStampOne:
     async def test_zero_count_proceeds_without_a_second_round_trip(self):
         """The happy path pays exactly one count and never scrolls.
 
-        Same guard order ``_check_canonical_uniqueness`` documents: the
+        Same guard order ``memory_metadata_policy.py::check_canonical_uniqueness`` documents: the
         incumbent-naming scroll is confined to the path that is already
         refusing the write.
         """
@@ -1637,7 +1636,7 @@ class TestStampOne:
     async def test_a_probe_timeout_fails_closed_and_stamps_nothing(self):
         """Fail CLOSED — the opposite of the service seam's warn-mode default.
 
-        ``_check_canonical_uniqueness`` fails open under warn mode because
+        ``memory_metadata_policy.py::check_canonical_uniqueness`` fails open under warn mode because
         failing a valid write when only the complaint machinery broke is
         worse than the duplicate.  Here the calculus inverts: this script IS
         the enforcement layer, it is writing canonicals in bulk unattended,

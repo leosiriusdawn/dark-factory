@@ -44,20 +44,30 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Awaitable, Callable, Iterable
     from typing import Any
 
     from shared.cost_store import CostStore
 
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
 from escalation.queue import iter_all_escalation_paths
+from shared.billing_mode import BillingMode
 from shared.quality_series.landings import landings, parse_utc
+from shared.task_statuses import TaskStatus
 
 from orchestrator.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from orchestrator.event_store import EventType
 from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDivergence
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
+from orchestrator.run_store import task_results_completed_between
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
+from orchestrator.task_spend import (
+    LANDED_CLASSES,
+    SpendClass,
+    TaskSpend,
+    classify_task_spend,
+    needs_task_status,
+)
 from orchestrator.workflow import WorkflowOutcome
 
 logger = logging.getLogger(__name__)
@@ -622,18 +632,84 @@ def chain_telemetry_in_window(
 
 
 # ---------------------------------------------------------------------------
+# Task spend by outcome (task 8265).  This module owns the window;
+# orchestrator/src/orchestrator/task_spend.py owns the arithmetic.
+# ---------------------------------------------------------------------------
+
+
+async def task_spend_in_window(
+    runs_db: Path,
+    window_start_iso: str,
+    window_end_iso: str,
+    *,
+    read_statuses: Callable[[list[str]], Awaitable[tuple[dict[str, str], Exception | None]]],
+) -> TaskSpend | None:
+    """Classify the spend of every task_results row completed inside the window.
+
+    Whether a non-done row's task later landed is its live task-store status,
+    read with one *read_statuses* call (``Scheduler.get_statuses`` in
+    production) for only the rows whose class depends on it.  A group or
+    train landing writes no new row, so the status is the one fact that covers
+    every landing path.  Fail-open: None, never a partial breakdown, when
+    runs.db, the task store or a returned status cannot be read.
+    """
+    records = _query_events_ro(
+        runs_db, 'task_spend_in_window', None,
+        lambda conn: task_results_completed_between(conn, window_start_iso, window_end_iso),
+    )
+    if records is None:
+        return None
+    task_ids = sorted({record.task_id for record in records if needs_task_status(record)})
+    if not task_ids:
+        return classify_task_spend(records, {})
+    statuses = await _read_task_statuses(task_ids, read_statuses)
+    if statuses is None:
+        return None
+    return classify_task_spend(records, statuses)
+
+
+async def _read_task_statuses(
+    task_ids: list[str],
+    read_statuses: Callable[[list[str]], Awaitable[tuple[dict[str, str], Exception | None]]],
+) -> dict[str, TaskStatus] | None:
+    try:
+        raw, error = await read_statuses(task_ids)
+    except Exception:
+        logger.warning('task_spend_in_window: task status read raised (fail-open)', exc_info=True)
+        return None
+    if error is not None:
+        logger.warning('task_spend_in_window: task status read failed (fail-open): %s', error)
+        return None
+    try:
+        return {task_id: TaskStatus(value) for task_id, value in raw.items()}
+    except ValueError as exc:
+        logger.warning('task_spend_in_window: unknown task status (fail-open): %s', exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Cost statistics from CostStore
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class CostStats:
-    """Cost aggregation for a digest window and trailing-24h."""
+    """Cost aggregation for a digest window and trailing-24h.
+
+    The cash figures are API-key (``BillingMode.API``) spend; the rest of each
+    total is every other row: pool rows, and rows with no recorded mode (the
+    non-workflow writers, and non-claude backends that bill no Anthropic pool).
+    ``cash_by_task_in_window`` is sorted by cost descending, None for task-less
+    spend.
+    """
 
     watcher_cost_in_window: float = 0.0
     total_cost_in_window: float = 0.0
     watcher_cost_24h: float = 0.0
     total_cost_24h: float = 0.0
+    cash_cost_in_window: float = 0.0
+    cash_cost_24h: float = 0.0
+    cash_by_task_in_window: tuple[tuple[str | None, float], ...] = ()
 
 
 async def cost_in_window(
@@ -643,8 +719,9 @@ async def cost_in_window(
 ) -> CostStats:
     """Return cost aggregation for the digest window and trailing-24h.
 
-    Delegates to ``CostStore.cost_totals_in_window`` — once for the explicit
-    window bounds and once for the trailing-24h window ending at now.
+    Delegates to ``CostStore.cost_totals_in_window`` and
+    ``CostStore.cost_by_task_in_window(BillingMode.API, ...)`` — once each for
+    the explicit window bounds and for the trailing-24h window ending at now.
 
     The trailing-24h upper bound is ``now_iso`` (a captured snapshot): any
     invocations written after that snapshot are silently excluded, which is
@@ -665,12 +742,23 @@ async def cost_in_window(
         total_24h, watcher_24h = await cost_store.cost_totals_in_window(
             cutoff_24h_iso, now_iso
         )
+        cash_win = await cost_store.cost_by_task_in_window(
+            BillingMode.API, window_start_iso, window_end_iso
+        )
+        cash_24h = await cost_store.cost_by_task_in_window(
+            BillingMode.API, cutoff_24h_iso, now_iso
+        )
 
         return CostStats(
             watcher_cost_in_window=watcher_win,
             total_cost_in_window=total_win,
             watcher_cost_24h=watcher_24h,
             total_cost_24h=total_24h,
+            cash_cost_in_window=sum(cash_win.values()),
+            cash_cost_24h=sum(cash_24h.values()),
+            cash_by_task_in_window=tuple(
+                sorted(cash_win.items(), key=lambda item: (-item[1], item[0] or ''))
+            ),
         )
     except Exception:
         logger.warning('cost_in_window: query failed (fail-open)', exc_info=True)
@@ -713,8 +801,9 @@ class ModelRoleRollup:
     """Per-(model, role) outcome rollup + per-role turn-cap saturation.
 
     turn_cap_saturation maps role -> fraction of invocation_end events with
-    turns >= that role's max_turns, or None when the role has no
-    routing_decision max_turns in the window (fail-open, never crash).
+    agentic_turns (the quantity --max-turns bounds) >= that role's max_turns,
+    or None when the role has no routing_decision max_turns in the window
+    (fail-open, never crash). Rows without agentic_turns are not counted.
     Populated by model_role_rollup(); empty on a missing/unreadable DB.
     """
 
@@ -732,13 +821,16 @@ def _compute_turn_cap_saturation(
     max_turns is role-constant config, not stored on invocation_end, but
     dep 2533's routing_decision event persists it per invocation — MAX(...)
     over the window recovers the effective per-role cap. saturation[role] =
-    fraction of that role's invocation_end events with data.turns >=
-    max_turns[role]. Roles with invocation_end rows but no routing_decision
-    max_turns in the window report None (fail-open — not 0/1, which would
-    misleadingly claim zero or total saturation for an unmeasured cap).
+    fraction of that role's invocation_end events with data.agentic_turns
+    (the quantity --max-turns bounds; data.turns is the CLI's num_turns and
+    is never compared) >= max_turns[role]. A row without agentic_turns,
+    such as one predating the field, is not counted. Roles with
+    invocation_end rows but no routing_decision max_turns in the window
+    report None (fail-open — not 0/1, which would misleadingly claim zero or
+    total saturation for an unmeasured cap).
 
-    Only workflow roles that emit invocation_end are covered — steward/
-    triage/module_tagger go through invoke_with_cap_retry and emit none.
+    Only roles that emit invocation_end are covered — historical
+    module_tagger rows have no invocation_end.
     """
     max_turns_rows = conn.execute(
         "SELECT role, MAX(json_extract(data, '$.max_turns')) FROM events "
@@ -752,27 +844,27 @@ def _compute_turn_cap_saturation(
         role: max_turns for role, max_turns in max_turns_rows if max_turns is not None
     }
 
-    turns_rows = conn.execute(
-        "SELECT role, json_extract(data, '$.turns') FROM events "
+    agentic_turns_rows = conn.execute(
+        "SELECT role, json_extract(data, '$.agentic_turns') FROM events "
         "WHERE event_type = 'invocation_end' "
         '  AND timestamp BETWEEN ? AND ? '
         '  AND role IS NOT NULL',
         (window_start_iso, window_end_iso),
     ).fetchall()
-    turns_by_role: dict[str, list[float]] = {}
-    for role, turns in turns_rows:
-        if turns is None:
+    agentic_turns_by_role: dict[str, list[float]] = {}
+    for role, agentic_turns in agentic_turns_rows:
+        if agentic_turns is None:
             continue
-        turns_by_role.setdefault(role, []).append(turns)
+        agentic_turns_by_role.setdefault(role, []).append(agentic_turns)
 
     saturation: dict[str, float | None] = {}
-    for role, turns_list in turns_by_role.items():
+    for role, agentic_turns_list in agentic_turns_by_role.items():
         max_turns = max_turns_by_role.get(role)
         if max_turns is None:
             saturation[role] = None
         else:
-            hits = sum(1 for turns in turns_list if turns >= max_turns)
-            saturation[role] = hits / len(turns_list)
+            hits = sum(1 for agentic_turns in agentic_turns_list if agentic_turns >= max_turns)
+            saturation[role] = hits / len(agentic_turns_list)
 
     return saturation
 
@@ -1030,6 +1122,8 @@ class DigestInputs:
     lane_record_divergence: tuple[LaneDivergence, ...] | None = ()
     # Task 8563 ε; landings on main in the window, None = runs.db or git unreadable.
     landings_count: int | None = None
+    # Task 8265; None = runs.db or the task store unreadable.
+    task_spend: TaskSpend | None = None
 
 
 def ewa_rate_trip_facts(inputs: DigestInputs) -> EwaRateTripFacts:
@@ -1094,14 +1188,8 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
         lines.append(f'{inputs.landings_count}')
     lines.append('')
 
-    # Cost
-    cs = inputs.cost_stats
-    lines.append('## Cost')
-    lines.append(f'- Watcher (window):  ${cs.watcher_cost_in_window:.2f}')
-    lines.append(f'- Total   (window):  ${cs.total_cost_in_window:.2f}')
-    lines.append(f'- Watcher (24h):     ${cs.watcher_cost_24h:.2f}')
-    lines.append(f'- Total   (24h):     ${cs.total_cost_24h:.2f}')
-    lines.append('')
+    lines.extend(_cost_lines(inputs.cost_stats))
+    lines.extend(_task_spend_lines(inputs.task_spend))
 
     # Parked tasks
     lines.append('## Parked tasks')
@@ -1203,6 +1291,83 @@ def render_digest_markdown(inputs: DigestInputs) -> str:
     lines.extend(_lane_record_divergence_lines(inputs.lane_record_divergence))
 
     return '\n'.join(lines)
+
+
+def _task_label(task_id: str | None) -> str:
+    return '(no task)' if task_id is None else f'task {task_id}'
+
+
+_CASH_TASKS_SHOWN = 10
+
+
+def _cost_lines(cs: CostStats) -> list[str]:
+    return [
+        '## Cost',
+        f'- Watcher (window):  ${cs.watcher_cost_in_window:.2f}',
+        f'- Total   (window):  ${cs.total_cost_in_window:.2f}',
+        f'- Watcher (24h):     ${cs.watcher_cost_24h:.2f}',
+        f'- Total   (24h):     ${cs.total_cost_24h:.2f}',
+        f'- Cash (api, window):              ${cs.cash_cost_in_window:.2f}',
+        *_cash_by_task_lines(cs.cash_by_task_in_window),
+        f'- Other (pool/unrecorded, window): ${cs.total_cost_in_window - cs.cash_cost_in_window:.2f}',
+        f'- Cash (api, 24h):                 ${cs.cash_cost_24h:.2f}',
+        f'- Other (pool/unrecorded, 24h):    ${cs.total_cost_24h - cs.cash_cost_24h:.2f}',
+        '',
+    ]
+
+
+def _cash_by_task_lines(cash_by_task: tuple[tuple[str | None, float], ...]) -> list[str]:
+    if not cash_by_task:
+        return ['  - none']
+    shown, rest = cash_by_task[:_CASH_TASKS_SHOWN], cash_by_task[_CASH_TASKS_SHOWN:]
+    lines = [f'  - {_task_label(task_id)}: ${usd:.2f}' for task_id, usd in shown]
+    if rest:
+        lines.append(f'  - … and {len(rest)} more: ${sum(usd for _, usd in rest):.2f}')
+    return lines
+
+
+def _task_spend_lines(spend: TaskSpend | None) -> list[str]:
+    lines = ['## Task spend by outcome']
+    if spend is None:
+        lines.append(
+            '_unavailable: task spend could not be read (runs.db or the task store); '
+            'the orchestrator log names why_'
+        )
+    elif not spend.total_usd:
+        lines.append('_none_')
+    else:
+        lines.extend(_task_spend_breakdown_lines(spend))
+    lines.append('')
+    return lines
+
+
+def _task_spend_breakdown_lines(spend: TaskSpend) -> list[str]:
+    def amount(usd: float, share: float | None) -> str:
+        return f'${usd:.2f} ({(share or 0.0) * 100:.1f}%)'
+
+    done = SpendClass.DONE
+    landed_classes = ' + '.join(cls.value for cls in LANDED_CLASSES)
+    lines = [
+        f'- Task spend (window, runs.db): ${spend.total_usd:.2f} over {spend.row_count} rows',
+        f'- Landed overall ({landed_classes}): {amount(spend.landed_usd, spend.landed_share)}',
+        f'- {done.value.capitalize()}: {amount(spend.spend(done), spend.share(done))}',
+        f'- Non-done share: {amount(spend.non_done_usd, spend.non_done_share)}',
+    ]
+    lines.extend(
+        f'  - {cls.value}: {amount(usd, spend.share(cls))}'
+        for cls, usd in spend.by_class
+        if cls is not done
+    )
+    lines.append(
+        '- Restart overhead excludes the agent invocation in flight at each drain: '
+        'its cost is not recorded.'
+    )
+    lines.append(
+        '- A lower bound, not reconcilable with ## Cost: a requeue re-dispatched in the '
+        "same run replaces its earlier attempt's row rather than adding to it, and a "
+        'cancel landing outside the workflow run records $0.'
+    )
+    return lines
 
 
 def _lane_record_divergence_lines(

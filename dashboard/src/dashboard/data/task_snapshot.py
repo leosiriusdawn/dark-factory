@@ -291,8 +291,8 @@ class TaskSnapshot:
             * RAW — the unit :func:`acquire_snapshot` returns and caches holds
               the raw MCP rows;
             * SHAPED — the unit ``active_tasks.collect_tasks_with_counts``
-              returns holds the shaped ``TaskRow`` list, and that one crosses
-              the wire on the full render;
+              returns holds the shaped ``TaskRow`` list, and its rows cross
+              the wire on the full render through ``active_tasks.wire_rows``;
             * WITHHELD — the unit ``active_tasks.collect_census_snapshots``
               returns holds no rows at all: :func:`withhold_rows` replaced a
               measured half with an ``unknown`` ``Datum`` naming the census
@@ -896,9 +896,9 @@ carried all of it: the default render shipped a capped slice, 2.2 MB on
 asks for terminal rows pays it, and only up to here.
 
 SELECTED BY DESCENDING TASK ID, which is the only ordering the substrate
-offers: ``SqliteTaskBackend._get_tasks_internal`` is ``ORDER BY id`` and
-``page_size``/``offset`` slice that ascending list, with no ``ORDER BY
-updated_at`` anywhere. Tasks are filed and completed in roughly id order, so
+offers: ``fused-memory/src/fused_memory/backends/task_rows_sql.py::task_rows_query``
+is ``ORDER BY id`` and applies ``page_size``/``offset`` to that ascending list
+in SQL, with no ``ORDER BY updated_at`` anywhere. Tasks are filed and completed in roughly id order, so
 the common case matches recency; the divergent case — a long-parked low-id
 task completing late — is real, which is why this is 8x the 50-row cap the
 retired default-render buckets used, why exceeding it WARNS, and why the

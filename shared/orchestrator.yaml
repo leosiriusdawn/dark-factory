@@ -180,11 +180,11 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 # (2) SIZING (task 11824). W is the archive figure of (1), the worst GREEN
 #     verbatim run on record, never the mean. The key declares the larger of
 #     the two gated floors (see (7)); at this W that is
-#     min_leg_budget_for_family(W), the FAMILY-CEILING FLOOR stated just above
+#     min_leg_budget_for_ceiling(W, ceiling), the CEILING FLOOR stated just above
 #     the key.
 #     HISTORY (task 5131 re-measurement): W = 296.88s, the WORST of the ten
 #     verbatim runs then on record; B ~= 2.6 x W = 771.9 -> rounded up to 800,
-#     the 2.6x-convention figure, until task 8402's FAMILY-CEILING FLOOR.
+#     the 2.6x-convention figure, until task 8402's CEILING FLOOR.
 # Max-not-mean is forced by recorded evidence, not preference:
 # scripts/orchestrator.yaml logs a ~3x spread (310.33s -> 914.61s) for a
 # BYTE-IDENTICAL command on a BYTE-IDENTICAL tree, which is host load at
@@ -203,16 +203,16 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 # pair to 1000 / 397.47 (2.52x); the 233.50-based figure this paragraph went
 # on quoting had been stale since — a THIRD-copy drift of exactly the kind
 # this block exists to prevent, left uncorrected until this task touched the
-# paragraph. Family band today: scripts 2400/930.59 = 2.58x, dashboard
-# 1700/653.54 = 2.60x, fused-memory 4500/1695.08 = 2.65x, escalation
-# 1000/354.56 = 2.82x. shared's convention B/W = 800/296.88 = 2.69x sat inside
+# paragraph. Family band as last recorded here (HISTORY: those keys have
+# been re-sized since, so read today's ratios from the keys themselves):
+# scripts 2400/930.59 = 2.58x, dashboard 1700/653.54 = 2.60x,
+# fused-memory 4500/1695.08 = 2.65x, escalation 1000/354.56 = 2.82x. shared's convention B/W = 800/296.88 = 2.69x sat inside
 # that band (as tests/scripts' 1000/397.47 = 2.52x did), against the then-
 # declared 600/296.88 = 2.02x — already the family's thinnest before task 5131,
 # and thinner still once W moved from 219.08 to 296.88. Task 8402's
-# FAMILY-CEILING FLOOR then lifted shared well ABOVE the band. Since task
-# 11824's archive W, the budget below over W sits BELOW the band: 2.6 x W
-# would ask for more than the floor the key declares. The convention is a
-# sizing habit, not a gate; min_leg_budget_for_family(W) and min_budget(W)
+# CEILING FLOOR then lifted shared well ABOVE the band. Since task 8402
+# the gated floors, not the band, size the key below. The convention is a
+# sizing habit, not a gate; min_leg_budget_for_ceiling(W, ceiling) and min_budget(W)
 # are the gated floors (see (8) and the paragraph above the key).
 #
 # The claim that "600s is ... the absolute floor this task [3473] applies
@@ -279,7 +279,7 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 #
 # (7) RAISE THEM TOGETHER. Whenever the re-measure of (1) moves W, raise BOTH
 # this value, to the larger of the two gated floors of (8),
-# max(min_leg_budget_for_family(W), min_budget(W)), and
+# max(min_leg_budget_for_ceiling(W, ceiling), min_budget(W)), and
 # MEASURED_MODULE_SUITE_WORST_SECS['shared'] in
 # tests/scripts/test_module_verify_budgets.py — never quietly widen one. That
 # exact pair has already rotted once undetected between the two sibling configs
@@ -359,13 +359,14 @@ type_check_command: "uv run --directory shared pyright --threads 8 src/ tests/"
 # (8) GATED BY tests/scripts/test_module_verify_budgets.py::
 # test_module_carries_its_own_measured_verify_budget[shared].
 #
-# FAMILY-CEILING FLOOR (task 8402). This leg runs whole-tree guard family
-# members, whose per-test ceiling is
-# shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
+# CEILING FLOOR (task 8402; generalised by task 9396). This leg runs tests
+# holding the sweep ceiling, the longest anchored per-test ceiling they spell:
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
 # A budget below W + that ceiling kills the leg before a member's backstop
 # fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
 # is ~2W and this floor ~W + that ceiling, so this floor binds only while W
 # stays below about that ceiling; the key below declares the larger of the two,
 # which at today's W is this one. Gated by
-# tests/scripts/test_module_verify_budgets.py::test_every_leg_running_the_family_outlasts_its_ceiling.
-verify_command_timeout_secs: 2300
+# tests/scripts/test_module_verify_budgets.py::test_every_leg_outlasts_the_longest_ceiling_its_tests_carry.
+# Task 13236 raised this key with the sweep ceiling, 1800 -> 2340; the gate above owns W and the floor.
+verify_command_timeout_secs: 3500

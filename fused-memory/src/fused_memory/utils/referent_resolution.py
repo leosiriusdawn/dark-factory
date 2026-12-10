@@ -260,7 +260,7 @@ def local_referent(referent: Referent, *, group_id: str) -> Referent:
 
     PUBLIC, unlike its :func:`_local_project` collaborator, because the rule has
     a FOURTH consumer outside this module: the verification sub-pass
-    (``memory_service._verify_episode_referents``, PRD leaf ζ) parses edge
+    (``episode_identity.EpisodeIdentityReconciler._verify_episode_referents``, PRD leaf ζ) parses edge
     ENDPOINT NODE NAMES with :func:`~fused_memory.utils.canonical_labels.parse_node_name`
     and compares the result against referents that came through this module. A
     bare parse keeps the qualifier, so in group ``'dark_factory'`` an endpoint
@@ -684,7 +684,7 @@ def _metadata_referents(metadata: dict | None, *, group_id: str) -> ReferentSet:
     'metadata' share in its source counts, and the caller still falls THROUGH
     to the derived scan rather than short-circuiting to ``'none'``.
 
-    ``_normalize_task_id_metadata`` (services/memory_service.py) documents this
+    ``services/memory_metadata_policy.py::normalize_task_id_metadata`` documents this
     path as carrying a SCALAR int or str: a list or tuple is out of contract
     there precisely because it would ``str()``-coerce to a Python repr, so a
     non-scalar is dropped here rather than coerced into a garbage referent

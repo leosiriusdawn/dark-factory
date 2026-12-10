@@ -42,8 +42,8 @@ from nested_pytest_session import (
     arming_conftest,
     run_nested_pytest,
 )
+from shared.proc_group import process_group_members, read_stat_fields
 from shared.testing_own_time import OwnTimeClock, wait_on_own_time
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 import df_pytest_isolation
 from df_pytest_isolation import (
@@ -66,7 +66,7 @@ from df_pytest_isolation import (
     wait_proof_grace_secs,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 # NOT `from df_pytest_isolation import _df_no_leaked_drain_processes`. Importing
 # a FIXTURE into a test module binds it as a module-scoped fixture that SHADOWS
@@ -82,6 +82,9 @@ _GUARD_NAME = '_df_no_leaked_drain_processes'
 # inherits the spawn's stdout/stderr pipe write ends, so a drain run against it
 # after the kill never sees EOF — unbounded, it blocks forever.  That is what
 # makes it the right probe for `run_in_new_session`, which bounds its drain.
+# The foreground sleep is `exec`ed so it IS the spawned process: a kill of the
+# direct child alone then leaves only the recorded grandchild, which the test
+# reaps (task 7805 measured an un-`exec`ed one outliving every degraded run).
 #
 # The tests that drive the REAL spawners — in
 # `scripts/tests/test_restart_all_orchestrators.py` and
@@ -98,7 +101,7 @@ _PIPE_HOLDING_LEAKER = '''\
 sleep 300 &
 echo $! > "$LEAK_PIDFILE"
 echo MAIN_UP
-sleep 300
+exec sleep 300
 '''
 
 
@@ -137,6 +140,12 @@ def _reap(pid: int | None) -> None:
         return
     with contextlib.suppress(OSError):
         os.kill(pid, signal.SIGKILL)
+
+
+def _pgrp_of(pid: int) -> int:
+    fields = read_stat_fields(Path('/proc') / str(pid), skip_malformed=False)
+    assert fields is not None, f'pid {pid} was already gone'
+    return fields.pgrp
 
 
 class TestRunInNewSession:
@@ -251,6 +260,7 @@ class TestRunInNewSession:
         pidfile = tmp_path / 'leaked.pid'
         leaker = _leaker_script(tmp_path)
         leaked_pid = None
+        leaker_pgrp = None
         try:
             started = time.monotonic()
             with pytest.raises(subprocess.TimeoutExpired):
@@ -259,6 +269,10 @@ class TestRunInNewSession:
                 )
             elapsed = time.monotonic() - started
             leaked_pid = read_leaked_pid(pidfile)
+            leaker_pgrp = _pgrp_of(leaked_pid)
+            # Read from /proc, not probed with killpg, which one branch patches.
+            # The spawn already killed and reaped the direct child.
+            live_members = [m for m in process_group_members(leaker_pgrp) if not m.terminated]
 
             drain_cap = df_pytest_isolation._POST_KILL_DRAIN_SECS
             assert elapsed < 2 + drain_cap + 5, (
@@ -279,10 +293,24 @@ class TestRunInNewSession:
                 'could both elapse — so the bounded drain this test exists to '
                 'cover was never entered and the assertion above proves nothing.'
             )
+            # THE TEST'S OWN LEAK (task 7805). The one survivor must be the
+            # grandchild the leaker records, which the finally reaps; any other
+            # would strand a 300 s orphan in its verify scope on every run.
+            assert [m.pid for m in live_members] == [leaked_pid], (
+                f'the leaker group {leaker_pgrp} has live members other than its '
+                f'recorded grandchild {leaked_pid}: '
+                f'{[(m.pid, m.comm) for m in live_members]}. On the {degrade!r} '
+                'fallback p.kill() reaches only the direct child, so any other '
+                'process the leaker started outlives this test.'
+            )
         finally:
             # MANDATORY here in a way it is not elsewhere: on these branches the
-            # grandchild survives BY DESIGN, so this test leaks without it.
+            # grandchild survives BY DESIGN, so this test leaks without it. The
+            # group sweep is by pid, because os.killpg may be the patched one.
             _reap(leaked_pid)
+            if leaker_pgrp is not None:
+                for member in process_group_members(leaker_pgrp):
+                    _reap(member.pid)
 
     def test_partial_output_is_attached_to_the_timeout(self, tmp_path: Path) -> None:
         """``TimeoutExpired.stdout`` still carries what the child managed to print.
@@ -1370,6 +1398,7 @@ def _assert_the_leak_failed_the_run(
 class TestTheGuardFailsTheRunEndToEnd:
     """A leak must cost the RUN, not merely log something."""
 
+    @pytest.mark.large
     def test_a_leaked_drain_process_fails_a_session_whose_tests_all_passed(
         self, tmp_path: Path,
     ) -> None:
@@ -1380,6 +1409,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         finally:
             _reap_leaker(_read_pid_file(pidfile))
 
+    @pytest.mark.large
     def test_a_leaker_whose_exec_lands_late_still_fails_the_session(
         self, tmp_path: Path,
     ) -> None:
@@ -1402,6 +1432,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         finally:
             _reap_leaker(_read_pid_file(pidfile))
 
+    @pytest.mark.large
     def test_the_same_harness_without_the_leak_exits_zero(self, tmp_path: Path) -> None:
         """Non-vacuity control: the identical nested tree, minus the spawn.
 
@@ -1462,6 +1493,7 @@ class TestArmLeakedDrainProcessGuard:
     is refused.
     """
 
+    @pytest.mark.large
     @pytest.mark.parametrize(
         'targets', [('suite_a',), ()], ids=['loaded-at-startup', 'found-mid-collection'],
     )
@@ -1478,6 +1510,7 @@ class TestArmLeakedDrainProcessGuard:
         finally:
             _reap_leaker(_read_pid_file(pidfile))
 
+    @pytest.mark.large
     def test_two_suites_arming_in_one_session_run_clean(self, tmp_path: Path) -> None:
         """Arming twice is a no-op, not pytest's duplicate-plugin error."""
         result = run_nested_pytest(tmp_path / 'two-roots', {

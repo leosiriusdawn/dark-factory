@@ -162,6 +162,45 @@ On success `status` is `"repaired"`. Every refusal is keyed by `"error"` and car
 """
 )
 
+# The memory-level shared-citation guard (task 5151, esc-3796-1 clause (e)),
+# stated once for both stages that hold `delete_memory`: neither
+# STAGE1_DISALLOWED nor STAGE2_DISALLOWED folds DISALLOW_MEMORY_WRITES, and
+# Stage 2's FIX C protocol deletes flag markers that findings cite. Absent from
+# Stage 3, which is denied every memory write. Names `delete_memory` only:
+# both stages are denied consolidate_memories (DISALLOW_CONSOLIDATION_OP), and a
+# shared block names no tool either stage is denied. The definitions of LIVE
+# and OTHER are docs/shared-citation-guard.md's. A plain string with SINGLE
+# braces: it is interpolated into the stage f-strings, where a value's braces
+# are not re-parsed. Pinned by tests/test_shared_citation_guard_prompt_guidance.py.
+SHARED_CITATION_GUARD_BLOCK = """\
+**A memory a live reconciliation finding still cites is refused.** A `store='mem0'` \
+`delete_memory` returns `error_type='SharedFindingCitationBlocked'` while a live finding \
+from ANY reconciliation run, in any project, still cites the memory as evidence: \
+retiring it would leave that finding citing nothing. `replacement_memory_id` does not \
+clear this refusal, because it repoints task metadata and never a finding. The refusal \
+lists each such finding under `citing_findings` with its `finding_id`, `flag_type` and \
+`suggested_action`.
+
+**Only the OTHER findings block.** A finding whose own recommendation the delete carries \
+out stops blocking once you name it. In order:
+1. When you already hold the `finding_id` of the finding you are acting on, from your \
+payload item (including the finding behind a flag you are acknowledging) or from your \
+own `add_finding` response, pass `motivating_finding_ids=[<finding_id>]` on the first \
+call.
+2. On a refusal, read each `citing_findings[].suggested_action`. If one is the finding \
+whose recommendation you are carrying out, retry naming its `finding_id`, copied \
+verbatim as the full 36-character UUID. Every finding you did not name still blocks.
+3. Otherwise leave the memory in place and record why.
+
+`metadata={'allow_dangling_citations': True}` is NOT the remedy for a finding that \
+motivates the delete, and it is never a default across a run of refusals. It is only for \
+an individually reasoned drop of a memory whose citing findings you have judged obsolete; \
+it is recorded at WARNING and the response names every finding it strands.
+
+`error_type='SharedCitationScanFailed'` means the journal could not be read, so the \
+delete fails closed. Retry later; no flag bypasses it.\
+"""
+
 # ---------------------------------------------------------------------------
 # Shared referent-declaration guidance (task 3675)
 # ---------------------------------------------------------------------------
@@ -540,6 +579,30 @@ detail as redundant.\
 """
 
 
+# Single-sourced per INV-5 `no-lockstep-duplication`: every stage prompt interpolates this
+# section, and tests/test_edge_absence_guidance.py pins that wiring. Reword HERE only. A
+# plain (non-f) string, so no literal braces; it names tools but never calls them
+# (test_recon_report_guidance_drift.py).
+EDGE_ABSENCE_IS_NOT_NODE_PATHOLOGY_GUIDANCE = """\
+## An Edge Missing From get_entity Is Not a Duplicate Node
+`mcp__fused-memory__get_entity` returns only ACTIVE edges, on both its exact and its \
+fuzzy branch: an edge with `invalid_at` set is left out, and the fuzzy branch also ranks \
+semantically and stops at `edge_limit`. So an edge that `cite_edge` or `search` shows \
+exists, but that no get_entity result for its named nodes contains, is most often just \
+retired. That absence is never evidence of a duplicate, orphaned or detached Entity node.
+
+Before filing or relaying any finding that alleges such a node, read the edge with \
+`mcp__fused-memory__get_edge_by_uuid` (cite_edge's response carries the same record \
+under `edge`). It returns the edge's real `source` and `target` endpoints, each a uuid \
+and name taken from graph topology, plus `active` and `invalid_at`.
+- `active` false: the absence is explained, so file nothing about node identity.
+- Endpoints equal to the nodes get_entity resolved: nothing is duplicated.
+
+Duplicate same-name nodes appear directly as several entries in get_entity's own \
+`nodes` list. That is the duplicate-node signal, not an edge count.\
+"""
+
+
 # Canonical finding-provenance metadata keys (esc-3796-1, task 4373).
 #
 # The recon prompts have always mandated CAPTURING a Stage-1 `finding_id`, but
@@ -692,7 +755,7 @@ def render_finding_provenance_section(*, can_file_tasks: bool) -> str:
     each flagged item as a fixed projection with no passthrough, and
     ``add_finding`` accepts no ``**kwargs``, so a field Stage 1 invents is
     discarded before Stage 2 ever sees it. What DOES survive is that projection,
-    which ``stages/task_knowledge_sync.py::_format_flagged`` json.dumps into
+    which ``stage_report_format.py::format_flagged_items`` json.dumps into
     Stage 2's context unmodified. So the branch names the projected fields the
     two ``FLAGGED_ITEM_*`` constants hold, and names ``cite_memory`` — which
     Stage 1 does hold — as the only way to populate the citation one. The
@@ -973,7 +1036,10 @@ _GUIDANCE_TOOL_PROSE: dict[str, str] = {
     ),
     'cite_edge': (
         '- `{call}` — copy the UUID verbatim from the `id` field of a fresh tool result'
-        ' (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Never truncate or construct edge UUIDs.\n'
+        ' (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`). Never truncate or construct edge UUIDs.'
+        ' The response\'s `edge` block gives the edge\'s `source`/`target` endpoints and its'
+        ' `active`/`invalid_at`: a cited edge with `active` false is retired, which is why'
+        ' get_entity omits it.\n'
     ),
     'cite_task': (
         '- `{call}` — both project_id and task_id are required. **Dedup anchor**: cross-cycle'

@@ -23,12 +23,14 @@ from shared.defects import mint_redmain_ref
 
 from orchestrator.artifacts import PlanMutexNotHeld, PlanState, TaskArtifacts
 from orchestrator.defect_tests import plan_defect_declarations
+from orchestrator.grant_edits import UnmadeGrantEdit, append_grant_steps
 from orchestrator.mcp import plan_markup_stamp
 from orchestrator.mcp.plan_tools import (
     _add_design_decision,
     _add_plan_step,
     _add_prerequisite,
     _add_reuse_item,
+    _close_grant_step_unchanged,
     _confirm_plan,
     _create_plan,
     _declare_not_reproducible,
@@ -37,6 +39,7 @@ from orchestrator.mcp.plan_tools import (
     _mark_step_committed,
     _mark_step_done,
     _record_descoped_step,
+    _record_premise_correction,
     _record_step_deviation,
     _remove_plan_step,
     _replace_plan_step,
@@ -44,6 +47,8 @@ from orchestrator.mcp.plan_tools import (
     _supersede_design_decision,
     _update_plan_metadata,
 )
+
+pytestmark = pytest.mark.medium
 
 _DEFECT_REF = mint_redmain_ref('0123456789abcdef')
 _SEED = RepoSeed(files=(('.gitignore', '.task/\n'), ('m.py', 'x = 1\n')), message='Initial')
@@ -120,6 +125,20 @@ def _decision_superseded(plan: dict, head: str) -> bool:
     ]
 
 
+_PROBE_GRANT = UnmadeGrantEdit(escalation_id='esc-probe-1', files=('b.py',), resolution='r')
+
+
+def _close_a_grant_confirmed_by_step_1(ta: TaskArtifacts, head: str) -> dict[str, Any]:
+    ta.update_step_status('step-1', 'done', head)
+    append_grant_steps(ta, [_PROBE_GRANT])
+    return _close_grant_step_unchanged(ta, _PROBE_GRANT.step_id, 'step-1', 'reason')
+
+
+def _grant_closed(plan: dict, head: str) -> bool:
+    grant = _step(plan, _PROBE_GRANT.step_id)
+    return plan['files'] == ['a.py'] and (grant['status'], grant['commit']) == ('done', head)
+
+
 @dataclass(frozen=True)
 class _Case:
     mutate: Callable[[TaskArtifacts, str], dict[str, Any]]
@@ -173,6 +192,11 @@ _CENSUS = [
         after_stamped=PlanState.STAMPED,
     ), id='drop_plan_file'),
     pytest.param(_Case(
+        mutate=_close_a_grant_confirmed_by_step_1,
+        landed=_grant_closed,
+        after_stamped=PlanState.STAMPED,
+    ), id='close_grant_step_unchanged'),
+    pytest.param(_Case(
         mutate=lambda ta, head: _mark_step_done(ta, 'step-1', head),
         landed=lambda plan, head: (
             _step(plan, 'step-1')['status'] == 'done' and _step(plan, 'step-1')['commit'] == head
@@ -197,6 +221,13 @@ _CENSUS = [
         ] == [('step-1', head)] and '_rescoped_at' in plan,
         after_stamped=PlanState.PARTIAL,
     ), id='record_descoped_step'),
+    pytest.param(_Case(
+        mutate=lambda ta, head: _record_premise_correction(ta, 'P', 'E', 'C'),
+        landed=lambda plan, head: plan['premise_corrections'] == [
+            {'premise': 'P', 'evidence': 'E', 'correction': 'C', 'corrected_task_title': ''},
+        ],
+        after_stamped=PlanState.STAMPED,
+    ), id='record_premise_correction'),
     pytest.param(_Case(
         mutate=lambda ta, head: _update_plan_metadata(ta, analysis='new'),
         landed=lambda plan, head: plan['analysis'] == 'new',

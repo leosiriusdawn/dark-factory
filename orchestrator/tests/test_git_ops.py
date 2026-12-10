@@ -59,6 +59,9 @@ from orchestrator.index_lock_liveness import GitProcess, GitProcessScan, scan_in
 from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere, BranchHolderAction
 from orchestrator.merge_lane.gates import _map_advance_failure
 from orchestrator.quarantine_provenance import NOT_RELOCATED
+from orchestrator.rebase_recovery import RECOVERY_GIT
+
+pytestmark = pytest.mark.medium
 
 
 # No warm base here: persistent-merge-worktree tests assert ``_merge-verify``
@@ -1827,7 +1830,7 @@ async def _failing_rebase_run(cmd, cwd=None):
     Used to deterministically route advance_main into the re-merge fallback.
     All other git commands are delegated to the real _run.
     """
-    if cmd[:3] == ['git', 'rebase', 'main']:
+    if cmd == [*RECOVERY_GIT, 'rebase', 'main']:
         return (1, '', 'forced rebase failure for test')
     return await _run(cmd, cwd=cwd)
 
@@ -10695,7 +10698,7 @@ class TestCreateWorktreeWarmLaneRouting:
         self, git_repo: Path,
     ):
         """build_landlock_command with lane path produces --writable paths within the lane."""
-        from orchestrator.agents.landlock import build_landlock_command
+        from shared.sandbox.landlock import build_landlock_command
 
         await _add_warm_lane_scripts(git_repo)
         config = GitConfig(
@@ -14460,6 +14463,32 @@ class TestGetHeadTreeHash:
         monkeypatch.setenv('GIT_CEILING_DIRECTORIES', str(not_a_repo.resolve().parent))
 
         assert await git_ops.get_head_tree_hash(not_a_repo) is None
+
+
+@pytest.mark.asyncio
+class TestGetCommitTreeHash:
+    """GitOps.get_commit_tree_hash — the committed tree of a named commit."""
+
+    async def test_returns_the_commits_tree(self, git_ops: GitOps, git_repo: Path):
+        _, head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
+        _, expected, _ = await _run(['git', 'rev-parse', f'{head.strip()}^{{tree}}'], cwd=git_repo)
+
+        assert await git_ops.get_commit_tree_hash(head.strip()) == expected.strip()
+
+    async def test_resolves_the_named_commit_not_head(self, git_ops: GitOps, git_repo: Path):
+        _, old_head, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=git_repo)
+        old_tree = await git_ops.get_head_tree_hash(git_repo)
+        (git_repo / 'later.txt').write_text('later\n')
+        await _run(['git', 'add', '-A'], cwd=git_repo)
+        await _run(['git', 'commit', '-m', 'Add later'], cwd=git_repo)
+
+        result = await git_ops.get_commit_tree_hash(old_head.strip())
+
+        assert result == old_tree
+        assert result != await git_ops.get_head_tree_hash(git_repo)
+
+    async def test_unknown_commit_returns_none(self, git_ops: GitOps):
+        assert await git_ops.get_commit_tree_hash('0123456789abcdef' * 2 + '01234567') is None
 
 
 # ---------------------------------------------------------------------------

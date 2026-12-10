@@ -94,17 +94,14 @@ on merge full-verify.
 """
 from __future__ import annotations
 
-import json
 import pathlib
-import subprocess
-import sys
 import tomllib
 
 import pytest
 from git_listing import git, listed_files
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from ruff_probe import resolved_rule_codes
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -223,48 +220,9 @@ def _shadowing_configs(root: pathlib.Path = REPO_ROOT) -> list[str]:
     )
 
 
-def _resolved_rule_codes(probe_path: str) -> set[str]:
-    """Return the rule codes ruff resolves for a file living at *probe_path*.
-
-    Feeds PROBE_SOURCE on stdin with ``--stdin-filename`` so ruff performs its
-    real hierarchical config discovery for that path without anything being
-    written to disk.
-    """
-    proc = subprocess.run(
-        [
-            sys.executable,
-            '-m',
-            'ruff',
-            'check',
-            '--stdin-filename',
-            probe_path,
-            '--output-format',
-            'json',
-            '-',
-        ],
-        input=PROBE_SOURCE,
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-        check=False,
-    )
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:  # pragma: no cover - only on a broken env
-        raise AssertionError(
-            f'`{sys.executable} -m ruff check --stdin-filename {probe_path}` did not emit '
-            f'parseable JSON (rc={proc.returncode}).\n'
-            f'stdout: {proc.stdout!r}\nstderr: {proc.stderr!r}\n'
-            'This guard deliberately FAILS rather than skipping when ruff is unavailable: '
-            'a guard that skips itself away is the same vacuous-pass failure mode tasks '
-            '3350 and 3445 exist to prevent.'
-        ) from exc
-    return {entry['code'] for entry in payload if entry.get('code')}
-
-
 def test_nonmember_dirs_resolve_the_member_ruff_rule_set() -> None:
     """EVERY non-member directory holding Python must resolve a member's rule set."""
-    baseline = _resolved_rule_codes(BASELINE_PROBE_PATH)
+    baseline = resolved_rule_codes(PROBE_SOURCE, BASELINE_PROBE_PATH)
 
     # Non-vacuity: without this, a broken probe passes as the empty set == the
     # empty set, which is precisely the pre-fix state.
@@ -293,7 +251,7 @@ def test_nonmember_dirs_resolve_the_member_ruff_rule_set() -> None:
         )
 
     for probe_path in probe_paths:
-        resolved = _resolved_rule_codes(probe_path)
+        resolved = resolved_rule_codes(PROBE_SOURCE, probe_path)
         assert resolved == baseline, (
             f'A file at {probe_path} resolves rule codes {sorted(resolved)}, but the '
             f'workspace-member baseline {BASELINE_PROBE_PATH} resolves {sorted(baseline)}.\n'

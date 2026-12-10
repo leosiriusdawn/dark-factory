@@ -4,8 +4,10 @@ Imported by bare module name (``from _shadow_coordinator_doubles import ...``),
 like ``_merge_queue_doubles`` -- ``orchestrator/tests/`` has no ``__init__.py``.
 
 Only the coordinator's effect boundaries are faked: the runner, the clock, the
-escalation sink, the host sample and the isolation probe. The stores are real,
-on one tmp ``runs.db``, so a test observes the rows and events production would.
+escalation sink, the host sample, the isolation probe, the live task read and
+the production plan read.
+The stores are real, on one tmp ``runs.db``, so a test observes the rows and
+events production would.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from typing import Any
 
 from shared.cost_store import CostStore
 from shared.psi import PsiSample
+from shared.task_read import TaskAbsent, TaskFound, TaskRead
 
 from orchestrator.config import PsiAdmissionConfig, ShadowEvalConfig
 from orchestrator.evals.configs import (
@@ -27,7 +30,7 @@ from orchestrator.evals.configs import (
     MINIMAX_MODEL,
     EvalConfig,
 )
-from orchestrator.evals.metrics import EvalMetrics
+from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.run_store import RunStore
 from orchestrator.shadow_eval import (
@@ -67,6 +70,10 @@ class FakeClock:
 
 def metered_native_config() -> EvalConfig:
     return EvalConfig('claude-sonnet-max', 'claude', 'sonnet', 'max')
+
+
+def architect_role_config() -> EvalConfig:
+    return EvalConfig('architect-opus-max', 'claude', 'opus', 'max', role=RoleUnderTest.ARCHITECT)
 
 
 def glm_subscription_config(token: str = 'zai-test-token') -> EvalConfig:
@@ -176,6 +183,52 @@ class FakeRunner:
         return [request.cell.cell_id for request, _ in self.released]
 
 
+class FakeTaskReader:
+    """The coordinator's live task read: answers from ``tasks``, recording every read.
+
+    It raises ``raises`` when set, or ``raises_for[task_id]`` for that task
+    alone, and waits on ``block`` first when set.
+    """
+
+    def __init__(self) -> None:
+        self.tasks: dict[str, dict] = {}
+        self.reads: list[str] = []
+        self.raises: BaseException | None = None
+        self.raises_for: dict[str, BaseException] = {}
+        self.block: asyncio.Event | None = None
+        self.read_started = asyncio.Event()
+
+    async def __call__(self, task_id: str) -> TaskRead:
+        self.reads.append(task_id)
+        self.read_started.set()
+        if self.block is not None:
+            await self.block.wait()
+        raises = self.raises or self.raises_for.get(task_id)
+        if raises is not None:
+            raise raises
+        task = self.tasks.get(task_id)
+        return TaskAbsent() if task is None else TaskFound(task)
+
+
+class FakePlanReader:
+    """The coordinator's production plan read: answers from ``plans``, recording every read.
+
+    Synchronous, as the coordinator calls it inside the workflow's own notify.
+    An unknown task has no plan (``None``); ``raises`` is raised when set.
+    """
+
+    def __init__(self) -> None:
+        self.plans: dict[str, dict] = {}
+        self.reads: list[str] = []
+        self.raises: BaseException | None = None
+
+    def __call__(self, task_id: str) -> dict | None:
+        self.reads.append(task_id)
+        if self.raises is not None:
+            raise self.raises
+        return self.plans.get(task_id)
+
+
 class RecordingEscalator:
     """The storm escalation sink: records each trip, and raises when told to."""
 
@@ -229,6 +282,8 @@ class CoordinatorRig:
     clock: FakeClock
     escalator: RecordingEscalator
     candidates: dict[str, EvalConfig]
+    reader: FakeTaskReader
+    plans: FakePlanReader
     host: list[PsiSample] = field(default_factory=list)
     isolation: list[bool] = field(default_factory=list)
 
@@ -244,6 +299,7 @@ def default_candidates() -> dict[str, EvalConfig]:
             metered_native_config(),
             glm_subscription_config(),
             minimax_metered_config(),
+            architect_role_config(),
         )
     }
 
@@ -262,6 +318,8 @@ def build_coordinator(
     run_id: str = RUN_ID,
     psi_config: PsiAdmissionConfig | None = None,
     isolation_probe: Callable[[], bool] | None = None,
+    reader: FakeTaskReader | None = None,
+    plan_reader: FakePlanReader | None = None,
 ) -> CoordinatorRig:
     db_path = tmp_path / 'runs.db'
     config = config or shadow_config()
@@ -269,6 +327,8 @@ def build_coordinator(
     runner = runner or FakeRunner(tmp_path / 'eval-worktrees')
     clock = clock or FakeClock()
     escalator = escalator or RecordingEscalator()
+    reader = reader or FakeTaskReader()
+    plan_reader = plan_reader or FakePlanReader()
     store = store or RunStore(db_path)
     events = EventStore(db_path, run_id)
     host = [calm_sample()]
@@ -284,6 +344,8 @@ def build_coordinator(
         read_host_sample=lambda: host[0],
         psi_config=psi_config or PsiAdmissionConfig(),
         resolve_candidate=resolve_candidate or candidates.get,
+        read_task=reader,
+        read_production_plan=plan_reader,
     )
     coordinator = ShadowCoordinator(
         config, deps, project_id=PROJECT_ID, run_id=run_id, incumbents=INCUMBENTS,
@@ -298,6 +360,8 @@ def build_coordinator(
         clock=clock,
         escalator=escalator,
         candidates=candidates,
+        reader=reader,
+        plans=plan_reader,
         host=host,
         isolation=isolation,
     )

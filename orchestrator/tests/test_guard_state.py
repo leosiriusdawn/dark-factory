@@ -40,9 +40,8 @@ _T0 = datetime(2026, 1, 1, tzinfo=UTC)
 def _frozen_clock() -> tuple[list[datetime], Callable[[], datetime]]:
     """A clock the test advances by hand.
 
-    ``guard_state`` never reads the wall clock internally (the
-    ``chronic_flake.FilingLedger`` convention), which is what makes expiry
-    exactly assertable instead of sleep-dependent.
+    ``guard_state`` never reads the wall clock internally, which is what makes
+    expiry exactly assertable instead of sleep-dependent.
     """
     frozen = [_T0]
     return frozen, lambda: frozen[0]

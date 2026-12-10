@@ -97,6 +97,8 @@ from reconciliation.payload_section_parity import (
     registry_shape_violations,
 )
 
+pytestmark = pytest.mark.medium
+
 CONSOLIDATOR_SRC = pathlib.Path(consolidator_module.__file__)
 CONSOLIDATOR_CLASS = 'MemoryConsolidator'
 
@@ -173,12 +175,14 @@ class TestRenderRequiredSections:
 
         monkeypatch.setattr(lws_module, 'detect_live_workflow', _fake_detect)
 
-        stage = make_consolidator(project_root='/project')
-        stage.filtered_task_tree = self._make_tree(
-            [
-                {'id': int(live_task_id), 'title': 'Live task', 'status': 'in-progress'},
-                {'id': 100, 'title': 'Other task', 'status': 'blocked'},
-            ]
+        stage = make_consolidator(
+            project_root='/project',
+            filtered_task_tree=self._make_tree(
+                [
+                    {'id': int(live_task_id), 'title': 'Live task', 'status': 'in-progress'},
+                    {'id': 100, 'title': 'Other task', 'status': 'blocked'},
+                ]
+            ),
         )
         return stage
 

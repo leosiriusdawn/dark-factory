@@ -45,6 +45,8 @@ from orchestrator.artifacts import (
     format_issue_section,
     iteration_entry_written_by_orchestrator,
     plan_task_text_fp,
+    recorded_reviewer_fingerprint,
+    verdict_minted_under,
 )
 from orchestrator.mcp.verdict_tools import _submit_review_verdict
 from orchestrator.review_payload import DefectRuling, NoteDisposition, ReviewPayloadError
@@ -921,70 +923,6 @@ class TestPlanLock:
         result = artifacts.lock_plan('session-abc')
         assert result is True
         assert lock_path.exists()
-
-
-class TestPlanLockRunId:
-    """``lock_plan`` persists the process-level run id (task 3563).
-
-    plan.lock historically carried only ``session_id``/``locked_at``/
-    ``owner_pid``, so ``TaskGroundTruth``'s PLAN_LOCK claimant source had no
-    run_id to compose a full ``compose_claimant_run_id`` identity from.
-    Recording it here makes the lock-derived identity byte-identical to the
-    DB claimant stamp that the SAME incarnation writes.
-
-    The key is written ONLY when the run id is known and non-blank, so an
-    ABSENT ``run_id`` unambiguously means "unknown" — covering both legacy
-    locks already on disk and harness-less (test/eval) workflows.  It must
-    never be written as ``''``, which the resolver could not distinguish from
-    a genuinely empty run_id component.
-    """
-
-    def test_lock_plan_persists_run_id_alongside_existing_keys(
-        self, artifacts: TaskArtifacts
-    ):
-        assert artifacts.lock_plan('sess-x', run_id='run-abc') is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert lock_data['run_id'] == 'run-abc'
-        # The pre-existing keys are untouched.
-        assert lock_data['session_id'] == 'sess-x'
-        assert lock_data['owner_pid'] == os.getpid()
-        assert 'locked_at' in lock_data
-
-    def test_legacy_positional_call_writes_no_run_id_key(self, artifacts: TaskArtifacts):
-        """The un-widened call site must leave the key ABSENT, not empty."""
-        assert artifacts.lock_plan('sess-x') is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert 'run_id' not in lock_data
-
-    @pytest.mark.parametrize(
-        'run_id',
-        [None, '', '   ', '\t\n'],
-        ids=['none', 'empty', 'spaces', 'whitespace'],
-    )
-    def test_unknown_or_blank_run_id_omits_the_key_entirely(
-        self, artifacts: TaskArtifacts, run_id
-    ):
-        assert artifacts.lock_plan('sess-x', run_id=run_id) is True
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert 'run_id' not in lock_data, (
-            'a blank/unknown run_id must be omitted, never written as a '
-            'falsy value the resolver would mistake for a known component'
-        )
-
-    def test_run_id_does_not_change_acquire_semantics(self, artifacts: TaskArtifacts):
-        """The return contract is untouched: True on acquire, False when held."""
-        first = artifacts.lock_plan('sess-x', run_id='run-abc')
-        second = artifacts.lock_plan('sess-other', run_id='run-other')
-        assert first is True
-        assert second is False
-        # The loser must not have clobbered the winner's record.
-        lock_data = artifacts.read_plan_lock()
-        assert lock_data is not None
-        assert lock_data['session_id'] == 'sess-x'
-        assert lock_data['run_id'] == 'run-abc'
 
 
 class TestAgentSession:
@@ -2727,6 +2665,87 @@ class TestReviewVerdictCache:
         rec = artifacts.get_cached_verdict('tree_abc')
         assert rec is not None
         assert rec['reviewer_fingerprint'] is None
+
+    def test_a_blocking_verdict_is_refused_and_nothing_is_recorded(
+        self, artifacts: TaskArtifacts,
+    ):
+        with pytest.raises(ValueError, match='BLOCKING'):
+            artifacts.record_review_verdict('T', 'BLOCKING', False, reviewer_fingerprint='FP1')
+
+        assert artifacts.get_cached_verdict('T') is None
+
+
+class TestVerdictMintedUnder:
+    """A cached verdict counts only when minted under the expected fingerprint; None never matches."""
+
+    @pytest.mark.parametrize('verdict', ['PASS', 'suggestions_only'])
+    def test_a_verdict_minted_under_the_expected_fingerprint_counts(
+        self, artifacts: TaskArtifacts, verdict: str,
+    ):
+        artifacts.record_review_verdict('T', verdict, False, reviewer_fingerprint='FP1')
+
+        assert verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_hand_written_blocking_verdict_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(json.dumps(
+            {'verdicts': {'T': {'verdict': 'BLOCKING', 'reviewer_fingerprint': 'FP1'}}},
+        ))
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_verdict_minted_under_another_fingerprint_does_not(
+        self, artifacts: TaskArtifacts,
+    ):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP2')
+
+    def test_a_verdict_minted_with_no_fingerprint_does_not(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False)
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    @pytest.mark.parametrize('recorded', ['FP1', None])
+    def test_an_unknown_expected_fingerprint_never_matches(
+        self, artifacts: TaskArtifacts, recorded: str | None,
+    ):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint=recorded)
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), None)
+
+    def test_a_cache_miss_does_not(self, artifacts: TaskArtifacts):
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+    def test_a_non_dict_record_does_not(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(
+            json.dumps({'verdicts': {'T': 'garbage'}}),
+        )
+
+        assert not verdict_minted_under(artifacts.get_cached_verdict('T'), 'FP1')
+
+
+class TestRecordedReviewerFingerprint:
+    """The fingerprint a cached verdict record was minted under; None when there is none."""
+
+    def test_reads_the_recorded_fingerprint(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False, reviewer_fingerprint='FP1')
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) == 'FP1'
+
+    def test_a_verdict_minted_with_no_fingerprint_reads_none(self, artifacts: TaskArtifacts):
+        artifacts.record_review_verdict('T', 'PASS', False)
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
+    def test_a_cache_miss_reads_none(self, artifacts: TaskArtifacts):
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
+
+    def test_a_non_dict_record_reads_none(self, artifacts: TaskArtifacts):
+        artifacts.artifact_path('review_state.json').write_text(
+            json.dumps({'verdicts': {'T': 'garbage'}}),
+        )
+
+        assert recorded_reviewer_fingerprint(artifacts.get_cached_verdict('T')) is None
 
 
 class TestReviewCounters:

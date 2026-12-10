@@ -20,6 +20,8 @@ from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
     KNOWN_PROJECT_ROOTS_ENV,
     MARKUP_GUARD_JOURNAL_RELPATH,
+    USAGE_ACCOUNTS_FILE_ENV,
+    USAGE_ACCOUNTS_RELPATH,
     CheckoutRootError,
     agent_transcripts_dir,
     default_project_root,
@@ -36,13 +38,15 @@ from shared.project_layout import (
     scheduler_eligibility_db,
     scheduler_overrides_db,
     scheduler_state_json,
+    source_checkout,
     startup_failures_json,
     tasks_db,
+    usage_accounts_file,
     verify_logs_dir,
+    verify_outcomes_db,
 )
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _ORCHESTRATOR_STORES = (
     (runs_db, 'runs.db'),
@@ -50,6 +54,7 @@ _ORCHESTRATOR_STORES = (
     (scheduler_overrides_db, 'scheduler_overrides.db'),
     (park_eviction_requests_db, 'park_eviction_requests.db'),
     (scheduler_eligibility_db, 'scheduler_eligibility.db'),
+    (verify_outcomes_db, 'verify_outcomes.db'),
     (startup_failures_json, 'startup_failures.json'),
     (offline_lane_dir, 'offline-lane'),
     (markup_guard_journal_dir, 'markup-guard'),
@@ -83,6 +88,9 @@ class TestStoreLocators:
 
     def test_scheduler_eligibility_db_is_exported(self) -> None:
         assert 'scheduler_eligibility_db' in shared.project_layout.__all__
+
+    def test_verify_outcomes_db_is_exported(self) -> None:
+        assert 'verify_outcomes_db' in shared.project_layout.__all__
 
     def test_markup_guard_journal_dir_is_exported(self) -> None:
         assert 'markup_guard_journal_dir' in shared.project_layout.__all__
@@ -127,6 +135,30 @@ class TestStoreLocators:
         self, root: str | Path, locator, name: str
     ) -> None:
         assert locator(root).parent == orchestrator_data_dir(root)
+
+
+class TestUsageAccounts:
+    def test_usage_accounts_file(self, root: str | Path) -> None:
+        assert usage_accounts_file(root) == Path(root) / 'config' / 'usage-accounts.yaml'
+        assert usage_accounts_file(root) == Path(root) / USAGE_ACCOUNTS_RELPATH
+        assert USAGE_ACCOUNTS_RELPATH == 'config/usage-accounts.yaml'
+
+    def test_env_var_name(self) -> None:
+        assert USAGE_ACCOUNTS_FILE_ENV == 'USAGE_ACCOUNTS_FILE'
+
+    def test_source_checkout_holds_the_imported_package(self) -> None:
+        module = source_checkout() / 'shared' / 'src' / 'shared' / 'project_layout.py'
+        assert module.resolve() == Path(shared.project_layout.__file__).resolve()
+
+    def test_source_checkout_holds_the_tracked_roster(self) -> None:
+        assert usage_accounts_file(source_checkout()).is_file()
+
+    @pytest.mark.parametrize(
+        'name',
+        ['USAGE_ACCOUNTS_RELPATH', 'USAGE_ACCOUNTS_FILE_ENV', 'usage_accounts_file', 'source_checkout'],
+    )
+    def test_is_exported(self, name: str) -> None:
+        assert name in shared.project_layout.__all__
 
 
 class TestLocatorsArePure:

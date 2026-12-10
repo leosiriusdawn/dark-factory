@@ -8,7 +8,7 @@ from __future__ import annotations
 import pytest
 from _shipped_config import REPO_ROOT, shipped_config
 
-from orchestrator.verify import _worktree_pkg_test_lister
+from orchestrator.verify import worktree_py_lister
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_plan import (
     ScopeKind,
@@ -19,6 +19,8 @@ from orchestrator.verify_plan import (
     task_screen,
     with_demanded_modules,
 )
+
+pytestmark = pytest.mark.medium
 
 GUARDS = (
     ('scripts', 'scripts/tests/test_inline_suppression_ratchet.py::test_the_live_tree_passes_the_gate_once_the_baseline_is_seeded'),
@@ -47,7 +49,7 @@ def _task_role_plan(monkeypatch: pytest.MonkeyPatch, touched: str, owner: str) -
     widened = with_demanded_modules(config, module_configs, files, 'task', screen)
     return derive_verify_plan(
         files, widened, config, _read, 'task',
-        list_pkg_tests=_worktree_pkg_test_lister(REPO_ROOT), screen=screen,
+        list_py_under=worktree_py_lister(REPO_ROOT), screen=screen,
     )
 
 

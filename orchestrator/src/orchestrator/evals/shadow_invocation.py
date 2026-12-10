@@ -1,5 +1,8 @@
 """The invocation profile a live shadow cell runs under, and the only entry points that run one.
 
+The entry points are ``run_shadow_eval``, ``run_shadow_architect_eval`` and
+``run_shadow_end_to_end``: each is its corpus runner under ``SHADOW_PROFILE``.
+
 Leaf δ of ``plans/live-shadow-eval-prd.md`` (task 5386). The probe that refuses
 a cell until this profile isolates is ``evals/shadow_isolation.py``.
 """
@@ -11,12 +14,14 @@ from pathlib import Path
 from shared.eval_lane import SHADOW_FIXTURE_ID_RE
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.evals.architect_eval import ArchitectEvalDeps
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.eval_gate import GATE_UNSET, InjectedGate
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import (
     CellProfile,
     build_eval_orch_config,
+    run_architect_eval,
     run_end_to_end,
     run_eval,
 )
@@ -25,6 +30,7 @@ from orchestrator.verify import run_scoped_verification
 __all__ = [
     'SHADOW_PROFILE',
     'build_shadow_orch_config',
+    'run_shadow_architect_eval',
     'run_shadow_end_to_end',
     'run_shadow_eval',
 ]
@@ -96,9 +102,28 @@ async def run_shadow_end_to_end(
     timeout_override: int | None = None,
     usage_gate: InjectedGate = GATE_UNSET,
     store: ResultStore | None = None,
+    worktree_path: Path | None = None,
 ) -> EvalResult:
     """``run_end_to_end`` under ``SHADOW_PROFILE``."""
     return await run_end_to_end(
         task_path, arch_config, impl_config, base_config, trial, timeout_override,
         usage_gate=usage_gate, store=store, profile=SHADOW_PROFILE,
+        worktree_path=worktree_path,
+    )
+
+
+async def run_shadow_architect_eval(
+    task_path: Path,
+    config: EvalConfig,
+    base_config: OrchestratorConfig,
+    *,
+    trial: int = 1,
+    timeout_override: int | None = None,
+    usage_gate: InjectedGate = GATE_UNSET,
+    deps: ArchitectEvalDeps | None = None,
+) -> EvalResult:
+    """``run_architect_eval`` under ``SHADOW_PROFILE``."""
+    return await run_architect_eval(
+        task_path, config, base_config, trial, timeout_override,
+        usage_gate=usage_gate, deps=deps, profile=SHADOW_PROFILE,
     )

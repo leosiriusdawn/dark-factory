@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -28,7 +29,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
-from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
+from orchestrator.verify_cache.recorder import RecordOutcome, VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.registry import Entry, Registry
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_evidence import Leg, UnitOutcome, VerifyUnit, module_leg_name
@@ -49,7 +50,7 @@ def _marking_test(prefix: str) -> str:
 
 WORKSPACE_SEED = RepoSeed(
     files=(
-        ('.gitignore', '.task/\n.pytest_cache/\n__pycache__/\n'),
+        ('.gitignore', '.task/\n.pytest_cache/\n__pycache__/\ndata/\n'),
         ('pyproject.toml', '[tool.uv.workspace]\nmembers = ["alpha", "beta"]\n'),
         ('alpha/pyproject.toml', '[project]\nname = "alpha"\nversion = "0"\n'),
         ('alpha/src/alpha/__init__.py', 'A = 1\n'),
@@ -108,11 +109,16 @@ def use_real_legs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markers: Path
     monkeypatch.setenv(MARKERS_ENV, str(markers))
 
 
+def marker_counts(markers: Path) -> Counter[str]:
+    """How many times each ``<module>:<name>`` marker was left since *markers* was last cleared."""
+    if not markers.exists():
+        return Counter()
+    return Counter(line.split()[0] for line in markers.read_text().splitlines() if line.strip())
+
+
 def ran_legs(markers: Path) -> set[str]:
     """The ``<module>:<leg>`` of every leg that executed since *markers* was last cleared."""
-    if not markers.exists():
-        return set()
-    return {line.split()[0] for line in markers.read_text().splitlines() if line.strip()}
+    return set(marker_counts(markers))
 
 
 def clear_markers(markers: Path) -> None:
@@ -140,8 +146,20 @@ def commit_edit(repo: Path, path: str, text: str) -> None:
     target = repo / path
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text)
+    _drop_cached_bytecode(target)
     workspace_git(repo, 'add', path)
     workspace_git(repo, 'commit', '-q', '-m', f'edit {path}')
+
+
+def _drop_cached_bytecode(source: Path) -> None:
+    """Remove *source*'s compiled bytecode, which CPython would otherwise trust.
+
+    A .pyc is checked against its source's mtime in whole seconds and its size,
+    so a same-size edit landing in the same second as the run that compiled it
+    would execute the old code.
+    """
+    for compiled in (source.parent / '__pycache__').glob(f'{source.stem}.*.pyc'):
+        compiled.unlink()
 
 
 def full_suite_plan(modules: Sequence[ModuleConfig], role: VerifyRole = 'merge') -> VerifyPlan:
@@ -171,14 +189,22 @@ async def task_verify(
     )
 
 
-async def record_run(registry: Registry, result: VerifyResult, *, event_id: int = 41) -> dict[str, Entry]:
-    """Record *result*'s admitted greens as the dispatcher would, citing verify event *event_id*."""
-    assert result.passed, result.summary
+async def record_outcome(
+    registry: Registry, result: VerifyResult, *, event_id: int = 41, sha: str = 'sha-first',
+) -> RecordOutcome:
+    """Record *result*'s admitted greens through the real recorder as the dispatcher would,
+    citing verify event *event_id* at *sha*; what the recorder said."""
     assert result.cache_record is not None
-    outcome = await record_greens(
-        registry, result.cache_record, flake_suppressed=False,
-        evidence=VerifyEvidenceRef(event_id, 'r', 'sha-first', True),
+    return await record_greens(
+        registry, result.cache_record, flake_suppressed=result.flake_suppression is not None,
+        evidence=VerifyEvidenceRef(event_id, 'r', sha, result.passed),
     )
+
+
+async def record_run(registry: Registry, result: VerifyResult, *, event_id: int = 41) -> dict[str, Entry]:
+    """:func:`record_outcome` of a green *result*: the entries it recorded, by unit id."""
+    assert result.passed, result.summary
+    outcome = await record_outcome(registry, result, event_id=event_id)
     return {entry.unit_id: entry for entry in outcome.recorded}
 
 
@@ -226,6 +252,25 @@ def merge_pool(
 
 def head_of(repo: Path) -> str:
     return workspace_git(repo, 'rev-parse', 'HEAD')
+
+
+def pin_interpreter(checkout: Path, version_info: str) -> None:
+    """Give *checkout* a venv of interpreter *version_info*, excluded so its working copy stays clean."""
+    exclude = Path(workspace_git(checkout, 'rev-parse', '--path-format=absolute', '--git-path', 'info/exclude'))
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open('a') as excluded:
+        excluded.write('.venv/\n')
+    (checkout / '.venv').mkdir(exist_ok=True)
+    (checkout / '.venv' / 'pyvenv.cfg').write_text(
+        f'home = /usr/bin\nimplementation = CPython\nversion_info = {version_info}\n',
+    )
+
+
+async def gate_code() -> str:
+    """The code identity a runner keys under: this gate checkout's HEAD, so both hosts' keys can be equal."""
+    code = (await CacheAccess.on_runner()).orchestrator_code
+    assert isinstance(code, str), code
+    return code
 
 
 def row_units(row: Mapping[str, Any]) -> dict[str, dict[str, Any]]:

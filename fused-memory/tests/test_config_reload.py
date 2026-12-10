@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from _config_overlay_files import calibration, write_overlay
+from _injected_backends import injected_backends
 from pydantic import ValidationError
 
 from fused_memory.config.overlay import OVERLAY_ENV_VAR
@@ -46,6 +47,8 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_near_dup_threshold,
 )
 from fused_memory.server.tools import create_mcp_server
+
+pytestmark = pytest.mark.medium
 
 
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
@@ -825,12 +828,12 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
 
 
 class TestEntityMintLeavesAreGreenTier:
-    """The five ``entity_mint`` knobs (task 4932) are ALL green tier.
+    """The four ``entity_mint`` knobs (task 4932) are ALL green tier.
 
     The expected leaf set is DERIVED from ``EntityMintConfig.model_fields``
     rather than listed by hand — the ``TestWriteTriageJudgeLeavesAreGreenTier``
     variant, deliberately NOT the hand-listed ``TestMem0UpdateLeavesAreGreenTier``
-    one — so a SIXTH ``entity_mint`` leaf added later without a reload
+    one — so a FIFTH ``entity_mint`` leaf added later without a reload
     registration fails HERE instead of silently degrading to restart-only.
     ``config/reload.py`` states the rule its own way: "anything absent from this
     frozenset silently degrades to restart-only", and a restart-only kill switch
@@ -847,7 +850,7 @@ class TestEntityMintLeavesAreGreenTier:
 
     def test_the_schema_actually_declares_entity_mint_leaves(self):
         """Guards the derivation itself: an empty set would pass vacuously."""
-        assert len(self.LEAVES) >= 5, self.LEAVES
+        assert len(self.LEAVES) >= 4, self.LEAVES
 
     @pytest.mark.parametrize('field', LEAVES)
     def test_every_leaf_is_allowlisted(self, field):
@@ -863,7 +866,6 @@ class TestEntityMintLeavesAreGreenTier:
         [
             ('enabled', False),
             ('allowed_agent_prefixes', ['recon-stage-', 'curator-', 'auditor-']),
-            ('lock_timeout_seconds', 1.5),
             ('storm_threshold', 3),
             ('storm_window_seconds', 600.0),
         ],
@@ -926,6 +928,30 @@ class TestEntityMintLeavesAreGreenTier:
         assert resolve_entity_mint_authorization(
             memory_service, agent_id='auditor-x',
         ).allowed is True
+
+
+class TestIdentityLockLeafIsGreenTier:
+    """identity_lock.acquire_timeout_seconds (task 9194) is green tier: MemoryService
+    and cross_graph_move read it per call, so a reload binds the next acquire."""
+
+    def test_the_leaf_is_allowlisted(self):
+        assert 'identity_lock.acquire_timeout_seconds' in RELOADABLE_FIELDS
+
+    def test_the_folded_entity_mint_leaf_is_gone(self):
+        assert 'entity_mint.lock_timeout_seconds' not in RELOADABLE_FIELDS
+
+    def test_a_changed_value_lands_in_applied_candidates(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        path = 'identity_lock.acquire_timeout_seconds'
+        old = live.identity_lock.acquire_timeout_seconds
+        assert old != 1.5
+        object.__setattr__(fresh.identity_lock, 'acquire_timeout_seconds', 1.5)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[path] == {'old': old, 'new': 1.5}
+        assert path not in d.restart_required
 
 
 class TestWriteTriagePerCategoryLeafIsGreenTierAndAtomic:
@@ -1033,18 +1059,18 @@ class TestTopicAnchoredRecallReloadTier:
         """The live-read property that MAKES the green-tier classification honest."""
         from fused_memory.services.topic_anchor import resolve_topic_anchor_enabled
 
-        memory_service = types.SimpleNamespace(config=FusedMemoryConfig())
-        assert memory_service.config.reconciliation.topic_anchored_recall_enabled is True
-        assert resolve_topic_anchor_enabled(memory_service) is True
+        config = FusedMemoryConfig()
+        assert config.reconciliation.topic_anchored_recall_enabled is True
+        assert resolve_topic_anchor_enabled(config.reconciliation) is True
 
         fresh = FusedMemoryConfig()
         object.__setattr__(fresh.reconciliation, 'topic_anchored_recall_enabled', False)
 
-        report = apply_reload(memory_service.config, fresh)
+        report = apply_reload(config, fresh)
 
         assert 'reconciliation.topic_anchored_recall_enabled' in report['applied']
-        # No service reconstruction: the SAME object now resolves differently.
-        assert resolve_topic_anchor_enabled(memory_service) is False
+        # No reconstruction: the SAME config object now resolves differently.
+        assert resolve_topic_anchor_enabled(config.reconciliation) is False
 
     @pytest.mark.asyncio
     async def test_flip_changes_the_next_searchs_behaviour(self, mock_config, build_memory_service):
@@ -1059,16 +1085,16 @@ class TestTopicAnchoredRecallReloadTier:
         from _fm_helpers import install_identity_mocks
 
         service = build_memory_service(mock_config, graphiti=MagicMock(), mem0=MagicMock())
-        service.graphiti.search = AsyncMock(return_value=[])
-        service.graphiti.search_nodes = AsyncMock(return_value=[])
-        install_identity_mocks(service.graphiti)
-        service.mem0.search = AsyncMock(return_value={'results': [{
+        injected_backends(service).graphiti.search = AsyncMock(return_value=[])
+        injected_backends(service).graphiti.search_nodes = AsyncMock(return_value=[])
+        install_identity_mocks(injected_backends(service).graphiti)
+        injected_backends(service).mem0.search = AsyncMock(return_value={'results': [{
             'id': 'sibling-1',
             'memory': 'a narrow sibling',
             'score': 0.85,
             'metadata': {'category': 'procedural_knowledge', 'topic': 'topic-a'},
         }]})
-        service.mem0.scroll_by_metadata = AsyncMock(return_value=[])
+        injected_backends(service).mem0.scroll_by_metadata = AsyncMock(return_value=[])
 
         async def _search() -> None:
             # Spelled out rather than splatted from a dict: a heterogeneous
@@ -1083,7 +1109,7 @@ class TestTopicAnchoredRecallReloadTier:
             )
 
         await _search()
-        assert service.mem0.scroll_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 1
 
         fresh = FusedMemoryConfig()
         object.__setattr__(fresh.reconciliation, 'topic_anchored_recall_enabled', False)
@@ -1091,7 +1117,7 @@ class TestTopicAnchoredRecallReloadTier:
 
         # Same service object, no reconstruction — the next search skips the I/O.
         await _search()
-        assert service.mem0.scroll_by_metadata.await_count == 1
+        assert injected_backends(service).mem0.scroll_by_metadata.await_count == 1
 
 
 class TestLiveWorkflowWorktreeAgeLeafIsGreenTier:
@@ -1544,3 +1570,30 @@ class TestOverlayReloadNeverHalfApplies:
         assert 'file_missing' in result['error']
         assert result['applied'] == {}
         assert svc.config == before
+
+
+class TestCancelChildrenEnforceLeaf:
+    """The cancel-children gate's observe/enforce flag (plans/cancel-with-children-prd.md §4.14).
+
+    ζ (task 8147) flipped it on in the tracked YAML, pinned by
+    tests/test_shipped_cancel_children_config.py; it is green-tier so a running server takes
+    the flip on reload rather than waiting for the next redeploy.
+    """
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_schema_default_is_observe_mode(self):
+        assert FusedMemoryConfig().cancel_children.enforce is False
+
+    def test_flip_is_applied_in_place_on_the_held_submodel(self):
+        live = FusedMemoryConfig()
+        held = live.cancel_children
+        fresh = FusedMemoryConfig()
+        object.__setattr__(fresh.cancel_children, 'enforce', True)
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True, report['error']
+        assert report['applied'] == {'cancel_children.enforce': {'old': False, 'new': True}}
+        assert 'cancel_children.enforce' not in report['restart_required']
+        assert live.cancel_children is held
+        assert held.enforce is True

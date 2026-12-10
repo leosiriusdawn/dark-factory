@@ -55,6 +55,8 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.escalation_rulings import Ruling as EscalationRuling
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 TASK_NUMBER = int(TASK_ID)
 LOCATION = 'lib.py:4'
 DESCRIPTION = 'farewell drops the trailing punctuation'

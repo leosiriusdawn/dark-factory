@@ -70,7 +70,7 @@ from _merge_deep_scene import (
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import queued_in_lane, queued_request_ids
-from _merge_lane_fakes import FakeVerifier, fails
+from _merge_lane_fakes import FakeClock, FakeVerifier, fails, real_paced_verify_clock
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from test_merge_queue_deep_reservation import _landed_task_files as _reservation_landed
 from test_merge_queue_deep_reservation import _request as _reservation_request
@@ -83,6 +83,7 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import liveness as merge_liveness
 from orchestrator.merge_lane import worker as merge_queue
 from orchestrator.merge_lane.chain_policy import TipVerdict, per_item_pass_estimate, seed_from_rows
+from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
     ChainResult,
@@ -90,15 +91,17 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     RealMergeItem,
 )
-from orchestrator.merge_lane.worker import SpeculativeMergeWorker
+from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis, ChainDepthReason
+
+pytestmark = pytest.mark.medium
 
 # ── worker helpers ───────────────────────────────────────────────────────────
 
 
-def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
+def _make_worker(git_ops: GitOps, *, clock: ClockPort = PRODUCTION_CLOCK) -> SpeculativeMergeWorker:
     """Build a bare SpeculativeMergeWorker for unit tests (no harness wiring)."""
-    return SpeculativeMergeWorker(git_ops, asyncio.Queue())
+    return SpeculativeMergeWorker(git_ops, asyncio.Queue(), clock=clock)
 
 
 def _seed_frontier(worker: SpeculativeMergeWorker, frontier: int) -> None:
@@ -464,6 +467,7 @@ class TestDeepChainPlacementBuild:
 
     async def _fixture(
         self, git_repo: Path, *, chain_cap: int, queued: list[tuple[str, str, str]],
+        clock: ClockPort = PRODUCTION_CLOCK,
     ) -> tuple[GitOps, SpeculativeMergeWorker, RealMergeItem, str, OrchestratorConfig]:
         """Build a repo + worker + slot-2 item sitting on a REAL merge commit.
 
@@ -476,7 +480,7 @@ class TestDeepChainPlacementBuild:
         for task_id, filename, content in queued:
             await _create_branch_editing(git_repo, f'task/{task_id}', filename, content)
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
-        worker = _make_worker(git_ops)
+        worker = _make_worker(git_ops, clock=clock)
         worker._intake.replace_lane('normal', [
             _make_req(task_id, task_id, config, git_repo) for task_id, _, _ in queued
         ])
@@ -567,39 +571,42 @@ class TestDeepChainPlacementBuild:
 
         The REAL ``build_chain`` runs here (only the per-item merge is stalled),
         so the deadline genuinely cancels it mid-merge and its own
-        ``except BaseException`` arm (merge_queue.py:6350-6355) is what returns
+        ``except BaseException`` arm (worker.py::build_chain) is what returns
         the lane.  Stubbing the builder wholesale would prove only that a stub
-        does not leak.
+        does not leak.  The worker's clock owns the deadline, and the test
+        expires it from inside the stalled merge, so the cancel lands in the
+        merge loop whatever the lane acquisition costs.
         """
         import logging
 
         from orchestrator.warm_lane_pool import LaneState
 
+        clock = FakeClock()
         git_ops, worker, item, _head, _cfg = await self._fixture(
             git_repo, chain_cap=6,
             queued=[('102', 'b.txt', 'edit-102\n'), ('103', 'c.txt', 'edit-103\n')],
+            clock=clock,
         )
-        # 2.0s, not a tighter value: the deadline starts at the `async with`,
-        # so it also covers acquire_chain_build_lane's reset+clean+CoW seed.
-        # Too tight and the cancel lands INSIDE the acquisition under parallel
-        # load, testing a different path than the one this test names.
         reached: list[str] = []
 
         async def _stalled_merge(_lane, branch):
             reached.append(branch)
-            await asyncio.sleep(60)
+            clock.expire_deadline()
+            await asyncio.get_running_loop().create_future()
 
         monkeypatch.setattr(git_ops, 'merge_branch_into_worktree', _stalled_merge)
 
         # The knob is read live off the dispatching request: a reload that
         # changes it governs the NEXT dispatch, and the WARNING names it.
-        for secs in (2.0, 3.0):
+        for builds, secs in enumerate((2.0, 3.0), start=1):
             item.request.config.merge_deep.chain_build_timeout_secs = secs
             caplog.clear()
             with caplog.at_level(logging.WARNING):
                 assert (await place_and_build(worker, item)).chain is None
             assert f'exceeded {secs:.0f}s' in caplog.text
-            assert reached, 'the stall must be reached, so the cancel lands in the merge loop'
+            assert clock.deadlines[-1] == secs
+            assert len(reached) == builds, 'the stall must be reached, so the cancel lands in the merge loop'
+            assert reached[-1] == '102'
             assert _lane_states(git_ops) == [LaneState.FREE], 'deadline must not strand a lane'
 
     async def test_a_none_merge_commit_declines_before_any_build(
@@ -975,6 +982,15 @@ class TestRunInflightVerifyChainRedirect:
         seeds ``_verify_frontier_depth()`` so the ``chain_items`` arithmetic is
         exercised with a non-zero frontier rather than only at the origin.
         """
+        git_ops, worker, item, chain, head, facts, _links = await self._fixture_and_links(
+            git_repo, chain_cap=chain_cap, frontier=frontier,
+        )
+        return git_ops, worker, item, chain, head, facts
+
+    async def _fixture_and_links(
+        self, git_repo: Path, *, chain_cap: int = 6, frontier: int = 0,
+    ):
+        """:meth:`_fixture`'s scene, then the buffered link requests by task id."""
         git_ops = _make_git_ops(git_repo, size=2)
         config = _make_config(git_repo, chain_cap=chain_cap)
         await _create_branch_editing(git_repo, 'task/101', 'a.txt', 'edit-101\n')
@@ -982,9 +998,8 @@ class TestRunInflightVerifyChainRedirect:
             await _create_branch_editing(git_repo, f'task/{tid}', fn, f'edit-{tid}\n')
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
         worker = _make_worker(git_ops)
-        worker._intake.replace_lane('normal', [
-            _make_req(tid, tid, config, git_repo) for tid in ('102', '103')
-        ])
+        links = {tid: _make_req(tid, tid, config, git_repo) for tid in ('102', '103')}
+        worker._intake.replace_lane('normal', list(links.values()))
         _seed_frontier(worker, frontier)
         item = _make_item(
             _make_req('101', '101', config, git_repo), head,
@@ -993,7 +1008,7 @@ class TestRunInflightVerifyChainRedirect:
         placement = await place_and_build(worker, item)
         chain = placement.chain
         assert chain is not None and len(chain.links) == 2, 'fixture must build a chain'
-        return git_ops, worker, item, chain, head, _placed_facts(placement)
+        return git_ops, worker, item, chain, head, _placed_facts(placement), links
 
     async def test_verifies_the_chain_tip_inside_the_chain_lane(
         self, git_repo: Path, monkeypatch,
@@ -1309,10 +1324,11 @@ class TestRunInflightVerifyChainRedirect:
           * and a request whose outcome is decided is never chained, though
             ``merge_cancel`` leaves it buffered until the merger pops it.
 
-        The members' own dispatches use fresh requests for the same tasks: the
-        rule is per task, and the buffered requests stay where they are.
+        The members' own dispatches use the links' own requests, which stay
+        buffered where they are: what holds a member off chains is its request
+        being alone (merge_lane/batch_state.py), and a requeue keeps the request.
         """
-        git_ops, worker, item, chain, head, _facts = await self._fixture(git_repo)
+        git_ops, worker, item, chain, head, _facts, links = await self._fixture_and_links(git_repo)
         config = item.request.config
         _spy_post_merge_verify(monkeypatch, outcome=_fail_verify_result())
         await worker.verify_dispatch.run_inflight_verify(item, _local_lease(), chain=chain)
@@ -1320,10 +1336,7 @@ class TestRunInflightVerifyChainRedirect:
         built = _spy_build_chain(monkeypatch, passthrough=True)
         cancelled_tid, verified_tid = (tid for tid, _mc in chain.links)
         members = {
-            tid: _make_item(
-                _make_req(tid, tid, config, git_repo), head,
-                _ephemeral_merge_wt(git_ops, f'alone-{tid}'),
-            )
+            tid: _make_item(links[tid], head, _ephemeral_merge_wt(git_ops, f'alone-{tid}'))
             for tid in (cancelled_tid, verified_tid)
         }
         for member in (item, *members.values()):
@@ -1427,15 +1440,6 @@ class TestRunInflightVerifyChainRedirect:
         assert worker.worktree_ledger_violations(grace_secs=0.0) == []
         assert worker.speculation_accounting_violations() == []
 
-    async def test_the_unchained_set_starts_empty_on_a_fresh_worker(
-        self, git_repo: Path,
-    ):
-        """The state exists and is empty at construction (no stale mark)."""
-        git_ops = _make_git_ops(git_repo, size=2)
-        worker = _make_worker(git_ops)
-
-        assert worker._next_dispatch_unchained == set()
-
     async def test_chain_none_with_a_raising_verify_is_byte_identical_to_today(
         self, git_repo: Path, monkeypatch,
     ):
@@ -1463,9 +1467,8 @@ class TestRunInflightVerifyChainRedirect:
         assert res.outcome is outcome
         assert res.status is not InflightStatus.REQUEUED
         assert worker._queue.qsize() == 0, 'no requeue on the ordinary arm'
-        assert worker._next_dispatch_unchained == set(), (
-            'the ordinary arm must not leave an un-chained mark behind — and '
-            'this terminal exit clears one even if some earlier round set it'
+        assert not worker.batch_state.alone(item.request.request_id), (
+            'the ordinary arm must not send the request alone'
         )
 
     async def _ephemeral_scene(self, git_repo: Path, monkeypatch, **verify_kw):
@@ -1853,6 +1856,8 @@ class _DeepScene:
         self.released: list[tuple] = []
         self.lanes: list[str] = []
         self._round_no = 0
+        self._requests: dict[str, MergeRequest] = {}
+
     @property
     def depths(self) -> list[int | None]:
         """The depth ACTUALLY dispatched each round, ``None`` for "no chain".
@@ -1872,7 +1877,8 @@ class _DeepScene:
         """Drive ONE full dispatch round through ``VerifyDispatcher.dispatch``.
 
         *cohort* picks the dispatching owner, task ``{cohort+1}01`` (see
-        :func:`_cohort_task_ids`).  *speculative* picks its slot, as for
+        :func:`_cohort_task_ids`); a later round of the same owner dispatches
+        the same request again, as a requeue does.  *speculative* picks its slot, as for
         :func:`_make_item`: the default is the slot-2 item, and
         ``speculative=False`` the head, based on REAL main, since a stale
         base would fire ``VerifyDispatcher.dispatch``'s staleness re-merge and leave no
@@ -1881,7 +1887,9 @@ class _DeepScene:
         """
         self._round_no += 1
         owner = _cohort_task_ids(cohort)[0]
-        req = _make_req(owner, owner, self.config, self.repo)
+        if owner not in self._requests:
+            self._requests[owner] = _make_req(owner, owner, self.config, self.repo)
+        req = self._requests[owner]
         merge_wt = _ephemeral_merge_wt(self.git_ops, f'{tag}-r{self._round_no}')
         item = (
             _make_item(req, self.head, merge_wt) if speculative
@@ -2560,9 +2568,12 @@ def _verify_rows(scene) -> list[dict]:
 @pytest.mark.asyncio
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 class TestPolicyRow7ARedChainMarksItsMembers:
-    """A red 4-chain marks all four: each next verifies alone, the passers
+    """A red 4-chain sends all four alone: each next verifies alone, the passers
     land, the red one is blocked alone with its findings, and the lane chains
-    again at table depth afterwards."""
+    again at table depth afterwards. The links verify alone before the requeued
+    owner, so the owner is made the red one: a member blocked on its own red
+    makes the rest of its red set new requests again (merge_lane/batch_state.py),
+    and with A last there is nobody left to release."""
 
     async def test_each_member_verifies_alone_and_the_lane_chains_again(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -2570,13 +2581,15 @@ class TestPolicyRow7ARedChainMarksItsMembers:
         scene = _reservation_scene(tmp_path, monkeypatch, merge_deep=_row7_deep())
         reqs = {name: await _reservation_request(scene, name) for name in 'ABCDEFGHI'}
         verifier = FakeVerifier(
-            scripts={'C': fails(category='test', summary='C breaks test_c')},
+            scripts={'A': fails(category='test', summary='A breaks test_a')},
             sequence=[fails(category='test', summary='the 4-chain is red')],
         )
 
         async with _running_lane(
             scene, verifier=verifier, remotes=[], speculation_depth=2,
+            clock=real_paced_verify_clock(),
         ) as run:
+            lane_started = run.clock.monotonic()
             run.put(*(reqs[name] for name in 'ABCD'))
             outcomes = {
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
@@ -2587,7 +2600,12 @@ class TestPolicyRow7ARedChainMarksItsMembers:
                 name: await wait_responsive(reqs[name].result, label=f'{name} outcome')
                 for name in 'EFGHI'
             }
+            lane_time = run.clock.monotonic() - lane_started
 
+        assert lane_time < scene.config.merge_deep.chain_reservation_timeout_secs, (
+            'row 7 exercises no lane timer, so its lane time must stay below the chain '
+            'reservation timeout; when it did not, a chained reservation expired mid-scene'
+        )
         rows = _verify_rows(scene)
         assert (rows[0]['chain_task_ids'], rows[0]['passed']) == (['A', 'B', 'C', 'D'], False)
         assert rows[0]['chain_depth_reason']['basis'] == 'no_estimate'
@@ -2598,12 +2616,12 @@ class TestPolicyRow7ARedChainMarksItsMembers:
             ('A',), ('B',), ('C',), ('D',),
         }, 'each member of the red chain verifies alone'
         assert all(row['chain_depth_reason'] is None for row in member_rows), (
-            "the policy does not size a marked member's verify"
+            "the policy does not size an alone member's verify"
         )
         assert {name: o.status for name, o in outcomes.items()} == {
-            'A': 'done', 'B': 'done', 'C': 'blocked', 'D': 'done',
+            'A': 'blocked', 'B': 'done', 'C': 'done', 'D': 'done',
         }
-        assert 'C breaks test_c' in outcomes['C'].reason + outcomes['C'].failure_cause_hint
+        assert 'A breaks test_a' in outcomes['A'].reason + outcomes['A'].failure_cause_hint
 
         assert rows[again]['chain_task_ids'] == ['E', 'F', 'G', 'H'], 'the table depth, 4'
         reason = rows[again]['chain_depth_reason']
@@ -2619,5 +2637,5 @@ class TestPolicyRow7ARedChainMarksItsMembers:
         )
         assert {o.status for o in later.values()} == {'done'}
         landed = await _reservation_landed(scene)
-        assert sorted(landed[:3]) == ['A', 'B', 'D']
+        assert sorted(landed[:3]) == ['B', 'C', 'D']
         assert landed[3:] == ['E', 'F', 'G', 'H', 'I']

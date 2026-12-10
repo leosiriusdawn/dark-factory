@@ -171,6 +171,7 @@ class StubInvoke:
         absolute_cap_secs: float | None = None,
         prices: dict[str, Any] | None = None,
         strict_mcp_config: bool = False,
+        claude_md_in_system_prompt: bool = False,
     ) -> AgentResult:
         self.calls.append({'model': model})
         return AgentResult(success=True, output='OK')

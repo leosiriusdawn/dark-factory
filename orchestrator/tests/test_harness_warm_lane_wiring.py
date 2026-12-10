@@ -42,6 +42,8 @@ from orchestrator.quarantine_provenance import NOT_RELOCATED
 from orchestrator.slot_lease import SlotLease
 from orchestrator.warm_lane_pool import WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -2716,7 +2718,6 @@ def _neutralise_prewarm_startup(harness: Harness) -> None:
     harness._file_restored_pause_escalation = MagicMock()
     harness._run_interactive_worktree_reaper_pass = AsyncMock()
     harness._run_leftover_verify_scope_reaper_pass = AsyncMock()
-    harness._tag_task_modules = AsyncMock()
     harness.scheduler.seed_first_eligible = AsyncMock()
     harness._recover_crashed_tasks = AsyncMock()
     harness._reconcile_lane_checkouts = AsyncMock()

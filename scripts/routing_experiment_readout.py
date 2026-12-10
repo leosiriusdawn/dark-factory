@@ -68,7 +68,12 @@ from shared.routing_split import split_bucket
 from shared.sqlite_readonly import connect_readonly
 from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
 from split_resampling import null_cuts, permuted_arms
-from systemd_unit_environment import SystemdUnanswered, UnitNotLoaded, inspect_unit
+from systemd_unit_environment import (
+    SystemdUnanswered,
+    UnitNotLoaded,
+    WallClockDeadline,
+    inspect_unit,
+)
 
 EXIT_OK = 0  # report printed
 EXIT_AA_SKEWED = 1  # --aa: a headline metric's |diff| exceeds its null p99
@@ -189,7 +194,9 @@ def resolve_roots(
 def read_fused_memory_unit_environment() -> UnitRead:
     """The installed fused-memory unit's Environment= assignments, as systemd reports them over D-Bus."""
     try:
-        return inspect_unit(FUSED_MEMORY_UNIT, timeout_secs=_UNIT_READ_TIMEOUT_SECS).assignments
+        return inspect_unit(
+            FUSED_MEMORY_UNIT, run_busctl=WallClockDeadline(_UNIT_READ_TIMEOUT_SECS)
+        ).assignments
     except SystemdUnanswered as refusal:
         return UnitUnread(f'{shlex.join(refusal.argv)}: {refusal.detail}')
     except UnitNotLoaded as refusal:

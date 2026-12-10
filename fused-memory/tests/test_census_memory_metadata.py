@@ -17,12 +17,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import load_script_module
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.eval import topic_registry
 from fused_memory.models.enums import GRAPHITI_PRIMARY, MEM0_PRIMARY, MemoryCategory
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'census_memory_metadata.py'
 
@@ -281,7 +280,7 @@ class TestCategoryCensusCanonicalByTopic:
     accumulator joins them at fold time, keyed by topic, mirroring 3198's
     write-time probe ``count_memories_by_metadata(project_id,
     {'topic': T, 'canonical': True})``
-    (fused-memory/src/fused_memory/services/memory_service.py::_check_canonical_uniqueness).
+    (fused-memory/src/fused_memory/services/memory_metadata_policy.py::check_canonical_uniqueness).
     """
 
     def test_canonical_true_keyed_by_its_topic(self):

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum, StrEnum, unique
@@ -48,6 +48,17 @@ class EventType(StrEnum):
     """Orchestrator event taxonomy."""
 
     # Agent invocations
+    # One per agent process.  Each turn field is present only on rows whose
+    # emitter sets it: TaskWorkflow._invoke sets all three, the steward turns
+    # and agentic_turns, dry_run_unblock none.  Turn fields:
+    #   turns: the CLI's num_turns, verbatim.  On a success, 1 + the tool
+    #     results; on error_max_turns, max_turns + 1.  Never compare it with a
+    #     cap.
+    #   agentic_turns: the model round-trips this process made, the quantity
+    #     --max-turns bounds; null when unknown or on a non-claude backend.
+    #   transcript_turns: the assistant records in the session transcript,
+    #     several per round-trip and cumulative across resumes.
+    # Definition: shared/src/shared/agentic_turns.py::count_agentic_turns.
     invocation_end = 'invocation_end'
     # Adaptive model routing (plans/adaptive-model-routing-prd.md, task γ) —
     # emitted once per LLM invocation by TaskWorkflow._invoke, immediately
@@ -55,8 +66,11 @@ class EventType(StrEnum):
     # max_turns, source_layer (which layer decided — e.g. 'config' or
     # 'policy_rule'), rule_id (the specific rule that fired, if any),
     # rejected (list of alternatives considered and turned down),
-    # routing_tier (the current adaptive-retry tier counter), and
-    # inputs_digest (a stable hash of the salient resolution inputs).  Pre-ε
+    # routing_tier (the current adaptive-retry tier counter),
+    # inputs_digest (a stable hash of the salient resolution inputs), and
+    # prompt_digest (64-hex, the role's constant prompt text, or null when it
+    # cannot be computed, from
+    # orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role_or_none).  Pre-ε
     # this records a coarse approximation of source_layer/rule_id (only the
     # existing Rust-heuristic model upgrade is distinguishable from plain
     # config lookup); task ε swaps in the full RoutingDecision.
@@ -233,9 +247,12 @@ class EventType(StrEnum):
     #                _build_deep_chain, not by build_chain, so it covers the
     #                whole build: lane acquisition, the sequential merges, and
     #                the asyncio.timeout wrapper's overhead.
-    # PLUS three always-present, nullable keys (task 5651): plan_hash,
-    # cache_mode and units, defined by
+    # PLUS four always-present, nullable keys: plan_hash, cache_mode and units
+    # (task 5651) and run_key (task 12332), defined by
     # orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields.
+    # run_key names the run's rows in
+    # orchestrator/src/orchestrator/verify_outcome_store.py, None when the run
+    # was not eligible to record (no archive_root or no task_id).
     # PLUS two always-present, nullable keys (task 8523): runner_reason (why
     # the verify ran on that host) and base_relation (what the merge was built
     # on); vocabulary in orchestrator/src/orchestrator/merge_verify_facts.py,
@@ -290,7 +307,8 @@ class EventType(StrEnum):
     # merged onto CURRENT main.  task_id-keyed; data is defined by
     # orchestrator/src/orchestrator/verify_evidence.py::workflow_verify_event_data,
     # and VerifySite there names every emitting site and what each reader
-    # makes of its rows.  A 2752 checkpoint hit emits
+    # makes of its rows.  Its run_key (task 12332, via verify_event_fields)
+    # names the run's rows in orchestrator/src/orchestrator/verify_outcome_store.py.  A 2752 checkpoint hit emits
     # phase_skipped(verify, reason='durable_verified_green') INSTEAD of this
     # row.  A non-orchestrator path (/merge-queue, /unblock, /do) emits it only
     # through merge_request(verified_green=True); without that vouch it is
@@ -317,14 +335,22 @@ class EventType(StrEnum):
     #   - merge_shadow's warm/cold compare emits a wholly different
     #     {merge_commit, shadow_compare, warm_test_count, cold_test_count}.
     verdict_parity_ok = 'verdict_parity_ok'
-    # A due drift check could not acquire both host slots within its settle
-    # window, or a warm lane where a pool is configured, so it ran nothing and
-    # re-arms for the next landing.  Producer:
-    # merge_lane/drift.py::_run_drift_check.  Payload {merge_sha,
-    # consecutive_deferrals, hosts, cause, detail}, hosts being
-    # HostAllocator.host_states(), cause a DriftDeferralCause value and detail
-    # the cause's own report (why no warm lane could be seeded), else null.
-    drift_check_deferred = 'drift_check_deferred'
+    # A counted landing made a drift check owed (task 11001).  Producer:
+    # merge_lane/drift.py::DriftCheck.note_landing.  Payload {merge_sha: the
+    # commit that landing rested on, or null; land_count}.
+    drift_check_owed = 'drift_check_owed'
+    # A landing resting on a remote's verify of a commit on main settled the
+    # owed drift check (task 11001).  Producer:
+    # merge_lane/drift.py::DriftCheck.note_landing.  Payload {merge_sha,
+    # vouching_request_id, first_leg_host, first_leg_accepted, legs_to_run}.
+    drift_check_sampled = 'drift_check_sampled'
+    # A drift check's other outcomes (task 11000).  Producer:
+    # verify_runner.py::DriftDetector.check; payload
+    # drift_conclusion.py::DriftFinding.event_data, diverged adding `escalated`.
+    drift_check_diverged = 'drift_check_diverged'
+    drift_check_flaked = 'drift_check_flaked'
+    drift_check_fixed_since = 'drift_check_fixed_since'
+    drift_check_no_result = 'drift_check_no_result'
     # Land-time remote-green cross-check (task 2822, fix b) telemetry. The
     # AGREE case reuses verdict_parity_ok above; these two give the divergence
     # and local-infra-inconclusive outcomes their own auditable types.
@@ -459,6 +485,20 @@ class EventType(StrEnum):
     # rebased tree, returned to the normal lane (docs/narrow-merge-gate.md). task_id-keyed; data
     # carries {request_id, branch, reason, path}.
     merge_docs_lane_returned = 'merge_docs_lane_returned'
+    # Task 11049 (plans/merge-pool-batches-prd.md §6.2): one row per verdict of a dispatched
+    # in-flight entry, task_id-keyed on the owner. data is
+    # merge_lane/observation.py::merge_observation_data's shape {observation_id, request_id,
+    # merge_commit, tree, facts}; facts decode with shared/merge_evidence.py::VerdictFacts.from_event_data.
+    merge_observation = 'merge_observation'
+    # Task 11051 (plans/merge-pool-batches-prd.md §6.6): one row per change of the merge lane's
+    # batch state, data shaped by merge_lane/batch_state.py ({change, ...}).
+    merge_batch_state = 'merge_batch_state'
+    # Task 11051 (§6.6): every merge_evidence.checkpoint_every changes, the whole persisted batch
+    # state, data shaped by merge_lane/batch_state.py.
+    merge_batch_state_checkpoint = 'merge_batch_state_checkpoint'
+    # Task 11051 (§6.6): one row per start, the batch state's rebuild report {ok, reason,
+    # checkpoint_age_secs, rows_applied, rows_skipped} from merge_lane/batch_state.py.
+    merge_batch_state_rebuild = 'merge_batch_state_rebuild'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -501,6 +541,9 @@ class EventType(StrEnum):
 
     # Task lifecycle
     task_started = 'task_started'
+    # Payload: outcome, the six counters, reason, block_phase and charter_class
+    # (a shared/src/shared/quality_series/rows.py::CharterClass value, or null when
+    # the block has no architect-stage class).
     task_completed = 'task_completed'
 
     # Zero-progress requeue backstop (task 3068, origin incident reify
@@ -515,6 +558,12 @@ class EventType(StrEnum):
     # ...and its recovery half, emitted when the streak breaks and the filed
     # blocking L1 is auto-resolved.  data: {streak, resolved}
     zero_progress_requeue_recovered = 'zero_progress_requeue_recovered'
+    # A held workflow slot whose task recorded no other event for longer than
+    # its phase's threshold (task 3171, orchestrator/src/orchestrator/progress_age.py).
+    # One row per L1 filed, keyed on the REAL task_id, phase = the slot's phase.
+    # data: {age_secs, threshold_secs, measured_from, slot_started_at,
+    #        last_event_type, last_event_role, last_event_at}
+    workflow_progress_stalled = 'workflow_progress_stalled'
 
     # Warm-lane session resume (task γ, plans/warm-lane-session-resume-prd.md).
     # Emitted by the _run_slot eligibility guard, only when a recovered agent
@@ -1517,6 +1566,66 @@ class EventStore:
         except Exception:
             logger.warning('event_store.emit failed', exc_info=True)
             return None
+
+    def emit_checked(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+        cost_usd: float | None = None,
+        duration_ms: int | None = None,
+    ) -> bool:
+        """:meth:`emit`, answering whether the row was written.  Never raises."""
+        return self.emit(
+            event_type, task_id=task_id, phase=phase, role=role, data=data,
+            cost_usd=cost_usd, duration_ms=duration_ms,
+        ) is not None
+
+    def fetch_events_after(
+        self, event_types: Collection[EventType], after_id: int, limit: int,
+    ) -> list[dict]:
+        """Return at most *limit* rows of *event_types* with an id above *after_id*, across ALL runs, oldest first.
+
+        Rows are shaped as :meth:`fetch_recent_events_by_type` returns them.  A failed read RAISES:
+        a caller rebuilding state from these rows must tell a failure from no rows.
+        """
+        types = [t.value for t in event_types]
+        placeholders = ', '.join('?' for _ in types)
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                'SELECT id, timestamp, run_id, task_id, event_type, phase, role, '
+                '       data, cost_usd, duration_ms '
+                'FROM events '
+                f'WHERE event_type IN ({placeholders}) AND id > ? '
+                'ORDER BY id LIMIT ?',
+                (*types, after_id, limit),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [_event_row_dict(row) for row in rows]
+
+    def fetch_newest(self, event_type: EventType) -> dict | None:
+        """Return the newest row of *event_type* across ALL runs, or None when there is none.
+
+        Shaped as :meth:`fetch_events_after`'s rows; a failed read RAISES.
+        """
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT id, timestamp, run_id, task_id, event_type, phase, role, '
+                '       data, cost_usd, duration_ms '
+                'FROM events '
+                'WHERE event_type = ? '
+                'ORDER BY id DESC LIMIT 1',
+                (event_type.value,),
+            ).fetchone()
+        finally:
+            conn.close()
+        return _event_row_dict(row) if row is not None else None
 
     def latest_merge_finalized(
         self,

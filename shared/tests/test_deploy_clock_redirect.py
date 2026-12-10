@@ -39,16 +39,17 @@ from pathlib import Path
 from typing import NamedTuple
 
 import df_pytest_isolation
+import df_test_environment
 import pytest
 from df_pytest_isolation import (
     PROTECTED_DEPLOY_CLOCK_ENV_VARS,
     deploy_clock_guard_roots,
 )
 
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_own_time import run_on_own_time
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -224,6 +225,7 @@ def _nested_session_env(
     root = tmp_path / name
     root.mkdir()
     shutil.copy2(Path(df_pytest_isolation.__file__), root / 'df_pytest_isolation.py')
+    shutil.copy2(Path(df_test_environment.__file__), root / 'df_test_environment.py')
     (root / 'pytest.ini').write_text(_NESTED_INI)
     (root / 'conftest.py').write_text(_NESTED_CONFTEST)
     (root / 'test_record_env.py').write_text(_NESTED_TEST)

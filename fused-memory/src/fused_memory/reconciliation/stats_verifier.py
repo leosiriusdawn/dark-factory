@@ -18,7 +18,7 @@ from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.reconciliation.stage_stats import _COMPUTED_STAT_KEYS, derive_stage_stats
 
 if TYPE_CHECKING:
-    from fused_memory.services.write_journal import WriteJournal
+    from fused_memory.recon_state.journal import CausationOpsSource
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ def _apply_observed(
 async def verify_and_rewrite_stats(
     run_id: str,
     stage_reports: dict[str, StageReport | dict],
-    write_journal: WriteJournal | None,
+    write_journal: CausationOpsSource | None,
 ) -> dict[str, dict[str, int]]:
     """Cross-check self-reported stats against the write journal.
 

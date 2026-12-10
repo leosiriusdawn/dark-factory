@@ -15,10 +15,14 @@ from _code_writer_links import assert_writes_c5, subject_task
 from _flag_for_stage2_pool_fake import LiveFlagPool
 from _fm_helpers import complete_paged_read, make_8df8_scenario, pydantic_spec
 from _git_root_helper import make_git_root
+from reconciliation.escalation_queue_fixtures import (
+    assert_store_io_off_the_loop,
+    raising_escalation_queue_factory,
+    thread_recording_factory,
+)
 from shared.cli_invoke import AgentResult
 from shared.project_layout import escalation_queue_dir
 from shared.testing import make_gate_mock
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
 from fused_memory.memory_metadata import is_completion_record
@@ -28,12 +32,12 @@ from fused_memory.models.invocation_ledger import InvocationLedger, LedgerRole
 from fused_memory.models.memory import MemoryResult
 from fused_memory.models.reconciliation import VerificationResult, VerificationVerdict
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.backlog_policy import BacklogVerdict
-from fused_memory.reconciliation.journal import ReconciliationJournal
 from fused_memory.reconciliation.targeted import TargetedReconciler
 from fused_memory.reconciliation.verify import CodebaseVerifier
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard]
 
 
 @pytest_asyncio.fixture
@@ -1734,15 +1738,17 @@ class TestServerWiringContract:
         )
 
     def test_task_interceptor_wired_to_targeted_reconciler(self):
-        """server/main.py must assign targeted.task_interceptor = task_interceptor
-        after both TargetedReconciler and TaskInterceptor are constructed, so that
-        _on_task_blocked routes metadata writes through the per-project write_lock
-        (task 1136 locking invariant).
+        """server/main.py hands targeted.task_interceptor the TaskInterceptor built over
+        ``targeted``: in the function holding the wiring line, the last assignment to the
+        wired name above that line is a ``TaskInterceptor(...)`` call whose second
+        positional argument is ``targeted``. "Last" is textual order, so a rebinding of
+        the name between the build and the wiring line is caught; one on a branch not
+        taken still counts.
 
-        Uses AST analysis of server/main.py to verify the wiring assignment is present.
-        This catches the regression where the wiring line is accidentally removed from
-        server/main.py — something the unit test above cannot detect because it only
-        exercises the wired code path, not the wiring step itself.
+        Its consumers are reconciliation/cancel_backstop.py::CancelBackstop, whose late
+        moot call must reach the interceptor whose per-parent lock and reconcile trigger
+        it shares, and _on_task_blocked, whose metadata writes go through that
+        interceptor's per-project write_lock (task 1136).
         """
         import ast
         import pathlib
@@ -1752,50 +1758,57 @@ class TestServerWiringContract:
             / 'src' / 'fused_memory' / 'server' / 'main.py'
         )
         assert main_py.exists(), f'server/main.py not found at {main_py}'
-
         tree = ast.parse(main_py.read_text())
 
-        # Walk every node looking for:  targeted.task_interceptor = <anything>
-        # The assignment may appear inside an `if targeted is not None:` guard —
-        # ast.walk descends into all children so it finds it regardless of nesting.
-        found = any(
-            isinstance(node, ast.Assign)
-            and any(
+        def wires_targeted(node: ast.Assign) -> bool:
+            return any(
                 isinstance(t, ast.Attribute)
                 and isinstance(t.value, ast.Name)
                 and t.value.id == 'targeted'
                 and t.attr == 'task_interceptor'
                 for t in node.targets
             )
-            for node in ast.walk(tree)
-        )
 
-        assert found, (
-            'server/main.py must assign targeted.task_interceptor after TaskInterceptor '
-            'is constructed. This wiring ensures _on_task_blocked routes metadata writes '
-            'through the per-project write_lock (task 1136). '
-            'Restore the assignment in server/main.py if this assertion fails.'
-        )
+        def builds_over_targeted(value: ast.expr) -> bool:
+            return (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == 'TaskInterceptor'
+                and len(value.args) >= 2
+                and isinstance(value.args[1], ast.Name)
+                and value.args[1].id == 'targeted'
+            )
 
+        def enclosing_function(line: int) -> ast.AST:
+            functions = [
+                node for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+                and node.lineno <= line <= (node.end_lineno or node.lineno)
+            ]
+            return max(functions, key=lambda node: node.lineno, default=tree)
 
-# ── Auto-sweep dep-tree on task cancellation ─────────────────────────────────
-#
-# When a parent task is cancelled, descendants that reference the cancelled
-# branch's artifacts (review-followups spawned by the architect during the
-# parent's review) become orphan. Surface them immediately via three routes:
-#
-#   1. Cancel — deterministic orphan (spawned_from == A AND escalation_id
-#      present AND files don't exist on main).
-#   2. L1 escalate — ambiguous + orchestrator live for the project.
-#   3. Block — ambiguous + orchestrator dead. set_task_status('blocked') +
-#      metadata carrying parent_cancelled + (optional) review_escalation_id.
-#
-# Dependents (deps include A) never auto-cancel; they take the block-or-L1
-# branch.  Subtasks remain flag-only (out of scope per existing behaviour).
-#
-# Recursion guard: when the sweep's own cancel/block writes fire
-# `_on_task_cancelled` again on the descendant, the inner call short-circuits
-# via the ``reopen_reason.startswith('parent_cancelled:')`` check.
+        wirings = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign) and wires_targeted(node)
+        ]
+        assert wirings, 'server/main.py must assign targeted.task_interceptor'
+        for wiring in wirings:
+            assert isinstance(wiring.value, ast.Name), (
+                f'line {wiring.lineno}: targeted.task_interceptor must be assigned a name'
+            )
+            name = wiring.value.id
+            bindings = [
+                node for node in ast.walk(enclosing_function(wiring.lineno))
+                if isinstance(node, ast.Assign)
+                and node.lineno < wiring.lineno
+                and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)
+            ]
+            assert bindings, f'line {wiring.lineno}: {name} is never bound above the wiring'
+            last = max(bindings, key=lambda node: node.lineno)
+            assert builds_over_targeted(last.value), (
+                f'line {wiring.lineno} wires {name}, last bound at line {last.lineno} to '
+                f'{ast.unparse(last.value)[:80]}, not TaskInterceptor(<backend>, targeted, ...)'
+            )
 
 
 def _backlog_rejection() -> dict:
@@ -1836,1240 +1849,6 @@ async def _journal_rows(journal, action_type: str, target: str, operation: str) 
 
 async def _taskmaster_rows(journal, action_type: str, operation: str) -> list[dict]:
     return await _journal_rows(journal, action_type, 'taskmaster', operation)
-
-
-def _raising_escalation_queue_factory(stage: str):
-    """An ``escalation_queue_factory`` whose filing raises at *stage*:
-    ``'init'`` (construction raises ``OSError('read-only fs')``) or
-    ``'submit'`` (a real queue whose ``submit`` raises
-    ``RuntimeError('disk full')``)."""
-    from escalation.queue import EscalationQueue
-
-    if stage == 'init':
-        def _unconstructible(_queue_dir: Path) -> EscalationQueue:
-            raise OSError('read-only fs')
-
-        return _unconstructible
-
-    class _DiskFullQueue(EscalationQueue):
-        def submit(self, escalation):
-            raise RuntimeError('disk full')
-
-    return _DiskFullQueue
-
-
-def _thread_recording_factory(threads: list[int]):
-    """An ``escalation_queue_factory`` over the real queue that appends the
-    calling thread's id to *threads* on every store touch: construction,
-    ``make_id``, ``submit`` and ``get_pending``."""
-    from escalation.queue import EscalationQueue
-
-    class _ThreadRecordingQueue(EscalationQueue):
-        def __init__(self, queue_dir: Path):
-            threads.append(threading.get_ident())
-            super().__init__(queue_dir)
-
-        def make_id(self, key: str) -> str:
-            threads.append(threading.get_ident())
-            return super().make_id(key)
-
-        def submit(self, escalation):
-            threads.append(threading.get_ident())
-            return super().submit(escalation)
-
-        def get_pending(self):
-            threads.append(threading.get_ident())
-            return super().get_pending()
-
-    return _ThreadRecordingQueue
-
-
-def _assert_store_io_off_the_loop(threads: list[int], loop_thread: int) -> None:
-    """INV-8: the escalation store was touched, and never on the event-loop thread."""
-    assert threads, 'Expected the injected escalation queue to be used'
-    assert loop_thread not in threads, (
-        f'Escalation-store I/O ran on the event-loop thread {loop_thread}; '
-        f'threads recorded: {threads}'
-    )
-
-
-class TestSweepCancelledDescendants:
-    """Auto-sweep dep-tree on task cancellation."""
-
-    @pytest.fixture
-    def mock_interceptor(self):
-        from unittest.mock import AsyncMock
-        m = AsyncMock()
-        m.set_task_status = AsyncMock(return_value={'success': True})
-        m.update_task = AsyncMock(return_value={'success': True})
-        return m
-
-    @pytest.fixture
-    def wired_reconciler(self, reconciler, mock_interceptor):
-        reconciler.task_interceptor = mock_interceptor
-        return reconciler
-
-    @pytest.fixture(autouse=True)
-    def _patch_orchestrator_live(self, monkeypatch):
-        """Default to orchestrator dead; tests override per case."""
-        from fused_memory.reconciliation import targeted
-        monkeypatch.setattr(
-            targeted, 'is_orchestrator_live_for', lambda _project_root: False,
-        )
-        return None
-
-    @pytest.mark.asyncio
-    async def test_deterministic_cancel_for_review_followup(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor,
-    ):
-        """B is a review-followup of A (spawned_from + escalation_id, no
-        surviving files); on A's cancellation, B is auto-cancelled with a
-        reopen_reason rooted at A."""
-        mock_taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': 'B', 'status': 'pending', 'title': 'review-followup',
-                    'metadata': {
-                        'spawned_from': 'A',
-                        'escalation_id': 'esc-A-1',
-                    },
-                    'dependencies': [],
-                    'subtasks': [],
-                },
-            ],
-        })
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root='/tmp/test',
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-        # set_task_status was called for B with status='cancelled' and
-        # reopen_reason starting 'parent_cancelled:A'
-        mock_interceptor.set_task_status.assert_called_once()
-        call = mock_interceptor.set_task_status.call_args
-        assert call.kwargs.get('task_id') == 'B'
-        assert call.kwargs.get('status') == 'cancelled'
-        reopen = call.kwargs.get('reopen_reason') or ''
-        assert reopen.startswith('parent_cancelled:A'), (
-            f'expected reopen_reason to start with parent_cancelled:A, got {reopen!r}'
-        )
-
-        # The recorded action surfaces the descendant cancel
-        cancels = [a for a in result.get('actions', []) if a.get('type') == 'descendant_cancelled']
-        assert len(cancels) == 1
-        assert cancels[0].get('task_id') == 'B'
-
-    @pytest.mark.asyncio
-    async def test_unrelated_top_level_is_left_untouched(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor,
-    ):
-        """C has no spawned_from chain to A and is not a dependent; sweep
-        leaves it alone (no set_task_status, no update_task)."""
-        mock_taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': 'C', 'status': 'pending', 'title': 'unrelated',
-                    'metadata': {},
-                    'dependencies': [],
-                    'subtasks': [],
-                },
-            ],
-        })
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root='/tmp/test',
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-        mock_interceptor.set_task_status.assert_not_called()
-        mock_interceptor.update_task.assert_not_called()
-        # Sweep produced no descendant actions
-        kinds = {a.get('type') for a in result.get('actions', [])}
-        assert 'descendant_cancelled' not in kinds
-        assert 'descendant_blocked' not in kinds
-        assert 'descendant_escalated' not in kinds
-
-    @pytest.mark.asyncio
-    async def test_ambiguous_with_orchestrator_live_files_l1_escalation(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, monkeypatch, tmp_path,
-    ):
-        """B is ambiguous (spawned_from=A but no escalation_id); orchestrator
-        is live → L1 escalation file is written and B's status is unchanged."""
-        from fused_memory.reconciliation import targeted
-        monkeypatch.setattr(targeted, 'is_orchestrator_live_for', lambda _pr: True)
-
-        project_root = str(tmp_path)
-        mock_taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': 'B', 'status': 'pending', 'title': 'ambiguous',
-                    'metadata': {'spawned_from': 'A'},  # no escalation_id
-                    'dependencies': [],
-                    'subtasks': [],
-                },
-            ],
-        })
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root=project_root,
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-        # No status change for B
-        mock_interceptor.set_task_status.assert_not_called()
-        mock_interceptor.update_task.assert_not_called()
-
-        # Escalation JSON written under <project_root>/data/escalations/
-        esc_dir = tmp_path / 'data' / 'escalations'
-        files = list(esc_dir.glob('esc-*.json'))
-        assert len(files) == 1, f'expected one escalation file, got {files}'
-
-        import json as _json
-        payload = _json.loads(files[0].read_text())
-        assert payload['task_id'] == 'B'
-        assert payload['level'] == 1
-        assert payload['severity'] == 'blocking'
-        assert payload['category'] == 'scope_violation'
-        assert payload['agent_role'] == 'reconciler'
-        assert payload['suggested_action'] == 'expand_scope|abort_task'
-
-        # And the action surfaces in the result
-        escs = [a for a in result.get('actions', []) if a.get('type') == 'descendant_escalated']
-        assert len(escs) == 1
-        assert escs[0].get('task_id') == 'B'
-
-    @pytest.mark.asyncio
-    async def test_ambiguous_with_orchestrator_dead_blocks_with_metadata(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, tmp_path,
-    ):
-        """Same shape as the prior test but with orchestrator dead → B is
-        blocked via set_task_status('blocked', reopen_reason=...) and
-        update_task(metadata=..., append=True) carrying parent_cancelled."""
-        project_root = str(tmp_path)
-        mock_taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': 'B', 'status': 'pending', 'title': 'ambiguous',
-                    'metadata': {'spawned_from': 'A'},  # no escalation_id
-                    'dependencies': [],
-                    'subtasks': [],
-                },
-            ],
-        })
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root=project_root,
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-        # set_task_status('blocked') with the parent_cancelled reopen_reason
-        mock_interceptor.set_task_status.assert_called_once()
-        sts_call = mock_interceptor.set_task_status.call_args
-        assert sts_call.kwargs.get('task_id') == 'B'
-        assert sts_call.kwargs.get('status') == 'blocked'
-        reopen = sts_call.kwargs.get('reopen_reason') or ''
-        assert reopen.startswith('parent_cancelled:A'), (
-            f'expected reopen_reason to start with parent_cancelled:A, got {reopen!r}'
-        )
-
-        # update_task carries the parent_cancelled metadata with append=True
-        mock_interceptor.update_task.assert_called_once()
-        ut_call = mock_interceptor.update_task.call_args
-        assert ut_call.kwargs.get('task_id') == 'B'
-        assert ut_call.kwargs.get('append') is True
-        import json as _json
-        meta_raw = ut_call.kwargs.get('metadata')
-        meta = _json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
-        assert meta.get('parent_cancelled') == 'A'
-
-        # No escalation file written when orchestrator is dead
-        esc_dir = tmp_path / 'data' / 'escalations'
-        files = list(esc_dir.glob('esc-*.json')) if esc_dir.exists() else []
-        assert files == []
-
-        # And the action surfaces in the result
-        blocks = [a for a in result.get('actions', []) if a.get('type') == 'descendant_blocked']
-        assert len(blocks) == 1
-        assert blocks[0].get('task_id') == 'B'
-
-    @pytest.mark.asyncio
-    async def test_dependent_blocked_never_cancelled(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, tmp_path,
-    ):
-        """D depends on A but has no spawned_from link; orchestrator dead →
-        D is blocked, never cancelled, irrespective of escalation_id presence."""
-        project_root = str(tmp_path)
-        mock_taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': 'D', 'status': 'pending', 'title': 'dependent',
-                    'metadata': {},  # no spawned_from
-                    'dependencies': ['A'],
-                    'subtasks': [],
-                },
-            ],
-        })
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root=project_root,
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-        # Must be blocked, never cancelled
-        mock_interceptor.set_task_status.assert_called_once()
-        call = mock_interceptor.set_task_status.call_args
-        assert call.kwargs.get('task_id') == 'D'
-        assert call.kwargs.get('status') == 'blocked'
-
-        cancels = [a for a in result.get('actions', []) if a.get('type') == 'descendant_cancelled']
-        blocks = [a for a in result.get('actions', []) if a.get('type') == 'descendant_blocked']
-        assert cancels == []
-        assert len(blocks) == 1
-
-    @pytest.mark.asyncio
-    async def test_subtask_flag_only_regression(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor,
-    ):
-        """Subtasks of A remain flag-only — sweep does not touch them
-        (preserves the existing subtasks_need_review behaviour)."""
-        # No top-level descendants to sweep
-        mock_taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root='/tmp/test',
-            task_before={
-                'id': 'A', 'title': 'Parent', 'status': 'in-progress',
-                'subtasks': [
-                    {'id': 'A.1', 'status': 'pending', 'title': 'Sub1'},
-                    {'id': 'A.2', 'status': 'done', 'title': 'Sub2'},
-                ],
-            },
-        )
-
-        review_actions = [a for a in result.get('actions', []) if a.get('type') == 'subtasks_need_review']
-        assert len(review_actions) == 1
-        assert review_actions[0]['count'] == 1
-        # Subtasks are not auto-cancelled or auto-blocked
-        mock_interceptor.set_task_status.assert_not_called()
-        mock_interceptor.update_task.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_recursion_guard_short_circuits_on_parent_cancelled_reason(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor,
-    ):
-        """A second-level cancel triggered by the sweep itself (carrying a
-        reopen_reason starting 'parent_cancelled:') must not re-enter the
-        sweep — guard short-circuits before get_tasks is even called."""
-        get_tasks_spy = AsyncMock(return_value={'tasks': []})
-        mock_taskmaster.get_tasks = get_tasks_spy
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='B', transition='cancelled',
-            project_id='test-project', project_root='/tmp/test',
-            task_before={'id': 'B', 'title': 'orphan child', 'status': 'in-progress'},
-            reopen_reason='parent_cancelled:A',
-        )
-
-        # Sweep is skipped — no descendant enumeration occurred
-        get_tasks_spy.assert_not_called()
-        mock_interceptor.set_task_status.assert_not_called()
-        mock_interceptor.update_task.assert_not_called()
-        sweep_kinds = {'descendant_cancelled', 'descendant_blocked', 'descendant_escalated'}
-        assert not sweep_kinds.intersection(
-            a.get('type') for a in result.get('actions', [])
-        )
-
-    @pytest.mark.asyncio
-    async def test_escalation_file_is_atomic_and_parseable(
-        self, wired_reconciler, mock_taskmaster, monkeypatch, tmp_path,
-    ):
-        """L1 escalation submit leaves no .tmp files and produces a JSON file
-        that round-trips through Escalation.from_json."""
-        from fused_memory.reconciliation import targeted
-        monkeypatch.setattr(targeted, 'is_orchestrator_live_for', lambda _pr: True)
-
-        project_root = str(tmp_path)
-        mock_taskmaster.get_tasks = AsyncMock(return_value={
-            'tasks': [
-                {
-                    'id': 'B', 'status': 'pending', 'title': 'ambiguous',
-                    'metadata': {'spawned_from': 'A'},
-                    'dependencies': [],
-                    'subtasks': [],
-                },
-            ],
-        })
-
-        await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root=project_root,
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-        esc_dir = tmp_path / 'data' / 'escalations'
-        # No leaked .tmp files
-        leftover_tmp = list(esc_dir.glob('*.tmp'))
-        assert leftover_tmp == [], f'leaked tmp files: {leftover_tmp}'
-
-        # Final file round-trips through Escalation.from_json
-        from escalation.models import Escalation
-        files = list(esc_dir.glob('esc-*.json'))
-        assert len(files) == 1
-        esc = Escalation.from_json(files[0].read_text())
-        assert esc.task_id == 'B'
-        assert esc.level == 1
-        assert esc.severity == 'blocking'
-        assert esc.category == 'scope_violation'
-
-    # ── Co-cancellation race suppression (task 1490) ────────────────────────
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('case', [
-        'orch_live_co_cancelled',
-        'orch_dead_co_cancelled',
-        'orch_live_genuinely_active',
-    ])
-    async def test_co_cancelled_dependent_suppressed(
-        self,
-        wired_reconciler,
-        mock_taskmaster,
-        mock_interceptor,
-        monkeypatch,
-        tmp_path,
-        case,
-    ):
-        """Suppress spurious scope_violation L1s for co-cancelled sibling dependents.
-
-        Parametrized cases:
-        (a) orch_live_co_cancelled  — live re-check shows D now 'cancelled':
-            no escalation file written, no descendant_escalated action, one
-            descendant_skipped_co_cancelled action (task_id=='D').
-        (b) orch_dead_co_cancelled  — orch dead, re-check shows D 'cancelled':
-            set_task_status NOT called, no descendant_blocked action, one
-            descendant_skipped_co_cancelled action.
-        (c) orch_live_genuinely_active — re-check STILL shows D 'pending'
-            (genuine orphan): escalation file present (scope_violation/L1/blocking),
-            NO descendant_skipped_co_cancelled action.  Guards against
-            over-suppression.
-        """
-        from escalation.models import Escalation
-
-        from fused_memory.reconciliation import targeted
-
-        project_root = str(tmp_path)
-
-        # D is a pure dependent: no spawned_from / escalation_id → takes the
-        # ambiguous escalate-or-block route, never the deterministic-cancel route.
-        d_pending = {
-            'id': 'D', 'status': 'pending', 'title': 'dependent',
-            'metadata': {}, 'dependencies': ['A'], 'subtasks': [],
-        }
-        snapshot1 = {'tasks': [d_pending]}  # stale initial sweep snapshot (L548)
-
-        orch_live = case in ('orch_live_co_cancelled', 'orch_live_genuinely_active')
-        monkeypatch.setattr(targeted, 'is_orchestrator_live_for', lambda _pr: orch_live)
-
-        if case == 'orch_live_genuinely_active':
-            # Re-check: D is still pending (genuinely-active orphan)
-            snapshot2 = {'tasks': [dict(d_pending)]}
-        else:
-            # Re-check: D is now cancelled (co-cancelled sibling)
-            snapshot2 = {'tasks': [dict(d_pending, status='cancelled')]}
-
-        # side_effect: snapshot1 → initial get_tasks (L548 in sweep),
-        #              snapshot2 → live re-check in _live_status_map
-        mock_taskmaster.get_tasks = AsyncMock(side_effect=[snapshot1, snapshot2])
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root=project_root,
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-        esc_dir = tmp_path / 'data' / 'escalations'
-        esc_files = list(esc_dir.glob('esc-*.json')) if esc_dir.exists() else []
-        actions = result.get('actions', [])
-        skip_actions = [
-            a for a in actions if a.get('type') == 'descendant_skipped_co_cancelled'
-        ]
-
-        if case == 'orch_live_co_cancelled':
-            # (a) Suppressed: no escalation file, no escalated action, one skip
-            assert esc_files == [], (
-                f'expected no escalation files, got {esc_files}'
-            )
-            assert not any(a.get('type') == 'descendant_escalated' for a in actions), (
-                'unexpected descendant_escalated action present'
-            )
-            assert len(skip_actions) == 1, (
-                f'expected exactly one skip action, got {skip_actions}'
-            )
-            assert skip_actions[0].get('task_id') == 'D'
-
-        elif case == 'orch_dead_co_cancelled':
-            # (b) Suppressed: no block call, no blocked action, one skip
-            mock_interceptor.set_task_status.assert_not_called()
-            assert not any(a.get('type') == 'descendant_blocked' for a in actions), (
-                'unexpected descendant_blocked action present'
-            )
-            assert len(skip_actions) == 1, (
-                f'expected exactly one skip action, got {skip_actions}'
-            )
-            assert skip_actions[0].get('task_id') == 'D'
-
-        elif case == 'orch_live_genuinely_active':
-            # (c) NOT suppressed: escalation file present, no skip action
-            assert len(esc_files) == 1, (
-                f'expected one escalation file for genuine orphan, got {esc_files}'
-            )
-            esc = Escalation.from_json(esc_files[0].read_text())
-            assert esc.category == 'scope_violation'
-            assert esc.level == 1
-            assert esc.severity == 'blocking'
-            assert not skip_actions, (
-                f'expected no skip actions for genuine orphan, got {skip_actions}'
-            )
-
-    @pytest.mark.asyncio
-    async def test_recheck_failure_falls_back_to_escalation(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, monkeypatch, tmp_path,
-    ):
-        """Live re-check I/O failure must NOT drop a genuine orphan (fail-open).
-
-        The initial sweep snapshot succeeds; the live re-check raises RuntimeError.
-        The sweep must fall through to the existing escalate path and write one
-        blocking scope_violation L1 file.  No descendant_skipped_co_cancelled
-        action must appear — the guard never suppresses on a re-check failure.
-        """
-        from escalation.models import Escalation
-
-        from fused_memory.reconciliation import targeted
-
-        monkeypatch.setattr(targeted, 'is_orchestrator_live_for', lambda _pr: True)
-
-        project_root = str(tmp_path)
-
-        # D is a pure dependent (no spawned_from / escalation_id) → ambiguous route.
-        d_pending = {
-            'id': 'D', 'status': 'pending', 'title': 'dependent',
-            'metadata': {}, 'dependencies': ['A'], 'subtasks': [],
-        }
-        snapshot1 = {'tasks': [d_pending]}  # initial sweep snapshot succeeds
-
-        # side_effect: snapshot1 → initial get_tasks (L548),
-        #              RuntimeError → live re-check in _live_status_map
-        mock_taskmaster.get_tasks = AsyncMock(
-            side_effect=[snapshot1, RuntimeError('db down')],
-        )
-
-        result = await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root=project_root,
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-        # Re-check failure must fall-open: escalation file is still written
-        esc_dir = tmp_path / 'data' / 'escalations'
-        esc_files = list(esc_dir.glob('esc-*.json')) if esc_dir.exists() else []
-        assert len(esc_files) == 1, (
-            f'expected one escalation file on re-check failure, got {esc_files}'
-        )
-        esc = Escalation.from_json(esc_files[0].read_text())
-        assert esc.task_id == 'D'
-        assert esc.category == 'scope_violation'
-        assert esc.level == 1
-
-        # No skip action — the guard must not suppress on a transient re-check error
-        actions = result.get('actions', [])
-        skip_actions = [
-            a for a in actions if a.get('type') == 'descendant_skipped_co_cancelled'
-        ]
-        assert not skip_actions, (
-            f'expected no skip actions on re-check failure, got {skip_actions}'
-        )
-
-    # --- Step-5 (task 1810): malformed get_tasks => WARNING + sweep_aborted action ---
-
-    _TARGETED_LOGGER = 'fused_memory.reconciliation.targeted'
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("bad_tasks_data", [None, "bad-string", 42])
-    async def test_non_dict_get_tasks_warns_and_returns_sweep_aborted(
-        self, bad_tasks_data, wired_reconciler, mock_taskmaster, caplog,
-    ):
-        """get_tasks returning a non-dict => WARNING + sweep_aborted action in result.
-
-        Currently RED: non-dict tasks_data returns [] silently (no warning, no action).
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value=bad_tasks_data)
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await wired_reconciler.reconcile_task(
-                task_id='A', transition='cancelled',
-                project_id='test-project', project_root='/tmp/test',
-                task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-            )
-
-        actions = result.get('actions', [])
-        aborted = [a for a in actions if a.get('type') == 'sweep_aborted']
-        assert aborted, (
-            f"non-dict tasks_data {bad_tasks_data!r} must produce a sweep_aborted action;"
-            f" got actions={actions!r}"
-        )
-        assert aborted[0].get('reason') == 'malformed_get_tasks', (
-            f"sweep_aborted action must have reason='malformed_get_tasks'; got {aborted[0]!r}"
-        )
-        assert aborted[0].get('parent_id') is not None, (
-            f"sweep_aborted action must include parent_id; got {aborted[0]!r}"
-        )
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, (
-            f"expected a WARNING on {self._TARGETED_LOGGER!r} for non-dict tasks_data "
-            f"{bad_tasks_data!r}, got none"
-        )
-
-    @pytest.mark.asyncio
-    async def test_tasks_key_not_a_list_warns_and_returns_sweep_aborted(
-        self, wired_reconciler, mock_taskmaster, caplog,
-    ):
-        """get_tasks returning {'tasks': 'not-a-list'} => WARNING + sweep_aborted action.
-
-        Currently RED: the non-list branch returns actions silently (no warning, no action).
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value={'tasks': 'not-a-list'})
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await wired_reconciler.reconcile_task(
-                task_id='A', transition='cancelled',
-                project_id='test-project', project_root='/tmp/test',
-                task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-            )
-
-        actions = result.get('actions', [])
-        aborted = [a for a in actions if a.get('type') == 'sweep_aborted']
-        assert aborted, (
-            f"tasks='not-a-list' must produce a sweep_aborted action; got {actions!r}"
-        )
-        assert aborted[0].get('reason') == 'malformed_get_tasks'
-        assert aborted[0].get('parent_id') is not None
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, (
-            f"expected a WARNING on {self._TARGETED_LOGGER!r} for tasks='not-a-list'"
-        )
-
-    @pytest.mark.asyncio
-    async def test_well_formed_empty_tasks_no_warning_no_aborted(
-        self, wired_reconciler, mock_taskmaster, caplog,
-    ):
-        """REGRESSION: well-formed {'tasks': []} => empty actions with ZERO warnings."""
-        mock_taskmaster.get_tasks = AsyncMock(return_value={'tasks': []})
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await wired_reconciler.reconcile_task(
-                task_id='A', transition='cancelled',
-                project_id='test-project', project_root='/tmp/test',
-                task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-            )
-
-        actions = result.get('actions', [])
-        aborted = [a for a in actions if a.get('type') == 'sweep_aborted']
-        assert not aborted, (
-            f"well-formed {{tasks:[]}} must not produce sweep_aborted; got {aborted!r}"
-        )
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert not warns, (
-            f"well-formed {{tasks:[]}} must emit no WARNINGs; got {warns!r}"
-        )
-
-    # ── Task 4977: the sweep's own interceptor writes must be classified ───
-    # The sweep helpers wrapped their writes in a bare ``try/except``, which
-    # sees none of the non-raising gate rejections enumerated in
-    # task_interceptor.py::interceptor_write_succeeded.  These mirror the
-    # task-4903 templates for the structurally identical split in
-    # targeted.py::_unblock_dependent.
-
-    @staticmethod
-    def _block_branch_tasks() -> dict:
-        """B is ambiguous (spawned_from=A, no escalation_id) → block branch."""
-        return {'tasks': [{
-            'id': 'B', 'status': 'pending', 'title': 'ambiguous',
-            'metadata': {'spawned_from': 'A'},
-            'dependencies': [],
-            'subtasks': [],
-        }]}
-
-    @staticmethod
-    def _cancel_branch_tasks() -> dict:
-        """B is a deterministic orphan (spawned_from + escalation_id, no
-        surviving declared files) → cancel branch."""
-        return {'tasks': [{
-            'id': 'B', 'status': 'pending', 'title': 'review-followup',
-            'metadata': {'spawned_from': 'A', 'escalation_id': 'esc-A-1'},
-            'dependencies': [],
-            'subtasks': [],
-        }]}
-
-    @staticmethod
-    async def _sweep_cancelled_parent(wired_reconciler, project_root) -> dict:
-        return await wired_reconciler.reconcile_task(
-            task_id='A', transition='cancelled',
-            project_id='test-project', project_root=str(project_root),
-            task_before={'id': 'A', 'title': 'Parent', 'status': 'in-progress'},
-        )
-
-    @staticmethod
-    def _descendant_actions(result: dict, action_type: str) -> list[dict]:
-        return [
-            a for a in result.get('actions', [])
-            if a.get('type') == action_type and a.get('task_id') == 'B'
-        ]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('make_response,expected_error', [
-        pytest.param(_backlog_rejection, 'ReconciliationBacklogExceeded', id='backlog-verdict'),
-        pytest.param(lambda: None, 'unknown', id='non-dict-none'),
-    ])
-    async def test_block_metadata_stamp_rejection_is_classified(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, journal,
-        tmp_path, caplog, make_response, expected_error,
-    ):
-        """A rejected parent_cancelled stamp must not be reported as landed.
-
-        The status flip itself genuinely landed, so the action must stay
-        ``descendant_blocked`` -- a stamp failure must not downgrade it -- but
-        it must additionally carry ``metadata_stamp='rejected'`` and leave a
-        durable ``skip`` row, because ``_unblock_veto_reason`` reads exactly
-        the keys this dropped write stamps.
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-        mock_interceptor.update_task = AsyncMock(return_value=make_response())
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        assert 'error' not in result, f'Expected reconcile_task to fail open, got: {result}'
-
-        blocks = self._descendant_actions(result, 'descendant_blocked')
-        assert len(blocks) == 1, (
-            f'The status flip landed, so exactly one descendant_blocked action '
-            f'must survive a stamp rejection; got: {blocks}'
-        )
-        assert blocks[0].get('metadata_stamp') == 'rejected', (
-            f'Expected metadata_stamp="rejected" so the audit does not claim '
-            f'the parent_cancelled stamp landed, got: {blocks[0]!r}'
-        )
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, 'Expected a WARNING logged for the rejected metadata stamp'
-
-        skips = await _taskmaster_rows(journal, 'skip', 'update_task')
-        assert len(skips) == 1, f'Expected exactly one skip/update_task row, got: {skips}'
-        detail = skips[0]['detail']
-        assert detail.get('task_id') == 'B', f'Expected task_id="B", got: {detail!r}'
-        assert detail.get('parent_id') == 'A', f'Expected parent_id="A", got: {detail!r}'
-        assert detail.get('error') == expected_error, (
-            f'Expected the stable error_type code (preferred over the rendered '
-            f'error message), falling back to "unknown" for a non-dict '
-            f'response, got: {detail!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_block_metadata_stamp_exception_marks_action_failed(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, journal,
-        tmp_path, caplog,
-    ):
-        """An unexpected raise must stay distinguishable from a gate refusal.
-
-        A rejection succeeds on retry; a raise needs investigation.  Operators
-        remediate them differently, so the two must never collapse onto one
-        marker.
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-        mock_interceptor.update_task = AsyncMock(side_effect=RuntimeError('boom'))
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        blocks = self._descendant_actions(result, 'descendant_blocked')
-        assert len(blocks) == 1, (
-            f'The status flip landed, so a raising stamp must not downgrade the '
-            f'descendant_blocked action; got: {blocks}'
-        )
-        assert blocks[0].get('metadata_stamp') == 'failed', (
-            f'Expected metadata_stamp="failed" for an unexpected raise, got: {blocks[0]!r}'
-        )
-        assert blocks[0].get('metadata_stamp') != 'rejected', (
-            'A raise and a gate refusal need different operator remediation and '
-            'must not share a marker'
-        )
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, 'Expected a WARNING logged for the raising metadata stamp'
-
-        skips = await _taskmaster_rows(journal, 'skip', 'update_task')
-        assert len(skips) == 1, f'Expected exactly one skip/update_task row, got: {skips}'
-        detail = skips[0]['detail']
-        assert detail.get('task_id') == 'B', f'Expected task_id="B", got: {detail!r}'
-        assert 'boom' in (detail.get('error') or ''), (
-            f'Expected the exception text in the journal row, got: {detail!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_block_status_rejection_reports_nothing_and_skips_the_stamp(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, journal,
-        tmp_path, caplog,
-    ):
-        """A refused block must not be reported, and must not stamp metadata.
-
-        This is the inverse of the dropped-stamp defect and the more damaging
-        direction: targeted.py::_unblock_veto_reason vetoes an unblock on
-        ``parent_cancelled`` / ``needs_recheck_against_main``, so stamping
-        them onto a task that was never blocked silently parks a live task
-        that nothing subsequently unparks.
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-        mock_interceptor.set_task_status = AsyncMock(return_value=_backlog_rejection())
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        assert 'error' not in result, f'Expected reconcile_task to fail open, got: {result}'
-
-        blocks = self._descendant_actions(result, 'descendant_blocked')
-        assert not blocks, (
-            f'Nothing landed, so the sweep must report no block -- matching its '
-            f'own exception path; got: {blocks}'
-        )
-
-        mock_interceptor.update_task.assert_not_called()
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, 'Expected a WARNING logged for the rejected block'
-
-        status_skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
-        assert len(status_skips) == 1, (
-            f'Expected exactly one skip/set_task_status row, got: {status_skips}'
-        )
-        detail = status_skips[0]['detail']
-        assert detail.get('task_id') == 'B', f'Expected task_id="B", got: {detail!r}'
-        assert detail.get('parent_id') == 'A', f'Expected parent_id="A", got: {detail!r}'
-        assert detail.get('type') == 'descendant_blocked', f'got: {detail!r}'
-        assert detail.get('error') == 'ReconciliationBacklogExceeded', (
-            f'Expected the stable error_type code, got: {detail!r}'
-        )
-
-        stamp_skips = await _taskmaster_rows(journal, 'skip', 'update_task')
-        assert not stamp_skips, (
-            f'The metadata write was never attempted, so it must leave no row; '
-            f'got: {stamp_skips}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_block_success_writes_symmetric_journal_rows(
-        self, wired_reconciler, mock_taskmaster, journal, tmp_path,
-    ):
-        """Both landed writes get their own 'write' row.
-
-        Without the positive rows an operator filtering ``action_type='skip'``
-        has no denominator, so a rejection rate cannot be computed. Absence of
-        ``metadata_stamp`` is the success signal, mirroring ``hints_attached``
-        in targeted.py::_on_task_blocked.
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-
-        result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        blocks = self._descendant_actions(result, 'descendant_blocked')
-        assert len(blocks) == 1, f'Expected exactly one descendant_blocked, got: {blocks}'
-        assert 'metadata_stamp' not in blocks[0], (
-            f'metadata_stamp must be absent when the stamp landed, got: {blocks[0]!r}'
-        )
-
-        status_writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
-        assert len(status_writes) == 1, (
-            f'Expected exactly one write/set_task_status row, got: {status_writes}'
-        )
-        assert status_writes[0]['detail'].get('type') == 'descendant_blocked', (
-            f'got: {status_writes[0]["detail"]!r}'
-        )
-        assert status_writes[0]['detail'].get('task_id') == 'B', (
-            f'got: {status_writes[0]["detail"]!r}'
-        )
-
-        stamp_writes = await _taskmaster_rows(journal, 'write', 'update_task')
-        assert len(stamp_writes) == 1, (
-            f'Expected exactly one write/update_task row, got: {stamp_writes}'
-        )
-        assert stamp_writes[0]['detail'].get('type') == 'block_metadata_stamp', (
-            f'got: {stamp_writes[0]["detail"]!r}'
-        )
-
-        for operation in ('set_task_status', 'update_task'):
-            skips = await _taskmaster_rows(journal, 'skip', operation)
-            assert not skips, f'Expected no skip/{operation} rows, got: {skips}'
-
-    @pytest.mark.asyncio
-    async def test_cancel_status_rejection_reports_nothing(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, journal,
-        tmp_path, caplog,
-    ):
-        """The adjacent cancel branch had the identical unclassified shape.
-
-        `_sweep_cancel_orphan` returned `descendant_cancelled` whether or not
-        the flip landed, so a refused cancel read as a completed one.
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._cancel_branch_tasks())
-        mock_interceptor.set_task_status = AsyncMock(return_value=_backlog_rejection())
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        assert 'error' not in result, f'Expected reconcile_task to fail open, got: {result}'
-
-        cancels = self._descendant_actions(result, 'descendant_cancelled')
-        assert not cancels, (
-            f'Nothing landed, so the sweep must report no cancel; got: {cancels}'
-        )
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, 'Expected a WARNING logged for the rejected cancel'
-
-        skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
-        assert len(skips) == 1, (
-            f'Expected exactly one skip/set_task_status row, got: {skips}'
-        )
-        detail = skips[0]['detail']
-        assert detail.get('task_id') == 'B', f'Expected task_id="B", got: {detail!r}'
-        assert detail.get('type') == 'descendant_cancelled', (
-            f'Expected the cancel-branch discriminator, got: {detail!r}'
-        )
-        assert detail.get('error') == 'ReconciliationBacklogExceeded', (
-            f'Expected the stable error_type code, got: {detail!r}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_cancel_success_writes_journal_row(
-        self, wired_reconciler, mock_taskmaster, journal, tmp_path,
-    ):
-        """The cancel branch's positive counterpart to step-10's skip row."""
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._cancel_branch_tasks())
-
-        result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        cancels = self._descendant_actions(result, 'descendant_cancelled')
-        assert len(cancels) == 1, f'Expected exactly one descendant_cancelled, got: {cancels}'
-
-        writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
-        assert len(writes) == 1, (
-            f'Expected exactly one write/set_task_status row, got: {writes}'
-        )
-        detail = writes[0]['detail']
-        assert detail.get('type') == 'descendant_cancelled', f'got: {detail!r}'
-        assert detail.get('task_id') == 'B', f'got: {detail!r}'
-
-        skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
-        assert not skips, f'Expected no skip/set_task_status rows, got: {skips}'
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('tasks_key,action_type', [
-        pytest.param('_block_branch_tasks', 'descendant_blocked', id='block-branch'),
-        pytest.param('_cancel_branch_tasks', 'descendant_cancelled', id='cancel-branch'),
-    ])
-    async def test_status_write_exception_leaves_skip_row(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, journal,
-        tmp_path, caplog, tasks_key, action_type,
-    ):
-        """A RAISING status write is journalled like a refused one.
-
-        Gate rejections and raises are two arms of the same decision, and the
-        raising arm (db locked, interceptor timeout) is the one an operator
-        most needs to see.  Journalling only the rejection arm would leave
-        `WHERE action_type='skip'` under-counting precisely there.  Both
-        branches also assert the success row is absent, pinning that the row
-        is emitted only for a landed write.
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value=getattr(self, tasks_key)())
-        mock_interceptor.set_task_status = AsyncMock(side_effect=RuntimeError('db locked'))
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        assert 'error' not in result, f'Expected reconcile_task to fail open, got: {result}'
-
-        acted = self._descendant_actions(result, action_type)
-        assert not acted, f'A raising write must report no {action_type}; got: {acted}'
-        mock_interceptor.update_task.assert_not_called()
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, 'Expected a WARNING logged for the raising status write'
-
-        skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
-        assert len(skips) == 1, (
-            f'Expected exactly one skip/set_task_status row, got: {skips}'
-        )
-        detail = skips[0]['detail']
-        assert detail.get('task_id') == 'B', f'got: {detail!r}'
-        assert detail.get('type') == action_type, (
-            f'Expected the journal type to match the action vocabulary, got: {detail!r}'
-        )
-        assert 'db locked' in str(detail.get('error')), (
-            f'Expected the raised message recorded, got: {detail!r}'
-        )
-
-        writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
-        assert not writes, f'Nothing landed, so expected no write row; got: {writes}'
-
-    @pytest.mark.asyncio
-    async def test_cancel_no_op_response_counts_as_landed(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, journal, tmp_path,
-    ):
-        """The co-cancellation race the call site calls 'safely idempotent'.
-
-        targeted.py::_sweep_cancelled_descendants justifies having no
-        co-cancellation guard on this branch by the TaskInterceptor
-        same-status guard returning a no-op response.  That claim now depends
-        on interceptor_write_succeeded classifying that exact shape as
-        success -- were it ever read as a rejection, benign idempotent
-        re-cancels would start being dropped and only the comment would
-        disagree.
-        """
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._cancel_branch_tasks())
-        mock_interceptor.set_task_status = AsyncMock(
-            return_value={'success': True, 'no_op': True, 'task_id': 'B'},
-        )
-
-        result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        cancels = self._descendant_actions(result, 'descendant_cancelled')
-        assert len(cancels) == 1, (
-            f'A no-op re-cancel must still report the cancel, got: {result.get("actions")}'
-        )
-
-        writes = await _taskmaster_rows(journal, 'write', 'set_task_status')
-        assert len(writes) == 1, (
-            f'Expected exactly one write/set_task_status row, got: {writes}'
-        )
-        assert writes[0]['detail'].get('task_id') == 'B', f'got: {writes[0]!r}'
-
-        skips = await _taskmaster_rows(journal, 'skip', 'set_task_status')
-        assert not skips, f'A no-op is a landed write, not a skip; got: {skips}'
-
-    # ── Task 5273: the escalate branch journals its L1 filing ─────────────
-    # The cancel and block branches leave write/skip rows; the escalate
-    # branch filed its L1 journal-silently, so ``get_run_actions`` could not
-    # show it.  Its rows name the store written and the call made:
-    # ``escalation``/``submit``.
-
-    @staticmethod
-    def _orchestrator_live(monkeypatch, live: bool = True) -> None:
-        """Override the class autouse fixture's orchestrator-dead default."""
-        from fused_memory.reconciliation import targeted
-        monkeypatch.setattr(targeted, 'is_orchestrator_live_for', lambda _pr: live)
-
-    @pytest.mark.asyncio
-    async def test_escalate_success_writes_journal_row(
-        self, wired_reconciler, mock_taskmaster, mock_interceptor, journal,
-        monkeypatch, tmp_path,
-    ):
-        """A filed L1 leaves one 'write' row naming the escalation it filed."""
-        self._orchestrator_live(monkeypatch)
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-
-        result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        escalated = self._descendant_actions(result, 'descendant_escalated')
-        assert len(escalated) == 1, f'Expected exactly one descendant_escalated, got: {escalated}'
-        files = list((tmp_path / 'data' / 'escalations').glob('esc-*.json'))
-        assert len(files) == 1, f'Expected one escalation file, got: {files}'
-        filed_id = files[0].stem
-        assert escalated[0].get('escalation_id') == filed_id, (
-            f'Expected the action to name the filed escalation {filed_id!r}, '
-            f'got: {escalated[0]!r}'
-        )
-
-        writes = await _journal_rows(journal, 'write', 'escalation', 'submit')
-        assert len(writes) == 1, f'Expected exactly one write/escalation/submit row, got: {writes}'
-        assert writes[0]['detail'] == {
-            'task_id': 'B', 'parent_id': 'A', 'type': 'descendant_escalated',
-            'escalation_id': filed_id,
-        }, f'Unexpected escalate detail: {writes[0]["detail"]!r}'
-        skips = await _journal_rows(journal, 'skip', 'escalation', 'submit')
-        assert not skips, f'A filed escalation is not a skip; got: {skips}'
-
-        mock_interceptor.set_task_status.assert_not_awaited()
-        mock_interceptor.update_task.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_escalate_files_into_the_layout_escalation_queue_when_relocated(
-        self, wired_reconciler, mock_taskmaster, monkeypatch, tmp_path,
-        escalation_queue_relocation,
-    ):
-        self._orchestrator_live(monkeypatch)
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-
-        result = await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        escalated = self._descendant_actions(result, 'descendant_escalated')
-        filed = sorted(escalation_queue_dir(tmp_path).glob('esc-*.json'))
-        assert [p.stem for p in filed] == [a.get('escalation_id') for a in escalated]
-        assert len(filed) == 1
-        assert not (tmp_path / escalation_queue_relocation.legacy_relpath).exists()
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('stage,raised', [
-        pytest.param('init', 'read-only fs', id='init'),
-        pytest.param('submit', 'disk full', id='submit'),
-    ])
-    async def test_escalate_failure_writes_skip_row(
-        self, make_reconciler, mock_taskmaster, mock_interceptor, journal,
-        monkeypatch, tmp_path, caplog, stage, raised,
-    ):
-        """A filing that raised leaves the symmetric 'skip' row, so
-        ``WHERE action_type='skip'`` counts failed escalations too."""
-        self._orchestrator_live(monkeypatch)
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-        reconciler = make_reconciler(
-            escalation_queue_factory=_raising_escalation_queue_factory(stage),
-        )
-        reconciler.task_interceptor = mock_interceptor
-
-        with caplog.at_level(logging.WARNING, logger=self._TARGETED_LOGGER):
-            result = await self._sweep_cancelled_parent(reconciler, tmp_path)
-
-        assert 'error' not in result, f'Expected reconcile_task to fail open, got: {result}'
-        escalated = self._descendant_actions(result, 'descendant_escalated')
-        assert not escalated, f'Nothing was filed, so no escalated action; got: {escalated}'
-
-        skips = await _journal_rows(journal, 'skip', 'escalation', 'submit')
-        assert len(skips) == 1, f'Expected exactly one skip/escalation/submit row, got: {skips}'
-        assert skips[0]['detail'] == {
-            'task_id': 'B', 'parent_id': 'A', 'type': 'descendant_escalated',
-            'error': raised,
-        }, f'Unexpected escalate skip detail: {skips[0]["detail"]!r}'
-        writes = await _journal_rows(journal, 'write', 'escalation', 'submit')
-        assert not writes, f'Nothing was filed, so expected no write row; got: {writes}'
-
-        warns = [
-            r for r in caplog.records
-            if r.name == self._TARGETED_LOGGER and r.levelno >= logging.WARNING
-        ]
-        assert warns, 'Expected a WARNING logged for the failed escalation'
-
-    @pytest.mark.asyncio
-    async def test_escalate_without_escalation_package_is_journal_silent(
-        self, make_reconciler, mock_taskmaster, mock_interceptor, journal,
-        monkeypatch, tmp_path, caplog,
-    ):
-        """An absent optional package (no escalation-queue factory) is a
-        degraded environment, not a failed filing: no skip row per routed
-        descendant, and no WARNING -- the stance
-        TestContradictedEscalationWithoutTheEscalationPackage pins for the
-        contradicted-verdict escalation."""
-        self._orchestrator_live(monkeypatch)
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-        reconciler = make_reconciler(escalation_queue_factory=None)
-        reconciler.task_interceptor = mock_interceptor
-
-        with caplog.at_level(logging.WARNING):
-            result = await self._sweep_cancelled_parent(reconciler, tmp_path)
-
-        assert 'error' not in result, f'Expected reconcile_task to fail open, got: {result}'
-        escalated = self._descendant_actions(result, 'descendant_escalated')
-        assert not escalated, f'Nothing was filed, so no escalated action; got: {escalated}'
-        for action_type in ('write', 'skip'):
-            rows = [
-                r for r in await _run_rows(journal)
-                if r['action_type'] == action_type and r['target'] == 'escalation'
-            ]
-            assert not rows, f'Expected no {action_type}/escalation rows, got: {rows}'
-        msgs = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
-        assert not any('escalat' in m.lower() for m in msgs), (
-            f'An absent optional package must not log a WARNING, got {msgs}'
-        )
-        assert not (tmp_path / 'data' / 'escalations').exists(), (
-            'Without the escalation package the queue dir must not be created'
-        )
-
-    @pytest.mark.asyncio
-    async def test_escalate_queue_io_runs_off_the_event_loop(
-        self, make_reconciler, mock_taskmaster, mock_interceptor, monkeypatch, tmp_path,
-    ):
-        """INV-8: the sweep's L1 filing must not block the shared event loop on
-        the queue's mkdir, flock and fsync."""
-        self._orchestrator_live(monkeypatch)
-        mock_taskmaster.get_tasks = AsyncMock(return_value=self._block_branch_tasks())
-        threads: list[int] = []
-        reconciler = make_reconciler(
-            escalation_queue_factory=_thread_recording_factory(threads),
-        )
-        reconciler.task_interceptor = mock_interceptor
-        loop_thread = threading.get_ident()
-
-        result = await self._sweep_cancelled_parent(reconciler, tmp_path)
-
-        assert len(self._descendant_actions(result, 'descendant_escalated')) == 1, result
-        _assert_store_io_off_the_loop(threads, loop_thread)
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('tasks_key,orchestrator_live,action_type', [
-        pytest.param('_cancel_branch_tasks', False, 'descendant_cancelled', id='cancel'),
-        pytest.param('_block_branch_tasks', False, 'descendant_blocked', id='block'),
-        pytest.param('_block_branch_tasks', True, 'descendant_escalated', id='escalate'),
-    ])
-    async def test_dispatch_triad_is_symmetric_under_get_run_actions(
-        self, wired_reconciler, mock_taskmaster, journal, monkeypatch, tmp_path,
-        tasks_key, orchestrator_live, action_type,
-    ):
-        """Each branch's landed outcome is one 'write' row whose detail.type is
-        the action it returned. Deliberately agnostic of target/operation,
-        which legitimately differ per branch."""
-        self._orchestrator_live(monkeypatch, orchestrator_live)
-        mock_taskmaster.get_tasks = AsyncMock(return_value=getattr(self, tasks_key)())
-
-        await self._sweep_cancelled_parent(wired_reconciler, tmp_path)
-
-        rows = [
-            r for r in await _run_rows(journal)
-            if (r.get('detail') or {}).get('type') == action_type
-        ]
-        assert len(rows) == 1, f'Expected exactly one {action_type} row, got: {rows}'
-        assert rows[0]['action_type'] == 'write', f'got: {rows[0]!r}'
-        assert rows[0]['detail'].get('task_id') == 'B', f'got: {rows[0]!r}'
-        assert rows[0]['detail'].get('parent_id') == 'A', f'got: {rows[0]!r}'
 
 
 # ── Regression: cycle 8df8bdcd title↔task_id contract (task 1379) ──────────
@@ -5455,8 +4234,7 @@ async def test_on_task_done_unblocks_blocked_dependent_when_last_dep_completes(
     wired_reconciler.task_interceptor.set_task_status.assert_awaited_once()
     call = wired_reconciler.task_interceptor.set_task_status.await_args
     assert call.kwargs.get('task_id') == '2', (
-        f'Expected set_task_status to bind task_id="2" by keyword (matching '
-        f"_sweep_cancel_orphan/_sweep_block_orphan's convention in this file); "
+        f'Expected set_task_status to bind task_id="2" by keyword; '
         f'got kwargs={call.kwargs!r}, args={call.args!r}'
     )
     assert call.kwargs.get('status') == 'pending', (
@@ -5934,10 +4712,10 @@ async def test_unblock_dependent_vetoed_by_open_escalation(
     unblocking a task pinned by an open escalation would be immediately
     undone.
 
-    Writes a real on-disk escalation via ``EscalationQueue.submit`` (reusing
-    the exact construction ``_sweep_escalate_l1`` performs at
-    targeted.py:1441-1454), so the on-disk shape is production-real rather
-    than a hand-rolled JSON blob.
+    Writes a real on-disk escalation via ``EscalationQueue.submit`` (the
+    queue construction reconciler_escalation.py::file_reconciler_l1 performs),
+    so the on-disk shape is production-real rather than a hand-rolled JSON
+    blob.
     """
     project_root = str(tmp_path)
     esc_id = _seed_open_escalation_on_task_2(project_root)
@@ -6017,7 +4795,7 @@ async def test_unblock_dependent_veto_names_only_the_pinning_escalation(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('escalation_queue_factory', [
-    pytest.param(_raising_escalation_queue_factory('init'), id='construction-raises'),
+    pytest.param(raising_escalation_queue_factory('init'), id='construction-raises'),
     pytest.param(None, id='no-escalation-package'),
 ])
 async def test_unblock_dependent_vetoed_when_escalation_store_unreadable(
@@ -6215,7 +4993,7 @@ async def test_unblock_veto_reads_the_escalation_store_off_the_event_loop(
     """INV-8: the pin-veto index builds its queue (a mkdir) and scans it off
     the shared event loop, not just the scan."""
     threads: list[int] = []
-    reconciler = make_reconciler(escalation_queue_factory=_thread_recording_factory(threads))
+    reconciler = make_reconciler(escalation_queue_factory=thread_recording_factory(threads))
     _wire_mock_interceptor(reconciler)
     loop_thread = threading.get_ident()
 
@@ -6223,7 +5001,7 @@ async def test_unblock_veto_reads_the_escalation_store_off_the_event_loop(
 
     [action] = _dep_actions_for(result, '2')
     assert action['type'] == 'dependent_unblock_applied', action
-    _assert_store_io_off_the_loop(threads, loop_thread)
+    assert_store_io_off_the_loop(threads, loop_thread)
 
 
 @pytest.mark.asyncio
@@ -7368,7 +6146,7 @@ class TestContradictedEscalation:
         """INV-8: the contradicted-verdict filing stays off the shared event loop."""
         threads: list[int] = []
         reconciler = make_reconciler(
-            escalation_queue_factory=_thread_recording_factory(threads),
+            escalation_queue_factory=thread_recording_factory(threads),
         )
         reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
         loop_thread = threading.get_ident()
@@ -7380,7 +6158,7 @@ class TestContradictedEscalation:
             if a['type'] == 'verification_contradicted_escalated'
         ]
         assert len(escalated) == 1, result.get('actions')
-        _assert_store_io_off_the_loop(threads, loop_thread)
+        assert_store_io_off_the_loop(threads, loop_thread)
 
     @pytest.mark.asyncio
     async def test_contradicted_escalation_writes_an_escalation_journal_row(
@@ -7466,7 +6244,7 @@ class TestContradictedEscalationFailureContainment:
         stage, raised,
     ):
         reconciler = make_reconciler(
-            escalation_queue_factory=_raising_escalation_queue_factory(stage),
+            escalation_queue_factory=raising_escalation_queue_factory(stage),
         )
         reconciler.verifier.verify = AsyncMock(return_value=_contradicted_result())
 
@@ -7861,164 +6639,42 @@ class TestOnTaskDoneFlagRetirementIsIdempotent:
             assert _VICTIM_CONTENT not in repr(call)
 
 
-class TestStaleStatusSnapshotTransitionTrigger:
-    """A done/cancelled/deferred transition retires the task's stale snapshots now.
+class TestFinishTransitionLeavesStatusTextAlone:
+    """A done/cancelled/deferred transition no longer retires status snapshots.
 
-    A latency complement to Stage 1's periodic sweep (task 4851): the same
-    rules over a read narrowed to the facts naming the task, judged against
-    the LIVE status rather than the transition payload.
+    Live task facts are shown beside memory at recall
+    (plans/live-task-facts-at-recall-prd.md, task 10087), so status text in
+    memory is history: the transition neither reads the facts naming the task
+    nor invalidates any of them.
     """
 
-    _SWEPT = 'stale_status_snapshot_edges_swept'
-
-    @staticmethod
-    def _wire(mock_memory_service, mock_taskmaster, fact, status):
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning = AsyncMock(
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('transition', ['done', 'cancelled', 'deferred'])
+    async def test_a_finish_transition_runs_no_status_sweep(
+        self, reconciler, mock_memory_service, mock_taskmaster, journal, transition,
+    ):
+        mock_memory_service.enumerate_valid_edges_mentioning = AsyncMock(
             return_value=(
-                {'ent': [{'uuid': 'edge-1', 'fact': fact, 'name': ''}]},
+                {'ent': [{'uuid': 'edge-1', 'fact': 'Task 1 is an active pending task', 'name': ''}]},
                 complete_paged_read(rows_seen=1),
             ),
         )
-        mock_memory_service.update_edge = AsyncMock()
-        mock_taskmaster.get_statuses = AsyncMock(return_value={'1': status})
+        mock_taskmaster.get_statuses = AsyncMock(return_value={'1': transition})
 
-    @staticmethod
-    async def _reconcile(reconciler, transition, task_id='1'):
-        return await reconciler.reconcile_task(
-            task_id=task_id, transition=transition, project_id='test-project',
+        result = await reconciler.reconcile_task(
+            task_id='1', transition=transition, project_id='test-project',
             project_root='/tmp/test',
-            task_before={'id': task_id, 'title': 'Test', 'status': 'in-progress'},
+            task_before={'id': '1', 'title': 'Test', 'status': 'in-progress'},
         )
 
-    @staticmethod
-    def _actions_of(result, action_type):
-        return [a for a in result.get('actions', []) if a['type'] == action_type]
-
-    @staticmethod
-    def _invalidated_uuids(mock_memory_service):
-        return [c.args[0] for c in mock_memory_service.update_edge.await_args_list if c.args]
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize('transition', ['done', 'cancelled'])
-    async def test_terminal_transition_retires_the_task_snapshot(
-        self, reconciler, mock_memory_service, mock_taskmaster, transition,
-    ):
-        self._wire(
-            mock_memory_service, mock_taskmaster,
-            'Task 1 is an active pending task', transition,
-        )
-
-        result = await self._reconcile(reconciler, transition)
-
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_awaited_once_with(
-            '1', group_id='test-project',
-        )
-        assert self._invalidated_uuids(mock_memory_service) == ['edge-1']
-        swept = self._actions_of(result, self._SWEPT)
-        assert len(swept) == 1, f'got actions {result.get("actions")!r}'
-        assert swept[0]['invalidated'] == 1
-        assert swept[0]['candidate_edges'] == 1
-        assert swept[0]['errors'] == 0
-
-    @pytest.mark.asyncio
-    async def test_deferred_transition_retires_a_blocked_assertion(
-        self, reconciler, mock_memory_service, mock_taskmaster,
-    ):
-        self._wire(mock_memory_service, mock_taskmaster, 'Task 1 is blocked.', 'deferred')
-
-        result = await self._reconcile(reconciler, 'deferred')
-
-        assert self._invalidated_uuids(mock_memory_service) == ['edge-1']
-        swept = self._actions_of(result, self._SWEPT)
-        assert len(swept) == 1
-        assert swept[0]['invalidated'] == 1
-
-    @pytest.mark.asyncio
-    async def test_blocked_transition_does_not_sweep(
-        self, reconciler, mock_memory_service, mock_taskmaster,
-    ):
-        """'blocked' contradicts no snapshot about the task, so nothing is read."""
-        self._wire(mock_memory_service, mock_taskmaster, 'Task 1 is blocked.', 'blocked')
-
-        result = await self._reconcile(reconciler, 'blocked')
-
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
-        assert self._actions_of(result, self._SWEPT) == []
-
-    @pytest.mark.asyncio
-    async def test_non_integer_task_id_is_skipped_and_says_so(
-        self, reconciler, mock_memory_service, mock_taskmaster,
-    ):
-        """Snapshot ids are ints by construction, so a subtask id cannot match."""
-        self._wire(
-            mock_memory_service, mock_taskmaster,
-            'Task 1 is an active pending task', 'done',
-        )
-
-        result = await self._reconcile(reconciler, 'done', task_id='15.2')
-
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
-        assert self._actions_of(result, self._SWEPT) == []
-        assert self._actions_of(result, 'stale_status_snapshot_sweep_skipped') == [
-            {'type': 'stale_status_snapshot_sweep_skipped', 'reason': 'non_integer_task_id'},
+        sweep_actions = [
+            a for a in result.get('actions', []) if a['type'].startswith('stale_status_snapshot')
         ]
-
-    @pytest.mark.asyncio
-    async def test_an_active_full_cycle_owns_the_sweep(
-        self, reconciler, mock_memory_service, mock_taskmaster, mock_event_buffer,
-    ):
-        """Racing Stage 1's own sweep could double-write a superseding fact."""
-        self._wire(
-            mock_memory_service, mock_taskmaster,
-            'Task 1 is an active pending task', 'done',
-        )
-        mock_event_buffer.is_full_recon_active = AsyncMock(return_value=True)
-
-        result = await self._reconcile(reconciler, 'done')
-
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning.assert_not_awaited()
-        assert self._actions_of(result, 'stale_status_snapshot_sweep_deferred_to_cycle') == [
-            {'type': 'stale_status_snapshot_sweep_deferred_to_cycle'},
-        ]
-
-    @pytest.mark.asyncio
-    async def test_a_failing_read_never_fails_the_transition(
-        self, reconciler, mock_memory_service, mock_taskmaster,
-    ):
-        self._wire(
-            mock_memory_service, mock_taskmaster,
-            'Task 1 is an active pending task', 'done',
-        )
-        mock_memory_service.graphiti.enumerate_valid_edges_mentioning = AsyncMock(
-            side_effect=RuntimeError('falkordb down'),
-        )
-
-        result = await self._reconcile(reconciler, 'done')
-
-        assert 'error' not in result, f'got {result!r}'
-        assert self._actions_of(result, 'knowledge_captured_fast')
-        swept = self._actions_of(result, self._SWEPT)
-        assert len(swept) == 1
-        assert swept[0]['errors'] == 1
-
-    @pytest.mark.asyncio
-    async def test_the_sweep_is_journaled(
-        self, reconciler, mock_memory_service, mock_taskmaster, journal,
-    ):
-        self._wire(
-            mock_memory_service, mock_taskmaster,
-            'Task 1 is an active pending task', 'done',
-        )
-
-        await self._reconcile(reconciler, 'done')
-
-        rows = await _journal_rows(
+        assert sweep_actions == [], f'got actions {result.get("actions")!r}'
+        assert await _journal_rows(
             journal, 'write', 'graphiti', 'invalidate_stale_status_snapshots',
-        )
-        assert len(rows) == 1, f'got {rows!r}'
-        assert rows[0]['detail']['task_id'] == '1'
-        assert rows[0]['detail']['invalidated'] == 1
-        assert rows[0]['detail']['candidate_edges'] == 1
+        ) == []
+        mock_memory_service.enumerate_valid_edges_mentioning.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

@@ -113,7 +113,9 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     This wires real implementations closing over the mock's own mutable
     state, so tests may still freely reassign ``scheduler_mock._dispatched``
     (a plain set) or ``scheduler_mock.lock_table`` (use :func:`mock_lock_table`)
-    and have the accessors reflect it.
+    and have the accessors reflect it. As on the real Scheduler, a task in
+    ``scheduler_mock._unconfirmed_claims`` counts for ``is_actively_held`` but
+    not for ``held_task_ids``.
 
     It also pins ``is_paused=False`` / ``pause_reason=None`` (task 5311): a
     bare MagicMock attribute is truthy, so every re-pend would otherwise read
@@ -124,6 +126,7 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
     scheduler_mock._dispatched = set()
     scheduler_mock.lock_table = mock_lock_table()
     scheduler_mock._workflow_cancel_at = {}
+    scheduler_mock._unconfirmed_claims = set()
     scheduler_mock._RECONCILE_CANCEL_GRACE_S = 30.0
     scheduler_mock.is_dispatched = lambda tid: tid in scheduler_mock._dispatched
     scheduler_mock.note_workflow_cancelled = lambda tid: (
@@ -146,6 +149,11 @@ def wire_scheduler_liveness_mock(scheduler_mock: MagicMock) -> None:
         or scheduler_mock.lock_table.is_held(tid)
         or scheduler_mock.workflow_cancel_recent(tid)
     )
+    scheduler_mock.held_task_ids = lambda: frozenset(
+        tid
+        for tid in {*scheduler_mock._dispatched, *scheduler_mock.lock_table._held, *scheduler_mock._workflow_cancel_at}
+        if scheduler_mock.is_actively_held(tid)
+    ) - scheduler_mock._unconfirmed_claims
 
 
 def wire_clear_claim_then_set_status(scheduler_mock: MagicMock) -> None:
@@ -521,7 +529,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # different module and its own comment says outright "do not read 1260 as a
 # claim about what this class costs", so borrowing it would let a Row 7
 # re-measurement silently move this module's ceiling -- the identical hazard
-# shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
+# shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 # cites when it declines to borrow HEAVY_BARRIER_TEST_TIMEOUT.  The two
 # scenes are sized by different arithmetic anyway: Row 7 is 234 spawns with
 # zero bounded waits, this is 169 spawns plus a 180s bounded-wait path.
@@ -531,7 +539,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1080 is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
 #   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule
-#     shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
+#     shared/src/shared/testing_ceiling_anchors.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 #     states: a mark
 #     meant as a FLOOR must never fall below the ambient ini default, or it
 #     starts narrowing its own module.  Until 2026-09-17 these first two were
@@ -1313,61 +1321,6 @@ async def reap_leaked_aiosqlite_connections() -> int:
     return closed
 
 
-async def reap_leaked_claimant_heartbeats() -> int:
-    """Cancel + drain any orphaned TaskWorkflow._claimant_heartbeat_loop task.
-
-    Task 2780 — fix for the orchestrator merge-queue/workflow xdist load-flake.
-    ``TaskWorkflow._setup_worktree_and_artifacts`` starts a background asyncio
-    task running ``_claimant_heartbeat_loop``; production ``run()``'s finally
-    stops it via ``_stop_claimant_heartbeat``. A co-scheduled TaskWorkflow test
-    that raises before its own inline ``_stop_claimant_heartbeat`` (or never
-    starts one) orphans that loop onto the shared per-worker event loop, where
-    it is either destroyed-while-pending at loop teardown, or — if the
-    workflow's config is fully mocked and its
-    ``claimant_heartbeat_interval_secs`` is a bare ``MagicMock`` — raises an
-    un-retrieved ``TypeError`` from ``asyncio.sleep(<MagicMock>)`` onto the
-    shared loop. Either way pytest attributes the fallout to a later, innocent
-    test (observed victim: ``TestB7SingleHostNewPath``'s serial-order
-    assertion, which sees a spurious extra ``VerifyDispatcher.dispatch`` call).
-
-    Like ``reap_leaked_ticket_workers`` (task 2737) — and unlike
-    ``MergeWorker.run`` (task 1907) — the loop just blocks on ``asyncio.sleep``
-    and owns no subprocess/child-loop machinery, so a bare ``task.cancel()`` +
-    bounded await is sufficient. Best-effort and bounded, and a cheap no-op for
-    the (vast majority of) tests that leak no loop. Only the
-    ``asyncio.wait_for`` timeout is suppressed (``asyncio.TimeoutError``): the
-    cancelled loop's own exceptions are already captured as results by
-    ``return_exceptions=True`` in the ``gather``, so nothing else needs
-    catching. A genuine bug inside the reaper itself — or a ``CancelledError``
-    targeting the reaper's own task rather than the loop it is draining — is
-    deliberately left to propagate rather than masked by a broad ``Exception``
-    / ``BaseException`` suppress (loud-over-silent-degradation), matching the
-    sibling ``reap_leaked_aiosqlite_connections`` above.
-
-    Returns:
-        The number of orphaned heartbeat-loop tasks actually cancelled and
-        drained (``task.done()`` confirmed post-drain) — a loop that fails to
-        unwind within the bounded timeout is not counted, even though it was
-        ``cancel()``-requested.
-    """
-    reaped = 0
-    for task in list(asyncio.all_tasks()):
-        if task.done():
-            continue
-        coro = task.get_coro()
-        if not getattr(coro, '__qualname__', '').endswith('TaskWorkflow._claimant_heartbeat_loop'):
-            continue
-        task.cancel()
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(
-                asyncio.gather(task, return_exceptions=True),
-                timeout=10.0,
-            )
-        if task.done():
-            reaped += 1
-    return reaped
-
-
 def _init_harness_state_for_test(h: Harness) -> None:
     """Initialise task-1327 AFK-hardening digest counters on a __new__-built Harness.
 
@@ -1471,8 +1424,8 @@ def pydantic_spec(model: type[BaseModel]) -> type:
 def stamp_stock_routing_config(cfg, *, rules=None):
     """Stamp real (non-MagicMock) stock ``routing.*`` values onto a mock config.
 
-    Every out-of-band dispatch site (steward main + inner triage,
-    deep_reviewer, module_tagger, unblock_auto) now resolves its route through
+    Every out-of-band dispatch site (steward main,
+    deep_reviewer, unblock_auto) now resolves its route through
     ``orchestrator.routing.resolve_route`` (task η, plans/adaptive-model-
     routing-prd.md).  ``resolve_route`` does real membership/dict ops
     (``candidate not in config.routing.allowed_models``,
@@ -1700,6 +1653,7 @@ def build_usage_gate(
     session_budget_usd: float | None = None,
     probe_interval_secs: int = 300,
     max_probe_interval_secs: int = 1800,
+    probe: Callable[[AccountState], Awaitable[bool]] | None = None,
 ) -> UsageGate:
     """Create a UsageGate with tokens pre-injected (no os.environ lookup).
 
@@ -1724,6 +1678,9 @@ def build_usage_gate(
         Forwarded to UsageCapConfig.
     max_probe_interval_secs:
         Forwarded to UsageCapConfig.
+    probe:
+        The account resume probe the gate fires; ``None`` keeps the default,
+        which finds every account open at once.
 
     Raises
     ------
@@ -1766,7 +1723,7 @@ def build_usage_gate(
     gate._last_account_name = None
     gate._background_tasks = set()
     gate._probe_config_dir = MagicMock()
-    gate._run_probe = AsyncMock(return_value=True)
+    gate._run_probe = probe if probe is not None else AsyncMock(return_value=True)
     gate._accounts = [
         AccountState(name=cfg.name, token=tok)
         for cfg, tok in zip(account_configs, tokens, strict=True)
@@ -1847,13 +1804,12 @@ THE THREE MEASUREMENTS (task 4389, on this branch):
    task 3551 hit does not reach these modules.
 2. NOTHING HAS EVER WRITTEN THROUGH THEM.  ``/tmp/non-existent-for-test``,
    ``/tmp/non-existent`` and ``/tmp/pr`` were all ABSENT from the machine's
-   ``/tmp`` despite a long history of suite runs.  Four ``config.project_root``
+   ``/tmp`` despite a long history of suite runs.  Three ``config.project_root``
    reads can ``mkdir(parents=True)``:
    ``workflow.py::TaskWorkflow._archive_then_cleanup_config_dir`` and
-   ``workflow.py::TaskWorkflow._invoke`` (transcript archive),
+   ``workflow.py::TaskWorkflow._invoke`` (transcript archive), and
    ``workflow.py::TaskWorkflow._run_scoped_verification_with_infra_retry``
-   (verify archive), and ``workflow.py::TaskWorkflow._maybe_file_chronic_flakes``
-   (chronic-flake ledger).  Their absence on disk is direct evidence those paths
+   (verify archive).  Their absence on disk is direct evidence those paths
    are never reached under these mocks.  There is no file leak to fix — and that
    claim is not left to age, it is TRIPWIRED by
    ``TestMockWorkflowProjectRootContract`` in test_steward_scaffolding_guards.py,

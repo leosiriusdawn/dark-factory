@@ -10,6 +10,7 @@ import os
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,8 +22,11 @@ from _curator_helpers import (
     batch_create_result,
     candidate_titles,
     candidates_in,
+    closing_curator,
     empty_corpus,
     escalator_double,
+    exhaustible_embedder,
+    in_memory_corpus_curator,
     invoke_by_role,
     must_not_invoke,
     tripwire,
@@ -44,7 +48,6 @@ from shared.prompt_artifact import (
     compose_prompt,
 )
 from shared.task_statuses import TaskStatus
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.task_backend_errors import TaskmasterError, TaskNotFoundError
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig
@@ -88,7 +91,7 @@ from fused_memory.middleware.task_curator import (
 )
 from fused_memory.utils.safe_yaml import YamlListFileError
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
 async def _prepare_and_curate(
@@ -699,13 +702,13 @@ class TestHashShapeContract16:
     ``candidate_key.py::compute_candidate_key``.
 
     The canonical 16-char sha256-hex shape is owned by
-    ``orchestrator.agents.triage.sha256_16`` — see the docstring there for the full
-    enumeration of mirror sites.  Anyone adding a new mirror site should add a
+    ``orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16`` — see the
+    docstring there for the full enumeration of mirror sites.  Anyone adding a new mirror site should add a
     corresponding assertion to this class.
 
     These tests do NOT introspect docstrings — they verify actual hash output length,
     mirroring the ``TestSha256_16.test_length_is_16`` pattern in
-    ``orchestrator/tests/test_triage_module.py``.
+    ``orchestrator/tests/test_review_suggestions_dedup.py``.
     """
 
     def test_payload_hash_is_16_chars(self):
@@ -939,14 +942,14 @@ class TestCurateIdempotency:
     @pytest.mark.asyncio
     async def test_same_payload_reuses_cached_decision(self):
         config = _make_config()
-        curator = TaskCurator(config=config, taskmaster=None)
         candidate = CandidateTask(title='Fix x', description='y')
 
         # Seed cache with a synthetic decision
         decision = CuratorDecision(action='drop', target_id='42', justification='cached')
-        curator._store_cache(candidate.payload_hash(), decision)
+        async with closing_curator(in_memory_corpus_curator(exhaustible_embedder(), config)) as curator:
+            curator._store_cache(candidate.payload_hash(), decision)
+            result = await curator.curate(candidate, project_id='p', project_root='/x')
 
-        result = await curator.curate(candidate, project_id='p', project_root='/x')
         assert result.action == 'drop'
         assert result.target_id == '42'
         assert result.justification == 'cached'
@@ -2417,8 +2420,8 @@ class TestModelJudged:
     """A decision says whether the curator's MODEL judged it on this very call."""
 
     @staticmethod
-    def _curator(invoke: AsyncMock) -> TaskCurator:
-        return TaskCurator(config=_make_config(), taskmaster=None, invoke=invoke)
+    def _curator(invoke: AsyncMock) -> AbstractAsyncContextManager[TaskCurator]:
+        return closing_curator(in_memory_corpus_curator(exhaustible_embedder(), invoke=invoke))
 
     @staticmethod
     def _answering_single(verdict: dict[str, Any]) -> AsyncMock:
@@ -2473,32 +2476,30 @@ class TestModelJudged:
 
     @pytest.mark.asyncio
     async def test_an_llm_create_is_model_judged(self):
-        curator = self._curator(self._answering_single({'action': 'create', 'justification': 'new'}))
-
-        decision = await curator.curate(CandidateTask(title='New work'), 'p', '/x')
+        async with self._curator(self._answering_single({'action': 'create', 'justification': 'new'})) as curator:
+            decision = await curator.curate(CandidateTask(title='New work'), 'p', '/x')
 
         assert (decision.action, decision.model_judged) == ('create', True)
 
     @pytest.mark.asyncio
     async def test_an_llm_drop_onto_a_pooled_task_is_model_judged(self):
-        curator = self._curator(self._answering_single(
+        async with self._curator(self._answering_single(
             {'action': 'drop', 'target_id': '7', 'justification': 'already filed as 7'},
-        ))
-
-        [decision] = await curator.curate_prepared(
-            [_bundle('Duplicate work', _pool_with_ids(('7', 'pending')))], 'p', '/x',
-        )
+        )) as curator:
+            [decision] = await curator.curate_prepared(
+                [_bundle('Duplicate work', _pool_with_ids(('7', 'pending')))], 'p', '/x',
+            )
 
         assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '7', True)
 
     @pytest.mark.asyncio
     async def test_a_cache_replay_is_not_model_judged(self):
         invoke = self._answering_single({'action': 'create', 'justification': 'new'})
-        curator = self._curator(invoke)
         candidate = CandidateTask(title='Asked twice', description='same payload')
 
-        first = await curator.curate(candidate, 'p', '/x')
-        replayed = await curator.curate(candidate, 'p', '/x')
+        async with self._curator(invoke) as curator:
+            first = await curator.curate(candidate, 'p', '/x')
+            replayed = await curator.curate(candidate, 'p', '/x')
 
         assert invoke.await_count == 1
         assert first.model_judged is True
@@ -2506,11 +2507,11 @@ class TestModelJudged:
 
     @pytest.mark.asyncio
     async def test_a_pre_llm_exact_match_is_not_model_judged(self):
-        curator = self._curator(must_not_invoke())
         candidate = CandidateTask(title='Landed moments ago')
-        curator.note_created('p', candidate, '101')
 
-        decision = await curator.curate(CandidateTask(title='Landed moments ago'), 'p', '/x')
+        async with self._curator(must_not_invoke()) as curator:
+            curator.note_created('p', candidate, '101')
+            decision = await curator.curate(CandidateTask(title='Landed moments ago'), 'p', '/x')
 
         assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '101', False)
 
@@ -2521,13 +2522,12 @@ class TestModelJudged:
             {'candidate_index': 1, 'action': 'drop', 'batch_target_index': 0,
              'justification': 'dup of 0'},
         ]})
-        curator = self._curator(invoke_by_role(
+        async with self._curator(invoke_by_role(
             single=tripwire('two candidates must take the batch spec'), batch=batch_answer,
-        ))
-
-        first, second = await curator.curate_prepared(
-            [_bundle('Batch A'), _bundle('Batch B')], 'p', '/x',
-        )
+        )) as curator:
+            first, second = await curator.curate_prepared(
+                [_bundle('Batch A'), _bundle('Batch B')], 'p', '/x',
+            )
 
         assert (first.action, first.model_judged) == ('create', True)
         assert (second.action, second.batch_target_index, second.model_judged) == (
@@ -2536,11 +2536,10 @@ class TestModelJudged:
 
     @pytest.mark.asyncio
     async def test_a_pre_batch_dedup_drop_is_not_model_judged(self):
-        curator = self._curator(self._answering_single({'action': 'create', 'justification': 'new'}))
-
-        first, duplicate = await curator.curate_prepared(
-            [_bundle('Filed twice'), _bundle('Filed twice')], 'p', '/x',
-        )
+        async with self._curator(self._answering_single({'action': 'create', 'justification': 'new'})) as curator:
+            first, duplicate = await curator.curate_prepared(
+                [_bundle('Filed twice'), _bundle('Filed twice')], 'p', '/x',
+            )
 
         assert (first.action, first.model_judged) == ('create', True)
         assert (duplicate.action, duplicate.batch_target_index, duplicate.model_judged) == (
@@ -6131,7 +6130,7 @@ class TestCuratorCapWaitSanityBound:
         """(a) _CURATOR_CAP_WAIT_SANITY_SECS is importable, >0, <14d, <=600s."""
         from fused_memory.middleware.task_curator import _CURATOR_CAP_WAIT_SANITY_SECS
 
-        _FOURTEEN_DAYS_SECS = 14 * 86400  # shared._DEFAULT_CAP_WAIT_SANITY_SECS value
+        _FOURTEEN_DAYS_SECS = 14 * 86400  # shared.DEFAULT_CAP_WAIT_SANITY_SECS value
         assert _CURATOR_CAP_WAIT_SANITY_SECS > 0
         assert _CURATOR_CAP_WAIT_SANITY_SECS < _FOURTEEN_DAYS_SECS  # < 14 days
         assert _CURATOR_CAP_WAIT_SANITY_SECS <= 600.0  # minutes, not days
@@ -6620,14 +6619,14 @@ class TestCuratorBlocklistShortCircuit:
             desc_subs=["fixc_flags_deleted_not_found"],
         )
         config = _make_config_with_blocklist(str(blocklist))
-        curator = TaskCurator(config=config, taskmaster=None)
 
         candidate = CandidateTask(
             title="Convert FIX C relay-flag deletion: search-then-delete",
             description="Metric fixc_flags_deleted_not_found is not tracked.",
         )
 
-        decision = await curator.curate(candidate, project_id="p", project_root="/x")
+        async with closing_curator(in_memory_corpus_curator(exhaustible_embedder(), config)) as curator:
+            decision = await curator.curate(candidate, project_id="p", project_root="/x")
 
         payload_hash = candidate.payload_hash()
         assert payload_hash in curator._decision_cache
@@ -7677,14 +7676,16 @@ class TestCuratorPremiseRefutedDrop:
             ],
         )
         config = _make_config_with_premise_registry(str(registry))
-        curator = TaskCurator(config=config, taskmaster=None, cwd=source_root)
 
         candidate = CandidateTask(
             title="Fix entity-summary rebuild missing invalid_at filter",
             description="Rebuild does not check missing invalid_at filter before writing.",
         )
 
-        decision = await curator.curate(candidate, project_id="p", project_root="/x")
+        async with closing_curator(
+            in_memory_corpus_curator(exhaustible_embedder(), config, cwd=source_root),
+        ) as curator:
+            decision = await curator.curate(candidate, project_id="p", project_root="/x")
 
         assert decision.action == "refuse"
         assert decision.justification.startswith("recon-premise-refuted:")

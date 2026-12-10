@@ -18,7 +18,9 @@ from __future__ import annotations
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
-from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
+from _landing_evidence_helpers import stub_landing_commit_check
+from _orch_helpers import wire_scheduler_liveness_mock
+from shared.task_claimant import CLAIMANT_LIVENESS
 
 from orchestrator.harness import Harness
 from orchestrator.task_ground_truth import (
@@ -28,6 +30,8 @@ from orchestrator.task_ground_truth import (
     TaskGroundTruth,
     TruthReport,
 )
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Harness fixture (Pattern A — mirrors test_reconcile_stranded.py's `harness`
@@ -43,6 +47,9 @@ def harness(mock_orch_config):
          patch('orchestrator.harness.Scheduler'), \
          patch('orchestrator.harness.BriefingAssembler'):
         h = Harness(mock_orch_config)
+    scheduler = MagicMock()
+    wire_scheduler_liveness_mock(scheduler)
+    h.scheduler = scheduler
     return h
 
 
@@ -83,15 +90,12 @@ class TestGetGroundTruthWiring:
         assert resolver.scheduler is harness.scheduler
         assert resolver.worktree_resolver == harness._resolve_task_worktree
 
-    def test_heartbeat_ttl_is_the_shared_claimant_ttl(self, harness: Harness):
-        """The harness binds the shared claimant TTL explicitly rather than
-        riding TaskGroundTruth's default; identity proves it is the single
-        definition, not an equal local copy."""
+    def test_heartbeat_ttl_is_the_stranded_ttl_of_the_liveness_rule(self, harness: Harness):
         harness._escalation_queue = MagicMock(name='live_escalation_queue')
 
         resolver = harness._get_ground_truth()
 
-        assert resolver.heartbeat_ttl is DEFAULT_CLAIMANT_HEARTBEAT_TTL
+        assert resolver.heartbeat_ttl == CLAIMANT_LIVENESS.stranded_ttl
 
     def test_memoizes_across_calls_once_queue_is_stable(self, harness: Harness):
         """Once _escalation_queue is stable (the steady-state post-startup
@@ -147,14 +151,12 @@ class TestReconcileSweepDelegatesToGroundTruth:
         harness.git_ops.warm_lane_ref_is_degenerate = AsyncMock(  # type: ignore[attr-defined]
             return_value=False,
         )
-        # task 2500 FIX 1 — commit_effect_present_in_main is a legitimate
+        # The patch-id commit check (task 12742) is a legitimate
         # applier-side sibling check to warm_lane_ref_is_degenerate above
         # (same "sweep-side refinement" pattern), so it IS expected to be
-        # called on the ON_MAIN mark-done path; give it a real return value
+        # called on the ON_MAIN mark-done path; give it a healthy landing
         # so the flip is reached, mirroring warm_lane_ref_is_degenerate.
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(  # type: ignore[attr-defined]
-            return_value=True,
-        )
+        stub_landing_commit_check(harness.git_ops, merge=False)
 
         report = TruthReport(
             db_status='in-progress',

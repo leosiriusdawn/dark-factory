@@ -298,6 +298,7 @@ unrecognised-kind fallback (which renders whichever of the union is present),
 so the two paths cannot drift. ``test_briefing.py`` pins the union against the
 live model's ``model_fields``, so a field added to ``_CheckFieldsBase`` and not
 added here fails there rather than vanishing silently from every prompt.
+``premise`` is the one cross-kind field, rendered by :func:`_delivered_check_premise`.
 """
 
 _DELIVERED_CHECK_LIST_FIELDS = {'paths': 'whole tree', 'args': 'none'}
@@ -415,7 +416,20 @@ def _delivered_check_bullet(check: dict) -> str:
             for name in group
             if name in check
         ]
+    premise = _delivered_check_premise(check)
+    if premise is not None:
+        fields.append(premise)
     return f'- name: `{check.get("name")}` — ' + ', '.join(fields)
+
+
+def _delivered_check_premise(check: dict) -> str | None:
+    """Render a check's dated premise, or its raw value when the stored premise is malformed."""
+    if 'premise' not in check:
+        return None
+    premise = check['premise']
+    if isinstance(premise, dict) and 'stated' in premise and 'as_of' in premise:
+        return f'premise: `{premise["stated"]}` (as of {premise["as_of"]})'
+    return f'premise: `{premise}`'
 
 
 def _delivered_check_field(check: dict, name: str) -> str:

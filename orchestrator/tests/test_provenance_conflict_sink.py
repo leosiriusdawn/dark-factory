@@ -255,6 +255,44 @@ class TestProvenanceConflictSinkShouldSkip:
         assert sink.should_skip('does-not-exist') is False
 
 
+class TestShouldSkipEvidenceArm:
+    """A memo holds only writes citing its own evidence commit, matching the
+    ``(task_id, evidence_commit)`` dedupe fingerprint.
+    """
+
+    def _sink(self, tmp_path):
+        from orchestrator.provenance_conflict import ProvenanceConflictSink
+
+        queue = EscalationQueue(tmp_path)
+        sink = ProvenanceConflictSink(escalation_queue=queue)
+        escalation_id = _record(sink, evidence_commit='abc')
+        assert escalation_id is not None
+        return sink, queue, escalation_id
+
+    def test_other_evidence_query_at_a_moved_reopen_keeps_the_memo(self, tmp_path):
+        sink, _queue, _id = self._sink(tmp_path)
+
+        assert sink.should_skip(
+            '42', evidence_commit='def', reopen_at='2026-08-01T00:00:00+00:00',
+        ) is False
+        assert sink.should_skip('42') is True
+
+    def test_mismatched_evidence_query_keeps_the_memo(self, tmp_path):
+        sink, _queue, _id = self._sink(tmp_path)
+
+        assert sink.should_skip('42', evidence_commit='def') is False
+        assert sink.should_skip('42', evidence_commit='abc') is True
+        assert sink.should_skip('42') is True
+
+    def test_resolved_escalation_still_releases_its_own_evidence(self, tmp_path):
+        sink, queue, escalation_id = self._sink(tmp_path)
+        queue.resolve(
+            escalation_id, 'operator arbitrated', resolution_class='actionable',
+        )
+
+        assert sink.should_skip('42', evidence_commit='abc') is False
+
+
 class TestProvenanceConflictSinkRecordFromRejection:
     def test_record_from_rejection_adapts_stale_evidence_rejection(self, tmp_path):
         from orchestrator.provenance_conflict import ProvenanceConflictSink
@@ -281,6 +319,73 @@ class TestProvenanceConflictSinkRecordFromRejection:
         assert detail['gate_source'] == 'dispatch-gate'
         assert detail['evidence_commit'] == 'abc'
         assert sink.should_skip('42') is True
+
+
+def _rejection(*, evidence_committed_at, reopen_at):
+    from orchestrator.scheduler import StaleEvidenceRejection
+
+    return StaleEvidenceRejection(
+        task_id='42',
+        evidence_commit='abc',
+        evidence_committed_at=evidence_committed_at,
+        reopen_at=reopen_at,
+        agent_id='orchestrator',
+        raw="success=False payload={'error': 'done_evidence_stale'}",
+    )
+
+
+class TestEvidenceProvenStale:
+    """Only the gate's date-comparison verdict proves a row stale.
+
+    The gate also rejects, failing closed, when it cannot resolve the
+    evidence commit's date; that verdict reaches the orchestrator as
+    ``evidence_committed_at='None'`` and proves nothing.
+    """
+
+    _EVIDENCE = '2026-12-06T20:13:05+00:00'
+    _REOPEN = '2026-12-06T21:30:29.123456+00:00'
+
+    def test_evidence_before_reopen_is_proven_stale(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        assert evidence_proven_stale(_rejection(
+            evidence_committed_at=self._EVIDENCE, reopen_at=self._REOPEN,
+        )) is True
+
+    def test_z_spelling_of_either_side_is_proven_stale(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        assert evidence_proven_stale(_rejection(
+            evidence_committed_at='2026-12-06T20:13:05Z', reopen_at=self._REOPEN,
+        )) is True
+        assert evidence_proven_stale(_rejection(
+            evidence_committed_at=self._EVIDENCE,
+            reopen_at='2026-12-06T21:30:29.123456Z',
+        )) is True
+
+    def test_fail_closed_undated_verdict_is_not_proof(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        for undated in ('None', ''):
+            assert evidence_proven_stale(_rejection(
+                evidence_committed_at=undated, reopen_at=self._REOPEN,
+            )) is False, undated
+
+    def test_unparseable_reopen_at_is_not_proof(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        for reopen_at in ('not a date', ''):
+            assert evidence_proven_stale(_rejection(
+                evidence_committed_at=self._EVIDENCE, reopen_at=reopen_at,
+            )) is False, reopen_at
+
+    def test_evidence_at_or_after_reopen_is_not_proof(self):
+        from orchestrator.provenance_conflict import evidence_proven_stale
+
+        for evidence in (self._REOPEN, '2026-12-06T22:00:00+00:00'):
+            assert evidence_proven_stale(_rejection(
+                evidence_committed_at=evidence, reopen_at=self._REOPEN,
+            )) is False, evidence
 
 
 class TestArbitrationPendingReopenAtArm:

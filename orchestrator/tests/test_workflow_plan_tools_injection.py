@@ -28,6 +28,7 @@ from orchestrator.workflow import (
     _ORCH_PROJECT_DIR,
     _inject_plan_tools_mcp,
     _meta_root_for_worktree,
+    compose_invocation_mcp_config,
 )
 
 _TASK_ROOT = Path('/.task-meta/task-3155')
@@ -63,7 +64,7 @@ class TestInjectPlanToolsMcp:
         meta_root=_meta_root_for_worktree(wt) (task 2258, W11-ε1)."""
 
         wt = Path('/wt')
-        out = _inject_plan_tools_mcp(None, wt, IMPLEMENTER, task_root=_TASK_ROOT)
+        out = _inject_plan_tools_mcp(None, wt, IMPLEMENTER, task_root=_TASK_ROOT, markup_outbox=False)
 
         assert 'mcpServers' in out
         expected = plan_tools_mcp_server(
@@ -81,7 +82,7 @@ class TestInjectPlanToolsMcp:
         orchestrator uses (task 3155)."""
 
         wt = Path('/base/wt')
-        out = _inject_plan_tools_mcp(None, wt, IMPLEMENTER, task_root=_TASK_ROOT)
+        out = _inject_plan_tools_mcp(None, wt, IMPLEMENTER, task_root=_TASK_ROOT, markup_outbox=False)
 
         args = out['mcpServers']['plan-tools']['args']
         idx = args.index('--meta-root')
@@ -98,7 +99,9 @@ class TestInjectPlanToolsMcp:
                 'fused-memory': {'type': 'http', 'url': 'http://x/mcp'},
             },
         }
-        out = _inject_plan_tools_mcp(existing, Path('/wt'), IMPLEMENTER, task_root=_TASK_ROOT)
+        out = _inject_plan_tools_mcp(
+            existing, Path('/wt'), IMPLEMENTER, task_root=_TASK_ROOT, markup_outbox=False,
+        )
 
         assert 'fused-memory' in out['mcpServers'], (
             f"Expected 'fused-memory' preserved, got {list(out['mcpServers'])}"
@@ -111,7 +114,9 @@ class TestInjectPlanToolsMcp:
         '--grant <name>' pair each, behind one '--grants-enforced' marker, so
         it exposes nothing else (task 7717)."""
 
-        out = _inject_plan_tools_mcp(None, Path('/wt'), IMPLEMENTER, task_root=_TASK_ROOT)
+        out = _inject_plan_tools_mcp(
+            None, Path('/wt'), IMPLEMENTER, task_root=_TASK_ROOT, markup_outbox=False,
+        )
 
         args = out['mcpServers']['plan-tools']['args']
         grants = [args[i + 1] for i, token in enumerate(args) if token == '--grant']
@@ -123,8 +128,37 @@ class TestInjectPlanToolsMcp:
         """The server is told which role it serves, so its markup records can
         name that role as their caller (task 5055)."""
 
-        out = _inject_plan_tools_mcp(None, Path('/wt'), IMPLEMENTER, task_root=_TASK_ROOT)
+        out = _inject_plan_tools_mcp(
+            None, Path('/wt'), IMPLEMENTER, task_root=_TASK_ROOT, markup_outbox=False,
+        )
 
         args = out['mcpServers']['plan-tools']['args']
         idx = args.index('--caller-role')
         assert args[idx:idx + 2] == ['--caller-role', IMPLEMENTER.name]
+
+
+class TestASandboxedInvocationSpoolsItsMarkupRecords:
+    """A sandboxed invocation's plan-tools cannot write the main checkout's
+    escalation queue, so it is launched with ``--markup-outbox`` and spools
+    there instead, for ``TaskWorkflow._invoke`` to deliver (task 7927)."""
+
+    def plan_tools_args(self, *, sandboxed: bool) -> list[str]:
+        config = compose_invocation_mcp_config(
+            IMPLEMENTER, mcp=None, escalation_url=None, cwd=Path('/base/wt'),
+            task_root=_TASK_ROOT, strict_mcp_config=False, sandboxed=sandboxed,
+        )
+        assert config is not None
+        return config['mcpServers']['plan-tools']['args']
+
+    def test_a_sandboxed_invocation_launches_with_the_outbox(self):
+        assert self.plan_tools_args(sandboxed=True).count('--markup-outbox') == 1
+
+    def test_an_unsandboxed_invocation_files_directly(self):
+        assert '--markup-outbox' not in self.plan_tools_args(sandboxed=False)
+
+    def test_the_injector_forwards_the_flag(self):
+        out = _inject_plan_tools_mcp(
+            None, Path('/wt'), IMPLEMENTER, task_root=_TASK_ROOT, markup_outbox=True,
+        )
+
+        assert out['mcpServers']['plan-tools']['args'].count('--markup-outbox') == 1

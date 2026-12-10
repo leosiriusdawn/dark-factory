@@ -61,7 +61,7 @@ from dashboard.data.task_snapshot import SnapshotHealth, TaskSnapshot, classify
 # reuse root names across ``tmp_path`` directories, so a test's first
 # acquisition could otherwise be answered from an earlier test's cache, or
 # served an earlier test's rows as ``stale``.
-pytestmark = pytest.mark.usefixtures('fresh_task_snapshot_state')
+pytestmark = [pytest.mark.usefixtures('fresh_task_snapshot_state'), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # helpers used inside the aggregator
@@ -427,7 +427,7 @@ async def test_collect_tasks_with_counts_resolves_deps_with_done_flags(two_proje
     }
     t23 = by_id['dark-factory/T-23']
     # T-21 is in-progress, not done
-    assert t23['deps'] == [{'id': 'dark-factory/T-21', 'title': 'dedup index', 'done': False}]
+    assert t23['deps'] == [{'id': 'dark-factory/T-21', 'done': False}]
 
 
 @pytest.mark.asyncio
@@ -1428,7 +1428,7 @@ async def test_collect_tasks_with_counts_includes_deferred_via_active_path(
     A deferred task (id 30, deps=[31]) plus a done dep (id 31).
     Expected:
     (a) 'proj/T-30' appears in the returned rows — deferred survives the active filter.
-    (b) The deferred row's deps == [{'id': 'proj/T-31', 'title': ..., 'done': True}] —
+    (b) The deferred row's deps == [{'id': 'proj/T-31', 'done': True}] —
         proves it flows through the active path with resolved deps, NOT the stripped
         bounded-bucket path.
     (c) The row has a 'started' key and does NOT have a 'completed' key.
@@ -1477,11 +1477,9 @@ async def test_collect_tasks_with_counts_includes_deferred_via_active_path(
     #
     # Task 3857: this is the scheduler path (both terminal caps 0), which by
     # design now fetches NO terminal rows at all, so the done dep's full row
-    # is not available and its title degrades to ''. The done flag — the
-    # load-bearing half of the chip — still resolves, via the compact status
-    # map. Resolving the title would cost an extra whole-tree read, which is
-    # the unbounded fetch this design removed.
-    assert row['deps'] == [{'id': 'proj/T-31', 'title': '', 'done': True}], (
+    # is not available. The done flag — the load-bearing half of the chip —
+    # still resolves, via the compact status map.
+    assert row['deps'] == [{'id': 'proj/T-31', 'done': True}], (
         f"expected deferred row deps with done=True, got: {row.get('deps')}"
     )
 
@@ -1965,18 +1963,21 @@ class TestDepsOutsideTheFetchedRows:
             f'chip — got only {sorted(deps)}'
         )
         assert deps[10]['done'] is True, 'the done flag comes from the status map'
-        assert deps[10]['title'] == '', (
-            'the title is unresolvable without an extra whole-tree read, so it '
-            'degrades to the empty string the shape already allows'
+        assert set(deps[10]) == {'id', 'done'}, (
+            'a dep ships as {id, done}: the client titles it from its own row'
         )
 
-    async def test_dep_present_in_the_rows_keeps_its_real_title(
+    async def test_dep_present_in_the_rows_ships_without_a_title(
         self, monkeypatch, tmp_path, dummy_client
     ):
-        """(b) No regression for deps whose full row was actually fetched."""
+        """(b) A dep whose full row was fetched is titled client-side from that row."""
         deps = await self._shape(monkeypatch, tmp_path, dummy_client)
 
-        assert deps[5]['title'] == 'an active dep'
+        assert deps[5]['done'] is False
+        assert set(deps[5]) == {'id', 'done'}, (
+            'the in-row dep\'s title is its own row\'s, already in the payload; '
+            'shipping it again on the dep is the duplicate this shape removed'
+        )
 
     async def test_dep_absent_from_rows_and_map_is_still_dropped(
         self, monkeypatch, tmp_path, dummy_client
@@ -2018,7 +2019,8 @@ class TestDepsOutsideTheFetchedRows:
 
         [referenced] = canned.calls_to('get_statuses')
         assert sorted(int(task_id) for task_id in referenced['args']['ids']) == [10, 999]
-        assert (deps[10]['done'], deps[10]['title']) == (True, '')
+        assert deps[10]['done'] is True
+        assert set(deps[10]) == {'id', 'done'}
         assert 999 not in deps
 
     async def test_active_dep_outside_the_rows_yields_done_false(
@@ -2057,7 +2059,7 @@ class TestDepsOutsideTheFetchedRows:
         deps = {int(d['id'].rsplit('T-', 1)[-1]): d for d in row['deps']}
 
         assert deps[7]['done'] is False, 'a blocked dep must never render as done'
-        assert deps[7]['title'] == ''
+        assert set(deps[7]) == {'id', 'done'}
 
 
 # ---------------------------------------------------------------------------

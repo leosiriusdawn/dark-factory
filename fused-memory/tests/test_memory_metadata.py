@@ -346,7 +346,7 @@ class TestKeyLayers:
 
         assert frozenset({
             'category',    # memory_service.py:2193 (add_memory), :2542 (add_system_record)
-            'recon_pool',  # _apply_cycle_summary_metadata_tagging (memory_service.py:389)
+            'recon_pool',  # services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging
             # NOTE: `run_id` is stamped by that same helper, but mem0 also owns
             # it, so it is classified under MEM0_MANAGED_METADATA_KEYS only —
             # see test_layers_are_pairwise_disjoint.
@@ -820,6 +820,45 @@ class TestParentLivenessViolation:
             parent_liveness_violation(_UUID, code='parent_id_something_else')
 
 
+class TestTopicSlugFoldedViolation:
+    """The non-fatal census code a write seam emits when it folds a topic.
+
+    3626 ruling E: a fixable spelling is folded to its slug at the seam
+    rather than refused. The code and its wording live here, beside the
+    liveness codes, so the seam and ``consolidate_memories`` cannot word
+    the census line two ways.
+    """
+
+    def test_code_is_exported(self):
+        import fused_memory.memory_metadata as mm
+        from fused_memory.memory_metadata import TOPIC_SLUG_FOLDED_CODE
+
+        assert TOPIC_SLUG_FOLDED_CODE == 'topic_slug_folded'
+        assert 'TOPIC_SLUG_FOLDED_CODE' in mm.__all__
+        assert 'topic_slug_folded_violation' in mm.__all__
+
+    def test_violation_shape_is_non_fatal(self):
+        from fused_memory.memory_metadata import (
+            TOPIC_SLUG_FOLDED_CODE,
+            MetadataViolation,
+            topic_slug_folded_violation,
+        )
+
+        v = topic_slug_folded_violation('Foo_Bar', 'foo-bar')
+        assert isinstance(v, MetadataViolation)
+        assert v.key == 'topic'
+        assert v.code == TOPIC_SLUG_FOLDED_CODE
+        assert v.fatal is False
+
+    def test_message_names_raw_folded_and_the_registry(self):
+        from fused_memory.memory_metadata import topic_slug_folded_violation
+
+        text = topic_slug_folded_violation('Foo_Bar', 'foo-bar').message
+        assert 'Foo_Bar' in text
+        assert 'foo-bar' in text
+        assert MemoryMetadataValidationError.REGISTRY_LOCATION in text
+
+
 def _codes(violations):
     return {v.code for v in violations}
 
@@ -877,6 +916,31 @@ class TestValidateMemoryMetadata:
 
     def test_non_str_topic(self):
         assert _codes(self._validate({'topic': 123})) == {'invalid_topic_type'}
+
+    def _topic_message(self, topic):
+        violations = _by_key(self._validate({'topic': topic}), 'topic')
+        assert [v.code for v in violations] == ['invalid_topic_slug']
+        return violations[0].message
+
+    def test_bad_topic_message_states_the_rule_in_prose(self):
+        assert 'underscore' in self._topic_message('bad_slug')
+
+    def test_bad_topic_message_names_the_fold_result(self):
+        assert "'bad-slug'" in self._topic_message('bad_slug')
+
+    def test_unfoldable_topic_message_says_nothing_to_fold(self):
+        assert 'nothing to fold' in self._topic_message('!!!')
+
+    def test_over_length_topic_message_names_the_folded_length_and_cap(self):
+        text = self._topic_message('a' * (TOPIC_SLUG_MAX_LEN + 1))
+        assert str(TOPIC_SLUG_MAX_LEN + 1) in text
+        assert str(TOPIC_SLUG_MAX_LEN) in text
+        assert 'too long' in text
+
+    def test_unfoldable_and_over_length_messages_differ(self):
+        assert self._topic_message('!!!').replace("'!!!'", '') != self._topic_message(
+            'a' * (TOPIC_SLUG_MAX_LEN + 1)
+        ).replace(repr('a' * (TOPIC_SLUG_MAX_LEN + 1)), '')
 
     # -- canonical -------------------------------------------------------
 
@@ -1259,7 +1323,7 @@ class TestCanonicalRoutingRule:
     # TypeError), and the seam's warn-mode test would stop seeing the census
     # code.  A dedicated test would pin call shape rather than behaviour and
     # add nothing the siblings do not already catch.  The reason it is sync
-    # while `_check_canonical_uniqueness` is async is in its docstring.
+    # while `memory_metadata_policy.py::check_canonical_uniqueness` is async is in its docstring.
 
 
 class TestCompletionRecordRegistry:

@@ -179,7 +179,7 @@ elsewhere, or original to this file:
                                  |   ``VerifyPort`` (task 5028); deep_landing's
                                  |   builds a fake-verified lane by design.
   _finalized_rows                | the original sqlite reader; deep_landing's
-                                 |   delegates to its own ``_event_rows``.
+                                 |   delegates to the scene's ``_event_rows``.
   -------------------------------+-------------------------------------------
   _assert_two_way_quiescent      | the six-surface worker half is a port of
      (six-surface half)          |   the deep_landing and invariant-gate
@@ -291,6 +291,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 import pytest
 from _merge_deep_scene import (
+    StackedFrontier,
     _abort_hook_at,
     _canary_predicate_items_per,
     _create_branch_editing,
@@ -339,10 +340,11 @@ from orchestrator.merge_lane.types import (
     MergeResult,
     RealMergeItem,
     SpecPermit,
-    VerifyWorktreeHandle,
 )
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis
+
+pytestmark = pytest.mark.medium
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Sequence
@@ -1692,9 +1694,10 @@ class _GateScene:
                          <- I2 ... Ik (links, built on I1's merge commit)
 
         The head is appended through the real ``_inflight_append`` chokepoint
-        after a real ``_note_transition``, so it is genuinely registered at
-        VERIFYING and genuinely visible to ``_finalizing_head_entry`` /
-        ``_inflight[0]`` — which is what ``_adopt_head_on_tip_authority``
+        after a real ``_note_transition``, with its tested tree published
+        (:class:`StackedFrontier`), so it is genuinely registered at VERIFYING,
+        genuinely visible to ``_finalizing_head_entry`` / ``_inflight[0]``, and
+        contained in the tip's tree — which is what ``_adopt_contained_entries``
         reads.  Stuffing the deque directly would leave the ItemLifecycle
         registry disagreeing with it, and the conservation oracle would then be
         auditing a state production never produces.
@@ -1711,8 +1714,6 @@ class _GateScene:
         by construction when its task is cancelled, while a remote one SIGKILLs
         and must clear the holder-pgid rendezvous explicitly.
         """
-        from orchestrator.merge_lane.types import ItemLifecycleState
-
         assert self.head_entry is None, (
             'a scene has ONE slot-1 head; attaching a second would leave the '
             'first unfinalized in the deque and every ordering claim below it '
@@ -1738,25 +1739,18 @@ class _GateScene:
             base_sha=main_sha,      # slot 1 CASes against REAL main
             speculative=speculative,    # the trust anchor (chains only when alone, PRD D5)
         )
-        entry = InflightEntry(
-            item=head_item,
+        # The frontier seeds the head's VerifyWorktreeHandle with its own
+        # ephemeral, as `VerifyDispatcher.dispatch` does, so a head running the
+        # REAL `_run_inflight_verify` has somewhere for a warm swap to publish.
+        entry = StackedFrontier(worker, main_sha).append(
+            head_item,
             lease=lease if lease is not None else _local_lease(),
             verify_task=(
                 task_factory(self.git_ops) if task_factory is not None
                 else _gate_head_verify_task()
-            ),  # type: ignore[arg-type]
-            merge_wt=wt,
-            was_speculative=speculative,
-            # Mirrors `VerifyDispatcher.dispatch`: the box is built alongside the entry and
-            # seeded with the item's own ephemeral, so a head running the REAL
-            # `_run_inflight_verify` has somewhere for a warm swap to publish.
-            verify_wt=VerifyWorktreeHandle(merge_wt=wt),
-        )
-        worker._note_transition(
-            popped.request_id, ItemLifecycleState.MERGING,
-            ItemLifecycleState.DISPATCHING, live_obj=head_item,
-        )
-        worker._inflight_append(entry)
+            ),
+        ).entry
+        assert entry is not None
         self.head_entry = entry
         self.head_mc = head_mc
         return entry
@@ -1787,6 +1781,8 @@ class _GateScene:
         ``'head_advanced'`` and ``'head_entry'``, so the composition rows read
         one uniform ``scene.rounds`` regardless of which driver produced it.
         """
+        from orchestrator.merge_lane.types import ItemLifecycleState
+
         assert self.head_entry is not None, (
             'adopting_round_ requires attach_head() first — without a slot-1 '
             'entry there is nothing to adopt and this is just round_'
@@ -1823,19 +1819,25 @@ class _GateScene:
             base_sha=self.head_mc,  # stacked on the head's merge commit
             speculative=True,       # slot 2 — chains whatever the frontier holds (PRD D5)
         )
+        # The real `_verifier_loop` moves the item to DISPATCHING before the
+        # dispatch and appends the entry behind the head right after it, before
+        # its verify runs: adoption reads the entries ahead of it there.
+        worker._note_transition(
+            popped.request_id, ItemLifecycleState.MERGING,
+            ItemLifecycleState.DISPATCHING, live_obj=item,
+        )
         entry = await worker.verify_dispatch.dispatch(item)
         assert entry is not None, 'dispatch must not decline: a host is free'
         assert entry.verify_task is not None
+        worker._inflight_append(entry)
         await entry.verify_task
         # `_finalize_inflight` does NOT pop — the real `_verifier_loop` calls
         # `_inflight_popleft()` and hands it the entry it took.  Mirror that,
         # or the head stays in `_inflight` forever and `frozen_prefix()` keeps
         # reporting a landed item against a base main has long since passed.
-        # Conditional because the ADOPTING arm may already have removed it:
-        # a head that was still verifying is torn down and retired by the
-        # adoption itself, and popping again would take the wrong entry.
-        if worker._inflight and worker._inflight[0] is head_entry:
-            assert worker._inflight_popleft() is head_entry
+        for taken in (head_entry, entry):
+            if worker._inflight and worker._inflight[0] is taken:
+                assert worker._inflight_popleft() is taken
         head_advanced = await asyncio.wait_for(
             worker._finalize_inflight(head_entry), timeout=60,
         )
@@ -2154,12 +2156,22 @@ async def _make_gate_scene(
             'script has nowhere to be consumed on this arm'
         )
     elif not remote:
+        from orchestrator.verify import VerifyResult
+
         verdicts = list(script or [])
+        whole_tree_pass = VerifyResult(
+            passed=True, test_output='ok', lint_output='', type_output='',
+            summary='ok', category='',
+        )
 
         async def _oracle(_git_ops, _req, merge_wt, **kwargs):
             scene.posted.append({'merge_wt': merge_wt, **kwargs})
             passed = verdicts.pop(0) if verdicts else True
-            return None if passed else _fail_verify_result()
+            if not passed:
+                return _fail_verify_result()
+            if kwargs.get('on_result') is not None:
+                kwargs['on_result'](whole_tree_pass)
+            return None
 
         monkeypatch.setattr(
             'orchestrator.merge_lane.verify_dispatch.run_post_merge_verify', _oracle,
@@ -2671,7 +2683,12 @@ class TestRow11TimeoutMargin:
 # RED for the absence of ``_verdict_from_tree`` (step-08).
 # ═══════════════════════════════════════════════════════════════════════════
 
-_ROW3_BAD_TASK = '103'
+# The culprit is the red chain's LAST member: the links verify alone before
+# the requeued owner, in order, so 106 is the last of the red set to verify
+# alone and its block releases nobody. A culprit earlier in the set would make
+# the members after it new requests again (the release rule,
+# merge_lane/batch_state.py), and they would batch again (task 11051).
+_ROW3_BAD_TASK = '106'
 _ROW3_BAD_FILE = f'f{_ROW3_BAD_TASK}.txt'
 _ROW3_CAP = 6
 _ROW3_FOLLOWERS = 7
@@ -2796,10 +2813,10 @@ class TestRow3RedChainIsolatesTheBadItem:
           2. REASONS.  A marked member's round records no depth reason, and
              every other round records exactly ``choose_depth``'s, over the
              window ``on_tip_result`` folds from the sized rounds alone.
-          3. THE CLEAN MEMBERS LAND ALONE.  Items 1, 2, 4, 5 and 6 each land on
+          3. THE CLEAN MEMBERS LAND ALONE.  Items 1 to 5 each land on
              their own un-chained round, in order, one main commit each, and
              none carries ``landed_via_chain``.
-          4. THE CULPRIT BLOCKS, THEN DEEP RESUMES.  Item 3 fails its OWN
+          4. THE CULPRIT BLOCKS, THEN DEEP RESUMES.  Item 6 fails its OWN
              un-chained verify and blocks through the ordinary path; the two
              items the red chain never held then chain together and land.
         """
@@ -2874,7 +2891,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         alone_landings = [
             r for r in rounds if r['advanced'] and r['chain'] is None
         ]
-        clean_members = ['101', '102', '104', '105', '106']
+        clean_members = ['101', '102', '103', '104', '105']
         assert [r['req'].task_id for r in alone_landings] == clean_members, (
             f'expected the clean members to land on their own rounds; got '
             f'{[(r["req"].task_id, r["round"]) for r in alone_landings]!r}'
@@ -2902,11 +2919,11 @@ class TestRow3RedChainIsolatesTheBadItem:
             )
 
         # ── 4. the culprit blocks, then deep resumes ─────────────────────────
-        blocking = rounds[3]
+        blocking = rounds[6]
         assert blocking['req'].task_id == _ROW3_BAD_TASK
         assert blocking['chain'] is None, (
             'the culprit must be isolated by its OWN un-chained verify, but '
-            f'round 4 dispatched a chain of {1 + len(blocking["chain"].links)} items'
+            f'round 7 dispatched a chain of {1 + len(blocking["chain"].links)} items'
         )
         assert blocking['outcome'] is not None
         assert blocking['outcome'].status == 'blocked', (
@@ -2955,7 +2972,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         residue at all, so the whole-registry surfaces the mid-run checkpoints
         cannot assert are asserted here exactly once.
         """
-        innocents = ('104', '105', '106')
+        innocents = ('103', '104', '105')
         streams: list[dict[str, list[str]]] = []
 
         def _snapshot(scene: _GateScene, _rec: dict) -> None:
@@ -2974,7 +2991,7 @@ class TestRow3RedChainIsolatesTheBadItem:
             for tid, _sha in rec['chain'].links
         }
         assert set(innocents) <= chained_at_least_once, (
-            f'the claim is vacuous unless 104-106 were really chained behind '
+            f'the claim is vacuous unless 103-105 were really chained with '
             f'the red item; chains held {sorted(chained_at_least_once)!r}'
         )
 
@@ -3030,7 +3047,7 @@ class TestRow3RedChainIsolatesTheBadItem:
         produces a plausible-looking walk too.  Keyed on an absent file
         the very first round must chain all six items, pass, and land the whole
         prefix, so the redness in the row above is demonstrably caused by
-        item 3's content and by nothing else in the fixture.
+        item 6's content and by nothing else in the fixture.
         """
         scene = await _make_gate_scene(
             git_repo, tmp_path, monkeypatch,
@@ -3588,6 +3605,12 @@ def _gate_sequence_transcript(scene: _GateScene) -> list[dict]:
 # (task 5411), which the live yaml turns on.  Its decision records a
 # ``merge_gate_resolution`` row the pre-PRD golden predates, so the row turns
 # the gate OFF too.
+#
+# One row the golden carries that is NOT about the deep path either:
+# ``merge_observation`` (task 11049, plans/merge-pool-batches-prd.md §6.2), the
+# one row every verdict of a dispatched entry writes, on every path and with no
+# switch.  It sits after ``merge_verify`` in each round on both arms, so it
+# moves nothing the kill switch is asserted by.
 # ═══════════════════════════════════════════════════════════════════════════
 
 _ROW7_FOLLOWERS = 7
@@ -3612,7 +3635,8 @@ _ROW7_GOLDEN: list[dict] = [
         'chain_build_ms': None,          # ...and none was costed for the reader
         'chain_items': 1,                # η1 sees a ONE-item verify
         'events': [
-            'merge_queued', 'merge_verify', 'merge_attempt', 'merge_finalized',
+            'merge_queued', 'merge_verify', 'merge_observation', 'merge_attempt',
+            'merge_finalized',
         ],
         'chain_depth_reason': None,      # the policy was never asked
         'landed_via_chain': None,        # landed by advance_main, not by a walk
@@ -3638,7 +3662,7 @@ _ROW7_GOLDEN: list[dict] = [
         'chain': None,
         'chain_build_ms': None,
         'chain_items': 1,
-        'events': ['merge_queued', 'merge_verify', 'merge_finalized'],
+        'events': ['merge_queued', 'merge_verify', 'merge_observation', 'merge_finalized'],
         'chain_depth_reason': None,      # THE round the policy would size, if deep
         'landed_via_chain': None,
         'main_moved': False,
@@ -3658,7 +3682,8 @@ _ROW7_GOLDEN: list[dict] = [
         'chain_build_ms': None,
         'chain_items': 1,
         'events': [
-            'merge_queued', 'merge_verify', 'merge_attempt', 'merge_finalized',
+            'merge_queued', 'merge_verify', 'merge_observation', 'merge_attempt',
+            'merge_finalized',
         ],
         'chain_depth_reason': None,      # the red round left NOTHING behind
         'landed_via_chain': None,
@@ -4213,7 +4238,7 @@ class TestBoundaryRowsComposed:
         # arrived.  There is no in-flight verify to cancel, no lease to
         # reclaim early, and no worktree to re-publish — the entry's lease and
         # worktree stay on ``_finalize_inflight``'s ORDINARY release path.
-        # What still happens is the part the row is about: ``chain_adopted``
+        # What still happens is the part the row is about: ``vouch``
         # is set BEFORE that branch, so the red verdict is DECLINED either way.
         #
         # The other arm — a head still verifying when the tip passes, which
@@ -4223,7 +4248,7 @@ class TestBoundaryRowsComposed:
         # them is not a convenience: one scene has ONE head, so a single test
         # cannot state both, and asserting the live-head chokepoint here would
         # be asserting a branch this scene provably does not enter.
-        assert head_entry.chain_adopted is True, (
+        assert head_entry.lands_on_vouch is True, (
             'the tip must DECLINE the head\'s red verdict — that flag is set '
             'before the done/not-done split, so it holds on both arms'
         )

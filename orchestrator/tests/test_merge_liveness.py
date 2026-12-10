@@ -49,6 +49,8 @@ from orchestrator.merge_lane.liveness import (
     verify_tree_cpu_ticks,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def test_merge_liveness_exports_moved_public_symbols() -> None:
     from orchestrator.merge_lane.liveness import (
@@ -291,7 +293,11 @@ class _Probe(Generic[_T]):
         return self.reading
 
 
-def _observe(
+async def _read(probe: _Probe[_T]) -> _T:
+    return probe()
+
+
+async def _observe(
     watch: VerifyProgressWatch,
     now: float,
     *,
@@ -299,9 +305,9 @@ def _observe(
     mtime: _Probe[float | None],
     dispatch_live: bool = False,
 ) -> VerifyProgressWatch:
-    return watch.observe(
+    return await watch.observe(
         now, dispatch_live=dispatch_live, probe_every_secs=_PROBE_SECS,
-        cpu_ticks=cpu, content_mtime=mtime,
+        cpu_ticks=lambda: _read(cpu), content_mtime=lambda: _read(mtime),
     )
 
 
@@ -313,75 +319,82 @@ class TestVerifyProgressWatch:
     only when that is silent.
     """
 
-    def test_a_live_dispatch_is_progress_and_probes_nothing(self) -> None:
+    @pytest.mark.asyncio
+    async def test_a_live_dispatch_is_progress_and_probes_nothing(self) -> None:
         cpu, mtime = _Probe[int | None](100), _Probe[float | None](50.0)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
-        watch = _observe(watch, 1000.0, cpu=cpu, mtime=mtime, dispatch_live=True)
+        watch = await _observe(watch, 1000.0, cpu=cpu, mtime=mtime, dispatch_live=True)
 
         assert watch.no_progress_secs(1000.0) == 0.0
         assert watch.dispatch_seen_in_flight is True
         assert (cpu.calls, mtime.calls) == (0, 0)
 
-    def test_the_throttle_probes_nothing_inside_the_interval(self) -> None:
+    @pytest.mark.asyncio
+    async def test_the_throttle_probes_nothing_inside_the_interval(self) -> None:
         cpu, mtime = _Probe[int | None](100), _Probe[float | None](50.0)
         start = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
-        early = _observe(start, _PROBE_SECS - 1.0, cpu=cpu, mtime=mtime)
+        early = await _observe(start, _PROBE_SECS - 1.0, cpu=cpu, mtime=mtime)
         assert early == start
         assert (cpu.calls, mtime.calls) == (0, 0)
 
-        probed = _observe(start, _PROBE_SECS, cpu=cpu, mtime=mtime)
+        probed = await _observe(start, _PROBE_SECS, cpu=cpu, mtime=mtime)
         assert (cpu.calls, mtime.calls) == (1, 1)
-        _observe(probed, 2 * _PROBE_SECS - 1.0, cpu=cpu, mtime=mtime)
+        await _observe(probed, 2 * _PROBE_SECS - 1.0, cpu=cpu, mtime=mtime)
         assert (cpu.calls, mtime.calls) == (1, 1)
 
     @pytest.mark.parametrize('ticks', [107, 93], ids=['increase', 'decrease-a-process-exited'])
-    def test_a_cpu_change_is_progress_without_the_mtime_walk(self, ticks: int) -> None:
+    @pytest.mark.asyncio
+    async def test_a_cpu_change_is_progress_without_the_mtime_walk(self, ticks: int) -> None:
         cpu, mtime = _Probe[int | None](ticks), _Probe[float | None](50.0)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
-        watch = _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
+        watch = await _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
 
         assert watch.no_progress_secs(_PROBE_SECS) == 0.0
         assert (cpu.calls, mtime.calls) == (1, 0)
 
     @pytest.mark.parametrize('ticks', [100, None], ids=['unchanged', 'none-both-times'])
-    def test_silent_cpu_falls_through_to_a_newer_mtime(self, ticks: int | None) -> None:
+    @pytest.mark.asyncio
+    async def test_silent_cpu_falls_through_to_a_newer_mtime(self, ticks: int | None) -> None:
         cpu, mtime = _Probe[int | None](ticks), _Probe[float | None](60.0)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=ticks, content_mtime=50.0)
 
-        watch = _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
+        watch = await _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
 
         assert watch.no_progress_secs(_PROBE_SECS) == 0.0
         assert (cpu.calls, mtime.calls) == (1, 1)
 
     @pytest.mark.parametrize('reading', [50.0, None], ids=['equal-mtime', 'no-mtime'])
-    def test_a_wedged_tree_accrues_no_progress(self, reading: float | None) -> None:
+    @pytest.mark.asyncio
+    async def test_a_wedged_tree_accrues_no_progress(self, reading: float | None) -> None:
         """Alive, zero CPU delta, nothing written: no_progress_secs keeps growing."""
         cpu, mtime = _Probe[int | None](100), _Probe[float | None](reading)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
         for sweep in range(1, 5):
-            watch = _observe(watch, sweep * _PROBE_SECS, cpu=cpu, mtime=mtime)
+            watch = await _observe(watch, sweep * _PROBE_SECS, cpu=cpu, mtime=mtime)
 
         assert watch.no_progress_secs(4 * _PROBE_SECS) == 4 * _PROBE_SECS
         assert (cpu.calls, mtime.calls) == (4, 4)
 
-    def test_a_process_appearing_is_progress(self) -> None:
+    @pytest.mark.asyncio
+    async def test_a_process_appearing_is_progress(self) -> None:
         cpu, mtime = _Probe[int | None](5), _Probe[float | None](None)
         watch = VerifyProgressWatch.start(0.0, cpu_ticks=None, content_mtime=None)
 
-        watch = _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
+        watch = await _observe(watch, _PROBE_SECS, cpu=cpu, mtime=mtime)
 
         assert watch.no_progress_secs(_PROBE_SECS) == 0.0
         assert mtime.calls == 0
 
-    def test_observe_returns_a_new_value_and_leaves_the_original(self) -> None:
+    @pytest.mark.asyncio
+    async def test_observe_returns_a_new_value_and_leaves_the_original(self) -> None:
         cpu, mtime = _Probe[int | None](100), _Probe[float | None](50.0)
         start = VerifyProgressWatch.start(0.0, cpu_ticks=100, content_mtime=50.0)
 
-        after = _observe(start, 1000.0, cpu=cpu, mtime=mtime, dispatch_live=True)
+        after = await _observe(start, 1000.0, cpu=cpu, mtime=mtime, dispatch_live=True)
 
         assert after is not start
         assert start.dispatch_seen_in_flight is False

@@ -29,7 +29,7 @@ injected clock) and measure observed, rather than computed, overlap.
   B2  remote happy-path provenance (runners_seen == {'local','laptop'})
   B3  fail-safe fallback — laptop unavailable, queue never stalls, local used
   B4  verdict parity over a pass/fail corpus via run_verdict_parity
-  B5  drift divergence alarm — dedup'd L1 escalation + quarantine
+  B5  drift divergence alarm — dedup'd L1 escalation, no host benched
   B6  K=2 virtual-clock model — peak in-flight==2, overlapping spans, serialized advance
   B7  per-host warmth guard — enforce_persistent_worktree_serial_lane
   B8  liveness-margin guard — check_merge_liveness_margin
@@ -62,6 +62,7 @@ from typing import Any, ClassVar, assert_type
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _drift_probes import ReplayProbe
 from _gate_fixtures import gated_remote_runner
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
@@ -100,6 +101,8 @@ from orchestrator.verify_runner import (
     VerifyRunnerPool,
     run_verdict_parity,
 )
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Module-level builder helpers (mirror test_verify_runner.py pattern)
@@ -153,6 +156,18 @@ class _RecordingEventStore:
         **kw: Any,
     ) -> None:
         self.events.append((event_type, task_id, dict(data or {})))
+
+    def emit_checked(self, event_type: Any, *, data: dict[str, Any] | None = None, **kw: Any) -> bool:
+        self.emit(event_type, data=data, **kw)
+        return True
+
+    def fetch_newest(self, event_type: EventType) -> dict[str, Any] | None:
+        return None
+
+    def fetch_events_after(
+        self, event_types: Collection[EventType], after_id: int, limit: int,
+    ) -> list[dict[str, Any]]:
+        return []
 
     def events_of(self, event_type: Any) -> list[tuple[Any, str | None, dict[str, Any]]]:
         """Return all recorded events matching *event_type*."""
@@ -749,14 +764,14 @@ class TestVerdictParity:
 
 @pytest.mark.asyncio
 class TestDriftDivergenceAlarm:
-    async def test_drift_divergence_escalates_dedup_and_quarantines(self):
-        """B5: local passes / laptop fails → DriftDetector escalates (once) + quarantines.
+    async def test_drift_divergence_escalates_once_and_keeps_the_laptop(self):
+        """B5: local passes / laptop fails → DriftDetector escalates (once), benches nothing.
 
         Checks:
         - First check: DIVERGE + escalated=True + one submit to _FakeEscalationQueue
-          with category=='verify_drift_divergence' + laptop quarantined.
-        - Second check with has_open_l1=True: NO second submit (dedup) but
-          quarantine still holds (INCONCLUSIVE because laptop is quarantined).
+          with category=='verify_drift_divergence'; the laptop stays eligible.
+        - Second check with has_open_l1=True: NO second submit (dedup), and the
+          check still reaches the laptop (DIVERGE again, not INCONCLUSIVE).
         """
         sha = 'sha_drift_b5'
         rec = _RecordingEventStore()
@@ -774,7 +789,7 @@ class TestDriftDivergenceAlarm:
         )
 
         # --- First check → DIVERGE ---
-        result1 = await detector.check(sha, _make_spec())
+        result1 = await detector.check(sha, _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
         assert result1.verdict == DriftVerdict.DIVERGE, (
             f'expected DIVERGE, got {result1.verdict}'
@@ -786,18 +801,18 @@ class TestDriftDivergenceAlarm:
         assert esc_queue.submitted[0].category == 'verify_drift_divergence', (
             f"expected category='verify_drift_divergence', got {esc_queue.submitted[0].category!r}"
         )
-        assert pool.is_quarantined('laptop'), 'laptop must be quarantined after DIVERGE'
+        assert pool.eligible_remote() is laptop_fake, 'a divergence must not bench the laptop'
 
-        # --- Second check with dedup flag set → no second submit, quarantine held ---
+        # --- Second check with dedup flag set → no second submit, laptop reached ---
         esc_queue.open_l1 = True
-        result2 = await detector.check(sha, _make_spec())
+        result2 = await detector.check(sha, _make_spec(), probe=ReplayProbe(pool, _make_spec()))
 
-        # Laptop quarantined → eligible_remote()=None → INCONCLUSIVE (no submit path)
-        assert result2.verdict in (DriftVerdict.INCONCLUSIVE, DriftVerdict.DIVERGE)
+        assert result2.verdict == DriftVerdict.DIVERGE, (
+            'the second check must run the laptop leg again, not find no remote'
+        )
         assert len(esc_queue.submitted) == 1, (
             'dedup: second check must NOT submit a second escalation'
         )
-        assert pool.is_quarantined('laptop'), 'quarantine must still hold on second check'
 
 
 # ---------------------------------------------------------------------------
@@ -1041,7 +1056,7 @@ async def run_window_comparison(
         # Call check on every SHA so at least one verdict_parity_ok is emitted.
         # Both runners share no verdict_map → always return True → AGREE.
         for sha in multihost_run.advance_order:
-            await detector.check(sha, _make_spec())
+            await detector.check(sha, _make_spec(), probe=ReplayProbe(multihost_pool, _make_spec()))
 
     drift_escalation_count = len(esc_queue.submitted)
 
@@ -1341,10 +1356,10 @@ class _ShortSleepClock:
     def monotonic(self) -> float:
         return time.monotonic()
 
-    def newest_content_mtime(self, root: Path) -> float | None:
+    async def newest_content_mtime(self, root: Path) -> float | None:
         return None
 
-    def verify_cpu_ticks(self, root: Path) -> int | None:
+    async def verify_cpu_ticks(self, root: Path) -> int | None:
         return None
 
     async def sleep(self, secs: float) -> None:
@@ -1359,6 +1374,9 @@ class _ShortSleepClock:
         # this one method wants production semantics exactly, and delegates
         # rather than restating them.
         return await PRODUCTION_CLOCK.wait_for_any(aws, timeout)
+
+    def deadline(self, secs: float) -> asyncio.Timeout:
+        return PRODUCTION_CLOCK.deadline(secs)
 
 
 _SHORT_SLEEP_CLOCK_IS_A_CLOCK_PORT: ClockPort = _ShortSleepClock()

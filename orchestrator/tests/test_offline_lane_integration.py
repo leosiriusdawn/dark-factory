@@ -100,6 +100,8 @@ from orchestrator.offline_lane_escalations import UNLANDED_RED_CATEGORY, sentine
 from orchestrator.offline_lane_records import LEGACY_NUMERIC_COMMAND
 from orchestrator.offline_lane_runs import RUN_OFFLINE_DEEP_SCRIPT
 
+pytestmark = pytest.mark.medium
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -1239,6 +1241,7 @@ def test_lane_bounds_clear_the_measured_floor_and_the_global_ceiling(pytestconfi
     )
 
 
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)  # task 4203 review remediation: its whole
 # bounded term is _assert_never_a_gate's _NOTE_OFFLINE_LANE_BOUND_SECS +
 # _NOTE_MERGE_ALL_BOUND_SECS = 15.5s; its two red-path passes are awaited unbounded. Out-of-bound
@@ -1478,6 +1481,7 @@ async def test_a_pass_that_raises_fails_its_drive_with_its_own_exception(harness
 
 # One red-path pass, awaited unbounded: 6 + 2 + (4 + 6) = 18 spawns x 4.71s = 84.78s,
 # enforced by this test's rows in test_every_composing_caller_carries_a_timeout_override.
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio
@@ -1605,6 +1609,7 @@ async def test_b3_never_a_gate(harness, git_ops, repo, tmp_path):
 
 # Two red-path passes, awaited unbounded: 6 + 2 + 2 x (4 + 6) = 28 spawns x 4.71s = 131.88s,
 # enforced by this test's rows in test_every_composing_caller_carries_a_timeout_override.
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio
@@ -1656,6 +1661,7 @@ async def test_b4_a_confirmed_red_is_held_then_a_spaced_reproduction_files_one_t
 # Six red-path passes, awaited unbounded: 6 + 2 + 6 x (4 + 6) = 68 spawns x 4.71s = 320.28s,
 # so 360 (the next multiple of the 60s grid), enforced by this test's rows in
 # test_every_composing_caller_carries_a_timeout_override.
+@pytest.mark.large
 @pytest.mark.timeout(360)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio
@@ -1704,6 +1710,7 @@ async def test_b5_a_persistent_red_under_an_open_task_files_once_and_escalates_o
 
 
 # Two red-path passes; the same 131.88s requirement as B4.
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio
@@ -1733,6 +1740,7 @@ async def test_b6_a_red_the_narrowed_confirm_clears_ends_its_episode_and_files_n
 
 
 # Six red-path passes; the same 320.28s requirement as B5.
+@pytest.mark.large
 @pytest.mark.timeout(360)
 @pytest.mark.usefixtures('pytest_on_path')
 @pytest.mark.asyncio

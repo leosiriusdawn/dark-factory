@@ -1010,6 +1010,7 @@ def _store_config(tmp_path: Path) -> SimpleNamespace:
     return SimpleNamespace(reconciliation=SimpleNamespace(data_dir=str(tmp_path / 'recon')), taskmaster=None)
 
 
+@pytest.mark.usefixtures('stub_maintenance_backends')
 class TestTheLiveFactoryOpensForReadsOnly:
     def test_it_never_starts_the_durable_queue_or_graphiti_maintenance(self, monkeypatch, tmp_path):
         monkeypatch.setattr(_SERVICE_CLASS, _InitRecordingService)

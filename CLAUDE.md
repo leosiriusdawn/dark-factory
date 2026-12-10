@@ -297,8 +297,10 @@ absolute paths rather than `cd`-ing into it. The full rule's single home is
 
 ### Write operations
 
-Prefer `add_memory` (0-3 LLM calls) over `add_episode` (5-15); category
-routing is in the fused-memory server instructions.
+Prefer `add_memory` over `add_episode` (5-15 LLM calls); category routing is
+in the fused-memory server instructions. Only a Mem0-primary category is cheap
+(0-3 LLM calls): a Graphiti-primary category, or `dual_write=True`, runs
+Graphiti's full entity and edge extraction on the content, as `add_episode` does.
 
 ```
 add_memory(content="Task 3127 moved retries into the caller because they hid latency",
@@ -483,9 +485,12 @@ directly, not just interactive agents.
   `scripts/merge_screen.yaml` screen instead (about 10 s warm) when it stages
   anything under `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md`
   outside a workspace package, root-level docs such as this file included;
-  other docs-only commits skip the merge-gate checks. When a commit does stage
-  Python, pass `timeout: 300000` (or higher) to `Bash`, or run detached via
-  `setsid` and poll, rather than letting the default timeout kill it mid-hook.
+  other docs-only commits skip the merge-gate checks. A staged file that
+  `scripts/hook_file_readers.yaml` maps also runs the tests that read it
+  (`reader:` units; about a minute for `dark-factory-orchestrator.yaml`).
+  When a commit stages Python or such a file, pass `timeout: 300000` (or
+  higher) to `Bash`, or run detached via `setsid` and poll, rather than
+  letting the default timeout kill it mid-hook.
 - `git commit --only` holds `.git/index.lock` for that **entire** hook run,
   and under a held lock `git stash create` fails silently (rc=1, empty
   stdout *and* stderr). The merge worker therefore **stands off** for up to

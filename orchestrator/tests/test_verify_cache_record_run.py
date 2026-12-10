@@ -9,10 +9,13 @@ Fixtures are kept MODULE-LOCAL, as in test_verify_cache_audit_run.py: conftest's
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import subprocess
 import sys
+import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -20,28 +23,43 @@ import df_verify_cache_plugin as plugin
 import pytest
 import yaml
 from _git_fixtures import RepoSeed, build_repo
+from _off_loop_wait import await_off_loop
 from _orch_helpers import git_env_with_ceiling
 from click.testing import CliRunner
+from shared.testing_held_loop_clock import held_loop_clock, step_held_loop_clock
 
 from orchestrator.cli import main
-from orchestrator.config import OrchestratorConfig, load_config
+from orchestrator.config import LaneCommand, OrchestratorConfig, load_config
 from orchestrator.verify_cache import record_run, recording, registry
 
+pytestmark = pytest.mark.medium
+
 _FAKE_SESSION = '''\
-import json, os, pathlib, sys, time
+import json, os, pathlib, socket, sys, time
 module = pathlib.Path(sys.argv[1])
 (module / 'env.json').write_text(json.dumps(dict(os.environ)))
+with (module / 'sessions.jsonl').open('a') as sessions:
+    print(json.dumps(dict(os.environ)), file=sessions)
+recording = 'DF_VERIFY_CACHE_RECORD' in os.environ and (module / 'recorded_rc').exists()
+if (module / 'start_delay').exists():
+    time.sleep(float((module / 'start_delay').read_text()))
 if (module / 'progress').exists():
     sys.stdout.write((module / 'progress').read_text())
     sys.stdout.flush()
+if (module / 'park').exists():
+    parked = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    parked.connect(chr(0) + (module / 'park').read_text())
+    while parked.recv(1):
+        pass
 if (module / 'sleep').exists():
     time.sleep(float((module / 'sleep').read_text()))
-if (module / 'shard.json').exists():
+if (module / 'shard.json').exists() and 'DF_VERIFY_CACHE_RECORD_DIR' in os.environ:
     record_dir = pathlib.Path(os.environ['DF_VERIFY_CACHE_RECORD_DIR'])
     record_dir.mkdir(parents=True, exist_ok=True)
     (record_dir / f'shard-main-{os.getpid()}.json').write_text((module / 'shard.json').read_text())
-sys.stdout.write((module / 'output.txt').read_text())
-sys.exit(int((module / 'rc').read_text()))
+output, rc = ('recorded_output.txt', 'recorded_rc') if recording else ('output.txt', 'rc')
+sys.stdout.write((module / output).read_text())
+sys.exit(int((module / rc).read_text()))
 '''
 
 _FAKE_PROVISION = '''\
@@ -57,6 +75,18 @@ _RED = (
     'FAILED tests/test_b.py::test_one - AssertionError: one\n'
     '== 1 failed in 1.0s ==\n'
 )
+
+
+def _red_output(*failures: tuple[str, str]) -> str:
+    """A pytest-shaped red session's output, shaped as ``_RED``, failing each ``(node id, reason)``."""
+    return ''.join((
+        f'{"F" * len(failures)} [100%]\n',
+        '=========================== short test summary info ============================\n',
+        *(f'FAILED {node_id} - {reason}\n' for node_id, reason in failures),
+        f'== {len(failures)} failed in 1.0s ==\n',
+    ))
+
+
 _TEST_FILES = {'alpha': 'alpha/tests/test_a.py', 'beta': 'beta/tests/test_b.py'}
 _CODE_FILES = {'alpha': 'alpha/src/a.py', 'beta': 'beta/src/b.py'}
 _QUOTED = '#   | '
@@ -101,7 +131,12 @@ class _Tree:
         build_repo(root, RepoSeed(files=tuple((path, 'X = 1\n') for path in committed), message='record fixture'))
         self.registry = registry.Registry(root / 'state' / 'verify_cache.db')
 
-    def module(self, prefix: str, *, output: str, rc: int, shard: str | None = None, **settings: object) -> Path:
+    def module(
+        self, prefix: str, *, output: str, rc: int, shard: str | None = None,
+        recorded: tuple[str, int] | None = None, **settings: object,
+    ) -> Path:
+        """Declare module *prefix*: its session prints *output* and exits *rc*, or, under
+        recording, prints and exits as *recorded* says when it is given."""
         directory = self.root / prefix
         directory.mkdir(parents=True, exist_ok=True)
         (directory / 'orchestrator.yaml').write_text(yaml.safe_dump({
@@ -114,6 +149,13 @@ class _Tree:
             (directory / 'shard.json').unlink(missing_ok=True)
         else:
             (directory / 'shard.json').write_text(shard)
+        if recorded is None:
+            (directory / 'recorded_output.txt').unlink(missing_ok=True)
+            (directory / 'recorded_rc').unlink(missing_ok=True)
+        else:
+            recorded_output, recorded_rc = recorded
+            (directory / 'recorded_output.txt').write_text(recorded_output)
+            (directory / 'recorded_rc').write_text(str(recorded_rc))
         return directory
 
     def config(self) -> OrchestratorConfig:
@@ -133,6 +175,11 @@ class _Tree:
     def env_of(self, prefix: str) -> dict[str, str]:
         return json.loads((self.root / prefix / 'env.json').read_text())
 
+    def sessions(self, prefix: str) -> list[dict[str, str]]:
+        """The environ of each session *prefix* ran, in order."""
+        log = self.root / prefix / 'sessions.jsonl'
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
     async def recorded(self, prefix: str) -> set[str]:
         return set(await self.registry.test_recordings(prefix))
 
@@ -147,6 +194,79 @@ async def _record(
 ) -> tuple[int, list[str]]:
     rc = await record_run.run_record(tree.root, config or tree.config(), tree.root / 'logs', tree.registry)
     return rc, capsys.readouterr().out.splitlines()
+
+
+def _log_holding(log_root: Path, module: str, text: str) -> Path | None:
+    """The ``<module>.log`` under *log_root* that holds *text*, if any."""
+    return next((log for log in log_root.rglob(f'{module}.log') if text in log.read_text(errors='replace')), None)
+
+
+async def _record_from_logged(
+    tree: _Tree, capsys: pytest.CaptureFixture[str], module: str, logged: str,
+) -> tuple[int, list[str]]:
+    """_record with the loop clock held until *module*'s log holds *logged*, so its budget counts from there."""
+    log_root = tree.root / 'logs'
+    with held_loop_clock() as release:
+        run = asyncio.ensure_future(_record(tree, capsys))
+        try:
+            await await_off_loop(
+                lambda: _log_holding(log_root, module, logged), run, what=f'{module} logged {logged!r} under {log_root}',
+            )
+        finally:
+            release()
+            await asyncio.wait({run})
+    return run.result()
+
+
+class _ParkedSession:
+    """A fake session's park: an abstract Unix socket *name* it connects to once started and leaves at EOF."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._writer: asyncio.StreamWriter | None = None
+
+    def accept(self, _reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._writer = writer
+
+    def connected(self) -> asyncio.StreamWriter | None:
+        return self._writer
+
+    def release(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+
+
+@contextlib.asynccontextmanager
+async def _parked_session(module: Path) -> AsyncIterator[_ParkedSession]:
+    """Serve a park for *module*'s fake session, which waits there once started until released."""
+    session = _ParkedSession(f'df-session-park-{uuid.uuid4().hex}')
+    server = await asyncio.start_unix_server(session.accept, path='\0' + session.name)
+    (module / 'park').write_text(session.name)
+    try:
+        yield session
+    finally:
+        session.release()
+        server.close()
+        await server.wait_closed()
+
+
+async def _record_stepped(
+    tree: _Tree, capsys: pytest.CaptureFixture[str], module: Path, seconds: float,
+) -> tuple[int, list[str]]:
+    """_record on a loop clock held for the whole run and stepped *seconds* forward while *module*'s session is parked, then the session let finish."""
+    with held_loop_clock() as release_clock:
+        async with _parked_session(module) as session:
+            run = asyncio.ensure_future(_record(tree, capsys))
+            try:
+                await await_off_loop(session.connected, run, what=f'{module.name} session connected to {session.name}')
+                await step_held_loop_clock(seconds)
+            except BaseException:
+                release_clock()
+                raise
+            finally:
+                session.release()
+                await asyncio.wait({run})
+    return run.result()
 
 
 def _failure_line(lines: list[str], module: str) -> str:
@@ -225,12 +345,16 @@ class TestRunRecord:
     @pytest.mark.asyncio
     @pytest.mark.timing(reason='the scaled module verify timeout expiring is the behaviour under test')
     async def test_a_timed_out_module_fails_the_run_and_quotes_the_end_of_its_output(self, tree, capsys):
+        timeout_secs = 1
         alpha = tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')),
-                            verify_command_timeout_secs=2)
-        (alpha / 'progress').write_text('.. [ 40%]\nstill going in tests/test_a.py::test_two\n')
+                            verify_command_timeout_secs=timeout_secs)
+        progress = '.. [ 40%]\nstill going in tests/test_a.py::test_two\n'
+        starved_start = timeout_secs * record_run.RECORD_TIMEOUT_FACTOR + 0.5
+        (alpha / 'start_delay').write_text(str(starved_start))
+        (alpha / 'progress').write_text(progress)
         (alpha / 'sleep').write_text('60')
 
-        rc, lines = await _record(tree, capsys)
+        rc, lines = await _record_from_logged(tree, capsys, 'alpha', progress)
 
         assert rc == 1, lines
         assert 'timeout' in _failure_line(lines, 'alpha'), lines
@@ -280,13 +404,12 @@ class TestRunRecord:
     @pytest.mark.asyncio
     @pytest.mark.timing(reason='a module outliving its unscaled verify timeout is the behaviour under test')
     async def test_each_module_runs_under_its_timeout_scaled_for_the_tracer(self, tree, capsys):
+        unscaled = 6
         alpha = tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')),
-                            verify_command_timeout_secs=6)
-        (alpha / 'sleep').write_text('6.1')
+                            verify_command_timeout_secs=unscaled)
 
-        rc, lines = await _record(tree, capsys)
+        rc, lines = await _record_stepped(tree, capsys, alpha, unscaled * (1 + record_run.RECORD_TIMEOUT_FACTOR) / 2)
 
-        assert record_run.RECORD_TIMEOUT_FACTOR * 6 > 6.1 + 2
         assert rc == 0, lines
         assert await tree.recorded('alpha') == {f'{_TEST_FILES["alpha"]}::test_one'}
 
@@ -295,6 +418,134 @@ class TestRunRecord:
         _rc, lines = await _record(tree, capsys)
 
         assert lines[-1] == f'# recordings: {tree.root / "state" / "verify_cache.db"}', lines
+
+
+def _named_under(lines: list[str], header: str) -> list[str]:
+    """The red-test lines directly under *header*."""
+    after = lines[lines.index(header) + 1:]
+    return list(itertools.takewhile(lambda line: line.startswith('#   FAILED '), after))
+
+
+def _red_alpha(*names: str) -> str:
+    return _red_output(*((f'tests/test_a.py::{name}', f'AssertionError: {name}') for name in names))
+
+
+class TestRedUnderRecording:
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_red_modules_red_tests_are_rerun_unrecorded_under_the_audit_overlay(self, tree, capsys):
+        recorded_red = _red_output(('tests/test_b.py::test_one', 'AssertionError: recorded one'))
+        tree.module('beta', output=_RED, rc=1, shard=_shard(_shard_test('beta')), recorded=(recorded_red, 1))
+
+        await _record(tree, capsys)
+
+        recording_session, rerun = tree.sessions('beta')
+        assert recording_session[recording.RECORD_ENV] == '1'
+        assert not {recording.RECORD_ENV, recording.RECORD_DIR_ENV, recording.COVERAGE_ENV} & rerun.keys(), rerun
+        assert (rerun['DF_VERIFY_CACHE'], rerun['DF_VERIFY_ROLE']) == ('off', 'merge')
+        assert len(tree.sessions('alpha')) == 1
+        logs = list((tree.root / 'logs').rglob('beta.log'))
+        assert sorted('recorded one' in log.read_text() for log in logs) == [False, True], logs
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_module_red_unrecorded_too_is_not_recorded_and_names_its_red_tests(self, tree, capsys):
+        tree.module('beta', output=_RED, rc=1, shard=_shard(_shard_test('beta')))
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 0, lines
+        assert _named_under(lines, '# beta: not recorded: its session ended red (rc=1)') == [
+            '#   FAILED beta:tests/test_b.py:test_one - AssertionError: one',
+        ], lines
+        assert not [line for line in lines if '::' in line], lines
+        assert await tree.recorded('beta') == set()
+        assert await tree.recorded('alpha') == {f'{_TEST_FILES["alpha"]}::test_one'}
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_red_test_the_rerun_names_from_the_tree_root_is_its_module_relative_red_test(self, tree, capsys):
+        tree.module(
+            'alpha', output=_red_output(('alpha/tests/test_a.py::test_one', 'AssertionError: test_one')), rc=1,
+            shard=_shard(_shard_test('alpha')), recorded=(_red_alpha('test_one'), 1),
+        )
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 0, lines
+        assert _named_under(lines, '# alpha: not recorded: its session ended red (rc=1)') == [
+            '#   FAILED alpha:tests/test_a.py:test_one - AssertionError: test_one',
+        ], lines
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_test_red_under_recording_but_green_rerun_alone_unrecorded_fails_the_run_and_is_named(
+        self, tree, capsys,
+    ):
+        timed_out = _red_output(('tests/test_a.py::test_one', 'Failed: Timeout >300.0s'))
+        tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')), recorded=(timed_out, 1))
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        failure = _failure_line(lines, 'alpha')
+        assert '1 red under recording, green rerun alone unrecorded' in failure, lines
+        assert _named_under(lines, failure) == [
+            '#   FAILED alpha:tests/test_a.py:test_one - Failed: Timeout >300.0s',
+        ], lines
+        assert not any(line.startswith('# alpha: not recorded') for line in lines), lines
+        assert await tree.recorded('alpha') == set()
+        assert await tree.recorded('beta') == {f'{_TEST_FILES["beta"]}::test_one'}
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_only_the_tests_green_rerun_alone_unrecorded_are_named_beside_ones_red_there_too(
+        self, tree, capsys,
+    ):
+        tree.module(
+            'alpha', output=_red_alpha('test_one'), rc=1, shard=_shard(_shard_test('alpha')),
+            recorded=(_red_alpha('test_one', 'test_two'), 1),
+        )
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        failure = _failure_line(lines, 'alpha')
+        assert '1 red under recording, green rerun alone unrecorded' in failure, lines
+        assert _named_under(lines, failure) == [
+            '#   FAILED alpha:tests/test_a.py:test_two - AssertionError: test_two',
+        ], lines
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_red_module_whose_unrecorded_rerun_reaches_no_verdict_fails_the_run(self, tree, capsys):
+        tree.module(
+            'alpha', output='INTERNALERROR> boom\n', rc=3, shard=_shard(_shard_test('alpha')),
+            recorded=(_red_alpha('test_one'), 1),
+        )
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        failure = _failure_line(lines, 'alpha')
+        assert 'rerun unrecorded' in failure and 'rc=3' in failure, lines
+        assert _named_under(lines, failure) == [
+            '#   FAILED alpha:tests/test_a.py:test_one - AssertionError: test_one',
+        ], lines
+        assert _tail_under(lines, 'alpha') == [f'{_QUOTED}INTERNALERROR> boom'], lines
+
+    @pytest.mark.defect('12728')
+    @pytest.mark.asyncio
+    async def test_a_red_test_the_audit_cannot_run_fails_the_run_and_is_named(self, tree, capsys):
+        gone = _red_output(('tests/test_gone.py::test_x', 'AssertionError: gone'))
+        tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')), recorded=(gone, 1))
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        assert 'cannot be rerun unrecorded' in _failure_line(lines, 'alpha'), lines
+        assert '#   alpha:tests/test_gone.py:test_x: unrunnable (no_such_file)' in lines, lines
+        assert len(tree.sessions('alpha')) == 1
 
 
 def _cli(*args: str) -> Any:
@@ -352,15 +603,19 @@ def _committed_config(monkeypatch: pytest.MonkeyPatch) -> OrchestratorConfig:
     return OrchestratorConfig()
 
 
-class TestCommittedRecordLaneEntry:
-    def test_the_lane_records_uncached_against_the_heads_own_config(self, monkeypatch):
-        entries = [
-            entry for entry in _committed_config(monkeypatch).git.offline_lane_commands
-            if entry.enabled and entry.name == record_run.RECORD_COMMAND
-        ]
+def _committed_record_entry(config: OrchestratorConfig) -> LaneCommand:
+    entries = [entry for entry in config.git.offline_lane_commands if entry.name == record_run.RECORD_COMMAND]
+    assert len(entries) == 1, entries
+    return entries[0]
 
-        assert len(entries) == 1, entries
-        entry = entries[0]
+
+class TestCommittedRecordLaneEntry:
+    def test_the_lane_entry_is_switched_off_until_the_recorder_is_rebuilt(self, monkeypatch):
+        assert _committed_record_entry(_committed_config(monkeypatch)).enabled is False
+
+    def test_the_lane_records_uncached_against_the_heads_own_config(self, monkeypatch):
+        entry = _committed_record_entry(_committed_config(monkeypatch))
+
         assert entry.command.startswith('DF_VERIFY_CACHE=off '), entry.command
         assert 'PROJECT_ROOT="$PWD"' in entry.command, entry.command
         assert (
@@ -371,7 +626,7 @@ class TestCommittedRecordLaneEntry:
 
     def test_repo_state_enforcement_stays_off_until_the_markers_land(self, monkeypatch):
         config = _committed_config(monkeypatch)
-        entry = next(entry for entry in config.git.offline_lane_commands if entry.name == record_run.RECORD_COMMAND)
+        entry = _committed_record_entry(config)
 
         assert plugin.ENFORCE_ENV not in entry.command
         assert plugin.ENFORCE_ENV not in config.verify_env

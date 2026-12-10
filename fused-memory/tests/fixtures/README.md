@@ -1541,3 +1541,38 @@ recorded prefix, which is all the audit kept.
 Do not regenerate. The source line is an append-only audit record of one
 incident. Edit nothing under `record`; a change there would make the fixture
 evidence of something that did not happen.
+
+---
+
+## `reify_dead_letter_55091_content.txt`
+
+The verbatim `content` of `reify` durable-queue item 55091 (operation
+`add_memory_graphiti`, write_op `06565bc6-065f-4cec-8cb8-e92a41544ae3`):
+the heuristic-14 decision reify task 10977 recorded. It is 2,276 characters
+(2,278 bytes of UTF-8, no trailing newline), sha256 prefix `6dbe3dda2918a9c9`.
+It is not long, but it is entity-dense: about 40 module, file and task
+identifiers, so Graphiti's extraction and resolution pipeline for it runs
+past a fixed 120 s budget.
+
+Consumed by `fused-memory/tests/test_add_memory_long_graphiti_write.py`
+(task 12974), which replays it through `MemoryService.add_memory` against a
+Graphiti double slower than the queue's first-attempt budget. Tests read it
+with `Path.read_text(encoding='utf-8')`.
+
+### Provenance
+
+Extracted read-only on 2026-12-06 from
+`/home/leo/src/dark-factory/data/queue/write_queue.db`, as
+`json.loads(payload)['content']` of the row `id = 55091`. The item was
+dead-lettered twice on 2026-12-04, each time after 12 attempts that failed
+with `TimeoutError: `. `write_journal.backend_ops` shows every Graphiti
+`add_episode` attempt cancelled at about 120 s by the queue's attempt budget.
+The dead letter was filed as escalation `esc-durable-write-dead-letter-180`
+and as task 12974.
+
+### Regenerating
+
+Do not edit or re-wrap the file. If it is lost, re-extract it over a
+read-only connection
+(`sqlite3.connect('file:/home/leo/src/dark-factory/data/queue/write_queue.db?mode=ro', uri=True)`).
+Never replay or delete that row from a test or a fixture script.

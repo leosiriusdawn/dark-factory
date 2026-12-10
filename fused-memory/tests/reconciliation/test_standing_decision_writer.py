@@ -15,7 +15,7 @@ import pytest_asyncio
 from _code_writer_links import assert_writes_c5
 
 from fused_memory.models.memory import AddMemoryResponse
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.standing_decision_constants import (
     EXPIRY_REASON_GROWTH,
     EXPIRY_REASON_MERGE,
@@ -357,7 +357,7 @@ async def writer_memory_service(tmp_path):
     service.get_memory_by_id = AsyncMock(return_value=None)
     service.get_memories_by_metadata = AsyncMock(return_value=[])
     service.add_memory = AsyncMock(return_value=AddMemoryResponse(memory_ids=['mirror-id']))
-    service.graphiti.get_valid_edges_for_node = AsyncMock(
+    service.valid_edges_for_node = AsyncMock(
         return_value=[{'uuid': 'e1'}, {'uuid': 'e2'}]
     )
     try:
@@ -388,9 +388,9 @@ class TestWriteEntityStandingDecision:
         assert result['status'] == 'written'
         assert result['edge_count_at_decision'] == 2
 
-        # Graphiti sampled with the exact (uuid, group_id) shape.
-        service.graphiti.get_valid_edges_for_node.assert_called_once_with(
-            _ENTITY_UUID, group_id=_PROJECT_ID
+        # The live edge count sampled with the exact (uuid, project_id) shape.
+        service.valid_edges_for_node.assert_called_once_with(
+            _ENTITY_UUID, project_id=_PROJECT_ID
         )
 
         rows = await service.recon_ledger.list_entity_standing_decisions(_PROJECT_ID)
@@ -462,7 +462,7 @@ class TestWriteEntityStandingDecision:
 
         rows = await service.recon_ledger.list_entity_standing_decisions(_PROJECT_ID)
         assert rows == []
-        service.graphiti.get_valid_edges_for_node.assert_not_called()
+        service.valid_edges_for_node.assert_not_called()
         service.add_memory.assert_not_called()
 
     @pytest.mark.asyncio
@@ -470,7 +470,7 @@ class TestWriteEntityStandingDecision:
         """A graphiti edge-count sampling failure RAISES (loud-over-silent) — no
         poisoned row, no mem0 mirror."""
         service = writer_memory_service
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        service.valid_edges_for_node = AsyncMock(
             side_effect=RuntimeError('graphiti unavailable')
         )
         with pytest.raises(RuntimeError):
@@ -518,7 +518,7 @@ class TestWriteEntityStandingDecision:
         service.add_memory = AsyncMock(
             return_value=AddMemoryResponse(memory_ids=['mirror-id'])
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        service.valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': 'e1'}]
         )
         with pytest.raises(LedgerUnavailable):
@@ -531,7 +531,7 @@ class TestWriteEntityStandingDecision:
                 authorized_by='operator-x',
             )
         # Fail-fast: no edge-count sampling and no best-effort mem0 mirror ran.
-        service.graphiti.get_valid_edges_for_node.assert_not_called()
+        service.valid_edges_for_node.assert_not_called()
         service.add_memory.assert_not_called()
 
 

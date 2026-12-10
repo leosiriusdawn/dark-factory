@@ -122,17 +122,17 @@ def _seed_core_and_saturation_fixture(conn: sqlite3.Connection, run_id: str = 'r
             (timestamp, run_id, task_id, event_type, role, json.dumps(data)),
         )
 
-    # simple_task: max_turns=30, invocation_end turns=30 and turns=12 -> 1/2 = 0.5
+    # simple_task: max_turns=30, invocation_end agentic_turns=30 and 12 -> 1/2 = 0.5
     evt('t1', 'routing_decision', 'simple_task', {'max_turns': 30}, '2026-05-10T08:00:00+00:00')
-    evt('t1', 'invocation_end', 'simple_task', {'turns': 30}, '2026-05-10T08:01:00+00:00')
-    evt('t2', 'invocation_end', 'simple_task', {'turns': 12}, '2026-05-10T08:02:00+00:00')
-    # architect: max_turns=60, invocation_end turns=20 -> 0/1 = 0.0
+    evt('t1', 'invocation_end', 'simple_task', {'turns': 30, 'agentic_turns': 30}, '2026-05-10T08:01:00+00:00')
+    evt('t2', 'invocation_end', 'simple_task', {'turns': 12, 'agentic_turns': 12}, '2026-05-10T08:02:00+00:00')
+    # architect: max_turns=60, invocation_end agentic_turns=20 -> 0/1 = 0.0
     evt('t3', 'routing_decision', 'architect', {'max_turns': 60}, '2026-05-10T09:00:00+00:00')
-    evt('t3', 'invocation_end', 'architect', {'turns': 20}, '2026-05-10T09:01:00+00:00')
+    evt('t3', 'invocation_end', 'architect', {'turns': 20, 'agentic_turns': 20}, '2026-05-10T09:01:00+00:00')
     # no_max_turns_role: invocation_end rows but no routing_decision -> None
-    evt('t4', 'invocation_end', 'no_max_turns_role', {'turns': 5}, '2026-05-10T10:00:00+00:00')
+    evt('t4', 'invocation_end', 'no_max_turns_role', {'turns': 5, 'agentic_turns': 5}, '2026-05-10T10:00:00+00:00')
     # Out-of-window invocation_end — must be excluded.
-    evt('t5', 'invocation_end', 'simple_task', {'turns': 999}, '2026-05-09T00:00:00+00:00')
+    evt('t5', 'invocation_end', 'simple_task', {'turns': 999, 'agentic_turns': 999}, '2026-05-09T00:00:00+00:00')
 
 
 @pytest.fixture()
@@ -210,6 +210,50 @@ class TestGetModelRoleRollup:
         assert saturation['no_max_turns_role'] is None
 
     @pytest.mark.asyncio
+    async def test_turn_cap_saturation_compares_agentic_turns_not_the_cli_num_turns(
+        self, tmp_path,
+    ) -> None:
+        """Mirrors test_digest.py's agentic_turns case: the CLI's num_turns
+        counts tool results, so only agentic_turns is compared with the cap,
+        and a legacy row without it counts in neither numerator nor
+        denominator."""
+        db_path = tmp_path / 'agentic.db'
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(MODEL_ROLE_SCHEMA)
+            conn.executemany(
+                'INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) '
+                "VALUES (?, 'run-t', 't1', ?, ?, ?)",
+                [
+                    ('2026-05-10T08:00:00+00:00', 'routing_decision', 'implementer',
+                     json.dumps({'max_turns': 120})),
+                    ('2026-05-10T08:01:00+00:00', 'invocation_end', 'implementer',
+                     json.dumps({'turns': 134, 'agentic_turns': 113})),  # miss
+                    ('2026-05-10T08:02:00+00:00', 'invocation_end', 'implementer',
+                     json.dumps({'turns': 121, 'agentic_turns': 120})),  # hit
+                    ('2026-05-10T08:03:00+00:00', 'invocation_end', 'implementer',
+                     json.dumps({'turns': 999})),  # legacy: not comparable
+                    ('2026-05-10T09:00:00+00:00', 'routing_decision', 'legacy_only_role',
+                     json.dumps({'max_turns': 10})),
+                    ('2026-05-10T09:01:00+00:00', 'invocation_end', 'legacy_only_role',
+                     json.dumps({'turns': 50})),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        async with aiosqlite.connect(str(db_path)) as aconn:
+            aconn.row_factory = aiosqlite.Row
+            via_get = await get_model_role_rollup(aconn, days=DAYS, now=NOW)
+            via_aggregate = await aggregate_model_role_rollup([aconn], days=DAYS, now=NOW)
+
+        for result in (via_get, via_aggregate):
+            saturation = result['turn_cap_saturation']
+            assert saturation['implementer'] == pytest.approx(0.5)
+            assert 'legacy_only_role' not in saturation
+
+    @pytest.mark.asyncio
     async def test_none_db_returns_empty_rollup(self) -> None:
         """Fail-open: db=None returns the empty rollup shape, never raises."""
         result = await get_model_role_rollup(None, days=DAYS, now=NOW)
@@ -260,8 +304,8 @@ def two_model_role_dbs(tmp_path):
             "INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) "
             "VALUES (?, 'run-a', 'ta1', 'invocation_end', 'simple_task', ?)",
             [
-                ('2026-05-10T08:01:00+00:00', json.dumps({'turns': 10})),  # hit
-                ('2026-05-10T08:02:00+00:00', json.dumps({'turns': 2})),   # miss
+                ('2026-05-10T08:01:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                ('2026-05-10T08:02:00+00:00', json.dumps({'turns': 2, 'agentic_turns': 2})),   # miss
             ],
         )
         conn.commit()
@@ -292,10 +336,10 @@ def two_model_role_dbs(tmp_path):
             "INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) "
             "VALUES (?, 'run-b', 'tb1', 'invocation_end', 'simple_task', ?)",
             [
-                ('2026-05-10T09:01:00+00:00', json.dumps({'turns': 10})),  # hit
-                ('2026-05-10T09:02:00+00:00', json.dumps({'turns': 10})),  # hit
-                ('2026-05-10T09:03:00+00:00', json.dumps({'turns': 10})),  # hit
-                ('2026-05-10T09:04:00+00:00', json.dumps({'turns': 2})),   # miss
+                ('2026-05-10T09:01:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                ('2026-05-10T09:02:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                ('2026-05-10T09:03:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                ('2026-05-10T09:04:00+00:00', json.dumps({'turns': 2, 'agentic_turns': 2})),   # miss
             ],
         )
         conn.commit()
@@ -378,8 +422,8 @@ class TestAggregateModelRoleRollup:
                 "INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) "
                 "VALUES (?, 'run-a', 'ta1', 'invocation_end', 'simple_task', ?)",
                 [
-                    ('2026-05-10T08:01:00+00:00', json.dumps({'turns': 10})),  # hit
-                    ('2026-05-10T08:02:00+00:00', json.dumps({'turns': 10})),  # hit
+                    ('2026-05-10T08:01:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
+                    ('2026-05-10T08:02:00+00:00', json.dumps({'turns': 10, 'agentic_turns': 10})),  # hit
                 ],
             )
             conn.commit()
@@ -396,9 +440,9 @@ class TestAggregateModelRoleRollup:
                 "INSERT INTO events (timestamp, run_id, task_id, event_type, role, data) "
                 "VALUES (?, 'run-b', 'tb1', 'invocation_end', 'simple_task', ?)",
                 [
-                    ('2026-05-10T09:01:00+00:00', json.dumps({'turns': 1})),
-                    ('2026-05-10T09:02:00+00:00', json.dumps({'turns': 1})),
-                    ('2026-05-10T09:03:00+00:00', json.dumps({'turns': 1})),
+                    ('2026-05-10T09:01:00+00:00', json.dumps({'turns': 1, 'agentic_turns': 1})),
+                    ('2026-05-10T09:02:00+00:00', json.dumps({'turns': 1, 'agentic_turns': 1})),
+                    ('2026-05-10T09:03:00+00:00', json.dumps({'turns': 1, 'agentic_turns': 1})),
                 ],
             )
             conn.commit()
@@ -475,8 +519,8 @@ def _seed_saturation_hit_at(conn: sqlite3.Connection, timestamp: str) -> None:
         "VALUES (?, 'run-w', 'tw', ?, 'simple_task', ?)",
         [
             ('2026-05-10T12:00:00+00:00', 'routing_decision', json.dumps({'max_turns': 10})),
-            ('2026-05-10T12:01:00+00:00', 'invocation_end', json.dumps({'turns': 1})),
-            (timestamp, 'invocation_end', json.dumps({'turns': 10})),
+            ('2026-05-10T12:01:00+00:00', 'invocation_end', json.dumps({'turns': 1, 'agentic_turns': 1})),
+            (timestamp, 'invocation_end', json.dumps({'turns': 10, 'agentic_turns': 10})),
         ],
     )
 

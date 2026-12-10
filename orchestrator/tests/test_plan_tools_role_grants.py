@@ -186,23 +186,33 @@ def test_the_plan_tools_family_is_exactly_the_roles_tested_here():
     [
         pytest.param(
             ARCHITECT,
-            {'create_plan', 'add_plan_step', 'confirm_plan', 'supersede_design_decision', *_DECLARATION_TOOLS},
-            {'mark_step_done', 'record_step_deviation'}, id='architect',
+            {
+                'create_plan', 'add_plan_step', 'confirm_plan', 'supersede_design_decision',
+                'record_premise_correction', *_DECLARATION_TOOLS,
+            },
+            {'mark_step_done', 'record_step_deviation', 'close_grant_step_unchanged'}, id='architect',
         ),
         pytest.param(
-            IMPLEMENTER, {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file'},
-            {'create_plan', 'confirm_plan', 'supersede_design_decision', *_DECLARATION_TOOLS},
+            IMPLEMENTER,
+            {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file', 'close_grant_step_unchanged'},
+            {
+                'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction',
+                *_DECLARATION_TOOLS,
+            },
             id='implementer',
         ),
         pytest.param(
             DEBUGGER, {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file'},
-            {'create_plan', 'confirm_plan', 'supersede_design_decision', *_DECLARATION_TOOLS},
+            {
+                'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction',
+                'close_grant_step_unchanged', *_DECLARATION_TOOLS,
+            },
             id='debugger',
         ),
         pytest.param(
             SIMPLE_TASK,
             {'create_plan', 'confirm_plan', 'mark_step_done', 'supersede_design_decision', *_DECLARATION_TOOLS},
-            {'record_step_deviation'}, id='simple_task',
+            {'record_step_deviation', 'record_premise_correction'}, id='simple_task',
         ),
     ],
 )
@@ -221,7 +231,7 @@ async def test_a_dispatch_exposes_exactly_its_roles_plan_tools_allowlist(tmp_pat
     await _seed_plan(artifacts)
     config = compose_invocation_mcp_config(
         role, mcp=None, escalation_url=None, cwd=worktree, task_root=artifacts.task_root,
-        strict_mcp_config=False,
+        strict_mcp_config=False, sandboxed=role.sandboxed,
     )
     assert config is not None
     args = config['mcpServers']['plan-tools']['args']

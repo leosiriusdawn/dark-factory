@@ -48,6 +48,7 @@ class TestSchedulerCallbacksDataclass:
         assert callbacks.read_already_landed_tick_view is None
         assert callbacks.read_pending_escalations_by_task is None
         assert callbacks.allowance_reserve_refusal is None
+        assert callbacks.auto_eval_pair_gate is None
 
     def test_field_set_is_exact(self):
         field_names = {f.name for f in dataclasses.fields(SchedulerCallbacks)}
@@ -65,6 +66,7 @@ class TestSchedulerCallbacksDataclass:
             'read_already_landed_tick_view',
             'read_pending_escalations_by_task',
             'allowance_reserve_refusal',
+            'auto_eval_pair_gate',
         }
 
     def test_is_frozen(self):
@@ -361,6 +363,11 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         scheduler.lock_table.try_acquire('T1', ['backend'])
         assert scheduler.is_actively_held('T1') is True
 
+    def test_is_actively_held_true_for_a_keyless_lock_holder(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.lock_table.try_acquire('G', [])
+        assert scheduler.is_actively_held('G') is True
+
     def test_is_actively_held_true_when_only_recent_cancel_stamp(self):
         scheduler = Scheduler(OrchestratorConfig())
         scheduler.note_workflow_cancelled('T1')
@@ -373,6 +380,48 @@ class TestWorkflowCancelGraceAndActivelyHeld:
         scheduler.note_workflow_cancelled('other-cancelled-task')
 
         assert scheduler.is_actively_held('T1') is False
+
+    @staticmethod
+    def _assert_scalar_agrees_with_set(scheduler: Scheduler, *tids: str) -> None:
+        held = scheduler.held_task_ids()
+        for tid in tids:
+            assert scheduler.is_actively_held(tid) is (tid in held)
+
+    def test_held_task_ids_empty_by_default(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        assert scheduler.held_task_ids() == frozenset()
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+    def test_held_task_ids_contains_a_dispatched_task(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler._dispatched.add('T1')
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1', 'T2')
+
+    def test_held_task_ids_contains_a_lock_holder_that_was_never_dispatched(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler.lock_table.try_acquire('T1', ['backend'])
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1', 'T2')
+
+    def test_held_task_ids_holds_a_cancelled_task_only_inside_the_grace_window(self):
+        clock = {'t': 1000.0}
+        scheduler = Scheduler(OrchestratorConfig(), time_source=lambda: clock['t'])
+        scheduler.note_workflow_cancelled('T1')
+        assert scheduler.held_task_ids() == frozenset({'T1'})
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+        clock['t'] = 1000.0 + scheduler._RECONCILE_CANCEL_GRACE_S
+        assert scheduler.held_task_ids() == frozenset()
+        self._assert_scalar_agrees_with_set(scheduler, 'T1')
+
+    def test_held_task_ids_is_the_union_of_every_form(self):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler._dispatched.add('dispatched')
+        scheduler.lock_table.try_acquire('locked', ['backend'])
+        scheduler.note_workflow_cancelled('cancelled')
+        assert scheduler.held_task_ids() == frozenset({'dispatched', 'locked', 'cancelled'})
+        self._assert_scalar_agrees_with_set(scheduler, 'dispatched', 'locked', 'cancelled', 'idle')
 
 
 class TestMergePhaseGraceTracking:

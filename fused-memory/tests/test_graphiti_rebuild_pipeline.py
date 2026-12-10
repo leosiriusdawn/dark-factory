@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _fm_helpers import COMPLETE_READ, complete_paged_read, make_rebuild_detail
+from _injected_backends import injected_backends
 
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_SHORT_READ,
@@ -25,9 +26,9 @@ from fused_memory.backends.graphiti_client import (
     StaleSummaryResult,
 )
 
-#: The logger the service hands both stale probes, detect_stale_with_edges and
-#: detect_stale_dry_run, for the policy warning.
-_SERVICE_LOG = logging.getLogger('fused_memory.services.memory_service')
+#: The logger rebuild_entity_summaries hands both stale probes,
+#: detect_stale_with_edges and detect_stale_dry_run, for the policy warning.
+_MUTATIONS_LOG = logging.getLogger('fused_memory.services.graph_mutations')
 
 
 def _make_svc(mock_config, build_memory_service):
@@ -417,9 +418,9 @@ class TestRebuildEntitySummariesForceDryRun:
     def _setup_force_dry_run(self, mock_config, build_memory_service, entities):
         """Wire a service for force=True dry_run=True tests."""
         svc = _make_svc(mock_config, build_memory_service)
-        svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=(entities, complete_paged_read()))
-        svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
-        svc.graphiti.rebuild_entity_from_edges = AsyncMock()
+        injected_backends(svc).graphiti.enumerate_entity_nodes = AsyncMock(return_value=(entities, complete_paged_read()))
+        injected_backends(svc).graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
+        injected_backends(svc).graphiti.rebuild_entity_from_edges = AsyncMock()
         return svc
 
     # ------------------------------------------------------------------
@@ -435,9 +436,9 @@ class TestRebuildEntitySummariesForceDryRun:
 
         await svc.rebuild_entity_summaries(project_id='test', force=True, dry_run=True)
 
-        svc.graphiti.enumerate_all_valid_edges.assert_not_awaited()  # type: ignore[attr-defined]
-        svc.graphiti.rebuild_entity_from_edges.assert_not_awaited()  # type: ignore[attr-defined]
-        svc.graphiti.enumerate_entity_nodes.assert_awaited_once()  # type: ignore[attr-defined]
+        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.enumerate_entity_nodes.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_force_dry_run_returns_correct_aggregate(self, mock_config, build_memory_service):
@@ -461,8 +462,8 @@ class TestRebuildEntitySummariesForceDryRun:
         assert len(result['details']) == len(entities)  # length guard: clear diff before per-element check
         assert result['details'] == expected_details
         assert result['errors'] + result['rebuilt'] + result['skipped'] == result['stale_entities']
-        svc.graphiti.rebuild_entity_from_edges.assert_not_awaited()  # type: ignore[attr-defined]
-        svc.graphiti.enumerate_all_valid_edges.assert_not_awaited()  # type: ignore[attr-defined]
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_force_no_dry_run_calls_enumerate_all_valid_edges(
@@ -470,16 +471,16 @@ class TestRebuildEntitySummariesForceDryRun:
     ):
         """Positive complement: force=True, dry_run=False calls enumerate_all_valid_edges exactly once."""
         svc = _make_svc(mock_config, build_memory_service)
-        svc.graphiti.enumerate_entity_nodes = AsyncMock(return_value=(make_stale_list(), complete_paged_read()))
-        svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
-        svc.graphiti.rebuild_entity_from_edges = AsyncMock(
+        injected_backends(svc).graphiti.enumerate_entity_nodes = AsyncMock(return_value=(make_stale_list(), complete_paged_read()))
+        injected_backends(svc).graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
+        injected_backends(svc).graphiti.rebuild_entity_from_edges = AsyncMock(
             return_value=make_rebuild_detail('u1', 'Alice')
         )
 
         await svc.rebuild_entity_summaries(project_id='test', force=True, dry_run=False)
 
-        svc.graphiti.enumerate_all_valid_edges.assert_awaited_once_with(group_id='test')
-        assert svc.graphiti.rebuild_entity_from_edges.await_count == 2
+        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_awaited_once_with(group_id='test')
+        assert injected_backends(svc).graphiti.rebuild_entity_from_edges.await_count == 2
 
 
 # ---------------------------------------------------------------------------
@@ -503,8 +504,8 @@ class TestRebuildEntitySummariesDataFlow:
             stale=stale_list, all_edges=all_edges, total_count=10,
             entities_completeness=COMPLETE_READ, edges_completeness=COMPLETE_READ,
         )
-        svc.graphiti.detect_stale_with_edges = AsyncMock(return_value=detect_result)
-        svc.graphiti.rebuild_entity_from_edges = AsyncMock(
+        injected_backends(svc).graphiti.detect_stale_with_edges = AsyncMock(return_value=detect_result)
+        injected_backends(svc).graphiti.rebuild_entity_from_edges = AsyncMock(
             return_value=make_rebuild_detail(
                 'u1', 'Alice', old_summary='old', new_summary='Alice knows Bob', edge_count=1
             )
@@ -532,7 +533,7 @@ class TestRebuildEntitySummariesDataFlow:
         svc = _make_svc(mock_config, build_memory_service)
         stale_list = make_stale_list(alice_summary='old A', bob_summary='old B')
         # Mock detect_stale_dry_run: total_count deliberately differs from len(stale)
-        svc.graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
+        injected_backends(svc).graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
             stale=stale_list, total_count=7, entities_completeness=COMPLETE_READ,
         ))
 
@@ -552,14 +553,14 @@ class TestRebuildEntitySummariesDataFlow:
         the rebuild loop that would consume the edge map.
         """
         svc = _make_svc(mock_config, build_memory_service)
-        svc.graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
+        injected_backends(svc).graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
             stale=[], total_count=1, entities_completeness=COMPLETE_READ,
         ))
-        svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
+        injected_backends(svc).graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
 
         await svc.rebuild_entity_summaries(project_id='test', force=False, dry_run=True)
 
-        svc.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_force_false_no_dry_run_still_fetches_edge_map(self, mock_config, build_memory_service):
@@ -571,7 +572,7 @@ class TestRebuildEntitySummariesDataFlow:
         routes ALL force=False calls through the cheap dry_run probe.
         """
         svc = _make_svc(mock_config, build_memory_service)
-        svc.graphiti.detect_stale_with_edges = AsyncMock(
+        injected_backends(svc).graphiti.detect_stale_with_edges = AsyncMock(
             return_value=StaleSummaryResult(
                 stale=[{'uuid': 'u1', 'name': 'Alice', 'summary': 'some summary'}],
                 all_edges={'u1': []},
@@ -580,17 +581,17 @@ class TestRebuildEntitySummariesDataFlow:
                 edges_completeness=COMPLETE_READ,
             )
         )
-        svc.graphiti.detect_stale_dry_run = AsyncMock()
-        svc.graphiti.rebuild_entity_from_edges = AsyncMock(
+        injected_backends(svc).graphiti.detect_stale_dry_run = AsyncMock()
+        injected_backends(svc).graphiti.rebuild_entity_from_edges = AsyncMock(
             return_value=make_rebuild_detail('u1', 'Alice', old_summary='some summary')
         )
 
         await svc.rebuild_entity_summaries(project_id='test', force=False, dry_run=False)
 
-        svc.graphiti.detect_stale_with_edges.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+        injected_backends(svc).graphiti.detect_stale_with_edges.assert_awaited_once_with(
+            group_id='test', log=_MUTATIONS_LOG
         )
-        svc.graphiti.detect_stale_dry_run.assert_not_awaited()
+        injected_backends(svc).graphiti.detect_stale_dry_run.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_force_false_dry_run_fetches_edges_per_entity(self, mock_config, make_stale_list, build_memory_service):
@@ -603,21 +604,21 @@ class TestRebuildEntitySummariesDataFlow:
         """
         svc = _make_svc(mock_config, build_memory_service)
         stale_list = make_stale_list(alice_summary='some summary 1', bob_summary='some summary 2')
-        svc.graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
+        injected_backends(svc).graphiti.detect_stale_dry_run = AsyncMock(return_value=StaleProbeResult(
             stale=stale_list, total_count=2, entities_completeness=COMPLETE_READ,
         ))
-        svc.graphiti.detect_stale_with_edges = AsyncMock()
-        svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
+        injected_backends(svc).graphiti.detect_stale_with_edges = AsyncMock()
+        injected_backends(svc).graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
 
         result = await svc.rebuild_entity_summaries(project_id='test', force=False, dry_run=True)
 
         # Service dispatches to detect_stale_dry_run for force=False+dry_run=True
-        svc.graphiti.detect_stale_dry_run.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+        injected_backends(svc).graphiti.detect_stale_dry_run.assert_awaited_once_with(
+            group_id='test', log=_MUTATIONS_LOG
         )
-        svc.graphiti.detect_stale_with_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.detect_stale_with_edges.assert_not_awaited()
         # Bulk edge fetch must NOT be issued
-        svc.graphiti.enumerate_all_valid_edges.assert_not_awaited()
+        injected_backends(svc).graphiti.enumerate_all_valid_edges.assert_not_awaited()
         # Result reflects dry_run short-circuit: both stale entities skipped, none rebuilt
         assert result['total_entities'] == 2
         assert result['rebuilt'] == 0
@@ -640,14 +641,14 @@ class TestRebuildEntitySummariesErrorHandling:
         into result['errors'] and result['details'] with status='error'.
         """
         svc = _make_svc(mock_config, build_memory_service)
-        svc.graphiti.enumerate_entity_nodes = AsyncMock(
+        injected_backends(svc).graphiti.enumerate_entity_nodes = AsyncMock(
             return_value=([
                 {'uuid': 'u1', 'name': 'Alice', 'summary': 'stale summary'},
             ], complete_paged_read())
         )
-        svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
+        injected_backends(svc).graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({}, complete_paged_read()))
         # Simulate rebuild_entity_from_edges failing for this entity
-        svc.graphiti.rebuild_entity_from_edges = AsyncMock(side_effect=RuntimeError('boom'))
+        injected_backends(svc).graphiti.rebuild_entity_from_edges = AsyncMock(side_effect=RuntimeError('boom'))
 
         result = await svc.rebuild_entity_summaries(project_id='test', force=True, dry_run=False)
 
@@ -673,7 +674,7 @@ class TestRebuildEntitySummariesErrorHandling:
         loop that is the core value of return_exceptions=True.
         """
         svc = _make_svc(mock_config, build_memory_service)
-        svc.graphiti.enumerate_entity_nodes = AsyncMock(
+        injected_backends(svc).graphiti.enumerate_entity_nodes = AsyncMock(
             return_value=(
                 make_stale_list(alice_summary='stale summary', bob_summary='stale summary 2'),
                 complete_paged_read(),
@@ -684,8 +685,8 @@ class TestRebuildEntitySummariesErrorHandling:
             {'uuid': 'e-2', 'fact': 'fact2', 'name': 'knows'},
             {'uuid': 'e-3', 'fact': 'fact3', 'name': 'knows'},
         ]
-        svc.graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({'u2': u2_edges}, complete_paged_read()))
-        svc.graphiti.rebuild_entity_from_edges = AsyncMock(
+        injected_backends(svc).graphiti.enumerate_all_valid_edges = AsyncMock(return_value=({'u2': u2_edges}, complete_paged_read()))
+        injected_backends(svc).graphiti.rebuild_entity_from_edges = AsyncMock(
             side_effect=[
                 RuntimeError('boom'),
                 make_rebuild_detail(
@@ -726,10 +727,10 @@ class TestRebuildEntitySummariesErrorHandling:
         # 2. fixture→kwarg: assert_any_call(old_summary='stale summary 2') below proves
         #    the node read's [i]['summary'] is forwarded as the old_summary kwarg to
         #    rebuild_entity_from_edges — independent of whatever the mock returns.
-        svc.graphiti.rebuild_entity_from_edges.assert_any_call(
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_any_call(
             'u2', 'Bob', u2_edges, group_id='test', old_summary='stale summary 2'
         )
-        svc.graphiti.rebuild_entity_from_edges.assert_any_call(
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_any_call(
             'u1', 'Alice', [], group_id='test', old_summary='stale summary'
         )
 
@@ -757,8 +758,8 @@ class TestRebuildEntitySummariesErrorHandling:
             entities_completeness=COMPLETE_READ,
             edges_completeness=COMPLETE_READ,
         )
-        svc.graphiti.detect_stale_with_edges = AsyncMock(return_value=detect_result)
-        svc.graphiti.rebuild_entity_from_edges = AsyncMock(
+        injected_backends(svc).graphiti.detect_stale_with_edges = AsyncMock(return_value=detect_result)
+        injected_backends(svc).graphiti.rebuild_entity_from_edges = AsyncMock(
             side_effect=[
                 RuntimeError('boom'),
                 make_rebuild_detail('u2', 'Bob', old_summary='old B', new_summary='rebuilt B'),
@@ -788,20 +789,20 @@ class TestRebuildEntitySummariesErrorHandling:
         assert ok_detail['old_summary'] == 'old B'
         assert ok_detail['edge_count'] == 0
 
-        svc.graphiti.detect_stale_with_edges.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+        injected_backends(svc).graphiti.detect_stale_with_edges.assert_awaited_once_with(
+            group_id='test', log=_MUTATIONS_LOG
         )
-        assert svc.graphiti.rebuild_entity_from_edges.await_count == 2
+        assert injected_backends(svc).graphiti.rebuild_entity_from_edges.await_count == 2
 
         # Symmetrical to the force=True test: pin the force=False forwarding path
         # where the targets list-comp sets t['old_summary'] = s['summary'] and
         # _rebuild_one forwards it as the old_summary kwarg to
         # rebuild_entity_from_edges. Edges are [] because detect_result.all_edges
         # maps both uuids to empty lists.
-        svc.graphiti.rebuild_entity_from_edges.assert_any_call(
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_any_call(
             'u2', 'Bob', [], group_id='test', old_summary='old B'
         )
-        svc.graphiti.rebuild_entity_from_edges.assert_any_call(
+        injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_any_call(
             'u1', 'Alice', [], group_id='test', old_summary='old A'
         )
 

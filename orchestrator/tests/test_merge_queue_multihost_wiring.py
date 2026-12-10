@@ -4,12 +4,6 @@ Covers:
   - _build_remote_runners helper (step-5 RED / step-6 GREEN)
   - run_post_merge_verify pool wiring + dispatching-host scope derivation
     + cold-shadow guard (step-7 RED / step-8 GREEN)
-  - _run_drift_check + _maybe_run_drift_check + land-hook integration
-    (step-9 RED / step-10 GREEN)
-  - Drift-task GC-safety (strong-reference tracking)
-    (step-13 RED / step-14 GREEN)
-  - Drift-task stop() cancellation + worktree cleanup
-    (step-15 RED / step-16 GREEN)
   - InflightVerifyResult.reason field + RUNNER_UNAVAILABLE reason capture
     (1795/step-3 RED / 1795/step-4 GREEN)
 """
@@ -25,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _gate_fixtures import TEST_DEPLOYED_SHA, gated_remote_runner
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import FakeClock, FakeVerifier, hangs_until, raises
+from _merge_lane_fakes import FakeClock, FakeVerifier, raises
 from _orch_helpers import wait_responsive
 from _verify_host_drive import (
     RUNNER_UNAVAILABLE_HOST,
@@ -46,6 +40,8 @@ from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMerge
 from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease, RemoteRunner, RunnerUnavailable
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -264,19 +260,6 @@ class _RecordingVerifier(FakeVerifier):
         return await super().run_scoped(
             worktree, config, module_configs, task_files, **options,
         )
-
-
-def _make_drift_git_ops(tmp_path):
-    """``git_ops_mock_for_verify`` whose throwaway worktree is a real directory.
-
-    The drift detective runs its verify body under a lane lease keyed to the
-    throwaway checkout, so the path it is handed has to exist on disk.
-    """
-    mock = git_ops_mock_for_verify()
-    throwaway = tmp_path / '_merge-throwaway'
-    throwaway.mkdir(exist_ok=True)
-    mock.create_ephemeral_verify_worktree = AsyncMock(return_value=throwaway)
-    return mock
 
 
 class _RecordingEventStore(EventStore):
@@ -996,372 +979,6 @@ class TestColdShadowVerifyLocalOnly:
 
 
 # ---------------------------------------------------------------------------
-# step-9: _run_drift_check + _maybe_run_drift_check + land-hook integration — RED
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestRunDriftCheck:
-    """_run_drift_check: agree → verdict_parity_ok; diverge → escalation + quarantine."""
-
-    def _make_fake_escalation_queue(self):
-        eq = MagicMock()
-        eq.has_open_l1 = MagicMock(return_value=False)
-        eq.make_id = MagicMock(return_value='esc-1')
-        eq.submit = MagicMock()
-        return eq
-
-    def _drift_allocator(self, *, remote_result=None, quarantine=None):
-        """The REAL allocator, pre-loaded with the remote leg as a double.
-
-        Real, not a double, so the genuine acquire/release/quarantine
-        predicate runs.  The local leg is the ``LocalRunner`` the drift check
-        builds for itself — over the throwaway checkout, with the full-gate
-        spec — rather than a runner handed in by the test.  That leg verifies through
-        ``orchestrator.merge_lane.worker.run_scoped_verification``, which conftest's
-        autouse fixture already answers with a pass, so the agree/diverge
-        matrix is driven entirely by *remote_result*.
-
-        *quarantine* is the same set ``_run_drift_check`` quarantines into, so
-        the allocator honours a host it has just quarantined.
-        """
-        remote = runner_double('laptop', is_local=False, result=remote_result)
-        return HostAllocator(
-            [remote], quarantine=set() if quarantine is None else quarantine,
-        )
-
-    async def test_agree_emits_verdict_parity_ok(self, tmp_path):
-        """When local and remote agree, a verdict_parity_ok event is emitted."""
-        from orchestrator.merge_lane.drift import _run_drift_check
-
-        config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
-        req = merge_request_for_verify(config, task_files=['src/foo.py'], worktree=tmp_path)
-        git_ops = _make_drift_git_ops(tmp_path)
-        eq = self._make_fake_escalation_queue()
-        es = _RecordingEventStore()
-        quarantine_set: set[str] = set()
-        allocator = self._drift_allocator(quarantine=quarantine_set)
-
-        await _run_drift_check(
-            git_ops, req, 'abc123', eq, es, quarantine_set.add,
-            allocator=allocator,
-            verifier=PRODUCTION_VERIFIER,
-        )
-
-        assert es.types().count('verdict_parity_ok') >= 1
-
-    async def test_throwaway_is_created_runs_the_local_full_gate_and_is_cleaned(
-        self, tmp_path,
-    ):
-        """The throwaway checkout is created, verified in, and cleaned up.
-
-        The middle statement is the one with teeth: the drift check's LOCAL
-        trust anchor is the LocalRunner ``_run_drift_check`` seats on its local
-        slot, and this pins what that runner was built over — the throwaway checkout, not the merge worktree — and what
-        it dispatches — the FULL gate (``task_files=None``), not the scoped
-        spec whose verdict the drift check exists to re-check (task 2886 fix
-        1b, the entire reason it re-dispatches instead of reusing that
-        verdict).  Read off the runner's public ``run_merge_verify`` call into
-        its injected scoped-verify callable, so nothing reaches into the
-        runner it built.
-        """
-        from orchestrator.merge_lane.drift import _run_drift_check
-
-        config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
-        req = merge_request_for_verify(config, task_files=['src/foo.py'], worktree=tmp_path)
-        git_ops = _make_drift_git_ops(tmp_path)
-        allocator = self._drift_allocator()
-
-        run_scoped = AsyncMock(return_value=real_verify_result(True))
-        with patch('orchestrator.merge_lane.worker.run_scoped_verification', new=run_scoped):
-            await _run_drift_check(
-                git_ops, req, 'abc123', None, None, set().add,
-                allocator=allocator,
-                verifier=PRODUCTION_VERIFIER,
-            )
-
-        git_ops.create_ephemeral_verify_worktree.assert_called_once_with('abc123')
-        git_ops.cleanup_merge_worktree.assert_called_once()
-
-        throwaway = git_ops.create_ephemeral_verify_worktree.return_value
-        assert run_scoped.await_args is not None, (
-            'the local trust anchor never verified anything — the drift '
-            'check never built it'
-        )
-        assert run_scoped.await_args.args[0] == throwaway, (
-            'the local leg must verify in the THROWAWAY checkout '
-            f'({throwaway}), not in {run_scoped.await_args.args[0]}'
-        )
-        assert run_scoped.await_args.kwargs['task_files'] is None, (
-            'the drift check must re-dispatch the FULL gate (task 2886 fix 1b); '
-            f'got the scoped spec {run_scoped.await_args.kwargs["task_files"]!r}'
-        )
-
-    async def test_diverge_submits_escalation_and_quarantines(self, tmp_path):
-        """When local passes but remote fails (divergence), escalation submitted + remote quarantined."""
-        from orchestrator.merge_lane.drift import _run_drift_check
-
-        config = probe_free_orch_config(verify_runners=[_make_runner_cfg('laptop')])
-        req = merge_request_for_verify(config, task_files=['src/foo.py'], worktree=tmp_path)
-        git_ops = _make_drift_git_ops(tmp_path)
-        eq = self._make_fake_escalation_queue()
-        es = _RecordingEventStore()
-        quarantine_set: set[str] = set()
-
-        fail_result = VerifyResult(
-            passed=False, test_output='FAIL', lint_output='', type_output='', summary='fail',
-        )
-        allocator = self._drift_allocator(
-            remote_result=fail_result, quarantine=quarantine_set,
-        )
-
-        await _run_drift_check(
-            git_ops, req, 'abc123', eq, es, quarantine_set.add,
-            allocator=allocator,
-            verifier=PRODUCTION_VERIFIER,
-        )
-
-        # Remote must be quarantined in the shared set
-        assert 'laptop' in quarantine_set
-        # Escalation must have been submitted
-        assert eq.submit.called
-
-def _drift_gate_worker():
-    """A minimal SpeculativeMergeWorker-like mock carrying the land hook's drift attrs.
-
-    _escalation_queue / _event_store need no setup: a MagicMock worker already
-    answers those reads with MagicMocks.  Bare-worker (no project_root):
-    _drift_state_path is None, so the drift cadence uses the in-memory
-    _drift_land_count (task 2886 fix 1a None-safe fallback); the persisted-path
-    cadence + restart survival is covered by
-    test_merge_drift.py::TestDriftCheckCadencePersistence.  _drift_check_tasks
-    starts empty, because a bare MagicMock attribute is truthy and would read
-    as a drift check already in flight.
-    """
-    worker = MagicMock()
-    worker._drift_land_count = 0
-    worker._drift_check_tasks = set()
-    worker._drift_state_path = None
-    return worker
-
-
-@pytest.mark.asyncio
-class TestMaybeRunDriftCheck:
-    """_maybe_run_drift_check cadence gate."""
-
-    async def test_no_trigger_when_no_enabled_runners(self, tmp_path):
-        """_maybe_run_drift_check is a no-op when verify_runners is empty."""
-        from orchestrator.merge_lane.worker import _maybe_run_drift_check
-
-        config = probe_free_orch_config(verify_runners=[])
-        req = merge_request_for_verify(config, worktree=tmp_path)
-        git_ops = git_ops_mock_for_verify()
-        worker = _drift_gate_worker()
-
-        with patch('asyncio.create_task') as mock_create_task:
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha1', verifier=PRODUCTION_VERIFIER)
-
-        mock_create_task.assert_not_called()
-
-    async def test_trigger_on_nth_land(self, tmp_path):
-        """With every_n=2, drift check is triggered on 2nd and 4th land."""
-        from orchestrator.merge_lane.worker import _maybe_run_drift_check
-
-        config = probe_free_orch_config(
-            verify_runners=[_make_runner_cfg('laptop')],
-            drift_every_n=2,
-        )
-        req = merge_request_for_verify(config, worktree=tmp_path)
-        git_ops = git_ops_mock_for_verify()
-        worker = _drift_gate_worker()
-
-        with patch('asyncio.create_task') as mock_create_task:
-            # First land (count=1): no trigger
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha1', verifier=PRODUCTION_VERIFIER)
-            assert worker._drift_land_count == 1
-            assert mock_create_task.call_count == 0
-
-            # Second land (count=2): trigger
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha2', verifier=PRODUCTION_VERIFIER)
-            assert worker._drift_land_count == 2
-            assert mock_create_task.call_count == 1
-
-            # Third land (count=3): no trigger
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha3', verifier=PRODUCTION_VERIFIER)
-            assert mock_create_task.call_count == 1
-
-            # Fourth land (count=4): trigger again
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha4', verifier=PRODUCTION_VERIFIER)
-            assert mock_create_task.call_count == 2
-
-    async def test_increments_drift_land_count(self, tmp_path):
-        """_maybe_run_drift_check increments worker._drift_land_count each call."""
-        from orchestrator.merge_lane.worker import _maybe_run_drift_check
-
-        config = probe_free_orch_config(verify_runners=[_make_runner_cfg('r1')], drift_every_n=100)
-        req = merge_request_for_verify(config, worktree=tmp_path)
-        git_ops = git_ops_mock_for_verify()
-        worker = _drift_gate_worker()
-
-        with patch('asyncio.create_task'):
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha1', verifier=PRODUCTION_VERIFIER)
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha2', verifier=PRODUCTION_VERIFIER)
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha3', verifier=PRODUCTION_VERIFIER)
-
-        assert worker._drift_land_count == 3
-
-
-
-# ---------------------------------------------------------------------------
-# step-13: Drift-task GC-safety (strong-reference tracking) — RED
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestDriftCheckTaskGCSafety:
-    """Drift-check tasks tracked with strong refs (step-13 RED / step-14 GREEN).
-
-    asyncio keeps only a WEAK reference to running tasks; without a strong ref
-    in the worker, the drift detective can be GC'd mid-run and a
-    remote-PASS / local-FAIL divergence goes undetected.
-    """
-
-    async def test_worker_init_has_drift_check_tasks_attr(self):
-        """(a) SpeculativeMergeWorker.__init__ sets _drift_check_tasks = set()."""
-        from orchestrator.merge_lane.worker import SpeculativeMergeWorker
-
-        git_ops = git_ops_mock_for_verify()
-        worker = SpeculativeMergeWorker(git_ops=git_ops, queue=asyncio.Queue())
-        assert hasattr(worker, '_drift_check_tasks'), (
-            'SpeculativeMergeWorker must have _drift_check_tasks after __init__'
-        )
-        assert isinstance(worker._drift_check_tasks, set)
-        assert worker._drift_check_tasks == set()
-
-    async def test_task_tracked_while_in_flight_and_discarded_on_completion(
-        self, tmp_path
-    ):
-        """(b+c) Task is in _drift_check_tasks while in-flight; done-callback clears it."""
-        from orchestrator.merge_lane.worker import _maybe_run_drift_check
-
-        config = probe_free_orch_config(
-            verify_runners=[_make_runner_cfg('laptop')],
-            drift_every_n=1,
-        )
-        req = merge_request_for_verify(config, worktree=tmp_path)
-        git_ops = _make_drift_git_ops(tmp_path)
-        worker = _drift_gate_worker()
-
-        gate, entered = asyncio.Event(), asyncio.Event()
-        drift_tasks: list = []
-
-        # The real _run_drift_check is spawned over the REAL allocator: its
-        # local trust-anchor leg verifies through a port that parks on `gate`,
-        # so the detective is genuinely in flight while the assertions below
-        # read the tracking set.  Nothing about the spawn is stubbed.
-        remote = runner_double('laptop', is_local=False)
-        worker._ensure_host_allocator = MagicMock(
-            return_value=HostAllocator([remote], quarantine=set())
-        )
-        verifier = FakeVerifier(default=hangs_until(gate, entered=entered))
-
-        try:
-            await _maybe_run_drift_check(worker, git_ops, req, 'sha1', verifier=verifier)
-            await wait_responsive(entered.wait(), label='the drift local leg to park')
-
-            # (b) While in-flight: task must be strongly referenced in the set
-            drift_tasks = list(worker._drift_check_tasks)
-            assert len(drift_tasks) == 1, (
-                'drift-check task not in _drift_check_tasks while in-flight '
-                '— event loop may GC the detective mid-run'
-            )
-
-            # Release the gate and let the task run to completion
-            gate.set()
-            await asyncio.gather(*drift_tasks, return_exceptions=True)
-            await asyncio.sleep(0)  # flush done-callback
-
-            # (c) After completion: done-callback must have discarded the task
-            assert len(worker._drift_check_tasks) == 0, (
-                'done-callback did not discard task from _drift_check_tasks after completion'
-            )
-        finally:
-            gate.set()  # always unblock the coroutine even if assertions failed
-            await asyncio.gather(*drift_tasks, return_exceptions=True)
-            await asyncio.sleep(0)
-
-
-# ---------------------------------------------------------------------------
-# step-15: Drift-task stop() cancellation + worktree cleanup — RED
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestDriftCheckTaskStopCleanup:
-    """stop() cancels in-flight drift tasks so finally-cleanup runs (step-15 RED / step-16 GREEN).
-
-    Mirrors the heartbeat-cancel pattern at mq:5004-5007 extended to also drain
-    _drift_check_tasks so _run_drift_check's finally block can call
-    cleanup_merge_worktree during shutdown.
-    """
-
-    async def test_stop_cancels_drift_tasks_and_runs_finally_cleanup(self):
-        """stop() cancels in-flight drift tasks; their finally blocks run at shutdown."""
-        from orchestrator.merge_lane.worker import SpeculativeMergeWorker
-
-        git_ops = git_ops_mock_for_verify()
-        worker = SpeculativeMergeWorker(
-            git_ops=git_ops,
-            queue=asyncio.Queue(),
-            escalation_queue=MagicMock(),
-        )
-        worker._shutdown_timeout = 0.01  # fast shutdown for tests
-
-        gate = asyncio.Event()
-        cleaned: dict = {'done': False}
-
-        async def long_running_drift():
-            """Simulates _run_drift_check: blocks, then cleanup in finally."""
-            try:
-                await gate.wait()
-            finally:
-                # Simulates cleanup_merge_worktree in _run_drift_check's finally
-                cleaned['done'] = True
-
-        # Inject a long-running drift task directly (as _maybe_run_drift_check would)
-        t = asyncio.create_task(long_running_drift())
-        worker._drift_check_tasks.add(t)
-        t.add_done_callback(lambda _t: worker._drift_check_tasks.discard(_t))
-
-        # Let the task start and block on the gate
-        await asyncio.sleep(0)
-
-        try:
-            # stop() must cancel and await the in-flight drift task
-            await worker.stop()
-
-            # Assertions — all fail in RED (before step-16)
-            assert t.done() is True, (
-                'stop() must cancel+await in-flight drift task '
-                '(throwaway worktree leaked otherwise)'
-            )
-            assert cleaned['done'] is True, (
-                'stop() must allow _run_drift_check finally block to run '
-                '(cleanup_merge_worktree skipped — worktree leaked)'
-            )
-            assert worker._drift_check_tasks == set(), (
-                '_drift_check_tasks must be empty after stop() '
-                '(done-callback must have fired)'
-            )
-        finally:
-            # Ensure the task doesn't leak even if assertions fail in RED
-            gate.set()
-            if not t.done():
-                t.cancel()
-            await asyncio.gather(t, return_exceptions=True)
-
-
-# ---------------------------------------------------------------------------
 # 1795/step-3 RED: InflightVerifyResult.reason field + RUNNER_UNAVAILABLE capture
 # ---------------------------------------------------------------------------
 
@@ -1869,9 +1486,8 @@ class _HostBenchScene:
 
     The worker publishes neither its lazy allocator build nor a single reprobe
     sweep, so ``build`` and ``sweep`` are the only places those two private
-    names are touched; ``place`` puts an allocator double in the worker, for
-    the tests that pin its fallbacks for non-HostAllocator doubles.  Same shape
-    as test_verify_host_skew_bench.py::_Scene.
+    names are touched; ``place`` puts a HostAllocator the test built in the
+    worker instead.  Same shape as test_verify_host_skew_bench.py::_Scene.
     """
 
     def __init__(
@@ -1913,16 +1529,15 @@ class _HostBenchScene:
             remote_runners=list(self.runners.values()),
         )
         self.quarantine = self.worker._host_quarantine
-        self._installed: object | None = None
+        self._installed: HostAllocator | None = None
         if build:
             self.build()
 
     @property
     def allocator(self) -> HostAllocator:
         """The HostAllocator the scene built or placed in the worker."""
-        assert isinstance(self._installed, HostAllocator), (
-            f'the scene put no HostAllocator in the worker (it holds {self._installed!r}): '
-            'call build(), or place() a real one'
+        assert self._installed is not None, (
+            'the scene put no HostAllocator in the worker: call build() or place()'
         )
         return self._installed
 
@@ -1936,11 +1551,11 @@ class _HostBenchScene:
         self._installed = allocator
         return allocator
 
-    def place(self, alloc: object) -> None:
-        """Put allocator *alloc*, real or a double, in the worker instead of its own."""
+    def place(self, alloc: HostAllocator) -> None:
+        """Put HostAllocator *alloc* in the worker instead of its own."""
         assert self._installed is None, f'the worker already holds {self._installed!r}'
         worker = self.worker
-        worker._host_allocator = alloc  # type: ignore[assignment]
+        worker._host_allocator = alloc
         self._installed = alloc
 
     def bench(
@@ -3019,77 +2634,6 @@ class TestClearVerifyHostSkewAgreesOnLevel:
 # ---------------------------------------------------------------------------
 
 
-class _FakeAllocatorForReprobe:
-    """Allocator double for the sweep's fallbacks for non-HostAllocator allocators.
-
-    The sweep resolves its runners, its recovery and its PARK check through
-    ``getattr`` so that a lightweight allocator keeps working.  A real
-    HostAllocator never reaches those arms: it always has ``remote_runner``,
-    ``readmit`` and ``is_parked``, and it PARKs only through
-    ``cancel_and_release``, which calls ``probe_clean``.  So the tests that pin
-    them put this double in the worker (``_scene_on_double``), and every other
-    reprobe test runs on the worker's own allocator.  A bench writes the
-    WORKER's quarantine set, not this double's: ``quarantined`` and
-    ``unquarantined`` only declare which runners it hands out.
-    """
-
-    def __init__(
-        self,
-        quarantined: dict,
-        *,
-        unquarantined: dict | None = None,
-        parked: set[str] | None = None,
-    ):
-        """quarantined: {name: runner_mock} for all quarantined remotes.
-
-        unquarantined: {name: runner_mock} for declared remotes that are NOT in
-        the quarantine set — the strand shape (PARKED-but-unquarantined, or
-        recorded by a path that never reached the allocator).
-        parked: names whose slot is PARKED (held, non-acquirable).
-        """
-        self._quarantined = dict(quarantined)
-        self._remotes = {**dict(quarantined), **dict(unquarantined or {})}
-        self._parked = set(parked or ())
-        self.cleared: list[str] = []
-        self.readmitted: list[str] = []
-
-    def quarantined_remote_runners(self):
-        return list(self._quarantined.items())
-
-    def clear_quarantine(self, name: str) -> None:
-        self.cleared.append(name)
-        self._quarantined.pop(name, None)
-
-    # ── task 3043: tracker-driven reprobe API ───────────────────────────────
-
-    def remote_runner(self, name: str):
-        """Resolve a runner for ANY declared remote — quarantined or not."""
-        return self._remotes.get(name)
-
-    def readmit(self, name: str, *, expect_epoch: int | None = None) -> bool:
-        """Un-quarantine AND un-PARK, mirroring ``HostAllocator.readmit`` (no park epochs here).
-
-        Delegates to :meth:`clear_quarantine`, and additionally frees a PARKED
-        slot — the part ``clear_quarantine`` alone cannot do.
-        """
-        self.readmitted.append(name)
-        self._parked.discard(name)
-        self.clear_quarantine(name)
-        return True
-
-    def is_parked(self, name: str) -> bool:
-        return name in self._parked
-
-
-def _scene_on_double(tmp_path: Path, alloc: object, *benched: str) -> _HostBenchScene:
-    """A scene whose worker runs on allocator double *alloc*, with *benched* benched."""
-    scene = _HostBenchScene(tmp_path, build=False)
-    scene.place(alloc)
-    for name in benched:
-        scene.bench(name)
-    return scene
-
-
 @pytest.mark.asyncio
 class TestReprobeQuarantinedHosts:
     """One reprobe sweep over the RU-benched hosts (task 1795 step-13)."""
@@ -3389,23 +2933,6 @@ class TestBenchSiteSharesTheAlarmPredicate:
 # ---------------------------------------------------------------------------
 
 
-class _RunnerNoProbeClean:
-    """Remote-runner double that exposes health() but NO probe_clean attribute.
-
-    Pins the ``getattr``-tolerant contract: a runner that does not implement the
-    optional cleanliness probe is treated as clean, so lightweight doubles and
-    non-ssh runners never become permanently unrecoverable.
-    """
-
-    def __init__(self, *, healthy: bool = True):
-        self._healthy = healthy
-        self.health_calls = 0
-
-    async def health(self) -> bool:
-        self.health_calls += 1
-        return self._healthy
-
-
 @pytest.mark.asyncio
 class TestReprobeIsTrackerDriven:
     """_reprobe_quarantined_hosts candidacy comes from the RU tracker (task 3043 INV-B).
@@ -3507,22 +3034,6 @@ class TestReprobeIsTrackerDriven:
 
         host = scene.host('parked-host')
         assert (host['slot_state'], host['quarantined'], host['streak']) == ('free', False, None)
-
-    async def test_runner_without_probe_clean_is_treated_as_clean(self, tmp_path):
-        """A parked host whose runner has no probe_clean attribute still recovers."""
-        runner = _RunnerNoProbeClean(healthy=True)
-        assert not hasattr(runner, 'probe_clean'), 'fixture precondition'
-        alloc = _FakeAllocatorForReprobe(
-            {}, unquarantined={'simple-host': runner}, parked={'simple-host'}
-        )
-        scene = _scene_on_double(tmp_path, alloc, 'simple-host')
-
-        await scene.sweep(advance=300.0)
-
-        assert runner.health_calls == 1
-        assert alloc.readmitted == ['simple-host'], (
-            'a runner without the optional cleanliness probe must not be unrecoverable'
-        )
 
     async def test_unparked_host_is_not_gated_on_probe_clean(self, tmp_path):
         """The probe_clean gate applies ONLY to a PARKED slot."""
@@ -3826,43 +3337,9 @@ class TestReprobeObservability:
 
 
 # ---------------------------------------------------------------------------
-# 3043 AMEND: the reprobe sweep's ERROR and COMPAT paths (reviewer
-# test-coverage finding) — plus the two fail-loud records added in the same
-# amendment.
+# 3043 AMEND: the reprobe sweep's ERROR paths (reviewer test-coverage
+# finding) — plus the rate-limited record added in the same amendment.
 # ---------------------------------------------------------------------------
-
-
-class _LegacyAllocatorForReprobe(_FakeAllocatorForReprobe):
-    """A pre-`remote_runner` allocator double: only the task-1795 surface.
-
-    The sweep resolves its runners, its recovery and its PARK check through
-    ``getattr`` fallbacks precisely so doubles like this keep working.  Those
-    three fallbacks were unexercised — the modern double implements all three
-    methods — so nothing proved they work.  Subclassing and DELETING the
-    attribute (rather than hand-rolling a fourth double) keeps the fallback
-    tests honest: they exercise the same object the passing tests use, minus
-    exactly one method.
-    """
-
-    #: names of the task-3043 methods to hide from `getattr`
-    OMIT: tuple[str, ...] = ()
-
-    def __getattribute__(self, name):
-        if name != 'OMIT' and name in type(self).OMIT:
-            raise AttributeError(name)
-        return super().__getattribute__(name)
-
-
-class _AllocatorWithoutRemoteRunner(_LegacyAllocatorForReprobe):
-    OMIT = ('remote_runner',)
-
-
-class _AllocatorWithoutReadmit(_LegacyAllocatorForReprobe):
-    OMIT = ('readmit',)
-
-
-class _AllocatorWithoutIsParked(_LegacyAllocatorForReprobe):
-    OMIT = ('is_parked',)
 
 
 async def _sweep_record_levels(scene: _HostBenchScene, caplog, host: str) -> list[int]:
@@ -3873,114 +3350,17 @@ async def _sweep_record_levels(scene: _HostBenchScene, caplog, host: str) -> lis
 
 
 @pytest.mark.asyncio
-class TestReprobeCompatAndErrorPaths:
-    """The `getattr` compat fallbacks, the probe error path, and the loud records.
+class TestReprobeErrorPaths:
+    """The probe error paths, and the rate-limited still-unreachable record.
 
-    Task 3043 amend.  Every branch here was reachable but unpinned: the three
-    ``getattr`` fallbacks exist for pre-existing allocator doubles yet the test
-    double implemented all three methods; ``probe_clean()`` *raising* (as opposed
-    to returning False) fell to the outer ``except Exception`` untested; and the
-    ``except Exception`` branch's own ``logger.exception`` record was never
-    asserted despite the observability class claiming "no host is silently
-    skipped".
+    Task 3043 amend.  Every branch here was reachable but unpinned:
+    ``probe_clean()`` *raising* (as opposed to returning False) fell to the
+    outer ``except Exception`` untested; and the ``except Exception`` branch's
+    own ``logger.exception`` record was never asserted despite the
+    observability class claiming "no host is silently skipped".
     """
 
-    def _healthy_runner(self):
-        runner = MagicMock()
-        runner.health = AsyncMock(return_value=True)
-        runner.probe_clean = AsyncMock(return_value=True)
-        return runner
-
-    # -- (a) compat fallback: no remote_runner ---------------------------------
-
-    async def test_recovers_via_quarantined_remote_runners_fallback(self, tmp_path, caplog):
-        """`remote_runner` absent → resolve through quarantined_remote_runners()."""
-        runner = self._healthy_runner()
-        alloc = _AllocatorWithoutRemoteRunner({'legacy-host': runner})
-        assert not hasattr(alloc, 'remote_runner'), 'fixture precondition'
-        scene = _scene_on_double(tmp_path, alloc, 'legacy-host')
-
-        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
-            await scene.sweep(advance=60.0)
-            next_sweep_levels = await _sweep_record_levels(scene, caplog, 'legacy-host')
-
-        assert runner.health.await_count == 1, 'the fallback never resolved a runner'
-        assert alloc.readmitted == ['legacy-host']
-        assert next_sweep_levels == [], (
-            'a recovered host must leave the tracker: the next sweep, which can no '
-            'longer resolve its runner, must not WARN about it'
-        )
-
-    async def test_fallback_map_is_built_at_most_once_per_sweep(self, tmp_path, caplog):
-        """The hoisted map is loop-INVARIANT — not rebuilt per tracked host."""
-        runners = {f'legacy-{i}': self._healthy_runner() for i in range(4)}
-        alloc = _AllocatorWithoutRemoteRunner(runners)
-
-        calls: list[int] = []
-        _orig = alloc.quarantined_remote_runners
-
-        def _counting():
-            calls.append(1)
-            return _orig()
-
-        alloc.quarantined_remote_runners = _counting  # type: ignore[method-assign]
-        scene = _scene_on_double(tmp_path, alloc, *runners)
-
-        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
-            await scene.sweep(advance=60.0)
-            first_sweep_builds = len(calls)
-            caplog.clear()
-            await scene.sweep(advance=120.0)
-
-        assert first_sweep_builds == 1, (
-            f'quarantined_remote_runners() was rebuilt {first_sweep_builds}x for 4 tracked '
-            'hosts — the fallback map must be hoisted out of the per-host loop'
-        )
-        assert alloc.readmitted == list(runners)
-        assert [r for r in caplog.records if r.name == 'orchestrator.merge_lane'] == [], (
-            'every recovered host must leave the tracker, so the next sweep is silent'
-        )
-
-    # -- (b) compat fallback: no readmit --------------------------------------
-
-    async def test_recovery_falls_back_to_clear_quarantine(self, tmp_path):
-        """`readmit` absent → recovery still un-quarantines via clear_quarantine."""
-        runner = self._healthy_runner()
-        alloc = _AllocatorWithoutReadmit({'legacy-host': runner})
-        assert not hasattr(alloc, 'readmit'), 'fixture precondition'
-        scene = _scene_on_double(tmp_path, alloc, 'legacy-host')
-
-        await scene.sweep(advance=60.0)
-        await scene.sweep(advance=60.0)
-
-        assert alloc.cleared == ['legacy-host'], 'the clear_quarantine fallback did not run'
-        assert runner.health.await_count == 1, 'a recovered host must leave the tracker'
-
-    # -- (c) compat fallback: no is_parked ------------------------------------
-
-    async def test_missing_is_parked_treats_the_host_as_unparked(self, tmp_path):
-        """`is_parked` absent → no PARK gate, so recovery is not blocked by it."""
-        runner = MagicMock()
-        runner.health = AsyncMock(return_value=True)
-        # Would VETO recovery if the PARK gate were reached.
-        runner.probe_clean = AsyncMock(return_value=False)
-        alloc = _AllocatorWithoutIsParked(
-            {'legacy-host': runner}, parked={'legacy-host'},
-        )
-        assert not hasattr(alloc, 'is_parked'), 'fixture precondition'
-        scene = _scene_on_double(tmp_path, alloc, 'legacy-host')
-
-        await scene.sweep(advance=60.0)
-        await scene.sweep(advance=60.0)
-
-        assert runner.probe_clean.await_count == 0, (
-            'without is_parked the sweep cannot know the slot is parked, so it '
-            'must not consult the cleanliness probe at all'
-        )
-        assert alloc.readmitted == ['legacy-host']
-        assert runner.health.await_count == 1, 'a recovered host must leave the tracker'
-
-    # -- (d) probe_clean RAISES (vs returning False) ---------------------------
+    # -- (a) probe_clean RAISES (vs returning False) ---------------------------
 
     async def test_probe_clean_raising_leaves_the_host_tracked(self, tmp_path, caplog):
         """A raising probe falls to `except Exception`: host stays tracked + parked."""
@@ -4011,7 +3391,7 @@ class TestReprobeCompatAndErrorPaths:
         assert scene.tracked('good-host') is False
         assert scene.tracked('bad-host') is True
 
-    # -- (e) the except-Exception branch is a DECISION too ---------------------
+    # -- (b) the except-Exception branch is a DECISION too ---------------------
 
     async def test_unexpected_error_emits_one_record_naming_the_host(self, tmp_path, caplog):
         """"No host is silently skipped" must hold for the error branch as well."""
@@ -4030,40 +3410,7 @@ class TestReprobeCompatAndErrorPaths:
         assert recs[0].levelno >= logging.ERROR
         assert recs[0].exc_info is not None, 'logger.exception must attach the traceback'
 
-    # -- (f) PARKED + runner without probe_clean is loud (amend of #7) ---------
-
-    async def test_parked_host_without_probe_clean_readmits_but_warns(self, tmp_path, caplog):
-        """Fail-OPEN, never SILENT: the weakest evidence must be audible.
-
-        Refusing would make such a host permanently non-acquirable — the strand
-        class this task removes — and the arm is unreachable against a real
-        HostAllocator (cancel_and_release calls probe_clean() unconditionally on
-        the very path that PARKs).  So it stays permissive, and WARNs.
-        """
-        runner = _RunnerNoProbeClean(healthy=True)
-        alloc = _FakeAllocatorForReprobe(
-            {}, unquarantined={'simple-host': runner}, parked={'simple-host'},
-        )
-        scene = _scene_on_double(tmp_path, alloc, 'simple-host')
-
-        with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
-            await scene.sweep(advance=60.0)
-
-        assert alloc.readmitted == ['simple-host'], 'must stay recoverable'
-        warns = [
-            r for r in _mq_records_naming(caplog, 'simple-host')
-            if r.levelno >= logging.WARNING
-        ]
-        assert len(warns) == 1, (
-            'un-PARKing on reachability ALONE must be audible; got '
-            f'{[(r.levelname, r.getMessage()) for r in _mq_records_naming(caplog, "simple-host")]}'
-        )
-        assert _RunnerNoProbeClean.__name__ in warns[0].getMessage(), (
-            'the WARNING must name the runner type, so a future runner class '
-            f'that reaches this arm is identifiable; got {warns[0].getMessage()!r}'
-        )
-
-    # -- (g) the still-unreachable record is RATE-LIMITED (amend of #10) -------
+    # -- (c) the still-unreachable record is RATE-LIMITED (amend of #10) -------
 
     async def test_still_unreachable_is_rate_limited_after_the_first_sweeps(self, tmp_path, caplog):
         """A permanently-gone host must not emit an INFO line every 120s forever."""

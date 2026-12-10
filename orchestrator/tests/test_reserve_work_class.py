@@ -45,6 +45,8 @@ from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'p'
 
 
@@ -356,28 +358,6 @@ class TestEssentialWorkIsServedByTheReserve:
         assert [(row['kind'], row['role'], row['task_id']) for row in served] == [
             ('essential', 'steward', '42'),
         ]
-
-    @pytest.mark.asyncio
-    async def test_a_low_tasks_pre_triage_runs_on_the_reserve(
-        self, tmp_path: Path, make_steward,
-    ) -> None:
-        suggestions = [
-            {'description': f'suggestion {i}', 'location': f'f{i}.py', 'reviewer': 'r', 'category': 'style'}
-            for i in range(12)
-        ]
-        escalation = _make_escalation(detail=json.dumps(suggestions), category='review_suggestions')
-        async with _b2_gate(tmp_path) as (gate, store):
-            steward: TaskSteward = make_steward(task={'id': '42', 'title': 'T', 'priority': 'low'})
-            steward.usage_gate = gate
-            with patch('orchestrator.steward.invoke_agent', new=AsyncMock(return_value=_succeeded())):
-                await steward._pre_triage_suggestions(escalation)
-            served = await _served(store)
-
-        assert (steward.metrics.invocations, steward.metrics.subprocess_attempts) == (1, 1)
-        assert [(row['kind'], row['role'], row['task_id']) for row in served] == [
-            ('essential', 'triage', '42'),
-        ]
-
 
 class TestHarnessStartUp:
 

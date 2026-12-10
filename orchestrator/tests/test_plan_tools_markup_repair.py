@@ -71,6 +71,8 @@ from orchestrator.artifacts import (
 from orchestrator.defect_tests import plan_defect_declarations
 from orchestrator.mcp import plan_markup_repair, plan_tools
 
+pytestmark = pytest.mark.medium
+
 #: A well-formed defect ref for the probes of the defect declaration tools.
 _PROBE_DEFECT_REF = mint_redmain_ref('0123456789abcdef')
 
@@ -489,7 +491,7 @@ def _alternate_writer_changed_the_cell(
     for name in inspect.signature(impl).parameters:
         if name == 'artifacts':
             continue
-        if name in ('step_id', 'prereq_id'):
+        if name in ('step_id', 'prereq_id', 'confirmed_by_step'):
             kwargs[name] = seeded_id
         elif name == 'step_type':
             kwargs[name] = 'test'
@@ -525,6 +527,7 @@ def _alternate_writer_changed_the_cell(
             'description', 'analysis', 'title', 'decision', 'rationale',
             'what', 'where', 'how', 'reason',
             'observed', 'expected', 'action_taken', 'note',
+            'premise', 'evidence', 'correction', 'corrected_task_title',
         ):
             kwargs[name] = f'Probe marker for {tool_name}.{name}.'
         else:

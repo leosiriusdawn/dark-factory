@@ -16,11 +16,13 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _harness_mock_rig import make_harness_with_mocks as _make_harness_with_mocks
 from _harness_mock_rig import query_events as _query_events
 from _orch_helpers import HermeticMcpSession
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.testing_elision import ends_in_elided
 
 import orchestrator.digest as digest
 from orchestrator.config import OrchestratorConfig
@@ -34,6 +36,9 @@ from orchestrator.pause_policy import (
 )
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import Scheduler
+from orchestrator.triage_text import SUMMARY_CHARS
+
+pytestmark = pytest.mark.medium
 
 
 def _iso(delta: timedelta) -> str:
@@ -590,6 +595,35 @@ class TestSchedulerPauseEscalation:
         rows = _query_events(event_store, 'scheduler_paused')
         assert len(rows) == 1, f'Expected 1 scheduler_paused event; got {len(rows)}'
 
+    async def _filed_pause_l1(self, tmp_path: Path, reason: str) -> Escalation:
+        harness, _, _ = _make_harness_with_mocks(tmp_path)
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        await harness.pause_scheduler(reason, PauseClass.COST_CEILING)
+        [esc] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
+        return esc
+
+    @pytest.mark.asyncio
+    async def test_pause_l1_summary_keeps_a_long_reason_whole(self, tmp_path: Path) -> None:
+        reason = 'cost ceiling reached: spend over the rolling window exceeded the cap ' * 6
+        assert 200 < len(reason) < SUMMARY_CHARS - 50
+
+        esc = await self._filed_pause_l1(tmp_path, reason)
+
+        assert reason in esc.summary
+
+    @pytest.mark.asyncio
+    async def test_pause_l1_summary_of_an_oversized_reason_ends_in_the_marker(
+        self, tmp_path: Path,
+    ) -> None:
+        reason = 'cost ceiling reached: spend over the rolling window exceeded the cap ' * 30
+
+        esc = await self._filed_pause_l1(tmp_path, reason)
+
+        assert len(esc.summary) <= SUMMARY_CHARS
+        assert ends_in_elided(esc.summary, reason)
+        assert reason in esc.detail
+
     @pytest.mark.asyncio
     async def test_pause_escalation_deduped(self, tmp_path: Path) -> None:
         """Two pauses while one L1 is open file exactly one sentinel escalation."""
@@ -749,6 +783,7 @@ class TestSchedulerPauseEscalation:
         assert [e.id for e in queue.get_pending() if e.task_id == '__scheduler__'] == [stale.id]
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestHarnessIdleWhilePaused:
     """The main run loop must idle (not exit 0) while the scheduler is paused.
 
@@ -800,7 +835,6 @@ class TestHarnessIdleWhilePaused:
         harness._dismiss_stale_escalations = AsyncMock()
         harness._rehydrate_merge_halt = AsyncMock()
         harness._file_restored_pause_escalation = MagicMock()
-        harness._tag_task_modules = AsyncMock()
         harness.scheduler.seed_first_eligible = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
@@ -856,6 +890,7 @@ class TestHarnessIdleWhilePaused:
         )
 
 
+@pytest.mark.usefixtures('no_leftover_verify_scopes')
 class TestHarnessRunForever:
     """The main run loop defaults to running forever (idle + poll on drain).
 
@@ -891,7 +926,6 @@ class TestHarnessRunForever:
         harness._dismiss_stale_escalations = AsyncMock()
         harness._rehydrate_merge_halt = AsyncMock()
         harness._file_restored_pause_escalation = MagicMock()
-        harness._tag_task_modules = AsyncMock()
         harness.scheduler.seed_first_eligible = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)

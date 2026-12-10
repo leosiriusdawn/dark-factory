@@ -4092,10 +4092,10 @@ class TestMergeRequestDegenerateBranchFastPath:
 
         # The guard controls SUBMIT-time behaviour only: the request is
         # enqueued and audited instead of short-circuiting, and the parked
-        # foreign SHA never reaches the caller.  It does NOT control the final
-        # status — the worker still answers already_merged for this shape (its
-        # own ancestry short-circuit); see
-        # test_degenerate_branch_worker_path_answers_already_merged_with_no_commit.
+        # foreign SHA never reaches the caller.  The final status is the
+        # worker's: it answers blocked for a degenerate branch whose metadata
+        # records its base (task 4324); see
+        # test_degenerate_branch_worker_path_answers_blocked.
         assert not mq.empty(), 'Expected the request to be enqueued instead'
         assert EventType.merge_queued in events, (
             f'Expected a merge_queued event on the fall-through path, got: {events}'
@@ -4125,7 +4125,8 @@ class TestMergeRequestDegenerateBranchFastPath:
 
         # Submit-time facts only — the backstop was not consulted, so the
         # request was enqueued and audited.  As above, the final status is the
-        # worker's to decide and remains a known residual.
+        # worker's, which answers blocked for a degenerate branch whose
+        # metadata records its base (task 4324).
         assert not mq.empty(), 'Expected the request to be enqueued instead'
         assert EventType.merge_queued in events, (
             f'Expected a merge_queued event on the fall-through path, got: {events}'
@@ -4134,46 +4135,37 @@ class TestMergeRequestDegenerateBranchFastPath:
             f'The parked foreign SHA must not be returned as a commit: {result}'
         )
 
-    async def test_degenerate_branch_worker_path_answers_already_merged_with_no_commit(
+    async def test_degenerate_branch_worker_path_answers_blocked(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The honest end-to-end pin: the worker STILL answers already_merged.
+        """The server maps the worker's degenerate-branch answer to a blocked response.
 
-        This is the REMAINING gap, not a guarantee this task closes.  Declining
-        the submit-time fast path only redirects a degenerate branch to the
-        worker, which reaches the same verdict by its own route:
-        ``_already_merged_is_genuine`` (merge_queue.py:5455) resolves
-        ``candidate_tip`` to the same parked base and returns True at its FIRST
-        ancestry check (merge_queue.py:5515 — the single fix point), so the
-        worker emits a terminal ``MergeOutcome('already_merged')``.  Follow-up:
-        tkt_0RSHM98C6F78MW4J0SK3S29YZG.
-
-        What this task's guard DOES buy, and what this test therefore pins:
-        the response no longer fabricates a ``commit`` (the parked foreign SHA
-        that skills/unblock/SKILL.md stamps verbatim into ``done_provenance``)
-        — it is None — and the submission leaves an auditable queue record (a
-        ``request_id`` plus a ``merge_queued`` event) instead of vanishing into
-        a silent submit-time short-circuit.
+        A scripted worker returns ``degenerate_branch_outcome``, the worker's
+        real answer for this shape (task 4324).  What is pinned is the
+        server's mapping of it: blocked with that reason, no ``commit`` (so
+        nothing can be stamped into ``done_provenance``), and an auditable
+        queue record, a ``request_id`` plus a ``merge_queued`` event.  The
+        worker's own decision is pinned by
+        ``orchestrator/tests/test_merge_guard_pipeline.py::TestClassifyAndMergeDegenerateBranch``.
         """
         from orchestrator.event_store import EventType  # type: ignore[reportMissingImports]
-        from orchestrator.merge_lane.worker import (
-            MergeOutcome,
-        )
+        from orchestrator.merge_lane.worker import degenerate_branch_outcome
 
+        worker_outcome = degenerate_branch_outcome('task/591', _DEGENERATE_TIP)
         result, _, events = await _run_fast_path_probe(
             tmp_path, monkeypatch, is_ancestor_result=True,
             metadata={'branch_base_sha': _DEGENERATE_TIP},
-            # Models merge_queue.py:5650 — the worker's terminal outcome for
-            # exactly this wiring (no merge_sha, hence commit=None).
-            worker_outcome=MergeOutcome('already_merged'),
+            worker_outcome=worker_outcome,
         )
 
-        assert result['status'] == 'already_merged', (
-            f'The worker-side residual is already_merged, got: {result}'
+        assert result['status'] == 'blocked', (
+            f'A degenerate branch must be answered blocked: {result}'
         )
+        assert result['status'] not in ('done', 'already_merged')
         assert result['commit'] is None, (
             f'The worker path must not carry a fabricated commit SHA: {result}'
         )
+        assert result['reason'] == worker_outcome.reason
         assert result['request_id'] is not None, (
             f'The redirected submission must be an auditable queue record: {result}'
         )

@@ -6,9 +6,11 @@ import asyncio
 import json
 import socket
 import subprocess
+import zlib
 from collections.abc import Mapping
 from pathlib import Path
 
+import df_pytest_interception as interception
 import df_verify_cache_plugin as plugin
 import pytest
 from _verify_cache_plugin_fixture import (
@@ -21,6 +23,8 @@ from _verify_cache_plugin_fixture import (
 )
 
 from orchestrator.verify_cache import recording, tree_objects
+
+pytestmark = pytest.mark.medium
 
 ReadClass = plugin.ReadClass
 
@@ -210,13 +214,13 @@ class TestClassifyListing:
 
 class TestClassifyConnect:
     def test_a_loopback_port_this_process_bound_is_not_unkeyable(self, scope):
-        access = plugin.classify_connect(socket.AF_INET, ('127.0.0.1', 4242), scope, bound={4242})
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, ('127.0.0.1', 4242)), scope, bound={4242})
 
         assert access.read_class is not ReadClass.UNKEYABLE
 
     @pytest.mark.parametrize('address', [('127.0.0.1', 4243), ('10.1.2.3', 4242)])
     def test_another_port_or_host_is_unkeyable_naming_host_and_port(self, scope, address):
-        access = plugin.classify_connect(socket.AF_INET, address, scope, bound={4242})
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, address), scope, bound={4242})
 
         assert access.read_class is ReadClass.UNKEYABLE
         assert f'{address[0]}:{address[1]}' in access.reason
@@ -224,12 +228,18 @@ class TestClassifyConnect:
     def test_a_unix_socket_under_the_basetemp_is_not_unkeyable(self, scope):
         address = str(scope.test_tmp / 'test_x0' / 'sock')
 
-        access = plugin.classify_connect(socket.AF_UNIX, address, scope, bound=set())
+        access = plugin.classify_connect(interception.Connect(socket.AF_UNIX, address), scope, bound=set())
 
         assert access.read_class is not ReadClass.UNKEYABLE
 
+    def test_a_bytes_loopback_host_on_a_port_this_process_bound_is_not_unkeyable(self, scope):
+        access = plugin.classify_connect(interception.Connect(socket.AF_INET, (b'127.0.0.1', 8080)), scope, bound={8080})
+
+        assert access.read_class is ReadClass.SCRATCH
+        assert access.target == '127.0.0.1:8080'
+
     def test_a_unix_socket_elsewhere_is_unkeyable(self, scope):
-        access = plugin.classify_connect(socket.AF_UNIX, '/run/user/1000/bus', scope, bound=set())
+        access = plugin.classify_connect(interception.Connect(socket.AF_UNIX, '/run/user/1000/bus'), scope, bound=set())
 
         assert access.read_class is ReadClass.UNKEYABLE
         assert '/run/user/1000/bus' in access.reason
@@ -239,15 +249,13 @@ class TestModesFromEnviron:
     def test_no_variables_are_inert(self):
         modes = plugin.modes_from_environ({})
 
-        assert modes.inert
-        assert modes.record_dir is None
-        assert not modes.enforce
+        assert modes == plugin.Modes(record_dir=None, enforce=False, replay=None)
 
     def test_record_with_an_absolute_dir_records(self, tmp_path):
         modes = plugin.modes_from_environ({plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(tmp_path)})
 
         assert modes.record_dir == tmp_path
-        assert not modes.inert
+        assert modes.records_or_enforces
 
     @pytest.mark.parametrize(('role', 'enforced'), [('task', True), ('merge', False)])
     def test_enforcement_is_armed_for_the_task_role_only(self, role, enforced):
@@ -255,7 +263,13 @@ class TestModesFromEnviron:
 
         assert modes.enforce is enforced
 
-    @pytest.mark.parametrize('variable', [plugin.RECORD_ENV, plugin.ENFORCE_ENV])
+    def test_observe_traces_tests_and_neither_records_nor_enforces(self):
+        modes = plugin.modes_from_environ({plugin.OBSERVE_ENV: '1'})
+
+        assert modes.observe_tests
+        assert not modes.records_or_enforces
+
+    @pytest.mark.parametrize('variable', [plugin.RECORD_ENV, plugin.ENFORCE_ENV, plugin.OBSERVE_ENV])
     @pytest.mark.parametrize('value', ['yes', '2', 'true'])
     def test_a_switch_other_than_zero_or_one_is_a_usage_error_naming_it(self, variable, value):
         with pytest.raises(pytest.UsageError, match=variable):
@@ -309,6 +323,35 @@ def test_connect():
         except ConnectionRefusedError:
             pass
 """
+_OS_SYSTEM = """\
+import os
+
+
+def test_os_system():
+    os.system('git rev-parse HEAD >/dev/null')
+"""
+_POSIX_SPAWN = """\
+import os
+
+
+def test_posix_spawn():
+    os.waitpid(os.posix_spawnp('git', ['git', 'rev-parse', 'HEAD'], dict(os.environ)), 0)
+"""
+#: Another layer listener's bookkeeping, made while it handles the test's own probe.
+_LISTENER_BOOKKEEPING = """\
+import os
+
+import df_pytest_interception as interception
+
+
+def _listener(call, frame):
+    os.stat('/')
+
+
+def test_listener_bookkeeping(tmp_path):
+    with interception.listening({interception.Probe}, _listener):
+        os.path.exists(tmp_path)
+"""
 
 _UNMARKED_GIT = 'tests/test_git_unmarked.py::test_git_in_repo'
 _MARKED_GIT = 'tests/test_git_marked.py::test_git_in_repo'
@@ -316,6 +359,9 @@ _TMP_GIT = 'tests/test_git_tmp.py::test_git_in_tmp_repo'
 _TRACKED_READ = 'tests/test_tracked_read.py::test_read'
 _UNTRACKED_READ = 'tests/test_untracked_read.py::test_read'
 _CONNECT_NODE = 'tests/test_connect.py::test_connect'
+_OS_SYSTEM_NODE = 'tests/test_os_system.py::test_os_system'
+_POSIX_SPAWN_NODE = 'tests/test_posix_spawn.py::test_posix_spawn'
+_BOOKKEEPING_NODE = 'tests/test_listener_bookkeeping.py::test_listener_bookkeeping'
 _ENFORCE = {plugin.ROLE_ENV: 'task', plugin.ENFORCE_ENV: '1'}
 
 
@@ -337,6 +383,9 @@ class EnforcementRepo:
             'tests/test_tracked_read.py': _READ.format(relpath='plans/x.yaml'),
             'tests/test_untracked_read.py': _READ.format(relpath='data/state.json'),
             'tests/test_connect.py': _CONNECT.format(port=self.port),
+            'tests/test_os_system.py': _OS_SYSTEM,
+            'tests/test_posix_spawn.py': _POSIX_SPAWN,
+            'tests/test_listener_bookkeeping.py': _LISTENER_BOOKKEEPING,
         })
         (root / 'data').mkdir()
         (root / 'data' / 'state.json').write_text('{}\n')
@@ -360,6 +409,7 @@ def _message_line(output: str, nodeid: str) -> str:
 
 
 class TestEnforcement:
+    @pytest.mark.large
     def test_task_role_enforcement_fails_exactly_the_unmarked_unkeyable_tests(self, enforcement):
         done = enforcement.run('task', _ENFORCE)
 
@@ -370,24 +420,37 @@ class TestEnforcement:
             _TRACKED_READ: 'PASSED',
             _UNTRACKED_READ: 'FAILED',
             _CONNECT_NODE: 'FAILED',
+            _OS_SYSTEM_NODE: 'FAILED',
+            _POSIX_SPAWN_NODE: 'FAILED',
+            _BOOKKEEPING_NODE: 'PASSED',
         }, done.stdout + done.stderr
 
+    @pytest.mark.large
     def test_an_unmarked_subprocess_in_the_repo_names_its_cwd_and_the_marker(self, enforcement):
         line = _message_line(enforcement.run('task', _ENFORCE).stdout, _UNMARKED_GIT)
 
         assert f'subprocess {enforcement.repo.root}:' in line
         assert '@pytest.mark.repo_state' in line
 
+    @pytest.mark.large
+    def test_an_os_system_in_the_repo_names_its_cwd(self, enforcement):
+        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _OS_SYSTEM_NODE)
+
+        assert f'subprocess {enforcement.repo.root}:' in line
+
+    @pytest.mark.large
     def test_an_untracked_existing_read_names_its_path(self, enforcement):
         line = _message_line(enforcement.run('task', _ENFORCE).stdout, _UNTRACKED_READ)
 
         assert 'data/state.json' in line
 
+    @pytest.mark.large
     def test_a_connection_to_a_port_it_did_not_bind_names_host_and_port(self, enforcement):
         line = _message_line(enforcement.run('task', _ENFORCE).stdout, _CONNECT_NODE)
 
         assert f'127.0.0.1:{enforcement.port}' in line
 
+    @pytest.mark.large
     @pytest.mark.parametrize(('name', 'env'), [
         ('merge', {plugin.ROLE_ENV: 'merge', plugin.ENFORCE_ENV: '1'}),
         ('inert', {}),
@@ -397,7 +460,7 @@ class TestEnforcement:
 
         assert done.returncode == 0, done.stdout + done.stderr
         assert set(outcomes(done.stdout).values()) == {'PASSED'}, done.stdout
-        assert len(outcomes(done.stdout)) == 6, done.stdout
+        assert len(outcomes(done.stdout)) == 9, done.stdout
 
 
 _T = 'tests/test_x.py::test_t'
@@ -462,15 +525,18 @@ def recorded(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
 
 
 class TestRecordMode:
+    @pytest.mark.large
     def test_a_recording_session_passes_and_writes_shards_of_the_current_format(self, recorded):
         shards = recorded.shards('serial')
 
         assert shards
         assert {shard['format'] for _name, shard in shards} == {plugin.SHARD_FORMAT}
 
+    @pytest.mark.large
     def test_each_test_is_recorded_once_under_its_repo_nodeid(self, recorded):
         assert set(recorded.tests('serial')) == _RECORD_NODEIDS
 
+    @pytest.mark.large
     def test_each_test_covers_only_the_code_it_ran(self, recorded):
         tests = recorded.tests('serial')
 
@@ -479,9 +545,11 @@ class TestRecordMode:
         assert 'pkg/b.py' in tests[f'{_T}2']['covered']
         assert 'pkg/a.py' not in tests[f'{_T}2']['covered']
 
+    @pytest.mark.large
     def test_a_tracked_read_is_recorded(self, recorded):
         assert 'plans/x.yaml' in recorded.tests('serial')[f'{_T}2']['reads']
 
+    @pytest.mark.large
     def test_the_source_of_a_body_the_test_never_called_is_recorded_as_read(self, recorded):
         tests = recorded.tests('serial')
 
@@ -489,6 +557,7 @@ class TestRecordMode:
         assert 'pkg/src.py' not in tests[f'{_T}6']['covered']
         assert 'pkg/src.py' not in tests[f'{_T}1']['reads']
 
+    @pytest.mark.large
     def test_a_subprocess_in_the_repo_is_recorded_unkeyable_but_not_enforced(self, recorded):
         t3 = recorded.tests('serial')[f'{_T}3']
 
@@ -496,6 +565,7 @@ class TestRecordMode:
         assert str(recorded.repo.root) in t3['unkeyable'][0]
         assert t3['outcome'] == 'passed'
 
+    @pytest.mark.large
     def test_a_marked_test_and_a_skipped_test_say_so(self, recorded):
         tests = recorded.tests('serial')
 
@@ -503,11 +573,13 @@ class TestRecordMode:
         assert tests[f'{_T}1']['repo_state'] is False
         assert tests[f'{_T}5']['outcome'] == 'skipped'
 
+    @pytest.mark.large
     def test_each_test_names_its_file_and_conftest_chain(self, recorded):
         for record in recorded.tests('serial').values():
             assert record['test_file'] == 'tests/test_x.py'
             assert record['conftests'] == ['conftest.py', 'tests/conftest.py']
 
+    @pytest.mark.large
     def test_the_session_reads_name_the_root_plugin_and_the_ini_file(self, recorded):
         shards = recorded.shards('serial')
 
@@ -515,6 +587,7 @@ class TestRecordMode:
         for _name, shard in shards:
             assert {'df_verify_cache_plugin.py', 'pytest.ini'} <= set(shard['session_reads'])
 
+    @pytest.mark.large
     def test_each_xdist_worker_writes_its_own_shard_and_each_test_appears_once(self, recorded):
         shards = recorded.shards('xdist', '-p', 'xdist', '-n', '2')
 
@@ -522,6 +595,7 @@ class TestRecordMode:
         assert all(name.startswith(('shard-gw0-', 'shard-gw1-')) for name, _shard in shards), shards
         assert set(recorded.tests('xdist', '-p', 'xdist', '-n', '2')) == _RECORD_NODEIDS
 
+    @pytest.mark.large
     def test_recording_without_startup_coverage_is_a_usage_error_naming_its_variable(self, recorded, tmp_path):
         env = record_env(recorded.repo, tmp_path / 'record')
         del env[plugin.COVERAGE_ENV]
@@ -531,6 +605,7 @@ class TestRecordMode:
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert plugin.COVERAGE_ENV in done.stderr
 
+    @pytest.mark.large
     def test_recording_on_a_core_other_than_ctrace_is_a_usage_error_naming_both(self, recorded, tmp_path):
         env = record_env(recorded.repo, tmp_path / 'record')
         rc_path = Path(env[plugin.COVERAGE_ENV])
@@ -541,6 +616,7 @@ class TestRecordMode:
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert 'sysmon' in done.stderr and 'ctrace' in done.stderr
 
+    @pytest.mark.large
     def test_a_tree_git_cannot_list_ends_the_session_as_a_usage_error_not_a_red(self, tmp_path):
         repo = PluginRepo.create(tmp_path / 'repo', RECORD_FIXTURE_FILES)
         (repo.root / '.git').rename(tmp_path / 'git-away')
@@ -550,12 +626,14 @@ class TestRecordMode:
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert 'ls-files' in done.stderr
 
+    @pytest.mark.large
     def test_recording_without_a_record_dir_is_a_usage_error_naming_it(self, recorded):
         done = recorded.repo.run({plugin.RECORD_ENV: '1'})
 
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert plugin.RECORD_DIR_ENV in done.stderr
 
+    @pytest.mark.large
     def test_a_nested_pytest_session_records_nothing_into_the_parents_record_dir(self, tmp_path):
         repo = PluginRepo.create(tmp_path / 'repo', {**RECORD_FIXTURE_FILES, 'tests/test_nested.py': _NESTED_TEST})
         record_dir = tmp_path / 'record'
@@ -580,26 +658,31 @@ def session_recorded(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
 
 
 class TestSessionInputs:
+    @pytest.mark.large
     def test_import_time_names_imported_modules_and_conftests_but_no_collected_test_module(self, session_recorded):
         import_time = set(session_recorded.shard('serial', *_SERIAL)['import_time'])
 
         assert {'pkg/__init__.py', 'pkg/c.py', 'pkg/d.py', 'tests/conftest.py'} <= import_time, import_time
         assert 'tests/test_limit.py' not in import_time
 
+    @pytest.mark.large
     def test_session_reads_name_collection_reads_and_files_whose_function_bodies_ran(self, session_recorded):
         session_reads = set(session_recorded.shard('serial', *_SERIAL)['session_reads'])
 
         assert {'plans/y.yaml', 'pkg/d.py'} <= session_reads, session_reads
         assert 'pkg/c.py' not in session_reads
 
+    @pytest.mark.large
     def test_a_test_covers_none_of_the_code_its_session_ran(self, session_recorded):
         covered = set(session_recorded.tests('serial', *_SERIAL)[_LIMIT]['covered'])
 
         assert not covered & {'pkg/c.py', 'pkg/d.py'}, covered
 
+    @pytest.mark.large
     def test_a_session_with_no_unkeyable_access_at_collection_has_no_session_unkeyable(self, session_recorded):
         assert session_recorded.shard('serial', *_SERIAL)['session_unkeyable'] == []
 
+    @pytest.mark.large
     def test_every_xdist_worker_shard_has_the_same_import_time(self, session_recorded):
         shards = session_recorded.shards('xdist', 'tests', '-p', 'xdist', '-n', '2')
 
@@ -608,6 +691,7 @@ class TestSessionInputs:
         assert len(import_times) == 1, import_times
         assert 'pkg/c.py' in next(iter(import_times))
 
+    @pytest.mark.large
     def test_a_subprocess_in_the_repo_at_collection_is_session_unkeyable_for_every_test(self, session_recorded):
         shard = session_recorded.shard('git', 'tests/collect_git_check.py', '-n', '0')
         _done, record_dir = session_recorded.run('git')
@@ -616,6 +700,7 @@ class TestSessionInputs:
         (observed,) = recording.read_shards(record_dir)
         assert observed.unkeyable
 
+    @pytest.mark.large
     def test_an_import_of_an_untracked_repository_file_is_session_unkeyable_naming_it(self, session_recorded):
         shard = session_recorded.shard('untracked', 'tests/untracked_import_check.py', '-n', '0')
 
@@ -627,6 +712,7 @@ _G = 'tests/test_shared_git.py::test_g'
 
 
 class TestSharedFixtures:
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['a', 'b', 'plain'])
     def test_a_module_fixture_counts_for_every_test_of_its_file_whichever_set_it_up(self, session_recorded, name):
         record = session_recorded.tests('serial', *_SERIAL)[f'{_C}{name}']
@@ -634,18 +720,21 @@ class TestSharedFixtures:
         assert 'pkg/c.py' in record['covered'], record
         assert 'plans/z.yaml' in record['reads'], record
 
+    @pytest.mark.large
     def test_a_module_fixture_counts_for_no_test_of_another_file(self, session_recorded):
         record = session_recorded.tests('serial', *_SERIAL)[_LIMIT]
 
         assert 'pkg/c.py' not in record['covered'], record
         assert 'plans/z.yaml' not in record['reads'], record
 
+    @pytest.mark.large
     def test_a_session_fixture_of_a_conftest_counts_for_every_test_under_its_directory(self, session_recorded):
         tests = session_recorded.tests('serial', *_SERIAL)
 
         assert {f'{_C}a', _LIMIT} <= set(tests)
         assert [nodeid for nodeid, record in tests.items() if 'plans/s.yaml' not in record['reads']] == []
 
+    @pytest.mark.large
     def test_an_unkeyable_module_fixture_makes_every_test_of_its_file_unkeyable(self, session_recorded):
         tests = session_recorded.tests('serial', *_SERIAL)
 
@@ -794,21 +883,25 @@ def reached(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
 
 
 class TestRecordModeReach:
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['python_child_in_tmp', 'git_dash_c_in_tmp'])
     def test_a_child_reaching_the_repo_from_tmp_is_recorded_unkeyable(self, reached, name):
         record = reached.tests('serial')[f'{_R}{name}']
 
         assert record['unkeyable'], record
 
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['repo_script_via_helper_in_repo', 'repo_script_via_helper_in_tmp'])
     def test_a_child_spawned_through_a_root_test_helper_is_the_tests(self, reached, name):
         record = reached.tests('serial')[f'{_R}{name}']
 
         assert record['unkeyable'], record
 
+    @pytest.mark.large
     def test_a_child_on_scratch_alone_is_not_unkeyable(self, reached):
         assert reached.tests('serial')[f'{_R}scratch_tool']['unkeyable'] == []
 
+    @pytest.mark.large
     def test_an_enumerated_tracked_directory_is_read_and_a_file_added_there_moves_its_oid(self, reached):
         record = reached.tests('serial')[f'{_R}glob_count']
         before = asyncio.run(tree_objects.tree_of(reached.repo.root, 'HEAD'))
@@ -820,22 +913,26 @@ class TestRecordModeReach:
         oids = [asyncio.run(tree_objects.keyed_ids(reached.repo.root, tree, ['pkg']))['pkg'] for tree in (before, after)]
         assert oids[0] != oids[1]
 
+    @pytest.mark.large
     def test_existence_probes_record_present_and_absent_paths(self, reached):
         record = reached.tests('serial')[f'{_R}probes']
 
         assert {'pkg/a.py', 'pkg/b.py'} <= set(record['reads'])
 
+    @pytest.mark.large
     def test_stat_class_probes_record_their_paths(self, reached):
         record = reached.tests('serial')[f'{_R}stat_probes']
 
         assert {'scripts/tool.sh', 'pkg/a.py', 'docs/stat.txt', 'scripts/tool.py'} <= set(record['reads'])
 
+    @pytest.mark.large
     def test_resolving_a_path_probes_neither_it_nor_its_ancestors(self, reached):
         record = reached.tests('serial')[f'{_R}resolve_only']
 
         assert record['unkeyable'] == []
         assert 'pkg/__init__.py' not in record['reads']
 
+    @pytest.mark.large
     def test_a_read_through_a_tracked_symlink_keys_the_link_and_its_target(self, reached):
         record = reached.tests('serial')[f'{_R}read_through_tracked_link']
         before = asyncio.run(tree_objects.tree_of(reached.repo.root, 'HEAD'))
@@ -849,18 +946,21 @@ class TestRecordModeReach:
         assert ids[0]['docs/link.md'] == ids[1]['docs/link.md']
         assert ids[0]['pkg/target.md'] != ids[1]['pkg/target.md']
 
+    @pytest.mark.large
     def test_a_read_through_a_tracked_symlink_leaving_the_repo_is_unkeyable(self, reached):
         record = reached.tests('serial')[f'{_R}read_through_link_leaving_the_repo']
 
         assert 'docs/passwd' in record['reads']
         assert any('/etc/passwd' in entry for entry in record['unkeyable']), record
 
+    @pytest.mark.large
     def test_a_read_through_a_scratch_symlink_into_the_repo_keys_the_file_it_reaches(self, reached):
         record = reached.tests('serial')[f'{_R}read_through_tmp_link_into_the_repo']
 
         assert 'docs/via_tmp.txt' in record['reads'], record
         assert record['unkeyable'] == []
 
+    @pytest.mark.large
     def test_reads_after_the_cwd_was_removed_pass_and_are_recorded(self, reached):
         record = reached.tests('serial')[f'{_R}reads_after_its_cwd_was_removed']
 
@@ -868,18 +968,333 @@ class TestRecordModeReach:
         assert {'docs/gone.txt', 'pkg/a.py', 'pkg'} <= set(record['reads']), record
         assert record['unkeyable'] == []
 
+    @pytest.mark.large
     def test_a_spawn_the_observer_cannot_place_passes_and_is_recorded_unkeyable(self, reached):
         record = reached.tests('serial')[f'{_R}spawns_after_its_cwd_was_removed']
 
         assert record['outcome'] == 'passed', record
         assert any('could not place' in entry for entry in record['unkeyable']), record
 
+    @pytest.mark.large
     def test_a_read_on_a_worker_thread_is_the_tests(self, reached):
         assert 'docs/thread.txt' in reached.tests('serial')[f'{_R}thread_read']['reads']
 
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['to_thread_git_in_repo', 'gathered_spawn_in_repo'])
     def test_a_spawn_in_the_repo_from_a_thread_or_a_loop_task_is_recorded_unkeyable(self, reached, name):
         record = reached.tests('serial')[f'{_R}{name}']
 
         assert record['outcome'] == 'passed', record
         assert any('subprocess runs in the repository' in entry for entry in record['unkeyable']), record
+
+
+#: Tests that wrap os.stat/os.lstat with a delegating function of their own,
+#: as fused-memory/tests/test_amendment_delivery_boundary.py::IoTripwire does,
+#: then read a tracked file, stat an untracked one and read a function's source,
+#: on the main thread and on a worker thread; read one line of a source file
+#: linecache already caches; and, from inside the observer's own lstat of a
+#: file the test reads, read another file on a worker thread.
+_WRAPPED_STAT_FIXTURE_FILES = {
+    '.gitignore': 'data/\n',
+    'pkg/__init__.py': '',
+    'pkg/src.py': RECORD_FIXTURE_FILES['pkg/src.py'],
+    'plans/x.yaml': 'x: 1\n',
+    'plans/y.yaml': 'y: 2\n',
+    'tests/conftest.py': RECORD_FIXTURE_FILES['tests/conftest.py'],
+    'tests/test_wrapped_stat.py': '''\
+import asyncio
+import inspect
+import linecache
+import os
+import threading
+from pathlib import Path
+
+import pkg.src
+
+REPO = Path(__file__).resolve().parent.parent
+TRACKED = REPO / 'plans' / 'x.yaml'
+OTHER = REPO / 'plans' / 'y.yaml'
+UNTRACKED = REPO / 'data' / 'state.json'
+SOURCE = REPO / 'pkg' / 'src.py'
+
+linecache.getlines(str(SOURCE))
+
+
+def _delegating(replaced):
+    def traced(*args, **kwargs):
+        return replaced(*args, **kwargs)
+    return traced
+
+
+def _wrap_stats(patched):
+    for name in ('stat', 'lstat'):
+        patched.setattr(os, name, _delegating(getattr(os, name)))
+
+
+def test_main_thread(monkeypatch):
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        assert TRACKED.read_text() == 'x: 1\\n'
+        os.stat(UNTRACKED)
+        assert 'return 3' in inspect.getsource(pkg.src.K.m)
+
+
+def test_worker_thread(monkeypatch):
+    async def reads():
+        assert await asyncio.to_thread(TRACKED.read_text) == 'x: 1\\n'
+        await asyncio.to_thread(os.stat, UNTRACKED)
+
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        asyncio.run(reads())
+
+
+def test_cached_source_line(monkeypatch):
+    with monkeypatch.context() as patched:
+        _wrap_stats(patched)
+        assert linecache.getline(str(SOURCE), 1) == 'class K:\\n'
+
+
+def test_worker_read_while_resolving(monkeypatch):
+    lstat = os.lstat
+    readers = []
+
+    def read_other_on_a_worker_first(path, *args, **kwargs):
+        if os.fspath(path) == str(TRACKED) and not readers:
+            readers.append(threading.Thread(target=OTHER.read_text))
+            readers[0].start()
+            readers[0].join(timeout=60)
+        return lstat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, 'lstat', read_other_on_a_worker_first)
+        assert TRACKED.read_text() == 'x: 1\\n'
+    (reader,) = readers
+    assert not reader.is_alive()
+''',
+}
+_W = 'tests/test_wrapped_stat.py::test_'
+
+
+@pytest.fixture(scope='class')
+def wrapped_stat(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
+    wrapped = RecordRepo(tmp_path_factory.mktemp('wrapped'), _WRAPPED_STAT_FIXTURE_FILES)
+    (wrapped.repo.root / 'data').mkdir()
+    (wrapped.repo.root / 'data' / 'state.json').write_text('{}\n')
+    return wrapped
+
+
+class TestRecordModeUnderATestsOwnStatWrapper:
+    @pytest.mark.large
+    @pytest.mark.parametrize('name', ['main_thread', 'worker_thread'])
+    def test_the_tests_own_accesses_are_recorded_through_its_wrapper(self, wrapped_stat, name):
+        record = wrapped_stat.tests('serial')[f'{_W}{name}']
+
+        assert record['outcome'] == 'passed', record
+        assert 'plans/x.yaml' in record['reads'], record
+        assert any('data/state.json' in entry for entry in record['unkeyable']), record
+
+    @pytest.mark.large
+    def test_the_observers_own_lstats_through_the_wrapper_are_not_recorded(self, wrapped_stat):
+        record = wrapped_stat.tests('serial')[f'{_W}main_thread']
+
+        assert record['reads'] == ['pkg/src.py', 'plans/x.yaml'], record
+        assert [entry for entry in record['unkeyable'] if 'data/state.json' not in entry] == [], record
+
+    @pytest.mark.large
+    def test_a_cached_source_line_read_under_the_wrapper_is_recorded(self, wrapped_stat):
+        record = wrapped_stat.tests('serial')[f'{_W}cached_source_line']
+
+        assert record['outcome'] == 'passed', record
+        assert 'pkg/src.py' in record['reads'], record
+
+    @pytest.mark.large
+    def test_another_threads_read_while_the_observer_resolves_a_path_is_recorded(self, wrapped_stat):
+        record = wrapped_stat.tests('serial')[f'{_W}worker_read_while_resolving']
+
+        assert record['outcome'] == 'passed', record
+        assert 'plans/y.yaml' in record['reads'], record
+
+
+_RP = 'tests/test_r.py::test_t'
+_ENV_NODE = 'tests/test_env.py::test_env'
+_REPLAY_FIXTURE_FILES = {
+    'tests/test_r.py': '''\
+import pytest
+
+
+def test_t1():
+    pass
+
+
+def test_t2():
+    pass
+
+
+def test_t3():
+    pass
+
+
+def test_t4():
+    assert False
+
+
+@pytest.mark.skip(reason='fixture')
+def test_t5():
+    pass
+''',
+    'tests/test_env.py': '''\
+import os
+
+
+def test_env():
+    assert 'DF_VERIFY_CACHE_REPLAY' not in os.environ, os.environ['DF_VERIFY_CACHE_REPLAY']
+''',
+}
+
+
+def _replay_entry(nodeid: str, decision: str) -> dict[str, object]:
+    evidence = None if decision == 'miss' else zlib.crc32(nodeid.encode())
+    return {'decision': decision, 'key': f'key:{nodeid}', 'evidence_event_id': evidence}
+
+
+_ALL_REPLAY_NODES = (*(f'{_RP}{n}' for n in range(1, 6)), _ENV_NODE)
+
+
+class ReplayRepo:
+    def __init__(self, root: Path) -> None:
+        self.repo = PluginRepo.create(root / 'repo', _REPLAY_FIXTURE_FILES)
+        self._scratch = root
+        self._sessions = 0
+
+    def manifest(self, decisions: Mapping[str, str]) -> tuple[Path, Path]:
+        """A manifest deciding *decisions* (nodeid -> decision), and its verdict dir."""
+        self._sessions += 1
+        verdict_dir = self._scratch / f'verdicts-{self._sessions}'
+        manifest = self._scratch / f'manifest-{self._sessions}.json'
+        manifest.write_text(json.dumps({
+            'format': plugin.REPLAY_MANIFEST_FORMAT,
+            'verdict_dir': str(verdict_dir),
+            'tests': {nodeid: _replay_entry(nodeid, decision) for nodeid, decision in decisions.items()},
+        }))
+        return manifest, verdict_dir
+
+    def replay(
+        self, decisions: Mapping[str, str], *args: str, env: Mapping[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+        manifest, verdict_dir = self.manifest(decisions)
+        done = self.repo.run({plugin.REPLAY_ENV: str(manifest), **(env or {})}, '-rA', *args)
+        verdicts = [json.loads(path.read_text()) for path in sorted(verdict_dir.glob('verdict-*.json'))]
+        return done, verdicts
+
+
+@pytest.fixture(scope='class')
+def replaying(tmp_path_factory: pytest.TempPathFactory) -> ReplayRepo:
+    return ReplayRepo(tmp_path_factory.mktemp('replay'))
+
+
+_MIXED = {
+    f'{_RP}1': 'hit', f'{_RP}2': 'hit', f'{_RP}3': 'would_hit', f'{_RP}4': 'miss', f'{_RP}5': 'miss',
+}
+
+
+class TestReplay:
+    @pytest.mark.large
+    def test_hit_tests_are_deselected_and_the_rest_run(self, replaying):
+        done, _verdicts = replaying.replay(_MIXED, '-n', '0')
+
+        assert outcomes(done.stdout) == {
+            f'{_RP}3': 'PASSED', f'{_RP}4': 'FAILED', _ENV_NODE: 'PASSED',
+        }, done.stdout + done.stderr
+        assert '1 skipped' in done.stdout, done.stdout
+
+    @pytest.mark.large
+    def test_one_verdict_names_each_replay_and_each_manifest_tests_outcome(self, replaying):
+        done, verdicts = replaying.replay(_MIXED, '-n', '0')
+
+        (verdict,) = verdicts
+        assert verdict['format'] == plugin.VERDICT_FORMAT
+        assert sorted(verdict['replayed'], key=lambda replayed: replayed['nodeid']) == [
+            {'nodeid': nodeid, **{k: v for k, v in _replay_entry(nodeid, 'hit').items() if k != 'decision'}}
+            for nodeid in (f'{_RP}1', f'{_RP}2')
+        ], done.stdout + done.stderr
+        assert verdict['outcomes'] == {f'{_RP}3': 'passed', f'{_RP}4': 'failed', f'{_RP}5': 'skipped'}
+
+    @pytest.mark.large
+    @pytest.mark.parametrize('workers', ['0', '2'])
+    def test_the_verdict_counts_each_test_that_ran_outside_the_manifest(self, replaying, workers):
+        done, verdicts = replaying.replay(_MIXED, '-n', workers)
+
+        (verdict,) = verdicts
+        assert verdict['ran_unlisted'] == 1, done.stdout + done.stderr
+
+    @pytest.mark.large
+    @pytest.mark.parametrize('workers', ['0', '2'])
+    def test_a_session_whose_every_collected_test_replayed_passes(self, replaying, workers):
+        done, verdicts = replaying.replay(dict.fromkeys(_ALL_REPLAY_NODES, 'hit'), '-n', workers)
+
+        assert done.returncode == pytest.ExitCode.OK, done.stdout + done.stderr
+        assert outcomes(done.stdout) == {}, done.stdout
+        (verdict,) = verdicts
+        assert sorted(replayed['nodeid'] for replayed in verdict['replayed']) == sorted(_ALL_REPLAY_NODES)
+        assert verdict['outcomes'] == {}
+        assert verdict['ran_unlisted'] == 0
+
+    @pytest.mark.large
+    def test_an_uncollected_hit_replays_nothing_and_keeps_pytests_own_status(self, replaying):
+        done, verdicts = replaying.replay({'tests/test_gone.py::test_x': 'hit'}, '-n', '0', '-k', 'no_such_test')
+
+        assert done.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, done.stdout + done.stderr
+        (verdict,) = verdicts
+        assert verdict['replayed'] == []
+        assert verdict['outcomes'] == {}
+
+    @pytest.mark.large
+    def test_a_test_does_not_see_the_replay_variable(self, replaying):
+        done, _verdicts = replaying.replay({f'{_RP}1': 'hit'}, '-n', '0')
+
+        assert outcomes(done.stdout)[_ENV_NODE] == 'PASSED', done.stdout
+
+    @pytest.mark.large
+    @pytest.mark.parametrize('flaw', ['missing', 'not_json', 'wrong_format', 'unknown_decision'])
+    def test_an_unreadable_manifest_is_a_usage_error_naming_the_variable_and_file(self, replaying, tmp_path, flaw):
+        path = tmp_path / 'manifest.json'
+        manifest = {'format': plugin.REPLAY_MANIFEST_FORMAT, 'verdict_dir': str(tmp_path), 'tests': {
+            f'{_RP}1': {'decision': 'maybe' if flaw == 'unknown_decision' else 'hit', 'key': 'k', 'evidence_event_id': 1},
+        }}
+        if flaw == 'wrong_format':
+            manifest['format'] = plugin.REPLAY_MANIFEST_FORMAT + 1
+        if flaw != 'missing':
+            path.write_text('not json' if flaw == 'not_json' else json.dumps(manifest))
+
+        done = replaying.repo.run({plugin.REPLAY_ENV: str(path)}, '-n', '0')
+
+        assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
+        assert plugin.REPLAY_ENV in done.stderr and str(path) in done.stderr, done.stderr
+
+    @pytest.mark.large
+    def test_without_the_replay_variable_nothing_is_deselected(self, replaying):
+        done = replaying.repo.run({}, '-rA', '-n', '0')
+
+        assert '1 skipped' in done.stdout, done.stdout
+        assert set(outcomes(done.stdout)) == set(_ALL_REPLAY_NODES) - {f'{_RP}5'}, done.stdout
+        assert 'deselected' not in done.stdout
+
+    @pytest.mark.large
+    def test_replay_under_task_role_enforcement_still_deselects(self, replaying):
+        done, verdicts = replaying.replay(_MIXED, '-n', '0', env=_ENFORCE)
+
+        assert set(outcomes(done.stdout)) == {f'{_RP}3', f'{_RP}4', _ENV_NODE}, done.stdout
+        (verdict,) = verdicts
+        assert len(verdict['replayed']) == 2
+
+
+class TestReplayModes:
+    def test_an_absolute_manifest_path_arms_replay(self, tmp_path):
+        modes = plugin.modes_from_environ({plugin.REPLAY_ENV: str(tmp_path / 'manifest.json')})
+
+        assert modes == plugin.Modes(record_dir=None, enforce=False, replay=tmp_path / 'manifest.json')
+
+    def test_a_relative_manifest_path_is_a_usage_error_naming_the_variable(self):
+        with pytest.raises(pytest.UsageError, match=plugin.REPLAY_ENV):
+            plugin.modes_from_environ({plugin.REPLAY_ENV: 'manifest.json'})

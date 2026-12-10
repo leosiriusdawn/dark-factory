@@ -71,10 +71,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from shared.testing_xdist_groups import single_xdist_group
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # tests/scripts/<file>.py and shared/tests/<file>.py are both exactly two levels
 # below the repo root, so this constant carried over verbatim from the guard's
@@ -183,6 +183,10 @@ _ALLOWED_RENAMERS = {
         'leg removes it (task 12088). No content to write; the rename is the '
         'operation. Same class as EventQueue.replay_dead_letters / '
         'GitOps._rename_unregistered.',
+    ('orchestrator/src/orchestrator/mcp/markup_outbox.py', '_set_aside'):
+        'MOVES an existing outbox entry aside as <entry>.rejected (task 7927) '
+        'so the relay stops retrying it. No content to write; the rename is '
+        'the operation. Same class as rebase_recovery._move_aside.',
     ('escalation/src/escalation/sweep.py', '_atomic_move'):
         'Out of task 3223 enumerated scope; moves an existing file, does not write.',
     ('orchestrator/src/orchestrator/digest.py', 'write_digest_entry'):
@@ -290,13 +294,13 @@ _ALLOWED_RENAMERS = {
         'disjoint-path discipline, so two writers can never share a temp path '
         'even if they bypass _persist_lock), and the asyncio.to_thread offload '
         'that keeps the blocking I/O off the event loop under burst load.',
-    ('fused-memory/src/fused_memory/reconciliation/dead_letter_writer.py', 'DeadLetterWriter._rotate'):
+    ('fused-memory/src/fused_memory/recon_state/dead_letter_writer.py', 'DeadLetterWriter._rotate'):
         'MOVES existing files: cascade-rotates dead_letter.jsonl -> .1 -> .2 '
         '-> ... There is no content string, only os.replace(src, dst) per '
         'slot, so this is the same class as escalation sweep._atomic_move / '
         'queue._archive_resolved and atomic_write_text has nothing to be '
         'handed.',
-    ('fused-memory/src/fused_memory/reconciliation/event_queue.py', 'EventQueue.replay_dead_letters'):
+    ('fused-memory/src/fused_memory/recon_state/event_queue.py', 'EventQueue.replay_dead_letters'):
         'MOVES an existing file: os.replace snapshots each dead-letter file '
         'onto a ``.replaying`` sibling as an atomic CLAIM — race-safe against '
         'concurrent dead-letter writer appends and self-guarding against '
@@ -1069,7 +1073,7 @@ _CONTROL_MODULES = {
     'shared/src': 'shared/src/shared/safe_io.py',
     'orchestrator/src': 'orchestrator/src/orchestrator/digest.py',
     'escalation/src': 'escalation/src/escalation/queue.py',
-    'fused-memory/src': 'fused-memory/src/fused_memory/reconciliation/event_queue.py',
+    'fused-memory/src': 'fused-memory/src/fused_memory/recon_state/event_queue.py',
     'fused-memory/scripts': 'fused-memory/scripts/bake_off_storage_shape.py',
     'scripts': 'scripts/legibility/codebook.py',
     'cockpit/src': 'cockpit/src/cockpit/ui_config.py',

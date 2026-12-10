@@ -1,7 +1,7 @@
 """Production-shaped ``MemoryService.rebuild_entity_summaries`` results for test fakes.
 
 The return contract lives in
-fused-memory/src/fused_memory/services/memory_service.py::MemoryService.rebuild_entity_summaries:
+fused-memory/src/fused_memory/services/graph_mutations.py::GraphMutations.rebuild_entity_summaries:
 six count/detail keys plus the four tri-state read-completeness keys. Fakes
 that hand-copied it drifted when the completeness keys were added (task 6498),
 quietly sending their callers down the not-proven-complete branch, so every

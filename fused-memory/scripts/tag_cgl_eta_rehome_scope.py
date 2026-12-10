@@ -39,13 +39,14 @@ tag/skip, and print a structured JSON report + human-readable summary
 table. No writes.
 
 **Phase 2 -- Apply (--apply)**: update the classified tag-set in place via
-``memory.mem0.update`` (best-effort; a failed update is logged and excluded,
-other updates still proceed). Idempotent -- re-running after a successful
-apply finds every entry already tagged and updates nothing.
+the Mem0 backend's ``update`` (best-effort; a failed update is logged and
+excluded, other updates still proceed). Idempotent -- re-running after a
+successful apply finds every entry already tagged and updates nothing.
 
-Direct ``memory.mem0.update`` -- no ``MemoryService`` wrapper, no MCP tool,
-no reconciliation event -- a cosmetic provenance tag must not trigger a
-recon cycle over these very facts.
+A journaled raw ``Mem0Backend.update`` -- no ``MemoryService`` wrapper, no MCP
+tool, no reconciliation event -- a cosmetic provenance tag must not trigger a
+recon cycle over these very facts. Each update still leaves one ``write_ops``
+row in the run's write journal, success or failure.
 
 Usage
 -----
@@ -74,7 +75,7 @@ import json
 import logging
 import sys
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fused_memory.backends.mem0_client import (
     MEM0_MANAGED_METADATA_KEYS as _MEM0_MANAGED_METADATA_KEYS,
@@ -86,7 +87,11 @@ from fused_memory.maintenance.rehome_scope_tag import (
     scope_tag_for,
 )
 from fused_memory.models.scope import Scope
+from fused_memory.services.journaled_ops import journaled_op
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
+
+if TYPE_CHECKING:
+    from fused_memory.maintenance._utils import MaintenanceStores
 
 logger = logging.getLogger('tag_cgl_eta_rehome_scope')
 
@@ -241,14 +246,14 @@ def build_tag_report(
 # ---------------------------------------------------------------------------
 
 async def apply_tags(
-    memory: Any,
+    stores: MaintenanceStores,
     decisions_by_project: dict[str, list[dict[str, Any]]],
     records_by_project: dict[str, list[dict[str, Any]]],
 ) -> set[str]:
-    """Apply every ``'tag'`` decision via ``memory.mem0.update``, best-effort.
+    """Apply every ``'tag'`` decision via ``stores.mem0.update``, best-effort.
 
     For each project's decisions with ``action == 'tag'``, calls
-    ``memory.mem0.update(record_id, new_content, scope, metadata=<custom
+    ``stores.mem0.update(record_id, new_content, scope, metadata=<custom
     provenance subset of record['metadata']>)`` -- passing the scrolled
     payload back with mem0-owned keys (see ``_MEM0_MANAGED_METADATA_KEYS``)
     stripped, so mem0's payload-overwriting ``_update_memory`` preserves the
@@ -261,13 +266,17 @@ async def apply_tags(
     entry cannot abort the batch -- a failure is logged (WARNING) and its id
     excluded from the returned applied set.
 
+    Each update runs inside its own ``journaled_op`` on
+    ``stores.write_journal``. The try/except sits OUTSIDE that block, so a
+    failed update is journaled as a failure before it is caught.
+
     Records classified ``'skip:*'`` (and any decision whose id has no
     matching scrolled record) are never touched.
 
     Parameters
     ----------
-    memory:
-        Live (or mock) MemoryService instance.
+    stores:
+        The run's stores. Only ``mem0`` and ``write_journal`` are touched.
     decisions_by_project:
         ``{project_id: [classify_rehome_record(...), ...]}``.
     records_by_project:
@@ -295,10 +304,15 @@ async def apply_tags(
                 if k not in _MEM0_MANAGED_METADATA_KEYS
             }
             try:
-                await memory.mem0.update(
-                    decision['id'], decision['new_content'], scope,
-                    metadata=provenance_metadata,
-                )
+                async with journaled_op(
+                    stores.write_journal, 'tag_cgl_eta_rehome_scope_update',
+                    {'memory_id': decision['id'], 'kind': CGL_ETA_REHOME_KIND},
+                    source='maintenance', project_id=pid,
+                ) as op:
+                    op.result_summary = await stores.mem0.update(
+                        decision['id'], decision['new_content'], scope,
+                        metadata=provenance_metadata,
+                    )
             except Exception as exc:  # best-effort, mirrors apply_prune
                 logger.warning(
                     'tag_cgl_eta_rehome_scope: failed to update memory %s '
@@ -317,14 +331,14 @@ async def apply_tags(
 async def run(
     args: argparse.Namespace,
     *,
-    memory: Any,
+    stores: MaintenanceStores,
     known_projects_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Scan every selected project's CGL-eta ``cross_target_rehome`` entries,
     classify each as tag/skip, and report.
 
     Enumerates each selected project's ``cgl_eta_cross_target_rehome``
-    entries via ``memory.mem0.scroll_by_metadata(scope, {'kind':
+    entries via ``stores.mem0.scroll_by_metadata(scope, {'kind':
     CGL_ETA_REHOME_KIND}, limit=args.scan_limit)`` -- a deterministic
     Qdrant payload-filtered scroll -- classifies each record via
     :func:`classify_rehome_record`, and assembles the report via
@@ -335,8 +349,9 @@ async def run(
     ----------
     args:
         Parsed ``argparse.Namespace`` (apply, project_id, scan_limit).
-    memory:
-        Live (or mock) MemoryService instance.
+    stores:
+        The run's stores: the scan reads ``stores.mem0``, and an applied run
+        updates that same backend and journals to ``stores.write_journal``.
     known_projects_map:
         Optional override for the project registry (used in tests to inject
         a fixture map without reading env vars / filesystem).
@@ -420,7 +435,7 @@ async def run(
     truncated_projects: set[str] = set()
     for pid in project_ids:
         scope = Scope(project_id=pid)
-        scrolled = await memory.mem0.scroll_by_metadata(
+        scrolled = await stores.mem0.scroll_by_metadata(
             scope, {'kind': CGL_ETA_REHOME_KIND}, limit=args.scan_limit,
         )
         if not isinstance(scrolled, list):
@@ -456,7 +471,7 @@ async def run(
         # The capability preflight for this branch already ran above, before
         # the scan -- see the comment at the top of the scan section. Nothing
         # re-probes here: one probe per run.
-        applied_ids = await apply_tags(memory, decisions_by_project, records_by_project)
+        applied_ids = await apply_tags(stores, decisions_by_project, records_by_project)
 
     report = build_tag_report(
         decisions_by_project=decisions_by_project,
@@ -543,11 +558,11 @@ def main() -> int:
 
     async def _run_live() -> int:
         from fused_memory.config.schema import FusedMemoryConfig
-        from fused_memory.maintenance._utils import maintenance_service
+        from fused_memory.maintenance._utils import maintenance_stores
 
         config = FusedMemoryConfig()
-        async with maintenance_service(config=config) as (_, memory):
-            report = await run(args, memory=memory)
+        async with maintenance_stores(config=config) as stores:
+            report = await run(args, stores=stores)
         return 1 if report.get('aborted') else 0
 
     return asyncio.run(_run_live())

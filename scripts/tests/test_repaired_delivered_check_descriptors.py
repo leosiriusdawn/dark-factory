@@ -23,9 +23,9 @@ from committed_git_repo import committed_repo
 from git_checkout_root import checkout_root_or_skip
 from shared.capability_manifest import load_capability_manifest
 from shared.delivered_check_polarity import CheckOutcome, evaluate_path_at_tree
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # Task 9538: task 8461's path gate, pinned below and behind the fixture-tree tests.
 _QUALITY_BOUNDARY = (
@@ -292,11 +292,14 @@ def test_repaired_sidecar_carries_the_repaired_descriptor(
     )
 
 
-# Rows whose producer is done. The rest of _REANCHORED, _SUFFIX_GATE and
-# _RETARGETED_AFTER_4857 are left out: their producers (5324, 6764, 9243) are
-# pending, so their forward-looking gates legitimately fail at HEAD.
+# Rows whose producer is done. The rest of _REANCHORED and _SUFFIX_GATE are left
+# out: their producers (5324, 6764) are pending, so their forward-looking gates
+# legitimately fail at HEAD.
 _DONE_PRODUCER_HEADS = [
-    r[:4] for r in [*_RESYNCED_TO_TASK_RECORD, _QUALITY_BOUNDARY, *_REPOINTED_AFTER_RENAME]
+    r[:4] for r in [
+        *_RESYNCED_TO_TASK_RECORD, _QUALITY_BOUNDARY, *_REPOINTED_AFTER_RENAME,
+        *_RETARGETED_AFTER_4857,
+    ]
 ]
 
 

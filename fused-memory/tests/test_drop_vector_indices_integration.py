@@ -197,12 +197,15 @@ class TestDropVectorIndicesLive:
     async def test_drops_both_vector_indices_and_spares_the_range_index(
         self, mock_config, live_vector_graph,
     ):
-        backend = GraphitiBackend(mock_config)
         # HAZARD: inject the driver and never call initialize() —
         # FalkorDriver.__init__ fire-and-forgets build_indices_and_constraints(),
         # and the absence of indices on real graphs is esc-3375-1's protected
         # evidence.  This graph is a unique_graph_name throwaway either way.
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = GraphitiBackend.with_driver(
+            mock_config,
+            _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
+            registered_graph_ids=(),
+        )
         try:
             before = await backend.list_indices(group_id=TEST_GRAPH)
             assert _vector_properties(before) == {
@@ -253,8 +256,11 @@ class TestDropVectorIndicesLive:
         index(es)" must mean the graph really has none, which it did not before
         task 3769.
         """
-        backend = GraphitiBackend(mock_config)
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = GraphitiBackend.with_driver(
+            mock_config,
+            _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
+            registered_graph_ids=(),
+        )
         try:
             first = await backend.drop_vector_indices(group_id=TEST_GRAPH)
             assert len(first) == 2
@@ -308,9 +314,12 @@ class TestDropVectorIndicesLive:
         ``test_is_idempotent_and_reports_zero_on_a_second_run``, which keeps the
         test-side barrier itself under test.
         """
-        backend = GraphitiBackend(mock_config)
         # HAZARD (esc-3375-1): inject the driver, never call initialize().
-        backend._driver = _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT)
+        backend = GraphitiBackend.with_driver(
+            mock_config,
+            _MultiTenantFalkorDriver(host=FALKOR_HOST, port=FALKOR_PORT),
+            registered_graph_ids=(),
+        )
         try:
             first = await backend.drop_vector_indices(group_id=TEST_GRAPH)
             assert len(first) == 2, (

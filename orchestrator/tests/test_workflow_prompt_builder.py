@@ -34,6 +34,8 @@ from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _TASK_ID = '5730'
 _WIP_SHA = 'abc123def4567890abc123def4567890abc12345'
 
@@ -322,7 +324,6 @@ def _fail_verification_once(wf: TaskWorkflow) -> None:
             summary='1 test failed', category='test_failure', cause_hint='boom',
         ),
     )
-    wf._maybe_file_chronic_flakes = AsyncMock()  # type: ignore[method-assign]
     wf._get_head_commit = AsyncMock(return_value='head0000')  # type: ignore[method-assign]
 
 
