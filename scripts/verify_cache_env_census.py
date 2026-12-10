@@ -17,8 +17,9 @@ both when neither alone does. A site whose run, or its module's plain re-run, do
 is "not yet", never counted.
 
 The record is the interface. Each census writes one JSON file under
-<main checkout>/data/verify_cache/env_census/ (CensusRecord, format 1): the dispatcher's result
-and each remote verify host's (C2 fills those). The checks `--check working-directory` (piW)
+<main checkout>/data/verify_cache/env_census/ (CensusRecord, format 2): the dispatcher's result,
+and for each remote verify host on the roster its newest result or why it could not be reached
+(a host that could not be reached keeps both checks from passing). The checks `--check working-directory` (piW)
 and `--check home-and-git` (piH) read only that record and answer 0, 75 or 1
 (scripts/_predicate_exit.py). A test failing at one site in two censuses running is filed
 through verify_cache/defect_filing.py.
@@ -104,10 +105,13 @@ from orchestrator.verify_cache.wire import typed_field, wire_fields
 from shared.finding_area import load_area_map
 from shared.project_layout import CheckoutRootError, main_checkout_of
 from shared.safe_io import atomic_write_text
+from verify_cache_env_census_remote import UnreachedCause
 
 from df_test_environment import EMPTY_HOME_ENV, TEMP_WORKDIR_ENV
 
-RECORD_FORMAT = 1
+RECORD_FORMAT = 2
+#: The format C1 wrote: its hosts are always empty, so this reader still reads it.
+_HOSTLESS_FORMAT = 1
 #: The lane entries that run each module's tests the merge gate leaves out (large and host cost classes).
 COST_CLASS_ENTRY_PREFIX = 'cost-class-off-gate-'
 #: At most this many census rows are filed per FILING_INTERVAL_HOURS (verify_cache/defect_filing.py::file_rows).
@@ -129,6 +133,10 @@ _RESULT_KEYS = frozenset(
         'unrunnable',
     },
 )
+_UNREACHED_KEYS = frozenset({'head', 'taken_at', 'cause', 'reason'})
+#: The tags of a host entry in the record: a one-key mapping saying which kind of result it holds.
+_REACHED_TAG = 'reached'
+_UNREACHED_TAG = 'could_not_reach'
 
 _T = TypeVar('_T')
 
@@ -263,6 +271,56 @@ def _aware_time(fields: Mapping[str, object], name: str, where: str) -> datetime
     return moment
 
 
+@dataclass(frozen=True)
+class HostUnreached:
+    """A remote verify host a census could not verify at *head*, and why."""
+
+    head: str
+    taken_at: datetime
+    cause: UnreachedCause
+    reason: str
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            'head': self.head,
+            'taken_at': self.taken_at.astimezone(UTC).isoformat(),
+            'cause': self.cause.value,
+            'reason': self.reason,
+        }
+
+    @classmethod
+    def from_json(cls, payload: object, where: str) -> HostUnreached:
+        fields = wire_fields(payload, _UNREACHED_KEYS, where)
+        cause = typed_field(fields, 'cause', str, where)
+        if cause not in set(UnreachedCause):
+            raise ValueError(f'{where}.cause is {cause!r}, not one of {[str(known) for known in UnreachedCause]}')
+        return cls(
+            head=typed_field(fields, 'head', str, where),
+            taken_at=_aware_time(fields, 'taken_at', where),
+            cause=UnreachedCause(cause),
+            reason=typed_field(fields, 'reason', str, where),
+        )
+
+
+HostResult = CensusResult | HostUnreached
+
+
+def _host_to_json(result: HostResult) -> dict[str, object]:
+    tag = _REACHED_TAG if isinstance(result, CensusResult) else _UNREACHED_TAG
+    return {tag: result.to_json()}
+
+
+def _host_from_json(payload: object, where: str) -> HostResult:
+    if not isinstance(payload, dict) or len(payload) != 1:
+        raise TypeError(f'{where} must be a mapping of one tag, {_REACHED_TAG!r} or {_UNREACHED_TAG!r}, got {payload!r}')
+    [(tag, body)] = payload.items()
+    if tag == _REACHED_TAG:
+        return CensusResult.from_json(body, f'{where}.{tag}')
+    if tag == _UNREACHED_TAG:
+        return HostUnreached.from_json(body, f'{where}.{tag}')
+    raise ValueError(f'{where} is tagged {tag!r}, not {_REACHED_TAG!r} or {_UNREACHED_TAG!r}')
+
+
 def census_id_of(result: CensusResult) -> str:
     """A census's id: its start in UTC, so ids sort by start, then the head it measured."""
     return f'{result.taken_at.astimezone(UTC):%Y%m%dT%H%M%S%fZ}-{result.head[:12]}'
@@ -270,32 +328,36 @@ def census_id_of(result: CensusResult) -> str:
 
 @dataclass(frozen=True)
 class CensusRecord:
-    """One census: the dispatcher's result, and each remote verify host's (written by C2)."""
+    """One census: the dispatcher's result, and each remote verify host's result or why it could not be reached."""
 
     census_id: str
     dispatcher: CensusResult
-    hosts: Mapping[str, CensusResult] = field(default_factory=dict)
+    hosts: Mapping[str, HostResult] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, object]:
         return {
             'format': RECORD_FORMAT,
             'census_id': self.census_id,
             'dispatcher': self.dispatcher.to_json(),
-            'hosts': {name: result.to_json() for name, result in sorted(self.hosts.items())},
+            'hosts': {name: _host_to_json(result) for name, result in sorted(self.hosts.items())},
         }
 
     @classmethod
     def from_json(cls, payload: object, where: str) -> CensusRecord:
         fields = wire_fields(payload, _RECORD_KEYS, where)
         found_format = typed_field(fields, 'format', int, where)
-        if found_format != RECORD_FORMAT:
-            raise ValueError(f'{where}.format is {found_format}; this reader reads format {RECORD_FORMAT}')
+        if found_format not in (_HOSTLESS_FORMAT, RECORD_FORMAT):
+            raise ValueError(
+                f'{where}.format is {found_format}; this reader reads formats {_HOSTLESS_FORMAT} and {RECORD_FORMAT}',
+            )
         hosts = typed_field(fields, 'hosts', dict, where)
+        if found_format == _HOSTLESS_FORMAT and hosts:
+            raise ValueError(f'{where}.hosts must be empty in format {_HOSTLESS_FORMAT}, which held no host result')
         return cls(
             census_id=typed_field(fields, 'census_id', str, where),
             dispatcher=CensusResult.from_json(fields['dispatcher'], f'{where}.dispatcher'),
             hosts={
-                _string(name, f'{where}.hosts'): CensusResult.from_json(result, f'{where}.hosts.{name}')
+                _string(name, f'{where}.hosts'): _host_from_json(result, f'{where}.hosts.{name}')
                 for name, result in hosts.items()
             },
         )
@@ -415,8 +477,12 @@ def check_verdict(
         result = record.hosts.get(host)
         if result is None:
             items.append(f'host {host}: no census result')
-            continue
-        items += [f'host {host}: {item}' for item in remaining(result, variable, now, HOST_RESULT_MAX_AGE, require_switch)]
+        elif isinstance(result, HostUnreached):
+            items.append(f'host {host}: could not reach ({result.cause}): {result.reason}')
+        else:
+            items += [
+                f'host {host}: {item}' for item in remaining(result, variable, now, HOST_RESULT_MAX_AGE, require_switch)
+            ]
     return CheckVerdict(variable, record, tuple(items))
 
 
@@ -468,6 +534,31 @@ def next_due(newest: CensusRecord, every_hours: float) -> datetime:
 def is_due(newest: CensusRecord | None, every_hours: float, now: datetime) -> bool:
     """Whether a census is due at *now*, *newest* being the newest census taken, if any."""
     return newest is None or now >= next_due(newest, every_hours)
+
+
+class HostDue(StrEnum):
+    """Why a census verifies a remote verify host again rather than carrying its newest result."""
+
+    MISSING = 'it has no result'
+    UNREACHED = 'the last census could not reach it'
+    FAILING = 'its result lists a failing test, or a site not yet or never compared'
+    STALE = 'its result is older than the checks accept'
+    BEFORE_SWITCH = 'its result was taken before main held the working-directory switch'
+
+
+def host_due(previous: HostResult | None, now: datetime, main_holds_switch: bool) -> HostDue | None:
+    """Why a host whose newest result is *previous* is verified again at *now*; None when that result is carried."""
+    if previous is None:
+        return HostDue.MISSING
+    if isinstance(previous, HostUnreached):
+        return HostDue.UNREACHED
+    if previous.not_yet or previous.unrunnable or any(tests for sites in previous.failing.values() for tests in sites.values()):
+        return HostDue.FAILING
+    if now - previous.taken_at > HOST_RESULT_MAX_AGE:
+        return HostDue.STALE
+    if main_holds_switch and not previous.holds_working_directory_switch:
+        return HostDue.BEFORE_SWITCH
+    return None
 
 
 # --- the sites and what each failed in its comparison run ------------------------
