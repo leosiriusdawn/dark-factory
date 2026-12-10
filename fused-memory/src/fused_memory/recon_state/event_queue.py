@@ -213,10 +213,6 @@ class EventQueue:
         # Capture the loop so replay_dead_letters, which runs in an
         # asyncio.to_thread worker, can marshal enqueue() onto this thread.
         self._loop = asyncio.get_running_loop()
-        # Ensure dead-letter directory exists.
-        await asyncio.to_thread(
-            self._dead_letter_path.parent.mkdir, parents=True, exist_ok=True
-        )
         # Re-enqueue any events that were durable in the journal but never
         # committed to the buffer (kill -9 between enqueue and drain) BEFORE the
         # drainer starts, so recovery is complete the moment draining begins.
