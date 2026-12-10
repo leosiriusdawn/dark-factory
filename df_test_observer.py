@@ -1,13 +1,13 @@
-"""The function tracer: which first-party functions each test item ran, recorded on the
-interpreter's monitoring hook (``sys.monitoring``, PEP 669); leaf O2 of
+"""The test observer: what each test item ran and what loading a module did, recorded on the
+interpreter's monitoring hook (``sys.monitoring``, PEP 669); leaves O2 and O3 of
 plans/verify-result-cache-prd-a7-per-test.md.
 
 ``arm`` takes a monitoring tool id for one pytest session. Each item opens a window,
 and so does each setup or teardown of a fixture scoped wider than a test while it
 runs during an item. The monitoring callbacks add each code object that starts to
 run to the window on top. When the item ends its windows are frozen into an
-``ItemFunctions``, which ``FunctionTracer.take`` drains. A code object is named only then, lexically, so the
-tracer makes no filesystem call once armed. Importing this module has no side effect.
+``ItemTrace``, which ``Observer.take`` drains. A code object is named only then, lexically, so the
+observer makes no filesystem call once armed. Importing this module has no side effect.
 """
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ class FixtureWork:
 
 
 @dataclass(frozen=True)
-class ItemFunctions:
+class ItemTrace:
     """What one test item ran, by pytest's rootdir-relative node id: its own functions, those on
     other threads' stacks when it started, and each wider fixture's work done during it."""
 
@@ -69,13 +69,13 @@ class ItemFunctions:
 
 @dataclass(frozen=True)
 class NotObserving:
-    """The tracer did not start, and why."""
+    """The observer did not start, and why."""
 
     reason: str
 
 
-def arm(config: pytest.Config, repo_root: str | os.PathLike[str]) -> FunctionTracer | NotObserving:
-    """Start tracing first-party code under *repo_root* for *config*'s session, until its cleanup.
+def arm(config: pytest.Config, repo_root: str | os.PathLike[str]) -> Observer | NotObserving:
+    """Start observing first-party code under *repo_root* for *config*'s session, until its cleanup.
     When it cannot start, nothing stays taken or registered, and one stderr line says why."""
     if config.pluginmanager.has_plugin(PLUGIN_NAME):
         return _not_observing(f'this session already has a {PLUGIN_NAME} plugin, which keeps observing')
@@ -86,14 +86,14 @@ def arm(config: pytest.Config, repo_root: str | os.PathLike[str]) -> FunctionTra
     if not free:
         held = ', '.join(f'{tool} is held by {monitoring.get_tool(tool)!r}' for tool in TOOL_IDS)
         return _not_observing(f'no monitoring tool id of {TOOL_IDS} is free: {held}')
-    tracer = FunctionTracer(monitoring, free[0], _FirstParty(repo_root))
+    observer = Observer(monitoring, free[0], _FirstParty(repo_root))
     try:
-        tracer._start()
+        observer._start()
     except (ValueError, RuntimeError) as exc:
         return _not_observing(f'sys.monitoring refused tool id {free[0]}: {type(exc).__name__}: {exc}')
-    config.pluginmanager.register(tracer, PLUGIN_NAME)
-    config.add_cleanup(tracer.stop)
-    return tracer
+    config.pluginmanager.register(observer, PLUGIN_NAME)
+    config.add_cleanup(observer.stop)
+    return observer
 
 
 def _not_observing(reason: str) -> NotObserving:
@@ -101,8 +101,8 @@ def _not_observing(reason: str) -> NotObserving:
     return NotObserving(reason)
 
 
-class FunctionTracer:
-    """The armed tracer, registered with pytest under PLUGIN_NAME."""
+class Observer:
+    """The armed observer, registered with pytest under PLUGIN_NAME."""
 
     def __init__(self, monitoring: Any, tool_id: int, first_party: _FirstParty) -> None:
         self._monitoring = monitoring
@@ -115,10 +115,10 @@ class FunctionTracer:
         })
         self._current: _Codes | None = None
         self._item: _OpenItem | None = None
-        self._finished: list[ItemFunctions] = []
+        self._finished: list[ItemTrace] = []
         self._armed = False
 
-    def take(self) -> tuple[ItemFunctions, ...]:
+    def take(self) -> tuple[ItemTrace, ...]:
         """Every item finished since the last take, in the order they finished."""
         finished, self._finished = tuple(self._finished), []
         return finished
@@ -205,8 +205,8 @@ class FunctionTracer:
         self._current = codes
         self._monitoring.restart_events()
 
-    def _freeze(self, open_item: _OpenItem) -> ItemFunctions:
-        return ItemFunctions(
+    def _freeze(self, open_item: _OpenItem) -> ItemTrace:
+        return ItemTrace(
             open_item.nodeid, self._functions(open_item.own), self._functions(open_item.threads),
             MappingProxyType({work: self._functions(codes) for work, codes in open_item.fixtures.items()}),
         )
