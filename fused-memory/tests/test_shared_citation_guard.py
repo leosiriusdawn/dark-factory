@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from fused_memory.reconciliation.journal import ReconciliationJournal
+from fused_memory.recon_state.journal import ReconciliationJournal
 from fused_memory.reconciliation.shared_citation_guard import (
     FindingCiter,
     UnreadableFindingCitation,

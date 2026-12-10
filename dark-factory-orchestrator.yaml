@@ -408,7 +408,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # The doc mirrors the ruff leg ONLY, never the check_bare_magicmock_config.py
 # tail: disjoint target list, and gate-internal rather than something a
 # contributor runs.
-lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
+lint_command: "uv run ruff check shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_pytest_interception.py df_verify_cache_plugin.py df_access_classes.py df_test_observer.py skills && python3 fused-memory/scripts/check_bare_magicmock_config.py shared/tests escalation/tests fused-memory/tests orchestrator/tests dashboard/tests sampler/tests cockpit/tests client-feed/tests"
 #
 # DECIDED — skills/orchestrator.yaml (task 3554, deciding what task 3485
 # deferred). Supersedes 3485's "WHY NOT" block, which stood here as a
@@ -1172,8 +1172,10 @@ verify_env:
 # That is a known sandbox artifact, not a host condition: agents/write_set.py::
 # compute_write_set grants ~/.cache/uv and ~/.claude/fleet but has no ~/.npm
 # row, so npm cannot write _cacache/_logs and aborts with EACCES before it
-# ever execs pyright (task 3162 owns the fix; the `sudo chown -R` the npm
-# error text suggests is a confirmed no-op — the tree is already owned by the invoking user).
+# ever execs pyright (since task 4840, a sandboxed role's npm_config_cache is
+# redirected under its task root `.task-meta/task-<id>/`; see docs/sandbox-fleet-status.md
+# §Tool caches. The `sudo chown -R` the npm error text suggests is a confirmed
+# no-op — the tree is already owned by the invoking user).
 # The unsandboxed daemon that runs the real probe is unaffected. The table's
 # rc=127 for uv predates the remote prelude (task 7097): it was a PATH-scope
 # artefact of the bare non-login shell, not a missing install (`ssh <host>
@@ -2073,8 +2075,9 @@ fairness:
 # constructed only in harness.py, so no cell reaches it and every cell verifies on the
 # workstation. Each extra cell lands entirely on the workstation's task slots, which
 # bears on how far to raise this. Do not raise above 2 without remote cell verifies.
-# No shadow runner is wired in production yet (shadow_eval.py::ShadowCoordinator is never
-# constructed in orchestrator/src), so this value has no runtime effect until one is.
+# Every run builds a shadow coordinator (harness.py::Harness._start_shadow_eval, task 5388),
+# but shadow_eval.enabled is not set here and defaults to false, so this value has no
+# runtime effect until shadow eval is enabled.
 # verify_admission_task_slots is deliberately untouched by this task (value and history:
 # plans/verify-admission-task-slots-gate.md).
 # Rollback: one reload_config with max_concurrent back at 1 (or delete this block).

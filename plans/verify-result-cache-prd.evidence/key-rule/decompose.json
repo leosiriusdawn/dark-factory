@@ -1,0 +1,362 @@
+{
+ "orchestrator": {
+  "counts": {
+   "inv_F0": 14542,
+   "by_reads_only_or_with_covered": 2170,
+   "by_pinned": 2670,
+   "by_covered_only": 9702,
+   "covered_only_with_a_whole_content_file": 443,
+   "covered_only_ip_moved_no_whole": 7911,
+   "covered_only_body_only": 1348
+  },
+  "top_covered_only_files": [
+   [
+    "orchestrator/src/orchestrator/verify.py",
+    4348
+   ],
+   [
+    "orchestrator/src/orchestrator/config.py",
+    1597
+   ],
+   [
+    "orchestrator/src/orchestrator/merge_lane/landed_outbox.py",
+    587
+   ],
+   [
+    "orchestrator/src/orchestrator/workflow.py",
+    503
+   ],
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    302
+   ],
+   [
+    "orchestrator/tests/_git_fixtures.py",
+    300
+   ],
+   [
+    "orchestrator/tests/_orch_helpers.py",
+    300
+   ],
+   [
+    "orchestrator/src/orchestrator/verify_host_roster_file.py",
+    299
+   ]
+  ]
+ },
+ "fused-memory": {
+  "counts": {
+   "inv_F0": 6887,
+   "by_reads_only_or_with_covered": 673,
+   "by_covered_only": 4608,
+   "covered_only_with_a_whole_content_file": 478,
+   "covered_only_ip_moved_no_whole": 3980,
+   "covered_only_body_only": 150,
+   "by_pinned": 1606
+  },
+  "top_covered_only_files": [
+   [
+    "fused-memory/tests/_fm_helpers.py",
+    1576
+   ],
+   [
+    "fused-memory/src/fused_memory/config/schema.py",
+    1008
+   ],
+   [
+    "df_pytest_isolation.py",
+    420
+   ],
+   [
+    "df_verify_cache_plugin.py",
+    419
+   ],
+   [
+    "fused-memory/src/fused_memory/server/tools.py",
+    416
+   ],
+   [
+    "fused-memory/src/fused_memory/middleware/task_interceptor.py",
+    406
+   ],
+   [
+    "fused-memory/src/fused_memory/services/memory_service.py",
+    171
+   ],
+   [
+    "fused-memory/src/fused_memory/middleware/followup_hold.py",
+    110
+   ]
+  ]
+ },
+ "tests--scripts": {
+  "counts": {
+   "inv_F0": 3201,
+   "by_pinned": 989,
+   "by_covered_only": 922,
+   "covered_only_with_a_whole_content_file": 242,
+   "covered_only_ip_moved_no_whole": 659,
+   "covered_only_body_only": 21,
+   "by_reads_only_or_with_covered": 1290
+  },
+  "top_covered_only_files": [
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    236
+   ],
+   [
+    "df_verify_cache_plugin.py",
+    236
+   ],
+   [
+    "orchestrator/src/orchestrator/agents/sandbox_dispatch.py",
+    236
+   ],
+   [
+    "orchestrator/src/orchestrator/config.py",
+    117
+   ],
+   [
+    "orchestrator/src/orchestrator/verify.py",
+    61
+   ],
+   [
+    "skills/review-all/scripts/program/state.py",
+    14
+   ],
+   [
+    "orchestrator/src/orchestrator/pytest_temp_root.py",
+    12
+   ],
+   [
+    "tests/scripts/git_history_census.py",
+    9
+   ]
+  ]
+ },
+ "shared": {
+  "counts": {
+   "inv_F0": 1973,
+   "by_pinned": 1170,
+   "by_covered_only": 722,
+   "covered_only_with_a_whole_content_file": 260,
+   "covered_only_ip_moved_no_whole": 462,
+   "covered_only_body_only": 0,
+   "by_reads_only_or_with_covered": 81
+  },
+  "top_covered_only_files": [
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    260
+   ],
+   [
+    "df_verify_cache_plugin.py",
+    260
+   ],
+   [
+    "shared/src/shared/cli_invoke.py",
+    122
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    38
+   ],
+   [
+    "shared/src/shared/usage_gate.py",
+    23
+   ],
+   [
+    "shared/src/shared/project_layout.py",
+    6
+   ],
+   [
+    "shared/src/shared/async_sqlite_base.py",
+    4
+   ],
+   [
+    "shared/src/shared/mcp_envelope.py",
+    4
+   ]
+  ]
+ },
+ "escalation": {
+  "counts": {
+   "inv_F0": 2930,
+   "by_covered_only": 1983,
+   "covered_only_with_a_whole_content_file": 437,
+   "covered_only_ip_moved_no_whole": 1512,
+   "covered_only_body_only": 34,
+   "by_pinned": 714,
+   "by_reads_only_or_with_covered": 233
+  },
+  "top_covered_only_files": [
+   [
+    "escalation/src/escalation/categories.py",
+    646
+   ],
+   [
+    "orchestrator/src/orchestrator/config.py",
+    380
+   ],
+   [
+    "escalation/src/escalation/models.py",
+    314
+   ],
+   [
+    "df_pytest_isolation.py",
+    209
+   ],
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    209
+   ],
+   [
+    "df_verify_cache_plugin.py",
+    209
+   ],
+   [
+    "orchestrator/src/orchestrator/merge_lane/types.py",
+    88
+   ],
+   [
+    "orchestrator/src/orchestrator/event_store.py",
+    88
+   ]
+  ]
+ },
+ "dashboard": {
+  "counts": {
+   "inv_F0": 1695,
+   "by_reads_only_or_with_covered": 474,
+   "by_covered_only": 666,
+   "covered_only_with_a_whole_content_file": 339,
+   "covered_only_ip_moved_no_whole": 327,
+   "covered_only_body_only": 0,
+   "by_pinned": 555
+  },
+  "top_covered_only_files": [
+   [
+    "df_pytest_isolation.py",
+    170
+   ],
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    170
+   ],
+   [
+    "shared/src/shared/async_sqlite_base.py",
+    170
+   ],
+   [
+    "df_verify_cache_plugin.py",
+    169
+   ],
+   [
+    "dashboard/src/dashboard/data/task_snapshot.py",
+    46
+   ],
+   [
+    "escalation/src/escalation/models.py",
+    30
+   ],
+   [
+    "shared/src/shared/task_metadata.py",
+    30
+   ],
+   [
+    "dashboard/src/dashboard/data/tasks.py",
+    22
+   ]
+  ]
+ },
+ "client-feed": {
+  "counts": {
+   "inv_F0": 1899,
+   "by_covered_only": 827,
+   "covered_only_with_a_whole_content_file": 694,
+   "covered_only_ip_moved_no_whole": 133,
+   "covered_only_body_only": 0,
+   "by_pinned": 1072
+  },
+  "top_covered_only_files": [
+   [
+    "df_pytest_isolation.py",
+    347
+   ],
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    347
+   ],
+   [
+    "df_verify_cache_plugin.py",
+    347
+   ],
+   [
+    "shared/src/shared/project_layout.py",
+    130
+   ],
+   [
+    "shared/src/shared/mcp_envelope.py",
+    3
+   ]
+  ]
+ },
+ "cockpit": {
+  "counts": {
+   "inv_F0": 220,
+   "by_covered_only": 87,
+   "covered_only_with_a_whole_content_file": 87,
+   "covered_only_ip_moved_no_whole": 0,
+   "covered_only_body_only": 0,
+   "by_pinned": 132,
+   "by_reads_only_or_with_covered": 1
+  },
+  "top_covered_only_files": [
+   [
+    "df_pytest_isolation.py",
+    44
+   ],
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    44
+   ],
+   [
+    "df_verify_cache_plugin.py",
+    43
+   ]
+  ]
+ },
+ "sampler": {
+  "counts": {
+   "inv_F0": 530,
+   "by_covered_only": 237,
+   "covered_only_with_a_whole_content_file": 194,
+   "covered_only_ip_moved_no_whole": 43,
+   "covered_only_body_only": 0,
+   "by_pinned": 291,
+   "by_reads_only_or_with_covered": 2
+  },
+  "top_covered_only_files": [
+   [
+    "df_pytest_isolation.py",
+    97
+   ],
+   [
+    "shared/src/shared/pytest_secret_env.py",
+    97
+   ],
+   [
+    "df_verify_cache_plugin.py",
+    97
+   ],
+   [
+    "sampler/src/sampler/metrics.py",
+    35
+   ],
+   [
+    "shared/src/shared/psi.py",
+    19
+   ]
+  ]
+ }
+}

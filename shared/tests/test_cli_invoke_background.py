@@ -679,12 +679,11 @@ class TestVerdictSubmissionClearsVerdict:
         'tool_name',
         [
             'mcp__verdict-tools__submit_completion_verdict',
-            'mcp__verdict-tools__submit_triage',
             'mcp__verdict-tools__submit_merge_disposition',
         ],
     )
     def test_each_terminal_submission_is_false(self, tool_name: str) -> None:
-        """All four verdict-tools submissions clear the verdict, not just review."""
+        """All three verdict-tools submissions clear the verdict, not just review."""
         records = [
             *confirmed_bash_launch(),
             assistant_record([_verdict_submit(tool_name)]),

@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Protocol, TypeGuard
@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from shared.account_reserve import WorkClassSource
     from shared.config_dir import TaskConfigDir
     from shared.cost_store import CostStore
+    from shared.invocation_outcome import InvocationOutcome
     from shared.usage_gate import PoolFrozen, UsageGate
     from shared.vllm_bridge import VllmBridge
 else:
@@ -101,6 +102,44 @@ def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bo
     return invoke_kwargs.get('endpoint') is None and AGENT_ENDPOINT_VARS.isdisjoint(
         invoke_kwargs.get('env_overrides') or {},
     )
+
+
+@dataclass
+class _UnleasedSlot:
+    """The slot an invocation that spends no pool account runs in.
+
+    It leases nothing and presents no token, so the pool has nothing to learn
+    from it: no verdict settles a pool account, and no failure is a pool
+    account's cap. Its account name is empty, as on the ungated path: no pool
+    account was spent, and the invocation's backend says whose credential was.
+    Its spend is still the run's, so entering checks the gate's session budget
+    and ``confirm`` adds its cost to the gate's tally. Like ``InvokeSlot`` it
+    carries one verdict: once ``confirm`` or ``report`` has run, a later
+    ``confirm`` adds nothing, so a completion arm may confirm unconditionally.
+    """
+
+    gate: UsageGate = field(repr=False)
+    account_name: str = ''
+    token: None = None
+    lease: None = None
+    _settled: bool = field(default=False, init=False, repr=False)
+
+    @classmethod
+    def within_session_budget(cls, gate: UsageGate) -> contextlib.nullcontext[_UnleasedSlot]:
+        gate.check_session_budget()
+        return contextlib.nullcontext(cls(gate))
+
+    def confirm(self, cost_usd: float = 0.0) -> None:
+        if self._settled:
+            return
+        self._settled = True
+        self.gate.on_agent_complete(cost_usd)
+
+    def report(self, outcome: InvocationOutcome) -> None:
+        self._settled = True
+
+    def detect_cap_hit(self, stderr: str, output: str, backend: str = 'claude') -> bool:
+        return False
 
 
 # Bounded retry budget for a pre-turn CLI rejection (task 3143 / esc-3118-1):
@@ -159,7 +198,7 @@ _WATCHDOG_WORKING_POLL_SECS = 60.0
 # the working-regime poll is 60s, so a poll-relative yardstick would mask a 5s
 # read that already indicates a badly saturated executor.
 _WATCHDOG_SLOW_READ_WARN_SECS = 1.0
-_DEFAULT_CAP_WAIT_SANITY_SECS = 14 * 86400  # 14 days: outer sanity bound for patient cap waits
+DEFAULT_CAP_WAIT_SANITY_SECS = 14 * 86400  # 14 days: outer sanity bound for patient cap waits
 _CAP_WAIT_LOG_INTERVAL_SECS = 600.0  # emit at most one cap_wait log per ~10 min
 
 CAP_HIT_RESUME_PROMPT = (
@@ -804,9 +843,9 @@ _BACKGROUND_REAP_TOOLS = frozenset(
     {'BashOutput', 'KillShell', 'KillBash', 'TaskOutput', 'TaskStop'}
 )
 
-# The four tools of the ``mcp__verdict-tools__`` server
-# (``orchestrator/src/orchestrator/mcp/verdict_tools.py:175-233``; prefix
-# registered at ``orchestrator/src/orchestrator/agents/roles.py:23``).  Calling
+# The three tools of the ``mcp__verdict-tools__`` server
+# (``orchestrator/src/orchestrator/mcp/verdict_tools.py::create_server``; prefix
+# registered at ``orchestrator/src/orchestrator/agents/roles.py::_FAMILY_TOOL_PREFIXES``).  Calling
 # one writes the role's whole deliverable to ``verdicts/<role>.json``, so the
 # session is by construction not waiting on anything (task 3639).  The set is
 # explicit rather than a ``submit_*`` prefix rule: ``submit_task`` is called
@@ -815,7 +854,7 @@ _BACKGROUND_REAP_TOOLS = frozenset(
 # ``confirm_plan`` is excluded on the same reasoning.
 _TERMINAL_SUBMISSION_TOOLS = frozenset({
     'submit_review_verdict', 'submit_completion_verdict',
-    'submit_triage', 'submit_merge_disposition',
+    'submit_merge_disposition',
 })
 
 
@@ -2523,7 +2562,7 @@ async def invoke_with_cap_retry(
     task_id: str = '',
     project_id: str = '',
     role: str = '',
-    cap_wait_sanity_secs: float | None = _DEFAULT_CAP_WAIT_SANITY_SECS,
+    cap_wait_sanity_secs: float | None = DEFAULT_CAP_WAIT_SANITY_SECS,
     max_cap_retries: int | None = None,
     rebuild_prompt: PromptBuilder | None = None,
     resume_delivers_prompt: bool = False,
@@ -2574,7 +2613,7 @@ async def invoke_with_cap_retry(
     measured from call start.  It bounds the cap-retry loop and, through the
     time left on it, the gate's park on a pool with no admissible account.
     Once it is spent ``AllAccountsCappedException`` is raised so the caller
-    can escalate.  Defaults to 14 days (``_DEFAULT_CAP_WAIT_SANITY_SECS``).
+    can escalate.  Defaults to 14 days (``DEFAULT_CAP_WAIT_SANITY_SECS``).
     Pass ``None`` to wait indefinitely.  A caller that must not wait that
     long passes its own bound, and names and justifies it beside the call.
     A caller-side ``asyncio.wait_for`` is no substitute, because it cannot
@@ -2597,6 +2636,14 @@ async def invoke_with_cap_retry(
     to park and lets ``PoolFrozen`` propagate unconverted, for a caller that
     must defer rather than wait and must tell a cap from rejected
     credentials, which will not clear at a reset (task 6042).
+
+    An invocation that spends no pool account (``_spends_leased_account``)
+    takes no pool slot: it never parks on, leases from or waits behind the
+    pool, and is dispatched with ``oauth_token=None``. Its own backend's cap
+    window is still waited out within *cap_wait_sanity_secs*. It still counts
+    toward and is stopped by ``usage_cap.session_budget_usd``: the gate's
+    budget check runs before each of its dispatches, and its confirmed cost
+    joins the gate's tally.
 
     *work_class* is the caller's class for the allowance reserve
     (plans/allowance-reserve-by-account-prd.md §6.1): a ``WorkClass`` or a
@@ -2665,8 +2712,8 @@ async def invoke_with_cap_retry(
     attempt that carries no session id.  An exception from it propagates, and
     that attempt is not dispatched.
 
-    *label* identifies the caller in log messages (e.g. "Module tagging",
-    "Task 7 [implementer]").
+    *label* identifies the caller in log messages (e.g. "Review checkpoint
+    [<review_id>]", "Task 7 [implementer]").
 
     When *cost_store* is provided, every dispatched attempt, including a
     superseded one and one followed by a raise, is recorded as its own row via
@@ -2962,7 +3009,9 @@ async def invoke_with_cap_retry(
                                 park=park_on_frozen_pool,
                                 max_wait_secs=park_allowance,
                                 **slot_kwargs,
-                            ),
+                            )
+                            if spends_leased_account
+                            else _UnleasedSlot.within_session_budget(usage_gate),
                         )
                     except PoolFrozen as frozen:
                         if not park_on_frozen_pool:

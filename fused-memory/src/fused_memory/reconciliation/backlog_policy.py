@@ -41,7 +41,7 @@ from shared.safe_io import atomic_write_text
 from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.event_buffer import EventBuffer
+    from fused_memory.recon_state.event_buffer import EventBuffer
 
 # The escalation package is a declared workspace dependency, but keep the
 # import guarded exactly as targeted.py / ticket_janitor.py do so a minimal

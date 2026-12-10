@@ -269,7 +269,7 @@ class Mem0Backend:
     ATTRIBUTABILITY.  Every one of those timeouts NAMES itself — the operation
     and the budget it blew.  ``asyncio.wait_for``'s own ``TimeoutError``
     stringifies EMPTY, so a bare one reaches an operator's log, and
-    ``MemoryService._store_failure_diagnostics['error']``, as no text at all.
+    ``services/store_records.py::store_failure_diagnostics['error']``, as no text at all.
     Propagating a fault while discarding the one detail that attributes it is
     only half a fix, so both halves are enforced in one place: every timed
     call on this class goes through :meth:`_timed_read` / :meth:`_timed_write`

@@ -260,7 +260,6 @@ class TestDismissStaleEscalations:
         )
         harness._stop_escalation_server = AsyncMock()
         harness._tag_prd_metadata = AsyncMock()
-        harness._tag_task_modules = AsyncMock()
         harness.scheduler.get_tasks = AsyncMock(return_value=[])
         # Seed a pending task so run() has work to count and reaches the
         # dry-run stop (task 1563 removed the 'No pending tasks found' guard;
@@ -327,7 +326,6 @@ class TestDismissStaleEscalationsFatal:
         # Mock the startup steps that are now reached (guard removed,
         # empty tree proceeds through 2b-2e before the dry-run return).
         harness._tag_prd_metadata = AsyncMock()
-        harness._tag_task_modules = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         harness._reconcile_stranded_in_progress = AsyncMock()
 
@@ -357,7 +355,6 @@ class TestDismissStaleEscalationsFatal:
         harness._start_escalation_server = AsyncMock()
         harness._stop_escalation_server = AsyncMock()
         harness._tag_prd_metadata = AsyncMock()
-        harness._tag_task_modules = AsyncMock()
         harness._recover_crashed_tasks = AsyncMock()
         # Seed a pending task so run() has work to count and reaches the
         # dry-run stop (task 1563 removed the 'No pending tasks found' guard;

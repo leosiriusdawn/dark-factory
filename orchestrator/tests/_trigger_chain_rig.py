@@ -35,7 +35,7 @@ from fused_memory.config.schema import FusedMemoryConfig as FusedMemoryServerCon
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from shared.mcp_envelope import parse_tool_result
 from shared.task_statuses import TERMINAL

@@ -3,10 +3,8 @@
 Task 2483 (PRD ``plans/mcp-verdict-servers-prd.md`` task γ): replaces the
 fragile prose grep ``'BLOCKED' in merger_result.output.upper()`` in
 ``TaskWorkflow._resolve_and_resubmit`` with a structured verdict-tool read
-(``TaskArtifacts.read_verdict('merger')``), mirroring the steward
-pre-triage clear→spawn→read→fail-safe pattern (steward.py:721-790) and the
-defensive-extraction philosophy of ``extract_triage_verdict``
-(agents/triage.py:303) — an absent or malformed verdict is treated as
+(``TaskArtifacts.read_verdict('merger')``) following a
+clear→spawn→read→fail-safe pattern: an absent or malformed verdict is treated as
 untrusted and maps to the same blocked-equivalent outcome as an explicit
 ``blocked=True``.
 

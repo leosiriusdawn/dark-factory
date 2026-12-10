@@ -95,7 +95,7 @@ def is_valid_topic_slug(value: object) -> bool:
       shape check;
     * ``config.schema.ProceduralTopicCluster._validate_topic_id_slug`` —
       the config-side ``topic_id`` check;
-    * ``services.memory_service._check_canonical_uniqueness`` guard 2 —
+    * ``services.memory_metadata_policy.check_canonical_uniqueness`` guard 2 —
       refuses to build a store query on a malformed key.
 
     Add a step to this predicate (a normalization pass, a reserved-prefix

@@ -1,13 +1,13 @@
-"""The shared tree pass with its files shared out across a few worker interpreters.
+"""The shared tree pass with its files shared out across up to ``WORKER_PROCESSES`` worker interpreters.
 
 The parent lists every analysis's files once (``_tree_scan.py::list_files``),
-partitions the union by file size, and hands each worker the paths it is to
-extract, per analysis NAME.  Analyses hold closures that cannot cross a process
-boundary, so a worker imports the guard modules that declare them and looks
-each one up by name, importing each top-level module the parent holds from the
-parent's file and anything else through the parent's ``sys.path``.  Workers
-are fresh interpreters, never forks: the parent
-is a pytest-xdist worker, which runs threads.  A worker that fails, dies, or
+partitions the union by estimated extraction cost, and hands each worker the
+paths it is to extract, per analysis NAME.  Analyses hold closures that cannot
+cross a process boundary, so a worker imports the guard modules that declare
+them and looks each one up by name, importing each top-level module the parent
+holds from the parent's file and anything else through the parent's
+``sys.path``.  Workers are fresh interpreters, never forks: the parent is a
+pytest-xdist worker, which runs threads.  A worker that fails, dies, or
 replies with anything but exactly its share fails the whole pass, and no worker
 outlives the parent's wait.
 """
@@ -21,6 +21,7 @@ import pickle
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.machinery import ModuleSpec
@@ -46,7 +47,7 @@ __all__ = [
     'HoldsAStash',
     'TreePass',
     'TreePassWorkerError',
-    'partition_by_size',
+    'partition_by_cost',
     'pass_requested_by',
     'run_across_workers',
     'serve',
@@ -54,9 +55,9 @@ __all__ = [
     'tree_pass_for',
 ]
 
-#: At most this many workers, whatever the host: the suite already runs under
-#: several xdist workers on a shared, oversubscribed host.
-WORKER_PROCESSES = 4
+#: Never more workers than usable CPUs or files, and at most this many: beyond
+#: it each worker's start-up and guard-module imports cost about as much as its share.
+WORKER_PROCESSES = 16
 
 _OUTPUT_TAIL_CHARS = 4000
 
@@ -127,7 +128,7 @@ def run_across_workers(
     declared = declared_analyses(modules)
     require_unique_names(declared)
     listing = list_files(declared)
-    shares = partition_by_size(listing.union, min(workers, _usable_cpus()))
+    shares = partition_by_cost(listing, min(workers, _usable_cpus()))
     if len(shares) < 2:
         return TreePass.assembled(listing, [extract_facts(listing.file_sets)])
     resolution = _ParentResolution.captured()
@@ -138,21 +139,23 @@ def run_across_workers(
     return TreePass.assembled(listing, _extract_in_workers(requests))
 
 
-def partition_by_size(paths: Iterable[Path], count: int) -> tuple[frozenset[Path], ...]:
-    """*paths* split into at most *count* non-empty, disjoint shares of near-equal total size.
+def partition_by_cost(listing: FileListing, count: int) -> tuple[frozenset[Path], ...]:
+    """*listing*'s files split into at most *count* non-empty, disjoint shares of near-equal extraction cost.
 
-    Deterministic: largest file first, each to the share with the least so
-    far, ties to the share with fewer files, then to the lower index.
+    A file's estimated cost is its size times the number of analyses listing
+    it.  Deterministic: costliest file first, each to the share with the least
+    cost so far, ties to the share with fewer files, then to the lower index.
     """
     if count < 1:
         raise ValueError(f'a partition needs at least one share, not {count}')
-    sizes = {path: _size(path) for path in paths}
-    shares: list[list[Path]] = [[] for _ in range(min(count, len(sizes)))]
+    listings = Counter(path for files in listing.file_sets.values() for path in files)
+    costs = {path: _size(path) * listed for path, listed in listings.items()}
+    shares: list[list[Path]] = [[] for _ in range(min(count, len(costs)))]
     totals = [0] * len(shares)
-    for path in sorted(sizes, key=lambda p: (-sizes[p], p)):
-        lightest = min(range(len(shares)), key=lambda i: (totals[i], len(shares[i]), i))
-        shares[lightest].append(path)
-        totals[lightest] += sizes[path]
+    for path in sorted(costs, key=lambda p: (-costs[p], p)):
+        cheapest = min(range(len(shares)), key=lambda i: (totals[i], len(shares[i]), i))
+        shares[cheapest].append(path)
+        totals[cheapest] += costs[path]
     return tuple(frozenset(share) for share in shares)
 
 
@@ -237,7 +240,7 @@ def _usable_cpus() -> int:
 
 
 def _size(path: Path) -> int:
-    """*path*'s size for balancing only: a file that cannot be stat'ed weighs nothing, and fails where it is read."""
+    """*path*'s size for estimating its cost only: a file that cannot be stat'ed costs nothing, and fails where it is read."""
     try:
         return path.stat().st_size
     except OSError:

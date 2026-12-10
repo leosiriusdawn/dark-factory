@@ -48,6 +48,7 @@ import asyncio
 import collections
 import contextlib
 import dataclasses
+import functools
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -57,11 +58,13 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
+    LaneRun,
     VerifyScript,
     delegates_to,
     fails,
     lane_scene_config,
     passes,
+    running_lane,
 )
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _narrow_gate_fixtures import REGISTERED_MODULE, NarrowGateRecorder, scene_config_with_registry
@@ -78,7 +81,7 @@ from orchestrator.config import GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
-from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.merge_lane.types import LeaseActivity, QueuedBranch
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
@@ -157,32 +160,43 @@ class _LocalSlotTakenOnceFreed(HostAllocator):
 
 
 class _LockstepMainMoveScene(_BaseRecordingVerifier):
-    """Runs every round as "successor verifying -> main moves -> successor answers".
+    """Runs every round as "successor verifying -> main moves -> successor answers -> head answers".
 
-    The k-th verify of *task_id* lands the k-th move of main once the
-    successor's remote, ``self.remote``, has been entered k times, and each
-    remote verify after the first answers green only once its round's move has
-    landed. So every CAS of *task_id* rebases, and the successor's verdict on
-    each rebased head reads a main outside its tree and adopts nothing
+    A round is keyed by the commit *task_id*'s verify verifies, its head. The
+    successor's remote, ``self.remote``, finds its round by its merge commit's
+    first parent and its identity by the second: a merge of the successor's
+    branch. ``step_rounds`` is the choreography: per round it lands a move of
+    main, then (after the first) answers the successor, waits for its verdict
+    to be recorded, and only then answers the head; then it ends the
+    lockstep. So every CAS of *task_id*
+    rebases, and the successor's verdict on each rebased head reads a main
+    outside its tree and adopts nothing
     (``merge_lane/worker.py::SpeculativeMergeWorker._adopt_contained_entries``,
-    task 10995). The successor's first verify, and any remote verify no move
-    pairs with, holds until ``end_lockstep``.
+    task 10995). The successor's verify on the first head holds until it is
+    cancelled or the lockstep ends. Off-script calls never hang: any other
+    remote verify answers at once, and a local verify of the successor inside
+    the lockstep raises.
     """
 
-    def __init__(self, repo: Path, task_id: str, *, remote_name: str) -> None:
+    def __init__(self, repo: Path, task_id: str, *, successor: str, remote_name: str) -> None:
         super().__init__()
         self._repo = repo
         self._task_id = task_id
-        self._first_release = asyncio.Event()
-        self._entered: collections.defaultdict[int, asyncio.Event] = collections.defaultdict(
+        self._successor = successor
+        self._heads: list[str] = []
+        self._head_entered: collections.defaultdict[int, asyncio.Event] = collections.defaultdict(
             asyncio.Event,
         )
-        self._moved: collections.defaultdict[int, asyncio.Event] = collections.defaultdict(
+        self._released: collections.defaultdict[str, asyncio.Event] = collections.defaultdict(
+            asyncio.Event,
+        )
+        self._successor_entered: collections.defaultdict[str, asyncio.Event] = (
+            collections.defaultdict(asyncio.Event)
+        )
+        self._answered: collections.defaultdict[str, asyncio.Event] = collections.defaultdict(
             asyncio.Event,
         )
         self._lockstep_ended = False
-        self._remote_entered = 0
-        self.moves = 0
         self.remote = MagicMock()
         self.remote.name = remote_name
         self.remote.is_local = False
@@ -191,33 +205,67 @@ class _LockstepMainMoveScene(_BaseRecordingVerifier):
         self.remote.probe_clean = AsyncMock(return_value=True)
 
     def end_lockstep(self) -> None:
-        """Answer every successor verify, pending or later, at once: no move is left to pair with."""
-        self._lockstep_ended = True
-        self._first_release.set()
-        for moved in self._moved.values():
-            moved.set()
+        """Answer every held verify, pending or later, at once: no round is left to step.
 
-    async def _successor_verify(self, *args: Any, **kwargs: Any):
-        self._remote_entered += 1
-        entry = self._remote_entered
-        self._entered[entry].set()
+        ``step_rounds`` ends with it, so a verify past the last round, such as
+        an extra head dispatch, passes and the outcome assertions name it.
+        """
+        self._lockstep_ended = True
+        for held in (*self._released.values(), *self._answered.values()):
+            held.set()
+
+    async def step_rounds(
+        self, run: LaneRun, lane: MergeLane, *, rounds: int,
+        unresolved: tuple[MergeRequest, ...],
+    ) -> None:
+        successor_verdict = functools.partial(_verdict_pending_landing, lane, self._successor)
+        for k in range(1, rounds + 1):
+            await run.reaches(
+                self._head_entered[k], label=f'{self._task_id} verify {k}', unresolved=unresolved,
+            )
+            head = self._heads[k - 1]
+            await run.reaches(
+                self._successor_entered[head],
+                label=f'{self._successor} verifying on {self._task_id} verify {k}',
+                unresolved=unresolved,
+            )
+            await _land_foreign_commit(self._repo, f'move {k}')
+            if k > 1:
+                self._answered[head].set()
+                await run.until(
+                    successor_verdict,
+                    label=f'{self._successor} verdict on {self._task_id} verify {k}',
+                    unresolved=unresolved,
+                )
+            self._released[head].set()
+        self.end_lockstep()
+
+    async def _successor_verify(self, merge_sha: str, *args: Any, **kwargs: Any):
+        [head, tip] = await _rev_parse(self._repo, f'{merge_sha}^1', f'task/{self._successor}')
+        rc, merged, _ = await _run(['git', 'rev-parse', '--verify', '-q', f'{merge_sha}^2'], cwd=self._repo)
+        if rc != 0 or merged.strip() != tip:
+            return real_verify_result(True)
+        self._successor_entered[head].set()
         if not self._lockstep_ended:
-            await (self._first_release if entry == 1 else self._moved[entry]).wait()
+            await self._answered[head].wait()
         return real_verify_result(True)
 
     async def run_scoped(
         self, worktree: Path, config: Any, module_configs: list[Any],
         task_files: list[str] | None = None, **options: Any,
     ):
-        if options.get('task_id') == self._task_id:
-            self.moves += 1
-            moves = self.moves
-            await wait_responsive(
-                self._entered[moves].wait(), timeout=_SETTLE_TIMEOUT,
-                label=f'the successor to be verifying under {self._task_id} verify {moves}',
+        task_id = options.get('task_id')
+        if task_id == self._successor and not self._lockstep_ended:
+            raise AssertionError(
+                f'{self._successor} verified locally inside the lockstep; '
+                f'its rounds need {self.remote.name}',
             )
-            await _land_foreign_commit(self._repo, f'move {moves}')
-            self._moved[moves].set()
+        if task_id == self._task_id and not self._lockstep_ended:
+            [head] = await _rev_parse(worktree, 'HEAD')
+            self._heads.append(head)
+            self._head_entered[len(self._heads)].set()
+            if not self._lockstep_ended:
+                await self._released[head].wait()
         return await super().run_scoped(
             worktree, config, module_configs, task_files, **options,
         )
@@ -332,10 +380,15 @@ def _rows(store: _LateArrivalFakeEventStore, task_id: str) -> list[tuple[EventTy
     return [(e['type'], e['data']) for e in store.events if e['task_id'] == task_id]
 
 
-async def _first_parent(repo: Path, commit: str) -> str:
-    rc, out, err = await _run(['git', 'rev-parse', f'{commit}^1'], cwd=repo)
+async def _rev_parse(cwd: Path, *revs: str) -> list[str]:
+    rc, out, err = await _run(['git', 'rev-parse', *revs], cwd=cwd)
     assert rc == 0, err
-    return out.strip()
+    return out.split()
+
+
+async def _first_parent(repo: Path, commit: str) -> str:
+    [parent] = await _rev_parse(repo, f'{commit}^1')
+    return parent
 
 
 def _awaiting_host(lane: MergeLane) -> list[str]:
@@ -347,8 +400,16 @@ def _leased_task_ids(lane: MergeLane) -> list[str]:
     """The task ids holding a host lease; an entry released at its verdict holds none."""
     return [
         row['task_id'] for row in lane.snapshot()['occupancy']['leases']
-        if row['activity'] != 'verified_pending_landing'
+        if row['activity'] != LeaseActivity.VERIFIED_PENDING_LANDING
     ]
+
+
+def _verdict_pending_landing(lane: MergeLane, task_id: str) -> bool:
+    """Whether *task_id*'s verdict is recorded: its entry is released at the verdict, awaiting landing."""
+    return any(
+        row['task_id'] == task_id and row['activity'] == LeaseActivity.VERIFIED_PENDING_LANDING
+        for row in lane.snapshot()['occupancy']['leases']
+    )
 
 
 async def _stacked_base(store: _LateArrivalFakeEventStore, task_id: str) -> str:
@@ -758,11 +819,13 @@ class TestDispatchedRebasedHeadGateAttempts:
     async def test_a_main_moving_inside_every_verify_exhausts_the_cap_and_cascades_the_successor(
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
-        scene = _LockstepMainMoveScene(git_repo, 'cap-a', remote_name='remote-cap')
+        scene = _LockstepMainMoveScene(git_repo, 'cap-a', successor='cap-b', remote_name='remote-cap')
         remote = scene.remote
         store = _LateArrivalFakeEventStore()
 
-        async with _running_lane(git_ops, verifier=scene, event_store=store) as (lane, queue):
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = MergeLane(git_ops, queue, verifier=scene, event_store=store)
+        async with running_lane(lane) as run:
             try:
                 _inject_two_host_allocator(lane, remote)
                 cap = lane.MAX_CAS_RETRIES
@@ -771,9 +834,9 @@ class TestDispatchedRebasedHeadGateAttempts:
                 await queue.put(req_a)
                 await queue.put(req_b)
 
-                outcome_a = await wait_responsive(req_a.result, label='cap-a outcome')
-                scene.end_lockstep()
-                outcome_b = await wait_responsive(req_b.result, label='cap-b outcome')
+                await scene.step_rounds(run, lane, rounds=cap + 1, unresolved=(req_a, req_b))
+                outcome_a = await run.outcome(req_a, timeout=None)
+                outcome_b = await run.outcome(req_b, timeout=None)
             finally:
                 scene.end_lockstep()
 

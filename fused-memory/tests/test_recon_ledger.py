@@ -3,7 +3,7 @@ markers/suppressions/cycle-summaries (task 2219, PRD
 plans/recon-reliability-prd.md §8.1, stream W5 foundations phase).
 
 FOUNDATIONS-FIRST: this test module covers only the store itself (schema,
-upsert/get_by_identity, list_suppressions, is_suppressed, gc, mark_addressed)
+upsert/get_by_identity, list_suppressions, gc, mark_addressed)
 plus the server/main.py build-helper wiring test (step-19). Consumers ι/κ/λ
 switch reads to the ledger under a later write-both/read-new cutover.
 
@@ -28,16 +28,16 @@ import aiosqlite
 import pytest
 import pytest_asyncio
 
-from fused_memory.reconciliation.mem0_tombstone import (
-    RECORD_KIND_MEM0_TOMBSTONE,
-    record_mem0_deletion_tombstone,
-    record_mem0_deletion_tombstones,
-)
-from fused_memory.reconciliation.recon_ledger import (
+from fused_memory.recon_state.recon_ledger import (
     MARKER_KINDS,
     ReconLedgerRecord,
     ReconLedgerStore,
     SuppressionStreakRow,
+)
+from fused_memory.reconciliation.mem0_tombstone import (
+    RECORD_KIND_MEM0_TOMBSTONE,
+    record_mem0_deletion_tombstone,
+    record_mem0_deletion_tombstones,
 )
 from fused_memory.reconciliation.standing_decision_constants import (
     EXPIRY_REASON_TTL,
@@ -339,36 +339,6 @@ async def test_list_suppressions_returns_only_active_suppressions_for_project(st
     results = await store.list_suppressions('proj-p')
 
     assert results == [suppression_p]
-
-
-@pytest.mark.asyncio
-async def test_is_suppressed_exact_and_blanket_union(store):
-    """is_suppressed treats flag_type='' as a blanket suppression covering every flag_type."""
-    exact = ReconLedgerRecord(
-        project_id='proj-p',
-        record_kind='stage1_flag_suppression',
-        payload_json='{}',
-        state='active',
-        created_at='2026-07-01T00:00:00+00:00',
-        task_id='T1',
-        flag_type='F1',
-    )
-    blanket = ReconLedgerRecord(
-        project_id='proj-p',
-        record_kind='stage1_flag_suppression',
-        payload_json='{}',
-        state='active',
-        created_at='2026-07-01T00:00:00+00:00',
-        task_id='T2',
-        flag_type='',
-    )
-    await store.upsert(exact)
-    await store.upsert(blanket)
-
-    assert await store.is_suppressed('proj-p', 'T1', 'F1') is True
-    assert await store.is_suppressed('proj-p', 'T2', 'anything') is True
-    assert await store.is_suppressed('proj-p', 'T1', 'F2') is False
-    assert await store.is_suppressed('other', 'T1', 'F1') is False
 
 
 @pytest.mark.asyncio
@@ -1260,7 +1230,7 @@ async def test_suppression_streak_rows_are_per_entity_and_per_grounds(store, mon
     """Two entities each get their own row, and so do two grounds for one
     entity. GROUNDS_ENUM has one member today, so the second grounds value is
     admitted by widening the enum the store validates against."""
-    from fused_memory.reconciliation import recon_ledger as recon_ledger_module
+    from fused_memory.recon_state import recon_ledger as recon_ledger_module
 
     monkeypatch.setattr(
         recon_ledger_module,

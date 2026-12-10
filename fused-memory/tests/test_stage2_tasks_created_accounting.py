@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from reconciliation.stage_builders import build_stage
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import StageId, StageReport
@@ -225,7 +226,7 @@ def _mock_deps() -> dict:
 
 
 def _make_stage() -> TaskKnowledgeSync:
-    return TaskKnowledgeSync(StageId.task_knowledge_sync, **_mock_deps())
+    return build_stage(TaskKnowledgeSync, _mock_deps())
 
 
 def _make_report(stats: dict) -> StageReport:

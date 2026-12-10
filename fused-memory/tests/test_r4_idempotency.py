@@ -27,7 +27,7 @@ from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.curator_types import CuratorDecision
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import TicketStatus, TicketStore
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 _INTERCEPTOR_LOGGER = 'fused_memory.middleware.task_interceptor'
 _ESCALATION_ID = 'esc-6708-1'

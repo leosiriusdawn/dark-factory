@@ -55,11 +55,11 @@ from fused_memory.middleware.task_interceptor import (
     TicketStoreNotConfiguredError,
 )
 from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation.consolidation_gate import (
     GATE_METADATA_KEY,
     build_consolidation_gate_task,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -510,7 +510,7 @@ async def test_add_task_with_queue_persists_to_real_sqlite(taskmaster, tmp_path)
     unit tests with AsyncMock(EventBuffer) would miss.
     """
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     buf = EventBuffer(db_path=tmp_path / 'wpb_smoke.db', buffer_size_threshold=100)
     await buf.initialize()
@@ -567,7 +567,7 @@ async def test_add_task_hot_path_immunity_with_queue(taskmaster, tmp_path):
     import aiosqlite
 
     from fused_memory.middleware.ticket_store import TicketStore
-    from fused_memory.reconciliation.event_queue import EventQueue
+    from fused_memory.recon_state.event_queue import EventQueue
 
     # Buffer whose push always raises — simulates the 2026-04-17 lock state.
     buf = AsyncMock()

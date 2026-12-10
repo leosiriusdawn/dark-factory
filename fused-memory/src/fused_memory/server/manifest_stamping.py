@@ -97,8 +97,8 @@ from pydantic import ValidationError
 from shared.capability_manifest import (
     MECHANICAL_CHECK_KINDS,
     CapabilityManifestDoc,
-    DeliveredCheckMeta,
     ManifestTask,
+    metadata_check_entry,
     parse_capability_manifest,
     sidecar_path,
 )
@@ -378,18 +378,7 @@ async def _stamp_capability_manifests_impl(
                 check = cap.delivered_check
                 if check is None or check.kind not in MECHANICAL_CHECK_KINDS:
                     continue
-                mechanical.append(
-                    DeliveredCheckMeta(
-                        name=cap.name,
-                        kind=check.kind,
-                        pattern=check.pattern,
-                        expect=check.expect,
-                        paths=check.paths,
-                        script=check.script,
-                        args=check.args,
-                        timeout_secs=check.timeout_secs,
-                    ).model_dump()
-                )
+                mechanical.append(metadata_check_entry(cap.name, check))
             if not mechanical:
                 continue
             tid = label_to_task_id[task.label]

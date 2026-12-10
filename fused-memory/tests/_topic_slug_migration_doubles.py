@@ -2,9 +2,37 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
 from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+
+
+@dataclass(frozen=True)
+class StoresDouble:
+    """The matched service and Mem0 backend one sweep holds.
+
+    Stands in for ``fused_memory.maintenance._utils.MaintenanceStores``, which
+    this suite cannot import: that module builds a MemoryService, and
+    ``test_normalize_topic_slugs.py::TestNoLiveCorpusCountIsPinned`` keeps the
+    suite's imports backend-free.  It carries only the two fields
+    ``normalize_topic_slugs`` reads, so a reach for any other one fails loudly.
+    """
+
+    service: MagicMock
+    mem0: MagicMock
+
+
+def without_backends(service: MagicMock) -> MagicMock:
+    """*service* with no backend handle, public or private.
+
+    A bare mock invents ``service.mem0`` on first touch, so a script still
+    reaching through its service would read a fresh auto-mock instead of
+    failing the way it does against a real ``MemoryService``.
+    """
+    for name in ('mem0', 'graphiti', '_mem0', '_graphiti'):
+        delattr(service, name)
+    return service
 
 
 def rec(memory_id: str, topic: object = None, **meta) -> dict:

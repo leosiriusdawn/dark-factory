@@ -63,6 +63,7 @@ from orchestrator.verify_runner import (
     RunnerUnavailable,
     RunnerUnavailableKind,
     UnscopedTypecheckSpec,
+    VerifyCancelledByDispatcher,
     remote_verify_process_pattern,
     result_from_json,
     result_to_json,
@@ -1019,7 +1020,7 @@ async def _cancelled_runner(transport: _FakeTransport, request_id: str) -> Remot
     await asyncio.sleep(0)
     transport.ssh_release.set()
     await cancel
-    with pytest.raises(RunnerUnavailable):
+    with pytest.raises(VerifyCancelledByDispatcher):
         await dispatch
     assert dispatch.done() and runner.dispatch_in_flight is False
     transport.hold_ssh = False
@@ -1144,7 +1145,7 @@ class TestParkedMergeSlotProbesItsOwnRequest:
 
     @staticmethod
     async def _unwind(dispatch: asyncio.Task) -> None:
-        with pytest.raises(RunnerUnavailable):
+        with pytest.raises(VerifyCancelledByDispatcher):
             await dispatch
 
     async def test_a_parked_slot_clears_while_other_requests_still_run(self):

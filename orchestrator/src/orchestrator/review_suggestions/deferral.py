@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from orchestrator.agents.triage import suggestion_hash
 from orchestrator.review_suggestions.amendment_scope import line_in_ranges
+from orchestrator.review_suggestions.dedup import suggestion_hash
 from orchestrator.review_suggestions.location import file_and_line
 from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSuggestion
 

@@ -17,7 +17,7 @@ attempt row per members key (:func:`adjudication_attempt_key`, K4) and a
 calibration row per adjudicator identity (:func:`adjudicator_calibration_key`,
 K5); this module defines their identities, and their writers own the rest.
 
-Clock-injected like :mod:`fused_memory.reconciliation.recon_ledger`: the
+Clock-injected like :mod:`fused_memory.recon_state.recon_ledger`: the
 builder takes ``now`` and an outcome carries a caller-supplied ``acted_at``
 rather than reading a clock. ``rationale`` and
 ``seeded_from`` are reviewer-facing and never reach canonical text (PRD D2);
@@ -39,12 +39,12 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from fused_memory.models.reconciliation import StageId
-from fused_memory.reconciliation.consolidation_auto import AutoOutcome
-from fused_memory.reconciliation.recon_ledger import (
+from fused_memory.recon_state.recon_ledger import (
     SERVICE_SCOPE_PROJECT_ID,
     ReconLedgerRecord,
     ReconLedgerStore,
 )
+from fused_memory.reconciliation.consolidation_auto import AutoOutcome
 
 logger = logging.getLogger(__name__)
 

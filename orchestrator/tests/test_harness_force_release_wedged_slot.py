@@ -10,12 +10,18 @@ naming the await that holds the slot. The wedges here are the two real shapes:
 a terminal-cleanup entry and the body drain, each in its own child task of a
 real ``CancellationScope``. When the zombie finally does unwind it must neither
 release the slot again nor touch a fresh dispatch of the same task.
+
+Every scenario runs on ``shared.testing_virtual_clock``'s virtual clock,
+because the backstop's poll and bound timing is the behaviour under test, and a
+host stall must not reorder the product's bounds against the test's own
+``BARRIER`` waits.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -27,6 +33,7 @@ from _cancel_immune import ignore_cancels_until
 from _workflow_helpers import _build_harness
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
@@ -41,6 +48,7 @@ HARD_CANCEL_POLLS = 2
 FORCE_RELEASE_POLLS = 3
 CLEANUP_GRACE = 10.0
 BARRIER = 5.0
+HOST_STALL = 0.04
 CANCEL_IMMUNE_FILE = '_cancel_immune.py'
 
 
@@ -58,7 +66,7 @@ class _Wedge:
 
 class _ScopedWorkflow:
     """A workflow whose ``run()`` is a real CancellationScope over *body* with one
-    terminal-cleanup entry, ``stop_claimant_heartbeat``; a hard-cancel exit is
+    terminal-cleanup entry, ``terminal_cleanup``; a hard-cancel exit is
     surfaced as the slot's CancelledError."""
 
     def __init__(
@@ -72,7 +80,7 @@ class _ScopedWorkflow:
 
     async def run(self) -> None:
         scope = CancellationScope(
-            asyncio.Event(), [('stop_claimant_heartbeat', self._cleanup)],
+            asyncio.Event(), [('terminal_cleanup', self._cleanup)],
             cancel_grace_secs=CLEANUP_GRACE,
         )
         with contextlib.suppress(WorkflowCancelled):
@@ -80,12 +88,31 @@ class _ScopedWorkflow:
         raise asyncio.CancelledError()
 
 
+class _SchedulerClock:
+    """The scheduler's time source, which moves only when a test advances it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
 class _Rig:
     def __init__(
-        self, harness: Harness, scheduler: Scheduler, queue: EscalationQueue, events: MagicMock,
+        self,
+        harness: Harness,
+        scheduler: Scheduler,
+        queue: EscalationQueue,
+        events: MagicMock,
+        scheduler_clock: _SchedulerClock,
     ) -> None:
         self.harness = harness
         self.scheduler = scheduler
+        self.scheduler_clock = scheduler_clock
         self.queue = queue
         self.events = events
         self.reports: list[TaskReport] = []
@@ -166,7 +193,8 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Rig:
         terminal_cleanup_cancel_grace_secs=CLEANUP_GRACE,
     )
     harness = _build_harness(config)
-    scheduler = Scheduler(config)
+    scheduler_clock = _SchedulerClock()
+    scheduler = Scheduler(config, time_source=scheduler_clock)
     monkeypatch.setattr(scheduler, 'dispatch_tool', AsyncMock(return_value={}))
     monkeypatch.setattr(scheduler, 'get_statuses', AsyncMock(return_value=({TID: 'done'}, None)))
     harness.scheduler = scheduler
@@ -174,7 +202,7 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Rig:
     harness.event_store = events
     queue = EscalationQueue(tmp_path / 'escalations')
     monkeypatch.setattr(harness, '_escalation_queue', queue)
-    return _Rig(harness, scheduler, queue, events)
+    return _Rig(harness, scheduler, queue, events, scheduler_clock)
 
 
 @contextmanager
@@ -193,7 +221,7 @@ async def _value_is_exactly_one(sem: asyncio.Semaphore) -> bool:
         sem.release()
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(rig: _Rig):
     workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
@@ -224,7 +252,7 @@ async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(
             assert l1s[0].level == 1
             assert l1s[0].severity == 'blocking'
             culprit_line = l1s[0].detail.splitlines()[0]
-            assert culprit_line.startswith(f'Culprit: {SLOT}/stop_claimant_heartbeat at ')
+            assert culprit_line.startswith(f'Culprit: {SLOT}/terminal_cleanup at ')
             assert CANCEL_IMMUNE_FILE in culprit_line
             assert culprit_line.endswith(' in ignore_cancels_until')
             assert f'{SLOT}:\n' in l1s[0].detail, 'the slot task itself is listed too'
@@ -237,7 +265,7 @@ async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(
     assert slot.done()
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_watcher_force_releases_a_slot_wedged_draining_its_body(rig: _Rig):
     workflow, wedge = rig.wedged_in_body_drain()
     sem = asyncio.Semaphore(0)
@@ -259,7 +287,7 @@ async def test_watcher_force_releases_a_slot_wedged_draining_its_body(rig: _Rig)
     assert slot.done()
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_zombie_finally_after_force_release_is_a_no_op(rig: _Rig):
     workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
@@ -283,7 +311,7 @@ async def test_zombie_finally_after_force_release_is_a_no_op(rig: _Rig):
     assert rig.reports == [], "the zombie's late report was recorded"
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_zombie_unwinding_beside_a_redispatch_leaves_the_redispatch_alone(
     rig: _Rig, monkeypatch: pytest.MonkeyPatch,
 ):
@@ -340,19 +368,24 @@ async def test_zombie_unwinding_beside_a_redispatch_leaves_the_redispatch_alone(
     )
 
 
-@pytest.mark.asyncio
-async def test_a_claimant_clear_that_never_returns_does_not_stall_the_force_release(
-    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
-):
-    bound = 0.2
-    monkeypatch.setattr(rig.harness, '_FORCE_RELEASE_CLAIMANT_CLEAR_SECS', bound)
+async def _force_release_past_a_stranded_claimant_clear(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, *, bound: float,
+) -> None:
+    """Force-release a slot whose claimant clear, made by the lease's reconcile, never returns.
+
+    The lease stamped the slot at its start, before the wedge, so the MCP call
+    is stranded only after it. The hard-cancel opened the scheduler's cancel
+    grace, which still holds the task, so the grace lapses before the final
+    scan: only then does the force-release reconcile have a claim to clear.
+    """
+    monkeypatch.setattr(rig.harness, '_CLAIMANT_RECONCILE_BOUND_SECS', bound)
+    monkeypatch.setattr(rig.scheduler, 'get_status', AsyncMock(return_value='in-progress'))
     stranded = rig.wedge()
 
     async def _stranded_mcp_call(*_args: object, **_kwargs: object) -> dict:
         await stranded.ignore_cancels_until_released()
         return {}
 
-    monkeypatch.setattr(rig.scheduler, 'dispatch_tool', _stranded_mcp_call)
     workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
     assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
@@ -360,14 +393,41 @@ async def test_a_claimant_clear_that_never_returns_does_not_stall_the_force_rele
         with _built_workflows(workflow):
             rig.launch(sem)
             await rig.wait_wedged(wedge)
+            monkeypatch.setattr(rig.scheduler, 'dispatch_tool', _stranded_mcp_call)
             await rig.scan(HARD_CANCEL_POLLS + FORCE_RELEASE_POLLS - 1)
+            rig.scheduler_clock.advance(rig.scheduler._RECONCILE_CANCEL_GRACE_S + 1.0)
             scan = asyncio.create_task(rig.scan(1))
             rig.slots.append(scan)
             await asyncio.wait({scan}, timeout=BARRIER)
 
+            assert stranded.entered.is_set(), 'the force-release never reached the claimant clear'
             assert scan.done(), 'the force-release waited on the stranded claimant clear'
             assert await _value_is_exactly_one(sem)
             assert not rig.scheduler.lock_table.is_held(TID)
             assert len(rig.emitted(EventType.workflow_slot_force_released)) == 1
     finally:
         await rig.retire()
+
+
+@pytest.mark.timing(reason='a host stall is real time passing inside one loop step, which only a real sleep simulates')
+def _terminal_statuses_after_a_host_stall(seconds: float) -> Callable[..., Awaitable[tuple[dict[str, str], None]]]:
+    async def _get_statuses(*_args: object, **_kwargs: object) -> tuple[dict[str, str], None]:
+        time.sleep(seconds)
+        return {TID: 'done'}, None
+
+    return _get_statuses
+
+
+@virtual_clock_test
+async def test_a_claimant_clear_that_never_returns_does_not_stall_the_force_release(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+):
+    await _force_release_past_a_stranded_claimant_clear(rig, monkeypatch, bound=0.2)
+
+
+@virtual_clock_test
+async def test_a_host_stall_before_the_claimant_clear_bound_arms_does_not_stall_the_force_release(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(rig.scheduler, 'get_statuses', _terminal_statuses_after_a_host_stall(HOST_STALL))
+    await _force_release_past_a_stranded_claimant_clear(rig, monkeypatch, bound=BARRIER - HOST_STALL / 2)

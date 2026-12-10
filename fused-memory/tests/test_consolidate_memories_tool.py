@@ -153,7 +153,7 @@ def make_service(
     *update_raises* is the OTHER half of that primitive's contract and maps
     a memory id to an exception `update_memory` RAISES for it: only
     `MemoryNotFound` comes back structured, while every backend failure goes
-    through `_journaled_backend_call`, which logs and re-raises. A caller
+    through `services/journaled_ops.py::journaled_backend_call`, which logs and re-raises. A caller
     that only handled the returned shape would let one timeout escape and
     flatten the whole envelope.
 
@@ -1157,7 +1157,7 @@ class TestRetainAndTagArm:
         becomes a SECOND canonical for (project, T). Nothing downstream
         catches that: `_apply_canonical_uniqueness` is reached only from the
         `add_memory` path, and `update_memory` deliberately does not run
-        `_apply_memory_metadata_validation`. The duplicate would surface one
+        `memory_metadata_policy.py::apply_memory_metadata_validation`. The duplicate would surface one
         pass later, as a failed canonical write on the NEXT consolidation of
         this topic.
 
@@ -1297,7 +1297,7 @@ class TestRetainAndTagArm:
     async def test_a_raising_tag_is_captured_and_does_not_flatten_the_envelope(self):
         """The OTHER half of `update_memory`'s contract. Only
         `MemoryNotFound` comes back as a structured return; every backend
-        failure goes through `_journaled_backend_call`, which logs and
+        failure goes through `services/journaled_ops.py::journaled_backend_call`, which logs and
         RE-RAISES. An unguarded await would let one Qdrant timeout escape to
         `@mcp_tool_errors`, which flattens the whole result to
         {'error', 'error_type'} — destroying the per-id dispositions this op

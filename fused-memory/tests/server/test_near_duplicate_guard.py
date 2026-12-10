@@ -24,19 +24,25 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from shared.task_statuses import ACTIVE
 
+from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.schema import ProceduralTopicCluster
+from fused_memory.middleware.task_facts import TaskFacts, TaskRef
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.near_duplicate_guard import (
     _DEFAULT_NEAR_DUP_GUARD_ENABLED,
     _DEFAULT_NEAR_DUP_THRESHOLD,
     _TOPIC_CLUSTER_DEFAULT_HINT,
+    LiveGate,
     build_near_duplicate_block,
     build_topic_cluster_block,
     can_share_one_occurrence,
+    confirm_live_gate,
     find_matching_topic_cluster,
     find_near_duplicate_memory,
+    gate_task_ref,
     merge_topic_clusters,
     resolve_near_dup_guard_enabled,
     resolve_near_dup_threshold,
@@ -580,6 +586,150 @@ class TestBuildTopicClusterBlock:
         cluster = _cluster(topic_id='topic-a')
         block = build_topic_cluster_block(None, 'content', cluster, ['alpha'])
         assert block['agent_id'] is None
+
+
+GATE = QualifiedTaskRef(project_id='dark_factory', task_id=4242)
+REF = TaskRef('dark_factory', '4242')
+_GUARD_LOGGER = 'fused_memory.server.near_duplicate_guard'
+
+
+class TestGateTaskRef:
+    """The one conversion from the config gate to the registry lookup key (task 5541)."""
+
+    def test_converts_to_the_registry_key(self):
+        assert gate_task_ref(GATE) == REF
+
+
+class TestConfirmLiveGate:
+    """A gate routes a writer only while the live registry reports it open (task 5541)."""
+
+    @pytest.mark.parametrize('status', sorted(ACTIVE))
+    def test_active_status_is_routed(self, status):
+        facts = TaskFacts.found(REF, status=status, title='Human gate: X')
+        assert confirm_live_gate('topic-a', GATE, facts, project_root='/tmp/df') == LiveGate(
+            gate=GATE, project_root='/tmp/df', status=status, title='Human gate: X',
+        )
+
+    @pytest.mark.parametrize(
+        'facts',
+        [
+            TaskFacts.found(REF, status='done', title='Human gate: X'),
+            TaskFacts.found(REF, status='cancelled', title='Human gate: X'),
+            TaskFacts.no_such_task(REF),
+            TaskFacts.could_not_check(REF, 'project not registered'),
+        ],
+        ids=['done', 'cancelled', 'no_such_task', 'could_not_check'],
+    )
+    def test_dead_or_unverifiable_gate_is_dropped_with_one_warning(self, facts, caplog):
+        with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+            assert confirm_live_gate('topic-a', GATE, facts, project_root='/tmp/df') is None
+        warnings = [r for r in caplog.records if r.name == _GUARD_LOGGER and r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert message.startswith('topic_cluster_gate.not_routed')
+        assert 'topic-a' in message
+        assert 'dark_factory:4242' in message
+        assert str(facts.lookup) in message
+
+    @staticmethod
+    def _not_routed_reason(caplog) -> str:
+        warnings = [r for r in caplog.records if r.name == _GUARD_LOGGER and r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert message.startswith('topic_cluster_gate.not_routed')
+        return message.partition(' reason=')[2]
+
+    def test_terminal_gate_is_reported_as_terminal(self, caplog):
+        facts = TaskFacts.found(REF, status='done', title='Human gate: X')
+        with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+            confirm_live_gate('topic-a', GATE, facts, project_root='/tmp/df')
+        assert self._not_routed_reason(caplog) == 'the gate task is terminal'
+
+    def test_status_outside_the_vocabulary_is_dropped_and_not_called_terminal(self, caplog):
+        facts = TaskFacts.found(REF, status='weird', title='Human gate: X')
+        with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+            assert confirm_live_gate('topic-a', GATE, facts, project_root='/tmp/df') is None
+        reason = self._not_routed_reason(caplog)
+        assert 'terminal' not in reason
+        assert "'weird'" in reason
+
+    def test_open_gate_without_a_project_root_is_dropped(self, caplog):
+        facts = TaskFacts.found(REF, status='pending', title='Human gate: X')
+        with caplog.at_level(logging.WARNING, logger=_GUARD_LOGGER):
+            assert confirm_live_gate('topic-a', GATE, facts, project_root=None) is None
+        assert self._not_routed_reason(caplog) == 'no project_root is registered for the gate project'
+
+    def test_facts_for_another_task_are_an_invariant_breach(self):
+        facts = TaskFacts.found(TaskRef('dark_factory', '9999'), status='pending', title='other')
+        with pytest.raises(ValueError) as excinfo:
+            confirm_live_gate('topic-a', GATE, facts, project_root='/tmp/df')
+        assert 'dark_factory:4242' in str(excinfo.value)
+        assert 'dark_factory:9999' in str(excinfo.value)
+
+
+class TestBuildTopicClusterBlockGate:
+    """A confirmed-live gate rides the block as structured data plus a hint clause (task 5541)."""
+
+    LIVE = LiveGate(GATE, '/tmp/df', 'blocked', 'Human gate: X')
+
+    @staticmethod
+    def _gated(hint: str = 'topic context.', gate: QualifiedTaskRef | None = GATE) -> ProceduralTopicCluster:
+        return ProceduralTopicCluster(topic_id='topic-a', phrases=['alpha', 'beta'], hint=hint, gate=gate)
+
+    def test_live_gate_is_rendered_as_structured_data(self):
+        block = build_topic_cluster_block('agent', 'content', self._gated(), ['alpha'], live_gate=self.LIVE)
+        assert block['gate'] == {
+            'project_id': 'dark_factory',
+            'task_id': 4242,
+            'qualified_id': 'dark_factory:4242',
+            'project_root': '/tmp/df',
+            'status': 'blocked',
+            'title': 'Human gate: X',
+        }
+
+    def test_live_gate_appends_a_reachable_clause_to_the_hint(self):
+        block = build_topic_cluster_block('agent', 'content', self._gated(), ['alpha'], live_gate=self.LIVE)
+        hint = block['hint']
+        assert hint.startswith('topic context.')
+        for expected in ('dark_factory:4242', 'Human gate: X', '/tmp/df', 'escalate_info'):
+            assert expected in hint
+
+    def test_live_gate_leaves_the_other_fields_alone(self):
+        cluster = self._gated()
+        plain = build_topic_cluster_block('agent', 'content', cluster, ['alpha'])
+        gated = build_topic_cluster_block('agent', 'content', cluster, ['alpha'], live_gate=self.LIVE)
+        for key in ('error', 'error_type', 'topic_id', 'matched_phrases'):
+            assert gated[key] == plain[key]
+
+    def test_configured_gate_never_leaks_unless_confirmed_live(self):
+        block = build_topic_cluster_block('agent', 'content', self._gated(), ['alpha'])
+        assert block['gate'] is None
+        assert block['hint'] == 'topic context.'
+
+    def test_ungated_cluster_carries_no_gate(self):
+        block = build_topic_cluster_block('agent', 'content', self._gated(gate=None), ['alpha'])
+        assert block['gate'] is None
+
+    def test_default_hint_is_followed_by_the_gate_clause(self):
+        own = build_topic_cluster_block('agent', 'content', self._gated(), ['alpha'], live_gate=self.LIVE)
+        clause = own['hint'].removeprefix('topic context. ')
+        block = build_topic_cluster_block('agent', 'content', self._gated(hint=''), ['alpha'], live_gate=self.LIVE)
+        assert block['hint'] == f'{_TOPIC_CLUSTER_DEFAULT_HINT} {clause}'
+
+    @pytest.mark.parametrize(
+        ('cluster_gate', 'cluster_text'),
+        [(QualifiedTaskRef(project_id='dark_factory', task_id=9999), 'dark_factory:9999'), (None, 'None')],
+        ids=['other-gate', 'ungated'],
+    )
+    def test_live_gate_for_another_gate_is_an_invariant_breach(self, cluster_gate, cluster_text):
+        with pytest.raises(ValueError) as excinfo:
+            build_topic_cluster_block(
+                'agent', 'content', self._gated(gate=cluster_gate), ['alpha'], live_gate=self.LIVE,
+            )
+        message = str(excinfo.value)
+        assert 'topic-a' in message
+        assert 'dark_factory:4242' in message
+        assert cluster_text in message
 
 
 class TestGuardBlocksDiscloseTheirExcerptClip:

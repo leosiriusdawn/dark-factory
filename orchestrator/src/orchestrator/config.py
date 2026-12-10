@@ -12,6 +12,7 @@ import stat
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from types import UnionType
@@ -43,7 +44,12 @@ from shared.project_layout import (
     scheduler_overrides_db,
 )
 from shared.secret_env import redact_secret_env_values
-from shared.task_metadata import KNOWN_ROLE_NAMES
+from shared.task_claimant import (
+    CLAIMANT_LIVENESS,
+    DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+    claimant_liveness_violation,
+)
+from shared.task_metadata import KNOWN_ROLE_NAMES, RETIRED_ROLE_NAMES
 
 from orchestrator.agents.review_briefing import ReviewBriefing
 
@@ -318,8 +324,6 @@ class ModelsConfig(BaseModel):
     reviewer: str = Field(default='sonnet')
     merger: str = Field(default='opus')
     steward: str = Field(default='opus')
-    triage: str = Field(default='sonnet')
-    module_tagger: str = Field(default='haiku')
     deep_reviewer: str = Field(default='opus')
     judge: str = Field(default='sonnet', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='sonnet')
@@ -334,8 +338,6 @@ class BudgetsConfig(BaseModel):
     reviewer: float = Field(default=2.0)
     merger: float = Field(default=5.0)
     steward: float = Field(default=5.0)
-    triage: float = Field(default=2.0)
-    module_tagger: float = Field(default=2.0)
     deep_reviewer: float = Field(default=15.0)
     judge: float = Field(default=0.50, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: float = Field(default=2.50)
@@ -350,8 +352,6 @@ class TurnsConfig(BaseModel):
     reviewer: int = Field(default=30)
     merger: int = Field(default=50)
     steward: int = Field(default=100)
-    triage: int = Field(default=25)
-    module_tagger: int = Field(default=30)
     deep_reviewer: int = Field(default=100)
     judge: int = Field(default=15, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: int = Field(default=50)
@@ -366,8 +366,6 @@ class EffortConfig(BaseModel):
     reviewer: str = Field(default='medium')
     merger: str = Field(default='high')
     steward: str = Field(default='high')
-    triage: str = Field(default='medium')
-    module_tagger: str = Field(default='medium')
     deep_reviewer: str = Field(default='xhigh')
     judge: str = Field(default='medium', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='high')
@@ -380,9 +378,8 @@ class TimeoutsConfig(BaseModel):
     claude backend it is a wall-clock limit only until the first assistant
     turn; after that it is the floor of the no-new-turn idle window (see
     ``working_idle_secs``). An ``_invoke`` role routed to a non-claude
-    backend, and ``steward`` and ``triage`` (``steward.py::TaskSteward``),
-    keep it as a flat wall-clock limit. ``module_tagger`` is unread:
-    ``harness.py`` dispatches it out-of-band with no timeout.
+    backend, and ``steward`` (``steward.py::TaskSteward``), keep it as a flat
+    wall-clock limit.
 
     Note: ``steward`` here is the *per-invocation* wall-clock limit for a
     single ``invoke_agent`` call.  It is intentionally decoupled from
@@ -400,8 +397,6 @@ class TimeoutsConfig(BaseModel):
     reviewer: float = Field(default=600.0)
     merger: float = Field(default=600.0)
     steward: float = Field(default=1800.0)
-    triage: float = Field(default=300.0)
-    module_tagger: float = Field(default=300.0)
     judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     # Dedicated per-role knob, deliberately decoupled from
     # OrchestratorConfig.invocation_timeout.
@@ -454,8 +449,6 @@ class BackendsConfig(BaseModel):
     reviewer: str = Field(default='claude')
     merger: str = Field(default='claude')
     steward: str = Field(default='claude')
-    triage: str = Field(default='claude')
-    module_tagger: str = Field(default='claude')
     deep_reviewer: str = Field(default='claude')
     judge: str = Field(default='claude', description=_EVAL_ONLY_JUDGE_DESCRIPTION)
     simple_task: str = Field(default='claude')
@@ -1187,6 +1180,16 @@ class DeliveredChecksConfig(BaseModel):
             'uncached, retried next tick). Primary bound for the timeout-less grep '
             'kind; defense-in-depth for scripts, which also carry their own '
             'descriptor timeout_secs.'
+        ),
+    )
+    premise_recheck_after_days: int = Field(
+        default=14,
+        ge=1,
+        description=(
+            "Age in days past which a premise-carrying delivered check's "
+            'premise.as_of files one info escalation against the task that '
+            'declares it, asking for a recheck. Must be >= 1. Never changes a '
+            'verdict or a dispatch (docs/task-authoring.md §3.3).'
         ),
     )
 
@@ -4740,13 +4743,10 @@ class OrchestratorConfig(BaseSettings):
         ),
     )
     requeue_cooldown_secs: float = Field(default=30.0)
-    # PRD plans/task-status-authority-prd.md contract C4/D4 (task 2188, omega1):
-    # cadence for TaskWorkflow's background claimant-heartbeat loop, which
-    # refreshes claimant_run_id/heartbeat_at on the dispatched task so
-    # shared.task_claimant.is_stranded() does not treat a still-live workflow
-    # as abandoned mid-phase (e.g. during one long execute-agent call).  Must
-    # stay comfortably below the (separate, W10-owned) stranded-ttl.
-    claimant_heartbeat_interval_secs: float = Field(default=60.0)
+    # Cadence of the claimant lease's heartbeat refresh
+    # (orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease); the default
+    # is shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS.
+    claimant_heartbeat_interval_secs: float = Field(default=CLAIMANT_LIVENESS.heartbeat_interval.total_seconds())
     # Per-task settle window applied after a dispatch when reconciliation or
     # steward signals are present (recon_reset_count > 1, steward_clear_at,
     # recon_stage2_blocked_at, or reopen_reason containing 'steward').  The
@@ -4954,6 +4954,12 @@ class OrchestratorConfig(BaseSettings):
     # TaskVerifySpec, applied by verify_spec_shared.py::apply_spec_to_host_config),
     # so the deployed value still lives only in dark-factory-orchestrator.yaml,
     # and a remote host's copy is a fallback.
+    # A second consumer is the offline lane (task 13110). Its reset's
+    # ``git clean -xfd`` deletes ``.venv`` and ``node_modules``, so after every
+    # reset, before any leg, offline_lane.py::OfflineLaneWorker._fresh_tree runs
+    # this command in the ``_offline-deep`` worktree through
+    # offline_lane_runs.py::provision_worktree. It fails open there too: the
+    # lane logs a failed provision and its legs run anyway.
     verify_cold_preprovision_command: str = Field(default='')
 
     # Per-model USD/1M-token prices for backends without native cost
@@ -5236,9 +5242,6 @@ class OrchestratorConfig(BaseSettings):
     # session across L0s (the shadow-eval comparison arm, task 5820). Behaviour:
     # orchestrator/src/orchestrator/steward.py::TaskSteward.
     steward_session_mode: Literal['fresh_per_l0', 'resume'] = Field(default='fresh_per_l0')
-
-    # Pre-triage threshold for review suggestions
-    suggestion_triage_threshold: int = Field(default=10)
 
     # ── Architect cost optimisations ────────────────────────────────────
     # Lever B — skip the revalidation architect call when the diff main has
@@ -5909,12 +5912,9 @@ class OrchestratorConfig(BaseSettings):
     # phase that sweep-redispatches a genuinely-stranded `blocked` task
     # (is_stranded_blocked — no live claimant, deps resolved, not
     # deliberately parked) back to `pending`.  claimant_liveness_ttl_secs is
-    # the SHARED heartbeat-staleness threshold consumed by BOTH mechanisms —
-    # 300s = 5x the 60s claimant_heartbeat_interval_secs so a briefly-delayed
-    # heartbeat (GC pause / backend hiccup) is never misread as stranded.
-    # This is the "separate, W10-owned stranded-ttl" the
-    # claimant_heartbeat_interval_secs comment above already anticipates.
-    claimant_liveness_ttl_secs: float = Field(default=300.0)
+    # the heartbeat-staleness threshold both consume; its default is the
+    # dispatch TTL of shared/src/shared/task_claimant.py::CLAIMANT_LIVENESS.
+    claimant_liveness_ttl_secs: float = Field(default=CLAIMANT_LIVENESS.dispatch_ttl.total_seconds())
     # Kill-switch for mechanism 1 (the acquire_next live-claimant dispatch
     # refusal in _eligible_for_dispatch).
     claimant_dispatch_gate_enabled: bool = Field(default=True)
@@ -6321,9 +6321,9 @@ class OrchestratorConfig(BaseSettings):
     # resettled_adjudicator) has one, so today this is a defensive
     # catch-all for a future role added without a submodel field, not a
     # live fallback, and _invoke logs a WARNING whenever it engages.
-    # module_tagger and deep_reviewer never reach this path at all — both
-    # are dispatched out-of-band (harness.py / review_checkpoint.py) via
-    # their own full-name config lookups, not through _invoke; (2) the
+    # deep_reviewer never reaches this path at all — it is dispatched
+    # out-of-band (review_checkpoint.py) via its own full-name config
+    # lookup, not through _invoke; (2) the
     # working-regime ABSOLUTE CAP — the outer bound on the post-turn-1
     # progress extension (see TimeoutsConfig.working_idle_secs), regardless
     # of how much the transcript keeps advancing. Default 7200.0 matches
@@ -6532,9 +6532,11 @@ class OrchestratorConfig(BaseSettings):
         default=20,
         ge=1,
         description=(
-            'When Lever C is on (verify_runners non-empty), run an async drift check '
-            '(local vs remote verdict comparison via DriftDetector) after every Nth '
-            'successful land.  Must be >= 1.  Mirrors the '
+            'When Lever C is on (verify_runners non-empty), every Nth successful '
+            'land makes one async drift check owed (local vs remote verdict '
+            'comparison via DriftDetector).  A due check is satisfied by the next '
+            "landing resting on a remote host's passing merge verify, whose commit "
+            'it samples.  Must be >= 1.  Mirrors the '
             'warm_verify_shadow_compare_every_n_merges cadence knob pattern.'
         ),
     )
@@ -6551,8 +6553,9 @@ class OrchestratorConfig(BaseSettings):
     # false-alarmed by a stray ~/.cargo/bin/rustc on one host.
     #
     # Deliberately NOT in RELOADABLE_FIELDS (restart-only), by choice rather
-    # than necessity: merge_lane/drift.py::_run_drift_check reads it live at
-    # each drift check, so a reload WOULD apply, but the probe set describes
+    # than necessity: merge_lane/drift.py::DriftCheck reads it live when it
+    # runs the env probes, at the tick that makes a check owed, so a reload
+    # WOULD apply, but the probe set describes
     # the verify_runners pool (itself restart-only) and is kept changing in
     # the same restart as the hosts it compares.
     verify_env_probes: list[EnvProbeConfig] = Field(
@@ -6809,24 +6812,32 @@ class OrchestratorConfig(BaseSettings):
         taking down orchestrator startup over one mis-keyed role. A key outside
         KNOWN_ROLE_NAMES (e.g. 'judg', 'implementor') is silently never read by
         _build_agent_env's ``role_env_overrides.get(role.name, {})`` lookup --
-        this makes that silent no-op visible at config load/reload.
+        this makes that silent no-op visible at config load/reload. A name in
+        shared.task_metadata.RETIRED_ROLE_NAMES warns as retired: it stays
+        accepted only for old task-metadata model_overrides pins, which no
+        operator YAML carries.
 
-        CAVEAT: KNOWN_ROLE_NAMES is a superset that also includes collapsed
-        config-only keys ('reviewer', 'triage', 'module_tagger') which pass
-        this check but are still inert here -- exactly as documented for
+        CAVEAT: the collapsed config-only key 'reviewer' passes this check but
+        is still inert here -- exactly as documented for
         metadata.model_overrides -- because _build_agent_env keys strictly on
         the full dispatch role.name (e.g. 'reviewer_comprehensive'), never the
-        collapsed key. This validator only catches keys that are not even a
-        recognized role name at all.
+        collapsed key.
         """
+        live_role_names = KNOWN_ROLE_NAMES - RETIRED_ROLE_NAMES
         for role_name in v:
-            if role_name not in KNOWN_ROLE_NAMES:
+            if role_name in RETIRED_ROLE_NAMES:
+                logger.warning(
+                    'role_env_overrides: retired role %r -- no dispatch site uses '
+                    'it, so this entry is never read by _build_agent_env; remove it',
+                    role_name,
+                )
+            elif role_name not in live_role_names:
                 logger.warning(
                     'role_env_overrides: unrecognized role %r (known roles: %s) -- '
                     'this entry is silently never read by _build_agent_env; check '
                     'for a typo',
                     role_name,
-                    sorted(KNOWN_ROLE_NAMES),
+                    sorted(live_role_names),
                 )
         return v
 
@@ -6897,6 +6908,23 @@ class OrchestratorConfig(BaseSettings):
                 self,
                 'fused_memory',
                 self.fused_memory.model_copy(update={'project_id': derived}),
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _claimant_knobs_keep_the_liveness_rule(self) -> 'OrchestratorConfig':
+        """The heartbeat cadence and dispatch TTL an operator sets must still satisfy
+        ``shared/src/shared/task_claimant.py::claimant_liveness_violation`` against the
+        shared stranded TTL, as the rule's own defaults do."""
+        violation = claimant_liveness_violation(
+            timedelta(seconds=self.claimant_heartbeat_interval_secs),
+            timedelta(seconds=self.claimant_liveness_ttl_secs),
+            DEFAULT_CLAIMANT_HEARTBEAT_TTL,
+        )
+        if violation is not None:
+            raise ValueError(
+                f'claimant_heartbeat_interval_secs={self.claimant_heartbeat_interval_secs} and '
+                f'claimant_liveness_ttl_secs={self.claimant_liveness_ttl_secs}: {violation}'
             )
         return self
 
@@ -8042,6 +8070,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'delivered_checks.enabled',
         'delivered_checks.grace_cycles',
         'delivered_checks.check_timeout_secs',
+        # The premise-recheck warning threshold (task 4700): warn-only, same tier.
+        'delivered_checks.premise_recheck_after_days',
         # Escalation-revalidation terminal-subject category allowlist (task
         # 2724) — green-tier hot-reloadable via mcp__escalation__reload_config.
         # A frozenset[str] leaf: _iter_leaves yields it as an atomic set-valued

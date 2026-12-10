@@ -38,6 +38,7 @@ from orchestrator.workflow import (
     WorkflowOutcome,
     build_workflow,
 )
+from orchestrator.workflow_types import TerminalReport
 
 from .architect_eval import (
     ArchitectEvalDeps,
@@ -79,10 +80,12 @@ from .metrics import (
     DispatchRecord,
     EndpointKind,
     EvalMetrics,
+    ProviderRefusalRecord,
     ReviewRoundStamps,
     RoleUnderTest,
     TaintStamps,
     bridge_stamps,
+    candidate_refusals,
     candidate_usage,
     compute_composite,
     dispatched_models,
@@ -97,6 +100,7 @@ from .metrics import (
     sum_role_usage,
     workflow_taint_stamps,
 )
+from .outcome import EvalOutcome
 from .profile import apply_eval_profile
 from .replay_frame import REPLAY_FRAME_ID, ReplayFramedBriefingAssembler
 from .results import CellName, EvalResult, ResultStore
@@ -307,7 +311,6 @@ def build_eval_orch_config(
         debugger=config.model,
         reviewer='opus',          # 1× opus comprehensive reviewer (production parity)
         merger='opus',
-        module_tagger='sonnet',
         judge=judge_model,        # ζ completion judge — read-only, small budget (ο: derivable)
     )
 
@@ -317,7 +320,6 @@ def build_eval_orch_config(
         debugger=config.max_budget_usd / 2,
         reviewer=5.0,             # opus reviewer needs more headroom than sonnet
         merger=5.0,
-        module_tagger=2.0,
         judge=0.50,
     )
 
@@ -327,7 +329,6 @@ def build_eval_orch_config(
         debugger=config.effort or 'high',
         reviewer='high',           # opus reviewer at high effort (matches defaults.yaml)
         merger='high',
-        module_tagger='medium',
         judge=judge_effort,
     )
 
@@ -337,7 +338,6 @@ def build_eval_orch_config(
         debugger=config.backend,
         reviewer='claude',        # reviewers always on Claude
         merger='claude',
-        module_tagger='claude',
         judge='claude',           # judge always on Claude (read-only quality call)
     )
 
@@ -446,6 +446,9 @@ WORKFLOW_CELL_TIMEOUT_MINUTES = 180
 
 ARCHITECT_CELL_TIMEOUT_MINUTES = 60
 """A plan-only architect cell runs no verify."""
+
+PROVIDER_LIMIT_STATUSES = frozenset({402, 429})
+"""The HTTP statuses a provider refuses with on a quota (429) or billing (402) limit."""
 
 
 def cell_timeout_minutes(task: dict, timeout_override: float | None, default: float) -> float:
@@ -757,7 +760,7 @@ def _cell_workflow(
     return workflow
 
 
-async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: str) -> str:
+async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: str) -> EvalOutcome:
     """The workflow's terminal outcome, where a ceiling that fired or a raise becomes the cell's outcome.
 
     A workflow can absorb the deadline's cancellation and return CANCELLED, or
@@ -774,16 +777,25 @@ async def _await_outcome(workflow: TaskWorkflow, timeout_minutes: float, cell: s
         if deadline.expired():
             return _timed_out(cell, timeout_minutes)
         logger.error(f'Eval {cell} failed: {e}')
-        return WorkflowOutcome.BLOCKED.value
+        return EvalOutcome.BLOCKED
     if deadline.expired():
         return _timed_out(cell, timeout_minutes)
+    return _report_outcome(report)
+
+
+def _report_outcome(report: TerminalReport) -> EvalOutcome:
+    """The cell outcome *report* states, read from its structured fields only."""
+    if report.cap_patience_spent:
+        return EvalOutcome.CAP_PATIENCE_SPENT
     outcome = report.outcome
-    return outcome.value if isinstance(outcome, WorkflowOutcome) else str(outcome)
+    if outcome is not WorkflowOutcome.DONE and report.api_error_status in PROVIDER_LIMIT_STATUSES:
+        return EvalOutcome.PROVIDER_LIMIT
+    return EvalOutcome.of_workflow(outcome)
 
 
-def _timed_out(cell: str, timeout_minutes: float) -> str:
+def _timed_out(cell: str, timeout_minutes: float) -> EvalOutcome:
     logger.error(f'Eval {cell} timed out after {timeout_minutes}m')
-    return 'timeout'
+    return EvalOutcome.TIMEOUT
 
 
 async def _cell_metrics(
@@ -811,6 +823,7 @@ async def _cell_metrics(
             'dispatched_models': _dispatched_models_or_none(workflow),
             **_bridge_stamps_or_unrecorded(workflow),
             **_taint_stamps_or_unrecorded(workflow),
+            **_candidate_refusals_or_unrecorded(workflow, role),
             **_review_rounds_or_unrecorded(workflow),
         }
     return metrics.to_dict()
@@ -840,6 +853,19 @@ def _taint_stamps_or_unrecorded(workflow: TaskWorkflow) -> TaintStamps | dict[st
         return workflow_taint_stamps(workflow.metrics.failed_invocations)
     except Exception as e:
         logger.warning(f'Failed-invocation record unreadable: {e}')
+        return {}
+
+
+def _candidate_refusals_or_unrecorded(
+    workflow: TaskWorkflow, role: RoleUnderTest,
+) -> dict[str, list[ProviderRefusalRecord]]:
+    """The workflow's candidate refusals, or none (not recorded) when reading its record raised."""
+    try:
+        return {'candidate_refusals': candidate_refusals(
+            workflow.metrics.invocation_usages, workflow.metrics.failed_invocations, role,
+        )}
+    except Exception as e:
+        logger.warning(f'Failed-invocation record unreadable for candidate refusals: {e}')
         return {}
 
 
@@ -948,6 +974,9 @@ async def collect_metrics(
         dispatched_models=dispatched,
         role_usage=usage_by_role,
         candidate_usage=candidate_usage(usage_by_role, role),
+        candidate_refusals=candidate_refusals(
+            wf_metrics.invocation_usages, wf_metrics.failed_invocations, role,
+        ),
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
     _warn_refused_cell(task.get('id', '?'), taint)

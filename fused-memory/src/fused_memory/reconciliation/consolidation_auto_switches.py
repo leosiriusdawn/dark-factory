@@ -27,7 +27,7 @@ from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
 from fused_memory.reconciliation.recon_pool_map import CYCLE_SUMMARY_KIND
 
 if TYPE_CHECKING:
-    from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+    from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
 __all__ = [
     'OUTAGE_CYCLES',

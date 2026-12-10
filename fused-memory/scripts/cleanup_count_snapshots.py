@@ -7,8 +7,8 @@ Two-phase model
 ---------------
 **Phase 1 — Scan + report (default, --dry-run)**:
   Enumerate every known project's Graphiti entity nodes and valid edges.
-  Detect edges whose ``fact`` text matches the count-snapshot pattern (reused
-  from recon_prose_grammar.COUNT_SNAPSHOT_RE / is_count_snapshot).  Report the matches
+  Detect edges whose ``fact`` text matches the count-snapshot pattern
+  (:data:`COUNT_SNAPSHOT_RE`).  Report the matches
   in structured JSON + a human-readable summary table.  No writes.
 
 **Phase 2 — Invalidate + audit (--apply)**:
@@ -43,15 +43,35 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from fused_memory.reconciliation.recon_prose_grammar import is_count_snapshot
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
+if TYPE_CHECKING:
+    from fused_memory.maintenance._utils import MaintenanceStores
+
 logger = logging.getLogger('cleanup_count_snapshots')
+
+# Two `<number> <status>` tokens on one line, separated by at least one ',' or
+# '/' (e.g. '1505 done / 148 cancelled', '3355 done, 290 cancelled').  The
+# delimiter keeps incidental two-token sentences such as
+# '2 review comments and 3 pending follow-ups' from matching.
+COUNT_SNAPSHOT_RE: re.Pattern[str] = re.compile(
+    r'\b\d+\s+(?:done|cancell?ed|pending|in[-_ ]?progress|blocked|deferred|review|total|merge[-_ ]?deferred)\b'
+    r'[^,/\n]*[,/][^,/\n]*'
+    r'\b\d+\s+(?:done|cancell?ed|pending|in[-_ ]?progress|blocked|deferred|review|total|merge[-_ ]?deferred)\b',
+    re.IGNORECASE,
+)
+
+
+def is_count_snapshot(text: str) -> bool:
+    """Return True when text contains a count-snapshot pattern (>=2 number+status tokens)."""
+    return bool(COUNT_SNAPSHOT_RE.search(text))
 
 
 # ---------------------------------------------------------------------------
@@ -85,7 +105,7 @@ class EntityScanResult:
 def scan_entities_for_snapshots(
     project_id: str,
     entities: list[dict[str, Any]],
-    edges_by_entity: dict[str, list[dict[str, Any]]],
+    edges_by_entity: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> list[EntityScanResult]:
     """Scan entity nodes and their edges for count-snapshot pollution.
 
@@ -94,11 +114,11 @@ def scan_entities_for_snapshots(
     project_id:
         The Graphiti group_id / project identifier.
     entities:
-        List of entity dicts from ``memory.graphiti.list_entity_nodes``.
+        List of entity dicts from the graph backend's ``enumerate_entity_nodes``.
         Each has at minimum ``{'uuid': ..., 'name': ..., 'summary': ...}``.
     edges_by_entity:
-        Mapping from entity_uuid to list of edge dicts, as returned by
-        ``memory.graphiti.get_all_valid_edges``.  The same edge_uuid may
+        Mapping from entity_uuid to list of edge dicts, as returned by the
+        graph backend's ``enumerate_all_valid_edges``.  The same edge_uuid may
         appear under multiple entity_uuids (double-attribution); we dedupe.
 
     Returns
@@ -657,7 +677,7 @@ async def apply_cleanup(
 async def run(
     args: argparse.Namespace,
     *,
-    memory: Any,
+    stores: MaintenanceStores,
     known_projects_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Main async logic: scan, report, and optionally apply.
@@ -667,8 +687,10 @@ async def run(
     args:
         Parsed argparse.Namespace (apply, project_id, limit_per_project,
         yes_i_am_sure).
-    memory:
-        Live or mock MemoryService instance.
+    stores:
+        The run's stores. The scan reads ``stores.graphiti``; the cleanup
+        writes through ``stores.service``, which was built over that same
+        backend, so it only ever invalidates edges it read.
     known_projects_map:
         Optional override for the project registry (used in tests to inject
         a fixture map without reading env vars / filesystem).
@@ -757,7 +779,7 @@ async def run(
     per_project_counts: dict[str, int] = {}
     entities_by_project: dict[str, list[Any]] = {}
     for pid in project_ids:
-        entities, paged = await memory.graphiti.enumerate_entity_nodes(group_id=pid)
+        entities, paged = await stores.graphiti.enumerate_entity_nodes(group_id=pid)
         # Recorded BEFORE the policy is applied, and the ordering is
         # load-bearing: apply_incompleteness_policy RAISES on a structural
         # incompleteness, so recording after it would leave the aborted run
@@ -828,7 +850,7 @@ async def run(
     # Second pass: scan only projects that passed the cap
     scan_results_by_project: dict[str, list[EntityScanResult]] = {}
     for pid in project_ids:
-        edges_by_entity, paged = await memory.graphiti.enumerate_all_valid_edges(
+        edges_by_entity, paged = await stores.graphiti.enumerate_all_valid_edges(
             group_id=pid,
         )
         # Recorded before the policy call, for the same reason as the node
@@ -856,7 +878,7 @@ async def run(
     if args.apply:
         all_results = [r for results in scan_results_by_project.values() for r in results]
         now = datetime.now(UTC)
-        apply_result = await apply_cleanup(memory, all_results, now)
+        apply_result = await apply_cleanup(stores.service, all_results, now)
         applied_edges = apply_result['applied_edges']
         failed_refreshes = apply_result['failed_refreshes']
         failed_invalidations = apply_result.get('failed_invalidations', [])
@@ -906,11 +928,11 @@ def main() -> int:
 
     async def _run_live() -> int:
         from fused_memory.config.schema import FusedMemoryConfig
-        from fused_memory.maintenance._utils import maintenance_service
+        from fused_memory.maintenance._utils import maintenance_stores
 
         config = FusedMemoryConfig()
-        async with maintenance_service(config=config) as (_, memory):
-            report = await run(args, memory=memory)
+        async with maintenance_stores(config=config) as stores:
+            report = await run(args, stores=stores)
         return 1 if report.get('aborted') else 0
 
     return asyncio.run(_run_live())

@@ -39,6 +39,7 @@ __all__ = [
     'tasks_db',
     'usage_accounts_file',
     'verify_logs_dir',
+    'verify_outcomes_db',
 ]
 
 ESCALATION_QUEUE_RELPATH = 'data/escalations'
@@ -97,6 +98,10 @@ def park_eviction_requests_db(root: StrPath) -> Path:
 
 def scheduler_eligibility_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'scheduler_eligibility.db'
+
+
+def verify_outcomes_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'verify_outcomes.db'
 
 
 def usage_accounts_file(root: StrPath) -> Path:

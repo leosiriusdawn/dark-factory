@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from enum import Enum, auto
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -23,16 +25,19 @@ from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
+from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import EffortConfig, ModelsConfig, OrchestratorConfig, TurnsConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.recovery_emission import RecoverySweepTally
+from orchestrator.reviewer_fingerprint import reviewer_config_fingerprint
 from orchestrator.stranded_verified_green import (
     VerifiedGreenMatch,
+    detect_verified_green,
     merge_request_marker_is_fresh,
     submit_verified_green_merge_request,
 )
@@ -53,6 +58,15 @@ async def _reconcile_stranded(
     return await harness._reconcile_one_stranded(
         tid, status, mid_run=mid_run, tally=tally,
     )
+
+
+async def _submit_stranded(harness: Harness, tid: str, metadata: dict[str, Any]) -> bool:
+    """Drive the stranded reaper's verified-green submit.
+
+    The suite's coupling to this private driver lives here and nowhere else,
+    so a signature change costs one edit instead of one per test.
+    """
+    return await harness._maybe_submit_stranded_verified_green(tid, metadata)
 
 
 def _arm_escalation_queue(
@@ -232,11 +246,15 @@ class _FakeGitOps:
         branch_shas: dict[str, str],
         *,
         raise_on_resolve: bool = False,
+        tree_hashes: dict[str, str] | None = None,
     ) -> None:
         self.worktree_base = worktree_base
         self._lane_lifecycle = _FakeLaneLifecycle(records)
         self._branch_shas = branch_shas
         self._raise_on_resolve = raise_on_resolve
+        self.tree_hashes = tree_hashes or {}
+        # No warm pool, so Harness._resolve_task_worktree takes its cold path.
+        self.warm_lane_pool = None
         # git_ops.config is a GitConfig (branch_prefix lives directly on it),
         # NOT the full OrchestratorConfig — mirror that shape exactly.
         self.config = SimpleNamespace(branch_prefix='task/')
@@ -246,10 +264,26 @@ class _FakeGitOps:
             raise RuntimeError('boom (fail-safe probe)')
         return self._branch_shas.get(branch_name)
 
+    async def get_commit_tree_hash(self, commit: str) -> str | None:
+        return self.tree_hashes.get(commit)
+
 
 _TID = '7'
 _LANE = '_lane-0'
 _TIP = 'deadbeef0123456789abcdef0123456789abcdef'
+_TREE = 'tree0123456789abcdef0123456789abcdef0123'
+_FP = 'reviewer-fp-1'
+
+
+class _Verdict(Enum):
+    """Sentinel: record no review verdict."""
+
+    NONE = auto()
+
+
+_RecordedFingerprint = str | None | Literal[_Verdict.NONE]
+
+_Env = tuple[GitOps, EventStore, Callable[[str], Path], Path]
 
 
 def _write_plan(root: Path, steps: list[dict]) -> None:
@@ -277,11 +311,15 @@ def _build_env(
     empty_records: bool = False,
     raise_on_resolve: bool = False,
     plan_at_lane_root: bool = False,
-) -> tuple[GitOps, EventStore, Callable[[str], Path], Path]:
+    tip_tree: str | None = _TREE,
+    recorded_fingerprint: _RecordedFingerprint = _FP,
+) -> _Env:
     """Build (git_ops, event_store, worktree_resolver, worktree) for the detector.
 
-    Defaults describe the POSITIVE verified-green shape, plan.json at the
-    task root; override one knob per negative case.
+    Defaults describe the POSITIVE verified-green shape: plan.json at the task
+    root, and a PASS verdict for the tip's tree minted under ``_FP`` there;
+    override one knob per negative case (``recorded_fingerprint=_Verdict.NONE``
+    records none).
     """
     worktree_base = tmp_path / 'wtbase'
     worktree_base.mkdir(parents=True, exist_ok=True)
@@ -299,22 +337,38 @@ def _build_env(
 
     git_ops = _FakeGitOps(
         worktree_base, records, branch_shas, raise_on_resolve=raise_on_resolve,
+        tree_hashes={} if branch_sha is None or tip_tree is None else {branch_sha: tip_tree},
     )
 
     event_store = EventStore(tmp_path / 'runs.db', 'run-1')
     if verified_tip is not None:
         _emit_verify(event_store, _TID, passed=True, tip_sha=verified_tip)
 
+    task_root = TaskArtifacts.task_root_for(worktree_base, _TID)
     plan_root = (
-        TaskArtifacts.meta_root_for(worktree_base, _LANE) if plan_at_lane_root
-        else TaskArtifacts.task_root_for(worktree_base, _TID)
+        TaskArtifacts.meta_root_for(worktree_base, _LANE) if plan_at_lane_root else task_root
     )
     _write_plan(plan_root, steps if steps is not None else _all_done_steps())
+    if recorded_fingerprint is not _Verdict.NONE:
+        task_root.mkdir(parents=True, exist_ok=True)
+        TaskArtifacts(
+            worktree, TaskArtifacts.meta_root_for(worktree_base, _LANE), task_root,
+        ).record_review_verdict(
+            _TREE, 'PASS', False, reviewer_fingerprint=recorded_fingerprint,
+        )
 
     def _resolver(tid: str) -> Path:
         return worktree
 
     return cast(GitOps, git_ops), event_store, _resolver, worktree
+
+
+async def _detect(env: _Env, *, reviewer_fingerprint: str | None = _FP) -> VerifiedGreenMatch | None:
+    git_ops, event_store, resolver, _ = env
+    return await detect_verified_green(
+        _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
+        reviewer_fingerprint=reviewer_fingerprint,
+    )
 
 
 class TestDetectVerifiedGreen:
@@ -323,141 +377,65 @@ class TestDetectVerifiedGreen:
     pytestmark = pytest.mark.asyncio
 
     async def test_positive_match(self, tmp_path: Path) -> None:
-        from orchestrator.stranded_verified_green import (
-            VerifiedGreenMatch,
-            detect_verified_green,
-        )
-
-        git_ops, event_store, resolver, worktree = _build_env(tmp_path)
-        match = await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        )
+        env = _build_env(tmp_path)
+        match = await _detect(env)
         assert isinstance(match, VerifiedGreenMatch)
         assert match.lane == _LANE
         assert match.branch == 'task/7'
         assert match.tip_sha == _TIP
-        assert match.worktree == worktree
+        assert match.worktree == env[3]
 
     async def test_positive_match_branch_fallback_when_record_branch_none(
         self, tmp_path: Path,
     ) -> None:
         """record.branch=None → branch derives from config prefix + task id."""
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(
-            tmp_path, record_branch=None, resolve_key='task/7',
-        )
-        match = await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        )
+        match = await _detect(_build_env(tmp_path, record_branch=None, resolve_key='task/7'))
         assert match is not None
         assert match.branch == 'task/7'
 
-    async def test_none_when_no_lane_record(self, tmp_path: Path) -> None:
-        from orchestrator.stranded_verified_green import detect_verified_green
+    @pytest.mark.parametrize('knobs', [
+        pytest.param({'empty_records': True}, id='no-lane-record'),
+        pytest.param({'record_task_id': '999'}, id='record-task-id-mismatch'),
+        # IN_USE means a live workflow holds the lane — not the stranded shape.
+        pytest.param({'state': LaneState.IN_USE}, id='record-in-use'),
+        pytest.param({'state': LaneState.RELEASED}, id='record-released'),
+        pytest.param({'branch_sha': None}, id='branch-tip-unresolved'),
+        # Lane tip advanced/stale vs the verified-green tip.
+        pytest.param({'branch_sha': 'a' * 40, 'verified_tip': 'b' * 40}, id='tip-mismatch'),
+        pytest.param({'verified_tip': None}, id='no-verified-green'),
+        pytest.param(
+            {'steps': [{'id': 's1', 'status': 'done'}, {'id': 's2', 'status': 'pending'}]},
+            id='plan-phase-execute',
+        ),
+        # plan.json is task-scoped: a lane-root copy is not the task's plan.
+        pytest.param({'plan_at_lane_root': True}, id='done-plan-only-at-lane-root'),
+        pytest.param({'steps': []}, id='plan-phase-plan'),
+        # A collaborator raising → None (never a false match, PRD §2.2).
+        pytest.param({'raise_on_resolve': True}, id='fail-safe-on-collaborator-exception'),
+        pytest.param({'recorded_fingerprint': _Verdict.NONE}, id='no-review-verdict'),
+        pytest.param({'recorded_fingerprint': 'STALE'}, id='verdict-under-another-fingerprint'),
+        pytest.param({'recorded_fingerprint': None}, id='verdict-with-no-fingerprint'),
+        pytest.param({'tip_tree': None}, id='tip-tree-unresolvable'),
+        # The verdict is for _TREE under _FP; the tip resolves elsewhere.
+        pytest.param({'tip_tree': 'tree-of-some-other-commit'}, id='verdict-for-another-tree'),
+    ])
+    async def test_none_when_a_condition_misses(self, tmp_path: Path, knobs: dict) -> None:
+        assert await _detect(_build_env(tmp_path, **knobs)) is None
 
-        git_ops, event_store, resolver, _ = _build_env(tmp_path, empty_records=True)
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
+    async def test_none_when_the_reviewer_fingerprint_is_unknown(self, tmp_path: Path) -> None:
+        assert await _detect(_build_env(tmp_path), reviewer_fingerprint=None) is None
 
-    async def test_none_when_record_task_id_mismatch(self, tmp_path: Path) -> None:
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(
-            tmp_path, record_task_id='999',
-        )
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_when_record_in_use(self, tmp_path: Path) -> None:
-        """IN_USE means a live workflow holds the lane — not the stranded shape."""
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(
-            tmp_path, state=LaneState.IN_USE,
-        )
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_when_record_released(self, tmp_path: Path) -> None:
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(
-            tmp_path, state=LaneState.RELEASED,
-        )
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_when_branch_tip_unresolved(self, tmp_path: Path) -> None:
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(tmp_path, branch_sha=None)
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_when_tip_mismatch(self, tmp_path: Path) -> None:
-        """Lane tip advanced/stale vs the verified-green tip → no match."""
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(
-            tmp_path, branch_sha='a' * 40, verified_tip='b' * 40,
-        )
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_when_no_verified_green(self, tmp_path: Path) -> None:
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(tmp_path, verified_tip=None)
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_when_plan_phase_execute(self, tmp_path: Path) -> None:
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(
-            tmp_path, steps=[{'id': 's1', 'status': 'done'}, {'id': 's2', 'status': 'pending'}],
-        )
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_when_the_done_plan_is_only_at_the_lane_root(self, tmp_path: Path) -> None:
-        """plan.json is task-scoped: a lane-root copy is not the task's plan."""
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(tmp_path, plan_at_lane_root=True)
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_when_plan_phase_plan(self, tmp_path: Path) -> None:
-        from orchestrator.stranded_verified_green import detect_verified_green
-
-        git_ops, event_store, resolver, _ = _build_env(tmp_path, steps=[])
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
-
-    async def test_none_fail_safe_on_collaborator_exception(
-        self, tmp_path: Path,
+    async def test_a_review_miss_logs_its_measured_values(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """A collaborator raising → None (never a false match, PRD §2.2)."""
-        from orchestrator.stranded_verified_green import detect_verified_green
+        caplog.set_level(logging.INFO, logger='orchestrator.stranded_verified_green')
 
-        git_ops, event_store, resolver, _ = _build_env(
-            tmp_path, raise_on_resolve=True,
-        )
-        assert await detect_verified_green(
-            _TID, git_ops=git_ops, event_store=event_store, worktree_resolver=resolver,
-        ) is None
+        assert await _detect(_build_env(tmp_path, recorded_fingerprint='STALE')) is None
+
+        messages = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+        assert any(
+            all(value in m for value in (_TID, _TREE, _FP, 'STALE')) for m in messages
+        ), messages
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +508,7 @@ class TestMaybeSubmitStrandedVerifiedGreen:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path)),
         ):
-            result = await harness._maybe_submit_stranded_verified_green(_TID, {})
+            result = await _submit_stranded(harness, _TID, {})
 
         assert result is True
         assert _merge_queue_depth(harness) == 1
@@ -547,7 +525,7 @@ class TestMaybeSubmitStrandedVerifiedGreen:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path)),
         ):
-            await harness._maybe_submit_stranded_verified_green(_TID, {})
+            await _submit_stranded(harness, _TID, {})
 
         assert harness.event_store is not None
         rows = harness.event_store.fetch_events_by_type_all_runs(
@@ -567,7 +545,7 @@ class TestMaybeSubmitStrandedVerifiedGreen:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path)),
         ):
-            await harness._maybe_submit_stranded_verified_green(_TID, {})
+            await _submit_stranded(harness, _TID, {})
 
         assert queue.get_by_task(_TID, status='pending') == []
 
@@ -579,7 +557,7 @@ class TestMaybeSubmitStrandedVerifiedGreen:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=None),
         ):
-            result = await harness._maybe_submit_stranded_verified_green(_TID, {})
+            result = await _submit_stranded(harness, _TID, {})
 
         assert result is False
         assert _merge_queue_depth(harness) == 0
@@ -592,11 +570,65 @@ class TestMaybeSubmitStrandedVerifiedGreen:
         harness.config.stranded_verified_green_merge_enabled = False
         detect = AsyncMock(return_value=_match(tmp_path))
         with patch('orchestrator.harness.detect_verified_green', detect):
-            result = await harness._maybe_submit_stranded_verified_green(_TID, {})
+            result = await _submit_stranded(harness, _TID, {})
 
         assert result is False
         assert _merge_queue_depth(harness) == 0
         detect.assert_not_awaited()
+
+
+_PINNED = {'model_overrides': {'reviewer_comprehensive': 'sonnet'}}
+
+
+@pytest.fixture
+def reviewing_harness(harness: Harness) -> Harness:
+    """The harness with real reviewer config, so its reviewer fingerprint is a real digest."""
+    harness.config.review.reviewer_briefing = ReviewBriefing.DIFF_ONLY
+    harness.config.models = ModelsConfig()
+    harness.config.effort = EffortConfig()
+    harness.config.max_turns = TurnsConfig()
+    return harness
+
+
+def _strand_on_green(
+    harness: Harness, tmp_path: Path, *, recorded_fingerprint: _RecordedFingerprint,
+) -> None:
+    """Install the verified-green shape, its review verdict minted under *recorded_fingerprint*."""
+    harness.git_ops = _build_env(tmp_path, recorded_fingerprint=recorded_fingerprint)[0]
+    assert harness.event_store is not None
+    _emit_verify(harness.event_store, _TID, passed=True, tip_sha=_TIP)
+
+
+@pytest.mark.asyncio
+class TestStrandedReaperRequiresAPassingReview:
+    """The REAL detector through the harness: a submit needs a passing review
+    minted under the task's own reviewer-config fingerprint."""
+
+    async def test_a_review_under_the_tasks_config_submits(
+        self, reviewing_harness: Harness, tmp_path: Path,
+    ) -> None:
+        fingerprint = reviewer_config_fingerprint(reviewing_harness.config, _PINNED, task_id=_TID)
+        _strand_on_green(reviewing_harness, tmp_path, recorded_fingerprint=fingerprint)
+
+        assert await _submit_stranded(reviewing_harness, _TID, _PINNED) is True
+        assert _merge_queue_depth(reviewing_harness) == 1
+
+    async def test_no_review_does_not_submit(
+        self, reviewing_harness: Harness, tmp_path: Path,
+    ) -> None:
+        _strand_on_green(reviewing_harness, tmp_path, recorded_fingerprint=_Verdict.NONE)
+
+        assert await _submit_stranded(reviewing_harness, _TID, _PINNED) is False
+        assert _merge_queue_depth(reviewing_harness) == 0
+
+    async def test_a_review_without_the_tasks_model_pin_does_not_submit(
+        self, reviewing_harness: Harness, tmp_path: Path,
+    ) -> None:
+        unpinned = reviewer_config_fingerprint(reviewing_harness.config, {}, task_id=_TID)
+        _strand_on_green(reviewing_harness, tmp_path, recorded_fingerprint=unpinned)
+
+        assert await _submit_stranded(reviewing_harness, _TID, _PINNED) is False
+        assert _merge_queue_depth(reviewing_harness) == 0
 
 
 @pytest.mark.asyncio
@@ -617,7 +649,7 @@ class TestStrandedVerifiedGreenRecordEscalation:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path)),
         ):
-            result = await harness._maybe_submit_stranded_verified_green(_TID, {})
+            result = await _submit_stranded(harness, _TID, {})
         # Drain any coros scheduled by the resolve callback (there should be
         # none for the WORKFLOW_NONE/close_only path — mirrors the flip tests).
         await _drain_background(harness)
@@ -997,7 +1029,7 @@ class TestStrandedVerifiedGreenIdempotency:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path)),
         ):
-            result = await harness._maybe_submit_stranded_verified_green(_TID, {})
+            result = await _submit_stranded(harness, _TID, {})
 
         assert result is True
         assert _merge_queue_depth(harness) == 1
@@ -1026,9 +1058,7 @@ class TestStrandedVerifiedGreenIdempotency:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path, tip=_TIP)),
         ):
-            result = await harness._maybe_submit_stranded_verified_green(
-                _TID, metadata,
-            )
+            result = await _submit_stranded(harness, _TID, metadata)
 
         assert result is True
         assert _merge_queue_depth(harness) == 0  # NO additional MergeRequest
@@ -1048,9 +1078,7 @@ class TestStrandedVerifiedGreenIdempotency:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path, tip=_TIP)),
         ):
-            result = await harness._maybe_submit_stranded_verified_green(
-                _TID, metadata,
-            )
+            result = await _submit_stranded(harness, _TID, metadata)
 
         assert result is True
         assert _merge_queue_depth(harness) == 1  # re-submit
@@ -1068,9 +1096,7 @@ class TestStrandedVerifiedGreenIdempotency:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path, tip=new_tip)),
         ):
-            result = await harness._maybe_submit_stranded_verified_green(
-                _TID, metadata,
-            )
+            result = await _submit_stranded(harness, _TID, metadata)
 
         assert result is True
         assert _merge_queue_depth(harness) == 1  # re-submit for the new tip
@@ -1088,9 +1114,7 @@ class TestStrandedVerifiedGreenIdempotency:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path, tip=_TIP)),
         ):
-            result = await harness._maybe_submit_stranded_verified_green(
-                _TID, metadata,
-            )
+            result = await _submit_stranded(harness, _TID, metadata)
 
         assert result is True
         assert _merge_queue_depth(harness) == 1
@@ -1236,7 +1260,7 @@ class TestStrandedMergeFailedL2:
             'orchestrator.harness.detect_verified_green',
             AsyncMock(return_value=_match(tmp_path)),
         ):
-            await harness._maybe_submit_stranded_verified_green(_TID, {})
+            await _submit_stranded(harness, _TID, {})
         return harness._merge_queue.get_nowait()
 
     async def _drive_callback(self, harness: Harness) -> None:

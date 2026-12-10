@@ -8,9 +8,6 @@ collaborators the worker composes it with: a ``FakeClock``, a real
 for real), a recording ``EventStore``, and a real ``HostAllocator`` built
 over the shared set by ``HostQuarantine.allocator_over``, reached through a
 zero-argument resolver the way the worker hands over its live allocator.
-
-Every expected value is today's ``SpeculativeMergeWorker`` behaviour, read
-off the methods this class takes over; none is new.
 """
 
 from __future__ import annotations
@@ -28,6 +25,7 @@ from escalation.queue import EscalationQueue
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
+from orchestrator.merge_lane.types import RecoveryEvidence
 from orchestrator.remote_gate import ReapStamp, RunnerUnavailableKind
 from orchestrator.verify_runner import HostAllocator, RunnerUnavailable
 
@@ -37,8 +35,9 @@ _LANE_LOGGER = 'orchestrator.merge_lane'
 _STILL_DOWN = 'still unavailable'
 
 
-class _Remote:
-    """A remote verify host whose probe answers the test sets."""
+class _RemoteWithoutProbeClean:
+    """A remote verify host whose health answers as the test sets, whose cancel fails, and
+    that cannot say whether a stale verify still runs there."""
 
     is_local: ClassVar[bool] = False
 
@@ -56,12 +55,19 @@ class _Remote:
     async def ensure_gate(self, *, event_store: Any = None, task_id: str | None = None) -> None:
         self.probes.append('ensure')
 
-    async def probe_clean(self) -> bool:
-        return True
+    async def cancel_verify(self) -> int:
+        return 1
 
     async def reap_idle_gates(self) -> ReapStamp | None:
         self.reaps += 1
         return self.reap_reading
+
+
+class _Remote(_RemoteWithoutProbeClean):
+    """A remote verify host that can also say whether a stale verify still runs there."""
+
+    async def probe_clean(self) -> bool:
+        return True
 
 
 class _Events(EventStore):
@@ -78,18 +84,29 @@ class _Events(EventStore):
         return [data for kind, data in self.events if kind == event_type]
 
 
+class _NotAHostAllocator:
+    """Forwards every allocator method to a real HostAllocator without being one."""
+
+    def __init__(self, inner: HostAllocator) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 class _Scene:
     def __init__(
         self, tmp_path: Path, *, hosts: tuple[str, ...] = (_HOST,),
         shared_set: set[str] | None = None,
         on_host_readmitted: Callable[[str], None] | None = None,
+        remote_type: type[_RemoteWithoutProbeClean] = _Remote,
     ) -> None:
         self.tmp_path = tmp_path
         self.clock = FakeClock()
         self.events = _Events()
         self.escalations = EscalationQueue(tmp_path / 'escalations')
-        self.remotes = {name: _Remote(name) for name in hosts}
-        self.allocator: HostAllocator | None = None
+        self.remotes: dict[str, _RemoteWithoutProbeClean] = {name: remote_type(name) for name in hosts}
+        self.allocator: HostAllocator | _NotAHostAllocator | None = None
         self.holders: dict[str, str] = {}
         self.quarantine = HostQuarantine(
             clock=self.clock,
@@ -257,6 +274,62 @@ async def test_the_throttle_restarts_with_each_new_episode(
     scene.bench()
     await scene.sweep()
     assert _still_down_levels(caplog) == [logging.INFO]
+
+
+@pytest.mark.asyncio
+async def test_a_parked_slot_whose_runner_cannot_probe_clean_stays_parked(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scene = _Scene(tmp_path, remote_type=_RemoteWithoutProbeClean)
+    assert scene.allocator is not None
+    lease = scene.allocator.acquire_remote()
+    assert lease is not None
+    await scene.allocator.cancel_and_release(lease, max_attempts=0)
+    scene.bench()
+
+    with caplog.at_level(logging.INFO, logger=_LANE_LOGGER):
+        await scene.sweep()
+
+    assert scene.allocator.is_parked(_HOST) is True
+    assert scene.quarantine.unavailability(_HOST) is not None
+    assert scene.handed_out() is None
+    [error] = [r for r in caplog.records if r.name == _LANE_LOGGER and r.levelno >= logging.ERROR]
+    assert error.args == (_HOST,), 'the one ERROR names the host it left parked'
+    assert error.exc_info is not None, 'the ERROR carries the traceback'
+    cause = error.exc_info[1]
+    assert isinstance(cause, AttributeError) and cause.name == 'probe_clean'
+
+
+def _swap_in_a_proxy(scene: _Scene) -> None:
+    assert isinstance(scene.allocator, HostAllocator)
+    scene.allocator = _NotAHostAllocator(scene.allocator)
+
+
+@pytest.mark.asyncio
+async def test_the_sweep_reprobes_nothing_over_an_allocator_that_is_not_a_host_allocator(
+    scene: _Scene, caplog: pytest.LogCaptureFixture,
+) -> None:
+    scene.bench()
+    _swap_in_a_proxy(scene)
+
+    with caplog.at_level(logging.WARNING, logger=_LANE_LOGGER):
+        await scene.sweep()
+
+    assert scene.remotes[_HOST].probes == []
+    assert scene.quarantine.unavailability(_HOST) is not None
+    [warning] = [r for r in caplog.records if r.name == _LANE_LOGGER]
+    assert warning.args == (1, _HOST), 'the WARNING carries the tracked count and names'
+
+
+def test_readmit_host_refuses_an_allocator_that_is_not_a_host_allocator(scene: _Scene) -> None:
+    scene.bench()
+    _swap_in_a_proxy(scene)
+
+    assert scene.quarantine.readmit_host(
+        _HOST, now=scene.clock.now(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE,
+    ) is False
+    assert scene.quarantine.unavailability(_HOST) is not None
+    assert scene.quarantine.is_quarantined(_HOST)
 
 
 @pytest.mark.asyncio

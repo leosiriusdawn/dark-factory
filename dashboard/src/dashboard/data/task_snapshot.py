@@ -291,8 +291,8 @@ class TaskSnapshot:
             * RAW — the unit :func:`acquire_snapshot` returns and caches holds
               the raw MCP rows;
             * SHAPED — the unit ``active_tasks.collect_tasks_with_counts``
-              returns holds the shaped ``TaskRow`` list, and that one crosses
-              the wire on the full render;
+              returns holds the shaped ``TaskRow`` list, and its rows cross
+              the wire on the full render through ``active_tasks.wire_rows``;
             * WITHHELD — the unit ``active_tasks.collect_census_snapshots``
               returns holds no rows at all: :func:`withhold_rows` replaced a
               measured half with an ``unknown`` ``Datum`` naming the census

@@ -42,6 +42,8 @@ from orchestrator.evals.configs import (
     EvalConfig,
     get_config_by_name,
 )
+from orchestrator.evals.metrics import reached_done
+from orchestrator.evals.outcome import is_excluded_outcome, is_recorded_outcome
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import WORKFLOW_CELL_TIMEOUT_MINUTES, cell_timeout_minutes
 from orchestrator.evals.snapshots import eval_worktree_root
@@ -201,7 +203,7 @@ class EvalSummary:
 
     task_id: str
     config_name: str
-    status: str  # "done" | "blocked" | "timeout" | "crashed" | "unknown"
+    status: str  # the EvalOutcome value the cell recorded, else the launcher's own "crashed" / "unknown"
     outcome: str | None
     cost_usd: float | None
     duration_s: float | None
@@ -281,7 +283,7 @@ def build_eval_env() -> dict[str, str]:
     THE ROSTER. Evals have NO dedicated account. They draw on the same
     shared fleet pool as every other invocation and tolerate cap/429
     events via ``invoke_with_cap_retry``'s shared default cap-wait patience
-    (``shared/src/shared/cli_invoke.py::_DEFAULT_CAP_WAIT_SANITY_SECS``)
+    (``shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS``)
     plus session ``--resume`` (see ``orchestrator.evals.runner``), rather
     than via a private reserve. Account A is reserved for INTERACTIVE use only —
     Leo's own sessions exhaust its weekly cap most weeks, so it never
@@ -1267,13 +1269,19 @@ def log_one_summary(s: EvalSummary) -> None:
     """Per-task one-line log. Replaces the misleading 'EVAL PASSED' log."""
     cost = f"${s.cost_usd:.2f}" if s.cost_usd is not None else "$?"
     dur = f"{s.duration_s:.0f}s" if s.duration_s is not None else "?s"
-    if s.status == "done":
+    if reached_done(s.status):
         log(
             f"EVAL DONE: task={s.task_id} config={s.config_name} "
             f"outcome={s.outcome} cost={cost} duration={dur} "
             f"tests={s.tests_pass} lint={s.lint_clean} type={s.typecheck_clean}"
         )
-    elif s.status in ("blocked", "timeout"):
+    elif is_excluded_outcome(s.status):
+        log(
+            f"EVAL EXCLUDED: task={s.task_id} config={s.config_name} "
+            f"outcome={s.outcome} cost={cost} duration={dur} "
+            "(a limit, not the model, ended the cell)"
+        )
+    elif is_recorded_outcome(s.status):
         log(
             f"EVAL FAILED: task={s.task_id} config={s.config_name} "
             f"outcome={s.outcome} cost={cost} duration={dur} "
@@ -1344,7 +1352,7 @@ def compute_exit_code(summaries: list[EvalSummary]) -> int:
     """Exit 0 only if every task ended with outcome=done."""
     if not summaries:
         return 1
-    return 0 if all(s.status == "done" for s in summaries) else 1
+    return 0 if all(reached_done(s.status) for s in summaries) else 1
 
 
 # ---------------------------------------------------------------------------
@@ -1641,7 +1649,7 @@ def main(argv: list[str] | None = None) -> int:
                 summaries.append(summary)
                 log_one_summary(summary)
 
-                if args.stop_on_first_failure and summary.status != "done":
+                if args.stop_on_first_failure and not reached_done(summary.status):
                     log(
                         "--stop-on-first-failure tripped; "
                         "aborting remaining tasks"
@@ -1691,7 +1699,7 @@ def main(argv: list[str] | None = None) -> int:
 
                         if (
                             args.stop_on_first_failure
-                            and summary.status != "done"
+                            and not reached_done(summary.status)
                         ):
                             log(
                                 "--stop-on-first-failure tripped; draining "

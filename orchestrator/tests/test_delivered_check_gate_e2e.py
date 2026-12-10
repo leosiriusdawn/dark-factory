@@ -21,6 +21,8 @@ Boundary rows owned by this file (see the PRD's Boundary-test sketch):
   fail-safe wait, then real recovery once the script exists)
 - row 10 (a CANCELLED producer carrying a failing check is gated exactly
   like a done one)
+- task 4700: an overdue check premise files one info L0 against the
+  producer and never changes the gate's verdict
 
 Rig pattern adapted from
 ``orchestrator/tests/test_cross_project_dispatch_integration.py``: a
@@ -45,6 +47,8 @@ from _recording_event_store import _RecordingEventStore
 from escalation.queue import EscalationQueue
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.delivered_check_premise_warn import PREMISE_RECHECK_ROLE
+from orchestrator.dep_capability_premise import is_premise_record
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 
@@ -938,8 +942,9 @@ class TestRecordNamesTheCheckOwner:
         }
         lines = esc.detail.splitlines()
         assert f'Check owner: task {self._PRODUCER}, the dependency.' in esc.detail
-        assert [line for line in lines if self._DEPENDENT in line] == [lines[-1]]
-        assert lines[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        assert [line for line in lines if self._DEPENDENT in line] == [lines[-2]]
+        assert lines[-2].startswith('Blocked dependents are NOT auto-re-pended')
+        assert lines[-1].startswith('Exception: if the blocked task stops depending')
         assert esc.summary.startswith(
             f'DEP_CAPABILITY_NOT_DELIVERED: task {self._DEPENDENT} — dep {self._PRODUCER} '
             f'done but check {_OWNER_CAP!r} fails on main@'
@@ -1002,6 +1007,25 @@ class TestRecordNamesTheCheckOwner:
         assert f'Sidecar: none (task {self._PRODUCER} has no prd_path)' in escs[0].detail
 
     @pytest.mark.asyncio
+    async def test_the_filed_record_is_one_the_stale_premise_sweep_judges(
+        self, tmp_path: Path
+    ) -> None:
+        """The scheduler and the harness filer, not a hand-built record, must
+        produce what the task-3048 sweep matches, or a renamed role or
+        category would silently stop every stale-premise close."""
+        harness, _session = _drive_to_l2(
+            tmp_path / 'repo', tmp_path / 'esc',
+            marker_rel_path=_OWNER_MARKER,
+            check=self._check(),
+            producer_id=self._PRODUCER, dependent_id=self._DEPENDENT,
+        )
+
+        escs = await _tick_through_grace(harness, self._DEPENDENT)
+
+        assert len(escs) == 1, escs
+        assert is_premise_record(escs[0])
+
+    @pytest.mark.asyncio
     async def test_a_raising_verify_never_costs_the_escalation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1029,6 +1053,81 @@ class TestRecordNamesTheCheckOwner:
             'check_name': _OWNER_CAP,
             'sidecar': {'path': _OWNER_SIDECAR, 'on_main': 'unverified'},
         }
-        assert esc.detail.splitlines()[-1].startswith('Blocked dependents are NOT auto-re-pended')
+        *_, re_pend, stale_premise = esc.detail.splitlines()
+        assert re_pend.startswith('Blocked dependents are NOT auto-re-pended')
+        assert stale_premise.startswith('Exception: if the blocked task stops depending')
         status = next(t['status'] for t in session.tasks if str(t['id']) == self._DEPENDENT)
         assert status == 'blocked'
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TestOverduePremiseWarnsNeverBlocks — task 4700: warn, never block
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PREMISE_CAP = 'no_legacy_token'
+_PREMISE_TOKEN = 'PREMISE_LEGACY_TOKEN_NEVER_COMMITTED'
+_PREMISE_MARKER = 'src/premise_marker.py'
+_PREMISE_PRODUCER = '9470'
+_PREMISE_DEPENDENT = '9471'
+_OVERDUE_AS_OF = '2020-01-01'
+_FRESH_AS_OF = '2099-12-31'
+
+
+class TestOverduePremiseWarnsNeverBlocks:
+    """A check's dated premise past ``premise_recheck_after_days`` files one
+    info L0 against the producer that declares it, and the gate's verdict and
+    the dependent's dispatch are exactly what they would be without it."""
+
+    def _harness(self, tmp_path: Path, *, expect: str, as_of: str, grace_cycles: int | None = None) -> Harness:
+        project_root = _init_git_repo(tmp_path / 'repo', marker_rel_path=_PREMISE_MARKER)
+        session = _LocalDepMcpSession()
+        check = {
+            **_grep_check(_PREMISE_CAP, _PREMISE_TOKEN, [_PREMISE_MARKER]),
+            'expect': expect,
+            'premise': {'stated': f'nothing names {_PREMISE_TOKEN}', 'as_of': as_of},
+        }
+        _register_producer(session, _PREMISE_PRODUCER, status='done', checks=[check])
+        _register_dependent(session, _PREMISE_DEPENDENT, dep_id=_PREMISE_PRODUCER)
+        harness = _build_harness(project_root, session, tmp_path / 'esc', grace_cycles=grace_cycles)
+        harness.scheduler.escalation_queue = harness._escalation_queue
+        return harness
+
+    @staticmethod
+    def _premise_warnings(harness: Harness) -> list:
+        queue = harness._escalation_queue
+        assert queue is not None
+        return queue.get_by_task(_PREMISE_PRODUCER, agent_role=PREMISE_RECHECK_ROLE)
+
+    @pytest.mark.asyncio
+    async def test_overdue_premise_on_passing_absent_check_dispatches_and_files_one_info(
+        self, tmp_path: Path
+    ) -> None:
+        harness = self._harness(tmp_path, expect='absent', as_of=_OVERDUE_AS_OF)
+
+        assert await _run_tick(harness) == _PREMISE_DEPENDENT
+
+        (warning,) = self._premise_warnings(harness)
+        assert warning.severity == 'info'
+        assert warning.level == 0
+        assert _PREMISE_CAP in warning.summary
+        assert _OVERDUE_AS_OF in warning.summary
+        assert _l2_for(harness, _PREMISE_DEPENDENT) == []
+
+    @pytest.mark.asyncio
+    async def test_overdue_premise_on_failing_check_still_withholds_and_files_once_across_ticks(
+        self, tmp_path: Path
+    ) -> None:
+        harness = self._harness(tmp_path, expect='present', as_of=_OVERDUE_AS_OF, grace_cycles=5)
+
+        assert await _run_tick(harness) is None
+        assert await _run_tick(harness) is None
+
+        assert len(self._premise_warnings(harness)) == 1
+
+    @pytest.mark.asyncio
+    async def test_fresh_premise_files_nothing(self, tmp_path: Path) -> None:
+        harness = self._harness(tmp_path, expect='absent', as_of=_FRESH_AS_OF)
+
+        assert await _run_tick(harness) == _PREMISE_DEPENDENT
+
+        assert self._premise_warnings(harness) == []

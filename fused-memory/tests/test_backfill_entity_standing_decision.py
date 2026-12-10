@@ -46,7 +46,7 @@ from fused_memory.memory_metadata import (
     EXPERIMENTAL_KEY_PREFIX,
     classify_unknown_keys,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation.standing_decision_constants import (
     GROUNDS_STRUCTURAL_SIZE_CONFLATION,
     STANDING_DECISION_TTL_DAYS,

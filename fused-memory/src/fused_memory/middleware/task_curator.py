@@ -47,7 +47,7 @@ import logging
 import os
 import time
 import uuid as uuid_mod
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -153,7 +153,7 @@ from fused_memory.services.provider_billing import billing_source_of
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
-    from qdrant_client.models import ExtendedPointId, PointStruct
+    from qdrant_client.models import ExtendedPointId, PointStruct, ScoredPoint
     from shared.cost_store import CostStore
     from shared.usage_gate import UsageGate
 
@@ -862,6 +862,31 @@ class CorpusSearchError(RuntimeError):
         if self.billing_exhausted is not None:
             message += f' (billing exhausted: {self.billing_exhausted})'
         super().__init__(message)
+
+
+def _corpus_hit(point: ScoredPoint) -> dict[str, Any]:
+    """One scored corpus point as a search hit; the payload keys are _corpus_point's."""
+    payload = point.payload or {}
+    return {
+        'task_id': payload.get('task_id'),
+        'title': payload.get('title'),
+        'description': payload.get('description'),
+        'files_to_modify': payload.get('files_to_modify', []),
+        'priority': payload.get('priority'),
+        'updated_at': payload.get('updated_at'),
+        'score': point.score,
+    }
+
+
+class NoStoredVectorError(LookupError):
+    """The task has no vector in its project's corpus, so it has no stored neighbours to rank by."""
+
+    error_type = 'NoStoredVector'
+
+    def __init__(self, project_id: str, task_id: str) -> None:
+        self.project_id = project_id
+        self.task_id = task_id
+        super().__init__(f'task {task_id} has no vector in the task corpus of project {project_id}')
 
 
 class TaskCurator:
@@ -2134,21 +2159,55 @@ class TaskCurator:
                 score_threshold=score_threshold,
                 with_payload=True,
             )
-            hits: list[dict[str, Any]] = []
-            for point in results.points:
-                payload = point.payload or {}
-                hits.append(
-                    {
-                        'task_id': payload.get('task_id'),
-                        'title': payload.get('title'),
-                        'description': payload.get('description'),
-                        'files_to_modify': payload.get('files_to_modify', []),
-                        'priority': payload.get('priority'),
-                        'updated_at': payload.get('updated_at'),
-                        'score': point.score,
-                    },
-                )
-            return hits
+            return [_corpus_hit(point) for point in results.points]
+        except Exception as exc:
+            raise CorpusSearchError(project_id, exc) from exc
+
+    async def search_corpus_near_task(
+        self,
+        task_id: str,
+        project_id: str,
+        *,
+        limit: int,
+        score_threshold: float,
+        exclude_task_ids: Collection[str] = (),
+    ) -> list[dict[str, Any]]:
+        """The filed tasks nearest *task_id*'s stored vector, in search_corpus's hit shape.
+
+        Makes no embedding call and never creates the collection. The task
+        itself and every id in *exclude_task_ids* are left out inside Qdrant,
+        so up to *limit* neighbours come back.
+
+        Raises:
+            NoStoredVectorError: the project has no corpus, or the task no vector in it.
+            CorpusSearchError: Qdrant failed, so the answer is unknown.
+        """
+        from qdrant_client.models import FieldCondition, Filter, MatchAny
+
+        try:
+            client = await self._get_qdrant()
+            name = self._collection_name(project_id)
+            if not await client.collection_exists(name):
+                raise NoStoredVectorError(project_id, task_id)
+            records = await client.retrieve(
+                collection_name=name, ids=[self._point_id(project_id, task_id)], with_vectors=True,
+            )
+            vector = records[0].vector if records else None
+            if not isinstance(vector, list) or not vector:
+                raise NoStoredVectorError(project_id, task_id)
+            results = await client.query_points(
+                collection_name=name,
+                query=vector,
+                limit=limit,
+                score_threshold=score_threshold,
+                with_payload=True,
+                query_filter=Filter(must_not=[FieldCondition(
+                    key='task_id', match=MatchAny(any=sorted({task_id, *exclude_task_ids})),
+                )]),
+            )
+            return [_corpus_hit(point) for point in results.points]
+        except NoStoredVectorError:
+            raise
         except Exception as exc:
             raise CorpusSearchError(project_id, exc) from exc
 

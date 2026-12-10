@@ -19,12 +19,12 @@ from _fm_helpers import pydantic_spec, submit_and_resolve
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.reconciliation import backlog_policy
 from fused_memory.reconciliation.backlog_policy import (
     _POLICY_ONLY_KEYS,
     BacklogPolicy,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.services.orchestrator_detector import (
     is_orchestrator_live_for,
     orchestrator_started_at,

@@ -104,7 +104,7 @@ This is the critical step. You decompose the PRD into tasks interactively, using
 
 Read the PRD file. Then explore the codebase to understand:
 - What already exists (don't create tasks for things already implemented)
-- Module boundaries and directory structure (for accurate module tagging)
+- Module boundaries and directory structure (for accurate `metadata.files` declarations)
 - Test infrastructure (what test frameworks, patterns, fixtures exist)
 - Import graphs and dependencies between modules (for accurate task dependencies)
 
@@ -257,12 +257,11 @@ The orchestrator will:
 2. Check usage cap status (multi-account failover if cap hit at startup)
 3. Recover crashed tasks from surviving worktrees — if a prior run crashed mid-task, it resumes from the last completed plan step rather than starting over
 4. Call `parse_prd` (no-op if tasks already exist in Taskmaster)
-5. Tag tasks with code modules via a classifier agent (if not already tagged)
-6. Execute tasks concurrently (default 24, configurable via `max_concurrent_tasks`), each following:
+5. Execute tasks concurrently (default 24, configurable via `max_concurrent_tasks`), each following:
    **PLAN** (architect) → **EXECUTE** (implementer, TDD) → **VERIFY** (pytest/ruff/pyright) → if verify fails: **DEBUG** (up to 5 cycles) → **REVIEW** (one comprehensive reviewer; a separate deep-review checkpoint runs across recently-merged modules every ~40 merges) → **MERGE** (to main, with post-merge verification)
-7. If an agent encounters a problem outside its scope, it **escalates** rather than retrying.
+6. If an agent encounters a problem outside its scope, it **escalates** rather than retrying.
    Escalations are handled in a **separate session** — do not attempt to handle them here.
-8. Print a summary report with per-task outcomes and costs
+7. Print a summary report with per-task outcomes and costs
 
 Each task gets its own git worktree and branch (`task/<id>`). Merges use `--no-ff` to preserve history.
 
@@ -330,7 +329,7 @@ Some config edits don't need a restart. `mcp__escalation__reload_config` hot-app
 
 ### Why this exists
 
-A full restart is expensive: graceful stop (SIGTERM, up to 90s before SIGKILL) cancels in-flight agent tasks and cargo verify suites, then cold start pays a warm-lane reseed, a module-tagger pass, and up to 280s waiting on fused-memory. For a pure tuning-knob change (bump a model, loosen a timeout), that cost buys nothing.
+A full restart is expensive: graceful stop (SIGTERM, up to 90s before SIGKILL) cancels in-flight agent tasks and cargo verify suites, then cold start pays a warm-lane reseed and up to 280s waiting on fused-memory. For a pure tuning-knob change (bump a model, loosen a timeout), that cost buys nothing.
 
 ### How to invoke
 

@@ -1,6 +1,6 @@
 """config_role is total over the orchestrator's dispatch identities.
 
-Those are ROLES, the dispatch roles outside it (TRIAGE, RESETTLED_ADJUDICATOR)
+Those are ROLES, the dispatch role outside it (RESETTLED_ADJUDICATOR)
 and the reviewers build_reviewer_role makes.
 
 shared may not import orchestrator, so this invariant is checked here, against
@@ -14,7 +14,6 @@ from shared.roles import DISPATCHABLE_ROLES, REVIEWER_VARIANTS, RoleName, config
 
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.roles import ROLES, AgentRole, build_reviewer_role
-from orchestrator.agents.triage import TRIAGE
 
 
 @pytest.mark.parametrize('dispatch_name', sorted(ROLES))
@@ -30,7 +29,7 @@ def test_registered_roles_are_within_the_role_wire_contract() -> None:
 
 
 @pytest.mark.parametrize(
-    'role', [TRIAGE, RESETTLED_ADJUDICATOR], ids=lambda role: role.name
+    'role', [RESETTLED_ADJUDICATOR], ids=lambda role: role.name
 )
 def test_unregistered_dispatch_roles_have_their_own_config_role(role: AgentRole) -> None:
     assert config_role(role.name) is RoleName(role.name)

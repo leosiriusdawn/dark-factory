@@ -46,9 +46,9 @@ from fused_memory.backends.graphiti_client import (
 from fused_memory.backends.relates_to_schema import ACTIVE_EDGE_PREDICATE
 from fused_memory.config.schema import FusedMemoryConfig
 
-#: The logger the service hands both stale probes, detect_stale_with_edges and
-#: detect_stale_dry_run, for the policy warning.
-_SERVICE_LOG = logging.getLogger('fused_memory.services.memory_service')
+#: The logger rebuild_entity_summaries hands both stale probes,
+#: detect_stale_with_edges and detect_stale_dry_run, for the policy warning.
+_MUTATIONS_LOG = logging.getLogger('fused_memory.services.graph_mutations')
 
 
 def _make_svc(mock_config, build_memory_service, *, graphiti=None):
@@ -562,7 +562,7 @@ class TestRebuildEntitySummaries:
         assert result['stale_entities'] == 1
         assert result['rebuilt'] == 1
         injected_backends(svc).graphiti.detect_stale_with_edges.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+            group_id='test', log=_MUTATIONS_LOG
         )
         assert result['details'][0]['old_summary'] == 'stale fact'
 
@@ -640,7 +640,7 @@ class TestRebuildEntitySummaries:
         assert 'FalkorDB timeout' in error_detail['error']
         assert error_detail['uuid'] == 'uuid-1'
         injected_backends(svc).graphiti.detect_stale_with_edges.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+            group_id='test', log=_MUTATIONS_LOG
         )
         dispatch.assert_all_dispatched()
 
@@ -683,7 +683,7 @@ class TestRebuildEntitySummaries:
         injected_backends(svc).graphiti.rebuild_entity_from_edges.assert_not_awaited()
         assert result['details'][0]['status'] == 'skipped_dry_run'
         injected_backends(svc).graphiti.detect_stale_dry_run.assert_awaited_once_with(
-            group_id='test', log=_SERVICE_LOG
+            group_id='test', log=_MUTATIONS_LOG
         )
 
 
@@ -735,7 +735,7 @@ class TestMemoryServiceRebuildEntitySummaries:
             dry_run=False,
         )
         injected_backends(service).graphiti.detect_stale_with_edges.assert_awaited_once_with(
-            group_id='dark_factory', log=_SERVICE_LOG
+            group_id='dark_factory', log=_MUTATIONS_LOG
         )
         assert result['total_entities'] == 5
         injected_backends(service).graphiti.rebuild_entity_from_edges.side_effect.assert_all_dispatched()
@@ -1678,7 +1678,7 @@ class TestRebuildEntitySummariesCancellation:
     def _assert_single_cancellation_warning(
         caplog, group_id, rebuilt_so_far=None, errors_so_far=None
     ):
-        """Assert exactly one WARNING from memory_service contains expected substrings.
+        """Assert exactly one WARNING from graph_mutations contains expected substrings.
 
         Returns the warning message. rebuilt_so_far and errors_so_far, if provided,
         are asserted against the rendered message values.
@@ -1686,10 +1686,10 @@ class TestRebuildEntitySummariesCancellation:
         warning_records = [
             r for r in caplog.records
             if r.levelno == logging.WARNING
-            and r.name == 'fused_memory.services.memory_service'
+            and r.name == 'fused_memory.services.graph_mutations'
         ]
         assert len(warning_records) == 1, (
-            f'Expected 1 WARNING from memory_service, got {len(warning_records)}: {warning_records}'
+            f'Expected 1 WARNING from graph_mutations, got {len(warning_records)}: {warning_records}'
         )
         msg = warning_records[0].getMessage()
         assert 'rebuild_entity_summaries' in msg
@@ -1749,7 +1749,7 @@ class TestRebuildEntitySummariesCancellation:
         )
 
         with (
-            caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'),
+            caplog.at_level(logging.WARNING, logger='fused_memory.services.graph_mutations'),
             pytest.raises(asyncio.CancelledError),
         ):
             await svc.rebuild_entity_summaries(project_id='grp-cancel-warn', force=True)
@@ -1789,7 +1789,7 @@ class TestRebuildEntitySummariesCancellation:
         )
 
         with (
-            caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'),
+            caplog.at_level(logging.WARNING, logger='fused_memory.services.graph_mutations'),
             pytest.raises(asyncio.CancelledError),
         ):
             await svc.rebuild_entity_summaries(project_id='grp-cancel-warn', force=True)
@@ -1826,7 +1826,7 @@ class TestRebuildEntitySummariesCancellation:
         )
 
         with (
-            caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'),
+            caplog.at_level(logging.WARNING, logger='fused_memory.services.graph_mutations'),
             pytest.raises(asyncio.CancelledError),
         ):
             await svc.rebuild_entity_summaries(project_id='grp-cancel-warn', force=True)
@@ -1949,13 +1949,13 @@ class TestRebuildEntitySummariesCancellation:
 class TestRebuildEntitySummariesTypeGuard:
     """Regression tests for the explicit TypeError guard in the per-entity accumulation loop.
 
-    The production code in memory_service.py's rebuild_entity_summaries contains a loop
+    The production code in graph_mutations.py's rebuild_entity_summaries contains a loop
     that gathers results from graphiti.rebuild_entity_from_edges.  In the else branch
     (non-exception result) the code uses an explicit ``if not isinstance(r, dict): raise TypeError(...)``
     so the contract check is unconditional.  Pyright still narrows ``r`` to ``dict`` after
     a conditional raise, so the type-narrowing motivation is preserved.
 
-    See: fused-memory/src/fused_memory/services/memory_service.py – per-entity accumulation loop.
+    See: fused-memory/src/fused_memory/services/graph_mutations.py – per-entity accumulation loop.
     """
 
     @pytest.mark.asyncio
@@ -2091,7 +2091,7 @@ class TestServiceRebuildOrchestration:
         """Service calls graphiti.detect_stale_with_edges with the correct group_id."""
         await service.rebuild_entity_summaries(project_id='myproject')
         injected_backends(service).graphiti.detect_stale_with_edges.assert_awaited_once_with(
-            group_id='myproject', log=_SERVICE_LOG
+            group_id='myproject', log=_MUTATIONS_LOG
         )
 
     @pytest.mark.asyncio
@@ -2237,7 +2237,7 @@ class TestServiceRebuildOrchestrationDryRun:
         """force=False+dry_run=True calls detect_stale_dry_run, NOT detect_stale_with_edges."""
         await service_dry_run.rebuild_entity_summaries(project_id='proj', dry_run=True)
         injected_backends(service_dry_run).graphiti.detect_stale_dry_run.assert_awaited_once_with(
-            group_id='proj', log=_SERVICE_LOG
+            group_id='proj', log=_MUTATIONS_LOG
         )
         injected_backends(service_dry_run).graphiti.detect_stale_with_edges.assert_not_awaited()
 
@@ -2363,7 +2363,7 @@ class TestServiceRebuildOrchestrationErrors:
             asyncio.CancelledError(),
         ])
         with (
-            caplog.at_level(logging.WARNING, logger='fused_memory.services.memory_service'),
+            caplog.at_level(logging.WARNING, logger='fused_memory.services.graph_mutations'),
             contextlib.suppress(asyncio.CancelledError, BaseException),
         ):
             await svc.rebuild_entity_summaries(project_id='my-project')
@@ -2889,7 +2889,7 @@ class TestRebuildReportsReadCompleteness:
             pytest.param({'dry_run': True}, id='stale_dry_run'),
         ],
     )
-    async def test_empirical_warning_is_logged_under_the_service(
+    async def test_empirical_warning_is_logged_under_graph_mutations(
         self, path_kwargs, mock_config, build_memory_service, make_backend, make_edge_backend, caplog
     ):
         """On every path the policy warning surfaces beside the rebuild's own lines.
@@ -2910,5 +2910,5 @@ class TestRebuildReportsReadCompleteness:
         with caplog.at_level(logging.WARNING):
             await svc.rebuild_entity_summaries(project_id='test', **path_kwargs)
 
-        assert node_read_warnings(caplog, 'fused_memory.services.memory_service')
+        assert node_read_warnings(caplog, 'fused_memory.services.graph_mutations')
         assert not node_read_warnings(caplog, 'fused_memory.backends.graphiti_client')

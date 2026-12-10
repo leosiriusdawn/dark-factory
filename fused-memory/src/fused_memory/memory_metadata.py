@@ -623,7 +623,7 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 #: * ``category``   -- stamped at the write seam:
 #:                     ``memory_service.py:2193`` (``add_memory``) and
 #:                     ``:2542`` (``add_system_record``).
-#: * ``recon_pool`` -- stamped inside ``_apply_cycle_summary_metadata_tagging``
+#: * ``recon_pool`` -- stamped inside ``memory_metadata_policy.py::apply_cycle_summary_metadata_tagging``
 #:                     (``memory_service.py:389``), cycle-summary writes only.
 #: * ``planned``    -- NOT a write-seam stamp at all.  It is a server-owned
 #:                     SEARCH-RESULT annotation (``memory_service.py:1932``,
@@ -639,7 +639,7 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 #:                     does not pass through this validator.  Unlike the
 #:                     census, which only stops warning about it, both seams
 #:                     DISCARD a caller-supplied value
-#:                     (``services/memory_service.py::_stamp_unverified_claim``),
+#:                     (``services/memory_metadata_policy.py::stamp_unverified_claim``),
 #:                     so a caller can neither forge the tag nor persist False.
 #: * ``category_source`` -- stamped beside ``category`` at every write seam
 #:                     that sets it
@@ -649,7 +649,7 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 #:                     overwriting any caller value, like ``unverified_claim``.
 #:
 #: DELIBERATELY ABSENT: ``run_id``.  It *is* server-stamped, by the same
-#: ``_apply_cycle_summary_metadata_tagging`` helper (``memory_service.py:389``)
+#: ``services/memory_metadata_policy.py::apply_cycle_summary_metadata_tagging`` helper
 #: as ``recon_pool`` -- but mem0 also owns and re-derives it, so it is already
 #: carried by :data:`MEM0_MANAGED_METADATA_KEYS`
 #: (``backends/mem0_client.py:35``).  Listing it in both sets would break the
@@ -923,7 +923,7 @@ class CanonicalUniquenessViolation(Exception):
     obligation without needing inheritance.
 
     Raised ONLY from
-    :func:`~fused_memory.services.memory_service._apply_memory_metadata_validation`,
+    :func:`~fused_memory.services.memory_metadata_policy.apply_memory_metadata_validation`,
     never from :func:`validate_memory_metadata`: the check needs live
     store state, and the pure validator structurally cannot perform a
     store lookup. Look for it at the seam, not in the shape validator.
@@ -988,7 +988,7 @@ def parent_liveness_violation(parent_id: Any, *, code: str) -> MetadataViolation
     """Build a ``parent_id`` LIVENESS violation (leaf δ, task 3197).
 
     Liveness itself is resolved at the write SEAM
-    (``services/memory_service.py::_apply_memory_metadata_validation``),
+    (``services/memory_metadata_policy.py::apply_memory_metadata_validation``),
     which is the only layer that can reach a store —
     :func:`validate_memory_metadata` is pure by construction and must stay
     that way.  But the CODES and the message WORDING live here, behind this
@@ -1046,7 +1046,7 @@ def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
 
     * ``parent_id`` **liveness** (does the parent still exist?) is leaf δ's,
       and leaf δ (task 3197) has LANDED it at the write seam,
-      ``services/memory_service.py::_apply_memory_metadata_validation``.
+      ``services/memory_metadata_policy.py::apply_memory_metadata_validation``.
       The codes and wording it emits are still defined here — see
       :func:`parent_liveness_violation`,
       :data:`PARENT_ID_DEAD_CODE` and :data:`PARENT_ID_UNAVAILABLE_CODE` —
@@ -1054,7 +1054,7 @@ def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
       two layers;
     * ``canonical`` per-(project, topic) **uniqueness** is leaf ε's, and
       lives at that same async seam
-      (:func:`~fused_memory.services.memory_service._apply_memory_metadata_validation`)
+      (:func:`~fused_memory.services.memory_metadata_policy.apply_memory_metadata_validation`)
       because it needs live store state.
 
     Leaf ε (task 3198) split ``canonical`` along exactly that line.  Its
@@ -1094,7 +1094,7 @@ def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
     # the 81 pre-migration records still carry scalars (PRD D2 defers retro
     # normalization to leaf θ's stamping sweep), and out-of-repo writers are
     # not bound by the in-repo migration.  Coercing at the write boundary
-    # mirrors `_normalize_task_id_metadata`, which already does exactly this
+    # mirrors `memory_metadata_policy.py::normalize_task_id_metadata`, which already does exactly this
     # for the same class of problem in the same two functions, and is
     # compatible with V1's "legacy scalar tolerated on read".  Only malformed
     # MEMBERS are rejected.
@@ -1201,7 +1201,7 @@ def validate_memory_metadata(meta: dict[str, Any]) -> list[MetadataViolation]:
     # 2d. parent_id — SHAPE only.
     #
     # LIVENESS is resolved one layer up, at the write seam
-    # (`_apply_memory_metadata_validation`), using
+    # (`memory_metadata_policy.py::apply_memory_metadata_validation`), using
     # `parent_liveness_violation()` above; it fires only when the shape
     # check below has PASSED, so no store round-trip is ever spent on an id
     # no store could resolve.  See the SCOPE section of the docstring.
@@ -1247,7 +1247,7 @@ def check_canonical_routing(
     Task 3508.  The third and last piece of ``canonical``, alongside the
     SHAPE half (``canonical_without_topic`` / ``invalid_canonical_type``,
     in :func:`validate_memory_metadata` above) and the LIVE half
-    (``_check_canonical_uniqueness`` at the service seam).
+    (``memory_metadata_policy.py::check_canonical_uniqueness`` at the service seam).
 
     WHY A SEPARATE FUNCTION AND NOT A BRANCH IN THE VALIDATOR — the
     boundary is structural, not stylistic.  :func:`validate_memory_metadata`
@@ -1330,7 +1330,7 @@ def check_canonical_routing(
     :func:`validate_memory_metadata` does: the CALLER owns the
     warn-vs-reject decision.  *meta* is NOT mutated — unlike the validator,
     this normalizes nothing.  SYNCHRONOUS by design, unlike its sibling
-    ``_check_canonical_uniqueness``: that one is a coroutine because it
+    ``memory_metadata_policy.py::check_canonical_uniqueness``: that one is a coroutine because it
     reads live store state, whereas this needs only the routing fact the
     caller already holds, so there is nothing to await.
 

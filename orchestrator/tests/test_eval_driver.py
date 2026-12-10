@@ -20,7 +20,6 @@ import functools
 import json
 from collections.abc import Iterable, Iterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -47,6 +46,7 @@ from _campaign_gate_helpers import (
     eval_base_config as _base_config,
 )
 from _eval_config_lookup import named_eval_config
+from _terminal_report_doubles import ended
 
 from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.metrics import EvalMetrics, RoleUnderTest, dispatched_models, off_pin_roles
@@ -659,7 +659,7 @@ async def _run_eval_hermetic(
 
     fake_wf = MagicMock()
     fake_wf.run = AsyncMock(
-        return_value=SimpleNamespace(outcome=outcome), side_effect=run_side_effect,
+        return_value=ended(outcome), side_effect=run_side_effect,
     )
     fake_wf.metrics.dispatched_routes = dispatched_routes
 
@@ -791,7 +791,7 @@ async def _run_end_to_end_hermetic(
 
     fake_wf = MagicMock()
     fake_wf.run = AsyncMock(
-        return_value=SimpleNamespace(outcome=outcome), side_effect=run_side_effect,
+        return_value=ended(outcome), side_effect=run_side_effect,
     )
     fake_wf.metrics.dispatched_routes = dispatched_routes
 

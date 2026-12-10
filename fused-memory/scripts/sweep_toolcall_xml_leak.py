@@ -468,7 +468,7 @@ def metadata_accepted(metadata: dict, *, enforce: bool) -> tuple[bool, str]:
     over a dict, which is exactly what makes this pre-checkable BEFORE the
     irreversible delete.
 
-    ``MemoryService.add_memory`` runs ``_apply_memory_metadata_validation``,
+    ``MemoryService.add_memory`` runs ``memory_metadata_policy.py::apply_memory_metadata_validation``,
     which raises ``MemoryMetadataValidationError`` when
     ``memory_metadata.enforce`` is on and at least one violation is fatal. The
     corpus this sweep walks is precisely the OLD, harness-corrupted one, so a

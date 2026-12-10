@@ -26,7 +26,9 @@ import pytest
 from orchestrator import verify
 
 
-async def _reap_nothing(project_root: Path) -> verify.VerifyScopeReapReport:
+async def _reap_nothing(
+    project_root: Path, incarnation_start: verify.IncarnationStart,
+) -> verify.VerifyScopeReapReport:
     return verify.VerifyScopeReapReport()
 
 

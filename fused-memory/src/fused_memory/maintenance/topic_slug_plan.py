@@ -207,7 +207,7 @@ def plan_renames(
     # two topic namespaces, changing cluster membership for records this sweep
     # never examined.  When both sides hold a ``canonical: true`` it is worse
     # than that — ``topic`` is what SCOPES canonical uniqueness
-    # (``memory_service._check_canonical_uniqueness`` probes
+    # (``memory_metadata_policy.check_canonical_uniqueness`` probes
     # ``{'topic': T, 'canonical': True}``), so the merged cluster holds exactly
     # the second canonical that invariant exists to prevent.  Under the shipped
     # ``memory_metadata.enforce = false`` that seam WARN-fails open, so it would
@@ -280,7 +280,7 @@ def plan_renames(
                         'the fold would merge two topic namespaces AND carry a '
                         'canonical from each side into one cluster, '
                         'manufacturing the second canonical '
-                        '_check_canonical_uniqueness exists to prevent — '
+                        'memory_metadata_policy.py::check_canonical_uniqueness exists to prevent — '
                         'resolve by hand before re-running'
                         if severe else
                         'the target slug is already occupied (by conforming '

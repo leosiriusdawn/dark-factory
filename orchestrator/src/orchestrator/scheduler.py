@@ -112,6 +112,7 @@ from orchestrator.config import (
     coerce_tier,
 )
 from orchestrator.delivered_check_owner import derive_check_owner
+from orchestrator.delivered_check_premise_warn import PremiseRecheckWarner
 from orchestrator.delivered_checks import (
     ChecksAtCommit,
     DeliveredCheckResult,
@@ -1161,14 +1162,6 @@ class SchedulerFacade(Protocol):
         claimant_run_id: str | None = ...,
         heartbeat_at: str | None = ...,
     ) -> None: ...
-    async def set_task_claimant(
-        self,
-        task_id: str,
-        /,
-        *,
-        claimant_run_id: str | None = ...,
-        heartbeat_at: str | None = ...,
-    ) -> None: ...
     async def mark_done(
         self,
         task_id: str,
@@ -1862,6 +1855,9 @@ class Scheduler:
         self._backfill_scan_cache: _BackfillScanCache | None = None
         self._mcp_session = mcp_session
         self._dispatched: set[str] = set()
+        # Claims held by nothing before them whose row _confirm_claim is still
+        # re-reading; held_task_ids withholds them from the claimant lease.
+        self._unconfirmed_claims: set[str] = set()
         # Tasks whose locks are a hold restore_hold took and no dispatch has
         # superseded since; _claim and release end the mark, so it never returns.
         self._restored_holds: set[str] = set()
@@ -2137,6 +2133,7 @@ class Scheduler:
         # deliberately never written here and is re-run every sweep (see
         # the FAILED branch below).
         self._delivered_check_cache: dict[tuple[str, str, str], bool] = {}
+        self._premise_recheck_warner = PremiseRecheckWarner()
         # The main SHA the cache above was last pruned/keyed against. None
         # before the first sweep that finds at least one checked dep.
         self._delivered_check_sha: str | None = None
@@ -2964,7 +2961,7 @@ class Scheduler:
         *,
         claimant_run_id: str | None = _CLAIMANT_ABSENT,  # type: ignore[assignment]
         heartbeat_at: str | None = _CLAIMANT_ABSENT,  # type: ignore[assignment]
-    ) -> None:
+    ) -> bool:
         """Stamp/refresh/clear claimant_run_id/heartbeat_at without touching status.
 
         Dedicated status-untouching path (task 2188, PRD
@@ -2981,12 +2978,15 @@ class Scheduler:
         default of ``None`` could not express this distinction since
         ``None`` is itself the clear value — see ``_CLAIMANT_ABSENT``.
 
-        Best-effort: any exception (including a raised transient MCP error,
-        or a rejection embedded in the response, an ``isError`` reply
-        included) is logged and swallowed.
-        Unlike ``set_task_status``, a lost heartbeat/clear does not strand
-        the caller — a missed refresh self-corrects on the next cadence
-        tick, and a missed clear self-heals (next heartbeat, or W10's
+        Best-effort, and never raises: returns True only when the dispatch
+        returned with no rejection. Any exception (a raised transient MCP
+        error or the 15s timeout included) and any rejection embedded in the
+        response (an ``isError`` reply included) is logged and returns False.
+        A caller that must re-assert a write reads the result:
+        ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease``'s
+        stamp does. Unlike ``set_task_status``, a lost heartbeat/clear does
+        not strand the caller — a missed refresh self-corrects on the next
+        cadence tick, and a missed clear self-heals (next heartbeat, or W10's
         stranded-task sweep).
         """
         arguments: dict = {'id': task_id, 'project_root': self._project_root}
@@ -2996,16 +2996,19 @@ class Scheduler:
         try:
             response = await self.dispatch_tool('set_task_claimant', arguments, timeout=15)
             rejection = extract_rejection(response)
-            if rejection is not None:
-                logger.warning(
-                    'set_task_claimant(%s) rejected by fused-memory: %s',
-                    task_id, rejection,
-                )
         except Exception as e:
             logger.warning(
                 'set_task_claimant(%s) failed (non-fatal, best-effort): %s: %s',
                 task_id, type(e).__name__, e,
             )
+            return False
+        if rejection is not None:
+            logger.warning(
+                'set_task_claimant(%s) rejected by fused-memory: %s',
+                task_id, rejection,
+            )
+            return False
+        return True
 
     async def clear_claim_then_set_status(self, task_id: str, status: str) -> None:
         """Clear a DEAD claimant, then write ``status``.
@@ -3734,11 +3737,30 @@ class Scheduler:
         ``get_task`` fetch upstream in ``_phase_backfill_terminal_dep_records``,
         which logs a bounded WARNING for it) is likewise skipped — a
         conscious fail-OPEN, not a silent gap; see the skip site below.
+
+        The overdue-premise warning (task 4700) runs only after the projection
+        is fixed and swallows its own failures, so it cannot change a verdict.
         """
         sweep = await self._read_delivered_checks(
             pending_tasks, status_map, tasks_by_id, terminal_dep_records,
         )
-        return await self._apply_delivered_check_sweep(sweep, status_map)
+        projection = await self._apply_delivered_check_sweep(sweep, status_map)
+        self._warn_overdue_premises(sweep)
+        return projection
+
+    def _warn_overdue_premises(self, sweep: DeliveredCheckSweep) -> None:
+        if sweep.main_sha is None:
+            return
+        try:
+            self._premise_recheck_warner.warn(
+                self.escalation_queue,
+                sweep.checked_deps,
+                today=self._wall_now().date(),
+                recheck_after_days=self.config.delivered_checks.premise_recheck_after_days,
+                main_sha=sweep.main_sha,
+            )
+        except Exception:
+            logger.warning('delivered_check premise recheck warning failed', exc_info=True)
 
     async def _read_delivered_checks(
         self,
@@ -4703,8 +4725,8 @@ class Scheduler:
             Explicit merge mode forwarded to fused-memory (#1827 contract).
             ``'merge'`` (default): shallow last-write-wins — omitted keys are
             preserved, supplied keys overwrite wholesale.  This is the #4271
-            fix: no-append callers (prd-tagger, module-tagger, auto-eval
-            back-link) now preserve sibling keys like _causation_id and
+            fix: no-append callers (prd-tagger, auto-eval back-link) now
+            preserve sibling keys like _causation_id and
             memory_hints instead of silently clobbering them.  Passing
             ``'merge'`` together with ``append=True`` is a contradiction and
             raises :class:`ValueError` — see the ``append`` parameter below.
@@ -8456,6 +8478,7 @@ class Scheduler:
             task_id, modules, built_on=plan.attempts, admitted_parks=admitted_parks,
         ):
             return _ClaimOutcome.LOCKS_REFUSED
+        held_before = self.is_actively_held(task_id)
         attempt = self._create_claim_attempt(task_id)
         try:
             acquired = self.lock_table.try_acquire(
@@ -8472,6 +8495,8 @@ class Scheduler:
             )
         self._dispatched.add(task_id)
         self._restored_holds.discard(task_id)
+        if not held_before:
+            self._unconfirmed_claims.add(task_id)
         return _ClaimOutcome.CLAIMED
 
     def _plan_claim(
@@ -8602,13 +8627,18 @@ class Scheduler:
         only when the winner is confirmed: a refused winner is unclaimed, and
         so is one whose confirmation raised or was cancelled.  A winner the
         store no longer holds dispatchable joins
-        ``ctx.dropped_at_confirmation``.
+        ``ctx.dropped_at_confirmation``.  Until it is judged, a claim held by
+        nothing before it is withheld from :meth:`held_task_ids`: the re-read
+        refuses a row with a live claimant, so a claimant lease stamp landing
+        before it would make this scheduler refuse its own claim.
         """
         try:
             outcome = await self._judge_claimed_row(ctx, task_id, snapshot_row)
         except BaseException:
             self._unclaim(task_id)
             raise
+        finally:
+            self._unconfirmed_claims.discard(task_id)
         if isinstance(outcome, _ConfirmedClaim):
             return outcome
         self._unclaim(task_id)
@@ -9742,14 +9772,30 @@ class Scheduler:
             now - stamp < grace_secs for stamp in self._merge_phase_at.values()
         )
 
+    def held_task_ids(self) -> frozenset[str]:
+        """The tasks :meth:`is_actively_held` counts, less a claim still being confirmed (see :meth:`_confirm_claim`).
+
+        The input of ``orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease``.
+        A lock holder is enumerated from ``LockTable.snapshot_held_by_task``,
+        which omits a keyless holder; every keyless hold a dispatch takes is
+        also in the dispatched set, so this misses only a keyless hold taken
+        outside :meth:`_claim`.
+        """
+        cancelled = {tid for tid in self._workflow_cancel_at if self.workflow_cancel_recent(tid)}
+        held = (
+            frozenset(self._dispatched)
+            | frozenset(self.lock_table.snapshot_held_by_task())
+            | cancelled
+        )
+        return held - self._unconfirmed_claims
+
     def is_actively_held(self, tid: str) -> bool:
-        """True if *tid* is dispatched, holds a module lock, or was recently
-        cancelled (still inside the reconcile grace window).
+        """True if *tid* is dispatched (a claim still being confirmed included),
+        holds a module lock, or was recently cancelled (still inside the
+        reconcile grace window).
 
         The single public liveness check a reconcile sweep should use before
-        acting on a task — folds together the three liveness signals the
-        Scheduler owns so callers no longer reach into ``_dispatched`` /
-        ``lock_table._held`` / the cancel-grace stamp individually.
+        acting on a task.
         """
         return (
             tid in self._dispatched
@@ -10690,13 +10736,13 @@ class Scheduler:
     ) -> list[str]:
         """The ONLY call site that assigns into ``self._module_cache``.
 
-        Every derive-and-cache path (``_get_modules``, both the success and
-        acquire-failure branches of ``handle_blast_radius_expansion``,
-        ``seed_modules``) routes through here so the cache has a single
-        writer.  Before task 2122, ``_get_modules`` derived
-        without caching while ``handle_blast_radius_expansion`` and
-        ``Harness._tag_task_modules`` each wrote ``_module_cache`` directly —
-        three independent writers that could diverge.  The terminal/redispatch
+        Every derive-and-cache path (``_get_modules`` and both the success
+        and acquire-failure branches of ``handle_blast_radius_expansion``)
+        routes through here so the cache has a single writer.  Before task
+        2122, ``_get_modules`` derived without caching while
+        ``handle_blast_radius_expansion`` and the retired harness module
+        tagger each wrote ``_module_cache`` directly — three independent
+        writers that could diverge.  The terminal/redispatch
         eviction sweep's ``self._module_cache.pop(tid_str, None)`` is a
         delete, not a write, and does not violate this invariant.
 
@@ -10761,17 +10807,3 @@ class Scheduler:
         if not files:
             return []
         return derive_modules(files, self.config.lock_depth, task_id=str(task.get('id', '')))
-
-    def seed_modules(self, task_id: str, files: list[str]) -> list[str]:
-        """Public entry point for the harness module-tagger.
-
-        Derives modules from *files* via ``derive_modules`` (the α strip
-        applies) and, when non-empty, writes them through the single
-        cache-writing seam (``_write_module_cache``).  An empty derivation
-        (an all-directory charter) is NOT cached — parity with
-        ``_get_modules``'s fall-through to the task-<id> fallback.
-        """
-        derived = derive_modules(files, self.config.lock_depth, task_id=task_id)
-        if derived:
-            self._write_module_cache(task_id, derived, source_files=None)
-        return derived

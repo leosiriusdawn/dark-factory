@@ -24,7 +24,7 @@ from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistr
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.reconciliation.event_buffer import EventBuffer
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import Scheduler

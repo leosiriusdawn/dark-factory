@@ -1489,7 +1489,7 @@ class TestRunApplyPreflightCategoryGuard:
 class TestMetadataAcceptedPredicate:
     """``metadata_accepted(metadata, *, enforce)`` — pure.
 
-    ``MemoryService.add_memory`` runs ``_apply_memory_metadata_validation``,
+    ``MemoryService.add_memory`` runs ``memory_metadata_policy.py::apply_memory_metadata_validation``,
     which raises ``MemoryMetadataValidationError`` when ``enforce`` is on and
     any violation is fatal. Since the repair is delete-THEN-add, a rejection
     discovered on the add lands after the only copy is already gone. The corpus

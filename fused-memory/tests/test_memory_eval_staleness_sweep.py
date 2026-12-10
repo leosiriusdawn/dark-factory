@@ -25,7 +25,6 @@ import contextlib
 import dataclasses
 import functools
 import os
-import sqlite3
 import types
 from pathlib import Path
 from typing import Any
@@ -33,6 +32,9 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 from _fm_qdrant_live import QDRANT_URL, qdrant_skipif
+from _maintenance_stores_over import FakeMaintenanceStores, stores_over_doubles
+
+from fused_memory.maintenance._utils import MaintenanceStores
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'memory_eval_staleness_sweep.py'
 
@@ -1610,15 +1612,22 @@ class _ConcurrencyProbe:
             self.in_flight -= 1
 
 
-def _mock_memory(*, scroll_return=None, by_id=None):
-    """A MagicMock MemoryService whose two read primitives are AsyncMocks."""
+def _mock_memory(*, by_id=None):
+    """A MagicMock MemoryService whose by-id read is an AsyncMock."""
     from unittest.mock import AsyncMock, MagicMock
 
     memory = MagicMock()
-    memory.mem0 = MagicMock()
-    memory.mem0.scroll_by_metadata = AsyncMock(return_value=scroll_return or [])
     memory.get_memory_by_id = AsyncMock(side_effect=lambda _p, mid: (by_id or {}).get(mid))
     return memory
+
+
+def _mock_mem0(*, scroll_return=None):
+    """A MagicMock Mem0Backend whose metadata scroll is an AsyncMock."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    mem0 = MagicMock()
+    mem0.scroll_by_metadata = AsyncMock(return_value=scroll_return or [])
+    return mem0
 
 
 @pytest.mark.asyncio
@@ -1627,23 +1636,23 @@ class TestFetchPointerRecords:
 
     async def test_one_scroll_per_category_with_the_category_filter(self):
         m = _mod()
-        memory = _mock_memory()
+        mem0 = _mock_mem0()
 
         _records, stats = await m.fetch_pointer_records(
-            memory, 'dark_factory', categories=('procedural_knowledge', 'preferences_and_norms'),
+            mem0, 'dark_factory', categories=('procedural_knowledge', 'preferences_and_norms'),
             scan_limit=1234,
         )
 
         # There is no single "scan everything" call to make: the primitive
         # builds an AND-equality filter and REJECTS an empty filter dict, so
         # the per-category loop is the enumeration, not a missed optimisation.
-        assert memory.mem0.scroll_by_metadata.await_count == 2
-        filters = [call.args[1] for call in memory.mem0.scroll_by_metadata.await_args_list]
+        assert mem0.scroll_by_metadata.await_count == 2
+        filters = [call.args[1] for call in mem0.scroll_by_metadata.await_args_list]
         assert filters == [
             {'category': 'procedural_knowledge'},
             {'category': 'preferences_and_norms'},
         ]
-        for call in memory.mem0.scroll_by_metadata.await_args_list:
+        for call in mem0.scroll_by_metadata.await_args_list:
             assert call.args[0].project_id == 'dark_factory'
             assert call.kwargs.get('limit') == 1234
         assert set(stats) == {'procedural_knowledge', 'preferences_and_norms'}
@@ -1655,10 +1664,10 @@ class TestFetchPointerRecords:
             'category': 'procedural_knowledge',
             'supersedes': UUID_B,
         })]
-        memory = _mock_memory(scroll_return=raw)
+        mem0 = _mock_mem0(scroll_return=raw)
 
         records, _stats = await m.fetch_pointer_records(
-            memory, 'dark_factory', categories=('procedural_knowledge',), scan_limit=10,
+            mem0, 'dark_factory', categories=('procedural_knowledge',), scan_limit=10,
         )
 
         assert len(records) == 1
@@ -1693,10 +1702,10 @@ class TestFetchPointerRecords:
                 'data': 'status', 'kind': 'project_status_correction', 'supersedes': UUID_C,
             }),
         ]
-        memory = _mock_memory(scroll_return=raw)
+        mem0 = _mock_mem0(scroll_return=raw)
 
         records, _stats = await m.fetch_pointer_records(
-            memory, 'dark_factory', categories=('procedural_knowledge',), scan_limit=10,
+            mem0, 'dark_factory', categories=('procedural_knowledge',), scan_limit=10,
         )
 
         attribution = {
@@ -1712,10 +1721,10 @@ class TestFetchPointerRecords:
     async def test_a_firing_cap_is_disclosed_per_category(self):
         m = _mod()
         raw = [_raw_point(f'm{i}', {'data': f'text {i}'}) for i in range(3)]
-        memory = _mock_memory(scroll_return=raw)
+        mem0 = _mock_mem0(scroll_return=raw)
 
         _records, stats = await m.fetch_pointer_records(
-            memory, 'dark_factory', categories=('procedural_knowledge',), scan_limit=3,
+            mem0, 'dark_factory', categories=('procedural_knowledge',), scan_limit=3,
         )
 
         # scanned == scan_limit means the scroll may have stopped short. A cap
@@ -1725,38 +1734,38 @@ class TestFetchPointerRecords:
 
     async def test_an_unfilled_scan_is_disclosed_as_untruncated(self):
         m = _mod()
-        memory = _mock_memory(scroll_return=[_raw_point('m1', {'data': 'x'})])
+        mem0 = _mock_mem0(scroll_return=[_raw_point('m1', {'data': 'x'})])
 
         _records, stats = await m.fetch_pointer_records(
-            memory, 'dark_factory', categories=('procedural_knowledge',), scan_limit=50,
+            mem0, 'dark_factory', categories=('procedural_knowledge',), scan_limit=50,
         )
 
         assert stats['procedural_knowledge'] == {'scanned': 1, 'truncated': 0}
 
     async def test_a_repeated_category_is_scrolled_once(self):
         m = _mod()
-        memory = _mock_memory(scroll_return=[_raw_point('m1', {'data': 'x'})])
+        mem0 = _mock_mem0(scroll_return=[_raw_point('m1', {'data': 'x'})])
 
         records, stats = await m.fetch_pointer_records(
-            memory, 'dark_factory',
+            mem0, 'dark_factory',
             categories=('procedural_knowledge', 'procedural_knowledge'),
             scan_limit=10,
         )
 
         # Re-scrolling appends a second copy of every record under the SAME
         # id, which would double every pointer edge in the census.
-        assert memory.mem0.scroll_by_metadata.await_count == 1
+        assert mem0.scroll_by_metadata.await_count == 1
         assert [r['id'] for r in records] == ['m1']
         assert stats['procedural_knowledge']['scanned'] == 1
 
     async def test_a_scan_timeout_propagates(self):
         m = _mod()
-        memory = _mock_memory()
-        memory.mem0.scroll_by_metadata.side_effect = TimeoutError('qdrant read timed out')
+        mem0 = _mock_mem0()
+        mem0.scroll_by_metadata.side_effect = TimeoutError('qdrant read timed out')
 
         with pytest.raises(TimeoutError):
             await m.fetch_pointer_records(
-                memory, 'dark_factory', categories=('procedural_knowledge',), scan_limit=10,
+                mem0, 'dark_factory', categories=('procedural_knowledge',), scan_limit=10,
             )
 
 
@@ -2398,12 +2407,14 @@ class _ReadOnlyViolation(AssertionError):
     """Raised by the double when the sweep touches a mutation path."""
 
 
-class _ServiceDouble:
-    """A MemoryService stand-in that cannot be written to.
+class _StoreDouble:
+    """The corpus one sweep reads, and a record of every read.
 
-    Implements only the three read primitives this sweep is allowed to use
-    and records every call, so the band can be asserted on rather than
-    guessed at. Every write path is a tripwire.
+    The sweep reaches it the way it reaches the live store, through two
+    facets: ``service`` (by-id reads and search) and ``mem0`` (the metadata
+    scroll). Neither facet carries the other's reads, and every write path on
+    either is a tripwire, so the band can be asserted on rather than guessed
+    at.
     """
 
     def __init__(self, *, scrolls=None, by_id=None, searches=None):
@@ -2416,11 +2427,10 @@ class _ServiceDouble:
         # Recorded separately from search_calls so the depth a run actually
         # searched at can be asserted against the depth it DISCLOSED.
         self.search_limits: list[int] = []
-        self.opened_for_reads = False
-        self.closed = False
-        self.mem0 = self
+        self.service = _ServiceFacet(self)
+        self.mem0 = _Mem0Facet(self)
 
-    # -- the read paths the sweep is allowed to use ------------------------
+    # -- the reads the sweep is allowed to make ----------------------------
     async def scroll_by_metadata(self, scope, filters, limit=1000, **kwargs):
         self.scroll_calls.append((scope.project_id, dict(filters), limit))
         return list(self._scrolls.get(filters.get('category'), []))
@@ -2441,53 +2451,70 @@ class _ServiceDouble:
             return seeded
         return list(seeded)
 
-    # -- lifecycle ---------------------------------------------------------
-    async def initialize_for_reads(self):
-        self.opened_for_reads = True
 
-    async def close(self):
-        self.closed = True
-
-    # -- every write path is a tripwire ------------------------------------
-    async def initialize(self):
-        raise _ReadOnlyViolation(
-            'the sweep took the full open, which starts the durable write queue '
-            'and runs Graphiti startup maintenance'
-        )
-
-    async def add_memory(self, *a, **kw):
-        raise _ReadOnlyViolation('the sweep called add_memory')
-
-    async def add_episode(self, *a, **kw):
-        raise _ReadOnlyViolation('the sweep called add_episode')
-
-    async def add_system_record(self, *a, **kw):
-        raise _ReadOnlyViolation('the sweep called add_system_record')
-
-    async def delete_memory(self, *a, **kw):
-        raise _ReadOnlyViolation('the sweep called delete_memory')
-
-    async def delete_episode(self, *a, **kw):
-        raise _ReadOnlyViolation('the sweep called delete_episode')
-
-    async def update_edge(self, *a, **kw):
-        raise _ReadOnlyViolation('the sweep called update_edge')
-
-    async def merge_entities(self, *a, **kw):
-        raise _ReadOnlyViolation('the sweep called merge_entities')
-
-    async def delete_entity(self, *a, **kw):
-        raise _ReadOnlyViolation('the sweep called delete_entity')
+def _tripwire(name: str):
+    async def _write(self, *a, **kw):
+        raise _ReadOnlyViolation(f'the sweep called {name}')
+    return _write
 
 
-def _seeded_double(*, search_results=None) -> _ServiceDouble:
+#: Every MemoryService write path, and every Mem0Backend one.
+_SERVICE_WRITES = (
+    'initialize', 'add_memory', 'add_episode', 'add_system_record', 'update_memory',
+    'delete_memory', 'delete_episode', 'update_edge', 'merge_entities', 'delete_entity',
+)
+_MEM0_WRITES = (
+    'add', 'add_system_record', 'update', 'set_payload', 'delete_payload',
+    'overwrite_payload', 'delete',
+)
+
+
+class _ServiceFacet:
+    """The service as the sweep sees it: by-id reads and search, nothing else."""
+
+    def __init__(self, corpus: _StoreDouble):
+        self._corpus = corpus
+
+    async def get_memory_by_id(self, project_id, memory_id):
+        return await self._corpus.get_memory_by_id(project_id, memory_id)
+
+    async def search(self, query, project_id='main', limit=10, **kwargs):
+        return await self._corpus.search(query, project_id=project_id, limit=limit, **kwargs)
+
+
+class _Mem0Facet:
+    """The Mem0 backend as the sweep sees it: the metadata scroll, nothing else."""
+
+    def __init__(self, corpus: _StoreDouble):
+        self._corpus = corpus
+
+    async def scroll_by_metadata(self, scope, filters, limit=1000, **kwargs):
+        return await self._corpus.scroll_by_metadata(scope, filters, limit=limit, **kwargs)
+
+
+for _name in _SERVICE_WRITES:
+    setattr(_ServiceFacet, _name, _tripwire(_name))
+for _name in _MEM0_WRITES:
+    setattr(_Mem0Facet, _name, _tripwire(_name))
+
+
+def _stores_for(double, config: Any = None) -> MaintenanceStores:
+    """The stores a run over the _StoreDouble *double* holds. They read no graph."""
+    from unittest.mock import MagicMock
+
+    return stores_over_doubles(
+        config=config, service=double.service, graphiti=MagicMock(spec=[]), mem0=double.mem0,
+    ).stores
+
+
+def _seeded_double(*, search_results=None) -> _StoreDouble:
     """A corpus with one live supersedes edge, one dangling edge, one stale entry.
 
     *search_results* overrides what the one surfacing query returns, so a test
     can hand back a degraded ``SearchResults`` without reaching into the
     double's internals.
     """
-    return _ServiceDouble(
+    return _StoreDouble(
         scrolls={'procedural_knowledge': [
             _raw_point(UUID_A, {
                 'data': 'the successor text', 'supersedes': UUID_B,
@@ -2509,14 +2536,15 @@ def _seeded_double(*, search_results=None) -> _ServiceDouble:
 
 def _install_run_band(
     monkeypatch, tmp_path, double, *, taskmaster_statuses=None, project_root='/repo',
-):
-    """Point the lazily-imported MemoryService and config at test stand-ins.
+) -> FakeMaintenanceStores:
+    """Point the lazily-imported store factory and config at test stand-ins.
 
     No test-only seam in the script: ``_run`` imports both inside the function
     (the D8 pattern), so patching the module attributes is enough to drive the
-    real argparse/_run/emit path end to end.
+    real argparse/_run/emit path end to end. The returned stand-in factory
+    yields the stores over *double*'s two facets, and records how it was
+    opened and how often it was closed.
     """
-    import fused_memory.services.memory_service as ms
     from fused_memory.backends import sqlite_task_backend
     from fused_memory.config import schema
 
@@ -2524,11 +2552,9 @@ def _install_run_band(
         None if taskmaster_statuses is None
         else types.SimpleNamespace(project_root=project_root)
     )
-    monkeypatch.setattr(ms, 'MemoryService', lambda config, **_collaborators: double)
-    # maintenance_stores builds the backends it injects; the fake config
-    # carries no queue budgets, and the fake service ignores them anyway.
-    monkeypatch.setattr('fused_memory.maintenance._utils.GraphitiBackend', lambda _config: types.SimpleNamespace())
-    monkeypatch.setattr('fused_memory.maintenance._utils.Mem0Backend', lambda _config: types.SimpleNamespace())
+
+    fake = FakeMaintenanceStores(_stores_for(double))
+    monkeypatch.setattr('fused_memory.maintenance._utils.maintenance_stores', fake)
     monkeypatch.setattr(
         schema, 'FusedMemoryConfig',
         lambda *a, **kw: types.SimpleNamespace(
@@ -2540,6 +2566,7 @@ def _install_run_band(
         sqlite_task_backend, 'SqliteTaskBackend',
         lambda cfg: _BackendDouble(cfg, statuses=taskmaster_statuses or {}),
     )
+    return fake
 
 
 def _metrics_root(tmp_path):
@@ -2547,11 +2574,11 @@ def _metrics_root(tmp_path):
     return tmp_path / 'metrics'
 
 
-def _run_main(monkeypatch, tmp_path, double, *extra_argv, taskmaster_statuses=None):
-    """Drive the real ``main()`` with the stamp pinned, returning its exit code."""
+def _drive_main(monkeypatch, tmp_path, *extra_argv):
+    """Drive the real ``main()`` over the installed run band with the stamp
+    pinned, returning its exit code."""
     from shared.memory_eval_metrics import RUN_STAMP_ENV_VAR
 
-    _install_run_band(monkeypatch, tmp_path, double, taskmaster_statuses=taskmaster_statuses)
     monkeypatch.setenv(RUN_STAMP_ENV_VAR, STAMP)
     return _mod().main([
         '--project-id', 'dark_factory',
@@ -2560,18 +2587,29 @@ def _run_main(monkeypatch, tmp_path, double, *extra_argv, taskmaster_statuses=No
     ])
 
 
+def _run_main(monkeypatch, tmp_path, double, *extra_argv, taskmaster_statuses=None):
+    """Install the run band over *double* and drive the real ``main()``,
+    returning its exit code."""
+    _install_run_band(monkeypatch, tmp_path, double, taskmaster_statuses=taskmaster_statuses)
+    return _drive_main(monkeypatch, tmp_path, *extra_argv)
+
+
 class TestReadOnlyGuarantee:
     """A run that completes is a run that never wrote."""
 
     def test_a_full_run_never_touches_a_write_path(self, monkeypatch, tmp_path, capsys):
-        double = _seeded_double()
+        from fused_memory.maintenance._utils import ServiceOpen
 
-        code = _run_main(
+        double = _seeded_double()
+        stores_factory = _install_run_band(
             monkeypatch, tmp_path, double, taskmaster_statuses={'4802': 'done'},
         )
 
+        code = _drive_main(monkeypatch, tmp_path)
+
         assert code == 0
-        assert double.opened_for_reads and double.closed
+        assert stores_factory.opened_as == [ServiceOpen.READS]
+        assert stores_factory.closes == 1
         # And it did real work rather than completing by doing nothing.
         assert double.scroll_calls
         assert double.id_reads
@@ -2581,14 +2619,15 @@ class TestReadOnlyGuarantee:
         """The tripwire fires — otherwise every assertion above is vacuous."""
         import asyncio
 
-        double = _ServiceDouble()
-        for method in (
-            'initialize', 'add_memory', 'add_episode', 'add_system_record',
-            'delete_memory', 'delete_episode', 'update_edge', 'merge_entities',
-            'delete_entity',
-        ):
-            with pytest.raises(_ReadOnlyViolation):
-                asyncio.run(getattr(double, method)())
+        double = _StoreDouble()
+        for facet, methods in ((double.service, _SERVICE_WRITES), (double.mem0, _MEM0_WRITES)):
+            for method in methods:
+                with pytest.raises(_ReadOnlyViolation):
+                    asyncio.run(getattr(facet, method)())
+        # And neither facet lends the other its reads.
+        assert not hasattr(double.service, 'scroll_by_metadata')
+        assert not hasattr(double.service, 'mem0')
+        assert not hasattr(double.mem0, 'get_memory_by_id')
 
     def test_the_store_is_closed_even_when_the_sweep_raises(self, monkeypatch, tmp_path):
         double = _seeded_double()
@@ -2597,22 +2636,12 @@ class TestReadOnlyGuarantee:
             _raising(TimeoutError('qdrant read timed out')),
         )
 
+        stores_factory = _install_run_band(monkeypatch, tmp_path, double)
+
         with pytest.raises(TimeoutError):
-            _run_main(monkeypatch, tmp_path, double)
+            _drive_main(monkeypatch, tmp_path)
 
-        assert double.closed
-
-    def test_the_store_is_closed_even_when_the_open_raises(self, monkeypatch, tmp_path):
-        double = _seeded_double()
-        monkeypatch.setattr(
-            double, 'initialize_for_reads',
-            _raising(sqlite3.Error('the planned registry db is locked')),
-        )
-
-        with pytest.raises(sqlite3.Error):
-            _run_main(monkeypatch, tmp_path, double)
-
-        assert double.closed
+        assert stores_factory.closes == 1
 
 
 def _raising(exc):
@@ -2817,7 +2846,7 @@ def _sweep(
         lambda cfg: _BackendDouble(cfg, statuses=taskmaster_statuses or {}),
     )
     return asyncio.run(_mod().run_sweep(
-        double,
+        _stores_for(double),
         project_ids=project_ids,
         scan_limit=scan_limit,
         out_root=tmp_path,
@@ -2947,7 +2976,7 @@ class TestReport:
         ``fetch_pointer_records`` takes its categories from the caller, so the
         one honest source is the scan's own per-category stats.
         """
-        double = _ServiceDouble(scrolls={'procedural_knowledge': []})
+        double = _StoreDouble(scrolls={'procedural_knowledge': []})
         outcome = _sweep(monkeypatch, tmp_path, double)
         scope = {s.key: s for s in outcome.sections}['scope']
 
@@ -2966,7 +2995,7 @@ class TestReport:
         ``pairs_comparable``. The section that publishes that denominator is
         where the narrowing has to be stated.
         """
-        double = _ServiceDouble(scrolls={'procedural_knowledge': [
+        double = _StoreDouble(scrolls={'procedural_knowledge': [
             _raw_point('rec-blank', {'supersedes': UUID_A}),
             _raw_point('rec-bad', {'data': 'has text', 'supersedes': [{'id': UUID_C}]}),
         ]})
@@ -3018,7 +3047,7 @@ class TestReport:
     def test_malformed_pointer_members_get_their_own_disclosure(
         self, monkeypatch, tmp_path,
     ):
-        double = _ServiceDouble(scrolls={'procedural_knowledge': [
+        double = _StoreDouble(scrolls={'procedural_knowledge': [
             _raw_point('rec-bad', {'data': 'x', 'supersedes': ['not-a-uuid']}),
         ]})
         sections = self._sections(monkeypatch, tmp_path, double)
@@ -3030,7 +3059,7 @@ class TestReport:
     def test_content_less_successor_edges_get_their_own_disclosure(
         self, monkeypatch, tmp_path,
     ):
-        double = _ServiceDouble(scrolls={'procedural_knowledge': [
+        double = _StoreDouble(scrolls={'procedural_knowledge': [
             _raw_point('rec-blank', {'supersedes': [UUID_A]}),
         ]})
         sections = self._sections(monkeypatch, tmp_path, double)
@@ -3097,7 +3126,7 @@ class TestReport:
         an unhashable target reaches the pure band intact and any hashing of a
         ``PointerRef`` raises ``TypeError`` for the entire corpus.
         """
-        double = _ServiceDouble(scrolls={'procedural_knowledge': [
+        double = _StoreDouble(scrolls={'procedural_knowledge': [
             _raw_point('rec-dict', {'data': 'x', 'supersedes': [{'id': UUID_A}]}),
             _raw_point('rec-list', {'data': 'y', 'supersedes': [[UUID_B]]}),
             # A healthy edge beside them, to prove the run still measures.
@@ -3132,7 +3161,7 @@ class TestReport:
         4802 is live" states something the analysis did not establish, in an
         operator-facing report whose entire premise is honest disclosure.
         """
-        double = _ServiceDouble(scrolls={'procedural_knowledge': [
+        double = _StoreDouble(scrolls={'procedural_knowledge': [
             _raw_point('rec-mixed', {
                 'data': 'task 4802 (which motivated this) landed; '
                         'task 5000 status=in-progress claimant_run_id=abc',
@@ -3410,9 +3439,13 @@ class TestSeededStalenessSweep:
         build_memory_service,
     ):
         """Seeded through the full open, swept through the read open the CLI takes."""
+        from unittest.mock import AsyncMock
+
+        from _maintenance_stores_over import maintenance_stores_over
         from shared.memory_eval_metrics import load_metric_series
 
         from fused_memory.backends.graphiti_client import GraphitiBackend
+        from fused_memory.services.write_journal import WriteJournal
 
         m = _mod()
         seeder = build_memory_service(sweep_config, graphiti=GraphitiBackend(sweep_config))
@@ -3442,7 +3475,7 @@ class TestSeededStalenessSweep:
         try:
             await memory.initialize_for_reads()
             outcome = await m.run_sweep(
-                memory,
+                maintenance_stores_over(sweep_config, memory, AsyncMock(spec=WriteJournal)),
                 project_ids=(sweep_project_id,),
                 scan_limit=100,
                 out_root=tmp_path,

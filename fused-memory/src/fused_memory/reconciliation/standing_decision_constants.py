@@ -59,7 +59,7 @@ GROUNDS_ENUM: frozenset[str] = frozenset({GROUNDS_STRUCTURAL_SIZE_CONFLATION})
 # ``structural_size_conflation`` to a curated list of DISTINCTIVE stems covering
 # the "entity is too big / its edges conflate multiple topics" false-positive
 # class. Each entry is a lowercase substring stem matched (casefolded) against a
-# flag_type by :func:`~fused_memory.reconciliation.flag_dedup._flag_type_in_grounds_family`
+# flag_type by ``flag_dedup.py::ENTITY_STANDING_GROUNDS_FAMILIES``
 # — e.g. ``'conflat'`` matches ``topic_conflation``/``conflated_entity``,
 # ``'monolith'`` matches ``monolithic_entity``. Kept deliberately conservative
 # (distinctive stems, not generic filler words) so an unrelated flag_type citing

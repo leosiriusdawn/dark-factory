@@ -1,0 +1,20 @@
+{"probe": "exit 7", "rc": 7}
+{"probe": "self SIGTERM", "rc": -15}
+{"probe": "exec missing", "err": "\"FileNotFoundError: [Errno 2] No such file or directory: '/nonexistent/prog'\""}
+{"probe": "exec not executable", "err": "\"PermissionError: [Errno 13] Permission denied: '/etc/hostname'\""}
+{"probe": "relative ./ in cwd", "rc": 0}
+{"probe": "SIGTERM to Popen pid", "comm": "sleep", "rc": -15, "secs": 0.003}
+{"probe": "killpg new session", "rc": -9}
+{"probe": "run timeout kills child", "secs": 1.004}
+{"probe": "stdin->stdout, stderr", "stdout": "abc\n", "stderr": "err\n", "rc": 0}
+{"probe": "fd count in child", "stdout": "notty\n4\n"}
+{"probe": "python child open fds", "stdout": "[0, 1, 2, 3]"}
+{"probe": "identity default", "test_pid_pgrp_sid": [2599733, 2599733, 2592250], "child": ["2599733 2599733 2592250", "2604960", "'-c' None"], "stderr": ""}
+{"probe": "identity start_new_session", "test_pid_pgrp_sid": [2599733, 2599733, 2592250], "child": ["2599733 2605018 2605018", "2605034", "'-c' None"], "stderr": ""}
+{"probe": "identity process_group=0", "test_pid_pgrp_sid": [2599733, 2599733, 2592250], "child": ["2599733 2605101 2592250", "2605155", "'-c' None"], "stderr": ""}
+{"probe": "argv0 of sh", "stdout": "sh"}
+{"probe": "/proc/self/exe of python child", "stdout": "~/.local/share/uv/python/cpython-3.13.9-linux-x86_64-gnu/bin/python3.13"}
+{"probe": "test-supplied LD_PRELOAD kept", "stdout": "/usr/lib/x86_64-linux-gnu/libm.so.6"}
+{"probe": "child uses ptrace (strace true)", "rc": 1, "stderr": "strace: test_ptrace_get_syscall_info: PTRACE_TRACEME: Operation not permitted\nstrace: ptrace(PTRACE_TRACEME, ...): Operation not permitted\n"}
+{"probe": "setuid child (sudo -n -l)", "rc": 1, "stderr": "sudo: The \"no new privileges\" flag is set, which prevents sudo from running as root.\nsudo: If sudo is running in a container, you may need to adjust the container configuration to disable the flag.\n", "stdout_head": ""}
+{"probe": "fire-and-forget returns", "secs": 0.075, "marker_at_return": false, "stdout": "started"}

@@ -66,7 +66,8 @@ def _canonical_files(files: Iterable[str]) -> tuple[str, ...]:
 
 
 def _sha256_16(material: str) -> str:
-    # A stdlib mirror of orchestrator/src/orchestrator/agents/triage.py::sha256_16's 16-char shape.
+    # A stdlib mirror of the 16-char shape of
+    # orchestrator/src/orchestrator/review_suggestions/dedup.py::sha256_16.
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 

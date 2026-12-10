@@ -386,7 +386,7 @@ MCP_CALL_SIGNATURES: dict[str, str] = {
         '# canonical entity NAME, not a UUID — server resolves it'
     ),
     'cite_edge': (
-        "cite_edge(finding_id, edge_uuid) -> {'ok': True}  "
+        "cite_edge(finding_id, edge_uuid) -> {'edge_uuid', 'fact_text_snapshot', 'edge': {...}}  "
         '# full 36-char UUID, never truncated/constructed'
     ),
     'cite_memory': (

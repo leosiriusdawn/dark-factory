@@ -1291,8 +1291,8 @@ async def repoint_task_citations(
 
     - a **per-task** write failure (returned rejection, raised error, or a
       failed residual check) is tallied into ``unrepointed`` and the sweep
-      continues, per the prevailing best-effort sweep convention
-      (``stale_status_snapshot_edge_sweep``);
+      continues: a sweep is best-effort per item, and one bad task must not
+      stop the rest;
     - the **bulk** ``get_tasks`` read failure PROPAGATES. It means "unknown",
       and unknown must not be read as "no citations" when the caller is about
       to perform an irreversible delete — the caller fails closed on it.

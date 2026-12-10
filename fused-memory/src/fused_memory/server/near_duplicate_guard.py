@@ -22,12 +22,17 @@ machine-derived rows from ``server/topic_cluster_store.py``, merged by
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from shared.task_statuses import ACTIVE, TERMINAL
+
+from fused_memory.middleware.task_facts import Lookup, TaskFacts, TaskRef
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.server.guard_excerpt import excerpt_fields
 
 if TYPE_CHECKING:
+    from fused_memory.config.qualified_task_ref import QualifiedTaskRef
     from fused_memory.config.schema import ProceduralTopicCluster
     from fused_memory.models.memory import MemoryResult
 
@@ -68,12 +73,12 @@ _NEAR_DUPLICATE_HINT = (
 # docstring) so the remediation is discoverable at the point of rejection.
 _TOPIC_CLUSTER_DEFAULT_HINT = (
     'This procedural_knowledge content matches a KNOWN-contradictory topic '
-    'cluster (see topic_id/matched_phrases) that is gated to a human review '
-    'task. Do NOT add another entry — search first, then consolidate the '
+    'cluster (see topic_id/matched_phrases). Do NOT add another entry — '
+    'search first, then consolidate the '
     'existing entries for this topic by amending one in place with '
     "update_memory(memory_id=..., store='mem0', project_id=..., content=..., "
-    'reason=...) and deleting the ones it subsumes, or add context to the '
-    'referenced human gate task, instead of accumulating another paraphrased '
+    'reason=...) and deleting the ones it subsumes, or, when this block carries '
+    'a `gate`, add context to that open task, instead of accumulating another paraphrased '
     'restatement. If the content is genuinely distinct, override with '
     "metadata={'allow_near_duplicate': True}."
 )
@@ -173,7 +178,7 @@ def find_matching_topic_cluster(
     cluster qualifying on a declared-sufficient phrase. Seed order stays the
     one priority knob rather than gaining a second, implicit axis -- and both
     candidates are on-topic by construction, so the cost of the arbitration
-    is at most routing a soft block to the neighbouring human gate task.
+    is at most showing the neighbouring cluster's hint.
 
     A phrase repeated in *content* counts once (distinct-phrase membership,
     not occurrence count); an empty phrase is ignored (it would otherwise
@@ -310,7 +315,7 @@ def merge_topic_clusters(
     FIRST qualifying cluster, so an operator's curated cluster produces the
     diagnostic whenever both would match. On a ``topic_id`` collision the
     config seed wins and the runtime cluster is dropped, because curated
-    ``sufficient_phrases`` and gate-task hints are what a derived cluster
+    ``sufficient_phrases``, hints and ``gate`` are what a derived cluster
     cannot reproduce. A repeated runtime ``topic_id`` keeps its first entry.
     *retired* drops runtime clusters only; a config seed is retired by
     removing it from the config list.
@@ -407,7 +412,7 @@ def build_near_duplicate_block(
     """Build the structured soft-block dict returned by the add_memory tool.
 
     Mirrors the shape of the existing pre-service guards in ``server/tools.py``
-    (``count_snapshot_write_blocked`` et al.): a flat dict with ``error``/
+    (``mixed_temporal_framing_write_blocked`` et al.): a flat dict with ``error``/
     ``error_type``, echoed ``agent_id``/``content_excerpt``, plus fields
     identifying the matched memory and a remediation ``hint``.
 
@@ -431,21 +436,91 @@ def build_near_duplicate_block(
     }
 
 
+def gate_task_ref(gate: QualifiedTaskRef) -> TaskRef:
+    """The registry lookup key for a configured gate."""
+    return TaskRef(gate.project_id, str(gate.task_id))
+
+
+@dataclass(frozen=True)
+class LiveGate:
+    """A cluster's gate task, confirmed non-terminal by the live registry at block time."""
+
+    gate: QualifiedTaskRef
+    project_root: str
+    status: str
+    title: str | None
+
+
+def confirm_live_gate(
+    topic_id: str, gate: QualifiedTaskRef, facts: TaskFacts, *, project_root: str | None,
+) -> LiveGate | None:
+    """The gate as a :class:`LiveGate` iff *facts* show it open in a registered project; else warn and drop it."""
+    expected = gate_task_ref(gate)
+    if facts.ref != expected:
+        raise ValueError(
+            f'topic cluster {topic_id!r}: facts for {facts.ref.project_id}:{facts.ref.task_id} '
+            f'cannot confirm gate {gate.qualified_id}'
+        )
+    status = facts.status
+    if facts.lookup is not Lookup.FOUND or status is None:
+        reason = facts.reason or 'the registry has no such task'
+    elif status in TERMINAL:
+        reason = 'the gate task is terminal'
+    elif status not in ACTIVE:
+        reason = f'status {status!r} is not an active status'
+    elif not project_root:
+        reason = 'no project_root is registered for the gate project'
+    else:
+        return LiveGate(gate=gate, project_root=project_root, status=status, title=facts.title)
+    logger.warning(
+        'topic_cluster_gate.not_routed topic=%s gate=%s lookup=%s status=%r reason=%s',
+        topic_id, gate.qualified_id, facts.lookup, facts.status, reason,
+    )
+    return None
+
+
+def _gate_clause(live_gate: LiveGate) -> str:
+    gate = live_gate.gate
+    return (
+        f'This topic has an open human review, {gate.qualified_id} ({live_gate.title!r}, '
+        f'status {live_gate.status}): a {gate.project_id} task, whose bare number names an '
+        'unrelated task in other projects. Your content belongs there as context, not as a new '
+        f'entry: route it with escalate_info citing {gate.qualified_id}, or, if you hold '
+        f"get_task / update_task, use project_root='{live_gate.project_root}'."
+    )
+
+
+def _gate_entry(live_gate: LiveGate) -> dict[str, Any]:
+    gate = live_gate.gate
+    return {
+        'project_id': gate.project_id,
+        'task_id': gate.task_id,
+        'qualified_id': gate.qualified_id,
+        'project_root': live_gate.project_root,
+        'status': live_gate.status,
+        'title': live_gate.title,
+    }
+
+
 def build_topic_cluster_block(
     agent_id: str | None,
     content: str,
     cluster: ProceduralTopicCluster,
     matched_phrases: list[str],
+    *,
+    live_gate: LiveGate | None = None,
 ) -> dict[str, Any]:
     """Build the structured soft-block dict for a known-topic-cluster write.
 
     Mirrors :func:`build_near_duplicate_block`'s flat-dict shape (``error`` /
     ``error_type``, echoed ``agent_id`` / ``content_excerpt``, plus a
     remediation ``hint``), but carries topic-guard-specific fields
-    (``topic_id`` / ``matched_phrases``) and a distinct ``error_type`` so the
-    two guards' agent-facing diagnostics stay cleanly separable. Uses the
-    matched cluster's ``hint`` when set, else the module default
-    (:data:`_TOPIC_CLUSTER_DEFAULT_HINT`).
+    (``topic_id`` / ``matched_phrases`` / ``gate``) and a distinct
+    ``error_type`` so the two guards' agent-facing diagnostics stay cleanly
+    separable. Uses the matched cluster's ``hint`` when set, else the module
+    default (:data:`_TOPIC_CLUSTER_DEFAULT_HINT`). ``gate`` is ``None`` unless
+    *live_gate* confirms the cluster's configured gate is open, in which case
+    the hint also gains a clause routing the writer to it.
 
     ``matched_phrases`` may contain FEWER entries than the matched cluster's
     ``min_phrase_hits`` -- that is a correct sufficient-phrase block, not a
@@ -454,6 +529,13 @@ def build_topic_cluster_block(
     this field then reports exactly the one phrase that fired, which is what
     makes the routing unambiguous.
     """
+    if live_gate is not None and live_gate.gate != cluster.gate:
+        configured = cluster.gate.qualified_id if cluster.gate is not None else None
+        raise ValueError(
+            f'topic cluster {cluster.topic_id!r}: live gate {live_gate.gate.qualified_id} '
+            f'is not its configured gate ({configured})'
+        )
+    hint = cluster.hint or _TOPIC_CLUSTER_DEFAULT_HINT
     return {
         'error': 'procedural_knowledge_known_topic_cluster_write_blocked',
         'error_type': 'ProceduralKnowledgeKnownTopicClusterWriteRejected',
@@ -461,5 +543,6 @@ def build_topic_cluster_block(
         **excerpt_fields(content_excerpt=content),
         'topic_id': cluster.topic_id,
         'matched_phrases': matched_phrases,
-        'hint': cluster.hint or _TOPIC_CLUSTER_DEFAULT_HINT,
+        'hint': hint if live_gate is None else f'{hint} {_gate_clause(live_gate)}',
+        'gate': None if live_gate is None else _gate_entry(live_gate),
     }

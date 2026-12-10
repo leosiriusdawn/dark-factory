@@ -27,7 +27,7 @@ import enum
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from shared.asyncio_tasks import cancel_bounded
 from shared.quality_series.rows import CharterClass
@@ -51,6 +51,7 @@ __all__ = [
     "IllegalTransition",
     "PublishedStewardOutcome",
     "RequeueKind",
+    "ShadowPhaseSink",
     "StewardBudgetExhausted",
     "classify_failure",
     "StewardInterrupted",
@@ -165,8 +166,15 @@ class TerminalReport:
     # transient_api_error_status``.
     # PRODUCERS — the phases that SET this on a REQUEUED report — are γ
     # (execute), ι (debugfix), η (review) and θ (planning and simple_task,
-    # task 3322). Every other construction site leaves it ``None``.
+    # task 3322). One BLOCKED report carries it too: an exhausted EXECUTE
+    # states its last failed implementer's status (task 5388), which no 4xx
+    # can turn into a requeue route. Every other construction site leaves it
+    # ``None``.
     api_error_status: int | None = None
+    # True only on the block that spent the cap-wait sanity bound
+    # (``AllAccountsCappedException``): the run waited out the account pool,
+    # so the block says nothing about the work (task 5388).
+    cap_patience_spent: bool = False
     # Task 6771: the structured cause of a REQUEUED exit, threaded
     # ``TerminalReport -> TaskReport -> Scheduler.record_requeue ->
     # RequeueRecord`` and onto the retry_cap_exhausted escalation's
@@ -343,6 +351,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         WorktreeMissing,
     )
     from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere
+    from orchestrator.rebase_recovery import WedgedWorktreeError
     from orchestrator.recut_ruling import RecutRulingUnreadable, RecutRulingViolation
     from orchestrator.verify import VerifyInfraError
 
@@ -630,6 +639,19 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
             reason_prefix='Branch reset: rebase wiped committed task work',
+            block_class=BlockClass.AGENT_FAILURE,
+        ),
+        # WedgedWorktreeError (task 5697): a rebase whose guarded abort failed
+        # and left it in progress.  The workflow sites (_rebase_before_enqueue,
+        # _handle_blocking_dep_report, _inter_iteration_rebase,
+        # _resolve_and_resubmit and the resume paths) have no local handler,
+        # so run()'s generic fallback routes the error through this row.
+        WedgedWorktreeError: BlockDisposition(
+            category=FailureCategory.NONE,
+            escalate_to_human=True,
+            requeue_kind=RequeueKind.BLOCK,
+            counts_against_requeue_cap=True,
+            reason_prefix='Wedged worktree: rebase abort failed and left the rebase in progress',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # Re-cut rulings (task 3154): a human ruled "re-cut fresh off main",
@@ -1068,6 +1090,17 @@ class IllegalTransition(Exception):
     """Raised by :meth:`WorkflowStateMachine.transition` on an illegal move."""
 
 
+class ShadowPhaseSink(Protocol):
+    """Who hears every completed workflow machine move (task 5388).
+
+    The workflow reports each raw ``prev -> new`` move, self-moves included,
+    and applies no shadow policy: which moves are phase edges is the
+    listener's decision (``orchestrator/shadow_eval.py::phase_edges``).
+    """
+
+    def notify_transition(self, task_id: str, prev: WorkflowState, new: WorkflowState) -> None: ...
+
+
 # WorkflowState -> TaskStatus projection consumed by WorkflowStateMachine.transition.
 # is_legal_transition is keyed on TaskStatus, not WorkflowState, so honouring W2's
 # authority (G4 decision #1 — one shared table, never a fourth) requires projecting
@@ -1345,9 +1378,8 @@ class CancellationScope:
         this method and mask the in-flight ``WorkflowCancelled`` that
         ``supervise``'s ``finally`` is already unwinding (which would
         otherwise surface to ``run()`` as an arbitrary exception and have
-        the harness report BLOCKED instead of CANCELLED). This generalizes
-        ``_stop_claimant_heartbeat``'s own bespoke catch-and-log into one
-        uniform per-entry policy, keyed on the entry name — a genuine
+        the harness report BLOCKED instead of CANCELLED). It is one uniform
+        per-entry catch-and-log policy, keyed on the entry name — a genuine
         ``CancelledError`` raised by an entry itself is deliberately NOT
         caught: it stops the remaining entries and propagates.
         """

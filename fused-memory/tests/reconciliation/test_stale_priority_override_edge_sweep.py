@@ -8,14 +8,16 @@ scheduler-override state. When a task's override is consumed (task dispatched
 out of the live override table but its "task N has boost/TTL/pin override"
 edge silently persists as a stale valid_at edge until a human catches it
 (this required TWO one-time manual backfills — run 2d59c7de, finding
-3852bd07). This module adds a small deterministic post-processor mirroring
-task 2613's stale_status_snapshot_edge_sweep: enumerate valid edges,
+3852bd07). This module adds a small deterministic post-processor in the
+shape task 2613's sweep set: enumerate valid edges,
 lexically extract each edge's single subject task_id, read LIVE override
 state directly from scheduler_overrides.db (the full table, not
 get_pin_queue's pinned=1 projection), and invalidate any edge whose task is
 absent from the live table OR whose (TTL) edge's live ttl_until has elapsed.
 
 Covers:
+- flatten_dedup_edges: pure flatten + dedup of the backend's per-entity
+  edge grouping.
 - extract_priority_override_task_id: pure lexical extractor — returns the
   single subject task_id a priority-override edge asserts, gated on the
   "priority override" phrase; None when the gate fails or the fact has no
@@ -53,6 +55,7 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
     PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
     extract_priority_override_task_id,
+    flatten_dedup_edges,
     is_ttl_override_fact,
     read_live_override_state,
     select_stale_priority_override_edges,
@@ -62,10 +65,62 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
 pytestmark = pytest.mark.medium
 
 
+# --------------------------------------------------------------------------- #
+# flatten_dedup_edges
+# --------------------------------------------------------------------------- #
+
+
+class TestFlattenDedupEdges:
+    """flatten_dedup_edges(grouped) flattens get_all_valid_edges' dict[entity_uuid,
+    list[EdgeDict]] shape into a flat list, deduped by edge['uuid'] — the backend
+    double-attributes each directed edge under both its source and target entity.
+    """
+
+    def test_double_attributed_edge_yields_once(self):
+        """An edge uuid appearing under two entity uuids (double-attribution) is
+        returned exactly once."""
+        edge = {'uuid': 'edge-1', 'fact': 'Task 142 is an active pending task', 'name': ''}
+        grouped = {
+            'entity-a': [edge],
+            'entity-b': [edge],
+        }
+
+        result = flatten_dedup_edges(grouped)
+
+        assert result == [edge], f'Expected the double-attributed edge exactly once, got {result!r}'
+
+    def test_multiple_distinct_edges_all_preserved(self):
+        """Distinct edge uuids across entities are all preserved."""
+        edge1 = {'uuid': 'edge-1', 'fact': 'Task 142 is an active pending task', 'name': ''}
+        edge2 = {'uuid': 'edge-2', 'fact': 'Task 148 is in-progress', 'name': ''}
+        grouped = {
+            'entity-a': [edge1],
+            'entity-b': [edge2],
+        }
+
+        result = flatten_dedup_edges(grouped)
+
+        assert result == [edge1, edge2], f'Expected both distinct edges preserved, got {result!r}'
+
+    def test_empty_dict_yields_empty_list(self):
+        """An empty grouped dict yields []."""
+        assert flatten_dedup_edges({}) == []
+
+    def test_result_elements_retain_uuid_fact_name_keys(self):
+        """Flattened elements retain their original uuid/fact/name keys unmodified."""
+        edge = {'uuid': 'edge-1', 'fact': 'Task 142 is an active pending task', 'name': 'orchestrator'}
+        grouped = {'entity-a': [edge]}
+
+        result = flatten_dedup_edges(grouped)
+
+        assert result[0]['uuid'] == 'edge-1'
+        assert result[0]['fact'] == 'Task 142 is an active pending task'
+        assert result[0]['name'] == 'orchestrator'
+
+
 def _make_memory_service() -> MagicMock:
     """MagicMock memory_service with an AsyncMock
-    .enumerate_valid_edges and .update_edge (mirrors
-    test_stale_status_snapshot_edge_sweep.py's _make_memory_service)."""
+    .enumerate_valid_edges and .update_edge."""
     memory_service = MagicMock()
     memory_service.enumerate_valid_edges = AsyncMock(
         return_value=({}, complete_paged_read()),
@@ -790,9 +845,8 @@ class TestSweepStalePriorityOverrideEdgesBestEffort:
 class TestEnumerationStatKeyValues:
     """Pin the SHIPPED spelling of this sweep's exported report.stats keys.
 
-    Same argument as the status sweep's identical class: every other
-    reference now goes through the symbol, so the literal needs pinning in
-    exactly one place or a rename of the wire format passes with all the
+    Every other reference goes through the symbol, so the literal needs
+    pinning in exactly one place or a rename of the wire format passes with all the
     wiring tests green. (amendment, reviewer_comprehensive
     pattern-consistency finding)
     """
@@ -807,36 +861,27 @@ class TestEnumerationStatKeyValues:
             'stale_priority_override_edges_enumeration_incomplete_kind'
         )
 
-    def test_the_keys_are_disjoint_from_the_status_sweeps(self):
-        """The two sweeps' key sets are INDEPENDENT by design — a truncated
-        corpus for one never marks the other — so their prefixes must not
-        collide, and this sweep's keys must carry its OWN."""
+    def test_the_keys_carry_this_sweeps_own_prefix(self):
         for key in (
             PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
             PRIORITY_OVERRIDE_ENUMERATION_INCOMPLETE_KIND_STAT_KEY,
         ):
             assert key.startswith('stale_priority_override_edges_'), key
-            assert not key.startswith('stale_status_snapshot_edges_'), key
 
 
 class TestSweepStalePriorityOverrideEdgesEnumerationCompleteness:
     """This sweep reports whether the corpus it swept was the WHOLE corpus.
 
-    Same tri-state contract as the status-snapshot sweep — ``True`` proven
-    complete, ``False`` observed-and-incomplete, ``None`` no-corpus-observed,
-    and ``is True`` the only admissible gate — deliberately identical so a
-    consumer reading both sweeps' stats applies ONE rule, not two.
+    A tri-state contract — ``True`` proven complete, ``False``
+    observed-and-incomplete, ``None`` no-corpus-observed — with ``is True``
+    the only admissible gate.
 
-    What is NOT shared is the funnel these keys sit beside. This sweep counts
-    ``scanned`` -> ``candidate_edges`` (the PRE-selection pool) ->
-    ``stale_selected`` (post-selection) -> ``invalidated``, which is the
-    opposite sense from the status sweep's ``candidate_edges``, and it has no
-    supersede counters at all. The two new keys describe the READ that
+    The funnel these keys sit beside counts ``scanned`` ->
+    ``candidate_edges`` (the PRE-selection pool) -> ``stale_selected``
+    (post-selection) -> ``invalidated``. The two keys describe the READ that
     produced ``scanned``, not a stage of that funnel, so they narrow nothing.
 
-    This sweep also short-circuits on a falsy ``project_root`` rather than on
-    a falsy ``taskmaster``, so the no-corpus path is reached differently even
-    though it reports the same ``None``.
+    A falsy ``project_root`` short-circuits to the no-corpus ``None``.
     """
 
     @staticmethod

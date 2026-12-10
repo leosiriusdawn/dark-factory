@@ -1,6 +1,6 @@
 """Tests for reconciliation drain/inflow throughput analysis (task 3049).
 
-Covers `fused_memory.reconciliation.throughput`: UTC hour bucketing, inflow
+Covers `fused_memory.recon_state.throughput`: UTC hour bucketing, inflow
 readers over the `event_arrival_hourly` rollup unioned with live
 `event_buffer` rows, per-mode drain statistics over the `runs` table, the
 remediation duty cycle, and the pure capacity arithmetic.
@@ -21,13 +21,13 @@ from fused_memory.models.reconciliation import (
     EventType,
     ReconciliationEvent,
 )
-from fused_memory.reconciliation.coalescing import (
+from fused_memory.recon_state.coalescing import (
     COALESCED_COUNT_KEY,
     COALESCED_LAST_TIMESTAMP_KEY,
 )
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.reconciliation.journal import ReconciliationJournal
-from fused_memory.reconciliation.throughput import (
+from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.journal import ReconciliationJournal
+from fused_memory.recon_state.throughput import (
     FITTED_CYCLE_FIXED_SECONDS,
     FITTED_CYCLE_MARGINAL_SECONDS,
     OBSERVED_BURST_EVENTS_PER_DAY,

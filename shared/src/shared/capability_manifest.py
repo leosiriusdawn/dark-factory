@@ -28,12 +28,21 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Final, Literal, get_args
+from typing import Any, Final, Literal, get_args
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
+from shared.delivered_check_premise import CheckPremise
 from shared.task_metadata import ExternalDep, register_metadata_submodel
 
 __all__ = [
@@ -47,6 +56,7 @@ __all__ = [
     'ManifestDiscoveryUnavailable',
     'ManifestTask',
     'load_capability_manifest',
+    'metadata_check_entry',
     'parse_capability_manifest',
     'sidecar_for',
     'sidecar_path',
@@ -54,6 +64,7 @@ __all__ = [
 ]
 
 SIDECAR_SUFFIX: Final = '.capability-manifest.yaml'
+_PREMISE_FIELD: Final = 'premise'
 
 
 def sidecar_path(prd_key: str) -> str:
@@ -226,7 +237,7 @@ class _CheckFieldsBase(BaseModel):
     """Shared check-descriptor fields (PRD §Contract).
 
     Private base for :class:`DeliveredCheck` and :class:`DeliveredCheckMeta`,
-    factoring out the six descriptor fields common to both so a future field
+    factoring out the seven descriptor fields common to both so a future field
     addition only needs to change in one place — the per-kind
     cross-field *rules* were already centralized in
     :func:`_check_kind_conditional_fields`, but the field *declarations*
@@ -236,6 +247,10 @@ class _CheckFieldsBase(BaseModel):
     subclasses, as is the ``model_validator`` itself (it needs a
     subclass-specific ``model_name`` for error messages, and only
     ``DeliveredCheck`` has a ``reason`` to pass through).
+
+    ``premise`` is the optional dated claim a world-claim check rests on, valid
+    on every kind and left out of a dump when absent; ``docs/task-authoring.md``
+    §3.3 holds its rules.
     """
 
     model_config = ConfigDict(extra='forbid')
@@ -246,6 +261,14 @@ class _CheckFieldsBase(BaseModel):
     script: str | None = None
     args: list[str] = Field(default_factory=list)
     timeout_secs: int | None = None
+    premise: CheckPremise | None = None
+
+    @model_serializer(mode='wrap')
+    def _omit_absent_premise(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        dumped = handler(self)
+        if self.premise is None:
+            dumped.pop(_PREMISE_FIELD, None)
+        return dumped
 
 
 class DeliveredCheck(_CheckFieldsBase):
@@ -582,6 +605,23 @@ class DeliveredCheckMeta(_CheckFieldsBase):
             timeout_secs=self.timeout_secs,
         )
         return self
+
+    @classmethod
+    def predicate_of(cls, raw: Mapping[str, Any]) -> DeliveredCheckMeta:
+        """Validate *raw* without its premise: a premise annotates a check and never decides its verdict."""
+        return cls.model_validate({k: v for k, v in raw.items() if k != _PREMISE_FIELD})
+
+
+def metadata_check_entry(capability_name: str, check: DeliveredCheck) -> dict[str, Any]:
+    """The ``metadata.delivered_checks`` entry for sidecar *check* of capability *capability_name*.
+
+    The one sidecar → metadata copy rule, so every shared descriptor field
+    propagates. Raises ``ValidationError`` for a ``'manual'`` check, which is
+    never copied.
+    """
+    return DeliveredCheckMeta.model_validate(
+        {**check.model_dump(exclude={'reason'}), 'name': capability_name}
+    ).model_dump()
 
 
 MECHANICAL_CHECK_KINDS: tuple[MechanicalCheckKind, ...] = get_args(

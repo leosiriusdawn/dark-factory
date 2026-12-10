@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from _terminal_report_doubles import ended
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.config import (
@@ -161,7 +161,7 @@ async def _run_landlock_cell(
 
     async def run_workflow():
         backends_at_run.append(sandbox_dispatch.get_backend())
-        return SimpleNamespace(outcome=WorkflowOutcome.DONE)
+        return ended(WorkflowOutcome.DONE)
 
     workflow = MagicMock()
     workflow.run = run_workflow

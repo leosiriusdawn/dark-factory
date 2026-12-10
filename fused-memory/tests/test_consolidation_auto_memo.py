@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 from _auto_consolidation_fakes import CATEGORY, NOW, PROJECT_ID, VALID_CLAIM
 
+from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_auto_memo import (
     MemoEntry,
     MemoIndex,
@@ -25,7 +26,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     record_outcome,
     record_proposal,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 
 MEMO_DAYS = 30
 RETENTION = timedelta(days=90)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import dataclasses
+import functools
 import logging
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
@@ -19,7 +20,12 @@ from escalation.models import Escalation
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.halt import HaltState
-from orchestrator.merge_lane.intake import emit_merge_coalesced, normalize_lane
+from orchestrator.merge_lane.intake import (
+    emit_merge_coalesced,
+    normalize_lane,
+    notify_merge_finalized,
+)
+from orchestrator.merge_lane.ports import NULL_FINALIZED_SINK, MergeFinalizedSink
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     ItemLifecycleState,
@@ -298,9 +304,12 @@ class MergeIntake:
         assert_merger_owns: Callable[[str], None],
         is_reserved: Callable[[str], bool],
         task_priority: TaskPriorityLookup | None = None,
+        finalized_sink: MergeFinalizedSink = NULL_FINALIZED_SINK,
     ) -> None:
         self._queue = queue
         self._is_reserved = is_reserved
+        # Task 5388: hears how each request first sighted here settled.
+        self._finalized_sink = finalized_sink
         self._lanes = lanes
         self._lifecycle = lifecycle
         self._halt = halt
@@ -455,6 +464,9 @@ class MergeIntake:
             return
         if current is None:
             self._lifecycle.register(item, ItemLifecycleState.QUEUED)
+            item.result.add_done_callback(
+                functools.partial(notify_merge_finalized, self._finalized_sink, item),
+            )
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )

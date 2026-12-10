@@ -28,8 +28,8 @@ from fused_memory.reconciliation.dangling_citation import (
     build_dangling_citation_finding,
     dangling_citation_from_finding,
 )
+from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
-from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
 
 pytestmark = pytest.mark.medium

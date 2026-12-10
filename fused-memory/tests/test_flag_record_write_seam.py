@@ -17,6 +17,7 @@ from _injected_backends import injected_backends
 
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import ClassificationResult
+from fused_memory.recon_state.recon_ledger import ReconLedgerStore
 from fused_memory.reconciliation import flag_dedup
 from fused_memory.reconciliation.flag_record_contract import (
     STAGE1_FLAG_KIND,
@@ -25,7 +26,6 @@ from fused_memory.reconciliation.flag_record_contract import (
     FlagRecordSchemaError,
     ReconStageFlagRecordWriteRefused,
 )
-from fused_memory.reconciliation.recon_ledger import ReconLedgerStore
 
 MEM0_ONLY_CATEGORY = 'observations_and_summaries'
 SUPPRESSION_METADATA = {
@@ -200,7 +200,13 @@ class TestOperatorSuppressionPath:
             flag_types=['task_memory_mismatch'],
         )
 
-        assert await ledger.is_suppressed('dark_factory', '6107', 'task_memory_mismatch') is True
+        gated = await flag_dedup.filter_suppressed(
+            service,
+            'dark_factory',
+            [{'task_id': 6107, 'flag_type': 'task_memory_mismatch'}],
+            run_id='run-1',
+        )
+        assert gated.kept_flags == []
         persisted = _persisted_add_metadata(service)
         assert persisted['kind'] == STAGE1_FLAG_SUPPRESSION_KIND
         assert persisted['task_id'] == '6107'

@@ -1425,6 +1425,122 @@ class TestRetryLoopDesignedOutcomeJoin:
         assert loop['indices'] == [0, 1, 2]
 
 
+_TOPIC_READ = {
+    'project_id': 'reify',
+    'filters': {'topic': 'harness-kloc-cap-split-remedy'},
+}
+_TOPIC_READ_TOOL = 'mcp__fused-memory__get_memories_by_metadata'
+
+
+def _verify_after_write_records(read_input=_TOPIC_READ):
+    """The task-5968 sighting shape: three identical topic reads, each a
+    read-back after a write to the same cluster, whose results GROW. The
+    interleaved update_memory calls carry distinct inputs, so they never
+    form a group of their own."""
+    members = ['43166cc3', 'a1b2c3d4', 'e5f6a7b8']
+    records = []
+    for i in range(3):
+        records.append(_assistant(_tool_use(_TOPIC_READ_TOOL, read_input, id=f'tu-v{i}')))
+        records.append(_tool_result(f'tu-v{i}', json.dumps({'members': members[:i + 1]})))
+        if i < 2:
+            records.append(_assistant(_tool_use(
+                'mcp__fused-memory__update_memory',
+                {'memory_id': members[i], 'content': f'edit {i}'},
+                id=f'tu-w{i}',
+            )))
+            records.append(_tool_result(f'tu-w{i}', 'ok'))
+    return records
+
+
+def _results_records(contents):
+    """Identical Bash calls, the i-th answered by ``contents[i]``."""
+    records = []
+    for i, content in enumerate(contents):
+        records.append(_assistant(_tool_use('Bash', {'command': 'pytest'}, id=f'tu-s{i}')))
+        records.append(_tool_result(f'tu-s{i}', content))
+    return records
+
+
+def _unchanged_retry_records():
+    """A genuine unchanged retry storm: every call got the SAME answer."""
+    return _results_records(['1 failed, 2 passed'] * 3)
+
+
+def _partial_change_records():
+    return _results_records(['A', 'A', 'B'])
+
+
+def _idless_orphan_result_records():
+    """_idless_rotation_records with a NON-designed orphan result, so only
+    the distinct-result join could possibly pick it up."""
+    records = _idless_rotation_records()
+    records[-1] = _tool_result('unused', 'some ordinary output')
+    del records[-1]['message']['content'][0]['tool_use_id']
+    return records
+
+
+class TestRetryLoopResultChangeJoin:
+    def test_sighting_group_reports_three_distinct_results(self):
+        loops = mod.find_retry_loops(_verify_after_write_records())
+
+        assert len(loops) == 1
+        assert loops[0]['tool'] == _TOPIC_READ_TOOL
+        assert loops[0]['count'] == 3
+        assert loops[0]['distinct_result_count'] == 3
+
+    def test_unchanged_storm_reports_one_distinct_result(self):
+        loops = mod.find_retry_loops(_unchanged_retry_records())
+
+        assert loops[0]['count'] == 3
+        assert loops[0]['distinct_result_count'] == 1
+
+    def test_partial_change_counts_distinct_contents(self):
+        loops = mod.find_retry_loops(_partial_change_records())
+
+        assert loops[0]['distinct_result_count'] == 2
+
+    def test_identical_block_lists_count_as_one_result(self):
+        # Each result is a FRESH list object; the comparison is on
+        # canonical content, not identity.
+        records = _results_records(
+            [[{'type': 'text', 'text': 'same'}] for _ in range(3)]
+        )
+
+        loops = mod.find_retry_loops(records)
+
+        assert loops[0]['distinct_result_count'] == 1
+
+    def test_group_without_results_reports_zero(self):
+        records = [
+            _assistant(_tool_use('Bash', {'command': 'pytest'}, id=f'tu-{i}'))
+            for i in range(3)
+        ]
+
+        loops = mod.find_retry_loops(records)
+
+        assert loops[0]['distinct_result_count'] == 0
+
+    def test_idless_blocks_never_join_an_idless_result(self):
+        loops = mod.find_retry_loops(_idless_orphan_result_records())
+
+        assert len(loops) == 1
+        assert loops[0]['distinct_result_count'] == 0
+
+    def test_distinct_count_reads_records_not_the_error_scan(self):
+        # A fixture whose results ARE errors, handed an EMPTY scan: the
+        # designed join loses everything, the distinct-result join must not.
+        records = _two_rule_rotation_records()
+
+        blind = mod.find_retry_loops(records, neighborhoods=[])[0]
+
+        assert blind['designed_outcome_count'] == 0
+        assert blind['distinct_result_count'] == 2
+        assert (
+            blind['distinct_result_count']
+            == mod.find_retry_loops(records)[0]['distinct_result_count']
+        )
+
+
 # ---------------------------------------------------------------------------
 # Decoy-FAIL suppression contract (PRD Sec 13.2, owned by alpha) -- a
 # dedicated test locking the tactical decision explicitly, distinct from the
@@ -3572,11 +3688,15 @@ class TestDesignedOutcomesSection:
 # Retry Loops designed-outcome annotation, RENDERED -- census 2026-08-26 R1
 # (task 4751). The annotation must report the designed count against the
 # group's TOTAL (never replacing it), and a group with zero designed results
-# must render byte-identically to the pre-4751 format so a genuine retry
-# storm's rendering is provably untouched.
+# and fewer than two distinct results (task 5968) must render byte-identically
+# to the pre-4751 format so a genuine unchanged retry storm's rendering is
+# provably untouched.
 # ---------------------------------------------------------------------------
 
-def _retry_item(count, designed_outcome_count=0, designed_outcomes=(), tool='Bash'):
+def _retry_item(
+    count, designed_outcome_count=0, designed_outcomes=(), tool='Bash',
+    distinct_result_count=1,
+):
     """One find_retry_loops group, shaped for _render_retry_loops."""
     return {
         'tool': tool,
@@ -3585,6 +3705,7 @@ def _retry_item(count, designed_outcome_count=0, designed_outcomes=(), tool='Bas
         'indices': list(range(count)),
         'designed_outcome_count': designed_outcome_count,
         'designed_outcomes': list(designed_outcomes),
+        'distinct_result_count': distinct_result_count,
     }
 
 
@@ -3680,19 +3801,78 @@ class TestRetryLoopAnnotationRendering:
         assert '[exit 124]' in line
 
 
-class TestRetryLoopAnnotationEndToEnd:
-    def _retry_block(self, records):
-        digest = mod.render_digest(records, agent_class='interactive')
-        frontmatter_yaml, body = _split_frontmatter(digest)
-        assert '## Retry Loops' in body
-        block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
-        return yaml.safe_load(frontmatter_yaml), block
+def _retry_loops_block(records):
+    """Render *records* through the public seam; return (frontmatter, the
+    '## Retry Loops' section body)."""
+    digest = mod.render_digest(records, agent_class='interactive')
+    frontmatter_yaml, body = _split_frontmatter(digest)
+    assert '## Retry Loops' in body
+    block = body.split('## Retry Loops', 1)[1].split('\n##', 1)[0]
+    return yaml.safe_load(frontmatter_yaml), block
 
+
+class TestRetryLoopResultChangeRendering:
+    _CLAUSE = '(3 distinct results)'
+
+    def test_sighting_line_carries_the_clause_left_of_the_signature(self):
+        loops = mod.find_retry_loops(_verify_after_write_records())
+
+        line = mod._render_retry_loops(loops)[0]
+
+        assert 'x3' in line
+        assert self._CLAUSE in line
+        assert line.index(self._CLAUSE) < line.index(f': {loops[0]["signature"]}')
+
+    def test_unchanged_storm_renders_the_preexisting_format_exactly(self):
+        # REGRESSION GUARD against the literal pre-4751 f-string: a genuine
+        # unchanged retry storm's line is untouched byte for byte.
+        item = mod.find_retry_loops(_unchanged_retry_records())[0]
+
+        line = mod._render_retry_loops([item])[0]
+
+        assert line == f"- {item['tool']} x{item['count']}: {item['signature']}"
+
+    def test_designed_and_distinct_annotations_render_together(self):
+        loops = mod.find_retry_loops(_two_rule_rotation_records())
+
+        line = mod._render_retry_loops(loops)[0]
+
+        assert (
+            '(3 designed-outcome results: '
+            '[exit 124] [watcher-rearm-declared], '
+            '[exit 124] [bounded-wait-ceiling])'
+        ) in line
+        assert '(2 distinct results)' in line
+
+    def test_clause_survives_the_per_item_byte_cap(self):
+        # The cap truncates from the RIGHT, so an input longer than any
+        # item may be has its signature eaten while the clause remains.
+        long_read = {**_TOPIC_READ, 'note': 'x' * (2 * mod.MAX_ITEM_BYTES)}
+        records = _verify_after_write_records(read_input=long_read)
+
+        _, block = _retry_loops_block(records)
+        line = next(ln for ln in block.splitlines() if _TOPIC_READ_TOOL in ln)
+
+        assert mod.ITEM_TRUNCATION_MARKER in line
+        assert 'x3' in line
+        assert self._CLAUSE in line
+
+    def test_rendered_digest_carries_the_clause(self):
+        records = _verify_after_write_records()
+        meta, block = _retry_loops_block(records)
+        line = next(ln for ln in block.splitlines() if 'get_memories_by_metadata' in ln)
+
+        assert self._CLAUSE in line
+        assert meta['signal_counts'] == mod.signal_counts(records)
+        assert meta['instrument_version'] == mod.DIGEST_INSTRUMENT_VERSION
+
+
+class TestRetryLoopAnnotationEndToEnd:
     def test_rearm_line_is_annotated_and_the_date_line_is_not(self):
         # The whole point of the census finding: one healthy rotation, two
         # groups, and only the one whose results were classified designed
         # says so. The date-check group's calls never errored at all.
-        _, block = self._retry_block(_watcher_rotation_records())
+        _, block = _retry_loops_block(_watcher_rotation_records())
 
         rearm_line = next(ln for ln in block.splitlines() if 'watcher-rearm' in ln)
         date_line = next(ln for ln in block.splitlines() if 'date -u' in ln)
@@ -3719,13 +3899,13 @@ class TestRetryLoopAnnotationEndToEnd:
         # wrong decision record. What this test does pin is that a bump would
         # PROPAGATE: the rendered frontmatter reports the live constant, not
         # a literal that could go stale behind it.
-        meta, _ = self._retry_block(_watcher_rotation_records())
+        meta, _ = _retry_loops_block(_watcher_rotation_records())
 
         assert meta['instrument_version'] == mod.DIGEST_INSTRUMENT_VERSION
 
     def test_signal_counts_are_unchanged_by_the_annotation(self):
         records = _watcher_rotation_records()
-        meta, _ = self._retry_block(records)
+        meta, _ = _retry_loops_block(records)
 
         assert meta['signal_counts'] == mod.signal_counts(records)
         assert meta['signal_counts']['tool_error'] == 0

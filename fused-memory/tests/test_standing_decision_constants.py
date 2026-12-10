@@ -79,7 +79,7 @@ def test_suppression_streak_record_kind_is_distinct_and_not_a_marker_kind():
     row's kind (a collision would make the streak upsert overwrite the decision
     row itself), and it is not a per-task marker kind, so gc()'s terminal-task
     DELETE arm never touches it and only the expires_at arm reaps it."""
-    from fused_memory.reconciliation.recon_ledger import MARKER_KINDS
+    from fused_memory.recon_state.recon_ledger import MARKER_KINDS
 
     assert (
         sdc.RECORD_KIND_ENTITY_SUPPRESSION_STREAK

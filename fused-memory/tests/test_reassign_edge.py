@@ -627,6 +627,7 @@ class TestMemoryServiceReassignEdge:
             'refreshed_nodes': ['old-uuid', 'new-uuid'],
         })
         svc.durable_queue = MagicMock()
+        svc.durable_queue.started = False
         svc.durable_queue.enqueue = AsyncMock(return_value=1)
         return svc
 
@@ -684,15 +685,17 @@ class TestMemoryServiceReassignEdge:
     async def test_emits_memory_updated_event(self, service):
         """A memory_updated ReconciliationEvent is emitted for the edge."""
         from fused_memory.models.reconciliation import EventType
-        service._emit_event = AsyncMock()
+        buffer = MagicMock()
+        buffer.push = AsyncMock()
+        service.set_event_buffer(buffer)
         await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='new-uuid',
             which_end='source',
             project_id='dark_factory',
         )
-        service._emit_event.assert_awaited_once()
-        event = service._emit_event.call_args[0][0]
+        buffer.push.assert_awaited_once()
+        event = buffer.push.await_args.args[0]
         assert event.type == EventType.memory_updated
         assert event.payload.get('edge_uuid') == 'edge-uuid'
         assert event.payload.get('store') == 'graphiti'
@@ -712,14 +715,16 @@ class TestMemoryServiceReassignEdge:
             'moved': False,
             'refreshed_nodes': [],
         })
-        service._emit_event = AsyncMock()
+        buffer = MagicMock()
+        buffer.push = AsyncMock()
+        service.set_event_buffer(buffer)
         result = await service.reassign_edge(
             edge_uuid='edge-uuid',
             new_endpoint_uuid='same-uuid',
             which_end='source',
             project_id='dark_factory',
         )
-        service._emit_event.assert_not_awaited()
+        buffer.push.assert_not_awaited()
         assert result['status'] == 'reassigned'
         assert result['moved'] is False
 

@@ -651,7 +651,7 @@ def recon_config_base_dir(data_dir: Path) -> Path:
     ``CLAUDE_CONFIG_DIR`` is absolute whatever the caller passes.
 
     THIS DOCSTRING IS THE CANONICAL STATEMENT of that deployment story. The other
-    sites that depend on it — ``journal.py::ReconciliationJournal.__init__``,
+    sites that depend on it — ``recon_state/journal.py::ReconciliationJournal.__init__``,
     ``config/schema.py``'s ``sandbox_recon_writable_extras`` comment,
     ``sandbox_guard.py``'s module docstring, and the two test modules — state
     only their LOCAL invariant and cite back here, so a change to the deployment

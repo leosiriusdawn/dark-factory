@@ -292,11 +292,14 @@ def test_repaired_sidecar_carries_the_repaired_descriptor(
     )
 
 
-# Rows whose producer is done. The rest of _REANCHORED, _SUFFIX_GATE and
-# _RETARGETED_AFTER_4857 are left out: their producers (5324, 6764, 9243) are
-# pending, so their forward-looking gates legitimately fail at HEAD.
+# Rows whose producer is done. The rest of _REANCHORED and _SUFFIX_GATE are left
+# out: their producers (5324, 6764) are pending, so their forward-looking gates
+# legitimately fail at HEAD.
 _DONE_PRODUCER_HEADS = [
-    r[:4] for r in [*_RESYNCED_TO_TASK_RECORD, _QUALITY_BOUNDARY, *_REPOINTED_AFTER_RENAME]
+    r[:4] for r in [
+        *_RESYNCED_TO_TASK_RECORD, _QUALITY_BOUNDARY, *_REPOINTED_AFTER_RENAME,
+        *_RETARGETED_AFTER_4857,
+    ]
 ]
 
 

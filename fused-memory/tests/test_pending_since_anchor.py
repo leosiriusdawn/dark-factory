@@ -682,7 +682,7 @@ class TestPendingSinceThroughTheAuditWriter:
         from unittest.mock import AsyncMock
 
         from fused_memory.middleware.task_interceptor import TaskInterceptor
-        from fused_memory.reconciliation.event_buffer import EventBuffer
+        from fused_memory.recon_state.event_buffer import EventBuffer
 
         taskmaster = AsyncMock()
         taskmaster.get_task = AsyncMock(
@@ -732,7 +732,7 @@ class TestPendingSinceBatchIdentity:
 
     async def _interceptor_over(self, backend, tmp_path):
         from fused_memory.middleware.task_interceptor import TaskInterceptor
-        from fused_memory.reconciliation.event_buffer import EventBuffer
+        from fused_memory.recon_state.event_buffer import EventBuffer
 
         event_buffer = EventBuffer(
             db_path=tmp_path / 'batch_eb.db', buffer_size_threshold=100,

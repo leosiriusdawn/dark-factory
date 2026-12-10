@@ -40,7 +40,7 @@ the whole project.
 `slug_collision`, `canonical_collision`, `topic_unfoldable` and
 `gate_ambiguous` are the buckets this script deliberately will not decide for
 you: the first two would merge two topic namespaces (and, in the canonical
-case, manufacture the second canonical `_check_canonical_uniqueness` exists to
+case, manufacture the second canonical `memory_metadata_policy.py::check_canonical_uniqueness` exists to
 prevent), the third has no honest fold, so any value the script picked would
 be a guess written across the whole corpus, and the fourth is a slug carrying
 more than one consolidation gate, where moving one gate would strand the

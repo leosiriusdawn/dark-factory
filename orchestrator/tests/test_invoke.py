@@ -39,7 +39,6 @@ from orchestrator.agents.invoke import (
     invoke_agent,
 )
 from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE, ROLES
-from orchestrator.agents.triage import TRIAGE
 
 pytestmark = pytest.mark.medium
 
@@ -529,7 +528,7 @@ class TestCodexDroppedToolSpecWarning:
         assert self._invoke_warnings(caplog) == []
 
     @pytest.mark.parametrize(
-        'role', [*ROLES.values(), TRIAGE], ids=[*ROLES, TRIAGE.name],
+        'role', list(ROLES.values()), ids=list(ROLES),
     )
     def test_no_role_dispatch_warns_about_an_uncalled_builtin(self, role, caplog) -> None:
         caplog.set_level(logging.WARNING, logger='orchestrator.agents.invoke')

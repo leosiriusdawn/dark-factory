@@ -225,10 +225,10 @@ class TestPlanShape:
 class TestWholeTreeGuardFamily:
 
     def test_it_is_public_and_sorted(self) -> None:
-        assert whole_tree_guard_family('orchestrator', _list_pkg_tests, _reader()) == (GUARD_A, GUARD_B)
+        assert whole_tree_guard_family(('orchestrator',), _list_pkg_tests, _reader()) == (GUARD_A, GUARD_B)
 
     def test_no_lister_enumerates_nothing(self) -> None:
-        assert whole_tree_guard_family('orchestrator', None, _reader()) == ()
+        assert whole_tree_guard_family(('orchestrator',), None, _reader()) == ()
 
 
 class TestNarrowGateDecision:

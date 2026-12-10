@@ -70,7 +70,7 @@ from _merge_deep_scene import (
 )
 from _merge_deep_scene import git_repo as git_repo
 from _merge_lane_census import queued_in_lane, queued_request_ids
-from _merge_lane_fakes import FakeVerifier, fails, real_paced_verify_clock
+from _merge_lane_fakes import FakeClock, FakeVerifier, fails, real_paced_verify_clock
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, wait_responsive
 from test_merge_queue_deep_reservation import _landed_task_files as _reservation_landed
 from test_merge_queue_deep_reservation import _request as _reservation_request
@@ -83,6 +83,7 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import liveness as merge_liveness
 from orchestrator.merge_lane import worker as merge_queue
 from orchestrator.merge_lane.chain_policy import TipVerdict, per_item_pass_estimate, seed_from_rows
+from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.types import (
     NO_DEEP_PLACEMENT,
     ChainResult,
@@ -90,7 +91,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     RealMergeItem,
 )
-from orchestrator.merge_lane.worker import SpeculativeMergeWorker
+from orchestrator.merge_lane.worker import PRODUCTION_CLOCK, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis, ChainDepthReason
 
 pytestmark = pytest.mark.medium
@@ -98,9 +99,9 @@ pytestmark = pytest.mark.medium
 # ── worker helpers ───────────────────────────────────────────────────────────
 
 
-def _make_worker(git_ops: GitOps) -> SpeculativeMergeWorker:
+def _make_worker(git_ops: GitOps, *, clock: ClockPort = PRODUCTION_CLOCK) -> SpeculativeMergeWorker:
     """Build a bare SpeculativeMergeWorker for unit tests (no harness wiring)."""
-    return SpeculativeMergeWorker(git_ops, asyncio.Queue())
+    return SpeculativeMergeWorker(git_ops, asyncio.Queue(), clock=clock)
 
 
 def _seed_frontier(worker: SpeculativeMergeWorker, frontier: int) -> None:
@@ -466,6 +467,7 @@ class TestDeepChainPlacementBuild:
 
     async def _fixture(
         self, git_repo: Path, *, chain_cap: int, queued: list[tuple[str, str, str]],
+        clock: ClockPort = PRODUCTION_CLOCK,
     ) -> tuple[GitOps, SpeculativeMergeWorker, RealMergeItem, str, OrchestratorConfig]:
         """Build a repo + worker + slot-2 item sitting on a REAL merge commit.
 
@@ -478,7 +480,7 @@ class TestDeepChainPlacementBuild:
         for task_id, filename, content in queued:
             await _create_branch_editing(git_repo, f'task/{task_id}', filename, content)
         head = await _merge_commit_off_main(git_repo, 'task/101', '101')
-        worker = _make_worker(git_ops)
+        worker = _make_worker(git_ops, clock=clock)
         worker._intake.replace_lane('normal', [
             _make_req(task_id, task_id, config, git_repo) for task_id, _, _ in queued
         ])
@@ -569,39 +571,42 @@ class TestDeepChainPlacementBuild:
 
         The REAL ``build_chain`` runs here (only the per-item merge is stalled),
         so the deadline genuinely cancels it mid-merge and its own
-        ``except BaseException`` arm (merge_queue.py:6350-6355) is what returns
+        ``except BaseException`` arm (worker.py::build_chain) is what returns
         the lane.  Stubbing the builder wholesale would prove only that a stub
-        does not leak.
+        does not leak.  The worker's clock owns the deadline, and the test
+        expires it from inside the stalled merge, so the cancel lands in the
+        merge loop whatever the lane acquisition costs.
         """
         import logging
 
         from orchestrator.warm_lane_pool import LaneState
 
+        clock = FakeClock()
         git_ops, worker, item, _head, _cfg = await self._fixture(
             git_repo, chain_cap=6,
             queued=[('102', 'b.txt', 'edit-102\n'), ('103', 'c.txt', 'edit-103\n')],
+            clock=clock,
         )
-        # 2.0s, not a tighter value: the deadline starts at the `async with`,
-        # so it also covers acquire_chain_build_lane's reset+clean+CoW seed.
-        # Too tight and the cancel lands INSIDE the acquisition under parallel
-        # load, testing a different path than the one this test names.
         reached: list[str] = []
 
         async def _stalled_merge(_lane, branch):
             reached.append(branch)
-            await asyncio.sleep(60)
+            clock.expire_deadline()
+            await asyncio.get_running_loop().create_future()
 
         monkeypatch.setattr(git_ops, 'merge_branch_into_worktree', _stalled_merge)
 
         # The knob is read live off the dispatching request: a reload that
         # changes it governs the NEXT dispatch, and the WARNING names it.
-        for secs in (2.0, 3.0):
+        for builds, secs in enumerate((2.0, 3.0), start=1):
             item.request.config.merge_deep.chain_build_timeout_secs = secs
             caplog.clear()
             with caplog.at_level(logging.WARNING):
                 assert (await place_and_build(worker, item)).chain is None
             assert f'exceeded {secs:.0f}s' in caplog.text
-            assert reached, 'the stall must be reached, so the cancel lands in the merge loop'
+            assert clock.deadlines[-1] == secs
+            assert len(reached) == builds, 'the stall must be reached, so the cancel lands in the merge loop'
+            assert reached[-1] == '102'
             assert _lane_states(git_ops) == [LaneState.FREE], 'deadline must not strand a lane'
 
     async def test_a_none_merge_commit_declines_before_any_build(

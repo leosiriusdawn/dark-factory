@@ -7,7 +7,7 @@ import dataclasses
 import pytest
 from _review_fixtures import review_issue
 
-from orchestrator.agents.triage import suggestion_hash
+from orchestrator.review_suggestions.dedup import suggestion_hash
 from orchestrator.review_suggestions.not_filed import (
     NOT_FILED_METADATA_KEY,
     NotFiledReason,

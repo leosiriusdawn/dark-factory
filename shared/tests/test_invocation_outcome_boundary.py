@@ -512,8 +512,9 @@ class TestB3CapHitDrivesAccountCapped:
 
 @pytest.mark.asyncio
 class TestB3BackendWindowCapLeavesAccountAvailable:
-    """Consumer side (two-way): a codex or gemini CapHit record leaves the
-    leased Claude account AVAILABLE; the loop sleeps, then succeeds on it.
+    """Consumer side (two-way): a codex or gemini CapHit record leaves every
+    Claude account AVAILABLE; the loop sleeps holding no pool account, then
+    succeeds.
 
     codex bills the ChatGPT login and gemini a Google account. Neither ever
     spends the leased Claude token, so their cap is the backend's own window:
@@ -526,7 +527,7 @@ class TestB3BackendWindowCapLeavesAccountAvailable:
         _BACKEND_WINDOW_CAP_HIT_RECORDS,
         ids=[r['id'] for r in _BACKEND_WINDOW_CAP_HIT_RECORDS],
     )
-    async def test_backend_window_cap_record_waits_on_the_same_account(self, record):
+    async def test_backend_window_cap_record_waits_without_a_pool_account(self, record):
         gate = make_boundary_gate(['acct-0', 'acct-1'])
         cli = scripted_cli(
             agent_result_from_record(record),
@@ -543,7 +544,7 @@ class TestB3BackendWindowCapLeavesAccountAvailable:
 
         assert result.success is True
         assert mock_sleep.await_count == 1
-        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-acct-0'] * 2
+        assert [c['oauth_token'] for c in cli.calls] == [None] * 2
         assert gate.capped_account_names == ()
         assert gate.active_account_name == 'acct-0'
 

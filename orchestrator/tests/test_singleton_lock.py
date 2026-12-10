@@ -100,7 +100,6 @@ def _build_dirty_tree_startup_harness(
     h._start_merge_worker = AsyncMock()
     h._start_offline_lane = AsyncMock()
     h._dismiss_stale_escalations = AsyncMock()
-    h._tag_task_modules = AsyncMock()
     h._recover_crashed_tasks = AsyncMock()
     h._reconcile_lane_checkouts = AsyncMock()
     h._reconcile_stranded_in_progress = AsyncMock()

@@ -22,7 +22,8 @@ Graphiti write still executing for the project began
   ``run.started_at``; or it was executing at the sample, so its ``created_at``
   is no earlier than the recorded start.
 - Live. With nothing executing the cursor is exactly ``run.started_at``. The
-  queue's ``write_timeout_seconds`` bounds a write until it lands, and its
+  queue's attempt budget, which escalates per overrun but never past
+  ``write_timeout_max_seconds``, bounds a write until it lands, and its
   post-landing tail is bounded by that tail's own I/O budgets. The executing
   window still spans the tail, which only makes the cursor more conservative.
   So the cursor lags only by in-flight writes and never freezes on an empty

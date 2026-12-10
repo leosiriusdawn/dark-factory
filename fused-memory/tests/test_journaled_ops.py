@@ -1,11 +1,17 @@
-"""The contract of ``journaled_op``: exactly one Layer-1 row per operation, written on exit."""
+"""The journaled-operations layer: one Layer-1 row per ``journaled_op``, one
+Layer-2 row per ``journaled_backend_call``, and ``EventSink``'s optional buffer."""
 
 import asyncio
+import contextlib
+import inspect
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
 
-from fused_memory.services.journaled_ops import journaled_op
+from fused_memory.models.reconciliation import EventSource, EventType, ReconciliationEvent
+from fused_memory.services.journaled_ops import EventSink, journaled_backend_call, journaled_op
 from fused_memory.services.write_journal import WriteJournal
 
 
@@ -157,3 +163,164 @@ async def test_params_are_snapshotted_at_entry(journal):
 
     rows = await _write_op_rows(journal)
     assert rows[0]['params'] == '{"edge_uuid": "e1"}'
+
+
+async def _returns(value):
+    return value
+
+
+async def _raises(exc):
+    raise exc
+
+
+def _backend_call(journal, coro, **overrides):
+    kwargs = {
+        'write_op_id': 'W-backend',
+        'causation_id': 'cid-backend',
+        'backend': 'graphiti',
+        'operation': 'update_edge',
+        'payload': {'edge_uuid': 'e1'},
+        'coro': coro,
+    }
+    kwargs.update(overrides)
+    return journaled_backend_call(journal, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_backend_call_returns_its_result_and_journals_one_success_row(journal):
+    result = {'uuid': 'e1', 'fact': 'x' * 600}
+
+    returned = await _backend_call(journal, _returns(result))
+
+    assert returned is result
+    rows = await journal.get_backend_ops_for_write_op('W-backend')
+    assert len(rows) == 1
+    row = rows[0]
+    assert row['success'] == 1
+    assert row['error'] is None
+    assert row['backend'] == 'graphiti'
+    assert row['operation'] == 'update_edge'
+    assert row['causation_id'] == 'cid-backend'
+    assert row['payload'] == '{"edge_uuid": "e1"}'
+    assert row['result_summary'] == str(result)[:500]
+    assert row['duration_ms'] >= 0
+
+
+@pytest.mark.asyncio
+async def test_a_raising_backend_call_propagates_and_journals_one_failure_row(journal):
+    error = ValueError('edge vanished')
+
+    with pytest.raises(ValueError) as raised:
+        await _backend_call(journal, _raises(error))
+
+    assert raised.value is error
+    rows = await journal.get_backend_ops_for_write_op('W-backend')
+    assert len(rows) == 1
+    assert rows[0]['success'] == 0
+    assert rows[0]['error'] == 'ValueError: edge vanished'
+    assert rows[0]['duration_ms'] >= 0
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_backend_call_reraises_and_journals_one_failure_row(journal):
+    with pytest.raises(asyncio.CancelledError):
+        await _backend_call(journal, _raises(asyncio.CancelledError()))
+
+    rows = await journal.get_backend_ops_for_write_op('W-backend')
+    assert len(rows) == 1
+    assert rows[0]['success'] == 0
+    assert rows[0]['error'].startswith('CancelledError')
+
+
+@pytest.mark.asyncio
+async def test_on_landed_runs_once_after_the_call_and_before_its_success_row(
+    journal, monkeypatch,
+):
+    order: list[str] = []
+    log_backend_op = journal.log_backend_op
+
+    async def recording_log_backend_op(**kwargs):
+        order.append('success row' if kwargs['success'] else 'failure row')
+        await log_backend_op(**kwargs)
+
+    monkeypatch.setattr(journal, 'log_backend_op', recording_log_backend_op)
+
+    async def backend():
+        order.append('backend returned')
+        return {'uuid': 'e1'}
+
+    await _backend_call(journal, backend(), on_landed=lambda: order.append('landed'))
+
+    assert order == ['backend returned', 'landed', 'success row']
+
+
+@pytest.mark.asyncio
+async def test_on_landed_never_runs_for_a_failed_call(journal):
+    landed: list[str] = []
+
+    with pytest.raises(RuntimeError):
+        await _backend_call(
+            journal, _raises(RuntimeError('down')), on_landed=lambda: landed.append('landed'),
+        )
+
+    assert landed == []
+
+
+@pytest.mark.asyncio
+async def test_a_probe_that_fails_to_open_is_journaled_and_closes_the_call_unawaited(journal):
+    started: list[str] = []
+
+    async def backend():
+        started.append('started')
+        return {'uuid': 'e1'}
+
+    @contextlib.asynccontextmanager
+    async def broken_probe():
+        raise RuntimeError('probe down')
+        yield
+
+    coro = backend()
+    with pytest.raises(RuntimeError, match='probe down'):
+        await _backend_call(journal, coro, token_probe=broken_probe)
+
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+    assert started == []
+    rows = await journal.get_backend_ops_for_write_op('W-backend')
+    assert len(rows) == 1
+    assert rows[0]['success'] == 0
+    assert rows[0]['error'] == 'RuntimeError: probe down'
+
+
+def _event() -> ReconciliationEvent:
+    return ReconciliationEvent(
+        id='ev-1',
+        type=EventType.memory_updated,
+        source=EventSource.agent,
+        project_id='proj',
+        timestamp=datetime.now(UTC),
+        payload={'edge_uuid': 'e1', 'store': 'graphiti'},
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_unwired_sink_has_no_buffer_and_emits_nothing():
+    sink = EventSink()
+
+    await sink.emit(_event())
+
+    assert sink.buffer is None
+
+
+@pytest.mark.asyncio
+async def test_a_wired_sink_pushes_the_same_event_to_its_buffer():
+    sink = EventSink()
+    buffer = MagicMock()
+    buffer.push = AsyncMock()
+    event = _event()
+
+    sink.wire(buffer)
+    await sink.emit(event)
+
+    assert sink.buffer is buffer
+    buffer.push.assert_awaited_once()
+    assert buffer.push.await_args.args[0] is event

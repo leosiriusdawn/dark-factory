@@ -260,6 +260,7 @@ _ALL_MEMORY_TOOL_SWEEP_CASES = [
     ('get_memory_by_id', {'memory_id': 'm1'}, 'get_memory_by_id'),
     ('get_entity', {'name': 'e'}, 'get_entity'),
     ('get_entity_by_uuid', {'entity_uuid': 'u1'}, 'get_entity_by_uuid'),
+    ('get_edge_by_uuid', {'edge_uuid': 'e1'}, 'get_edge'),
     ('get_episodes', {}, 'get_episodes'),
     ('get_queue_stats', {}, 'durable_queue.get_stats'),
     # Ungated mutators
@@ -272,8 +273,8 @@ _ALL_MEMORY_TOOL_SWEEP_CASES = [
     ('replay_to_graphiti', {}, 'replay_from_store'),
 ]
 
-assert len(_ALL_MEMORY_TOOL_SWEEP_CASES) == 20, (
-    'Sweep must cover exactly the 20 in-scope memory tools (PRD seam S3) — '
+assert len(_ALL_MEMORY_TOOL_SWEEP_CASES) == 21, (
+    'Sweep must cover exactly the 21 in-scope memory tools (PRD seam S3) — '
     'update this table if the in-scope tool count ever changes.'
 )
 
@@ -285,7 +286,7 @@ class TestCompletenessSweepAllMemoryTools:
     Guards the tools not individually B1/B2-tested above, and any tool added
     in the future — canonicalization is the first project_id operation in
     every prologue, ahead of any tool-specific required-arg check, so a
-    path-shaped project_id must short-circuit uniformly across all 20.
+    path-shaped project_id must short-circuit uniformly across all 21.
     """
 
     @pytest.mark.asyncio

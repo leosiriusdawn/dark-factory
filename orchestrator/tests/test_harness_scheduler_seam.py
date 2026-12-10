@@ -364,7 +364,6 @@ class TestFinishStartupCalledBeforeFirstAcquireNext:
         h._dismiss_stale_escalations = AsyncMock()  # type: ignore[method-assign]
         h._start_orphan_l0_reaper = MagicMock()  # type: ignore[method-assign]
         h._start_terminal_status_watcher = MagicMock()  # type: ignore[method-assign]
-        h._tag_task_modules = AsyncMock()  # type: ignore[method-assign]
         h._recover_crashed_tasks = AsyncMock()  # type: ignore[method-assign]
         h._reconcile_lane_checkouts = AsyncMock()  # type: ignore[method-assign]
         h._reconcile_stranded_in_progress = AsyncMock()  # type: ignore[method-assign]

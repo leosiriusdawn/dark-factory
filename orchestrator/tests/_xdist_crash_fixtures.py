@@ -366,6 +366,72 @@ PYTEST_INTERNALERROR_QUOTES_BAILOUT_OUTPUT = (
     + 'INTERNALERROR> AssertionError: maximum crashed workers reached: 4\n'
 )
 
+# task 12697: a nested xdist run's crash notice QUOTED on traceback ``E   ``
+# lines. shared's test_df_defect_plugin.py runs a deliberately crashing
+# ``-n 2`` child, and the OwnTimeExceeded it raised quotes the child's whole
+# stdout under the outer session's ``-q --tb=short``. Abridged from the
+# 2026-12-04 offline-lane detect log, pass 20261204T065210-2ebd03 (detect.log
+# lines 58-96): the report's ``#   | `` prefix is stripped and the ``::`` it
+# had unlinked restored; the ``:123 _run_pytest`` and ``:349
+# run_on_own_time`` frames and the ``^`` caret lines are omitted; the
+# FAILURES and section headers, the outer short summary and the tally are
+# added so the text reads as a whole session.
+NESTED_CRASH_QUOTING_NODEID = (
+    'tests/test_df_defect_plugin.py::TestACrashedRunRecordsNothing'
+    '::test_a_crash_writes_neither_file[xdist]'
+)
+_NESTED_CRASH_TMP = '/tmp/df-pytest-temproots-1000/tmp3sjudc2h/pytest-of-leo/pytest-10/test_a_crash_writes_neither_fi1'
+_NESTED_CRASH_PYTHON = '/home/leo/src/dark-factory/.worktrees/_offline-deep/.venv/bin/python'
+_NESTED_CRASH_OWN_TIME_EXCEEDED = (
+    'shared.testing_own_time.OwnTimeExceeded: after 282.60 s: 7.25 s on a CPU, 42.59 s of run delay'
+    ' and up to 0.00 s more queued for a CPU but not yet credited, leaving 240.01 s as its own,'
+    ' the child in state D, past its 240 s budget'
+)
+_NESTED_CRASH_CHILD_STDOUT = (
+    ' test session starts '.center(80, '='),
+    'platform linux -- Python 3.13.9, pytest-9.0.3, pluggy-1.6.0',
+    f'rootdir: {_NESTED_CRASH_TMP}/crash',
+    'configfile: pytest.ini',
+    'plugins: timeout-2.4.0, cov-7.1.0, xdist-3.8.0, asyncio-1.3.0, anyio-4.13.0, hypothesis-6.156.1',
+    'asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None,'
+    ' asyncio_default_test_loop_scope=function',
+    'created: 2/2 workers',
+    '2 workers [3 items]',
+    '',
+    '..[gw1] node down: Not properly terminated',
+    'F',
+    'replacing crashed worker gw1',
+    ' ' * 73 + '[100%]',
+    ' FAILURES '.center(80, '='),
+    ' tests/test_crash.py '.center(80, '_'),
+    f'[gw1] linux -- Python 3.13.9 {_NESTED_CRASH_PYTHON}',
+    "worker 'gw1' crashed while running 'tests/test_crash.py::test_crash'",
+    f'- generated xml file: {_NESTED_CRASH_TMP}/out/r.xml -',
+    ' short test summary info '.center(80, '='),
+    "FAILED tests/test_crash.py::test_crash - worker 'gw1' crashed while running '...",
+    ' 1 failed, 2 passed in 4.07s '.center(80, '='),
+    '',
+)
+PYTEST_TRACEBACK_QUOTES_NESTED_CRASH_OUTPUT = (
+    ' FAILURES '.center(80, '=') + '\n'
+    + ' TestACrashedRunRecordsNothing.test_a_crash_writes_neither_file[xdist] '.center(80, '_') + '\n'
+    + 'tests/test_df_defect_plugin.py:237: in test_a_crash_writes_neither_file\n'
+    + '    result, out = self._run_crashing(tmp_path, xdist)\n'
+    + 'tests/test_df_defect_plugin.py:231: in _run_crashing\n'
+    + "    result = _run_pytest(project, f'--df-defect-outcomes={out}/o.json', f'--junitxml={out}/r.xml', *xdist)\n"
+    + 'src/shared/testing_own_time.py:311: in wait_on_own_time\n'
+    + '    raise OwnTimeExceeded(budget=budget, reading=reading)\n'
+    + f'E   {_NESTED_CRASH_OWN_TIME_EXCEEDED}\n'
+    + f'E   running {_NESTED_CRASH_PYTHON} -m pytest -p _df_defect_plugin -p no:cacheprovider'
+    + f' --df-defect-outcomes={_NESTED_CRASH_TMP}/out/o.json --junitxml={_NESTED_CRASH_TMP}/out/r.xml -n 2\n'
+    + 'E   its stdout:\n'
+    + ''.join(f'E   {line}\n' for line in _NESTED_CRASH_CHILD_STDOUT)
+    + 'E   its stderr:\n'
+    + ' short test summary info '.center(80, '=') + '\n'
+    + f'FAILED {NESTED_CRASH_QUOTING_NODEID} - {_NESTED_CRASH_OWN_TIME_EXCEEDED}\n'
+    + '1 failed, 1 passed in 290.41s\n'
+)
+
 # task 5492: the multi-module join `verify.py::_aggregate_results` performs —
 # each module leg's test_output joined with '\n' — with the TRUNCATED module
 # NOT last. A completed -q module follows it, so the joined text's FINAL

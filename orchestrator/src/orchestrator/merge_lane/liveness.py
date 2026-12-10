@@ -32,7 +32,7 @@ import logging
 import math
 import os
 import shlex
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -180,10 +180,14 @@ def newest_content_mtime(root: Path) -> float | None:
     query without OS-level change notification (inotify) support.
     :class:`VerifyProgressWatch` invokes this at most once per
     ``INFLIGHT_VERIFY_PROGRESS_PROBE_SECS`` of an in-flight verify, only
-    while the cheaper CPU fingerprint is silent, so its cadence assumes this walk
-    stays cheap relative to the verify — i.e. the worktree's content tree
-    (build/test output, excluding ``.git``) has at most thousands, not
-    millions, of entries. A repo with a much larger generated tree should
+    while the cheaper CPU fingerprint is silent, and the verify walks once
+    more, unconditionally, to seed that watch as it starts (the off-loop
+    walk's wall-clock bound is stated at
+    orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._await_verdict).
+    That cadence assumes this walk stays cheap relative to the verify —
+    i.e. the worktree's content tree (build/test output, excluding
+    ``.git``) has at most thousands, not millions, of entries. A repo
+    with a much larger generated tree should
     widen the caller's probe interval accordingly.
 
     Args:
@@ -264,14 +268,14 @@ class VerifyProgressWatch:
             last_cpu_ticks=cpu_ticks, last_content_mtime=content_mtime,
         )
 
-    def observe(
+    async def observe(
         self,
         now: float,
         *,
         dispatch_live: bool,
         probe_every_secs: float,
-        cpu_ticks: Callable[[], int | None],
-        content_mtime: Callable[[], float | None],
+        cpu_ticks: Callable[[], Awaitable[int | None]],
+        content_mtime: Callable[[], Awaitable[float | None]],
     ) -> VerifyProgressWatch:
         """This watch after one poll at *now*; the probes run only when due."""
         if dispatch_live:
@@ -279,10 +283,10 @@ class VerifyProgressWatch:
         if now - self.last_probe_at < probe_every_secs:
             return self
         probed = dataclasses.replace(self, last_probe_at=now)
-        cpu = cpu_ticks()
+        cpu = await cpu_ticks()
         if cpu is not None and cpu != self.last_cpu_ticks:
             return dataclasses.replace(probed, last_progress_at=now, last_cpu_ticks=cpu)
-        mtime = content_mtime()
+        mtime = await content_mtime()
         if mtime is not None and (self.last_content_mtime is None or mtime > self.last_content_mtime):
             return dataclasses.replace(probed, last_progress_at=now, last_content_mtime=mtime)
         return probed

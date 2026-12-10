@@ -179,7 +179,7 @@ OUTSIDE_THE_SHARED_PASS_DECLARATION = governed_exceptions(
 # derivation was dropped when the ini default was raised 60 -> 300 (for
 # host-contention reasons of its own), because carrying the multiple forward
 # would have set the family ceiling to 1500s on no measurement at all.
-_ABSOLUTE_FLOOR_SECONDS = 1800
+_ABSOLUTE_FLOOR_SECONDS = 2340
 
 # Resolved from _orch_helpers' shared anchor, which is itself resolved from
 # THAT file and never from the process CWD: merge-verify runs pytest from the

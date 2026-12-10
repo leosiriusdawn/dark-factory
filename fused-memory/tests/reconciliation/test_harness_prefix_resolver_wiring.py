@@ -99,8 +99,7 @@ async def test_the_server_may_be_scoped_to_every_known_project(tmp_path: Path):
 
 
 def test_a_stage_sends_its_project_on_the_escalation_connection():
-    stage = make_consolidator(project_id='reify')
-    stage._escalation_url = 'http://127.0.0.1:8103/mcp'
+    stage = make_consolidator(project_id='reify', escalation_url='http://127.0.0.1:8103/mcp')
 
     entry = stage._build_mcp_config()['mcpServers']['escalation']
 

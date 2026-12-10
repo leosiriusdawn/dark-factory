@@ -314,7 +314,7 @@ class TestAmbiguousReferentsAreRecordedNotGuessed:
 class TestMetadataBridgeAcceptedShapes:
     """``metadata['task_id']`` bridges the ambient harness task into a referent.
 
-    ``_normalize_task_id_metadata`` (services/memory_service.py) documents this
+    ``services/memory_metadata_policy.py::normalize_task_id_metadata`` documents this
     path as carrying a SCALAR int or str, str-coerced at the write boundary, so
     those are the shapes the bridge accepts. Label spellings go through β's
     ``parse_node_name`` first, at zero vocabulary cost.
@@ -435,7 +435,7 @@ class TestMetadataBridgeDropsUnusableValues:
         assert resolution.source == 'none'
 
     def test_a_non_scalar_task_id_is_never_str_coerced_into_a_garbage_referent(self):
-        """``_normalize_task_id_metadata`` flags list/tuple values as out of
+        """``memory_metadata_policy.py::normalize_task_id_metadata`` flags list/tuple values as out of
         contract precisely because they would ``str()``-coerce to a Python
         repr; the bridge must drop them, never mint ``'[5040, 5149]'``."""
         resolution = resolve_referents(

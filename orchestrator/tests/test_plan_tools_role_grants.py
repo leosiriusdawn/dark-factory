@@ -189,16 +189,20 @@ def test_the_plan_tools_family_is_exactly_the_roles_tested_here():
                 'create_plan', 'add_plan_step', 'confirm_plan', 'supersede_design_decision',
                 'record_premise_correction',
             },
-            {'mark_step_done', 'record_step_deviation'}, id='architect',
+            {'mark_step_done', 'record_step_deviation', 'close_grant_step_unchanged'}, id='architect',
         ),
         pytest.param(
-            IMPLEMENTER, {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file'},
+            IMPLEMENTER,
+            {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file', 'close_grant_step_unchanged'},
             {'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction'},
             id='implementer',
         ),
         pytest.param(
             DEBUGGER, {'mark_step_done', 'record_step_deviation', 'report_missing_plan_file'},
-            {'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction'},
+            {
+                'create_plan', 'confirm_plan', 'supersede_design_decision', 'record_premise_correction',
+                'close_grant_step_unchanged',
+            },
             id='debugger',
         ),
         pytest.param(

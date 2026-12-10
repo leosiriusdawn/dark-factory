@@ -25,12 +25,20 @@ import logging
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 
 import pytest
 from _fake_systemctl import fake_systemctl as fake_systemctl
 from _fake_systemctl import recorded_calls
 from _fake_systemd_run import fake_systemd_run as fake_systemd_run
+from _verify_scope_sweep_rig import (
+    CURRENT_STAMP_USEC,
+    INCARNATION_START,
+    PREDECESSOR_STAMP_USEC,
+    show_reply,
+    signals_sent_to,
+)
 from shared.proc_group import pid_running
 from shared.verify_scope_tag import parse_verify_scope_unit, scope_tag_for
 
@@ -134,11 +142,12 @@ case "$2" in
     echo '{unit_b} loaded active running Verify B'
     echo '{sibling} loaded active running Sibling verify'
     exit 0;;
+  show) {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
   is-active) echo inactive; exit 3;;
 esac
 """)
 
-        report = await verify.reap_leftover_verify_scopes(tmp_path)
+        report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
 
         assert report.reaped == (unit_a, unit_b), report
         assert report.enumeration_failure is None, report
@@ -165,7 +174,7 @@ esac
         root.mkdir()
         _script_systemctl(tmp_path, monkeypatch, 'case "$2" in list-units) exit 0;; esac\n')
 
-        await verify.reap_leftover_verify_scopes(root)
+        await verify.reap_leftover_verify_scopes(root, INCARNATION_START)
 
         enum = next(c for c in recorded_calls(fake_systemctl) if c[1] == 'list-units')
         assert enum[-1] == f'df-verify-{scope_tag_for(root)}-*.scope', enum
@@ -188,6 +197,7 @@ case "$2" in
     echo '{dead} loaded active running Verify dead'
     echo '{alive} loaded active running Verify alive'
     exit 0;;
+  show) {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
   is-active)
     if [ "$3" = '{alive}' ]; then echo active; exit 0; fi
     echo inactive; exit 3;;
@@ -195,7 +205,7 @@ esac
 """)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
-            report = await verify.reap_leftover_verify_scopes(tmp_path)
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
 
         assert report.reaped == (dead,), report
         assert report.survivors == (alive,), report
@@ -219,7 +229,7 @@ esac
 """)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
-            report = await verify.reap_leftover_verify_scopes(tmp_path)
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
 
         assert report.reaped == (), report
         failure = report.enumeration_failure
@@ -247,7 +257,7 @@ esac
         monkeypatch.setenv('PATH', f'{badctl}{os.pathsep}{fake_systemd_run_bin}')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
-            report = await verify.reap_leftover_verify_scopes(tmp_path)
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
 
         failure = report.enumeration_failure
         assert failure is not None, report
@@ -264,7 +274,7 @@ esac
         _script_systemctl(tmp_path, monkeypatch, 'case "$2" in list-units) exit 0;; esac\n')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
-            report = await verify.reap_leftover_verify_scopes(tmp_path)
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
 
         assert report == verify.VerifyScopeReapReport()
         assert _warnings(caplog) == []
@@ -277,7 +287,7 @@ esac
         empty.mkdir()
         monkeypatch.setenv('PATH', str(empty))
 
-        report = await verify.reap_leftover_verify_scopes(tmp_path)
+        report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
 
         assert report == verify.VerifyScopeReapReport()
 
@@ -323,11 +333,12 @@ esac
         _script_systemctl(tmp_path, monkeypatch, f"""
 case "$2" in
   list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  show) {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
   is-active) {print_token}; {print_stderr}; exit {rc};;
 esac
 """)
 
-        report = await verify.reap_leftover_verify_scopes(tmp_path)
+        report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
 
         buckets = {
             'reaped': report.reaped,
@@ -348,18 +359,175 @@ esac
         _script_systemctl(tmp_path, monkeypatch, f"""
 case "$2" in
   list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  show) {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0;;
   is-active) echo 'Failed to connect to bus' >&2; exit 1;;
 esac
 """)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
-            report = await verify.reap_leftover_verify_scopes(tmp_path)
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
 
         assert unit not in report.reaped, report
         assert any(
             unit in m and 'Failed to connect to bus' in m for m in _warnings(caplog)
         ), _warnings(caplog)
 
+
+    @pytest.mark.asyncio
+    async def test_scope_started_after_the_incarnation_began_is_spared(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        """A same-tag scope that became active after this incarnation began is
+        this incarnation's own live verify, launched by a startup service
+        before the sweep ran (task 3501): it is spared, never killed."""
+        tag = scope_tag_for(tmp_path)
+        old = f'df-verify-{tag}-01d01d01d01d.scope'
+        new = f'df-verify-{tag}-0e00e00e00e0.scope'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units)
+    echo '{old} loaded active running Verify old'
+    echo '{new} loaded active running Verify new'
+    exit 0;;
+  show)
+    if [ "$3" = '{old}' ]; then {show_reply(PREDECESSOR_STAMP_USEC)}; exit 0; fi
+    {show_reply(CURRENT_STAMP_USEC)}; exit 0;;
+  is-active) echo inactive; exit 3;;
+esac
+""")
+
+        report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
+
+        assert report.reaped == (old,), report
+        assert report.spared == (new,), report
+        assert signals_sent_to(new, recorded_calls(fake_systemctl)) == []
+
+    @pytest.mark.parametrize(
+        ('stamp', 'load_state', 'rc', 'stderr', 'bucket'),
+        [
+            (PREDECESSOR_STAMP_USEC, 'loaded', 0, '', 'reaped'),
+            (INCARNATION_START.monotonic_usec - 1, 'loaded', 0, '', 'reaped'),
+            (INCARNATION_START.monotonic_usec, 'loaded', 0, '', 'spared'),
+            (CURRENT_STAMP_USEC, 'loaded', 0, '', 'spared'),
+            (0, 'loaded', 0, '', 'undated'),
+            (None, 'loaded', 1, 'Failed to connect to bus', 'undated'),
+            ('banana', 'loaded', 0, '', 'undated'),
+            (0, 'not-found', 0, '', 'vanished'),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_activation_stamp_decides_the_origin_bucket(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        fake_systemctl: Path, fake_systemd_run: Path,
+        stamp: object, load_state: str, rc: int, stderr: str, bucket: str,
+    ) -> None:
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        print_stamp = ':' if stamp is None else show_reply(stamp, load_state)
+        print_stderr = f"echo '{stderr}' >&2" if stderr else ':'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  show) {print_stamp}; {print_stderr}; exit {rc};;
+  is-active) echo inactive; exit 3;;
+esac
+""")
+
+        report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
+
+        buckets = {
+            'reaped': report.reaped,
+            'survivors': report.survivors,
+            'unconfirmed': report.unconfirmed,
+            'spared': report.spared,
+            'undated': report.undated,
+            'vanished': report.vanished,
+        }
+        assert buckets == {
+            name: (unit,) if name == bucket else () for name in buckets
+        }, report
+        if bucket in ('spared', 'undated', 'vanished'):
+            assert signals_sent_to(unit, recorded_calls(fake_systemctl)) == []
+
+    @pytest.mark.asyncio
+    async def test_undated_scope_is_warned_with_the_probe_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  show) echo 'Failed to connect to bus' >&2; exit 1;;
+  is-active) echo inactive; exit 3;;
+esac
+""")
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
+
+        assert report.undated == (unit,), report
+        assert any(
+            unit in m and 'Failed to connect to bus' in m for m in _warnings(caplog)
+        ), _warnings(caplog)
+
+    @pytest.mark.asyncio
+    async def test_undated_warning_names_the_unreadable_stamp(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        """A probe that succeeded but printed an unreadable stamp has no
+        stderr to show, so the warning names what it printed."""
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  show) {show_reply('banana')}; exit 0;;
+  is-active) echo inactive; exit 3;;
+esac
+""")
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
+
+        assert report.undated == (unit,), report
+        assert any(unit in m and 'banana' in m for m in _warnings(caplog)), _warnings(caplog)
+
+    @pytest.mark.asyncio
+    async def test_scope_gone_before_its_probe_is_neither_killed_nor_warned(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        fake_systemctl: Path, fake_systemd_run: Path,
+    ) -> None:
+        """A live verify of this incarnation can finish and be collected
+        between the listing and its probe; systemd then no longer knows it."""
+        unit = f'df-verify-{scope_tag_for(tmp_path)}-abc123abc123.scope'
+        _script_systemctl(tmp_path, monkeypatch, f"""
+case "$2" in
+  list-units) echo '{unit} loaded active running Verify'; exit 0;;
+  show) {show_reply(0, 'not-found')}; exit 0;;
+esac
+""")
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify'):
+            report = await verify.reap_leftover_verify_scopes(tmp_path, INCARNATION_START)
+
+        assert report.vanished == (unit,), report
+        assert report.undated == (), report
+        assert signals_sent_to(unit, recorded_calls(fake_systemctl)) == []
+        assert _warnings(caplog) == []
+
+
+class TestIncarnationStart:
+    def test_incarnation_start_now_is_monotonic_microseconds(self) -> None:
+        """The cutoff is on CLOCK_MONOTONIC in microseconds, the clock and unit
+        systemd stamps ActiveEnterTimestampMonotonic on."""
+        before = time.monotonic_ns() // 1000
+        start = verify.IncarnationStart.now()
+        after = time.monotonic_ns() // 1000
+        assert before <= start.monotonic_usec <= after
 
 def _script_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str) -> None:
     """Make the fake ``systemctl`` source *body* on each call (``$2`` is the
