@@ -4,6 +4,7 @@ import ast
 import asyncio
 import pathlib
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _ast_guard import imported_names_from, parse_python_module
@@ -11,15 +12,19 @@ from _fm_helpers import _make_rate_limit_error, make_insufficient_quota_error, w
 from _leaf_import_guard import imported_modules
 
 from fused_memory.models.enums import SourceStore
+from fused_memory.models.scope import Scope
 from fused_memory.services import store_records
 from fused_memory.services.store_records import (
+    count_memories_by_metadata,
     edge_to_dict,
+    get_memories_by_metadata,
+    get_memory_by_id,
     is_rate_limit_or_quota_error,
     metadata_row_text,
     serialize_temporal,
     store_failure_diagnostics,
 )
-from fused_memory.utils.mem0_content_keys import MEM0_CONTENT_KEYS
+from fused_memory.utils.mem0_content_keys import MEM0_CONTENT_KEYS, mem0_payload_text
 
 STORE_RECORDS = pathlib.Path(store_records.__file__)
 
@@ -246,6 +251,90 @@ class TestStoreFailureDiagnosticsHelper:
         assert 'cypher boom' in diag['error']
         assert diag['query_len'] == len('dup nodes q')
         assert diag['project_id'] == 'reify'
+
+
+def _mem0_reads_double() -> MagicMock:
+    mem0 = MagicMock()
+    mem0.get_point_by_id = AsyncMock(return_value=None)
+    mem0.count_by_metadata = AsyncMock(return_value=0)
+    mem0.scroll_by_metadata = AsyncMock(return_value=[])
+    return mem0
+
+
+class TestMem0RecordReads:
+    """The deterministic Mem0 reads: a point by id, and a count or scroll by metadata equality."""
+
+    @pytest.mark.asyncio
+    async def test_get_memory_by_id_returns_the_text_and_the_full_payload(self):
+        mem0 = _mem0_reads_double()
+        payload = {'memory': 'the text', 'category': 'procedural_knowledge', 'agent_id': 'a'}
+        mem0.get_point_by_id.return_value = payload
+
+        result = await get_memory_by_id(mem0, 'proj', 'mem-1')
+
+        assert result == {'id': 'mem-1', 'content': mem0_payload_text(payload), 'metadata': payload}
+        assert result['content'] == 'the text'
+        mem0.get_point_by_id.assert_awaited_once_with('mem-1', Scope(project_id='proj'))
+
+    @pytest.mark.asyncio
+    async def test_get_memory_by_id_returns_none_when_the_point_is_absent(self):
+        mem0 = _mem0_reads_double()
+
+        assert await get_memory_by_id(mem0, 'proj', 'missing') is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('backend_method', 'call'),
+        [
+            ('get_point_by_id', lambda mem0: get_memory_by_id(mem0, 'proj', 'mem-1')),
+            ('count_by_metadata', lambda mem0: count_memories_by_metadata(mem0, 'proj', {'k': 'v'})),
+            ('scroll_by_metadata', lambda mem0: get_memories_by_metadata(mem0, 'proj', {'k': 'v'})),
+        ],
+        ids=['get_memory_by_id', 'count_memories_by_metadata', 'get_memories_by_metadata'],
+    )
+    async def test_a_backend_timeout_propagates(self, backend_method, call):
+        mem0 = _mem0_reads_double()
+        getattr(mem0, backend_method).side_effect = TimeoutError('qdrant read timed out')
+
+        with pytest.raises(TimeoutError):
+            await call(mem0)
+
+    @pytest.mark.asyncio
+    async def test_count_normalises_an_int_task_id_on_a_copy(self):
+        mem0 = _mem0_reads_double()
+        mem0.count_by_metadata.return_value = 3
+        filters = {'task_id': 42, 'kind': 'marker'}
+
+        assert await count_memories_by_metadata(mem0, 'proj', filters) == 3
+
+        mem0.count_by_metadata.assert_awaited_once_with(
+            Scope(project_id='proj'), {'task_id': '42', 'kind': 'marker'},
+        )
+        assert filters == {'task_id': 42, 'kind': 'marker'}
+
+    @pytest.mark.asyncio
+    async def test_get_normalises_an_int_task_id_on_a_copy(self):
+        mem0 = _mem0_reads_double()
+        rows = [{'id': 'u', 'created_at': None, 'metadata': {'task_id': '42'}}]
+        mem0.scroll_by_metadata.return_value = rows
+        filters = {'task_id': 42}
+
+        assert await get_memories_by_metadata(mem0, 'proj', filters) == rows
+
+        scope, handed, _limit = mem0.scroll_by_metadata.await_args.args
+        assert scope == Scope(project_id='proj')
+        assert handed == {'task_id': '42'}
+        assert filters == {'task_id': 42}
+
+    @pytest.mark.asyncio
+    async def test_get_passes_the_limit_through_defaulting_to_1000(self):
+        mem0 = _mem0_reads_double()
+
+        await get_memories_by_metadata(mem0, 'proj', {'k': 'v'})
+        await get_memories_by_metadata(mem0, 'proj', {'k': 'v'}, limit=7)
+
+        limits = [call.args[2] for call in mem0.scroll_by_metadata.await_args_list]
+        assert limits == [1000, 7]
 
 
 def test_store_records_imports_nothing_from_memory_service():
