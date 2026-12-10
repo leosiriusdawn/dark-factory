@@ -36,6 +36,7 @@ from _fake_systemd_scopes import fake_scope_systemd as fake_scope_systemd
 from shared.proc_group import pid_running
 from shared.testing_fake_clock import FakeClock
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
+from shared.verify_scope_tag import scope_tag_for, verify_scope_unit_name
 
 from orchestrator.verify_scope_registry import (
     ScopeRun,
@@ -121,7 +122,13 @@ class TestScopeRunLifecycle:
         assert calls(fake_scope_systemd) == [f'--user is-active {unit}']
         assert not [r for r in caplog.records if unit in r.getMessage()]
 
-    @pytest.mark.parametrize('unit', ['orchestrator-reify.service', 'df-verify-x.service'])
+    @pytest.mark.parametrize('unit', [
+        'orchestrator-reify.service',
+        'df-verify-x.service',
+        'df-verify-x.scope',
+        'df-verify-t7805-abcdefabcdef.scope',
+        'df-verify-Proj-0000beef-abcdefabcdef.scope',
+    ])
     def test_record_refuses_a_name_outside_the_verify_scope_namespace(
         self, unit: str, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
     ):
@@ -130,6 +137,15 @@ class TestScopeRunLifecycle:
             run.record(unit)
         run.close()
         assert not [c for c in calls(fake_scope_systemd) if ' kill ' in c or ' stop ' in c]
+
+    def test_record_accepts_the_name_verify_builds(
+        self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,
+    ):
+        run = ScopeRun.open(registry_dir(tmp_path), project='proj-a')
+        try:
+            run.record(verify_scope_unit_name(scope_tag_for(tmp_path), 'abcdefabcdef'))
+        finally:
+            run.close()
 
     def test_stop_all_then_close_stops_each_scope_once(
         self, tmp_path: Path, fake_scope_systemd: FakeScopeSystemd,

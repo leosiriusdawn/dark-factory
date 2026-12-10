@@ -42,6 +42,7 @@ from shared.testing_own_time import (
     exited_unreaped,
     wait_on_own_time,
 )
+from shared.verify_scope_tag import verify_scope_unit_name
 
 _ORCHESTRATOR_SRC = Path(__file__).resolve().parent.parent / 'src'
 
@@ -50,6 +51,7 @@ _ORCHESTRATOR_SRC = Path(__file__).resolve().parent.parent / 'src'
 # still fails the wait.
 PID_EXIT_BOUND_SECS = 20.0
 CHILD_OWN_TIME_BUDGET_SECS = 30.0
+FAKE_SCOPE_TAG = 't7805-0000beef'
 
 
 @dataclass(frozen=True)
@@ -140,7 +142,7 @@ def calls(fake: FakeScopeSystemd) -> list[str]:
 
 
 def fresh_unit() -> str:
-    return f'df-verify-t7805-{uuid.uuid4().hex[:12]}.scope'
+    return verify_scope_unit_name(FAKE_SCOPE_TAG, uuid.uuid4().hex[:12])
 
 
 def orphan_command(pidfile: Path) -> str:
@@ -205,10 +207,11 @@ _SCOPE_OWNER_SCRIPT = '''
 import subprocess, sys, uuid
 from pathlib import Path
 from orchestrator.verify_scope_registry import ScopeRun
+from shared.verify_scope_tag import verify_scope_unit_name
 
-directory, project, pidfile, command = sys.argv[1:5]
+directory, project, pidfile, command, tag = sys.argv[1:6]
 run = ScopeRun.open(Path(directory), project=project)
-unit = f'df-verify-t7805-{uuid.uuid4().hex[:12]}.scope'
+unit = verify_scope_unit_name(tag, uuid.uuid4().hex[:12])
 run.record(unit)
 subprocess.run(
     ['systemd-run', '--user', '--scope', f'--unit={unit}', '/bin/bash', '-c', command],
@@ -238,6 +241,7 @@ def start_scope_owner(
         [
             sys.executable, '-c', _SCOPE_OWNER_SCRIPT,
             str(directory), project, str(orphan_pidfile), orphan_command(orphan_pidfile),
+            FAKE_SCOPE_TAG,
         ],
         env=child_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True,
