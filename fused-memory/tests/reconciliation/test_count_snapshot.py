@@ -1,6 +1,9 @@
 """Tests for the stale count-snapshot correction filter in fused_memory.reconciliation.flag_filters.count_snapshot."""
 from __future__ import annotations
 
+import pytest
+from shared.task_statuses import TaskStatus
+
 # ---------------------------------------------------------------------------
 # task-1786 step-1 — filter_stale_count_snapshot_corrections
 # ---------------------------------------------------------------------------
@@ -326,3 +329,22 @@ class TestFilterStaleCountSnapshotCorrections:
             'Collapsed-to-one-distinct-group case must be KEPT (fail-open), not raise IndexError; '
             f'filter returned {result!r}'
         )
+
+    @pytest.mark.parametrize(
+        'status_word',
+        [s.value for s in TaskStatus] + ['infra_hold'],
+    )
+    def test_drops_stale_correction_for_every_task_status_word(self, status_word: str):
+        """(DROP) A status word BETWEEN the integers still lets both groups be extracted."""
+        from fused_memory.reconciliation.flag_filters.count_snapshot import (
+            filter_stale_count_snapshot_corrections,
+        )
+
+        flag = self._make_flag(
+            description=(
+                f'snapshot reports 12 {status_word} / 40 pending but is off by 1; '
+                f'should be 13 {status_word} / 41 pending'
+            ),
+        )
+
+        assert filter_stale_count_snapshot_corrections([flag]) == []
