@@ -66,6 +66,15 @@ UNSET_AGENT_ID = '<unset>'
 #:     grep 'memory_metadata.schema_warning' | grep -v code=unknown_key
 CENSUS_ANCHOR = 'memory_metadata.schema_warning'
 
+#: The rejection grep anchor: one line per write ``enforce`` refused.
+#:
+#: CONTRACT-FIXED like :data:`CENSUS_ANCHOR` — **never rename this token.**
+#: It is what counts refusals apart from warn-mode census lines, which a
+#: refused write also emits::
+#:
+#:     grep 'memory_metadata.rejected'
+REJECTION_ANCHOR = 'memory_metadata.rejected'
+
 
 def emit_schema_warnings(
     violations: Sequence[MetadataViolation],
@@ -98,6 +107,28 @@ def emit_schema_warnings(
             violation.key,
             violation.message,
         )
+
+
+def emit_rejection(
+    codes: Sequence[str],
+    *,
+    project_id: str,
+    agent_id: str | None,
+) -> None:
+    """Emit ONE WARNING line recording a write that ``enforce`` refused.
+
+    Called immediately before each enforce raise site in
+    ``services/memory_metadata_policy.py``.  Each refused write raises once,
+    so it emits exactly one line.  *codes* are joined in order with
+    duplicates dropped.
+    """
+    logger.warning(
+        '%s project_id=%s agent_id=%s codes=%s',
+        REJECTION_ANCHOR,
+        project_id,
+        agent_id if agent_id else UNSET_AGENT_ID,
+        ','.join(dict.fromkeys(codes)),
+    )
 
 
 # ---------------------------------------------------------------------------

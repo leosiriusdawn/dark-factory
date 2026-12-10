@@ -28,6 +28,7 @@ from fused_memory.reconciliation.recon_pool_map import (
 from fused_memory.services.completion_claim_gate import UNVERIFIED_CLAIM_TAG
 from fused_memory.services.memory_metadata_census import (
     UnknownKeyStormDetector,
+    emit_rejection,
     emit_schema_warnings,
     file_unknown_key_storm_escalation,
 )
@@ -580,7 +581,11 @@ async def apply_memory_metadata_validation(
             )
 
         if config.enforce and any(v.fatal for v in violations):
-            raise MemoryMetadataValidationError([v for v in violations if v.fatal])
+            fatal = [v for v in violations if v.fatal]
+            emit_rejection(
+                [v.code for v in fatal], project_id=project_id, agent_id=agent_id
+            )
+            raise MemoryMetadataValidationError(fatal)
 
     await check_canonical_uniqueness(
         meta,
@@ -681,8 +686,8 @@ async def check_canonical_uniqueness(
       unavailable would be strictly worse than the duplicate it is trying to
       prevent, and would contradict this seam's promise that everything but
       the enforce-raise is best-effort;
-    * ``enforce = True`` → FAIL CLOSED: the original backend error is
-      re-raised.  An operator who turned enforcement on asked for the
+    * ``enforce = True`` → FAIL CLOSED: one ``memory_metadata.rejected``
+      line is emitted and the original backend error is re-raised.  An operator who turned enforcement on asked for the
       invariant to hold; admitting an unverifiable canonical would be the
       silent fail-soft the house norm forbids.  The error surfaces as
       itself (bare ``raise``, traceback intact) rather than being dressed up
@@ -881,6 +886,11 @@ async def check_canonical_uniqueness(
             f'{type(exc).__name__}: {exc}',
         )
         if config.enforce:
+            emit_rejection(
+                ['canonical_uniqueness_check_unavailable'],
+                project_id=project_id,
+                agent_id=agent_id,
+            )
             raise
         return
 
@@ -893,14 +903,20 @@ async def check_canonical_uniqueness(
         project_id=project_id, topic=topic, incumbent_id=incumbent_id
     )
 
+    # Censused in BOTH modes, so an enforce-mode duplicate leaves the same
+    # census line a warn-mode one does; warn mode then lets the write proceed.
+    _census('canonical_uniqueness_violation', str(error))
+
     # `config.enforce` is read PER CALL off the shared config object, never
     # captured, so a config edit takes effect on the next write — the same
     # note this seam already makes about the shape-check enforce flag.
     if config.enforce:
+        emit_rejection(
+            ['canonical_uniqueness_violation'],
+            project_id=project_id,
+            agent_id=agent_id,
+        )
         raise error
-
-    # Warn mode: census the violation and let the write proceed.
-    _census('canonical_uniqueness_violation', str(error))
 
 
 def strip_recon_pool_from_non_cycle_summary(
