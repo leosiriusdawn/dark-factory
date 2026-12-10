@@ -349,6 +349,7 @@ class ReviewCheckpoint:
             cost_store=self.cost_store,
         )
         backend = getattr(self.config.backends, 'deep_reviewer', 'claude')
+        isolation = invocation_scope(self.config, DEEP_REVIEWER)
         try:
             result = await invoke_with_cap_retry(
                 usage_gate=self.usage_gate,
@@ -363,7 +364,8 @@ class ReviewCheckpoint:
                 allowed_tools=DEEP_REVIEWER.allowed_tools or None,
                 disallowed_tools=DEEP_REVIEWER.disallowed_tools or None,
                 mcp_config=mcp_config,
-                strict_mcp_config=invocation_scope(self.config, DEEP_REVIEWER).strict_mcp_config,
+                strict_mcp_config=isolation.strict_mcp_config,
+                claude_md_in_system_prompt=isolation.claude_md_in_system_prompt,
                 effort=decision.effort,
                 backend=backend,
                 work_class=WorkClass(
