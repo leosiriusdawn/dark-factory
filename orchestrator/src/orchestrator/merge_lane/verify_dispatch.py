@@ -588,7 +588,7 @@ class VerifyDispatcher:
         """Re-merge *item* onto *claim*; when that raises, a merger holding
         *held_by_merger*'s commit (D2) re-points at the live tip."""
         try:
-            return await self._remerge.remerge(item.request, item.started_monotonic, claim)
+            return await self._remerge.remerge(item, claim)
         except BaseException:
             self._merger.notify_merger_of_dead((held_by_merger.merge_result.merge_commit or '',))
             raise

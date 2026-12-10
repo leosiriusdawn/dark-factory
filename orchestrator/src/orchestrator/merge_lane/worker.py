@@ -203,6 +203,7 @@ from orchestrator.merge_lane.post_merge_verify import (
     run_post_merge_verify,
 )
 from orchestrator.merge_lane.rebased_head import (
+    carry_cas_retries,
     is_gate_reanchor,
     rebased_head_commits,
     rebased_head_item,
@@ -6645,7 +6646,7 @@ class SpeculativeMergeWorker:
                 emit_stale_discard=lambda task_id, reason, anchor: self._emit_speculative(
                     EventType.speculative_discard, task_id, reason=reason, **anchor.to_wire(),
                 ),
-                remerge=lambda req, started, claim: self._remerge(req, started, claim=claim),
+                remerge=lambda item, claim: self._remerge_built_item(item, claim=claim),
                 dispatch_anchor=lambda item, main: self._dispatch_anchor(item, main),
             ),
             main_tip=MainTip(
@@ -13385,6 +13386,14 @@ class SpeculativeMergeWorker:
             raise
         return dataclasses.replace(item, remerge_base=claim.anchor, permit=claim.permit)
 
+    async def _remerge_built_item(
+        self, item: SpeculativeItem, *, claim: RemergeClaim,
+    ) -> SpeculativeItem:
+        """Re-merge *item*'s request onto *claim*; the replacement keeps the CAS retries the request spent."""
+        return carry_cas_retries(
+            await self._remerge(item.request, item.started_monotonic, claim=claim), prior=item,
+        )
+
     async def _remerge_inner(
         self,
         req: MergeRequest,
@@ -14262,7 +14271,7 @@ class SpeculativeMergeWorker:
         )
         self._record_item_commit_dead(item, DeadBaseSite.ADOPTION_VOID, doomed=doomed)
         # Re-anchor on the live frontier tip, else main: plans/merge-lane-policy-prd.md D1.
-        _remerged = await self._remerge(item.request, item.started_monotonic, claim=claim)
+        _remerged = await self._remerge_built_item(item, claim=claim)
         self._note_transition(
             req.request_id, ItemLifecycleState.MERGING,
             ItemLifecycleState.REDISPATCH_PARKED, live_obj=_remerged,
@@ -15219,9 +15228,7 @@ class SpeculativeMergeWorker:
                     entry, await self._main_sha_or_empty('RUNNER_UNAVAILABLE re-merge'),
                     doomed=_ru_doomed,
                 )
-                _remerged_ru = await self._remerge(
-                    entry.item.request, entry.item.started_monotonic, claim=_ru_claim,
-                )
+                _remerged_ru = await self._remerge_built_item(entry.item, claim=_ru_claim)
                 self._note_transition(
                     req.request_id, ItemLifecycleState.MERGING,
                     ItemLifecycleState.REDISPATCH_PARKED, live_obj=_remerged_ru,
@@ -16009,9 +16016,7 @@ class SpeculativeMergeWorker:
             self._note_transition(rid, from_state, ItemLifecycleState.MERGING, live_obj=entry)
         # Re-anchor on the live frontier tip, else main: plans/merge-lane-policy-prd.md D1.
         claim = self._claim_with_entry_permit(entry, await self._main_sha_or_empty(reader))
-        remerged = await self._remerge(
-            entry.item.request, entry.item.started_monotonic, claim=claim,
-        )
+        remerged = await self._remerge_built_item(entry.item, claim=claim)
         if from_state is not None:
             self._note_transition(
                 rid, ItemLifecycleState.MERGING,

@@ -143,8 +143,8 @@ class DispatchRemerge:
     claim_remerge_base: Callable[[RealMergeItem, str, SpecPermit | None], RemergeClaim]
     emit_stale_discard: Callable[[str, str, RemergeBase], None]
     """``(task_id, reason, anchor)``: the ``speculative_discard`` row of a stale merge."""
-    remerge: Callable[[MergeRequest, float | None, RemergeClaim], Awaitable[SpeculativeItem]]
-    """``(req, started_monotonic, claim)``: re-merge *req* onto the claim's anchor."""
+    remerge: Callable[[RealMergeItem, RemergeClaim], Awaitable[SpeculativeItem]]
+    """``(item, claim)``: re-merge *item*'s request onto the claim's anchor, keeping the CAS retries it spent."""
     dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
     """(item, main_sha): the base policy for *item* and whether its tree lacks the live tip (merge_lane/remerge_base.py::dispatch_anchor)"""
 

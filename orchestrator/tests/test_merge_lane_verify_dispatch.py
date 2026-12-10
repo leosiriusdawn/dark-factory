@@ -192,8 +192,8 @@ class _Ports:
         self.record('main_sha_or_empty', reader)
         return self.main
 
-    async def _remerge(self, req: MergeRequest, started: float | None, claim: RemergeClaim) -> Any:
-        self.record('remerge', req.task_id)
+    async def _remerge(self, item: RealMergeItem, claim: RemergeClaim) -> Any:
+        self.record('remerge', item.request.task_id)
         replacement = self.remerged if self.remerge_with is None else await self.remerge_with(claim)
         self.replacements.append(replacement)
         return replacement

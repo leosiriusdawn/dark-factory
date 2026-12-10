@@ -65,8 +65,9 @@ def carry_cas_retries(replacement: SpeculativeItem, *, prior: SpeculativeItem) -
 
     Only the budget travels, because ``gate_rebase_of`` names a commit the re-merge discarded.
     """
-    if isinstance(replacement, RealMergeItem) and isinstance(prior, RealMergeItem):
-        return dataclasses.replace(replacement, cas_retries=prior.cas_retries)
+    match replacement, prior:
+        case RealMergeItem(), RealMergeItem(cas_retries=spent):
+            return dataclasses.replace(replacement, cas_retries=spent)
     return replacement
 
 
