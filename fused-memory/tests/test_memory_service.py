@@ -54,6 +54,7 @@ from fused_memory.services.queued_writes import (
     QueuedMem0Fact,
 )
 from fused_memory.services.write_journal import Mem0IntentStatus
+from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
 
 pytestmark = pytest.mark.medium
 
@@ -9201,6 +9202,149 @@ class TestMemoryMetadataValidationAtSeam:
         service.config.memory_metadata.enforce = True
         with pytest.raises(MemoryMetadataValidationError):
             await _mm_write(service, 'add_memory', metadata={'topic': _MM_UNFOLDABLE_TOPIC})
+
+
+def _mm_census_messages(caplog, code):
+    """The full census messages carrying ``code=<code>``."""
+    return [
+        record.getMessage() for record in caplog.records
+        if 'memory_metadata.schema_warning' in record.getMessage()
+        and f'code={code}' in record.getMessage().split()
+    ]
+
+
+class TestTopicSlugFoldAtSeam:
+    """A fixable topic spelling is folded to its slug, not refused (3626 ruling E).
+
+    Fold, then shape, then uniqueness: every later check sees the slug. An
+    unfoldable value is still judged exactly as before.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('enforce', [False, True])
+    @pytest.mark.parametrize(('raw', 'folded'), [
+        ('foo_bar', 'foo-bar'),
+        ('foo.bar', 'foo-bar'),
+        ('foo bar', 'foo-bar'),
+        ('FooBar', 'foobar'),
+    ])
+    async def test_a_fixable_topic_is_folded_and_lands(
+        self, service, entry_point, enforce, raw, folded, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = enforce
+
+        await _mm_write(service, entry_point, metadata={'topic': raw})
+
+        _mm_backend_mock(service, entry_point).assert_awaited_once()
+        assert _mm_backend_meta(service, entry_point)['topic'] == folded
+        codes = _mm_census_codes(caplog)
+        assert codes.count('topic_slug_folded') == 1
+        assert 'invalid_topic_slug' not in codes
+        [line] = _mm_census_messages(caplog, 'topic_slug_folded')
+        assert 'project_id=dark_factory' in line
+        assert 'agent_id=claude-task-3195' in line
+        assert raw in line
+        assert folded in line
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('topic', [_MM_UNFOLDABLE_TOPIC, 'a' * (TOPIC_SLUG_MAX_LEN + 1)])
+    async def test_an_unfoldable_topic_warns_and_lands_raw_in_warn_mode(
+        self, service, entry_point, topic, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+
+        await _mm_write(service, entry_point, metadata={'topic': topic})
+
+        _mm_backend_mock(service, entry_point).assert_awaited_once()
+        assert _mm_backend_meta(service, entry_point)['topic'] == topic
+        codes = _mm_census_codes(caplog)
+        assert 'invalid_topic_slug' in codes
+        assert 'topic_slug_folded' not in codes
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    @pytest.mark.parametrize('topic', [_MM_UNFOLDABLE_TOPIC, 'a' * (TOPIC_SLUG_MAX_LEN + 1)])
+    async def test_an_unfoldable_topic_is_rejected_under_enforce(
+        self, service, entry_point, topic
+    ):
+        from fused_memory.memory_metadata import MemoryMetadataValidationError
+
+        service.config.memory_metadata.enforce = True
+        with pytest.raises(MemoryMetadataValidationError):
+            await _mm_write(service, entry_point, metadata={'topic': topic})
+        _mm_backend_mock(service, entry_point).assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('entry_point', _MM_ENTRY_POINTS)
+    async def test_uniqueness_is_probed_on_the_folded_topic(self, service, entry_point):
+        from fused_memory.memory_metadata import CanonicalUniquenessViolation
+
+        service.config.memory_metadata.enforce = True
+        _mm_set_canonical_incumbent(service, 'incumbent-uuid-1', topic='some-topic')
+
+        with pytest.raises(CanonicalUniquenessViolation) as excinfo:
+            await _mm_write(
+                service, entry_point,
+                metadata={'topic': 'Some_Topic', 'canonical': True},
+            )
+
+        assert excinfo.value.topic == 'some-topic'
+        count = injected_backends(service).mem0.count_by_metadata
+        count.assert_awaited_once()
+        call = count.await_args
+        filters = call.kwargs.get('filters', call.args[1] if len(call.args) > 1 else None)
+        assert filters['topic'] == 'some-topic'
+
+    @pytest.mark.asyncio
+    async def test_an_update_asserting_a_spelling_of_the_held_topic_folds_without_a_probe(
+        self, service, caplog
+    ):
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        service.config.memory_metadata.enforce = True
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(return_value={
+            **DEFAULT_POINT_PAYLOAD, 'topic': 'some-topic', 'canonical': True,
+        })
+
+        await service.update_memory(
+            memory_id='point-1', project_id='dark_factory',
+            agent_id='claude-task-3195',
+            metadata_patch={'topic': 'Some_Topic'},
+        )
+
+        assert _mm_census_codes(caplog).count('topic_slug_folded') == 1
+        set_payload = injected_backends(service).mem0.set_payload
+        set_payload.assert_awaited_once()
+        assert set_payload.await_args.args[1]['topic'] == 'some-topic'
+        injected_backends(service).mem0.count_by_metadata.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_update_leaving_a_legacy_topic_alone_does_not_fold_it(
+        self, service, caplog
+    ):
+        """The delta gate: an untouched legacy topic is neither rewritten nor censused.
+
+        ``x_note`` plus a delete key routes through ``overwrite_payload``,
+        which persists the effective post-image whole, so an ungated fold
+        would silently rewrite the record's topic here.
+        """
+        caplog.set_level(logging.WARNING, logger=_MM_CENSUS_LOGGER)
+        injected_backends(service).mem0.get_point_by_id = AsyncMock(
+            return_value=dict(_MM_LEGACY_INVALID_PRE_IMAGE)
+        )
+
+        await service.update_memory(
+            memory_id='point-1', project_id='dark_factory',
+            metadata_patch={'x_note': 'hi'},
+            metadata_delete_keys=['src_project'],
+        )
+
+        assert 'topic_slug_folded' not in _mm_census_codes(caplog)
+        overwrite = injected_backends(service).mem0.overwrite_payload
+        overwrite.assert_awaited_once()
+        assert overwrite.await_args.args[1]['topic'] == _MM_LEGACY_INVALID_PRE_IMAGE['topic']
 
 
 #: A pre-image that is FATAL-invalid under the vocabulary as it sits.
