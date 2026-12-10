@@ -7388,7 +7388,8 @@ class TaskWorkflow:
         self.artifacts.set_review_counters(
             defect_plan_repairs_total=self.artifacts.get_defect_plan_repairs_total() + 1,
         )
-        build_prompt = partial(self.briefing.build_defect_plan_repair_prompt, self.task, check)
+        live_task = await self._task_with_live_defect_records()
+        build_prompt = partial(self.briefing.build_defect_plan_repair_prompt, live_task, check)
         try:
             await self._invoke(ARCHITECT, build_prompt, self.worktree)
         except Exception:
@@ -13034,7 +13035,9 @@ class TaskWorkflow:
         """Feed review feedback back to architect for re-planning.
 
         The architect answers reviewer findings, which are judged against every
-        ruling, so it is shown every ruling however recently the plan was confirmed.
+        ruling, so it is shown every ruling however recently the plan was confirmed,
+        and the task's live defect records, so a defect this review just declared
+        is one the replan can reproduce.
         """
         assert self.worktree is not None and self.artifacts is not None
         self.plan = self.artifacts.read_plan()
@@ -13042,7 +13045,7 @@ class TaskWorkflow:
 
         async def build_prompt() -> str:
             return await self.briefing.build_replan_prompt(
-                self.task, feedback,
+                await self._task_with_live_defect_records(), feedback,
                 rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
             )
 

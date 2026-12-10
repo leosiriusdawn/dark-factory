@@ -23,7 +23,7 @@ from _defect_workflow_run import DefectRun
 from _info_l0_router_fixtures import TASK_ID as RUN_TASK_ID
 from _orch_helpers import pydantic_spec
 from _replanning_review_stub import ReplanningReviewStub
-from _workflow_helpers import FakeScheduler, agent_side_artifacts
+from _workflow_helpers import FakeBriefing, FakeScheduler, agent_side_artifacts
 from shared.cli_invoke import AgentResult
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
@@ -234,7 +234,8 @@ class TestPlanSite:
         assert f.invoke.await_count == 2
         f.briefing.build_defect_plan_repair_prompt.assert_awaited_once()
         task, check = f.briefing.build_defect_plan_repair_prompt.await_args.args[:2]
-        assert task is f.wf.task
+        assert task['id'] == TASK_ID
+        assert _declared_refs(task) == [REF]
         assert check == PlanCheck(outcome=PlanCheckOutcome.MISSING, defect_refs=(REF,))
         assert f.artifacts.get_defect_plan_repairs_total() == 1
         assert [record['action'] for record in f.plan_checks()] == ['repair', 'proceed']
@@ -379,6 +380,68 @@ class TestReplanSite:
         ]
 
 
+class _ReplanTaskRecorder(FakeBriefing):
+    """Records the task each replan is briefed with."""
+
+    def __init__(self) -> None:
+        self.replan_tasks: list[dict[str, Any]] = []
+
+    async def build_replan_prompt(self, task: dict, review_feedback: str, *args, **kwargs) -> str:
+        self.replan_tasks.append(copy.deepcopy(task))
+        return await super().build_replan_prompt(task, review_feedback, *args, **kwargs)
+
+
+def _declared_refs(task: Mapping[str, Any]) -> list[str]:
+    return [entry['ref'] for entry in task.get('metadata', {}).get(DEFECTS_METADATA_KEY, [])]
+
+
+class _BriefedRefReproducingStub(ReplanningReviewStub):
+    """The first review declares a defect; the replan reproduces exactly the refs its briefing carried."""
+
+    def __init__(self, recorder: _ReplanTaskRecorder) -> None:
+        super().__init__(blocking_issue=_REVIEW_DEFECT)
+        self._recorder = recorder
+        self.repairs = 0
+
+    async def invoke_agent(self, prompt: str, system_prompt: str, cwd: Path, *args, **kwargs) -> AgentResult:
+        if 'Repair the plan for declared defects' in prompt:
+            self.repairs += 1
+        return await super().invoke_agent(prompt, system_prompt, cwd, *args, **kwargs)
+
+    async def _architect(self, cwd: Path) -> AgentResult:
+        result = await super()._architect(cwd)
+        if self._recorder.replan_tasks:
+            artifacts = agent_side_artifacts(cwd)
+            plan = artifacts.read_plan()
+            replanned = next(step for step in plan['steps'] if step['id'] == 'step-3')
+            replanned['reproduces'] = _declared_refs(self._recorder.replan_tasks[-1])
+            replanned['added_at'] = datetime.now(UTC).isoformat()
+            artifacts.write_plan(plan)
+        return result
+
+
+@pytest.mark.asyncio
+class TestReplanBriefing:
+    @pytest.mark.defect('review:7052:0fe90a9c6d9b')
+    async def test_the_replan_is_briefed_with_the_review_declared_defect_and_can_satisfy_enforce(
+        self, tmp_path, monkeypatch,
+    ):
+        recorder = _ReplanTaskRecorder()
+        stub = _BriefedRefReproducingStub(recorder)
+        run = DefectRun(tmp_path, monkeypatch, stub, max_review_cycles=2, recorder=recorder)
+        run.workflow.config.defect_tests = DefectTestsConfig(mode=DefectTestsMode.ENFORCE)
+
+        assert await run.run() is WorkflowOutcome.DONE
+
+        assert [_declared_refs(task) for task in recorder.replan_tasks] == [[REVIEW_REF]]
+        assert stub.repairs == 0
+        replan_checks = [
+            row['data'] for row in run.event_store.fetch_events_by_type(EventType.defect_plan_check)
+            if row['data']['site'] == 'replan'
+        ]
+        assert [(record['outcome'], record['action']) for record in replan_checks] == [('ok', 'proceed')]
+
+
 def _stamped_missing_plan(artifacts: TaskArtifacts) -> dict[str, Any]:
     """A prior session's stamped plan that does not reproduce REF, as the revalidation skip receives it."""
     _write_plan(artifacts)
@@ -453,6 +516,7 @@ def _remedy_restoring_done_step(artifacts: TaskArtifacts) -> None:
 class TestRevalidationPlanSite:
     """``_plan()`` down the revalidation branch in enforce: the defect repair is held to β and the prerequisite check."""
 
+    @pytest.mark.defect('review:7052:0de7bc3790d6')
     async def test_a_repair_dropping_the_done_step_is_refused_by_beta(self, tmp_path: Path):
         f = _make(
             tmp_path, DefectTestsMode.ENFORCE,
@@ -473,6 +537,7 @@ class TestRevalidationPlanSite:
         assert f.artifacts.get_defect_plan_repairs_total() == 1
         assert [record['action'] for record in f.plan_checks()] == ['repair']
 
+    @pytest.mark.defect('review:7052:0de7bc3790d6')
     async def test_a_beta_remedy_keeping_the_reproduction_is_checked_again_and_proceeds(self, tmp_path: Path):
         f = _make(
             tmp_path, DefectTestsMode.ENFORCE,
