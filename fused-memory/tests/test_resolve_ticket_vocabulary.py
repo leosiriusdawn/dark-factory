@@ -191,6 +191,7 @@ class TestResolveTicketReportsTheRow:
         assert 'task_id' not in answer
         assert (await stack.store.get(ticket))['status'] == 'pending'
 
+    @pytest.mark.timing(reason='the omitted wait is the injected read deadline; 5 s only guards a hang')
     @pytest.mark.asyncio
     async def test_an_omitted_wait_answers_pending_within_the_read_deadline(self, make_stack):
         stack = await make_stack(
@@ -202,6 +203,50 @@ class TestResolveTicketReportsTheRow:
 
         assert answer == {'status': 'pending', 'ticket': ticket, 'reason': 'wait_timeout'}
         assert (await stack.store.get(ticket))['status'] == 'pending'
+
+    @pytest.mark.timing(
+        reason='the curator is released after the read deadline has passed, so a wait clamped to it answers pending',
+    )
+    @pytest.mark.asyncio
+    async def test_an_explicit_wait_outlasts_the_read_deadline(self, make_stack):
+        read_deadline = ReadDeadline(deadline_s=0.05, retry_after_s=1.0)
+        curator = _held_curator()
+        stack = await make_stack(curator, read_deadline=read_deadline)
+        ticket = await stack.submit('Held work')
+        assert curator.release is not None
+        release = curator.release
+
+        async def _release_after_the_read_deadline() -> None:
+            await asyncio.sleep(read_deadline.deadline_s * 4)
+            release.set()
+
+        releasing = asyncio.create_task(_release_after_the_read_deadline())
+        try:
+            answer = await stack.resolve(ticket, timeout_seconds=WAIT_SECONDS, deadline=WAIT_SECONDS + 5)
+        finally:
+            await releasing
+
+        assert answer['status'] == 'created'
+
+    @pytest.mark.asyncio
+    async def test_a_zero_wait_answers_an_undecided_ticket_at_once(self, make_stack):
+        stack = await make_stack(_held_curator())
+        ticket = await stack.submit('Held work')
+
+        answer = await stack.resolve(ticket, timeout_seconds=0, deadline=5)
+
+        assert answer == {'status': 'pending', 'ticket': ticket, 'reason': 'wait_timeout'}
+
+    @pytest.mark.asyncio
+    async def test_a_zero_wait_answers_a_decided_ticket_with_its_outcome(self, make_stack):
+        stack = await make_stack(_HeldCurator())
+        ticket = await stack.submit('Free work')
+        decided = await stack.resolve(ticket, timeout_seconds=WAIT_SECONDS, deadline=WAIT_SECONDS + 5)
+        assert decided['status'] == 'created'
+
+        answer = await stack.resolve(ticket, timeout_seconds=0, deadline=5)
+
+        assert answer == decided
 
     @pytest.mark.asyncio
     async def test_b2_resolving_the_same_ticket_again_gets_the_one_task(self, make_stack):
