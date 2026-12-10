@@ -476,6 +476,28 @@ class TestALateStampOnAWorkflowOwnedTask:
         assert rows.writes[-1] == ('t', _STAMP)
         assert rows.rows['t'] == _STAMP
 
+    @virtual_clock_test
+    async def test_a_late_reassertion_of_a_previous_workflow_is_followed_by_the_redispatched_workflow_identity(self):
+        redispatched_stamp = {'claimant_run_id': 'run-1/t-session-2/pid=4242', 'heartbeat_at': _BEAT}
+        rows, owned = FakeClaimantRows(), _Owned()
+        lease = _lease(rows, owned, call_timeout_secs=20.0)
+        await self._land_a_late_stamp(rows, owned, lease)
+        release = asyncio.Event()
+        rows.write_hook = _strand_the_first_write('t', release)
+        try:
+            await lease.reconcile()
+            owned.workflows['t'] = redispatched_stamp['claimant_run_id']
+            rows.rows['t'] = dict(redispatched_stamp)
+        finally:
+            release.set()
+        await _yield_until(lambda: rows.rows['t'] == _WORKFLOW_STAMP)
+        assert rows.writes == [('t', _STAMP), ('t', _WORKFLOW_STAMP)]
+
+        await lease.reconcile()
+
+        assert rows.writes[2:] == [('t', redispatched_stamp)]
+        assert rows.rows['t'] == redispatched_stamp
+
     @pytest.mark.defect('followup:10941:767341d8e8fdc629')
     @pytest.mark.defect('review:13491:b58f50b71bc3')
     @virtual_clock_test
