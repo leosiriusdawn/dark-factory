@@ -108,6 +108,20 @@ def test_a_grant_on_the_last_declared_file_is_refused_with_the_drop_rule_and_wri
     assert _step(artifacts, 'grant-esc-42-4')['status'] == 'pending'
 
 
+def test_a_multi_file_grant_refused_after_its_first_drop_writes_nothing(tmp_path):
+    artifacts, _census = _artifacts(tmp_path, ['a.py', 'lib.py'])
+    grant = UnmadeGrantEdit(escalation_id='esc-42-5', files=('a.py', 'lib.py'), resolution='edit both if needed')
+    append_grant_steps(artifacts, [grant])
+    before = _plan_bytes(artifacts)
+
+    result = _close_grant_step_unchanged(artifacts, grant.step_id, 'step-15', _REASON)
+
+    assert result['status'] == 'error'
+    assert 'last file in the plan' in result['message']
+    assert _plan_bytes(artifacts) == before
+    assert _step(artifacts, grant.step_id)['status'] == 'pending'
+
+
 @pytest.mark.asyncio
 async def test_the_registered_tool_closes_the_grant(tmp_path):
     artifacts, census = _artifacts(tmp_path, ['a.py', 'lib.py'])

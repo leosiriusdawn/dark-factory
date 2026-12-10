@@ -15,6 +15,7 @@ from orchestrator.grant_edits import (
     ScopeGrants,
     UnmadeGrantEdit,
     append_grant_steps,
+    close_grant_step,
     grant_closure,
     granted_files,
     scope_grants,
@@ -255,6 +256,18 @@ class TestGrantClosure:
 
     def test_a_blank_reason_is_refused(self) -> None:
         assert 'reason' in _refusal(_closure_plan(), reason='   ')
+
+    def test_closing_marks_only_the_grant_step_done_at_the_closure_commit(self) -> None:
+        plan = _closure_plan()
+        closure = grant_closure(plan, step_id='grant-esc-42-4', confirmed_by_step='step-15', reason='why')
+
+        close_grant_step(plan, closure)
+
+        assert [(step['id'], step['status'], step['commit']) for step in plan['steps']] == [
+            ('step-15', 'done', 'c15'),
+            ('step-16', 'pending', None),
+            ('grant-esc-42-4', 'done', 'c15'),
+        ]
 
     def test_an_unknown_step_is_refused(self) -> None:
         assert 'grant-esc-42-9' in _refusal(_closure_plan(), step_id='grant-esc-42-9')

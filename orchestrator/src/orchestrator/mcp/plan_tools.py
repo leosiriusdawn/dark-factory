@@ -867,12 +867,7 @@ def _close_grant_step_unchanged(
         refusal = _drop_file_from(plan, path, reason, provenance)
         if refusal is not None:
             return _with_markup_repairs({'status': 'error', 'message': refusal}, markup_facts)
-    grant_step = next(
-        item for column in ('prerequisites', 'steps') for item in plan.get(column) or []
-        if isinstance(item, dict) and item.get('id') == step_id
-    )
-    grant_step['status'] = 'done'
-    grant_step['commit'] = closure.commit
+    grant_edits.close_grant_step(plan, closure)
     artifacts.write_plan_model(_body_edit(plan), mutex_held=True)
     return _with_markup_repairs(
         {'status': 'ok', 'step_id': step_id, 'commit': closure.commit, 'dropped': list(closure.files)},

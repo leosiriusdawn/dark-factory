@@ -103,10 +103,10 @@ class GrantClosure:
     files: tuple[str, ...]
 
 
-def _plan_item(plan: Mapping[str, Any], item_id: str) -> Mapping[str, Any] | None:
+def _plan_item(plan: Mapping[str, Any], item_id: str) -> dict[str, Any] | None:
     for column in _STEP_COLUMNS:
         for item in plan.get(column) or []:
-            if isinstance(item, Mapping) and item.get('id') == item_id:
+            if isinstance(item, dict) and item.get('id') == item_id:
                 return item
     return None
 
@@ -149,6 +149,15 @@ def grant_closure(plan: Mapping[str, Any], *, step_id: str, confirmed_by_step: s
     declared = set(plan.get('files') or [])
     files = tuple(path for path in dict.fromkeys(grant.get('files') or []) if path in declared)
     return GrantClosure(step_id=step_id, confirmed_by_step=confirmed_by_step, commit=str(commit), files=files)
+
+
+def close_grant_step(plan: dict[str, Any], closure: GrantClosure) -> None:
+    """Mark *closure*'s grant step in *plan* done at the confirming step's commit."""
+    grant = _plan_item(plan, closure.step_id)
+    if grant is None:
+        raise GrantClosureRefused(f'No plan step has id {closure.step_id!r}.')
+    grant['status'] = 'done'
+    grant['commit'] = closure.commit
 
 
 def _dropped_paths(plan: Mapping[str, Any]) -> frozenset[str]:
