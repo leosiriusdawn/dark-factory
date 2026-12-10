@@ -556,6 +556,88 @@ async def test_shutdown_timeout_dumps_remainder(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('held_in', ['push', 'retry_backoff'])
+async def test_close_dead_letters_the_event_the_drainer_holds_when_the_flush_window_lapses(
+    tmp_path, held_in,
+):
+    """An event the drainer has taken off the queue but not committed is
+    dead-lettered with the queued residue when close()'s window lapses.
+
+    The 0.0 window is expired by logic, not timing (see
+    test_shutdown_after_drain_leaves_no_dead_letters), and the queue has no
+    journal, so nothing but the dead-letter file could keep the held event.
+    """
+    drainer_holds = asyncio.Event()
+    never = asyncio.Event()
+
+    async def held_push(event):
+        drainer_holds.set()
+        if held_in == 'retry_backoff':
+            raise aiosqlite.OperationalError('database is locked')
+        await never.wait()
+
+    buffer = AsyncMock()
+    buffer.push = AsyncMock(side_effect=held_push)
+    dl = tmp_path / 'dl.jsonl'
+    q = EventQueue(
+        buffer,
+        dead_letter_path=dl,
+        shutdown_flush_seconds=0.0,
+        retry_initial_seconds=1000.0,
+        retry_max_seconds=1000.0,
+    )
+    await q.start()
+    events = [make_event() for _ in range(3)]
+    for event in events:
+        await q.enqueue(event)
+    await drainer_holds.wait()
+    await q.close()
+
+    records = [json.loads(line) for line in dl.read_text(encoding='utf-8').splitlines()]
+    ids = [r['event']['id'] for r in records]
+    assert sorted(ids) == sorted(e.id for e in events)
+    assert all(r['reason'] == 'shutdown_timeout' for r in records)
+    held_record = next(r for r in records if r['event']['id'] == events[0].id)
+    assert held_record['attempts'] == 1
+    assert q.stats()['dead_letters'] == 3
+
+
+@pytest.mark.asyncio
+async def test_close_does_not_dead_letter_again_an_event_already_handed_off_as_non_retriable(
+    tmp_path, monkeypatch,
+):
+    """A cancel while the drainer awaits a non-retriable dead-letter write
+    must not record the event a second time as ``shutdown_timeout``: the
+    writer has already accepted it and its futures cannot be cancelled."""
+    held_records: list[dict] = []
+
+    def hold(self, record, *, on_settled=None):
+        held_records.append(record)
+        never_written: Future[bool] = Future()
+        never_written.set_running_or_notify_cancel()
+        return never_written
+
+    monkeypatch.setattr(DeadLetterWriter, 'append', hold)
+    push_failed = asyncio.Event()
+
+    async def failing_push(event):
+        push_failed.set()
+        raise ValueError('schema mismatch')
+
+    buffer = AsyncMock()
+    buffer.push = AsyncMock(side_effect=failing_push)
+    q = EventQueue(buffer, dead_letter_path=tmp_path / 'dl.jsonl', shutdown_flush_seconds=0.0)
+    await q.start()
+    event = make_event()
+    await q.enqueue(event)
+    await push_failed.wait()
+    await q.close()
+
+    reasons = [r['reason'] for r in held_records if r['event']['id'] == event.id]
+    assert reasons == ['non_retriable']
+
+
+@pytest.mark.asyncio
 async def test_enqueue_after_close_diverts_to_dead_letter(tmp_path, real_buffer):
     """Post-close enqueue writes to dead-letter (not lost, not raising)."""
     q = EventQueue(
@@ -1707,9 +1789,9 @@ async def test_failed_dead_letter_write_keeps_the_journal_row(tmp_path):
 async def test_close_leaves_every_handed_off_record_on_disk_and_its_row_released(
     tmp_path, caplog,
 ):
-    """After close(), every record handed to the dead-letter writer is on
-    disk with its journal row released; only the event the drainer held when
-    close() cancelled it may remain journaled.
+    """After close(), every event, including the one the drainer held when
+    close() cancelled it, is on disk as a dead-letter record with its journal
+    row released.
 
     Only set relations and counts are asserted: which event the drainer holds
     when close() cancels it depends on scheduling. Every assertion message
@@ -1763,7 +1845,8 @@ async def test_close_leaves_every_handed_off_record_on_disk_and_its_row_released
 
     assert all(len(stores) == 1 for stores in placement.values()), evidence
     assert dead_lettered | journaled == {e.id for e in events}, evidence
-    assert len(journaled) <= 1, evidence
+    assert journaled == set(), evidence
+    assert dead_lettered == {e.id for e in events}, evidence
     assert len(records) == len(dead_lettered), evidence
     assert stats['dead_letters_pending'] == 0, evidence
     assert stats['dead_letters'] == len(records), evidence
