@@ -10982,6 +10982,7 @@ class Harness:
                         config_dir=config_dir,
                         event_store=self.event_store,
                         cost_store=self.cost_store,
+                        shadow=self._shadow_coordinator,
                     )
                 steward_factory = _make_steward
 

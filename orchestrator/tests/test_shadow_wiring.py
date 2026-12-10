@@ -245,11 +245,12 @@ class TestBuild:
         built = _build(config, run_store=run_store, event_store=event_store, cost_store=costs)
         assert built is not None
 
-        built.notify_steward_l0(steward_l0('esc-5820-1', worktree=_git_worktree(tmp_path)))
+        built.notify_steward_l0(steward_l0('esc-5820-1', worktree=tmp_path / 'production-worktree'))
         await built.join()
 
         assert _skip_reasons(event_store) == [ShadowSkipReason.SHAPE_DISABLED.value]
 
+    @pytest.mark.medium
     async def test_with_an_escalation_queue_a_steward_trigger_reaches_the_open_gates(
         self, tmp_path, run_store, event_store, costs,
     ):
@@ -349,6 +350,7 @@ class TestStewardShapeDeps:
         candidate = deps.arm_config(arm, task)
 
         route = _steward_route(config, task)
+        assert candidate is not None
         assert candidate == EvalConfig(
             arm, 'claude', route.model, route.effort, role=RoleUnderTest.STEWARD,
         )
