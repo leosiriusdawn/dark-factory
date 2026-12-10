@@ -1,4 +1,5 @@
-"""What a test may rely on of the process it runs in; today its working directory
+"""What a test may rely on of the process it runs in: its working directory, and, behind
+DF_TEST_EMPTY_HOME, its home directory and git configuration
 (plans/verify-result-cache-prd-a7-per-test.md A7.7).
 """
 from __future__ import annotations
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 TEMP_WORKDIR_ENV = 'DF_TEST_TEMP_WORKDIR'
+EMPTY_HOME_ENV = 'DF_TEST_EMPTY_HOME'
 PLUGIN_NAME = 'df-test-environment'
 _SWITCH_VALUES = ('0', '1')
 #: pytest's tmpdir plugin keeps the session factory here; its tmp_path_factory fixture and xdist read it too.
@@ -29,6 +31,10 @@ def arm_test_environment(config: pytest.Config) -> None:
 
 def temp_workdir_requested(environ: Mapping[str, str]) -> bool:
     return _switch(environ, TEMP_WORKDIR_ENV)
+
+
+def empty_home_requested(environ: Mapping[str, str]) -> bool:
+    return _switch(environ, EMPTY_HOME_ENV)
 
 
 @contextlib.contextmanager
