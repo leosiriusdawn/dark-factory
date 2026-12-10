@@ -4,7 +4,8 @@ FastMCP answers a pydantic ValidationError, or any ToolError raised outside a
 tool body, with ``isError: True`` and plain prose rather than a JSON payload.
 These tests drive a real ``Scheduler`` through its public ``mcp_session=``
 seam with a session double that scripts the set_task_status and
-set_task_claimant replies.
+set_task_claimant replies. The set_task_status tests also pin that only a
+reply's structured ``error_type`` makes it a transient, retried rejection.
 """
 from __future__ import annotations
 
@@ -15,16 +16,15 @@ from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
+from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import (
     DoneGateRejection,
+    ProvenanceValidationRejection,
     Scheduler,
     SchedulerCallbacks,
     SetTaskStatusRejected,
-    extract_rejection,
-    extract_structured_rejection,
-    is_transient_rejection,
 )
 
 SCHEDULER_LOGGER = 'orchestrator.scheduler'
@@ -100,10 +100,6 @@ def _clean(payload: dict) -> dict:
     return {'content': [_text_block(json.dumps(payload))]}
 
 
-def _body(result: dict) -> dict:
-    return {'jsonrpc': '2.0', 'id': 3, 'result': result}
-
-
 def _scheduler(
     tmp_path: Path,
     session: _ScriptedReplySession,
@@ -124,83 +120,6 @@ def _scheduler_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRec
         r for r in caplog.records
         if r.levelno >= logging.WARNING and r.name == SCHEDULER_LOGGER
     ]
-
-
-# --- The reply parsers -------------------------------------------------------
-
-
-def test_plain_text_is_error_is_a_rejection_carrying_its_prose() -> None:
-    body = _body(_is_error_text(VALIDATION_ERROR_TEXT))
-
-    rendered = extract_rejection(body)
-
-    assert rendered is not None
-    assert 'IS_ERROR' in rendered
-    assert '1 validation error' in rendered
-    assert extract_structured_rejection(body) == {
-        'error': 'IS_ERROR', 'hint': VALIDATION_ERROR_TEXT,
-    }
-
-
-@pytest.mark.parametrize(
-    'result',
-    [
-        {'isError': True, 'content': []},
-        _is_error_json({'message': 'nope'}),
-    ],
-    ids=['no-text-block', 'json-without-error-key'],
-)
-def test_is_error_without_a_structured_error_is_a_rejection(result: dict) -> None:
-    body = _body(result)
-
-    assert extract_rejection(body) is not None
-    structured = extract_structured_rejection(body)
-    assert structured is not None
-    assert structured['error'] == 'IS_ERROR'
-
-
-def test_json_rpc_error_body_is_a_rejection_naming_code_and_message() -> None:
-    rendered = extract_rejection(JSONRPC_ERROR_BODY)
-
-    assert rendered is not None
-    assert 'JSON_RPC_ERROR' in rendered
-    assert '-32602' in rendered
-    assert 'Invalid params' in rendered
-    structured = extract_structured_rejection(JSONRPC_ERROR_BODY)
-    assert structured is not None
-    assert structured['error'] == 'JSON_RPC_ERROR'
-
-
-def test_structured_error_code_survives_an_is_error_reply() -> None:
-    body = _body(_is_error_json(DONE_GATE_PAYLOAD))
-
-    assert extract_structured_rejection(body) == DONE_GATE_PAYLOAD
-
-
-@pytest.mark.parametrize(
-    ('text', 'transient'),
-    [(TIMEOUT_ERROR_TEXT, True), (VALIDATION_ERROR_TEXT, False)],
-    ids=['timeout-prose', 'validation-prose'],
-)
-def test_is_error_prose_classifies_transience_by_its_text(text: str, transient: bool) -> None:
-    rejection = extract_rejection(_body(_is_error_text(text)))
-
-    assert is_transient_rejection(rejection) is transient
-
-
-@pytest.mark.parametrize(
-    'response',
-    [
-        {},
-        None,
-        {'result': _clean({'id': '42', 'status': 'pending'})},
-        {'result': {'isError': False, **_clean({'id': '42', 'status': 'pending'})}},
-    ],
-    ids=['empty-dict', 'none', 'clean-body', 'is-error-false'],
-)
-def test_landed_write_is_not_a_rejection(response: dict | None) -> None:
-    assert extract_rejection(response) is None
-    assert extract_structured_rejection(response) is None
 
 
 # --- Scheduler.set_task_status -------------------------------------------------
@@ -276,6 +195,57 @@ async def test_structured_done_gate_under_is_error_raises_done_gate_rejection(
         await scheduler.set_task_status('42', 'pending')
 
     assert excinfo.value.missing_files == ['a.py']
+
+
+@virtual_clock_test
+async def test_is_error_prose_naming_a_timeout_is_rejected_without_retry(
+    tmp_path: Path,
+) -> None:
+    session = _ScriptedReplySession(
+        {'set_task_status': [_is_error_text(TIMEOUT_ERROR_TEXT)]},
+    )
+    scheduler = _scheduler(tmp_path, session)
+
+    with pytest.raises(SetTaskStatusRejected) as excinfo:
+        await scheduler.set_task_status('42', 'pending')
+
+    assert excinfo.value.error_code == 'IS_ERROR'
+    assert len(session.calls_to('set_task_status')) == 1
+
+
+@virtual_clock_test
+async def test_refusal_whose_hint_names_a_timeout_is_raised_without_retry(
+    tmp_path: Path,
+) -> None:
+    session = _ScriptedReplySession({'set_task_status': [_clean({
+        'error': 'done_provenance_invalid',
+        'hint': "commit lookup raised TimeoutError('git timed out')",
+    })]})
+    scheduler = _scheduler(tmp_path, session)
+
+    with pytest.raises(ProvenanceValidationRejection):
+        await scheduler.set_task_status('42', 'done')
+
+    assert len(session.calls_to('set_task_status')) == 1
+
+
+@virtual_clock_test
+async def test_structured_timeout_carrying_a_hint_is_retried_until_it_lands(
+    tmp_path: Path,
+) -> None:
+    session = _ScriptedReplySession({'set_task_status': [
+        _clean({
+            'error': 'ensure_connected timed out',
+            'error_type': 'TimeoutError',
+            'hint': 'taskmaster child restarting',
+        }),
+        _clean({'id': '42', 'status': 'pending'}),
+    ]})
+    scheduler = _scheduler(tmp_path, session)
+
+    await scheduler.set_task_status('42', 'pending')
+
+    assert len(session.calls_to('set_task_status')) == 2
 
 
 # --- Scheduler.set_task_claimant -----------------------------------------------
