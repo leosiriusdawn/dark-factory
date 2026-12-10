@@ -3,7 +3,9 @@
 A remote verify host runs no orchestrator, so nothing there sweeps leftover
 ``df-verify-*.scope`` units at startup. The verify CLI therefore stops every
 scope it started when the run ends, and sweeps the scopes of dead runs of the
-same project when it starts.
+same project when it starts. A run that cannot start (its preflight, scope run
+or watchdog fails to come up) still exits through the error contract and
+removes its pgid file (task 13535).
 
 The stateful fake ``systemd-run`` / ``systemctl`` (``_fake_systemd_scopes``)
 models a scope as its spawn's process group, so the orphan a leg leaves behind
@@ -39,14 +41,18 @@ from _fake_systemd_scopes import fake_scope_systemd as fake_scope_systemd
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _task_verify_fixtures import seed_verify_repo, task_verify_spec
 from _verify_task_cli import (
+    FAKE_PGID,
     fake_dispatch_seams,
     invoke_cancel_verify,
     invoke_verify_task,
+    merge_entries,
+    use_host_config,
     verify_task_child_env,
     wait_for_child,
 )
 from click.testing import Result
 
+import orchestrator.cli as cli_module
 import orchestrator.cli_config as cli_config
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -155,6 +161,54 @@ class TestInProcessVerifyTaskStopsItsScopes:
             if owner.poll() is None:
                 sigkill_owner(owner)
             kill_if_alive(orphan)
+
+
+class TestARunThatCannotStartLeavesNothingBehind:
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    @pytest.mark.defect('explore:20261210T052655:1')
+    def test_an_unopenable_scope_record_exits_one_and_removes_the_pgid_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_repo: tuple[Path, str],
+    ) -> None:
+        repo, head_sha = verify_repo
+        config = use_host_config(monkeypatch, repo)
+        fake_dispatch_seams(monkeypatch)
+        worktree_base = GitOps(config.git, repo).worktree_base
+        worktree_base.mkdir(parents=True, exist_ok=True)
+        registry = registry_dir(worktree_base)
+        registry.write_text('a regular file where the run records its scopes')
+
+        r = _invoke_verify_task(tmp_path, head_sha, 'true', '--request-id', 'req-unrecordable')
+
+        assert r.exit_code == 1, r.output
+        assert isinstance(r.exception, SystemExit), repr(r.exception)
+        assert any(
+            line.startswith('Error:') and str(registry) in line
+            for line in r.stderr.splitlines()
+        ), r.stderr
+        assert not pgid_file(worktree_base, 'req-unrecordable').exists()
+        assert merge_entries(worktree_base) == []
+
+    @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+    def test_a_watchdog_that_cannot_start_closes_the_scope_run_and_removes_the_pgid_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verify_repo: tuple[Path, str],
+    ) -> None:
+        repo, head_sha = verify_repo
+        config = use_host_config(monkeypatch, repo)
+
+        def unstartable_watchdog(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(cli_module, 'start_own_process_group', lambda: FAKE_PGID)
+        monkeypatch.setattr(cli_module, 'start_stdin_watchdog', unstartable_watchdog)
+
+        r = _invoke_verify_task(tmp_path, head_sha, 'true', '--request-id', 'req-no-watchdog')
+
+        assert r.exit_code == 1, r.output
+        assert isinstance(r.exception, SystemExit), repr(r.exception)
+        assert "Error: can't start new thread" in r.stderr, r.stderr
+        worktree_base = GitOps(config.git, repo).worktree_base
+        assert not pgid_file(worktree_base, 'req-no-watchdog').exists()
+        assert _records(config) == []
 
 
 _CHILD_EXIT_BOUND_SECS = 60

@@ -337,6 +337,26 @@ def test_verify_merge_request_id_pgid_lifecycle(tmp_path, monkeypatch):
     assert not pgf.exists(), f'pgid file must be removed on normal exit; still present at {pgf}'
 
 
+def test_verify_merge_preflight_failure_exits_one_and_removes_the_pgid_file(tmp_path, monkeypatch):
+    """A lane lock that cannot be opened fails the preflight through the error contract (task 13535).
+
+    The lane lock path is a directory, so the preflight's acquire_merge_verify_flock
+    raises IsADirectoryError from its os.open after the pgid file is written.
+    """
+    from orchestrator.verify_cancel import lane_lock_path, pgid_file
+
+    invoke = _patched_verify_merge(tmp_path, monkeypatch, persistent=True).invoke
+    lane_lock_path(tmp_path / '.worktrees' / '_merge-verify').mkdir()
+
+    r = invoke('--request-id', 'req-preflight')
+
+    assert r.exit_code == 1, f'expected exit_code 1, got {r.exit_code}; output={r.output!r}'
+    assert isinstance(r.exception, SystemExit), repr(r.exception)
+    assert any(line.startswith('Error:') for line in r.stderr.splitlines()), r.stderr
+    assert not pgid_file(tmp_path / '.worktrees', 'req-preflight').exists()
+    assert _VERIFY_MERGE_RESULT_JSON not in r.stdout, r.stdout
+
+
 def test_verify_merge_no_request_id_back_compat(tmp_path, monkeypatch):
     """Without --request-id, start_own_process_group is NOT called and no pgid file created.
 
