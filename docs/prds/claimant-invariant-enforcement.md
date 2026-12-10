@@ -483,11 +483,15 @@ worktree. That is precisely the hazard D2 exists to prevent, traded for cosmetic
 earlier revision of this paragraph prescribed "ahead of the terminal write"; that prescription was
 wrong and is withdrawn.)
 
-*2026-12-09, task 10941:* the per-workflow loop is gone.
-`orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease` now refreshes every held task's
-heartbeat from one loop per orchestrator process. The lease refreshes `heartbeat_at` only, and skips
-a task it has dropped. A `(NULL, timestamp)` residue after a done write therefore lasts until the
-lease's next reconcile clears it, and C4-E1's claimant-only form is unaffected.
+*2026-12-09, task 10941:* the per-workflow loop is gone, and with it task 4667's stop after a
+confirmed DONE. `orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease` now refreshes the
+heartbeat of every task the orchestrator process holds, from one loop per process, writing
+`heartbeat_at` only. It keeps beating a done row while the workflow that wrote it still owns the
+task. Once no workflow owns it, the lease stops beating a terminal row. A `(NULL, timestamp)` residue
+after a done write therefore lasts until the hold ends and the lease clears the row. The hold ends at
+slot release, when the cancel grace lapses, or when the merge request leaves flight. A beat already
+in flight when that clear is issued can land after it and leave the residue for good. Neither
+residue touches C4-E1's claimant-only form.
 
 It ships as an **executable predicate, not prose**: α exports
 `violates_terminal_claimant_invariant(task)` from `shared/src/shared/task_claimant.py`, and β's
