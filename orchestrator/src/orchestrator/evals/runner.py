@@ -233,6 +233,8 @@ def build_eval_orch_config(
     opus/claude/high, so an architect×implementer combo can be scored end-to-end.
     Left ``None`` (every existing caller), the architect pin is byte-identical to
     today, so the P1/B1 parity tripwire and the frozen-plan paths stay intact.
+    Its ``env_overrides`` reach the architect through ``role_env_overrides``
+    (``evals/fixture_agent_env.py``), the one env channel that role has.
 
     ``judge_config`` (eval-revival ο) drives the judge OFAT axis (``run_ofat_stage``
     's judge branch via ``run_eval``): when supplied, the ζ completion judge's
@@ -286,6 +288,7 @@ def build_eval_orch_config(
         'project_root': project_root,
         'role_env_overrides': fixture_role_env_overrides(
             base_config, project_root, config.env_overrides,
+            architect_env=architect_config.env_overrides if architect_config else {},
         ),
     })
 
