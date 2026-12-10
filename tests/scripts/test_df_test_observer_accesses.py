@@ -501,3 +501,53 @@ def test_a_tree_that_is_not_a_git_repository_leaves_every_row_unset(inner: pytes
     accesses += [observed for load in collector.loads for observed in load.accesses]
     assert accesses
     assert _rows(accesses) == {None}
+
+
+_REAL_GUARD = Path(df_test_observer.__file__).parent / 'orchestrator' / 'tests' / '_agent_cli_guard.py'
+
+_REAL_GUARD_CONFTEST = '''\
+import pytest
+
+from _agent_cli_guard import assert_no_agent_cli_spawns, install_agent_cli_guard
+
+
+@pytest.fixture(autouse=True)
+def _forbid_agent_cli_spawn(monkeypatch, request):
+    guard = install_agent_cli_guard(monkeypatch, request.node)
+
+    yield guard
+
+    assert_no_agent_cli_spawns(guard)
+'''
+
+_GUARDED_TESTS = '''\
+import subprocess
+
+from pkg import helpers
+
+
+def test_spawns():
+    helpers.spawn()
+
+
+def test_spawns_an_agent_cli():
+    subprocess.run(['claude', '--version'])
+'''
+
+
+def test_the_real_agent_cli_guards_wrapper_is_no_site(inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Task 12738: orchestrator/tests/conftest.py's guard wraps every spawn of every orchestrator
+    test, so the spawn's site is the caller, not the guard's ``init``. The copy is verbatim and
+    armed as that conftest arms it; the agent-CLI spawn proves it live."""
+    (inner.path / '_agent_cli_guard.py').write_text(_REAL_GUARD.read_text(encoding='utf-8'), encoding='utf-8')
+    inner.makeconftest(_REAL_GUARD_CONFTEST)
+    inner.makepyfile(test_inner=_GUARDED_TESTS)
+    track(inner)
+    monkeypatch.delitem(sys.modules, '_agent_cli_guard', raising=False)
+    collector = Collector(inner.path)
+    result = inner.runpytest_inprocess(plugins=[collector])
+    result.assert_outcomes(passed=1, failed=1, errors=1)
+    result.stdout.fnmatch_lines(['*must not spawn an agent CLI, but test_inner.py::test_spawns_an_agent_cli spawned*'])
+    program = PathAccess(P(os.path.normpath(sys.executable)), READ, True)
+    sites = {observed.site for observed in _at(_tests(collector)['test_spawns'].accesses, program)}
+    assert sites == {SPAWN}
