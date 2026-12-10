@@ -24,7 +24,6 @@ from _briefing_helpers import (
 )
 from _prompt_action_items import action_items
 from _roles_helpers import tool_is_granted
-from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 from shared.defects import (
     DEFECTS_METADATA_KEY,
     DefectDeclaration,
@@ -36,6 +35,7 @@ from shared.defects import (
 )
 
 from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 from orchestrator.agents.roles import ARCHITECT
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools

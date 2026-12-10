@@ -7,8 +7,9 @@ from datetime import UTC, datetime
 
 import pytest
 from _prompt_action_items import action_items
-from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 from shared.defects import PlanCheck, PlanCheckOutcome, mint_human_ref
+
+from orchestrator.agents.defect_plan_repair import render_defect_plan_repair
 
 REF = mint_human_ref(datetime(2026, 12, 1, 11, 0, tzinfo=UTC), 'farewell crashes')
 SECOND_REF = mint_human_ref(datetime(2026, 12, 1, 11, 30, tzinfo=UTC), 'greeting drops a comma')

@@ -19,7 +19,7 @@ from shared.defects import (
     Rule,
     Sighting,
 )
-from shared.mcp_envelope import parse_tool_result, write_failure_reason
+from shared.mcp_envelope import tool_write_failure
 
 logger = logging.getLogger(__name__)
 
@@ -59,13 +59,6 @@ def _arguments(project_root: str, task_id: str, event: DefectRecordEvent) -> dic
     return arguments
 
 
-def _failure_of(body: object) -> str | None:
-    reply, envelope_error = parse_tool_result(body, None, dict)
-    if envelope_error is not None:
-        return f'reply was not a tool result: {envelope_error}'
-    return write_failure_reason(reply)
-
-
 async def _send_one(
     dispatch: DefectToolDispatch, project_root: str, task_id: str, event: DefectRecordEvent,
 ) -> DefectWrite:
@@ -75,7 +68,7 @@ async def _send_one(
     except Exception as exc:
         failure: str | None = f'{type(exc).__name__}: {exc}'
     else:
-        failure = _failure_of(body)
+        failure = tool_write_failure(body)
     return DefectWrite(tool=tool, ref=event.ref, failure=failure)
 
 

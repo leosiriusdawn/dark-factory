@@ -54,6 +54,8 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.mcp import plan_tools
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '7052'
 DECLARED_AT = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 ADDED_AT = (DECLARED_AT + timedelta(hours=1)).isoformat()
