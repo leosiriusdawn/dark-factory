@@ -40,6 +40,7 @@ from df_child_trace import (
     finish,
     install,
     parse_trace,
+    resolve,
     wrapped_spawn,
 )
 from df_child_trace import main as child_trace_main
@@ -951,6 +952,42 @@ class TestFinish:
         finished = _finished(child, polling)
 
         assert finished == FinishedTrace(ChildTrace.MISSING, None)
+
+
+class TestResolve:
+    """resolve's probe against fake strace programs, so each of its refusals is reached here. The
+    dummy shim is preloaded into the fake, whose loader warns about it on stderr first."""
+
+    @pytest.fixture
+    def shim(self, tmp_path: Path) -> Path:
+        return _file(tmp_path / 'shim.so', mode=0o644, text='')
+
+    def test_a_probe_that_exits_non_zero_is_not_tracing_naming_its_status(self, tmp_path: Path, shim: Path) -> None:
+        refused = _file(tmp_path / 'strace', text=(
+            '#!/bin/sh\necho "strace: ptrace(PTRACE_TRACEME): Operation not permitted" >&2\nexit 3\n'
+        ))
+
+        resolved = resolve(shim, strace=refused)
+
+        assert isinstance(resolved, NotTracing), resolved
+        assert resolved.reason.startswith('the strace probe exited 3: '), resolved
+
+    def test_a_probe_whose_shim_took_no_lock_is_not_tracing_naming_the_shim(self, tmp_path: Path, shim: Path) -> None:
+        lockless = _file(tmp_path / 'strace', text='#!/bin/sh\nexit 0\n')
+
+        resolved = resolve(shim, strace=lockless)
+
+        assert resolved == NotTracing(f'the strace probe ran but the shim {shim} took no lock')
+
+    def test_a_probe_that_exits_0_with_the_lock_taken_is_a_tracer(self, tmp_path: Path, shim: Path) -> None:
+        locking = _file(tmp_path / 'strace', text=f'#!/bin/sh\ntouch "${LOCK_ENV}"\nexit 0\n')
+
+        assert resolve(shim, strace=locking) == Tracer(strace=locking, shim=shim)
+
+    def test_a_strace_that_is_not_an_executable_file_is_not_tracing(self, tmp_path: Path, shim: Path) -> None:
+        missing = tmp_path / 'no-strace'
+
+        assert resolve(shim, strace=missing) == NotTracing(f'{missing} is not an executable file')
 
 
 class TestShimBuild:

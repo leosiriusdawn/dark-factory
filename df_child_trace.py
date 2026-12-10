@@ -949,15 +949,15 @@ def build_shim(directory: Path, *, path: str | None = None) -> BuiltShim | ShimN
     return BuiltShim(target)
 
 
-def resolve(shim: Path) -> Tracer | NotTracing:
-    """A Tracer only when one probe run of strace, with the tracer's own -DD --seccomp-bpf and
+def resolve(shim: Path, *, strace: Path = STRACE) -> Tracer | NotTracing:
+    """A Tracer only when one probe run of *strace*, with the tracer's own -DD --seccomp-bpf and
     *shim* preloaded, exits 0 and its shim created the lock: so strace, ptrace, the seccomp
     filter and the shim all work here. Otherwise NotTracing, saying why; a refused ptrace lands
     here rather than in a child's result."""
     if _FORK_EXEC not in vars(subprocess):
         return NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
-    if not _is_executable_file(os.fsencode(STRACE)):
-        return NotTracing(f'{STRACE} is not an executable file')
+    if not _is_executable_file(os.fsencode(strace)):
+        return NotTracing(f'{strace} is not an executable file')
     if not shim.is_file():
         return NotTracing(f'the shim {shim} is not a file')
     with tempfile.TemporaryDirectory(prefix='df-child-trace-probe-') as scratch:
@@ -965,7 +965,7 @@ def resolve(shim: Path) -> Tracer | NotTracing:
         env = {**os.environ, _PRELOAD_ENV: str(shim), LOCK_ENV: str(lock)}
         try:
             probed = subprocess.run(
-                [str(STRACE), '-DD', '-f', '--seccomp-bpf', '-qq', '-o', os.devnull,
+                [str(strace), '-DD', '-f', '--seccomp-bpf', '-qq', '-o', os.devnull,
                  '-E', _PRELOAD_ENV, '-E', LOCK_ENV, '--', _PROBE_TARGET],
                 env=env, capture_output=True, text=True, timeout=_PROBE_TIMEOUT_SECONDS, check=False,
             )
@@ -975,7 +975,7 @@ def resolve(shim: Path) -> Tracer | NotTracing:
             return NotTracing(f'the strace probe exited {probed.returncode}: {_first_line(probed.stderr)}')
         if not lock.exists():
             return NotTracing(f'the strace probe ran but the shim {shim} took no lock')
-    return Tracer(STRACE, shim)
+    return Tracer(strace, shim)
 
 
 def _first_line(text: str) -> str:
