@@ -2,7 +2,8 @@
 interpreter's monitoring hook (``sys.monitoring``, PEP 669); leaves O2 and O3 of
 plans/verify-result-cache-prd-a7-per-test.md.
 
-``arm`` takes a monitoring tool id for one pytest session. Each item opens a window,
+``start`` takes a monitoring tool id, and ``arm`` attaches the started observer to one pytest
+session, or starts one when none was. Each item opens a window,
 and so does each setup or teardown of a fixture scoped wider than a test while it
 runs during an item. The monitoring callbacks add each code object that starts to
 run to the window on top. When the item ends its windows are frozen into an
@@ -13,7 +14,8 @@ Loading a module opens a load window on the loading thread, owned by the module 
 first-party and by its top-level package when it is a library, from its body's start to
 its return or unwind, and what that thread runs or accesses meanwhile is the load's, not the
 item's; ``Observer.take_loads`` drains the finished loads as ``LoadRecord`` values. Naming a loaded
-file's content there is the only file the observer reads, and it is read between tests.
+file's content there is the only file the observer reads, and it is read between tests. The
+first-party modules already loaded at the start are ``Observer.loaded_before``.
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ import operator
 import os
 import sys
 import threading
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import CodeType, FrameType, MappingProxyType
@@ -129,11 +131,28 @@ class NotObserving:
     reason: str
 
 
-def arm(config: pytest.Config, repo_root: str | os.PathLike[str]) -> Observer | NotObserving:
-    """Start observing first-party code under *repo_root* for *config*'s session, until its cleanup.
-    When it cannot start, nothing stays taken or registered, and one stderr line says why."""
+def arm(
+    config: pytest.Config, repo_root: str | os.PathLike[str], *, started: Observer | NotObserving | None = None,
+) -> Observer | NotObserving:
+    """Attach *started* to *config*'s session until its cleanup, or, when it is None or another
+    session already holds it, start an observer of first-party code under *repo_root* and attach
+    that. A NotObserving is returned unchanged; one this session cannot use is stopped."""
+    unattached = started if isinstance(started, Observer) and started._unattached() else None
     if config.pluginmanager.has_plugin(PLUGIN_NAME):
+        if unattached is not None:
+            unattached.stop()
         return _not_observing(f'this session already has a {PLUGIN_NAME} plugin, which keeps observing')
+    if isinstance(started, NotObserving):
+        return started
+    observer = start(repo_root) if unattached is None else unattached
+    if isinstance(observer, Observer):
+        observer._attach(config)
+    return observer
+
+
+def start(repo_root: str | os.PathLike[str]) -> Observer | NotObserving:
+    """Start observing first-party code under *repo_root*, with the loads in progress on this
+    thread open. When it cannot start, nothing stays taken or registered, and one stderr line says why."""
     monitoring: Any = getattr(sys, 'monitoring', None)
     if monitoring is None:
         return _not_observing('this interpreter has no sys.monitoring')
@@ -146,8 +165,6 @@ def arm(config: pytest.Config, repo_root: str | os.PathLike[str]) -> Observer | 
         observer._start()
     except (ValueError, RuntimeError) as exc:
         return _not_observing(f'sys.monitoring refused tool id {free[0]}: {type(exc).__name__}: {exc}')
-    config.pluginmanager.register(observer, PLUGIN_NAME)
-    config.add_cleanup(observer.stop)
     return observer
 
 
@@ -157,12 +174,13 @@ def _not_observing(reason: str) -> NotObserving:
 
 
 class Observer:
-    """The armed observer, registered with pytest under PLUGIN_NAME."""
+    """The started observer, registered with pytest under PLUGIN_NAME once attached to a session."""
 
     def __init__(self, monitoring: Any, tool_id: int, first_party: _FirstParty) -> None:
         self._monitoring = monitoring
         self._tool_id = tool_id
         self._first_party = first_party
+        self.loaded_before = first_party.loaded(tuple(sys.modules.values()))
         self._disable = monitoring.DISABLE
         events = monitoring.events
         self._global_callbacks: Mapping[int, Callable[..., object]] = MappingProxyType({
@@ -180,6 +198,7 @@ class Observer:
         self._loads = _Loads()
         self._stop_listening: Callable[[], None] | None = None
         self._armed = False
+        self._attached = False
 
     def take(self) -> tuple[ItemTrace, ...]:
         """Every item finished since the last take, in the order they finished."""
@@ -209,17 +228,38 @@ class Observer:
             self._monitoring.free_tool_id(self._tool_id)
 
     def _start(self) -> None:
-        """Take the tool id and set the callbacks; a refusal after the id is taken releases it."""
+        """Take the tool id, set the callbacks, open the loads in progress on this thread and listen
+        for accesses; a refusal after the id is taken releases it."""
         self._monitoring.use_tool_id(self._tool_id, TOOL_NAME)
         self._armed = True
         try:
             for event, callback in (*self._global_callbacks.items(), *self._local_callbacks.items()):
                 self._monitoring.register_callback(self._tool_id, event, callback)
+            self._open_loads_in_progress()
             self._monitoring.set_events(self._tool_id, functools.reduce(operator.or_, self._global_callbacks))
             self._stop_listening = interception.listen(LOAD_ACCESS_KINDS, self._on_access)
         except BaseException:
             self.stop()
             raise
+
+    def _unattached(self) -> bool:
+        return self._armed and not self._attached
+
+    def _attach(self, config: pytest.Config) -> None:
+        self._attached = True
+        config.pluginmanager.register(self, PLUGIN_NAME)
+        config.add_cleanup(self.stop)
+
+    def _open_loads_in_progress(self) -> None:
+        """Opens, outermost first, every load this thread is running: its stack's module bodies."""
+        bodies: list[FrameType] = []
+        frame: FrameType | None = sys._getframe()
+        while frame is not None:
+            if frame.f_code.co_name == '<module>':
+                bodies.append(frame)
+            frame = frame.f_back
+        for body in reversed(bodies):
+            self._open_load(body.f_code, body.f_globals)
 
     def _on_start(self, code: CodeType, offset: int) -> object:
         if code.co_name == '<module>':
@@ -486,6 +526,12 @@ class _FirstParty:
             self._functions[key] = None if path is None else FunctionId(path, code.co_qualname, code.co_firstlineno)
         return self._functions[key]
 
+    def loaded(self, modules: Iterable[object]) -> frozenset[str]:
+        """The repository paths of the first-party *modules*, read from each one's own namespace,
+        so a lazily loaded module is not loaded by asking for its file."""
+        files = (_namespace(module).get('__file__') for module in modules)
+        return frozenset(path for file in files if isinstance(file, str) and (path := self.repo_path(file)) is not None)
+
     def repo_path(self, filename: str) -> str | None:
         """*filename*'s repository-relative POSIX path when the file is first-party, else None."""
         filename = os.path.normpath(filename)
@@ -495,6 +541,13 @@ class _FirstParty:
             if filename != root and _within(filename, root):
                 return filename[len(root.rstrip(os.sep)) + 1:].replace(os.sep, '/')
         return None
+
+
+def _namespace(module: object) -> Mapping[str, object]:
+    try:
+        return object.__getattribute__(module, '__dict__')
+    except AttributeError:
+        return {}
 
 
 def _within(path: str, directory: str) -> bool:
