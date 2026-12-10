@@ -8,6 +8,7 @@ stays on the gate.
 """
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Collection
 from pathlib import Path
 
@@ -66,6 +67,12 @@ def _the_load_of(loads: Collection[LoadRecord], path: str) -> LoadRecord:
     found = _loads_of(loads, path)
     assert len(found) == 1, (path, [record.owner for record in loads])
     return found[0]
+
+
+def _object_id(record: LoadRecord) -> str | None:
+    owner = record.owner
+    assert isinstance(owner, ModuleOwner), owner
+    return owner.object_id
 
 
 _SHARED = '''\
@@ -183,3 +190,73 @@ def test_a_load_that_raises_ends_where_it_raised(inner: pytest.Pytester) -> None
     assert ('pkg/broken.py', 'before_raising') in broken
     assert ('test_inner.py', 'after_broken') in importer
     assert ('test_inner.py', 'after_broken') not in broken
+
+
+_TWIN_BODY = '''\
+def helper():
+    return 1
+
+
+helper()
+'''
+
+_RELOADING_TESTS = '''\
+import importlib
+import os
+
+import pkg.mod
+import pkg.twin
+
+
+def test_reload():
+    importlib.reload(pkg.mod)
+
+
+def test_lazy():
+    import pkg.gone
+
+
+def test_remove():
+    os.remove(os.path.join(os.path.dirname(__file__), 'pkg', 'gone.py'))
+'''
+
+
+class TestEveryRecordOfOneContentIsKept:
+    """I16: a record per load, kept beside every other record of the same file content."""
+
+    @pytest.fixture
+    def collector(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> _Collector:
+        monkeypatch.delenv('PYTEST_XDIST_WORKER', raising=False)
+        return _observe(inner, 3, **{
+            'pkg/mod': _TWIN_BODY, 'pkg/twin': _TWIN_BODY, 'pkg/gone': _TWIN_BODY, 'test_inner': _RELOADING_TESTS,
+        })
+
+    def test_a_reload_is_a_second_record_kept_beside_the_first(self, collector: _Collector) -> None:
+        mods = _loads_of(collector.loads, 'pkg/mod.py')
+        assert [record.triggered_in for record in mods] == [df_test_observer.COLLECTION, 'test_inner.py::test_reload']
+        for record in mods:
+            assert ('pkg/mod.py', 'helper') in _names(record.functions)
+
+    def test_the_object_id_is_gits_blob_id_of_the_file(self, collector: _Collector, inner: pytest.Pytester) -> None:
+        blob_id = subprocess.run(
+            ['git', 'hash-object', 'pkg/mod.py'], cwd=inner.path, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        mods = _loads_of(collector.loads, 'pkg/mod.py')
+        twin = _the_load_of(collector.loads, 'pkg/twin.py')
+        assert [_object_id(record) for record in mods] == [blob_id, blob_id]
+        assert _object_id(twin) == blob_id
+        assert twin.owner != mods[0].owner
+
+    def test_a_file_gone_by_the_take_has_no_object_id(self, collector: _Collector) -> None:
+        assert _object_id(_the_load_of(collector.loads, 'pkg/gone.py')) is None
+
+    def test_outside_xdist_the_worker_is_master(self, collector: _Collector) -> None:
+        assert collector.loads
+        assert {record.worker for record in collector.loads} == {'master'}
+
+
+def test_under_xdist_the_worker_is_the_workers_id(inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv('PYTEST_XDIST_WORKER', 'gw7')
+    collector = _observe(inner, 2, **{'pkg/shared': _SHARED, 'pkg/a': _A, 'pkg/b': _B, 'pkg/lazy': _LAZY, 'test_inner': _LOADING_TESTS})
+    assert collector.loads
+    assert {record.worker for record in collector.loads} == {'gw7'}
