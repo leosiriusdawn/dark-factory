@@ -26,6 +26,7 @@ from orchestrator.shadow_types import (
     ShadowCellState,
     ShadowShape,
     ShadowStormCause,
+    ShadowSubject,
 )
 from orchestrator.workflow_types import WorkflowOutcome
 
@@ -120,9 +121,11 @@ class ShadowCell:
     run_ended_at: datetime | None = None
     settled_at: datetime | None = None
     owner: str = _SHADOW_CELL_DEFAULT_OWNER
+    escalation_id: str | None = None
 
     def __post_init__(self) -> None:
         self._check_identity()
+        self._check_subject()
         self._check_served_model()
         self._check_timestamps()
         self._check_costs()
@@ -143,6 +146,26 @@ class ShadowCell:
                 self._refuse(f'{name} must be non-blank (got {value!r})')
         if self.parent_cell_id == self.cell_id:
             self._refuse(f'parent_cell_id must differ from cell_id (got {self.parent_cell_id!r})')
+
+    def _check_subject(self) -> None:
+        subject = self.shape.subject
+        keyed_by_l0 = subject is ShadowSubject.L0
+        if keyed_by_l0 and _is_blank(self.escalation_id):
+            self._refuse(
+                f'a {self.shape.value!r} cell shadows one L0, so escalation_id must be '
+                f'non-blank (got {self.escalation_id!r})'
+            )
+        if not keyed_by_l0 and self.escalation_id is not None:
+            self._refuse(
+                f'a {self.shape.value!r} cell shadows a phase, so it carries no escalation_id '
+                f'(got {self.escalation_id!r})'
+            )
+        if self.reference_kind is not None and self.reference_kind not in subject.reference_kinds:
+            self._refuse(
+                f'a {self.shape.value!r} cell settles against one of '
+                f'{sorted(kind.value for kind in subject.reference_kinds)}, never '
+                f'reference_kind={self.reference_kind.value!r}'
+            )
 
     def _check_served_model(self) -> None:
         if self.served_model is None:
@@ -229,6 +252,7 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
     settled_at      TEXT,
     settle_deadline TEXT NOT NULL,
     owner           TEXT NOT NULL DEFAULT '{_SHADOW_CELL_DEFAULT_OWNER}',
+    escalation_id   TEXT,
     CHECK (state NOT IN ({_REASON_REQUIRED_STATES})
            OR trim(coalesce(reason, ''), {_SQL_BLANK_CHARS}) <> ''),
     CHECK (cost_basis <> '{CostBasis.METERED.value}' OR cost_credits = 0),
@@ -236,9 +260,6 @@ CREATE TABLE IF NOT EXISTS shadow_cells (
     CHECK (trim(owner, {_SQL_BLANK_CHARS}) <> ''),
     CHECK (parent_cell_id IS NULL OR parent_cell_id <> cell_id)
 );
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_shadow_cells_one_per_triple
-    ON shadow_cells(project_id, task_id, shape, candidate);
 
 CREATE INDEX IF NOT EXISTS idx_shadow_cells_project_state
     ON shadow_cells(project_id, state);
@@ -338,6 +359,7 @@ class ShadowCellQuery:
     shape: ShadowShape | None = None
     candidate: str | None = None
     run_id: str | None = None
+    escalation_id: str | None = None
     opened_since: datetime | None = None
     run_ended_since: datetime | None = None
     deadline_before: datetime | None = None
@@ -359,6 +381,7 @@ _SHADOW_CELL_QUERY_FILTERS = (
     ('shape', 'shape = ?'),
     ('candidate', 'candidate = ?'),
     ('run_id', 'run_id = ?'),
+    ('escalation_id', 'escalation_id = ?'),
     ('opened_since', 'opened_at >= ?'),
     ('run_ended_since', 'run_ended_at >= ?'),
     ('deadline_before', 'settle_deadline < ?'),
@@ -396,8 +419,8 @@ def _find_shadow_cells_sql(query: ShadowCellQuery) -> tuple[str, list[Any]]:
 class CellChange:
     """One requested transition of a stored cell; an unset field keeps the stored value.
 
-    Only a ``settled`` change carries a reference, and it must be coherent: a
-    ``landed`` reference names its sha, a ``none`` reference names none.
+    Only a ``settled`` change carries a reference, and it must be coherent: it
+    names a sha iff its kind ``carries_sha``.
     """
 
     state: ShadowCellState
@@ -433,10 +456,11 @@ class CellChange:
     def _check_reference(self) -> None:
         if self.reference_kind is None:
             self._refuse('a settled change requires a reference_kind')
-        if self.reference_kind is ReferenceKind.LANDED and _is_blank(self.reference_sha):
-            self._refuse(f'a landed reference requires a non-blank reference_sha (got {self.reference_sha!r})')
-        if self.reference_kind is ReferenceKind.NONE and self.reference_sha is not None:
-            self._refuse(f'a none reference carries no reference_sha (got {self.reference_sha!r})')
+        kind = self.reference_kind.value
+        if self.reference_kind.carries_sha and _is_blank(self.reference_sha):
+            self._refuse(f'a {kind} reference requires a non-blank reference_sha (got {self.reference_sha!r})')
+        if not self.reference_kind.carries_sha and self.reference_sha is not None:
+            self._refuse(f'a {kind} reference carries no reference_sha (got {self.reference_sha!r})')
 
     def _refuse(self, invariant: str) -> None:
         raise ValueError(f'CellChange to {self.state.value!r}: {invariant}')
@@ -743,6 +767,7 @@ class RunStore:
             self._migrate_runs_startup_outcome(conn)
             self._migrate_shadow_cells_run_ended_at(conn)
             self._migrate_shadow_cells_model_columns(conn)
+            self._migrate_shadow_cells_escalation_key(conn)
         finally:
             conn.close()
 
@@ -896,6 +921,23 @@ class RunStore:
         if added:
             conn.commit()
             logger.info('RunStore: migrated shadow_cells — added %s', ', '.join(added))
+
+    def _migrate_shadow_cells_escalation_key(self, conn: sqlite3.Connection) -> None:
+        """Key ``shadow_cells`` per L0: add ``escalation_id`` and widen the unique key (task 5820).
+
+        The key index lives here, not in the fresh DDL: that script runs before
+        this migration, when a pre-5820 table has no ``escalation_id`` yet. The
+        old triple index is dropped, never recreated, because a db holding two
+        steward cells for one task would fail to rebuild it.
+        """
+        if add_column_if_missing_sync(conn, 'shadow_cells', 'escalation_id', 'TEXT'):
+            logger.info('RunStore: migrated shadow_cells — added escalation_id')
+        conn.execute('DROP INDEX IF EXISTS idx_shadow_cells_one_per_triple')
+        conn.execute(
+            'CREATE UNIQUE INDEX IF NOT EXISTS idx_shadow_cells_one_per_key ON shadow_cells'
+            "(project_id, task_id, shape, candidate, coalesce(escalation_id, ''))"
+        )
+        conn.commit()
 
     def start_run(
         self,

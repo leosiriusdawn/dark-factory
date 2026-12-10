@@ -34,16 +34,16 @@ _PLANNED = 'planned'
 
 @dataclass(frozen=True)
 class ShadowReference:
-    """What production outcome a cell is scored against: a landed sha, or none."""
+    """What production outcome a cell is scored against; it names a sha iff its kind carries one."""
 
     kind: ReferenceKind
     sha: str | None = None
 
     def __post_init__(self) -> None:
-        if self.kind is ReferenceKind.LANDED and (self.sha is None or not self.sha.strip()):
-            raise ValueError(f'a landed reference requires a non-blank sha (got {self.sha!r})')
-        if self.kind is ReferenceKind.NONE and self.sha is not None:
-            raise ValueError(f'a none reference carries no sha (got {self.sha!r})')
+        if self.kind.carries_sha and (self.sha is None or not self.sha.strip()):
+            raise ValueError(f'a {self.kind.value} reference requires a non-blank sha (got {self.sha!r})')
+        if not self.kind.carries_sha and self.sha is not None:
+            raise ValueError(f'a {self.kind.value} reference carries no sha (got {self.sha!r})')
 
     @classmethod
     def landed(cls, sha: str) -> ShadowReference:
