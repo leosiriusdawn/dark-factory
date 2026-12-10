@@ -1,0 +1,764 @@
+"""What the merge lane knows about each request's batches -- alone, cleared, released, in scan -- and its restart rows.
+
+plans/merge-pool-batches-prd.md 6.4 (the state and what a red batch does to it)
+and 6.6 (every change is a ``merge_batch_state`` row, replayed at start).
+"""
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any, ClassVar, Protocol, TypeVar
+
+from shared.merge_evidence import (
+    Check,
+    Evidence,
+    MergeEvidenceDecodeError,
+    MergeEvidenceViolation,
+    VerdictFacts,
+)
+
+from orchestrator.event_store import EventType
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.culprit_scan import (
+    FailureEvidence,
+    MemberVerdict,
+    ScanInput,
+    ScanInputViolation,
+    ScanMember,
+    ScanOutcome,
+    ScanVerdict,
+)
+from orchestrator.merge_lane.ports import EscalationPort
+
+__all__ = [
+    'Alone',
+    'AloneReason',
+    'BatchState',
+    'BatchStateStore',
+    'BatchStateViolation',
+    'Conviction',
+    'Kind',
+    'MemberTip',
+    'RowChange',
+    'fallback_reason',
+]
+
+
+class Kind(StrEnum):
+    NEW = 'new'
+    CLEARED = 'cleared'
+
+
+class AloneReason(StrEnum):
+    NO_EVIDENCE = 'no_evidence'
+    VERIFY_RAISED = 'verify_raised'
+    UNSCANNABLE = 'unscannable'
+    SCAN_BUSY = 'scan_busy'
+    SCAN_FALLBACK = 'scan_fallback'
+    RELEASED_TWICE = 'released_twice'
+    REBASED_HEAD = 'rebased_head'
+
+
+class RowChange(StrEnum):
+    SCAN_BEGUN = 'scan_begun'
+    SCAN_APPLIED = 'scan_applied'
+    SCAN_ABANDONED = 'scan_abandoned'
+    ALONE = 'alone'
+    UNCLEARED = 'uncleared'
+    CLEARED = 'cleared'
+    LANDED = 'landed'
+    BLOCKED = 'blocked'
+    CONVICTED = 'convicted'
+    FORGOTTEN = 'forgotten'
+
+
+class BatchStateViolation(ValueError):
+    """A call that would break a batch-state invariant; the message names it and the values."""
+
+    def __init__(self, invariant: str, what: str, values: str) -> None:
+        super().__init__(f'{invariant}: {what} ({values})')
+        self.invariant = invariant
+
+
+def _require(holds: bool, invariant: str, what: str, values: str) -> None:
+    if not holds:
+        raise BatchStateViolation(invariant, what, values)
+
+
+@dataclass(frozen=True)
+class MemberTip:
+    """An own member of a verified batch and the branch tip it was merged at."""
+
+    request_id: str
+    tip: str | None
+
+
+@dataclass(frozen=True)
+class Alone:
+    """Why a request verifies alone; requests sent alone together share a ``red_set``."""
+
+    reason: AloneReason
+    red_set: str | None
+
+
+@dataclass(frozen=True)
+class Conviction:
+    """A scan's culprit, waiting for the merger to block it at the tip that was scanned."""
+
+    tip: str | None
+    evidence: FailureEvidence
+    checks: tuple[Check, ...]
+
+
+class BatchStateStore(Protocol):
+    """Where the batch state writes its rows and reads them back; ``EventStore`` is one."""
+
+    def emit_checked(self, event_type: EventType, *, data: dict | None = None) -> bool: ...
+
+    def fetch_newest(self, event_type: EventType) -> dict | None: ...
+
+    def fetch_events_after(
+        self, event_types: Collection[EventType], after_id: int, limit: int,
+    ) -> list[dict]: ...
+
+
+def fallback_reason(facts: VerdictFacts | None) -> AloneReason:
+    """Why the members of a batch that did not pass verify alone (task sigma2 adds scanning)."""
+    if facts is not None and facts.evidence is Evidence.RED:
+        return AloneReason.UNSCANNABLE
+    return AloneReason.NO_EVIDENCE
+
+
+# ---------------------------------------------------------------------------
+# The persisted tables and the moves every transition is made of
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Tables:
+    alone: dict[str, Alone] = field(default_factory=dict)
+    cleared: dict[str, str] = field(default_factory=dict)
+    releases: dict[str, int] = field(default_factory=dict)
+    convictions: dict[str, Conviction] = field(default_factory=dict)
+    scans: dict[str, ScanInput] = field(default_factory=dict)
+
+    def kind(self, request_id: str, tip: str | None) -> Kind:
+        cleared_at = self.cleared.get(request_id)
+        return Kind.CLEARED if tip is not None and cleared_at == tip else Kind.NEW
+
+    def holds(self, request_id: str) -> bool:
+        return any(request_id in table for table in (self.alone, self.cleared, self.releases, self.convictions))
+
+
+def _split_fallback(tables: _Tables, members: Iterable[MemberTip]) -> tuple[list[str], list[str]]:
+    """D13: of a batch taking the fallback, the members that verify alone and the cleared ones that become new."""
+    new: list[str] = []
+    cleared: list[str] = []
+    for member in members:
+        (cleared if tables.kind(member.request_id, member.tip) is Kind.CLEARED else new).append(member.request_id)
+    return new, cleared
+
+
+def _send_alone(tables: _Tables, request_ids: Iterable[str], alone: Alone) -> None:
+    for request_id in request_ids:
+        tables.alone[request_id] = alone
+
+
+def _unclear(tables: _Tables, request_ids: Iterable[str]) -> None:
+    for request_id in request_ids:
+        tables.cleared.pop(request_id, None)
+
+
+def _take_fallback(tables: _Tables, members: Iterable[MemberTip], red_set: str, reason: AloneReason) -> None:
+    new, cleared = _split_fallback(tables, members)
+    _send_alone(tables, new, Alone(reason=reason, red_set=red_set))
+    _unclear(tables, cleared)
+
+
+def _release(tables: _Tables, request_id: str) -> None:
+    """D11: a released request is new again, and alone on its second release."""
+    count = tables.releases.get(request_id, 0) + 1
+    tables.releases[request_id] = count
+    tables.cleared.pop(request_id, None)
+    if count >= 2:
+        tables.alone[request_id] = Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
+
+
+def _scan_members(scan: ScanInput) -> tuple[MemberTip, ...]:
+    return tuple(MemberTip(m.request_id, m.tip) for m in scan.members)
+
+
+# ---------------------------------------------------------------------------
+# Wire decoding: a bad field is refused by its dotted path
+# ---------------------------------------------------------------------------
+
+_E = TypeVar('_E', bound=StrEnum)
+
+
+def _path(at: str, key: str) -> str:
+    return f'{at}.{key}' if at else key
+
+
+def _mapping(data: object, at: str) -> Mapping[str, Any]:
+    if not isinstance(data, Mapping):
+        raise MergeEvidenceDecodeError(at or '<row>', data, 'expected a mapping')
+    return data
+
+
+def _field(row: Mapping[str, Any], at: str, key: str, kind: type, *, optional: bool = False) -> Any:
+    where = _path(at, key)
+    if key not in row:
+        raise MergeEvidenceDecodeError(where, None, 'missing')
+    value = row[key]
+    if value is None and optional:
+        return None
+    if type(value) is not kind and not (kind is list and isinstance(value, (list, tuple))):
+        expected = f'{kind.__name__} or null' if optional else kind.__name__
+        raise MergeEvidenceDecodeError(where, value, f'expected {expected}')
+    return value
+
+
+def _number(row: Mapping[str, Any], at: str, key: str) -> float:
+    value = row.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise MergeEvidenceDecodeError(_path(at, key), value, 'expected a number')
+    return float(value)
+
+
+def _member(enum: type[_E], row: Mapping[str, Any], at: str, key: str) -> _E:
+    raw = _field(row, at, key, str)
+    try:
+        return enum(raw)
+    except ValueError:
+        raise MergeEvidenceDecodeError(_path(at, key), raw, f'not a {enum.__name__} value') from None
+
+
+def _strings(row: Mapping[str, Any], at: str, key: str) -> list[str]:
+    values = _field(row, at, key, list)
+    for i, value in enumerate(values):
+        if type(value) is not str:
+            raise MergeEvidenceDecodeError(f'{_path(at, key)}[{i}]', value, 'expected str')
+    return list(values)
+
+
+def _constructed(at: str, build: Callable[[], Any]) -> Any:
+    """*build*'s value, with a value-type invariant it breaks reported as a decode error at *at*."""
+    try:
+        return build()
+    except (MergeEvidenceViolation, ScanInputViolation) as exc:
+        raise MergeEvidenceDecodeError(at or '<row>', None, str(exc)) from None
+
+
+def _check_from_wire(data: object, at: str) -> Check:
+    try:
+        return _constructed(at, lambda: Check.from_event_data(data))
+    except MergeEvidenceDecodeError as exc:
+        raise MergeEvidenceDecodeError(_path(at, exc.field), exc.value, str(exc)) from None
+
+
+def _checks_to_wire(checks: Iterable[Check]) -> list[dict[str, Any]]:
+    return [check.to_event_data() for check in checks]
+
+
+def _checks_from_wire(row: Mapping[str, Any], at: str, key: str) -> tuple[Check, ...]:
+    where = _path(at, key)
+    return tuple(_check_from_wire(raw, f'{where}[{i}]') for i, raw in enumerate(_field(row, at, key, list)))
+
+
+def _evidence_to_wire(evidence: FailureEvidence) -> dict[str, Any]:
+    return {'category': evidence.category, 'cause_hint': evidence.cause_hint, 'report': evidence.report}
+
+
+def _evidence_from_wire(data: object, at: str) -> FailureEvidence:
+    row = _mapping(data, at)
+    return FailureEvidence(
+        category=_field(row, at, 'category', str),
+        cause_hint=_field(row, at, 'cause_hint', str, optional=True),
+        report=_field(row, at, 'report', str),
+    )
+
+
+def _scan_to_wire(scan: ScanInput) -> dict[str, Any]:
+    return {
+        'observation_id': scan.observation_id,
+        'root_commit': scan.root_commit,
+        'base_commit': scan.base_commit,
+        'tip_commit': scan.tip_commit,
+        'members': [{'request_id': m.request_id, 'tip': m.tip, 'own_tree': m.own_tree} for m in scan.members],
+        'checks': _checks_to_wire(scan.checks),
+        'complete': scan.complete,
+        'red_test_modules': sorted(scan.red_test_modules),
+    }
+
+
+def _scan_member_from_wire(data: object, at: str) -> ScanMember:
+    row = _mapping(data, at)
+    return ScanMember(
+        request_id=_field(row, at, 'request_id', str),
+        tip=_field(row, at, 'tip', str, optional=True),
+        own_tree=_field(row, at, 'own_tree', str, optional=True),
+    )
+
+
+def _scan_from_wire(data: object, at: str) -> ScanInput:
+    row = _mapping(data, at)
+    members_at = _path(at, 'members')
+    members = tuple(
+        _scan_member_from_wire(raw, f'{members_at}[{i}]') for i, raw in enumerate(_field(row, at, 'members', list))
+    )
+    checks = _checks_from_wire(row, at, 'checks')
+    return _constructed(at, lambda: ScanInput(
+        observation_id=_field(row, at, 'observation_id', str),
+        root_commit=_field(row, at, 'root_commit', str),
+        base_commit=_field(row, at, 'base_commit', str),
+        tip_commit=_field(row, at, 'tip_commit', str),
+        members=members,
+        checks=checks,
+        complete=_field(row, at, 'complete', bool),
+        red_test_modules=frozenset(_strings(row, at, 'red_test_modules')),
+    ))
+
+
+def _verdict_to_wire(verdict: ScanVerdict) -> dict[str, Any]:
+    return {
+        'outcome': verdict.outcome.value,
+        'members': {rid: v.value for rid, v in verdict.members.items()},
+        'culprit_checks': {rid: _checks_to_wire(checks) for rid, checks in verdict.culprit_checks.items()},
+        'main_failed': _checks_to_wire(verdict.main_failed),
+        'ahead_failed': _checks_to_wire(verdict.ahead_failed),
+        'dropped': _checks_to_wire(verdict.dropped),
+    }
+
+
+def _verdict_from_wire(data: object, at: str) -> ScanVerdict:
+    row = _mapping(data, at)
+    members_at = _path(at, 'members')
+    raw_members = _mapping(_field(row, at, 'members', dict), members_at)
+    culprits_at = _path(at, 'culprit_checks')
+    raw_culprits = _mapping(_field(row, at, 'culprit_checks', dict), culprits_at)
+    return ScanVerdict(
+        outcome=_member(ScanOutcome, row, at, 'outcome'),
+        members={rid: _member(MemberVerdict, raw_members, members_at, rid) for rid in raw_members},
+        culprit_checks={rid: _checks_from_wire(raw_culprits, culprits_at, rid) for rid in raw_culprits},
+        main_failed=_checks_from_wire(row, at, 'main_failed'),
+        ahead_failed=_checks_from_wire(row, at, 'ahead_failed'),
+        dropped=_checks_from_wire(row, at, 'dropped'),
+    )
+
+
+# ---------------------------------------------------------------------------
+# The changes: each is one row, written and then applied by the one transition
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _AloneChange:
+    CHANGE: ClassVar[RowChange] = RowChange.ALONE
+    request_ids: tuple[str, ...]
+    red_set: str | None
+    reason: AloneReason
+    scanning: bool
+
+    def to_row(self) -> dict[str, Any]:
+        return {
+            'change': self.CHANGE.value, 'request_ids': list(self.request_ids), 'red_set': self.red_set,
+            'reason': self.reason.value, 'scanning': self.scanning,
+        }
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _AloneChange:
+        return cls(
+            request_ids=tuple(_strings(row, '', 'request_ids')),
+            red_set=_field(row, '', 'red_set', str, optional=True),
+            reason=_member(AloneReason, row, '', 'reason'),
+            scanning=_field(row, '', 'scanning', bool),
+        )
+
+    def apply(self, tables: _Tables) -> None:
+        _send_alone(tables, self.request_ids, Alone(reason=self.reason, red_set=self.red_set))
+
+
+@dataclass(frozen=True)
+class _UnclearedChange:
+    CHANGE: ClassVar[RowChange] = RowChange.UNCLEARED
+    request_ids: tuple[str, ...]
+    red_set: str | None
+    scanning: bool
+
+    def to_row(self) -> dict[str, Any]:
+        return {
+            'change': self.CHANGE.value, 'request_ids': list(self.request_ids), 'red_set': self.red_set,
+            'scanning': self.scanning,
+        }
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _UnclearedChange:
+        return cls(
+            request_ids=tuple(_strings(row, '', 'request_ids')),
+            red_set=_field(row, '', 'red_set', str, optional=True),
+            scanning=_field(row, '', 'scanning', bool),
+        )
+
+    def apply(self, tables: _Tables) -> None:
+        _unclear(tables, self.request_ids)
+
+
+@dataclass(frozen=True)
+class _ClearedChange:
+    """Cleared at a tip; ``kind`` is the kind it had, the sound outcome of a new request."""
+
+    CHANGE: ClassVar[RowChange] = RowChange.CLEARED
+    request_id: str
+    tip: str
+    kind: Kind
+
+    def to_row(self) -> dict[str, Any]:
+        return {'change': self.CHANGE.value, 'request_id': self.request_id, 'tip': self.tip, 'kind': self.kind.value}
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _ClearedChange:
+        return cls(
+            request_id=_field(row, '', 'request_id', str),
+            tip=_field(row, '', 'tip', str),
+            kind=_member(Kind, row, '', 'kind'),
+        )
+
+    def apply(self, tables: _Tables) -> None:
+        tables.cleared[self.request_id] = self.tip
+
+
+@dataclass(frozen=True)
+class _OutcomeChange:
+    """An outcome recorded with the request's kind: ``landed`` changes no table, ``convicted`` ends the conviction."""
+
+    CHANGE: ClassVar[RowChange] = RowChange.LANDED
+    request_id: str
+    kind: Kind
+
+    def to_row(self) -> dict[str, Any]:
+        return {'change': self.CHANGE.value, 'request_id': self.request_id, 'kind': self.kind.value}
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _OutcomeChange:
+        return cls(request_id=_field(row, '', 'request_id', str), kind=_member(Kind, row, '', 'kind'))
+
+    def apply(self, tables: _Tables) -> None:
+        return None
+
+
+@dataclass(frozen=True)
+class _ConvictedChange(_OutcomeChange):
+    CHANGE: ClassVar[RowChange] = RowChange.CONVICTED
+
+    def apply(self, tables: _Tables) -> None:
+        tables.convictions.pop(self.request_id, None)
+
+
+@dataclass(frozen=True)
+class _BlockedChange:
+    """Blocked on its own red verify; the others of its red set (``released``) are new requests again (L9)."""
+
+    CHANGE: ClassVar[RowChange] = RowChange.BLOCKED
+    request_id: str
+    kind: Kind
+    red_set: str | None
+    released: tuple[str, ...]
+
+    def to_row(self) -> dict[str, Any]:
+        return {
+            'change': self.CHANGE.value, 'request_id': self.request_id, 'kind': self.kind.value,
+            'red_set': self.red_set, 'released': list(self.released),
+        }
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _BlockedChange:
+        return cls(
+            request_id=_field(row, '', 'request_id', str),
+            kind=_member(Kind, row, '', 'kind'),
+            red_set=_field(row, '', 'red_set', str, optional=True),
+            released=tuple(_strings(row, '', 'released')),
+        )
+
+    def apply(self, tables: _Tables) -> None:
+        for request_id in self.released:
+            tables.alone.pop(request_id, None)
+            tables.cleared.pop(request_id, None)
+
+
+@dataclass(frozen=True)
+class _ForgottenChange:
+    CHANGE: ClassVar[RowChange] = RowChange.FORGOTTEN
+    request_id: str
+
+    def to_row(self) -> dict[str, Any]:
+        return {'change': self.CHANGE.value, 'request_id': self.request_id}
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _ForgottenChange:
+        return cls(request_id=_field(row, '', 'request_id', str))
+
+    def apply(self, tables: _Tables) -> None:
+        for table in (tables.alone, tables.cleared, tables.releases, tables.convictions):
+            table.pop(self.request_id, None)
+
+
+@dataclass(frozen=True)
+class _ScanBegunChange:
+    CHANGE: ClassVar[RowChange] = RowChange.SCAN_BEGUN
+    scan: ScanInput
+
+    def to_row(self) -> dict[str, Any]:
+        return {'change': self.CHANGE.value, 'scan': _scan_to_wire(self.scan)}
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _ScanBegunChange:
+        return cls(scan=_scan_from_wire(_field(row, '', 'scan', dict), 'scan'))
+
+    def apply(self, tables: _Tables) -> None:
+        tables.scans[self.scan.observation_id] = self.scan
+
+
+@dataclass(frozen=True)
+class _ScanAppliedChange:
+    CHANGE: ClassVar[RowChange] = RowChange.SCAN_APPLIED
+    observation_id: str
+    verdict: ScanVerdict
+    evidence: Mapping[str, FailureEvidence]
+
+    def to_row(self) -> dict[str, Any]:
+        return {
+            'change': self.CHANGE.value, 'observation_id': self.observation_id,
+            'verdict': _verdict_to_wire(self.verdict),
+            'evidence': {rid: _evidence_to_wire(e) for rid, e in self.evidence.items()},
+        }
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _ScanAppliedChange:
+        raw_evidence = _field(row, '', 'evidence', dict)
+        return cls(
+            observation_id=_field(row, '', 'observation_id', str),
+            verdict=_verdict_from_wire(_field(row, '', 'verdict', dict), 'verdict'),
+            evidence={rid: _evidence_from_wire(raw, f'evidence.{rid}') for rid, raw in raw_evidence.items()},
+        )
+
+    def apply(self, tables: _Tables) -> None:
+        scan = tables.scans.pop(self.observation_id, None)
+        if scan is None:
+            return
+        fallback: list[MemberTip] = []
+        for member in _scan_members(scan):
+            verdict = self.verdict.members.get(member.request_id)
+            if verdict is MemberVerdict.FALLBACK:
+                fallback.append(member)
+            elif verdict is not None:
+                self._apply_member(tables, member, verdict)
+        _take_fallback(tables, fallback, self.observation_id, AloneReason.SCAN_FALLBACK)
+
+    def _apply_member(self, tables: _Tables, member: MemberTip, verdict: MemberVerdict) -> None:
+        rid = member.request_id
+        if verdict is MemberVerdict.CULPRIT:
+            checks = tuple(self.verdict.culprit_checks.get(rid, ()))
+            tables.convictions[rid] = Conviction(tip=member.tip, evidence=self.evidence[rid], checks=checks)
+        elif verdict is MemberVerdict.CLEARED and member.tip is not None:
+            tables.cleared[rid] = member.tip
+        elif verdict is MemberVerdict.RELEASED:
+            _release(tables, rid)
+
+
+@dataclass(frozen=True)
+class _ScanAbandonedChange:
+    CHANGE: ClassVar[RowChange] = RowChange.SCAN_ABANDONED
+    observation_id: str
+
+    def to_row(self) -> dict[str, Any]:
+        return {'change': self.CHANGE.value, 'observation_id': self.observation_id}
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> _ScanAbandonedChange:
+        return cls(observation_id=_field(row, '', 'observation_id', str))
+
+    def apply(self, tables: _Tables) -> None:
+        scan = tables.scans.pop(self.observation_id, None)
+        if scan is not None:
+            _take_fallback(tables, _scan_members(scan), self.observation_id, AloneReason.SCAN_FALLBACK)
+
+
+_Change = (
+    _AloneChange | _UnclearedChange | _ClearedChange | _OutcomeChange | _BlockedChange
+    | _ForgottenChange | _ScanBegunChange | _ScanAppliedChange | _ScanAbandonedChange
+)
+
+_CHANGES: Mapping[RowChange, Callable[[Mapping[str, Any]], _Change]] = MappingProxyType({
+    cls.CHANGE: cls.from_row
+    for cls in (
+        _AloneChange, _UnclearedChange, _ClearedChange, _OutcomeChange, _ConvictedChange, _BlockedChange,
+        _ForgottenChange, _ScanBegunChange, _ScanAppliedChange, _ScanAbandonedChange,
+    )
+})
+
+
+def _decode_change(data: object) -> _Change:
+    """One ``merge_batch_state`` row's change; ``MergeEvidenceDecodeError`` names a bad field."""
+    row = _mapping(data, '')
+    return _CHANGES[_member(RowChange, row, '', 'change')](row)
+
+
+def _apply(tables: _Tables, row: Mapping[str, Any]) -> None:
+    """The one transition: live changes and the rebuild's replay both go through it (R1)."""
+    _decode_change(row).apply(tables)
+
+
+# ---------------------------------------------------------------------------
+# The owner
+# ---------------------------------------------------------------------------
+
+
+class BatchState:
+    """One lane's batch state; ``SpeculativeMergeWorker`` holds one for its lifetime."""
+
+    def __init__(
+        self,
+        *,
+        store: BatchStateStore | None,
+        escalations: EscalationPort,
+        settings: MergeEvidenceConfig,
+        now: Callable[[], float],
+    ) -> None:
+        self._store = store
+        self._escalations = escalations
+        self._settings = settings
+        self._now = now
+        self._tables = _Tables()
+        self._tested: dict[str, str | None] = {}
+        self._kept: dict[str, Kind] = {}
+
+    # -- reads ---------------------------------------------------------------
+
+    def alone(self, request_id: str) -> bool:
+        return request_id in self._tables.alone
+
+    def alone_reason(self, request_id: str) -> Alone | None:
+        return self._tables.alone.get(request_id)
+
+    def cleared(self, request_id: str) -> bool:
+        return request_id in self._tables.cleared
+
+    def kind(self, request_id: str, tip: str | None) -> Kind:
+        return self._tables.kind(request_id, tip)
+
+    def in_scan(self, request_id: str) -> bool:
+        if request_id in self._tables.convictions:
+            return True
+        return any(m.request_id == request_id for scan in self._tables.scans.values() for m in scan.members)
+
+    def pending_convictions(self) -> Mapping[str, Conviction]:
+        return MappingProxyType(dict(self._tables.convictions))
+
+    def open_scans(self) -> tuple[ScanInput, ...]:
+        return tuple(self._tables.scans.values())
+
+    # -- changes -------------------------------------------------------------
+
+    def verify_alone(
+        self, request_ids: Collection[str], *, red_set: str | None, reason: AloneReason, scanning: bool,
+    ) -> None:
+        _require(bool(request_ids), 'alone', 'requests sent alone need a request', f'red_set={red_set!r}')
+        self._commit(_AloneChange(tuple(request_ids), red_set, reason, scanning))
+
+    def unclear(self, request_ids: Collection[str], *, red_set: str | None, scanning: bool) -> None:
+        _require(bool(request_ids), 'uncleared', 'requests made new need a request', f'red_set={red_set!r}')
+        self._commit(_UnclearedChange(tuple(request_ids), red_set, scanning))
+
+    def clear(self, request_id: str, tip: str) -> None:
+        self._commit(_ClearedChange(request_id, tip, self.kind(request_id, tip)))
+
+    def note_blocked(self, request_id: str) -> tuple[str, ...]:
+        """The release rule (L9): the others of the blocked request's red set, now new requests."""
+        alone = self._tables.alone.get(request_id)
+        red_set = None if alone is None else alone.red_set
+        released = () if red_set is None else tuple(sorted(
+            rid for rid, other in self._tables.alone.items() if rid != request_id and other.red_set == red_set
+        ))
+        kind = self.kind(request_id, self._tested.get(request_id))
+        self._commit(_BlockedChange(request_id, kind, red_set, released))
+        return released
+
+    def note_verdict(
+        self,
+        members: Sequence[MemberTip],
+        *,
+        passed: bool,
+        facts: VerdictFacts | None,
+        observation_id: str | None,
+    ) -> None:
+        """A dispatched entry's verdict over its own members (6.4's table, before sigma2)."""
+        for member in members:
+            self._tested[member.request_id] = member.tip
+        if passed or len(members) < 2:
+            return
+        self._fallback(members, observation_id or uuid.uuid4().hex, fallback_reason(facts))
+
+    def note_outcome(self, request_id: str, *, landed: bool) -> None:
+        """A request's outcome was delivered; a landing is recorded with the kind it had."""
+        kind = self._kept.pop(request_id, None)
+        if kind is None:
+            kind = self.kind(request_id, self._tested.get(request_id))
+        if landed:
+            self._commit(_OutcomeChange(request_id, kind))
+
+    def forget(self, request_id: str) -> None:
+        """The request left the lane; its kind is kept for its outcome callback."""
+        self._kept[request_id] = self.kind(request_id, self._tested.pop(request_id, None))
+        if self._tables.holds(request_id):
+            self._commit(_ForgottenChange(request_id))
+
+    def begin_scan(self, scan: ScanInput) -> None:
+        obs = scan.observation_id
+        _require(obs not in self._tables.scans, 'scan_begun', 'a scan of this observation is open', f'{obs=}')
+        self._commit(_ScanBegunChange(scan))
+
+    def apply_scan(
+        self, observation_id: str, verdict: ScanVerdict, evidence: Mapping[str, FailureEvidence],
+    ) -> None:
+        scan = self._open_scan(observation_id)
+        listed = {m.request_id for m in scan.members}
+        strays = sorted(set(verdict.members) - listed)
+        _require(not strays, 'scan_applied', 'the verdict names requests the scan does not hold', f'{strays=}')
+        culprits = {rid for rid, v in verdict.members.items() if v is MemberVerdict.CULPRIT}
+        missing = sorted(culprits - set(evidence))
+        _require(not missing, 'scan_applied', 'a culprit has no failure evidence', f'{missing=}')
+        self._commit(_ScanAppliedChange(observation_id, verdict, MappingProxyType(dict(evidence))))
+
+    def abandon_scan(self, observation_id: str) -> None:
+        self._open_scan(observation_id)
+        self._commit(_ScanAbandonedChange(observation_id))
+
+    def conviction_applied(self, request_id: str) -> None:
+        conviction = self._tables.convictions.get(request_id)
+        if conviction is None:
+            raise BatchStateViolation('convicted', 'no conviction is pending', f'{request_id=}')
+        self._commit(_ConvictedChange(request_id, self.kind(request_id, conviction.tip)))
+
+    # -- internals -----------------------------------------------------------
+
+    def _open_scan(self, observation_id: str) -> ScanInput:
+        scan = self._tables.scans.get(observation_id)
+        if scan is None:
+            raise BatchStateViolation('scan', 'no scan of this observation is open', f'{observation_id=}')
+        return scan
+
+    def _fallback(self, members: Sequence[MemberTip], red_set: str, reason: AloneReason) -> None:
+        new, cleared = _split_fallback(self._tables, members)
+        if new:
+            self.verify_alone(new, red_set=red_set, reason=reason, scanning=False)
+        if cleared:
+            self.unclear(cleared, red_set=red_set, scanning=False)
+
+    def _commit(self, change: _Change) -> None:
+        row = change.to_row()
+        if self._store is not None:
+            self._store.emit_checked(EventType.merge_batch_state, data=row)
+        _apply(self._tables, row)
