@@ -60,13 +60,11 @@ from orchestrator.offline_lane_confirm import (
     round_trip_failure,
     serial_confirm_command,
 )
-from orchestrator.offline_lane_records import RECORD_RETENTION, EndedBy, RunRecord, RunRecordStore
+from orchestrator.offline_lane_records import RECORD_RETENTION, EndedBy, RunRecordStore
 from orchestrator.offline_lane_runs import command_cwd
 from orchestrator.predicate_output import PREDICATE_NOTE_MAX_PAYLOAD_CHARS
-from orchestrator.verify_cache import observation_store
-from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
+from orchestrator.verify_cache.audit_nodes import PytestNode
 from orchestrator.verify_cache.audit_run import (
-    AUDIT_COMMAND,
     AuditSelection,
     ModuleRun,
     audit_modules,
@@ -91,9 +89,7 @@ from orchestrator.verify_cache.defect_filing import (
     file_rows,
 )
 from orchestrator.verify_cache.observation_store import (
-    MalformedPassRecord,
     ObservationStore,
-    Observed,
     StoreMissing,
     open_run_directory,
     store_of,
@@ -117,8 +113,6 @@ WORKING_DIRECTORY_SWITCH_TEST = 'tests/repo_guards/test_test_working_directory_i
 CENSUS_MAX_AGE = timedelta(days=2)
 #: How old a remote verify host's result may be for a check to pass.
 HOST_RESULT_MAX_AGE = timedelta(days=7)
-#: How long the census may stay due before its waiting output says so.
-OVERDUE_AFTER = timedelta(days=2)
 #: How much of one remaining item the checks' JSON verdict quotes.
 _SHOWN_ITEM_MAX_CHARS = 120
 WAITING_NOTE_NAME = 'waiting.json'
@@ -491,25 +485,10 @@ class CensusStores:
 
     census: CensusStore
     lane: RunRecordStore
-    observations: ObservationStore
 
     @classmethod
-    def of(cls, main_checkout: Path, observations: ObservationStore) -> CensusStores:
-        return cls(CensusStore.of(main_checkout), RunRecordStore(main_checkout), observations)
-
-
-@dataclass(frozen=True)
-class Comparison:
-    """The audit pass a census compares against: its lane detect, and its O6a pass record when one was written."""
-
-    head: str
-    detect: RunRecord
-    pass_record: observation_store.PassRecord | None
-
-
-@dataclass(frozen=True)
-class Waiting:
-    reason: str
+    def of(cls, main_checkout: Path) -> CensusStores:
+        return cls(CensusStore.of(main_checkout), RunRecordStore(main_checkout))
 
 
 def next_due(newest: CensusRecord, every_hours: float) -> datetime:
@@ -522,76 +501,12 @@ def is_due(newest: CensusRecord | None, every_hours: float, now: datetime) -> bo
     return newest is None or now >= next_due(newest, every_hours)
 
 
-def due_since(newest: CensusRecord | None, waiting: WaitingNote | None, every_hours: float, now: datetime) -> datetime:
-    """Since when the census has been due: *every_hours* after the newest census, or with none the
-    earlier waiting note's due_since, or *now*."""
-    if newest is not None:
-        return next_due(newest, every_hours)
-    return now if waiting is None else waiting.due_since
-
-
-def audit_comparison(
-    lane: RunRecordStore, pass_records: Sequence[observation_store.PassRecord], head: str, now: datetime,
-) -> Comparison | Waiting:
-    """The newest verify-cache-audit lane pass at *head* with a detect, paired with the pass record
-    at *head* that started inside the detect's window; Waiting when there is none, or it was observed."""
-    detects = [
-        lane_pass.detect
-        for lane_pass in lane.passes_since(AUDIT_COMMAND, now - RECORD_RETENTION)
-        if lane_pass.head == head and lane_pass.detect is not None
-    ]
-    if not detects:
-        return Waiting(f'no {AUDIT_COMMAND} lane pass at head {head} has a detect yet')
-    detect = max(detects, key=lambda record: record.started_at)
-    matched = [
-        record for record in pass_records
-        if record.head == head and detect.started_at <= record.started_at <= detect.ended_at
-    ]
-    pass_record = matched[-1] if matched else None
-    if pass_record is not None and pass_record.observed is Observed.YES:
-        return Waiting(
-            f'the {AUDIT_COMMAND} pass at head {head}, started {_iso(detect.started_at)}, was observed',
-        )
-    return Comparison(head, detect, pass_record)
-
-
-def census_gate(stores: CensusStores, head: str, every_hours: float, now: datetime) -> Comparison | int:
-    """The Comparison a census at *head* runs against, or the exit status when it does not run:
-    0 when it is not due or waits (writing the waiting note), 1 when a record cannot be read or written."""
-    try:
-        newest = stores.census.newest()
-        if newest is not None and not is_due(newest, every_hours, now):
-            say(
-                f'the census is not due: the newest was taken {_iso(newest.dispatcher.taken_at)}; '
-                f'next due {_iso(next_due(newest, every_hours))}',
-            )
-            return 0
-        comparison = audit_comparison(stores.lane, stores.observations.records(), head, now)
-        if isinstance(comparison, Comparison):
-            return comparison
-        _wait(stores.census, newest, comparison, head, every_hours, now)
-    except (CensusRecordUnreadable, MalformedPassRecord, OSError) as exc:
-        say(f'the census could not run: {exc}')
-        return EXIT_ERROR
-    return 0
-
-
-def _wait(
-    store: CensusStore, newest: CensusRecord | None, waiting: Waiting, head: str, every_hours: float, now: datetime,
-) -> None:
-    since = due_since(newest, store.waiting(), every_hours, now)
-    store.write_waiting(WaitingNote(at=now, head=head, reason=waiting.reason, due_since=since))
-    say(f'the census is due but waits: {waiting.reason}')
-    if now - since > OVERDUE_AFTER:
-        say(f'the census has been due for more than {_days(OVERDUE_AFTER)}, since {_iso(since)}')
-
-
 # --- the sites and what each failed in its comparison run ------------------------
 
 
 @dataclass(frozen=True)
 class ModuleSite:
-    """A module's merge-gate test leg, compared against the audit pass."""
+    """A module's merge-gate test leg, compared against the census's own re-run of it with neither switch on."""
 
     module: ModuleConfig
 
@@ -650,33 +565,15 @@ class PlainRerun:
         return plain.failing & frozenset(failed)
 
 
-def baseline_of(site: Site, comparison: Comparison, lane: RunRecordStore, now: datetime) -> LaneBaseline | NotYet:
+Comparison = LaneBaseline | PlainRerun
+
+
+def comparison_of(site: Site, head: str, lane: RunRecordStore, now: datetime) -> Comparison | NotYet:
+    """How *site* learns what fails without the switches at *head*: a module re-runs its failures with
+    neither on; a cost-class lane entry reads its own newest complete lane pass at *head*."""
     if isinstance(site, ModuleSite):
-        return _module_baseline(site.name, comparison)
-    return _entry_baseline(site.name, comparison.head, lane, now)
-
-
-def _module_baseline(module: str, comparison: Comparison) -> LaneBaseline | NotYet:
-    why_not = _why_not_comparable(module, comparison)
-    if why_not is not None:
-        return NotYet(why_not)
-    nodes = (parse_node(failure.node) for failure in comparison.detect.failures)
-    return LaneBaseline(frozenset(node.test for node in nodes if isinstance(node, PytestNode) and node.module == module))
-
-
-def _why_not_comparable(module: str, comparison: Comparison) -> str | None:
-    """Why *module* has no comparable audit result in *comparison*; None when it has one."""
-    started = _iso(comparison.detect.started_at)
-    if comparison.pass_record is None:
-        if comparison.detect.session_complete:
-            return None
-        return f'the {AUDIT_COMMAND} session at head {comparison.head}, started {started}, did not complete'
-    passes = {module_pass.module: module_pass for module_pass in comparison.pass_record.modules}
-    if module not in passes:
-        return f'the {AUDIT_COMMAND} pass record at head {comparison.head}, started {started}, does not list {module}'
-    if not passes[module].completed:
-        return f'{module} did not complete in the {AUDIT_COMMAND} pass at head {comparison.head}, started {started}'
-    return None
+        return PlainRerun()
+    return _entry_baseline(site.name, head, lane, now)
 
 
 def _entry_baseline(name: str, head: str, lane: RunRecordStore, now: datetime) -> LaneBaseline | NotYet:
@@ -750,7 +647,7 @@ class SiteOutcome:
     failing_plain: tuple[str, ...] = ()
 
 
-async def measure_site(site: Site, comparison: LaneBaseline | PlainRerun | NotYet, runner: SuiteRunner) -> SiteOutcome:
+async def measure_site(site: Site, comparison: Comparison | NotYet, runner: SuiteRunner) -> SiteOutcome:
     """Row 46 on one site: run it whole with both variables on, set apart what its comparison shows failing
     without them too, re-run the rest, and attribute what failed twice to the variable whose run alone
     reproduces it. Nothing is counted unreproduced (INV-3)."""
@@ -829,43 +726,48 @@ class CensusSeams:
 
 
 async def run_census(inputs: CensusInputs, seams: CensusSeams, every_hours: float, now: datetime) -> int:
-    """Take a census of *inputs*' tree when one is due and its audit pass allows it, write its record,
-    and print what it found; 0 unless it could not run."""
+    """Take a census of *inputs*' tree when one is due, write its record, print what it found, and file
+    what failed in this census and the one before; 0 unless it could not run."""
+    try:
+        newest = inputs.stores.census.newest()
+    except CensusRecordUnreadable as exc:
+        say(f'the census could not run: {exc}')
+        return EXIT_ERROR
+    if newest is not None and not is_due(newest, every_hours, now):
+        say(
+            f'the census is not due: the newest was taken {_iso(newest.dispatcher.taken_at)}; '
+            f'next due {_iso(next_due(newest, every_hours))}',
+        )
+        return 0
     try:
         head = seams.head()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         say(f'the census could not run: no head for {inputs.tree}: {exc}')
         return EXIT_ERROR
-    comparison = census_gate(inputs.stores, head, every_hours, now)
-    if not isinstance(comparison, Comparison):
-        return comparison
     sites = census_sites(inputs.config)
     if not any(isinstance(site, ModuleSite) for site in sites):
         say(f'the census could not run: no module under {inputs.tree} declares a test command')
         return EXIT_ERROR
     if not await seams.provision():
         return EXIT_ERROR
-    outcomes = {site.name: await _measured(site, comparison, inputs.stores.lane, seams.runner, now) for site in sites}
+    outcomes = {site.name: await _measured(site, head, inputs.stores.lane, seams.runner, now) for site in sites}
     result = _census_result(head, now, (inputs.tree / WORKING_DIRECTORY_SWITCH_TEST).is_file(), outcomes)
     record = CensusRecord(census_id_of(result), result, {})
     try:
-        previous = inputs.stores.census.newest()
         path = inputs.stores.census.write(record)
-    except (CensusRecordUnreadable, OSError) as exc:
+    except OSError as exc:
         say(f'the census could not write its record: {exc}')
         return EXIT_ERROR
     _report(result, path)
-    await _file(inputs, seams.filer, previous, record, sites, now)
+    await _file(inputs, seams.filer, newest, record, sites, now)
     return 0
 
 
-async def _measured(
-    site: Site, comparison: Comparison, lane: RunRecordStore, runner: SuiteRunner, now: datetime,
-) -> SiteOutcome:
+async def _measured(site: Site, head: str, lane: RunRecordStore, runner: SuiteRunner, now: datetime) -> SiteOutcome:
     """*site*'s outcome; an exception from its measurement makes it "not yet", naming the exception,
     so one site's crash does not discard every other site's hours of measurement."""
     try:
-        return await measure_site(site, baseline_of(site, comparison, lane, now), runner)
+        return await measure_site(site, comparison_of(site, head, lane, now), runner)
     except Exception as exc:
         say(f'{site.name}: its measurement raised {type(exc).__name__}: {exc}')
         return SiteOutcome(not_yet=f'its measurement raised {type(exc).__name__}: {exc}')
@@ -882,6 +784,7 @@ def _census_result(head: str, taken_at: datetime, holds_switch: bool, outcomes: 
         },
         not_yet=tuple((site, outcome.not_yet) for site, outcome in outcomes.items() if outcome.not_yet is not None),
         flakes=tuple((site, test) for site, outcome in outcomes.items() for test in outcome.flakes),
+        failing_plain=tuple((site, test) for site, outcome in outcomes.items() for test in outcome.failing_plain),
     )
 
 
@@ -896,6 +799,8 @@ def _report(result: CensusResult, path: Path) -> None:
         say(f'{site}: not yet ({reason})')
     for site, test in result.flakes:
         say(f'{site}: flake, failed once with both switches on and passed its re-run: {test}')
+    for site, test in result.failing_plain:
+        say(f'{site}: fails without the switches too, counted against neither variable: {test}')
 
 
 # --- filing: a test failing at one site in two censuses running (A7.20) -------------
@@ -928,7 +833,7 @@ def rows_to_file(
                     unfiled.append(anchor)
                     continue
                 grouped.setdefault((variable, anchor), []).append(test)
-                compared.setdefault((variable, anchor), set()).add(_comparison_command(by_name[name]))
+                compared.setdefault((variable, anchor), set()).add(_comparison_text(by_name[name]))
     censuses = (previous.census_id, census_id_of(current))
     rows = tuple(
         _row(variable, anchor, tuple(sorted(tests)), tuple(sorted(compared[variable, anchor])), censuses)
@@ -937,9 +842,15 @@ def rows_to_file(
     return rows, tuple(unfiled)
 
 
-def _comparison_command(site: Site) -> str:
-    """The lane command whose pass at the same head a site's failures are compared against."""
-    return AUDIT_COMMAND if isinstance(site, ModuleSite) else site.name
+def _comparison_text(site: Site) -> str:
+    """What a site's failures were compared against at the same head, as a row's statement names it."""
+    if isinstance(site, ModuleSite):
+        return "the census's own re-run with " + _env_text(Switches.NEITHER)
+    return f'the {site.name} lane pass'
+
+
+def _env_text(switches: Switches) -> str:
+    return ' and '.join(f'{name}={value}' for name, value in switches.env.items())
 
 
 def _anchor(tree: Path, site: Site, test: str) -> str | Unfiled:
@@ -965,16 +876,15 @@ def _row(
     variable: Variable, anchor: str, tests: tuple[str, ...], compared: tuple[str, ...], censuses: tuple[str, str],
 ) -> DefectRow:
     """One filed row, stating what the census measured: a failure with both variables on, counted against
-    *variable*, that the comparison lane pass at the same head did not show."""
-    both_on = ' and '.join(f'{name}={value}' for name, value in Switches.BOTH.env.items())
+    *variable*, that its site's comparison at the same head did not show."""
     return DefectRow(
         site=CodeSite(anchor),
         table=variable.table,
         tests=tests,
         seconds=0.0,
         statement=(
-            f'{anchor} fails with {both_on} (counted against {variable}) and not in the '
-            f'{" and ".join(compared)} lane pass at the same head, in census {censuses[0]} and census {censuses[1]}. '
+            f'{anchor} fails with {_env_text(Switches.BOTH)} (counted against {variable}) and did not fail in '
+            f'{" and ".join(compared)} at the same head, in census {censuses[0]} and census {censuses[1]}. '
             f'Reproduce with both set (scripts/verify_cache_env_census.py).'
         ),
     )
@@ -1137,7 +1047,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         filer=functools.partial(file_rows, config.fused_memory.url),
         head=functools.partial(checkout_head, tree),
     )
-    inputs = CensusInputs(tree, main_checkout, config, CensusStores.of(main_checkout, store))
+    inputs = CensusInputs(tree, main_checkout, config, CensusStores.of(main_checkout))
     return asyncio.run(run_census(inputs, seams, args.every_hours, now))
 
 

@@ -742,7 +742,8 @@ class TestRunCensus:
         assert result.flakes == (('alpha', TEST_FLAKE),)
         assert record.hosts == {}
         assert setting.provisions == 1
-        assert {call[0] for call in setting.runner.calls} == {'alpha', ENTRY}
+        assert {call[0] for call in setting.runner.calls} == {'alpha', 'beta', ENTRY}
+        assert ('beta', NEITHER, ('tests/test_b.py::test_b',)) in setting.runner.calls
 
     def test_a_census_that_is_not_due_measures_nothing(self, tmp_path: Path, capsys) -> None:
         setting = _row46_census(tmp_path)
