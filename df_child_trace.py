@@ -638,8 +638,10 @@ def _anchored(path: bytes, base: bytes | None) -> bytes:
 
 def _exec_verdict(path: bytes, base: bytes | None, scripts_above: int) -> _Verdict:
     """What the kernel does with an exec of *path*, which *scripts_above* #! scripts name as their
-    interpreter in turn. Read through the posix module's own functions, which no interception
-    wraps, so the observer does not see these probes."""
+    interpreter in turn. This is an exception to I14, that the observer opens no file between a
+    test's setup and its teardown: I15 needs the first BINPRM_BUF_SIZE bytes of each candidate and
+    interpreter read when the test spawns. The reads go through the posix module, which no
+    interception wraps, so the I14 guard of the observer's tests cannot see them."""
     if not _is_executable_file(path):
         return _Fails()
     header = _exec_header(path)
