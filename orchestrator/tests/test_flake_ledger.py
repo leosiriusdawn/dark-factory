@@ -427,6 +427,23 @@ class TestFlakeCallSite:
         assert FlakeCallSite.offline_lane == 'offline_lane'
 
 
+_REPORT_FIRST_LINE = '____________________ test_one ____________________'
+_REPORT_LAST_LINE = 'E   AssertionError: the innermost error'
+
+
+def _oversized_report() -> str:
+    """A pytest section longer than ``FAILURE_REPORT_MAX_CHARS``, with a distinct first
+    and last line."""
+    from orchestrator.flake_ledger import FAILURE_REPORT_MAX_CHARS
+
+    filler = 'tests/test_a.py:12: in helper\n'
+    return (
+        f'{_REPORT_FIRST_LINE}\n'
+        + filler * (FAILURE_REPORT_MAX_CHARS // len(filler) + 10)
+        + _REPORT_LAST_LINE
+    )
+
+
 class TestFailureEvidence:
     """Per-test failure evidence a suppression may carry (offline-lane PRD D6)."""
 
@@ -448,6 +465,35 @@ class TestFailureEvidence:
         from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
 
         assert FailureEvidence(kind=EvidenceKind.error, first_line='x').record_dir is None
+
+    def test_report_defaults_to_none(self) -> None:
+        from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
+
+        assert FailureEvidence(kind=EvidenceKind.error, first_line='x').report is None
+
+    def test_a_report_within_the_bound_is_held_verbatim(self) -> None:
+        from orchestrator.flake_ledger import EvidenceKind, FailureEvidence
+
+        report = '____ test_one ____\n>   assert 1 == 2\nE   AssertionError\n'
+        assert FailureEvidence(kind=EvidenceKind.failed, first_line='x', report=report).report == report
+
+    def test_an_oversized_report_is_held_middle_elided_within_the_bound(self) -> None:
+        from shared.elision import elide_middle_at_word
+
+        from orchestrator.flake_ledger import (
+            FAILURE_REPORT_MAX_CHARS,
+            EvidenceKind,
+            FailureEvidence,
+        )
+
+        report = _oversized_report()
+        held = FailureEvidence(kind=EvidenceKind.failed, first_line='x', report=report).report
+
+        assert FAILURE_REPORT_MAX_CHARS == 4000
+        assert held == elide_middle_at_word(report, FAILURE_REPORT_MAX_CHARS)
+        assert held.startswith(_REPORT_FIRST_LINE)
+        assert held.endswith(_REPORT_LAST_LINE)
+        assert len(held) <= FAILURE_REPORT_MAX_CHARS
 
 
 class TestFlakeSuppression:
@@ -809,6 +855,48 @@ class TestFlakeSuppressionFromWire:
         assert rt.test_ids == ('a::t1', 'b::t2')
         assert self._warnings(caplog)
 
+    def test_a_report_round_trips_to_an_equal_suppression(self) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        s = self._evidenced()
+        assert s.evidence is not None
+        reported = dataclasses.replace(
+            s,
+            evidence={
+                test_id: dataclasses.replace(e, report=f'____ {test_id} ____\nE   boom\n')
+                for test_id, e in s.evidence.items()
+            },
+        )
+
+        assert flake_suppression_from_wire(self._wire(reported)) == reported
+
+    def test_a_wire_entry_with_no_report_key_rebuilds_with_none(self) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        d = self._wire(self._evidenced())
+        for entry in d['evidence'].values():
+            entry.pop('report', None)
+
+        rt = flake_suppression_from_wire(d)
+        assert rt is not None and rt.evidence is not None
+        assert [e.report for e in rt.evidence.values()] == [None, None]
+
+    def test_an_oversized_wire_report_comes_back_bounded(self) -> None:
+        from shared.elision import elide_middle_at_word
+
+        from orchestrator.flake_ledger import FAILURE_REPORT_MAX_CHARS, flake_suppression_from_wire
+
+        d = self._wire(self._evidenced())
+        d['evidence']['a::t1']['report'] = _oversized_report()
+
+        rt = flake_suppression_from_wire(d)
+        assert rt is not None and rt.evidence is not None
+        assert rt.evidence['a::t1'].report == elide_middle_at_word(
+            _oversized_report(), FAILURE_REPORT_MAX_CHARS,
+        )
+
     def test_the_reconstruction_is_frozen_like_the_original(self) -> None:
         """A wire-built suppression is a value too — the recorder must not be able to
         amend an observation it merely transports."""
@@ -995,6 +1083,26 @@ class TestOccurrenceEvidenceInDetail:
             },
         }
         assert details[self.B] == '{}'
+
+    def test_an_entry_with_a_report_writes_it_beside_the_rest(self, tmp_path: Path) -> None:
+        import dataclasses
+
+        from orchestrator.flake_ledger import record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        report = '____ test_one ____\n>   assert 1 == 2\nE   AssertionError: 1 != 2\n'
+        evidence = dataclasses.replace(self._evidence(), report=report)
+        s = _suppression(test_ids=(self.A,), evidence={self.A: evidence})
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        assert json.loads(self._details(db_path)[self.A]) == {
+            'evidence': {
+                'kind': 'failed',
+                'first_line': 'AssertionError: 1 != 2',
+                'record_dir': '/records/p1',
+                'report': report,
+            },
+        }
 
     def test_an_unconfirmable_row_carries_its_reason_and_its_evidence(
         self, tmp_path: Path,
@@ -1867,6 +1975,92 @@ class TestDebtContext:
             assert debt_context_from_json(text) is None
 
         assert caplog.records
+
+
+class TestRecentOccurrenceReport:
+    """A de-flake context's occurrence carries its failing run's bounded pytest report,
+    through ``single_occurrence_context`` and the due list's codec.  SYNC-ONLY CLASS."""
+
+    REPORT = '____ test_one ____\n>   assert flaky()\nE   AssertionError\n'
+
+    def _reported_context(self):
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            single_occurrence_context,
+        )
+
+        return single_occurrence_context(
+            FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+            head=_LANE_HEAD, kind=EvidenceKind.failed, first_line='AssertionError',
+            report=self.REPORT,
+        )
+
+    def test_report_defaults_to_none(self) -> None:
+        from orchestrator.flake_ledger import EvidenceKind, RecentOccurrence
+
+        assert RecentOccurrence(None, None, EvidenceKind.failed, 'x').report is None
+
+    def test_a_report_within_the_bound_is_held_verbatim(self) -> None:
+        from orchestrator.flake_ledger import EvidenceKind, RecentOccurrence
+
+        assert RecentOccurrence(None, None, EvidenceKind.failed, 'x', self.REPORT).report == (
+            self.REPORT
+        )
+
+    def test_an_oversized_report_is_held_middle_elided_within_the_bound(self) -> None:
+        from shared.elision import elide_middle_at_word
+
+        from orchestrator.flake_ledger import (
+            FAILURE_REPORT_MAX_CHARS,
+            EvidenceKind,
+            RecentOccurrence,
+        )
+
+        held = RecentOccurrence(
+            None, None, EvidenceKind.failed, 'x', report=_oversized_report(),
+        ).report
+
+        assert held == elide_middle_at_word(_oversized_report(), FAILURE_REPORT_MAX_CHARS)
+        assert len(held) <= FAILURE_REPORT_MAX_CHARS
+
+    def test_a_single_occurrence_context_carries_its_report(self) -> None:
+        from orchestrator.flake_ledger import (
+            DebtTrigger,
+            EvidenceKind,
+            FlakeCallSite,
+            single_occurrence_context,
+        )
+
+        assert [e.report for e in self._reported_context().evidence] == [self.REPORT]
+        unreported = single_occurrence_context(
+            FlakeCallSite.merge_gate, DebtTrigger.suppressed,
+            head=_LANE_HEAD, kind=EvidenceKind.failed, first_line='AssertionError',
+        )
+        assert [e.report for e in unreported.evidence] == [None]
+
+    def test_the_json_codec_round_trips_a_report(self) -> None:
+        from orchestrator.flake_ledger import debt_context_from_json, debt_context_to_json
+
+        ctx = self._reported_context()
+        assert debt_context_from_json(debt_context_to_json(ctx)) == ctx
+
+    def test_a_context_written_before_the_report_field_decodes_with_none(self) -> None:
+        from orchestrator.flake_ledger import debt_context_from_json
+
+        text = json.dumps({
+            'call_site': 'merge_gate',
+            'trigger': 'suppressed',
+            'heads': [_LANE_HEAD],
+            'evidence': [
+                {'pass_id': None, 'head': _LANE_HEAD, 'kind': 'failed', 'first_line': 'x'},
+            ],
+        })
+
+        rt = debt_context_from_json(text)
+        assert rt is not None
+        assert [e.report for e in rt.evidence] == [None]
 
 
 class TestBuildDeflakeTaskArguments:
