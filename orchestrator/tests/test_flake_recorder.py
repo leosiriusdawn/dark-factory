@@ -36,6 +36,7 @@ from orchestrator.flake_debt_drain import run_drain_pass
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     DebtContext,
+    DebtRow,
     DebtTrigger,
     DueRow,
     EvidenceKind,
@@ -847,7 +848,7 @@ class TestMergeGateEvidenceReachesTheDeflakeTask:
         )
         return client
 
-    def _blocks(self, client: FakeLedgerTaskClient, project_root: Path) -> dict[str, tuple]:
+    def _blocks(self, client: FakeLedgerTaskClient, project_root: Path) -> dict[str, tuple[dict, DebtRow]]:
         blocks = {}
         for block in client.submit_calls:
             row = read_debt(ledger_db_path(project_root), block['metadata']['flake_debt_test'])
@@ -855,7 +856,7 @@ class TestMergeGateEvidenceReachesTheDeflakeTask:
             blocks[row.test_id] = (block, row)
         return blocks
 
-    def _assert_carries(self, block: dict, row, evidence: FailureEvidence) -> None:
+    def _assert_carries(self, block: dict, row: DebtRow, evidence: FailureEvidence) -> None:
         golden = merge_gate_deflake_description(row)
         fields_end = golden.index('\n\nWhat that verdict means')
         tail = golden[fields_end:]
@@ -876,7 +877,7 @@ class TestMergeGateEvidenceReachesTheDeflakeTask:
             'flake_debt_trigger': 'suppressed',
         }
 
-    def _assert_golden(self, block: dict, row) -> None:
+    def _assert_golden(self, block: dict, row: DebtRow) -> None:
         assert block['title'] == _merge_gate_title(row.test_id, 1)
         assert block['description'] == merge_gate_deflake_description(row)
         assert block['metadata'] == _metadata(row)
