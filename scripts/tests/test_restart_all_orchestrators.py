@@ -2204,17 +2204,8 @@ def test_lease_is_held_mid_sweep_and_names_the_sweeps_own_pid(tmp_path):
         )
 
 
-def test_lease_current_unit_advances_in_ordered_units_order(tmp_path):
-    """(b) `current_unit` names the unit being restarted RIGHT NOW.
-
-    This is the field the liveness probe scopes its suppression on, so a lease
-    that named only "some sweep is running" would force a blanket liveness
-    disable -- which I5 forbids. Two units, with SELF_UNIT among them, also
-    pins the deferred-self ordering: ordered_units puts everything except
-    SELF_UNIT first in enumeration order and appends SELF_UNIT last, so
-    current_unit must walk [UNIT_S, UNIT_R] even though list-units reported
-    [UNIT_R, UNIT_S].
-    """
+def _assert_lease_current_unit_walks_ordered_units(tmp_path, *, spawn_latency_secs=None) -> int:
+    """Returns how many interpreter starts the sweep made."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
     bin_dir, state_path = _make_fake_systemctl(
@@ -2222,6 +2213,8 @@ def test_lease_current_unit_advances_in_ordered_units_order(tmp_path):
         running_units=[UNIT_R, UNIT_S],
         units={UNIT_R: {"scenario": "fresh"}, UNIT_S: {"scenario": "fresh"}},
     )
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
 
     result = _run_script(
         bin_dir, state_path, fleet_dir,
@@ -2258,6 +2251,48 @@ def test_lease_current_unit_advances_in_ordered_units_order(tmp_path):
     assert first_for_self["lease"]["current_unit"] == UNIT_R, (
         f"the lease must already name {UNIT_R} by the time it is restarted; "
         f"got {first_for_self!r}"
+    )
+    return len(_load_state(state_path)["calls"])
+
+
+def test_lease_current_unit_advances_in_ordered_units_order(tmp_path):
+    """(b) `current_unit` names the unit being restarted RIGHT NOW.
+
+    This is the field the liveness probe scopes its suppression on, so a lease
+    that named only "some sweep is running" would force a blanket liveness
+    disable -- which I5 forbids. Two units, with SELF_UNIT among them, also
+    pins the deferred-self ordering: ordered_units puts everything except
+    SELF_UNIT first in enumeration order and appends SELF_UNIT last, so
+    current_unit must walk [UNIT_S, UNIT_R] even though list-units reported
+    [UNIT_R, UNIT_S].
+    """
+    _assert_lease_current_unit_walks_ordered_units(tmp_path)
+
+
+# Same rationale as _STARVED_STALE_GRACE_SPAWN_LATENCY_SECS.
+_STARVED_LEASE_WALK_SPAWN_LATENCY_SECS = 4
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "still walk current_unit in ordered_units order, and must not trip the stall bound"
+    ),
+)
+def test_lease_current_unit_advances_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 13548 (pass 20261210T042510-d9c692) made
+    deterministic. The sweep is correct and keeps making progress, so its lease
+    must walk ordered_units however slow its interpreter starts are."""
+    started = time.monotonic()
+    starts = _assert_lease_current_unit_walks_ordered_units(
+        tmp_path, spawn_latency_secs=_STARVED_LEASE_WALK_SPAWN_LATENCY_SECS,
+    )
+    _assert_genuinely_starved(
+        sweep_secs=time.monotonic() - started,
+        starts=starts,
+        latency_secs=_STARVED_LEASE_WALK_SPAWN_LATENCY_SECS,
+        latency_name="_STARVED_LEASE_WALK_SPAWN_LATENCY_SECS",
+        whole_run_bound_secs=inspect.signature(_run_script).parameters["timeout"].default,
     )
 
 
