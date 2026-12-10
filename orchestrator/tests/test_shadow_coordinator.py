@@ -50,6 +50,7 @@ from orchestrator.shadow_eval import (
     ShadowCoordinator,
     ShadowCoordinatorDeps,
     cost_basis_of,
+    sample_point,
 )
 from orchestrator.shadow_scoring import ShadowReference, score_architect_cell
 from orchestrator.shadow_types import (
@@ -859,3 +860,39 @@ async def test_an_unknown_candidate_is_still_named_for_each_shape_tried(tmp_path
         (ShadowShape.ARCHITECT, _ARCHITECT_CANDIDATE),
         (ShadowShape.IMPLEMENTER, 'claude-sonnet-max'),
     ])
+
+
+def _leg_two_resampled_out_task(seed: int) -> tuple[dict, float]:
+    """A task and a rate that sample leg 1 in and would sample leg 2 out on its own point."""
+    for number in range(5390, 7390):
+        task = make_task(str(number))
+        stratum = live_stratum(task, project=PROJECT_ID)
+        leg_one, leg_two = (
+            sample_point(task['id'], _ARCHITECT_CANDIDATE, shape, stratum, seed)
+            for shape in (ShadowShape.ARCHITECT, ShadowShape.ARCHITECT_CONSEQUENCE)
+        )
+        if leg_one < leg_two:
+            return task, leg_two
+    raise AssertionError('no task in range samples leg 1 in and leg 2 out')
+
+
+@pytest.mark.asyncio
+async def test_leg_two_inherits_leg_ones_sampling_below_full_rate(tmp_path, costs):
+    seed = shadow_config().seed
+    task, rate = _leg_two_resampled_out_task(seed)
+    rig = build_coordinator(tmp_path, costs, config=shadow_config(
+        shapes=[ShadowShape.ARCHITECT_CONSEQUENCE],
+        candidates=[_ARCHITECT_CANDIDATE],
+        sample_rate=rate,
+        seed=seed,
+    ))
+    _script_leg_one(rig, terminal_kind='planned', plan_steps=3, plan=_CANDIDATE_PLAN)
+
+    [leg_one_id] = await _plan_entry(rig, task)
+
+    [leg_two] = _of_shape(rig, ShadowShape.ARCHITECT_CONSEQUENCE)
+    assert leg_two.parent_cell_id == leg_one_id
+    assert [
+        row for row in rig.events_of(EventType.shadow_cell_skipped)
+        if row['data']['shape'] == ShadowShape.ARCHITECT_CONSEQUENCE.value
+    ] == []
