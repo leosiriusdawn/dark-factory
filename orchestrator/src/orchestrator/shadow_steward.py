@@ -10,6 +10,7 @@ in-process stash a conclusion waits in until its cell can settle
 (``steward_arm_config``).
 
 Imports point downward only; ``shadow_eval`` imports this module.
+Rationale: ``plans/live-shadow-eval-prd.md`` §"Steward shape (task 5820)".
 """
 
 from __future__ import annotations

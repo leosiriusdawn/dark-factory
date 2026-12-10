@@ -9,6 +9,8 @@ cell is gated on reads what the cell dispatches. Modelled on
 ``run_steward_l0`` runs one steward cell's L0 in its lineage's eval worktree:
 production's briefing choice and builders, the shadow invocation, and a
 measurement of what the arm did (``shadow_steward.py::StewardCellResult``).
+
+Rationale: ``plans/live-shadow-eval-prd.md`` §"Steward shape (task 5820)".
 """
 
 from __future__ import annotations

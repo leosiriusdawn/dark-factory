@@ -201,7 +201,7 @@ outcome for that task becomes known. Cells are rows in a `shadow_cells` table; r
 so a cell has no branch; nothing about a cell is a task, an escalation, a merge request or a
 memory write.
 
-### The four shapes
+### The shapes
 
 | Shape | Trigger | Candidate runs… | Shared with production | Primary outcome (paired vs production) |
 |---|---|---|---|---|
@@ -209,6 +209,7 @@ memory write.
 | `architect` | `phase_enter(PLAN)` | the architect, live, plan-only | base, briefing | `terminal_kind` split, `plan_quality` (judge, secondary) |
 | `architect-consequence` | as `architect`, then on the candidate plan | leg 1: candidate architect; leg 2: the **incumbent** implementer on the candidate's plan | base, implementer | leg-2 `tests_pass`, `review_blocking_issues`, `iterations`, `cost_usd`; judge secondary |
 | `end-to-end` | `phase_enter(PLAN)` | candidate architect **and** candidate implementer | base | as `implementer`, plus $/done |
+| `steward` | production's steward handing one L0 to its agent, after every guard | the steward under the **other** `steward_session_mode` arm, on the same L0, at production's worktree HEAD | L0, task, base, briefing builders | paired cost per L0, action agreement; see §Steward shape (task 5820) |
 
 `architect-consequence` is the instrument for Leo's hypothesis: same task, same base, same
 implementer; only the plan differs.
@@ -271,6 +272,77 @@ question. `end-to-end` is the live confirm stage, opened only for a survivor can
 5. **Settle.** Score per shape (contract C4), write `settled_at`, save the `EvalResult`,
    emit `shadow_cell_settled`. A cell whose production task has no terminal event by
    `settle_deadline` settles as `expired` — never left open (INV-7).
+
+### Steward shape (task 5820)
+
+The four shapes above compare models on a task's code. The steward shape compares the two
+`steward_session_mode` arms, `fresh_per_l0` and `resume` (task 5819), on the same L0, to inform
+Leo's ruling on that knob. This section is the rationale home that `shadow_steward.py`,
+`evals/steward_shadow.py` and `evals/steward_shadow_runner.py` point at.
+
+- **One cell per L0.** `shadow_cells` gains a nullable `escalation_id`. The old unique index on
+  `(project_id, task_id, shape, candidate)` allowed one cell per task per candidate. A RunStore
+  migration replaces it with `idx_shadow_cells_one_per_key` on
+  `(project_id, task_id, shape, candidate, coalesce(escalation_id, ''))`. It is created in a
+  migration because the fresh DDL runs before migrations. A phase cell carries no escalation
+  key. A steward cell always carries one.
+- **The subject axis.** `ShadowShape.subject` is `PHASE` for the four code shapes and `L0` for
+  `steward`. That one axis decides:
+  - which reference kinds a cell may settle on. An L0 cell settles on `l0_resolved`,
+    `l0_dismissed`, `l0_escalated` or `l0_abandoned`, each naming a `StewardAction`;
+  - whether a cell carries an escalation key;
+  - how it settles: on a landing, or on the L0's conclusion;
+  - where its incumbent comes from: the static model map, or production's mode at open;
+  - whether the cost-ratio storm guard sees it.
+- **Role.** The arm's `EvalConfig` carries `RoleUnderTest.STEWARD`, and
+  `shadow_eval._ADMITTED_ROLES` admits exactly that role for the shape. The candidate is named
+  by its arm. Its model and effort are what `resolve_route` gives production's steward for the
+  task, so a `model_overrides` pin is honoured.
+- **Trigger.** `TaskSteward._handle_escalation` calls `notify_steward_l0` after every guard,
+  just before production hands the L0 to its agent. The cell's base is production's worktree
+  HEAD, read as the trigger's first await. The candidate arm is the opposite of production's
+  mode at that moment.
+- **Lineage.** A lineage is one production `TaskSteward` instance, identified by an id minted
+  per instance. `StewardShadowRunner` gives each lineage one eval worktree, reseeded to each
+  cell's base, because the resume arm needs a stable cwd. The runner also holds the arm's
+  carried memory: the session id and reported total for `resume`, and the handled-L0 digest a
+  `fresh_per_l0` arm is briefed with. A per-lineage lock serialises its cells, in order. The
+  steward's `stop` ends the lineage. Lineage directories left by an earlier process are
+  reclaimed at start.
+- **Recording escalation MCP.** The shadow arm's only MCP server is a per-invocation stdio
+  server named `escalation` (`mcp/escalation_recorder.py`). It mirrors the live tool schemas.
+  It appends every write call to `<meta root>/steward-shadow/<cell_id>/calls.jsonl` under the
+  lineage worktree's meta root, which the sandbox write set grants and cell release removes.
+  It answers reads from a snapshot of the L0. Nothing the arm files reaches the live queue. The
+  isolation probe has a steward leg. That leg is forced sandboxed whenever the shadow config
+  enables a sandbox, although production's steward is unsandboxed.
+- **Settle.** A steward cell settles on production's conclusion for the L0, never on a
+  landing. `shadow_steward.py::production_reference` classifies the published
+  `StewardOutcome` where it says more than the escalation record does:
+  - a re-escalation, a spent budget or a wip-less interruption is `l0_escalated`;
+  - a wip-gated interruption is `l0_abandoned`;
+  - otherwise the record's status decides.
+
+  A conclusion can arrive before its cell is awaiting. Such a conclusion waits in an
+  in-process `StewardConclusions` stash that the settle path consumes. The run-end catch-up and
+  the periodic sweep fall back to the record's status alone.
+- **Storm guards.** Steward cells are excluded from the cost-ratio guard. That guard divides by
+  production's whole-task invocation cost, which is the wrong denominator for one L0. Steward
+  cells still count toward the daily budget and failure-streak guards.
+- **Report.** `orchestrator eval-shadow report --shape steward`
+  (`evals/steward_shadow_report.py`) prints one line per (candidate arm, incumbent mode). A pair
+  is a settled cell whose result loads and whose L0 has at least one production steward
+  `invocation_end` row, summed across production's handlings. The line reports:
+  - the paired cost delta with a bootstrap CI;
+  - per-arm turns, duration, budget kills and fresh fallbacks;
+  - shadow verify passes;
+  - action agreement, with a disagreement listing;
+  - per-task spend and give-ups.
+
+  Its preamble names the pair's known confounds beyond session mode: the shadow arm runs under
+  null memory, against the recording escalation stub, and in a whole-worktree sandbox.
+- **Activation.** The shape ships disabled, like every shape. Enabling it stays behind Leo's
+  campaign gate, task 5393.
 
 ## Resolved design decisions
 

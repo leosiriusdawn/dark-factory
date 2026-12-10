@@ -11,6 +11,8 @@ total, and the handled digest a fresh arm is briefed with.
 The lineage registry is this runner's process state, with one owner. A
 lineage's worktree is its only shared resource, and a per-lineage lock held
 from ``prepare`` to ``release`` serialises the lineage's cells.
+
+Rationale: ``plans/live-shadow-eval-prd.md`` §"Steward shape (task 5820)".
 """
 
 from __future__ import annotations
