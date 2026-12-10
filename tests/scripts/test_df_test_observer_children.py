@@ -142,7 +142,10 @@ def test_a_child_started_while_a_module_loads_belongs_to_that_load(inner: pytest
 
     collector = _run(inner, passed=1)
 
-    [load] = [load for load in collector.loads if load.owner == ModuleOwner('pkg/spawning.py', load.owner.object_id)]
+    [load] = [
+        load for load in collector.loads
+        if isinstance(load.owner, ModuleOwner) and load.owner.path == 'pkg/spawning.py'
+    ]
     child = _only_child(load.children)
     assert (child.route, child.trace) == (ChildRoute.SUBPROCESS, ChildTrace.UNTRACED)
     assert all(observed.children == () for observed in collector.items.values())

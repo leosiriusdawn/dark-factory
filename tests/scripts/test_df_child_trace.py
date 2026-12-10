@@ -410,7 +410,7 @@ def _expected_prefix(trace: TracePaths, preload: bytes, argv0: bytes) -> list[by
 
 
 def _env(env_list: list[bytes]) -> dict[bytes, bytes]:
-    return dict(entry.partition(b'=')[::2] for entry in env_list)
+    return {name: value for name, _, value in (entry.partition(b'=') for entry in env_list)}
 
 
 class TestWrappedSpawn:

@@ -26,7 +26,7 @@ from orchestrator.offline_lane_records import (
     RunRecordStore,
 )
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 COMMAND = 'cost-class-off-gate-scripts'
 HOST_TEST = 'tests/scripts/test_x_host.py'
