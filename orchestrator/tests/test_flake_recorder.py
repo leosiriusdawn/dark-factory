@@ -821,13 +821,42 @@ _EVIDENCE: dict[str, FailureEvidence] = {
 }
 
 
+#: _EVIDENCE's entries, each with its own multi-line pytest report.
+_REPORTED: dict[str, FailureEvidence] = {
+    _IDS[0]: replace(_EVIDENCE[_IDS[0]], report=(
+        '\n'
+        '    def test_y(seeded_db):\n'
+        '>       assert len(fetch_rows()) == 3, "expected 3 rows"\n'
+        'E       AssertionError: expected 3 rows\n'
+        '\n'
+        'orchestrator/tests/test_x.py:21: AssertionError\n'
+    )),
+    _IDS[1]: replace(_EVIDENCE[_IDS[1]], report=(
+        '\n'
+        '    @pytest.fixture\n'
+        '    def seeded_db():\n'
+        '>       wait_for_seed(timeout=30)\n'
+        'E       TimeoutError: fixture setup took 30s\n'
+        '------------------------------ Captured log setup ------------------------------\n'
+        'WARNING  orchestrator.db:db.py:40 seed still running\n'
+    )),
+}
+
+
+def _report_lines(evidence: FailureEvidence) -> list[str]:
+    return [line for line in (evidence.report or '').splitlines() if line.strip()]
+
+
 def _merge_gate_context(evidence: FailureEvidence) -> DebtContext:
     return DebtContext(
         call_site=FlakeCallSite.merge_gate,
         trigger=DebtTrigger.suppressed,
         heads=(_MERGE_SHA,),
         evidence=(
-            RecentOccurrence(None, _MERGE_SHA, EvidenceKind(evidence.kind), evidence.first_line),
+            RecentOccurrence(
+                None, _MERGE_SHA, EvidenceKind(evidence.kind), evidence.first_line,
+                evidence.report,
+            ),
         ),
     )
 
@@ -877,6 +906,16 @@ class TestMergeGateEvidenceReachesTheDeflakeTask:
             'flake_debt_trigger': 'suppressed',
         }
 
+    def _assert_carries_its_report(self, block: dict, row: DebtRow) -> None:
+        self._assert_carries(block, row, _REPORTED[row.test_id])
+        description = block['description']
+        for line in _report_lines(_REPORTED[row.test_id]):
+            assert line in description, line
+        for other_id, other in _REPORTED.items():
+            if other_id != row.test_id:
+                for line in _report_lines(other):
+                    assert line not in description, line
+
     def _assert_golden(self, block: dict, row: DebtRow) -> None:
         assert block['title'] == _merge_gate_title(row.test_id, 1)
         assert block['description'] == merge_gate_deflake_description(row)
@@ -911,6 +950,44 @@ class TestMergeGateEvidenceReachesTheDeflakeTask:
                 'first_line': entry.first_line,
                 'record_dir': None,
             }
+
+    async def test_each_filed_task_carries_its_own_tests_report(self, tmp_path: Path) -> None:
+        await _record(_result(_suppression(evidence=_REPORTED)), tmp_path)
+
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for block, row in blocks.values():
+            self._assert_carries_its_report(block, row)
+
+    async def test_each_due_item_and_row_carries_its_tests_report(self, tmp_path: Path) -> None:
+        await _record(_result(_suppression(evidence=_REPORTED)), tmp_path)
+
+        items = _due(tmp_path)
+        assert sorted(i.test_id for i in items) == sorted(_IDS)
+        for item in items:
+            assert debt_context_from_json(item.context) == _merge_gate_context(
+                _REPORTED[item.test_id],
+            )
+        rows = [r for r in _occurrences(tmp_path) if r.call_site == 'merge_gate']
+        assert sorted(r.test_id for r in rows) == sorted(_IDS)
+        for r in rows:
+            assert json.loads(r.detail)['evidence']['report'] == _REPORTED[r.test_id].report
+
+    async def test_the_report_survives_the_wire(self, tmp_path: Path) -> None:
+        from orchestrator.verify_runner import result_from_json, result_to_json
+
+        wired = result_from_json(result_to_json(_result(_suppression(evidence=_REPORTED))))
+        assert wired.flake_suppression is not None
+        assert wired.flake_suppression.evidence is not None
+        assert dict(wired.flake_suppression.evidence) == _REPORTED
+
+        await _record(wired, tmp_path)
+        blocks = self._blocks(await self._drain(tmp_path), tmp_path)
+
+        assert sorted(blocks) == sorted(_IDS)
+        for block, row in blocks.values():
+            self._assert_carries_its_report(block, row)
 
     async def test_a_test_without_evidence_keeps_todays_text(self, tmp_path: Path) -> None:
         described, undescribed = _IDS
